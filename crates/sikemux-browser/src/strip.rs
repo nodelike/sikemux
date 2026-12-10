@@ -24,6 +24,7 @@ pub struct TabPage {
     pub preview: bool,
     pub pinned: bool,
     pub artifact_group: Option<(String, String)>,
+    pub handoff: Option<crate::TabHandoff>,
 }
 
 /// Which tab is shown and in what order the strip lists them. Kept apart from
@@ -36,6 +37,8 @@ pub struct TabStrip {
     /// Tabs the agent is working in, each with the mark that put it there, so
     /// only the latest mark may take it away again.
     pub acting: HashMap<String, u64>,
+    /// Tabs kept rendering between tool calls of the same turn, keyed by mark like `acting`.
+    pub rendering: HashMap<String, u64>,
     /// Tabs that finished loading a moment ago, keyed by mark like `acting`.
     pub settling: HashMap<String, u64>,
     /// Tabs whose page was let go to free memory. Their view is built again
@@ -53,6 +56,8 @@ pub struct TabStrip {
     pub driven: HashSet<String>,
     /// Tabs opened in the background, so a shut desk stays shut for them.
     pub background: HashSet<String>,
+    /// Tabs currently streamed to a remote client, refcounted per tab so parked views stay unhidden offscreen.
+    pub streaming: HashMap<String, usize>,
 }
 
 impl TabStrip {
@@ -80,6 +85,7 @@ impl TabStrip {
         self.order.remove(index);
         self.pages.remove(id);
         self.acting.remove(id);
+        self.rendering.remove(id);
         self.settling.remove(id);
         self.unloaded.remove(id);
         self.revealing.remove(id);
@@ -87,6 +93,7 @@ impl TabStrip {
         self.kept.remove(id);
         self.driven.remove(id);
         self.background.remove(id);
+        self.streaming.remove(id);
         if self.active.as_deref() == Some(id) {
             self.active = self
                 .order
@@ -112,7 +119,15 @@ impl TabStrip {
             Some(_) => return None,
             None => self.active.clone()?,
         };
+        if self
+            .pages
+            .get(&tab)
+            .is_some_and(|page| page.preview || page.artifact_group.is_some())
+        {
+            return None;
+        }
         self.acting.insert(tab.clone(), mark);
+        self.rendering.insert(tab.clone(), mark);
         self.driven.insert(tab.clone());
         Some(tab)
     }
@@ -131,6 +146,14 @@ impl TabStrip {
             return false;
         }
         self.acting.remove(tab);
+        true
+    }
+
+    pub fn release_rendering(&mut self, tab: &str, mark: u64) -> bool {
+        if self.rendering.get(tab) != Some(&mark) {
+            return false;
+        }
+        self.rendering.remove(tab);
         true
     }
 
@@ -164,12 +187,6 @@ impl TabStrip {
             .is_some_and(|page| page.preview && !page.pinned)
     }
 
-    pub fn is_artifact(&self, id: &str) -> bool {
-        self.pages
-            .get(id)
-            .is_some_and(|page| page.preview || page.artifact_group.is_some())
-    }
-
     pub fn preview_tab(&self) -> Option<String> {
         self.order.iter().find(|id| self.is_preview(id)).cloned()
     }
@@ -192,11 +209,35 @@ impl TabStrip {
             || (!self.is_preview(id) && crate::person::has_touched(id))
     }
 
+    pub fn retain_stream(&mut self, id: &str) -> bool {
+        if !self.pages.contains_key(id) {
+            return false;
+        }
+        let count = self.streaming.entry(id.to_owned()).or_insert(0);
+        *count += 1;
+        true
+    }
+
+    pub fn release_stream(&mut self, id: &str) -> bool {
+        let Some(count) = self.streaming.get_mut(id) else {
+            return false;
+        };
+        if *count <= 1 {
+            self.streaming.remove(id);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
     /// The tabs tidying up may close: the agent's own, other than the one in front or any
     /// actively running a tool call.
     pub(crate) fn agents_spare(&self) -> impl Iterator<Item = &String> {
         self.order.iter().filter(|id| {
-            !self.yours(id) && self.active.as_ref() != Some(*id) && !self.acting.contains_key(*id)
+            !self.yours(id)
+                && self.active.as_ref() != Some(*id)
+                && !self.acting.contains_key(*id)
+                && !self.streaming.contains_key(*id)
         })
     }
 
@@ -236,7 +277,9 @@ impl TabStrip {
     pub fn awake(&self, id: &str) -> bool {
         self.pages.get(id).is_some_and(|page| page.loading)
             || self.acting.contains_key(id)
+            || self.rendering.contains_key(id)
             || self.settling.contains_key(id)
+            || self.streaming.contains_key(id)
     }
 
     pub fn snapshot(&self) -> BrowserSnapshot {
@@ -265,6 +308,8 @@ impl TabStrip {
                         preview: page.preview,
                         pinned: page.pinned,
                         artifact_group: page.artifact_group.clone(),
+                        handoff: page.handoff.clone(),
+                        person_locked: self.yours(id),
                     })
                 })
                 .collect(),

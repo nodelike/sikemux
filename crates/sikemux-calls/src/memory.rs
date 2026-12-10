@@ -45,6 +45,10 @@ pub struct MemoryUpdateParams {
     /// Marks an earlier entry as superseded by this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<u64>,
+    /// For polyrepo projects shared with an org, which child repository's org rule store to move
+    /// into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_child: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,22 +112,6 @@ pub enum NewMemory {
 pub struct MemoryAddParams {
     pub project: String,
     pub entry: NewMemory,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamNowParams {
-    pub project: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamChangeParams {
-    pub project: String,
-    pub run_id: String,
-    pub change_id: String,
-    #[serde(default)]
-    pub redo: bool,
 }
 
 #[derive(Serialize, Deserialize)]

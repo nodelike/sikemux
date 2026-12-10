@@ -6,7 +6,6 @@ struct Answered {
     var question: String
     var questionTree: PartTree?
     var answer: String
-    var secret: Bool
     var files: [String] = []
 }
 
@@ -49,10 +48,7 @@ struct AnsweredQuestions: View {
                     .sentWidth(0.86, alignment: .leading)
                     VStack(alignment: .trailing, spacing: 6) {
                         if !answered.files.isEmpty { SentAttachments(paths: answered.files) }
-                        if answered.secret {
-                            Text("Kept private").font(Theme.ui(14)).foregroundStyle(palette.tertiary)
-                                .mineBubble(palette)
-                        } else if !answered.answer.isEmpty {
+                        if !answered.answer.isEmpty {
                             Text(answered.answer).sentWords(palette).textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .mineBubble(palette)

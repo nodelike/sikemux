@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 
 use super::connection::{ClientConn, ClientId};
 use super::{access, display, goals, host_stats, inbox, layout, updates, workspace, Core};
-use sikemux_view::calls::{CallKind, CallState, PersonCall};
+use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::device::{ChiefTarget, DeviceView};
 use sikemux_view::turn::{TurnPhase, TurnState};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
@@ -288,7 +288,9 @@ impl DeviceViewCore for Core {
     fn workspace_view_standing(&self) -> sikemux_view::workspace::Workspace {
         let mut workspace = self.workspace_view();
         let turns = super::turn_state::all(self);
-        let calls = super::person_calls::shown(self);
+        let mut calls = super::person_calls::shown(self);
+        super::call_desks::place(self, &mut calls);
+        super::person_calls::classify(self, &mut calls);
         stand_projects(self, &mut workspace.projects, &turns, &calls);
         workspace
     }
@@ -324,7 +326,7 @@ impl DeviceViewCore for Core {
             (project.code_host, project.git) = self.git().shown(&folder);
             project.cloning = self.clones().of(&project.id);
         }
-        (self.workspaces().reaches).follow(&mut workspace.projects, &preferences.project_roots);
+        (self.workspaces().reaches).follow(&mut workspace.projects);
         for project in &mut workspace.projects {
             let folder = project.path.to_string_lossy();
             project.browser_profile = Some(super::browser_profiles::resolve_for_project(
@@ -340,7 +342,7 @@ impl DeviceViewCore for Core {
         workspace::sort_projects(
             &mut workspace.projects,
             preferences.project_sort,
-            &self.workspaces().last_active(),
+            &self.workspaces().last_active(self.seen()),
         );
         self.hosts().copies.fold(self, &mut workspace);
         workspace
@@ -383,6 +385,7 @@ impl DeviceViewCore for Core {
         goals::view_moved(self, &inbox);
         let mut calls = super::person_calls::shown(self);
         super::call_desks::place(self, &mut calls);
+        super::person_calls::classify(self, &mut calls);
         let mut workspace = self.workspace_view();
         stand_projects(self, &mut workspace.projects, &turns, &calls);
         let now = super::now::projects(
@@ -396,6 +399,7 @@ impl DeviceViewCore for Core {
             }),
         );
         let chief_targets = chief_targets(self, &workspace, &chats, &inbox, &recent);
+        let attention = Some(super::attention_calls::snapshot(self, &calls));
         let view = DeviceView {
             workspace,
             sessions,
@@ -418,6 +422,7 @@ impl DeviceViewCore for Core {
             updates: updates::host_view(self),
             chief_targets,
             host_kind: super::host::kind(),
+            attention,
         };
         (view, moving)
     }
@@ -700,11 +705,14 @@ fn stand_projects(
     for project in projects {
         let path = project.path.to_string_lossy();
         let open = (calls.iter()).filter(|call| {
-            call.project == path && call.state == CallState::Open && !call.snoozed()
+            call.project == path
+                && call.state == CallState::Open
+                && !call.snoozed()
+                && !call.is_forwarded()
         });
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
-        let asks_you = open.clone().any(|call| call.kind != CallKind::Look);
+        let asks_you = project.calls > 0;
         let phases = phases
             .get(&project.id)
             .map(Vec::as_slice)

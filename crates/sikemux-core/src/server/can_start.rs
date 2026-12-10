@@ -102,6 +102,12 @@ pub(crate) fn for_chief(core: &Core, project: &Path) -> ChiefCatalog {
             &text,
         )
     });
+    let project_key = core.workspaces().project_of(project);
+    let roles = Some(crate::sessions::for_agent::sikemux_context(
+        "role-routing",
+        "Role routing for agent_spawn",
+        &super::role_routing::summary_text(core, &project_key),
+    ));
     let rooms = catalog
         .agents
         .into_iter()
@@ -115,7 +121,7 @@ pub(crate) fn for_chief(core: &Core, project: &Path) -> ChiefCatalog {
         })
         .collect();
     ChiefCatalog {
-        static_contexts: providers.into_iter().chain(agents).collect(),
+        static_contexts: providers.into_iter().chain(agents).chain(roles).collect(),
         rooms,
     }
 }
@@ -202,6 +208,11 @@ pub(crate) fn for_tool(core: &Core, project: &Path, filter: &str) -> Result<Valu
                     .into(),
             );
         }
+        let project_key = core.workspaces().project_of(project);
+        fields.insert(
+            "roles".into(),
+            super::role_routing::summary_json(core, &project_key).into(),
+        );
         return Ok(Value::Object(fields));
     }
     if let Some(agent) = catalog.agents.iter().find(|agent| agent.cli == wanted) {

@@ -66,8 +66,6 @@ struct ReplyComposer: View {
     var onRemoveAttachment: (String) -> Void = { _ in }
     var onProblem: (String) -> Void = { _ in }
     var problem: String?
-    var secret = false
-    var secretFooter: String?
     var busy = false
     var enabled = true
     var allowSendTapWhenDim = false
@@ -77,7 +75,7 @@ struct ReplyComposer: View {
     @State private var attaching = false
 
     private var room: Int { max(0, WireLimits.maxAttachments - attachments.count) }
-    private var canAdd: Bool { enabled && !busy && !secret && room > 0 }
+    private var canAdd: Bool { enabled && !busy && room > 0 }
     private var sendClickable: Bool { enabled && !busy && (canSend || allowSendTapWhenDim) }
 
     var body: some View {
@@ -86,7 +84,7 @@ struct ReplyComposer: View {
                 problemNotice(problem)
             }
             ComposerCard(focused: focused, floating: floating) {
-                if !secret, !attachments.isEmpty {
+                if !attachments.isEmpty {
                     ComposerAttachments(
                         attachments: attachments,
                         onRemove: onRemoveAttachment,
@@ -137,29 +135,20 @@ struct ReplyComposer: View {
 
     private var actionBar: some View {
         HStack(spacing: 4) {
-            if !secret {
-                Button {
-                    Haptics.select()
-                    attaching = true
-                } label: {
-                    IconView(icon: Icons.plus, size: 17)
-                        .foregroundStyle(palette.inkDim)
-                        .frame(width: 32, height: 34)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(ActiveFill(radius: 17))
-                .disabled(!canAdd)
-                .opacity(canAdd ? 1 : 0.4)
-                .accessibilityLabel(String(localized: "Add photos or files"))
-                .fixedSize()
-            }
-            if secret, let secretFooter, !secretFooter.isEmpty {
-                Text(secretFooter)
-                    .font(Theme.ui(12.5))
+            Button {
+                Haptics.select()
+                attaching = true
+            } label: {
+                IconView(icon: Icons.plus, size: 17)
                     .foregroundStyle(palette.inkDim)
-                    .lineLimit(1)
-                    .padding(.leading, 8)
+                    .frame(width: 32, height: 34)
+                    .contentShape(Circle())
             }
+            .buttonStyle(ActiveFill(radius: 17))
+            .disabled(!canAdd)
+            .opacity(canAdd ? 1 : 0.4)
+            .accessibilityLabel(String(localized: "Add photos or files"))
+            .fixedSize()
             Spacer(minLength: 4)
             Button(action: onSend) {
                 SendCircle(busy: busy, dim: !enabled || (!canSend && !busy))
@@ -172,28 +161,259 @@ struct ReplyComposer: View {
         .padding(.top, 4)
     }
 
-    @ViewBuilder
     private var field: some View {
-        if secret {
-            SecretField(
-                text: $text, focused: $focused, accent: UIColor(palette.accent), dark: !palette.isLight,
-                onSubmit: { if sendClickable { onSend() } }
-            )
-            .font(Theme.ui(14.5))
-            .frame(minHeight: ComposerInput.minHeight + 4)
-            .padding(.horizontal, 8)
-            .overlay(alignment: .leading) {
-                if text.isEmpty {
-                    Text(hint)
-                        .font(Theme.ui(14.5))
-                        .foregroundStyle(palette.inkFaint)
-                        .padding(.horizontal, 8)
-                        .allowsHitTesting(false)
-                }
+        ComposerInput(text: $text, placeholder: hint, editable: enabled && !busy, onFocus: { focused = $0 })
+            .padding(.vertical, 2)
+    }
+}
+
+struct DraftReplyComposer: View {
+    @Environment(\.palette) private var palette
+    let draft: ComposerDraft
+    @ObservedObject var focus: ComposerFocus
+    let hint: String
+    let canSend: Bool
+    let onSend: () -> Void
+    var onProblem: (String) -> Void = { _ in }
+    var problem: String?
+    var busy = false
+    var enabled = true
+    var allowSendTapWhenDim = false
+    var floating = false
+    var core: String?
+    var footerNote: String?
+    var compactWhenIdle = false
+    var compactChip: AnyView? = nil
+    var onExpandedChange: (Bool) -> Void = { _ in }
+    var topStrip: AnyView? = nil
+
+    init(
+        draft: ComposerDraft,
+        focus: ComposerFocus,
+        hint: String,
+        canSend: Bool,
+        onSend: @escaping () -> Void,
+        onProblem: @escaping (String) -> Void = { _ in },
+        problem: String? = nil,
+        busy: Bool = false,
+        enabled: Bool = true,
+        allowSendTapWhenDim: Bool = false,
+        floating: Bool = false,
+        core: String? = nil,
+        footerNote: String? = nil,
+        compactWhenIdle: Bool = false,
+        onExpandedChange: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.draft = draft
+        self.focus = focus
+        self.hint = hint
+        self.canSend = canSend
+        self.onSend = onSend
+        self.onProblem = onProblem
+        self.problem = problem
+        self.busy = busy
+        self.enabled = enabled
+        self.allowSendTapWhenDim = allowSendTapWhenDim
+        self.floating = floating
+        self.core = core
+        self.footerNote = footerNote
+        self.compactWhenIdle = compactWhenIdle
+        self.compactChip = nil
+        self.onExpandedChange = onExpandedChange
+        self.topStrip = nil
+    }
+
+    init<TopStrip: View>(
+        draft: ComposerDraft,
+        focus: ComposerFocus,
+        hint: String,
+        canSend: Bool,
+        onSend: @escaping () -> Void,
+        onProblem: @escaping (String) -> Void = { _ in },
+        problem: String? = nil,
+        busy: Bool = false,
+        enabled: Bool = true,
+        allowSendTapWhenDim: Bool = false,
+        floating: Bool = false,
+        core: String? = nil,
+        footerNote: String? = nil,
+        compactWhenIdle: Bool = false,
+        compactChip: AnyView? = nil,
+        onExpandedChange: @escaping (Bool) -> Void = { _ in },
+        @ViewBuilder topStrip: () -> TopStrip
+    ) {
+        self.draft = draft
+        self.focus = focus
+        self.hint = hint
+        self.canSend = canSend
+        self.onSend = onSend
+        self.onProblem = onProblem
+        self.problem = problem
+        self.busy = busy
+        self.enabled = enabled
+        self.allowSendTapWhenDim = allowSendTapWhenDim
+        self.floating = floating
+        self.core = core
+        self.footerNote = footerNote
+        self.compactWhenIdle = compactWhenIdle
+        self.compactChip = compactChip
+        self.onExpandedChange = onExpandedChange
+        self.topStrip = AnyView(topStrip())
+    }
+
+    @State private var focused = false
+    @State private var expandedOnTap = false
+    @State private var attaching = false
+
+    private var room: Int { max(0, WireLimits.maxAttachments - draft.attachments.count) }
+    private var canAdd: Bool { enabled && !busy && room > 0 }
+    private var sendClickable: Bool { enabled && !busy && (canSend || allowSendTapWhenDim) }
+    private var hasContent: Bool { !draft.text.isEmpty || !draft.attachments.isEmpty }
+    private var expanded: Bool {
+        !compactWhenIdle || focused || expandedOnTap || hasContent || !(problem?.isEmpty ?? true) || busy
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let problem, !problem.isEmpty {
+                Text(problem)
+                    .font(Theme.ui(12.5))
+                    .foregroundStyle(palette.danger)
+                    .padding(.horizontal, 4)
             }
-        } else {
-            ComposerInput(text: $text, placeholder: hint, editable: enabled && !busy, onFocus: { focused = $0 })
-                .padding(.vertical, 2)
+            if !expanded {
+                compactIdleBar
+                    .disabled(!enabled)
+            } else {
+                ComposerCard(focused: focused, floating: floating) {
+                    if let topStrip {
+                        topStrip
+                    }
+                    if !draft.attachments.isEmpty {
+                        ComposerAttachments(
+                            attachments: draft.attachments,
+                            core: core,
+                            onRemove: { _ = draft.removeAttachment($0) },
+                            onRetry: { if sendClickable { onSend() } },
+                            lead: { EmptyView() }
+                        )
+                    }
+                    ComposerInput(
+                        text: Binding(get: { draft.text }, set: { draft.write($0) }),
+                        tokens: draft.tokens,
+                        placeholder: hint,
+                        editable: enabled && !busy,
+                        focus: focus,
+                        focusOnShow: expandedOnTap,
+                        onFocus: { focused = $0 },
+                        attachments: draft.attachments,
+                        core: core
+                    )
+                    .padding(.vertical, 2)
+                    HStack(spacing: 4) {
+                        Button {
+                            Haptics.select()
+                            attaching = true
+                        } label: {
+                            IconView(icon: Icons.plus, size: 17)
+                                .foregroundStyle(palette.inkDim)
+                                .frame(width: 32, height: 34)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(ActiveFill(radius: 17))
+                        .disabled(!canAdd)
+                        .opacity(canAdd ? 1 : 0.4)
+                        .accessibilityLabel(String(localized: "Add photos or files"))
+                        .fixedSize()
+                        if let footerNote, !footerNote.isEmpty {
+                            Text(footerNote)
+                                .font(Theme.ui(12))
+                                .foregroundStyle(palette.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.leading, 4)
+                        }
+                        Spacer(minLength: 4)
+                        Button(action: onSend) {
+                            SendCircle(busy: busy, dim: !enabled || (!canSend && !busy))
+                        }
+                        .buttonStyle(PressFade())
+                        .disabled(!sendClickable)
+                        .accessibilityLabel(String(localized: "Send"))
+                        .fixedSize()
+                    }
+                    .padding(.top, 4)
+                }
+                .disabled(!enabled)
+            }
         }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, floating ? 12 : 10)
+        .padding(.top, floating ? 0 : 8)
+        .padding(.bottom, floating ? 8 : 6)
+        .onChange(of: focused) { _, now in
+            if !now && !hasContent { expandedOnTap = false }
+        }
+        .onChange(of: expanded, initial: true) { _, now in
+            onExpandedChange(now)
+        }
+        .attachSheet(
+            shown: $attaching,
+            room: room,
+            onAttach: { picked in
+                if let notice = draft.attach(picked, at: focus.caret) { onProblem(notice) }
+            },
+            onProblem: onProblem
+        )
+    }
+
+    private var compactIdleBar: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        return HStack(spacing: 6) {
+            Button {
+                Haptics.select()
+                attaching = true
+            } label: {
+                IconView(icon: Icons.plus, size: 18)
+                    .foregroundStyle(palette.inkDim)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(ActiveFill(radius: 17))
+            .disabled(!canAdd)
+            .opacity(canAdd ? 1 : 0.4)
+            .accessibilityLabel(String(localized: "Add photos or files"))
+            .fixedSize()
+
+            if let compactChip {
+                compactChip
+            }
+
+            Button {
+                Haptics.select()
+                expandedOnTap = true
+            } label: {
+                Text(hint)
+                    .font(Theme.ui(14.5))
+                    .foregroundStyle(palette.inkFaint)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onSend) {
+                SendCircle(busy: busy, dim: !enabled || (!canSend && !busy))
+            }
+            .buttonStyle(PressFade())
+            .disabled(!sendClickable)
+            .accessibilityLabel(String(localized: "Send"))
+            .fixedSize()
+        }
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, minHeight: 48)
+        .background(shape.fill(palette.composer))
+        .overlay(shape.strokeBorder(palette.borderStrong, lineWidth: 1))
     }
 }

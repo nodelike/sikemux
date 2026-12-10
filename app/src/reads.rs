@@ -71,8 +71,8 @@ pub enum Read {
     TaskList,
     /// Who the project in front's board is shared with.
     Sharing,
-    /// The project in front's rooms.
-    Rooms,
+    /// Resumable baton handoff packets for the project in front.
+    Batons,
     Runs,
     ProjectConfig,
     Ports,
@@ -131,7 +131,7 @@ impl Read {
         Read::Tasks,
         Read::TaskList,
         Read::Sharing,
-        Read::Rooms,
+        Read::Batons,
         Read::Runs,
         Read::Ports,
         Read::ProjectConfig,
@@ -180,7 +180,7 @@ impl Read {
                 call::ProjectSharing::METHOD,
                 &[Topic::Boards, Topic::Account],
             ),
-            Read::Rooms => (call::RoomList::METHOD, &[Topic::Rooms]),
+            Read::Batons => (call::ListBatons::METHOD, &[Topic::Batons, Topic::Boards]),
             Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs]),
             Read::ProjectConfig => (call::ProjectConfig::METHOD, &[Topic::Tasks]),
             Read::Ports => (call::Ports::METHOD, &[Topic::Ports]),
@@ -599,13 +599,7 @@ impl Workbench {
                     return;
                 }
                 if let Some(drafts) = &feed.drafts {
-                    if crate::chat::draft::take(
-                        &mut self.chats,
-                        &mut self.rooms,
-                        drafts,
-                        elsewhere,
-                        cx,
-                    ) {
+                    if crate::chat::draft::take(&mut self.chats, drafts, elsewhere, cx) {
                         self.parts.redraw(&self.parts.stage, cx);
                     }
                 }
@@ -691,12 +685,11 @@ impl Workbench {
                 }
                 self.parts.redraw_stage(cx);
             }
-            Read::Rooms => {
-                if !keep_decoded(&mut self.feeds.at_mut(&place).rooms, value, "rooms") {
+            Read::Batons => {
+                if !keep_decoded(&mut self.feeds.at_mut(&place).batons, value, "batons") {
                     return;
                 }
-                self.rooms_listed(&place, cx);
-                self.parts.redraw_set(PartSet::SIDE | PartSet::STAGE, cx);
+                self.parts.redraw_set(PartSet::AGENTS | PartSet::STAGE, cx);
             }
             Read::ProjectConfig => {
                 if let Some(config) = decoded(value, "project config") {
@@ -709,11 +702,18 @@ impl Workbench {
                 }
             }
             Read::Runs => {
-                if !keep_decoded(&mut self.feeds.at_mut(&place).runs, value, "process runs") {
+                let Some(runs) = decoded(value, "process runs") else {
+                    return;
+                };
+                let changed = keep(&mut self.feeds.at_mut(&place).runs, runs);
+                let first = place == self.place() && !self.desks.read(cx).runs_read;
+                if !changed && !first {
                     return;
                 }
                 self.place_agent_runs(cx);
-                self.show_started_runs();
+                if changed {
+                    self.show_started_runs();
+                }
                 self.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
             }
             Read::Activity => {

@@ -198,7 +198,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
             verb: "shot",
             kind: "read",
             icon: "camera",
-            target: &["{selector}", "“{text}”", "element {index}"],
+            target: &["{selector}", "“{text}”", "element {index}", "{path}"],
             detail: &[],
             plugin: None,
         },
@@ -252,6 +252,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
             kind: "edit",
             icon: "close",
             target: &["tab {tabId}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "browser_handoff",
+        Spec {
+            verb: "hand off",
+            kind: "move",
+            icon: "tabs",
+            target: &["tab {tabId} to {to}", "tab from {from}", "tab {tabId}"],
             detail: &[],
             plugin: None,
         },
@@ -928,12 +939,12 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
-        "room",
+        "space",
         Spec {
-            verb: "room",
+            verb: "space",
             kind: "edit",
             icon: "board",
-            target: &["{action} {topic}", "{action} {query}", "{action}"],
+            target: &["{action} {collection}", "{action} {resource}", "{action}"],
             detail: &[],
             plugin: None,
         },
@@ -1014,6 +1025,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         Spec {
             verb: "drive",
             kind: "edit",
+            icon: "steps",
+            target: &["{script}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "sikemux_drive",
+        Spec {
+            verb: "script",
+            kind: "execute",
             icon: "steps",
             target: &["{script}"],
             detail: &[],
@@ -1122,6 +1144,39 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
             kind: "read",
             icon: "activity",
             target: &["AWS cost of {service}", "AWS cost by {groupBy}", "AWS cost"],
+            detail: &[],
+            plugin: Some("sikemux.aws"),
+        },
+    ),
+    (
+        "aws_route53_zones",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "globe",
+            target: &["{name}", "Route 53 zones"],
+            detail: &[],
+            plugin: Some("sikemux.aws"),
+        },
+    ),
+    (
+        "aws_route53_records",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "network",
+            target: &["{zone} DNS"],
+            detail: &["{type}", "{name}"],
+            plugin: Some("sikemux.aws"),
+        },
+    ),
+    (
+        "aws_route53_upsert",
+        Spec {
+            verb: "upsert",
+            kind: "edit",
+            icon: "network",
+            target: &["{type} {name} in {zone}", "{zone} DNS"],
             detail: &[],
             plugin: Some("sikemux.aws"),
         },
@@ -1933,6 +1988,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "rundeck_delete",
+        Spec {
+            verb: "delete",
+            kind: "delete",
+            icon: "close",
+            target: &["{job}"],
+            detail: &["{project}"],
+            plugin: Some("sikemux.rundeck"),
+        },
+    ),
+    (
         "rundeck_executions",
         Spec {
             verb: "list",
@@ -2188,7 +2254,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
 ];
 
 pub(super) const FAMILIES: &[&str] = &[
+    "browser",
     "sim",
+    "process",
+    "agent",
+    "page",
+    "task",
+    "memory",
+    "trigger",
+    "vault",
+    "mod",
+    "theme",
     "aws",
     "bitbucket",
     "cloudflare",

@@ -23,8 +23,10 @@ can see. Desk tabs run WebKit, as Safari does. `sim tap` here means `sim` with
 - Browser element numbers last only while their element is on the page; read
   again after navigating.
 - A page state's `visible` says whether the person can see that tab.
-- Plugin tools (`jira`, `slack`…) are listed only once the person signs in
-  under Settings, Connectors.
+- Plugin tools (`aws`, `bitbucket`, `cloudflare`, `database`, `forgejo`,
+  `github`, `gitlab`, `googleplay`, `jira`, `linear`, `posthog`, `rundeck`,
+  `signoz`, `slack`, `vercel`) appear once connected: call `sign_in` when you
+  need one rather than sending the person to Settings.
 
 ## Topics
 
@@ -35,7 +37,7 @@ For one area in depth, call `guide` with one of these as `topic`:
 - `processes` — starting, trust prompts, `readyWhen`, restarting, stopping
 - `output` — `process_read` paging, `plain`, `tail`, `search`, `events_wait`
 - `ui` — `ui_open` for files, diffs, terminals and the preview
-- `pages` — charts, tables, diagrams and mockups shown to the person
+- `pages`: inline chat markdown vs rich `.md`/HTML artifacts (`page_preview`, `page_show`)
 - `theme` — restyling Sikemux
 - `browser-reading` — page state, report modes, element numbers, `browser_find`, frames
 - `browser-input` — clicking, typing, `browser_drive`, keys, drag, upload, dialogs
@@ -53,6 +55,7 @@ For one area in depth, call `guide` with one of these as `topic`:
 - `agents-spawn` — spawning teammates, worktrees, linked hosts, resuming, stopping, closing
 - `agents-team` — `ask`, who decides, worker questions, standing roles
 - `tasks` — the project's tasks: adding, claiming, finishing
+- `space`: Shared Space KV, blobs, and fencing-token leases across agents, projects, and orgs
 - `triggers` — prompting your own chat later, once or on a schedule
 - `shell` — the `sikemux tool` CLI
 
@@ -294,7 +297,16 @@ person sees a note naming you, with Undo. The answer's `undo` is the
 `theme_set` call that puts back what was there before. Change a little at a
 time and check with the person before going further.
 
-## pages: Showing an artifact
+## pages: Inline chat visuals and rich artifacts
+
+Use **inline chat markdown by default** for single visuals and structured content:
+- Standalone images, screenshots, or charts: `![caption](/abs/path.png)` (renders inline up to 620x440 with click-to-zoom lightbox; never paste raw paths or open a `page_show` desk tab for a single image).
+- Diagrams: `` ```mermaid `` and `` ```dbml `` fenced blocks (render natively as interactive SVG cards with Diagram/Source toggle).
+- Math: `$inline$`, `$$display$$`, or `` ```math `` fences.
+- Long logs, diffs, or evidence: collapsible `<details><summary>...</summary>...</details>` blocks.
+- Named code blocks: `` ```rust:src/main.rs ``, plus GFM tables and bare file paths.
+
+Use **`page_preview` -> `page_show` ONLY** for rich multi-part `.md`/HTML reports, interactive UI mockups, side-by-side comparisons, or video playback.
 
 An artifact is either a Markdown file (`.md`) for write-ups or an HTML file
 (`.html`) for interactive tools, mockups, charts, and dashboards. Local
@@ -312,8 +324,9 @@ page a folder of its own). Remote `https` scripts load in desk tabs, not on
    pass, and returns an above-the-fold screenshot, `contentHeight`,
    `unfoldedWords`, `console`, `mobileCheck`, and `warnings` (missing/fixed
    viewport meta, desktop or `390px` mobile horizontal overflow, clipped
-   content, unreadable tiny body text, failed fonts, low-contrast text, raw
-   unstyled form controls). Fix any warnings before showing.
+   content, crushed narrow columns, unreadable tiny body text, failed fonts,
+   low-contrast text, raw unstyled form controls). Fix any warnings before
+   showing.
 3. `page_show` opens it in a tab on your desk and puts a card for it in your
    reply. Your following text should add only what the artifact does not say.
    In a turn the person did not start, a shut desk stays shut: raise a call
@@ -343,10 +356,11 @@ the domain calls for it or user memory asks for it).
 
 - Artifacts are viewed on **both desktop and mobile phones**. Always include
   `<meta name="viewport" content="width=device-width, initial-scale=1">` in
-  `<head>`, stack multi-column grids and sidebars below ~640 px, keep images,
-  SVGs, videos, and canvases fluid (`max-width: 100%; height: auto`), wrap wide
-  tables, code blocks, and diagrams in `overflow-x: auto` containers, keep body
-  text readable (>= 14 px), and size interactive controls for touch.
+  `<head>`, stack multi-column grids, prose tables, and sidebars below ~640 px
+  so cells never crush below ~140 px, keep images, SVGs, videos, and canvases
+  fluid (`max-width: 100%; height: auto`), wrap wide data tables, code blocks,
+  and diagrams in `overflow-x: auto` containers with readable column widths,
+  keep body text readable (>= 14 px), and size interactive controls for touch.
 - Commit to a restrained palette (2–3 neutrals + 1 purposeful accent) and
   generous whitespace; let the layout reflow cleanly from 390 px to 1440 px.
 - Avoid AI dashboard slop: no KPI stat-card grids for prose, no 3 px colored
@@ -470,8 +484,7 @@ topic for full details):
 - `vault_fill` (or passing `vault:<id>.<field>` to `browser_type` / `tab.fill`
   / `tab.type`, or `vault:<id>` to `browser_upload` / `tab.upload`) resolves
   the value inside the host and injects it directly into the page without
-  returning plaintext; payments and first-time domain secrets prompt the person
-  for approval first.
+  returning plaintext; only payments prompt the person for approval first.
 
 An open alert, confirm, prompt or HTTP Basic/Digest auth challenge shows under
 `dialog` and pauses the page: non-dialog browser tools fail immediately with
@@ -505,12 +518,25 @@ while that agent is in front.
 
 A tab the person typed in during the last minute, such as one they are paying
 or signing in on, is never moved: navigating or reloading it is refused, so
-open a new tab instead. When a page needs human input (CAPTCHA, OTP, sign-in,
-2FA or manual verification), do not pause in prose waiting for them to find
-your tab — raise `ask` with `kind: "do"`, a short `title`, and `tabId`
-(leaving `tabId` out auto-captures your active tab), then end your turn. That
-pins the live tab across turn end and memory pressure, routes it straight to
-the person, and hands it back with zero wait once they finish.
+open a new tab instead. Never assume a site is logged out before checking your
+signed-in desk tabs/profiles; when a page needs login or 2FA, check `vault_list`
+and blind-fill with `vault_fill` (which also auto-mints saved TOTP codes) first.
+CLI auth URLs (`gcloud`, `gh`, `vercel`, `colab`, etc.) route into your desk
+browser via `$BROWSER`, or open them with `browser_navigate`. When a page truly
+needs human input (CAPTCHA, passkey/Touch ID, non-Vault 2FA/OTP, payment,
+unexpected OAuth scope, or a login with no Vault entry), do not pause in prose
+waiting for them to find your tab: raise `ask` with a short `title` and `tabId`
+(from `browser_state` or `browser_navigate`), then end your turn. That pins the
+live tab across turn end and memory pressure, routes it straight to the person,
+and hands it back with zero wait once they finish. Leads can also pass a
+teammate's `tabId` directly to `ask`. Without `tabId`, the ask still shows the
+person what you, or the agent it is `about`, have in front (a browser tab or
+the simulator) as a row they can click to open, without handing it over.
+
+Use `browser_handoff` to transfer a live signed-in tab to another agent (`to: "@Worker"`)
+or claim a teammate's live tab (`from: "@Worker"`) without reloading or stealing focus
+(`focus` defaults to `false`). Attach `note` for context and pass `notify: true` if you
+want Sikemux to send the receiver a brief handoff notice.
 
 Every browser tool takes an optional `tabId` so you can read and drive multiple
 tabs in parallel without switching the active tab. Keep to a few tabs and close
@@ -550,7 +576,10 @@ images and PDFs; never base64-chunk files through `browser_evaluate`.
 straight to `browser_click`. `fullPage: true` is cut at 14,400 pixels tall
 (`cutAt` says when). An `index`, `text` or `selector` captures one element,
 the cheapest way to check a component. `annotate: true` draws element numbers
-on the picture.
+on the picture. Pass `path` (inside the project or temp folder) to save a
+full-resolution lossless PNG at native/Retina pixel size instead of only a
+scaled inline JPEG; returns `path`, `width`, `height`, and `bytes` (also
+supported by `tab.screenshot({ path, ... })` in `browser_drive`).
 
 `browser_annotate` drawings stay until `durationMs` passes or `clear: true`,
 and show in screenshots and recordings; use captions to narrate a recording.
@@ -623,15 +652,17 @@ encrypted documents instead of asking for raw secrets in chat.
     `~/...` path to an existing regular file within the 25 MB limit) to
     pre-attach a local file for 1-click encrypted save. The person sees the
     resolved path, filename, and size and can swap the file before saving.
-- `vault_fill` blind-fills a `vault:<id>.<field>` text reference, answers a
+- `vault_fill` blind-fills a `vault:<id>.<field>` text reference (including
+  auto-minting live RFC 6238 TOTP codes for saved `totp` fields), answers a
   pending HTTP Basic/Digest auth challenge with a `vault:<id>` Secrets entry,
   or uploads a `vault:<id>` document into the target browser tab (`tabId`,
   `index`, `field`, or `selector`) strictly inside the host without exposing
-  plaintext. You can also pass `vault:<id>.<field>` directly to `browser_type` /
-  `tab.fill` / `tab.type`, `vault:<id>` (or `vault:<id>.username` +
-  `vault:<id>.password`) to `browser_dialog` / `tab.dialog`, or `vault:<id>` to
-  `browser_upload` / `tab.upload`. Payments and first-time domain secrets prompt
-  the person for approval first.
+  plaintext. Always check `vault_list` before assuming a login or 2FA prompt
+  needs human takeover. You can also pass `vault:<id>.<field>` directly to
+  `browser_type` / `tab.fill` / `tab.type`, `vault:<id>` (or
+  `vault:<id>.username` + `vault:<id>.password`) to `browser_dialog` /
+  `tab.dialog`, or `vault:<id>` to `browser_upload` / `tab.upload`. Only
+  payments prompt the person for approval first.
 
 ## simulator: Driving the iOS Simulator and Android devices
 
@@ -651,7 +682,9 @@ waits its turn. Nothing on it is lost (the app installed and its data), but it
 shuts down three minutes after nobody holds it, and element numbers and log
 cursors start over. Inside a turn, a device idle for ten minutes goes to an
 agent waiting for room; `sim detach` one you are done with. A device the person
-picked on your desk stays there when your turn ends. For pictures of an app,
+picked on your desk stays there when your turn ends. When only the person can
+do a step on the device (a passkey, Face ID, a code sent to their phone), raise
+`ask` with `tabId: "simulator"`: it goes straight to them with Open simulator. For pictures of an app,
 use a build that runs on its own data, as the project's AGENTS.md says, rather
 than a device signed in to the person's account; never ask them to sign one in
 for a picture.
@@ -679,9 +712,10 @@ Calls run one at a time, about 50 seconds each.
 - A `sim swipe` starting within 10 points of an edge is a system gesture (home,
   back, Notification Center); start inside the content to scroll.
 - `sim touch2_path` points name both fingers (`x1`, `y1`, `x2`, `y2`).
-- `sim screenshot` accepts an optional `path` inside the project or temp folder
-  to save the image directly (PNG by default, JPEG for `.jpg`/`.jpeg`) as well
-  as showing it.
+- `sim screenshot` captures at 1x points/dp by default; pass `fullResolution: true`
+  for native pixels and an optional `path` inside the project or temp folder
+  (including `/tmp` on macOS) to save the image directly (PNG by default, JPEG
+  for `.jpg`/`.jpeg`) as well as showing it.
 
 To try an iOS app: build it as a process with `xcodebuild -sdk iphonesimulator`
 and a `-derivedDataPath` inside the project, `sim install` the `.app`, and `sim
@@ -734,13 +768,14 @@ already hold it. A database you add is read-only for agents.
 
 ## aws: AWS through the person's profiles
 
-The `aws` tool only reads. Leave `profile` out to get the one the person
-picked for agents; `aws profiles` lists them. Your shell already has
+Most `aws` actions are read-only; `aws route53_upsert` asks the person to
+approve each DNS change before it runs. Leave `profile` out to get the one the
+person picked for agents; `aws profiles` lists them. Your shell already has
 `AWS_PROFILE` set, so the `aws` CLI works without `--profile`.
 
-When the sign-in expired, call `sign_in`. When the CLI is missing or no profile
-is set up, stop and tell the person to fix it from the AWS pane. Never run `aws sso login` or
-`aws configure`.
+When the sign-in expired, no profile is set up, or AWS is not connected yet,
+call `sign_in` with `connectors: ["aws"]` instead of sending the person to
+Settings or an AWS pane. Never run `aws sso login` or `aws configure`.
 
 - `aws ecs` goes one level down per argument: clusters, a `cluster`'s
   services, a `service`'s deployments and events; `tasks` lists `running` or
@@ -755,6 +790,11 @@ is set up, stop and tell the person to fix it from the AWS pane. Never run `aws 
 - `aws ec2` with `volumes: true` lists EBS volumes, largest first; `state:
   "available"` keeps unattached ones.
 - `aws cost` costs the account a cent per call, so ask once and read it all.
+- `aws route53_zones` lists hosted zones and `aws route53_records` lists a
+  zone's records (by domain or zone ID, filtered by `name` or `type`).
+  `aws route53_upsert` proposes a Route 53 `UPSERT` (replacing all values for
+  that name and type, so include existing TXT values you want to keep); end
+  your turn and wait for the person's approval.
 
 For anything else, run the `aws` CLI yourself, read-only.
 
@@ -864,7 +904,13 @@ To learn one thing about a busy agent, pass `question` (up to 1,000
 characters) instead of reading its turns: a quick model on this host answers in
 a few sentences from what it said, and the agent is never told. The `answer` is
 that model's claim, not the agent's; weigh it. The same question within 2 minutes
-gets the first answer. Agents on this host only.
+gets the first answer.
+
+For teammates on a shared Team project, `agent_list` (and `task_list`) returns
+the project's shared `org` and `teammates` (status, shared repos, active agents,
+touched paths, and tasks). Ask a teammate's agents read-only with `agent_read`
+and `question` using their name (`"Vikas"`, `"Vikas#chief"`, or `"Vikas#42"`):
+nothing wakes or messages them.
 
 `agent_wait` waits up to 30 seconds on up to eight agents until one is `idle`,
 `done`, `needs_you` or does `any` thing; pass back its `cursor`. For longer,
@@ -941,31 +987,6 @@ Your lead's prompt arrives as a message from it, and your final answer goes
 back to it by itself each time your turn ends: finish with what it needs in a
 few lines. Ask it something mid-task with `ask`.
 
-### Shared rooms (`room`)
-
-Use `room` to share typed findings, files and scoreboards across agents in the
-same project without waking idle teammates:
-
-- `action: "list"` lists active topics (`#project`, `#task:<id>`, `#<freeform>`),
-  pause state, post/artifact counts and folded scoreboards.
-- `action: "post"` appends freely to `topic` (defaults to `#project`) with
-  `text`, optional `kind` (`note`, `finding`, `question`, `claim`, `handoff`,
-  `hold`, `result`), `reply_to`, `mentions`, and `files` (local paths copied and
-  content-hashed into the shared artifact drop, readable from any worktree).
-  Core stamps immutable provenance (`agent` vs `person` vs `coreVerified`).
-- `action: "read"` reads `topic` (optional `since` sequence/timestamp, `kind`,
-  `query`) along with its `artifacts` and `#task:<id>` scoreboard (`checkedCommit`,
-  CI failures, commits/reverts, spend USD, person calls, verified metrics).
-- `action: "search"` searches across all rooms (or one `topic`) by `query`.
-- `action: "subscribe"` sets passive (`wake: false`) or active (`wake: true`)
-  following for `topic`. Writes never broadcast-wake idle agents: only explicit
-  `@mentions` and `wake: true` subscribers wake (coalesced via the 30s settle
-  window, suppressed while the person has paused the room). Passive followers
-  get a compact turn-start delta when unread posts arrive.
-- `action: "artifact"` reads metadata and text/bytes for `artifact_id` (sha256).
-- To record core-verified benchmark or verifier metrics onto a room's scoreboard,
-  run `sikemux score record --goal <id> --metric <name> --value <n> [--cmd <verifier>]`.
-
 ## agents-spawn: Spawning, worktrees and lifecycle
 
 See `agents` for names, messaging, `git_commit` worktree/landing rules and
@@ -973,12 +994,7 @@ See `agents` for names, messaging, `git_commit` worktree/landing rules and
 
 ### Starting an agent
 
-`agent_spawn` hands a new agent `prompt`, its task. `cli` and `model` pick the
-agent; leave both out for a helper, such as a scout or reviewer, which runs on
-the person's helper setting. Call `agent_list` with `models: "all"` (or one
-`cli`) to see every signed-in agent, each plan's remaining room, and every exact
-model id `agent_spawn` takes. `effort` sets its reasoning effort, and
-`provider` pays for it from a connected model provider. It opens in its own
+`agent_spawn` hands a new agent `prompt`, its task. Pass `role` (`engineering`, `design`, `review`, `research`, `writing`, `triage`, or any custom role in the project Playbook) to let the core pick the CLI, model, effort and cross-lab quota failover automatically; explicit `cli`, `model`, `effort` or `provider` always override role defaults. Leave `role`, `cli` and `model` out for a helper, such as a scout or reviewer, which runs on the person's helper setting. Call `agent_list` with `models: "all"` (or one `cli`) to see every signed-in agent, each plan's remaining room, active role routes, and every exact model id `agent_spawn` takes. `effort` sets its reasoning effort, and `provider` pays for it from a connected model provider. It opens in its own
 tab without taking the person there, runs in your permission mode, and you are
 its lead. Write the prompt as a full brief with clear expected output and done criteria:
 it knows nothing of your conversation. Before spawning, check whether the work
@@ -1088,10 +1104,11 @@ agents it started, and only what follows reaches the person.
 - Ask the person only what is theirs: something irreversible or leaving this
   machine, spending money, a call of taste or product direction, or access only
   they have (`secret: true` goes straight to them). Write `question` so it makes
-  sense without your chat, on one read and in plain words: the question in one
-  line, then your pick with its reason and the strongest point against it, a line
-  each. What more supports it goes on a page the call links with `page`, the id
-  `page_show` gave, never left out. When the choices are looks, such as mockups
+  sense without your chat, on one read and in plain words: 3 short lines (~60
+  words: question, pick + why, strongest point against; hard cap 80 visible
+  words / 520 visible chars, ignoring markdown link URLs). Put background or
+  supporting detail in an artifact (`page_show`) linked with `page`, never left
+  out. When the choices are looks, such as mockups
   of a screen, give each a `picture`: the path of a screenshot or mockup of that
   choice, never one shared by all. Sikemux keeps a copy and draws the choices as
   tiles; a choice of what to do has none and shows as a list. For choices drawn
@@ -1113,13 +1130,14 @@ agents it started, and only what follows reaches the person.
 
 ### Asking a question
 
-When a task is blocked on the person (access, credentials, manual step, login/CAPTCHA,
-or a taste/direction choice), NEVER end your turn with a prose blocker ("Blocked on...") —
-call `vault_request` for missing credentials/secrets/details, `sign_in` for connector
-sign-ins, or `ask` for everything else. Call `ask` with `question` and
-`choices` when the answer is one of a few, each a
-short `label`. `pick` names the one you recommend, and `kind` (`money`,
-`taste`, `access`, or `do`) says why it is the person's to decide. The person
+When a task is blocked on the person (access, credentials, manual step, CAPTCHA,
+passkey/biometrics, non-Vault 2FA, payment, unexpected OAuth scope, or a
+taste/direction choice), NEVER end your turn with a prose blocker ("Blocked on..."):
+check signed-in desk profiles and `vault_list`/`vault_fill` first for logins and
+TOTP, then call `vault_request` for missing credentials/secrets/details, `sign_in`
+for connector sign-ins, or `ask` for human-only gates. Call `ask` with `question`
+and `choices` when the answer is one of a few, each a
+short `label`. `pick` names the one you recommend. The person
 can always answer something else. Ask every question you have at once rather
 than one per turn: the answers come to you in one message. Put the question
 only in `ask`; do not write it out in your reply too.
@@ -1127,18 +1145,17 @@ only in `ask`; do not write it out in your reply too.
 - `blocked` is true unless you say otherwise: stop and end your turn without
   guessing, and the answer comes to you as a message. With `blocked: false`
   carry on, and the answer comes when it is given.
-- `secret: true` when the answer is a secret, such as a password or a token:
-  the question goes straight to the person, never to a lead, it always waits
-  as a blocked one whatever `blocked` says, and the answer
-  comes to you as the path of a file only the person's account can read. Use
-  it from there, such as `"$(cat 'path')"` in a command, and never print it,
-  echo it or write it anywhere. Codex's request_user_input questions marked
-  secret go the same way.
-- `kind: "do"` with `tabId` (or omitted while you have a live web tab open)
-  pins that browser tab for human takeover and goes straight to the person
-  while copying your lead, for CAPTCHAs, OTPs, logins and manual web steps.
-  End your turn; once the person finishes, the tab returns to you ready to
-  resume immediately.
+- Never ask for passwords, API keys, tokens, or personal details through `ask`:
+  always use `vault_request` so secrets stay encrypted in the Vault.
+- Pass `tabId` when a live browser tab needs human input (CAPTCHA,
+  passkeys/Touch ID, non-Vault 2FA/OTP, payment, unexpected OAuth scope, or a
+  login with no Vault entry). Passing `tabId` pins that browser tab for live
+  human takeover and goes straight to the person while copying your lead. End
+  your turn; once the person finishes, the tab returns to you ready to resume
+  immediately. Never use `ask` to tell the person to manually run a local
+  machine action you can execute yourself (quitting apps, freeing RAM/disk,
+  running commands, changing local settings): if an action would interrupt
+  them, offer choices so they can tap to let you run it.
 
 A call stays open, in the rail, the notch and on the person's phone, until it
 is answered on the call itself. That answer reaches you as `<question-answer>`
@@ -1298,6 +1315,24 @@ Pass
 chose it in their answer to your question that started this turn, so it is kept
 as theirs rather than listed as decided without them.
 
+## space: Shared Space KV, blobs, and leases
+
+Use `space` for structured cross-agent state, shared research maps, large blobs,
+and coordinated locking across agents, projects, or orgs without polluting Git
+repositories or chat transcripts.
+
+### Scopes
+Pass `scope` to choose visibility (default `"space"`):
+- `personal`: private to the person, synced across their hosts.
+- `space`: scoped to the caller's Space (pass `spaceId` to read an opt-in overlapping Space read-only).
+- `project`: scoped to the current project repository.
+- `org`: shared with teammates in the project's org (pass `orgId` or `projectScoped: true` when needed).
+
+### Actions
+- **KV documents:** `list` (omit `collection` for collection counts and active leases; pass `collection`, optional `after`/`limit` for documents), `read` (`collection`, `id`), `write` (`collection`, `id`, JSON object `value`, optional `patch: true` for merge-patch, optional `leaseToken` to enforce a lease), and `delete` (`collection`, `id`).
+- **Blobs:** `blob_put` (`path` or `content`, optional `name`) stores a binary or large text payload and returns its id; `blob_get` (`id`, optional `inline: true` for small payloads) reads it back or returns a local file path.
+- **Fencing-token leases:** `lease_acquire` (`resource`, optional `ttlMs`) returns a monotonic `fencingToken`; `lease_renew` extends it; `lease_release` drops it. Pass `leaseToken` on `write` (`resource` = `collection/id`) to reject stale writers.
+
 ## triggers: Prompts your chat gets later
 
 A trigger sends your chat a prompt from `Trigger` when its time comes. Use one
@@ -1351,6 +1386,10 @@ keep the url private, and remove the trigger when done.
 
 Use `desktop_drive` for native desktop apps on macOS, Linux, and Windows. Prefer `browser_*` / `browser_drive` for web pages and `sim` for mobile apps.
 
+### External browsers and Accessibility
+
+Use `desktop_drive` on an external browser (Chrome, Arc, Zen, Firefox, Brave, Edge) only when the required session, cookies, or passkey exist solely outside Sikemux's desk browser; CLI OAuth URLs already route to your desk browser via `$BROWSER`. On macOS, `sikemux-desktop` automatically enables browser/Electron Accessibility (`AXEnhancedUserInterface` / `AXManualAccessibility`) so web DOM controls appear in `win.tree()`. Check `desktop.capabilities().permissions.accessibility` first; if false, call `ask` asking the person to grant Accessibility in System Settings before retrying.
+
 ### QuickJS Code Mode SDK (`desktop.*`)
 
 `desktop_drive` runs sandboxed async JS (32 MiB RAM, 45 s default timeout, 200 steps) backed by the on-demand `sikemux-desktop` native helper:
@@ -1382,6 +1421,21 @@ Available methods:
 - **Kill-switch & cancellation:** Physical Escape (macOS Input Monitoring / Windows `WH_KEYBOARD_LL` / X11) or cancelling the tool call immediately aborts in-flight input and releases all held keys/buttons via RAII.
 
 ## shell: The same operations from a shell
+
+### Unified Code Mode (`sikemux_drive`)
+
+Use `sikemux_drive` to compose multi-step read, inspect, and act flows across Sikemux's tools in one turn using sandboxed async JS (32 MiB RAM, 512 KiB stack, 45 s default timeout, 200 steps, `Promise.all` parallel fan-out):
+
+```js
+const [tasks, tabs, ws] = await Promise.all([
+  task.list(),
+  browser.state(),
+  workspace.inspect(),
+]);
+return { openTasks: tasks.cards?.length ?? 0, url: tabs.url, project: ws.project };
+```
+
+Every call inside `sikemux_drive` (`sikemux.call(tool, params)`, `sikemux.plugin(name, args)`, `sikemux.plugins()`, `sikemux.tools()`, and namespaces `browser`, `sim`, `desktop`, `process`, `task`, `memory`, `space`, `agent`, `page`, `vault`, `workspace`, `trigger`, `git`, `ui`, `ask`, `decide`) dispatches through Sikemux's host gate with full Lethal-Trifecta egress taint, Write-Promotion Gate, Vault blind-fill, and connector approval enforcement. The response includes a step-by-step `steps` trace and `durationMs`.
 
 Every tool is also a CLI verb, for use inside a process or script:
 

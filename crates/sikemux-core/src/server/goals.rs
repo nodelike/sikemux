@@ -97,7 +97,13 @@ pub(crate) fn live_page_grace_until(core: &Core, agent_id: &str) -> Option<u64> 
     (epoch_ms() < *until && agents.contains(agent_id)).then_some(*until)
 }
 
-/// The first live browser tab reported on `agent_id`'s desk, if any.
+pub(crate) fn is_attachable_browser_tab(page: &DeskPage) -> bool {
+    !page.artifact
+        && !page.url.is_empty()
+        && page.url != "about:blank"
+        && !sikemux_base::pages::is_internal_page_url(&page.url)
+}
+
 pub(crate) fn first_live_page(core: &Core, agent_id: &str) -> Option<DeskPage> {
     core.goals()
         .desks
@@ -106,7 +112,8 @@ pub(crate) fn first_live_page(core: &Core, agent_id: &str) -> Option<DeskPage> {
         .1
         .get(agent_id)?
         .pages
-        .first()
+        .iter()
+        .find(|page| is_attachable_browser_tab(page))
         .cloned()
 }
 
@@ -116,7 +123,46 @@ pub(crate) fn desk_page_of(core: &Core, agent_id: &str, tab_id: Option<&str>) ->
     let pages = &kept.as_ref()?.1.get(agent_id)?.pages;
     match tab_id {
         Some(id) => pages.iter().find(|page| page.id == id).cloned(),
-        None => pages.first().cloned(),
+        None => pages
+            .iter()
+            .find(|page| is_attachable_browser_tab(page))
+            .cloned(),
+    }
+}
+
+/// What `agent_id`'s desk shows in front, a browser tab or its simulator, as a call shows it.
+/// With `simulator` it is that desk's simulator or nothing.
+pub(crate) fn desk_front_of(
+    core: &Core,
+    agent_id: &str,
+    simulator: bool,
+) -> Option<sikemux_view::calls::CallFront> {
+    use sikemux_view::calls::CallFront;
+    use sikemux_view::goals::SIMULATOR_TAB;
+    let kept = core.goals().desks.locked();
+    let desk = kept.as_ref()?.1.get(agent_id)?;
+    let device = desk.simulator.clone();
+    if simulator {
+        return device.map(|device| CallFront::Simulator {
+            agent_id: agent_id.to_owned(),
+            device,
+            named: true,
+        });
+    }
+    match desk.front.as_deref()? {
+        SIMULATOR_TAB => device.map(|device| CallFront::Simulator {
+            agent_id: agent_id.to_owned(),
+            device,
+            named: false,
+        }),
+        tab_id => (desk.pages.iter())
+            .find(|page| page.id == tab_id && is_attachable_browser_tab(page))
+            .map(|page| CallFront::Tab {
+                agent_id: agent_id.to_owned(),
+                tab_id: page.id.clone(),
+                title: page.title.clone(),
+                url: page.url.clone(),
+            }),
     }
 }
 

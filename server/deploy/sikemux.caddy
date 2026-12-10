@@ -1,8 +1,15 @@
 (sikemux_headers) {
 	header {
-		Strict-Transport-Security "max-age=31536000"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		-Server
+	}
+}
+
+(sikemux_tls) {
+	tls {
+		protocols tls1.3
+		curves x25519mlkem768 x25519 secp256r1 secp384r1
 	}
 }
 
@@ -20,6 +27,7 @@
 
 api.sikemux.com {
 	import sikemux_headers
+	import sikemux_tls
 	header Referrer-Policy "no-referrer"
 	encode zstd gzip
 	# Vault rotations may be ~46 MiB, stashed files, shared pages and mod files 25 MiB, and
@@ -76,6 +84,7 @@ api.sikemux.com {
 
 app.sikemux.com {
 	import sikemux_headers
+	import sikemux_tls
 	# Clerk's script, sign-in, pictures and bot check, the API and its sockets, and the
 	# markdown parser's WebAssembly. A shared chat's key stays in the link's #, so it never
 	# reaches a server; the share's id is cut from the log below.
@@ -166,6 +175,7 @@ app.sikemux.com {
 
 updates.sikemux.com {
 	import sikemux_headers
+	import sikemux_tls
 	header Referrer-Policy "no-referrer"
 	encode zstd gzip
 	handle /manifest {
@@ -218,6 +228,7 @@ updates.sikemux.com {
 # udp/7842 by itself, with a copy of this site's certificate (see relay-certificate).
 relay.sikemux.com {
 	import sikemux_headers
+	import sikemux_tls
 	header Referrer-Policy "no-referrer"
 	# Each device holds one WebSocket at /relay. A reload leaves open ones up to 5 minutes, so
 	# devices reconnect spread out instead of all at once.

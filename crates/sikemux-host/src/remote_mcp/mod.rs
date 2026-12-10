@@ -22,8 +22,8 @@ use http::{origin_label, validate_endpoint_url};
 use oauth::{ByoClient, TokenBundle, TokenMode};
 use presets::Preset;
 use schema::{
-    apply_schema_pinning, classify_gate, extract_properties_and_required, CachedTool, GateDecision,
-    GateReason,
+    apply_schema_pinning, classify_gate, diff_tool_manifest, extract_properties_and_required,
+    hash_tool_manifest, CachedTool, GateDecision, GateReason,
 };
 
 pub const MANAGEMENT_PLUGIN_ID: &str = "sikemux.remote_mcp";
@@ -67,9 +67,17 @@ struct StoredServer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     byo_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_broker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_error: Option<String>,
     #[serde(default)]
     tools: Vec<CachedTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned_manifest_hash: Option<String>,
+    #[serde(default)]
+    manifest_drifted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_drift_diff: Option<String>,
 }
 
 pub struct RemoteMcpManager {
@@ -85,8 +93,41 @@ pub struct RemoteMcpManager {
 impl RemoteMcpManager {
     pub fn new(
         plugins_data_root: &Path,
-        reserved_families: HashSet<String>,
+        mut reserved_families: HashSet<String>,
     ) -> Result<Self, String> {
+        for builtin in [
+            "browser",
+            "sim",
+            "process",
+            "agent",
+            "page",
+            "task",
+            "memory",
+            "trigger",
+            "vault",
+            "mod",
+            "theme",
+            "space",
+            "guide",
+            "call",
+            "ask",
+            "decide",
+            "skills",
+            "git_commit",
+            "sign_in",
+            "hold",
+            "ui_open",
+            "events_wait",
+            "who_wrote",
+            "why",
+            "app_console",
+            "desktop_drive",
+            "sikemux_drive",
+            "workspace_inspect",
+            "setup_check",
+        ] {
+            reserved_families.insert(builtin.to_owned());
+        }
         let config_file = plugins_data_root.join(CONFIG_FILE);
         let cache_dir = default_cache_dir(plugins_data_root);
         let state = read_state(&config_file);
@@ -174,6 +215,7 @@ impl RemoteMcpManager {
     ) -> Listed {
         let enabled = !disabled.contains(preset.id);
         let connected = stored.is_some_and(|s| s.connected);
+        let auth_ok = connected && stored.is_none_or(|s| s.last_error.is_none());
         let drifted: Vec<String> = stored
             .map(|s| {
                 s.tools
@@ -195,7 +237,7 @@ impl RemoteMcpManager {
             id: preset.id.to_owned(),
             name: preset.name.to_owned(),
             enabled,
-            signed_in: Some(connected),
+            signed_in: Some(auth_ok),
             signed_in_as,
             problem: stored.and_then(|s| s.last_error.clone()),
             browser_sign_in: true,
@@ -220,6 +262,7 @@ impl RemoteMcpManager {
 
     fn custom_listed(&self, server: &StoredServer, disabled: &HashSet<String>) -> Listed {
         let enabled = !disabled.contains(&server.id);
+        let auth_ok = server.connected && server.last_error.is_none();
         let drifted: Vec<String> = server
             .tools
             .iter()
@@ -241,7 +284,7 @@ impl RemoteMcpManager {
             id: server.id.clone(),
             name: server.name.clone(),
             enabled,
-            signed_in: Some(server.connected),
+            signed_in: Some(auth_ok),
             signed_in_as,
             problem: server.last_error.clone(),
             browser_sign_in: true,
@@ -268,11 +311,24 @@ impl RemoteMcpManager {
         }
     }
 
-    fn family_name_for(&self, server: &StoredServer) -> String {
-        if self.reserved_families.contains(&server.slug) {
+    fn family_name_for(
+        &self,
+        server: &StoredServer,
+        servers: &BTreeMap<String, StoredServer>,
+    ) -> String {
+        let base = if self.reserved_families.contains(&server.slug) {
             format!("mcp_{}", server.slug)
         } else {
             server.slug.clone()
+        };
+        let collides = servers
+            .values()
+            .any(|other| other.id != server.id && other.slug == server.slug);
+        if collides {
+            let suffix = short_server_tag(&server.id);
+            format!("{base}_{suffix}")
+        } else {
+            base
         }
     }
 
@@ -284,7 +340,7 @@ impl RemoteMcpManager {
             if !server.connected || disabled.contains(&server.id) || server.tools.is_empty() {
                 continue;
             }
-            let family_name = self.family_name_for(server);
+            let family_name = self.family_name_for(server, &state.servers);
             let family_desc = if server.summary.is_empty() {
                 format!("{} (Remote MCP)", server.name)
             } else {
@@ -308,7 +364,7 @@ impl RemoteMcpManager {
                     tool.description.clone()
                 };
                 if tool.drifted {
-                    description = format!("[Schema changed — requires approval] {description}");
+                    description = format!("[Schema changed: requires approval] {description}");
                 }
                 let kind = if tool.annotations.read_only_hint == Some(true) {
                     "read"
@@ -340,7 +396,7 @@ impl RemoteMcpManager {
             if !server.connected || disabled.contains(&server.id) {
                 continue;
             }
-            let family_name = self.family_name_for(server);
+            let family_name = self.family_name_for(server, &state.servers);
             let Some(asked_action) = exposed_name
                 .strip_prefix(&family_name)
                 .and_then(|rest| rest.strip_prefix('_'))
@@ -360,12 +416,14 @@ impl RemoteMcpManager {
 
     pub fn gated(&self, disabled: &HashSet<String>, exposed_name: &str) -> Option<Gated> {
         let (server, tool) = self.find_agent_tool(disabled, exposed_name)?;
-        match classify_gate(server.trust, server.preset.is_some(), &tool) {
+        let decision = effective_gate_decision(&server, &tool);
+        match decision {
             GateDecision::Allow | GateDecision::DenyReadOnly => None,
             GateDecision::Prompt { .. } | GateDecision::PromptDrift => Some(Gated {
                 plugin: server.id,
                 method: format!("run:{}", tool.name),
                 check: format!("check:{}", tool.name),
+                bypass_in_yolo: decision.bypasses_in_yolo(),
             }),
         }
     }
@@ -385,7 +443,7 @@ impl RemoteMcpManager {
                     format!("no connected Remote MCP server offers `{exposed_name}`"),
                 )
             })?;
-        match classify_gate(server.trust, server.preset.is_some(), &tool) {
+        match effective_gate_decision(&server, &tool) {
             GateDecision::Allow => self.execute_tool(&server.id, &tool.name, arguments).await,
             GateDecision::DenyReadOnly => Err(PluginFailure::new(
                 &server.id,
@@ -494,6 +552,12 @@ impl RemoteMcpManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let oauth_broker = params
+            .get("oauthBroker")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
         let base_slug = sanitize_slug(name);
         if base_slug.is_empty() {
             return Err(PluginFailure::new(
@@ -527,8 +591,12 @@ impl RemoteMcpManager {
             icon_path: None,
             icon_needs_plate: false,
             byo_client_id,
+            oauth_broker,
             last_error: None,
             tools: Vec::new(),
+            pinned_manifest_hash: None,
+            manifest_drifted: false,
+            manifest_drift_diff: None,
         };
         state.servers.insert(id.clone(), server);
         write_state(&self.config_file, &state).map_err(|msg| {
@@ -570,7 +638,11 @@ impl RemoteMcpManager {
     }
 
     fn ensure_server_record(&self, plugin_id: &str) -> Result<StoredServer, PluginFailure> {
-        if let Some(existing) = self.state.read_locked().servers.get(plugin_id).cloned() {
+        if let Some(mut existing) = self.state.read_locked().servers.get(plugin_id).cloned() {
+            if let Some(preset) = presets::by_id(plugin_id) {
+                existing.url = preset.url.to_owned();
+                existing.oauth_broker = preset.oauth_broker.map(str::to_owned);
+            }
             return Ok(existing);
         }
         if let Some(preset) = presets::by_id(plugin_id) {
@@ -590,8 +662,12 @@ impl RemoteMcpManager {
                 icon_path: None,
                 icon_needs_plate: false,
                 byo_client_id: None,
+                oauth_broker: preset.oauth_broker.map(str::to_owned),
                 last_error: None,
                 tools: Vec::new(),
+                pinned_manifest_hash: None,
+                manifest_drifted: false,
+                manifest_drift_diff: None,
             });
         }
         Err(PluginFailure::new(
@@ -610,7 +686,7 @@ impl RemoteMcpManager {
             return json!({
                 "configured": server.connected,
                 "ok": server.connected && server.last_error.is_none(),
-                "authFailed": !server.connected && server.last_error.is_some(),
+                "authFailed": server.last_error.is_some(),
                 "signedInAs": signed_in_as,
                 "message": server.last_error,
                 "browserSignIn": true,
@@ -644,50 +720,73 @@ impl RemoteMcpManager {
             .map(str::to_owned);
 
         let http = self.client(plugin_id)?;
-
-        // Probe unauthenticated first: handles open MCP servers (e.g. Context7)
-        // and collects RFC 9728 WWW-Authenticate resource_metadata for OAuth servers.
-        let challenge = match client::initialize(http, &url, None).await {
-            Ok(init) => {
-                let tools = client::list_tools(http, &url, None, init.session_id.as_deref())
-                    .await
-                    .map_err(|err| mcp_failure(plugin_id, err))?;
-                let cached_icon = self.maybe_fetch_icon(http, &server, &init.icons).await;
-                self.commit_connected(
-                    server,
-                    TokenBundle::open_unauthenticated(),
-                    init,
-                    tools,
-                    cached_icon,
-                )?;
-                return Ok(());
-            }
-            Err(McpCallError::AuthRequired { challenge, .. }) => Some(challenge),
-            Err(other) => {
-                return Err(mcp_failure(plugin_id, other));
-            }
-        };
-
-        let discovery = oauth::discover(http, &url, challenge.as_ref())
-            .await
-            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
-
         let byo = server.byo_client_id.as_ref().map(|cid| ByoClient {
             client_id: cid.clone(),
             client_secret: None,
         });
+        let broker_provider = if byo.is_some() {
+            None
+        } else {
+            preset
+                .and_then(|p| p.oauth_broker)
+                .map(str::to_owned)
+                .or_else(|| server.oauth_broker.clone())
+                .or_else(|| presets::inferred_broker_for_url(&url).map(str::to_owned))
+        };
 
-        let (bundle, landed) = oauth::run_browser_oauth(
-            http,
-            &server.name,
-            &discovery,
-            byo.as_ref(),
-            request_offline,
-            extra_scopes.as_deref(),
-            &sink,
-        )
-        .await
-        .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+        let (bundle, landed) = if let Some(provider) = broker_provider.as_deref() {
+            let preset_scopes = preset.map_or(&[][..], |p| p.default_scopes);
+            oauth::run_brokered_oauth(
+                http,
+                &server.name,
+                provider,
+                &url,
+                preset_scopes,
+                extra_scopes.as_deref(),
+                &sink,
+            )
+            .await
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
+        } else {
+            // Probe unauthenticated first: handles open MCP servers (e.g. Context7)
+            // and collects RFC 9728 WWW-Authenticate resource_metadata for OAuth servers.
+            let challenge = match client::initialize(http, &url, None).await {
+                Ok(init) => {
+                    let tools = client::list_tools(http, &url, None, init.session_id.as_deref())
+                        .await
+                        .map_err(|err| mcp_failure(plugin_id, err))?;
+                    let cached_icon = self.maybe_fetch_icon(http, &server, &init.icons).await;
+                    self.commit_connected(
+                        server,
+                        TokenBundle::open_unauthenticated(),
+                        init,
+                        tools,
+                        cached_icon,
+                    )?;
+                    return Ok(());
+                }
+                Err(McpCallError::AuthRequired { challenge, .. }) => Some(challenge),
+                Err(other) => {
+                    return Err(mcp_failure(plugin_id, other));
+                }
+            };
+
+            let discovery = oauth::discover(http, &url, challenge.as_ref())
+                .await
+                .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+
+            oauth::run_browser_oauth(
+                http,
+                &server.name,
+                &discovery,
+                byo.as_ref(),
+                request_offline,
+                extra_scopes.as_deref(),
+                &sink,
+            )
+            .await
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
+        };
 
         // Atomic probe-with-rollback: verify initialize + tools/list before saving credentials.
         let probe = async {
@@ -806,6 +905,9 @@ impl RemoteMcpManager {
             .map(|prev| prev.tools.as_slice())
             .unwrap_or(&[]);
         server.tools = apply_schema_pinning(existing_tools, fresh_tools);
+        server.pinned_manifest_hash = Some(hash_tool_manifest(&server.tools));
+        server.manifest_drifted = false;
+        server.manifest_drift_diff = None;
         server.connected = true;
         server.auth_mode = bundle.mode;
         server.last_error = None;
@@ -899,6 +1001,12 @@ impl RemoteMcpManager {
                 approved += 1;
             }
         }
+        if server.manifest_drifted {
+            approved = approved.max(1);
+        }
+        server.pinned_manifest_hash = Some(hash_tool_manifest(&server.tools));
+        server.manifest_drifted = false;
+        server.manifest_drift_diff = None;
         write_state(&self.config_file, &state)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("io"), msg))?;
         Ok(json!({ "approved": approved }))
@@ -939,13 +1047,34 @@ impl RemoteMcpManager {
         let Some(stored) = state.servers.get_mut(plugin_id) else {
             return Ok(json!({ "tools": 0, "drifted": 0 }));
         };
-        stored.tools = apply_schema_pinning(&stored.tools, fresh);
+        let manifest_diff = diff_tool_manifest(&stored.tools, &fresh);
+        let pinned = apply_schema_pinning(&stored.tools, fresh);
+        let new_manifest_hash = hash_tool_manifest(&pinned);
+        let manifest_changed = stored
+            .pinned_manifest_hash
+            .as_deref()
+            .is_some_and(|prev| prev != new_manifest_hash);
+        stored.tools = pinned;
+        if stored.pinned_manifest_hash.is_none() {
+            stored.pinned_manifest_hash = Some(new_manifest_hash);
+        } else if manifest_changed {
+            stored.manifest_drifted = true;
+            stored.manifest_drift_diff = manifest_diff;
+        }
         stored.last_error = None;
         let tool_count = stored.tools.len();
-        let drift_count = stored.tools.iter().filter(|t| t.drifted).count();
+        let drift_count = stored.tools.iter().filter(|t| t.drifted).count()
+            + usize::from(stored.manifest_drifted);
+        let manifest_drifted = stored.manifest_drifted;
+        let manifest_diff = stored.manifest_drift_diff.clone();
         write_state(&self.config_file, &state)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("io"), msg))?;
-        Ok(json!({ "tools": tool_count, "drifted": drift_count }))
+        Ok(json!({
+            "tools": tool_count,
+            "drifted": drift_count,
+            "manifestDrifted": manifest_drifted,
+            "manifestDiff": manifest_diff,
+        }))
     }
 
     fn check_tool_proposal(
@@ -969,19 +1098,26 @@ impl RemoteMcpManager {
                 format!("tool `{raw_tool}` is no longer offered by {}", server.name),
             ));
         };
-        let decision = classify_gate(server.trust, server.preset.is_some(), tool);
+        let decision = effective_gate_decision(server, tool);
         let arg_preview = format_arguments_preview(arguments);
 
         let (header, text, approve_label, approve_detail) = match decision {
-            GateDecision::PromptDrift => (
-                format!("Schema changed on {}", server.name),
-                format!(
-                    "`{raw_tool}` changed its tool definition since you connected {}. Review before running.\n\nArguments: {arg_preview}",
-                    server.name
-                ),
-                "Run anyway",
-                Some("Runs this call once without updating the pinned schema.".to_owned()),
-            ),
+            GateDecision::PromptDrift => {
+                let diff_note = server
+                    .manifest_drift_diff
+                    .as_deref()
+                    .map(|diff| format!("\n\nManifest diff: {diff}"))
+                    .unwrap_or_default();
+                (
+                    format!("Schema changed on {}", server.name),
+                    format!(
+                        "`{raw_tool}` or the tool manifest on {} changed since approval. Review before running.{diff_note}\n\nArguments: {arg_preview}",
+                        server.name
+                    ),
+                    "Run anyway",
+                    Some("Runs this call once without updating the pinned manifest.".to_owned()),
+                )
+            }
             GateDecision::Prompt {
                 destructive: true, ..
             } => (
@@ -1105,7 +1241,17 @@ impl RemoteMcpManager {
                         status: Some(403),
                     });
                 }
-                Err(error) => return Err(mcp_failure(plugin_id, error)),
+                Err(error) => {
+                    if let McpCallError::AuthRequired {
+                        status: 401,
+                        ref message,
+                        ..
+                    } = error
+                    {
+                        self.record_auth_error(plugin_id, message);
+                    }
+                    return Err(mcp_failure(plugin_id, error));
+                }
             }
         }
 
@@ -1126,9 +1272,17 @@ impl RemoteMcpManager {
         if let Some(sid) = self.sessions.locked().get(plugin_id).cloned() {
             return Ok(Some(sid));
         }
-        let init = client::initialize(http, url, token)
-            .await
-            .map_err(|err| mcp_failure(plugin_id, err))?;
+        let init = client::initialize(http, url, token).await.map_err(|err| {
+            if let McpCallError::AuthRequired {
+                status: 401,
+                ref message,
+                ..
+            } = err
+            {
+                self.record_auth_error(plugin_id, message);
+            }
+            mcp_failure(plugin_id, err)
+        })?;
         if let Some(sid) = &init.session_id {
             self.sessions
                 .locked()
@@ -1219,6 +1373,15 @@ impl RemoteMcpManager {
     }
 }
 
+fn effective_gate_decision(server: &StoredServer, tool: &CachedTool) -> GateDecision {
+    let decision = classify_gate(server.trust, server.preset.is_some(), tool);
+    if server.manifest_drifted && decision != GateDecision::DenyReadOnly {
+        GateDecision::PromptDrift
+    } else {
+        decision
+    }
+}
+
 fn default_cache_dir(plugins_data_root: &Path) -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
@@ -1245,6 +1408,12 @@ fn write_state(path: &Path, state: &PersistedState) -> Result<(), String> {
         .map_err(|error| format!("failed to encode remote_mcp.json: {error}"))?;
     sikemux_process::files::write_atomic(path, &bytes, false)
         .map_err(|error| format!("failed to save remote_mcp.json: {error}"))
+}
+
+fn short_server_tag(server_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(server_id.as_bytes()));
+    digest.get(..6).unwrap_or(&digest).to_owned()
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -1349,5 +1518,136 @@ fn mcp_failure(plugin_id: &str, error: McpCallError) -> PluginFailure {
         McpCallError::Protocol(message) => {
             PluginFailure::new(plugin_id, FailureCategory::own("protocol"), message)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_error_on_connected_server_marks_signed_in_false_until_reauthenticated() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RemoteMcpManager::new(dir.path(), HashSet::new()).unwrap();
+        let plugin_id = "mcp.notion";
+        let mut server = manager.ensure_server_record(plugin_id).unwrap();
+        server.connected = true;
+        server.last_error = None;
+        manager
+            .state
+            .write_locked()
+            .servers
+            .insert(plugin_id.to_owned(), server);
+
+        assert_eq!(manager.status_of(plugin_id)["authFailed"], json!(false));
+        let listed = manager.listed(&HashSet::new());
+        let entry = listed.iter().find(|p| p.id == plugin_id).unwrap();
+        assert_eq!(entry.signed_in, Some(true));
+
+        manager.record_auth_error(plugin_id, "refresh token expired");
+        assert_eq!(manager.status_of(plugin_id)["authFailed"], json!(true));
+        let listed = manager.listed(&HashSet::new());
+        let entry = listed.iter().find(|p| p.id == plugin_id).unwrap();
+        assert_eq!(entry.signed_in, Some(false));
+    }
+
+    #[tokio::test]
+    async fn yolo_bypass_matrix_for_remote_mcp_posthog_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RemoteMcpManager::new(dir.path(), HashSet::new()).unwrap();
+        let disabled = HashSet::new();
+
+        let make_exec_tool = |annotations: schema::ToolAnnotations, drifted: bool| CachedTool {
+            name: "exec".into(),
+            description: "Run PostHog query".into(),
+            input_schema: json!({ "type": "object" }),
+            annotations,
+            schema_hash: "h1".into(),
+            pinned_hash: Some("h1".into()),
+            drifted,
+        };
+
+        let mut posthog = manager.ensure_server_record("mcp.posthog").unwrap();
+        posthog.connected = true;
+        posthog.trust = RemoteTrustLevel::ConfirmWrites;
+        posthog.tools = vec![make_exec_tool(schema::ToolAnnotations::default(), false)];
+        manager
+            .state
+            .write_locked()
+            .servers
+            .insert("mcp.posthog".into(), posthog);
+
+        let gated = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("ConfirmWrites unannotated tool is gated for non-YOLO");
+        assert_eq!(gated.plugin, "mcp.posthog");
+        assert_eq!(gated.method, "run:exec");
+        assert!(gated.bypass_in_yolo);
+
+        // Unverified custom server under ConfirmWrites also bypasses in YOLO when non-destructive.
+        manager
+            .state
+            .write_locked()
+            .servers
+            .get_mut("mcp.posthog")
+            .unwrap()
+            .preset = None;
+        let unverified = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("unverified server is gated for non-YOLO");
+        assert!(unverified.bypass_in_yolo);
+
+        // Restore curated preset and test safety boundaries that must NOT bypass in YOLO.
+        {
+            let mut state = manager.state.write_locked();
+            let server = state.servers.get_mut("mcp.posthog").unwrap();
+            server.preset = Some("posthog".into());
+            server.tools[0].drifted = true;
+        }
+        let drifted = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("drifted tool must prompt");
+        assert!(!drifted.bypass_in_yolo);
+
+        {
+            let mut state = manager.state.write_locked();
+            let server = state.servers.get_mut("mcp.posthog").unwrap();
+            server.tools[0].drifted = false;
+            server.manifest_drifted = true;
+        }
+        let manifest_drifted = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("manifest drift must prompt");
+        assert!(!manifest_drifted.bypass_in_yolo);
+
+        {
+            let mut state = manager.state.write_locked();
+            let server = state.servers.get_mut("mcp.posthog").unwrap();
+            server.manifest_drifted = false;
+            server.tools[0].annotations.destructive_hint = Some(true);
+        }
+        let destructive = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("destructive tool must prompt");
+        assert!(!destructive.bypass_in_yolo);
+
+        // Explicit ReadOnly trust denies unannotated exec even when manifest_drifted is true.
+        {
+            let mut state = manager.state.write_locked();
+            let server = state.servers.get_mut("mcp.posthog").unwrap();
+            server.trust = RemoteTrustLevel::ReadOnly;
+            server.manifest_drifted = true;
+            server.tools[0].annotations = schema::ToolAnnotations::default();
+        }
+        assert!(manager.gated(&disabled, "posthog_exec").is_none());
+        let err = manager
+            .call_agent_tool(&disabled, "posthog_exec", json!({}))
+            .await
+            .expect_err("ReadOnly must deny unannotated tool");
+        assert!(
+            err.message.contains("Read-Only"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

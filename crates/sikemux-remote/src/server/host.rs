@@ -86,6 +86,7 @@ pub const PLATFORM: Platform = os::PLATFORM;
 pub fn minimum_version(versions: &MinimumVersions) -> &ChannelVersions {
     match PLATFORM {
         Platform::Linux => &versions.linux,
+        Platform::Windows => &versions.windows,
         _ => &versions.macos,
     }
 }
@@ -219,7 +220,7 @@ mod os {
 mod os {
     use super::{non_empty, Platform};
 
-    pub const PLATFORM: Platform = Platform::Unknown;
+    pub const PLATFORM: Platform = Platform::Windows;
 
     pub fn name() -> Option<String> {
         non_empty(&std::env::var("COMPUTERNAME").ok()?)

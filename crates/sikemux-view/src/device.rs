@@ -50,6 +50,8 @@ pub struct DeviceView {
     /// Whether this host is a laptop or a server/workstation.
     #[serde(default)]
     pub host_kind: HostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<crate::attention::AttentionSnapshot>,
 }
 
 /// A local project chief that accepts stashes or shares, folded by the core so clients do not
@@ -171,6 +173,9 @@ pub struct AccountInfo {
     /// The orgs the account holds a seat in, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orgs: Vec<AccountOrg>,
+    /// The id of the most recent seat fold this host heard complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fold_id: Option<String>,
 }
 
 /// An org the account is in, and its own role there.
@@ -189,6 +194,8 @@ pub struct AccountOrg {
     /// This host keeps what it holds of the org and shows nothing of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
 }
 
 /// What a member may do in an org. owner: everything, billing and deleting the org included.

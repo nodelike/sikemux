@@ -3,7 +3,9 @@
 The root `AGENTS.md` applies here too.
 
 - The iPhone app is native SwiftUI in `mobile/ios`. `project.yml` is its XcodeGen spec
-  (`xcodegen generate`; the `.xcodeproj` is build output), and
+  (`xcodegen generate`; the `.xcodeproj` is build output), and pass
+  `-derivedDataPath build/derived` to `xcodebuild` so DerivedData stays inside the checkout's
+  ignored `build/` folder rather than global `~/Library/Developer/Xcode/DerivedData`.
   `mobile/ios/scripts/build-core.sh` builds `crates/sikemux-mobile` into
   `build/SikemuxCore.xcframework` with its Swift bindings, made by the crate's own
   `uniffi-bindgen` bin behind its `bindgen` feature, which the phone never links. Run it
@@ -27,8 +29,11 @@ The root `AGENTS.md` applies here too.
   root `pnpm check` and `Mobile CI`.
 - Phone builds need rustup's Rust first on `PATH` as well; Homebrew's has no phone
   targets.
-- Teammates do not boot simulators. The lead runs the app on one simulator after merging
-  their work, always through `sim attach`, never `simctl boot` or Xcode.
+- Any iOS UI change (including daily phone ports) must build and visually inspect rendered
+  iOS Simulator screenshots before landing — never verify Android-only or compile-only.
+  Always drive simulators through `sim attach`, never `simctl boot`, `Simulator.app`, or Xcode;
+  when multiple teammates work in parallel, one owns the simulator session (or the lead runs
+  the check after merging) so simulators are never booted concurrently.
 - The bindings UniFFI generates are build output; do not commit or hand-edit them.
 - A new phone screen is mocked up in `mobile/design/screens.src.html` before it is built; run
   `node mobile/design/build.mjs --serve` to view it. Once a screen is built, its showcase

@@ -72,6 +72,9 @@ pub struct AccountEvent {
     /// The stash item the event is about. On stash events but stash.seen, which is about the whole stash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stash_id: Option<StashItemId>,
+    /// The fold that finished, on orgs.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fold_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -574,6 +577,9 @@ pub struct FoldPreview {
     pub done_title: String,
     /// What the confirmation screen says once the fold is done.
     pub done_words: String,
+    /// True when the fold was started from the Sikemux app rather than the web app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_app: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -889,6 +895,15 @@ pub struct LivePing {}
 #[serde(rename_all = "camelCase")]
 pub struct LivePong {}
 
+/// Hosts only: an org teammate's live host presence changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LivePresence {
+    pub org: OrgId,
+    pub member: OrgMemberId,
+    pub online: bool,
+}
+
 /// Hosts only: deliver a notification to one of the account's phones. The blob is sealed on the host with a key only that phone has, and the server passes it on unread. The server answers with pushed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -980,6 +995,8 @@ pub enum LiveServerMessage {
     Bye(LiveBye),
     #[serde(rename = "pushed")]
     Pushed(LivePushed),
+    #[serde(rename = "presence")]
+    Presence(LivePresence),
     /// A message added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -1026,6 +1043,73 @@ pub type MemberName = String;
 pub struct Money {
     pub amount: i64,
     pub currency: Currency,
+}
+
+/// Public OAuth client details the desktop needs to open a brokered provider's sign-in page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerConfig {
+    pub provider: String,
+    pub display_name: String,
+    pub client_id: String,
+    pub authorization_endpoint: String,
+    pub redirect_uri: String,
+    pub default_scopes: Vec<String>,
+    pub extra_auth_params: Vec<OauthParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    pub iss_parameter_supported: bool,
+    pub send_resource: bool,
+}
+
+/// The authorization code and PKCE verifier the desktop sends to trade for tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerExchangeRequest {
+    pub code: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+}
+
+/// A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerRefreshRequest {
+    pub refresh_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+}
+
+/// A token the desktop asks the broker to revoke at the upstream provider on sign-out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerRevokeRequest {
+    pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_type_hint: Option<String>,
+}
+
+/// Tokens returned straight from the upstream provider to the desktop; the broker never stores them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerTokens {
+    pub access_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// An extra query parameter a provider requires on its authorization URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthParam {
+    pub key: String,
+    pub value: String,
 }
 
 /// An org you are in.
@@ -1095,6 +1179,16 @@ pub enum OrgAuditAction {
     DomainOursChanged,
     #[serde(rename = "domain_removed")]
     DomainRemoved,
+    #[serde(rename = "repo_rule_added")]
+    RepoRuleAdded,
+    #[serde(rename = "repo_rule_removed")]
+    RepoRuleRemoved,
+    #[serde(rename = "repo_request_created")]
+    RepoRequestCreated,
+    #[serde(rename = "repo_request_approved")]
+    RepoRequestApproved,
+    #[serde(rename = "repo_request_denied")]
+    RepoRequestDenied,
     #[serde(rename = "policy_changed")]
     PolicyChanged,
     #[serde(rename = "seat_moved")]
@@ -1150,6 +1244,9 @@ pub struct OrgAuditEntry {
     pub previous_name: Option<OrgTeamName>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<OrgDomainName>,
+    /// The normalized Git org prefix or repository slug added to or removed from the org's allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joining: Option<OrgDomainJoining>,
     /// Whether a domain's addresses are the org's own, as an owner set it.
@@ -1209,6 +1306,9 @@ pub type OrgDailyQuestions = i64;
 pub struct OrgDomain {
     pub id: OrgDomainId,
     pub domain: OrgDomainName,
+    /// The normalized Git org prefix or repository slug added to or removed from the org's allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_rule: Option<String>,
     pub joining: OrgDomainJoining,
     pub record: OrgDomainRecord,
     /// When the record was found; null until then, and nobody joins by the domain before it.
@@ -1222,6 +1322,9 @@ pub struct OrgDomain {
 #[serde(rename_all = "camelCase")]
 pub struct OrgDomainAdd {
     pub domain: OrgDomainName,
+    /// The normalized Git org prefix or repository slug added to or removed from the org's allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_rule: Option<String>,
     pub joining: OrgDomainJoining,
 }
 
@@ -1379,6 +1482,9 @@ pub struct OrgMember {
     pub id: OrgMemberId,
     pub role: OrgRole,
     pub name: Option<String>,
+    /// The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat_email: Option<String>,
     pub image_url: Option<String>,
     /// What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them.
     pub avatar_seed: String,
@@ -1413,6 +1519,9 @@ pub struct OrgMembership {
     /// Only true: the host keeps what it holds of the org and shows nothing of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<OrgLogoId>,
 }
 
 /// The orgs the account is in, oldest first. orgs.changed says when to read it again.
@@ -1432,6 +1541,9 @@ pub struct OrgOffer {
     pub org_id: OrgId,
     pub name: OrgName,
     pub domain: OrgDomainName,
+    /// The normalized Git org prefix or repository slug added to or removed from the org's allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_rule: Option<String>,
     pub joining: OrgDomainJoining,
     /// Whether a seat is free for you now; joining is refused while none is.
     pub seat_free: bool,
@@ -1471,6 +1583,96 @@ pub struct OrgPolicy {
 pub struct OrgRename {
     pub name: OrgName,
 }
+
+/// A member's request to add a repository to an org's allowed repositories list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRequest {
+    pub id: OrgRepoRequestId,
+    pub target: OrgRepoRuleTarget,
+    pub status: OrgRepoRequestStatus,
+    /// The name of the member who requested it, or null when unavailable.
+    pub requested_by: Option<String>,
+    /// The name of the owner or admin who decided it, or null while pending.
+    pub decided_by: Option<String>,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+}
+
+/// A repository address submitted by a member for admin approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRequestCreate {
+    pub target: OrgRepoRuleTarget,
+}
+
+/// A repository approval request's id.
+pub type OrgRepoRequestId = String;
+
+/// Pending repository approval requests for an org, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRequestList {
+    pub requests: Vec<OrgRepoRequest>,
+}
+
+/// Whether a member's repository approval request is waiting, approved, or denied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrgRepoRequestStatus {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "approved")]
+    Approved,
+    #[serde(rename = "denied")]
+    Denied,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// An admin-approved Git org prefix or single repository for member auto-discovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRule {
+    pub id: OrgRepoRuleId,
+    pub kind: OrgRepoRuleKind,
+    pub host: String,
+    pub owner: String,
+    pub repo: Option<String>,
+    pub created_at: String,
+}
+
+/// A Git org prefix or repository address to allowlist for member discovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRuleAdd {
+    pub target: OrgRepoRuleTarget,
+}
+
+/// An allowed repository rule's id.
+pub type OrgRepoRuleId = String;
+
+/// Whether an allowlist rule covers an entire Git org prefix or a single repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrgRepoRuleKind {
+    #[serde(rename = "git_org")]
+    GitOrg,
+    #[serde(rename = "repo")]
+    Repo,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The org's allowed Git orgs and repositories, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRuleList {
+    pub rules: Vec<OrgRepoRule>,
+}
+
+/// A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.
+pub type OrgRepoRuleTarget = String;
 
 /// What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1522,6 +1724,12 @@ pub struct OrgShareList {
     pub shares: Vec<SharedProject>,
     /// The account's own registrations with the org.
     pub mine: Vec<SharedProject>,
+    /// Admin-approved Git org prefixes and single repositories for local discovery on this host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_repos: Option<Vec<OrgRepoRule>>,
+    /// Normalized repository addresses this account has requested for approval in this org.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_repo_requests: Option<Vec<String>>,
 }
 
 /// A named list of an org's members. It owns nothing: it stands in wherever a list of people goes.
@@ -1778,6 +1986,8 @@ pub enum Platform {
     Macos,
     #[serde(rename = "linux")]
     Linux,
+    #[serde(rename = "windows")]
+    Windows,
     #[serde(rename = "ios")]
     Ios,
     #[serde(rename = "android")]
@@ -1935,6 +2145,9 @@ pub struct ShareMember {
     pub image_url: Option<String>,
     /// Whether this is the account asking.
     pub you: bool,
+    /// Whether this member currently has a live host connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
 }
 
 /// Moves the account's registration of `project` with the org to `host`, the project's home. Refused when the account no longer shares `project` with the org, so a move never brings back a share the person ended.
@@ -1953,6 +2166,9 @@ pub struct ShareRegistration {
     pub org: OrgId,
     pub project: ProjectKey,
     pub host: DeviceKey,
+    /// The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// The share registry as one host sees it: each of its account's orgs whose Team plan is paid. shares.changed and orgs.changed say when to read it again.
@@ -2412,6 +2628,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "LiveLeave" => through::<LiveDeviceMessage>(json),
         "LivePing" => through::<LiveServerMessage>(json),
         "LivePong" => through::<LiveDeviceMessage>(json),
+        "LivePresence" => through::<LiveServerMessage>(json),
         "LivePush" => through::<LiveDeviceMessage>(json),
         "LivePushed" => through::<LiveServerMessage>(json),
         "LiveReady" => through::<LiveServerMessage>(json),
@@ -2424,6 +2641,12 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "MacSignInState" => through::<MacSignInState>(json),
         "MemberName" => through::<MemberName>(json),
         "Money" => through::<Money>(json),
+        "OauthBrokerConfig" => through::<OauthBrokerConfig>(json),
+        "OauthBrokerExchangeRequest" => through::<OauthBrokerExchangeRequest>(json),
+        "OauthBrokerRefreshRequest" => through::<OauthBrokerRefreshRequest>(json),
+        "OauthBrokerRevokeRequest" => through::<OauthBrokerRevokeRequest>(json),
+        "OauthBrokerTokens" => through::<OauthBrokerTokens>(json),
+        "OauthParam" => through::<OauthParam>(json),
         "Org" => through::<Org>(json),
         "OrgAuditAction" => through::<OrgAuditAction>(json),
         "OrgAuditCursor" => through::<OrgAuditCursor>(json),
@@ -2464,6 +2687,17 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgPlan" => through::<OrgPlan>(json),
         "OrgPolicy" => through::<OrgPolicy>(json),
         "OrgRename" => through::<OrgRename>(json),
+        "OrgRepoRequest" => through::<OrgRepoRequest>(json),
+        "OrgRepoRequestCreate" => through::<OrgRepoRequestCreate>(json),
+        "OrgRepoRequestId" => through::<OrgRepoRequestId>(json),
+        "OrgRepoRequestList" => through::<OrgRepoRequestList>(json),
+        "OrgRepoRequestStatus" => through::<OrgRepoRequestStatus>(json),
+        "OrgRepoRule" => through::<OrgRepoRule>(json),
+        "OrgRepoRuleAdd" => through::<OrgRepoRuleAdd>(json),
+        "OrgRepoRuleId" => through::<OrgRepoRuleId>(json),
+        "OrgRepoRuleKind" => through::<OrgRepoRuleKind>(json),
+        "OrgRepoRuleList" => through::<OrgRepoRuleList>(json),
+        "OrgRepoRuleTarget" => through::<OrgRepoRuleTarget>(json),
         "OrgRole" => through::<OrgRole>(json),
         "OrgRoleChange" => through::<OrgRoleChange>(json),
         "OrgRuleAdding" => through::<OrgRuleAdding>(json),

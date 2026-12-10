@@ -40,6 +40,11 @@ const SHOWN: Record<string, OrgAuditAction> = {
   "org.domain_joining_changed": "domain_joining_changed",
   "org.domain_ours_changed": "domain_ours_changed",
   "org.domain_removed": "domain_removed",
+  "org.repo_rule_added": "repo_rule_added",
+  "org.repo_rule_removed": "repo_rule_removed",
+  "org.repo_request_created": "repo_request_created",
+  "org.repo_request_approved": "repo_request_approved",
+  "org.repo_request_denied": "repo_request_denied",
   "org.policy_changed": "policy_changed",
   "org.seat_moved": "seat_moved",
   "org_vault.created": "vault_created",
@@ -106,6 +111,7 @@ function entryBody(
     name: text(detail.name),
     previousName: text(detail.previousName),
     domain: text(detail.domain),
+    repoRule: text(detail.repoRule),
     entryKind: row.action.startsWith("org_vault.entry_")
       ? text(detail.kind)
       : undefined,

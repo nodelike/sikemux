@@ -335,6 +335,8 @@ pub struct PhoneNotify {
     key: String,
     prefs: NotifyPrefs,
     since: u64,
+    #[serde(default)]
+    live_activity: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

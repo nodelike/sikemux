@@ -78,6 +78,7 @@ mod spend;
 mod task_rows;
 pub mod tickets;
 mod tidy;
+pub mod verifier;
 mod views;
 
 pub use handlers::*;
@@ -87,9 +88,8 @@ pub use mutations::{
 };
 pub use views::{
     agent_card, asked_for_name, attach_recording, card_line, cards_done_since, goal_of,
-    goals_to_name, scoreboard_facts, ticket_of_agent, titles, told_to_teammate, unnamed_goals,
-    wants_name, Adding, AddingExt, BoardTicketParamsExt, CardScoreboard, Changes, Dropping,
-    GoalRef, Summary,
+    goals_to_name, ticket_of_agent, titles, told_to_teammate, unnamed_goals, wants_name, Adding,
+    AddingExt, BoardTicketParamsExt, Changes, Dropping, GoalRef, Summary,
 };
 
 use mutations::*;
@@ -218,10 +218,18 @@ pub struct Board {
     /// When its drift audits run and those that ran.
     #[serde(default, skip_serializing_if = "audit::Audits::is_none")]
     audits: audit::Audits,
+    #[serde(default, skip_serializing_if = "verifier::ProjectReceipts::is_empty")]
+    pub(super) receipts: verifier::ProjectReceipts,
     /// Its cards are already part of the record its project's hosts share, so it never sends
     /// them to another home to fold in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shared: bool,
+    /// Relative paths of child repositories opted into sharing for a polyrepo folder; none means all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_children: Option<Vec<String>>,
+    /// True when the person explicitly paused sharing on this board while keeping its org and child selection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_paused: bool,
     /// It is a copy of what another host, the project's home, sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     mirrored: bool,
@@ -268,7 +276,10 @@ impl Board {
             settings,
             decided,
             audits,
+            receipts,
             shared,
+            shared_children,
+            share_paused,
             mirrored,
             ci_failing: _,
             places: _,
@@ -281,7 +292,10 @@ impl Board {
             settings: settings.clone(),
             decided: decided.clone(),
             audits: audits.clone(),
+            receipts: receipts.clone(),
             shared: *shared,
+            shared_children: shared_children.clone(),
+            share_paused: *share_paused,
             mirrored: *mirrored,
             ..Self::default()
         }

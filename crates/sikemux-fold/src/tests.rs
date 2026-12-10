@@ -1735,6 +1735,7 @@ mod reducer {
                 account: Some("personal".into()),
                 resumes_at: None,
                 carry_on_with: None,
+                verify_at: None,
             })
         );
         chat.status("starting");
@@ -1944,6 +1945,7 @@ mod acp_events {
                 account: Some("Work".into()),
                 resumes_at: None,
                 carry_on_with: None,
+                verify_at: None,
             })
         );
     }
@@ -2918,6 +2920,119 @@ mod transcript {
             })
             .collect();
         assert_eq!(kinds, ["tool", "thought", "tool"]);
+    }
+
+    /// @Iceburg on Antigravity (Gemini 4 Neon, 10 Dec) stayed in one open turn while
+    /// background commands ran: emitting "\n\n-" before Trigger 7503 steered it, "-" before
+    /// Trigger 7505 steered it, then "-\n" between tools and live "\n\n-\n" before Thinking.
+    #[test]
+    fn steered_and_live_antigravity_lone_dashes_leave_no_empty_bullets() {
+        let said = |text: &str| json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } });
+        let thought = |text: &str| json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": text } });
+        let tool = |id: &str, title: &str, status: &str| json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": title, "kind": "execute", "status": status });
+        let trigger = |id: u32, body: &str| {
+            json!({
+                "text": format!(
+                    "<agent-message from=\"Trigger\" agent-id=\"trigger\" cli=\"sikemux\" note=\"Sent by trigger {id}.\">\n{body}\n</agent-message>"
+                ),
+                "paths": []
+            })
+        };
+
+        let mut chat = Chat::new();
+        chat.prompt(json!({ "text": "Run Nanbeige BF16 vs INT4 benchmark", "paths": [] }))
+            .turn_started()
+            .update(tool("call_1", "bench.quantcliff eval", "in_progress"))
+            .update(tool("call_2", "mcp__sikemux-tools__trigger", "completed"))
+            .update(said("\n\n-"));
+        chat.flush();
+
+        // Trigger 7503 steers the still-open turn (no turn_completed event).
+        chat.prompt(trigger(7503, "Check BF16 Stage 1 eval progress (30m)"))
+            .update(tool("call_3", "Run manage_task", "completed"))
+            .update(tool("call_4", "mcp__sikemux-tools__trigger", "completed"))
+            .update(said("-"));
+        chat.flush();
+
+        // Trigger 7505 steers again, followed by thought, mid-turn "-\n", more tools, and live "\n\n-\n".
+        chat.prompt(trigger(7505, "Check BF16 Stage 1 progress (45m)"))
+            .update(tool("call_5", "Run manage_task", "completed"))
+            .update(thought(
+                "Initial suspicion of execution timeouts proved unfounded.",
+            ))
+            .update(tool("call_6", "mcp__sikemux-tools__trigger", "completed"))
+            .update(said("-\n"))
+            .update(tool("call_7", "Run manage_task", "completed"))
+            .update(tool("call_8", "wc -l ckpt", "completed"))
+            .update(said("\n\n-\n"));
+        chat.flush();
+
+        let rows = chat.rows();
+        let assistant_rows: Vec<&ChatMessage> = rows
+            .iter()
+            .filter(|row| row.role == ChatRole::Assistant)
+            .collect();
+        assert_eq!(assistant_rows.len(), 3, "three assistant runs: {rows:?}");
+
+        // Steered turns 1 and 2 dropped their lone dashes and stayed folded cleanly.
+        for (ix, row) in assistant_rows[..2].iter().enumerate() {
+            let texts: Vec<&str> = row
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    ChatPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.is_empty(),
+                "turn {} must drop trailing lone dash on steer: {texts:?}",
+                ix + 1
+            );
+            assert!(
+                row.fold.is_some(),
+                "turn {} should fold cleanly without a ghost reply: {row:?}",
+                ix + 1
+            );
+        }
+
+        // Turn 3 dropped mid-turn "-\n", and its live trailing "\n\n-\n" parses to zero blocks.
+        let live_texts: Vec<(&str, Option<&Value>)> = assistant_rows[2]
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ChatPart::Text { text, md, .. } => {
+                    Some((text.as_str(), md.as_ref().map(|m| &m.blocks)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(live_texts.len(), 1, "mid-turn dash dropped: {live_texts:?}");
+        assert_eq!(live_texts[0].0, "\n\n-\n");
+        assert_eq!(
+            live_texts[0].1,
+            Some(&json!([])),
+            "live trailing lone dash must parse to zero markdown blocks"
+        );
+
+        // Ending on an error also drops the trailing lone dash.
+        chat.error(json!({ "message": "interrupted" }));
+        chat.flush();
+        let ended_rows = chat.rows();
+        let ended_texts: Vec<&str> = ended_rows
+            .last()
+            .unwrap()
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ChatPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ended_texts.is_empty(),
+            "turn-ending error must drop lone dash: {ended_texts:?}"
+        );
     }
 }
 
@@ -4362,4 +4477,427 @@ fn agent_tools_resolve_pills_across_aliases_gateway_calls_and_settled_outputs() 
 
     assert_eq!(by_id("send-out").row.target, "@Toyohiro");
     assert_eq!(by_id("send-out").row.agents, vec!["agent-toyohiro"]);
+}
+
+#[test]
+fn mixed_trigger_and_agent_message_turn_splits_and_folds_the_message() {
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nNightly check\n\nCheck CI status.\n</agent-message>";
+    let sikemux = format!(
+        "<agent-message from=\"Sikemux\" agent-id=\"sikemux\" cli=\"sikemux\" note=\"Sent by Sikemux itself about agents you started, not by the person or another agent.\">\n{CALM_HEADING}\n- @Kei: Landed fix on main.\n</agent-message>"
+    );
+
+    let mut chat = Chat::new();
+    chat.at(1_795_487_900_000)
+        .prompt(json!({ "text": format!("{trigger}\n\n{sikemux}") }))
+        .turn_started()
+        .update(chunk("-", "a1"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 3);
+
+    assert_eq!(rows[0].letters.len(), 1);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[0].letters[0].trigger.is_some());
+    assert!(rows[0].team.is_none());
+    assert_eq!(rows[0].sent_at, Some(1_795_487_900_000));
+
+    assert_eq!(rows[1].letters.len(), 1);
+    assert_eq!(rows[1].letters[0].kind, LetterKind::Message);
+    assert_eq!(rows[1].letters[0].name, "Sikemux");
+    assert_eq!(rows[1].sent_at, Some(1_795_487_900_000));
+    assert_eq!(rows[1].from_event, rows[0].from_event);
+
+    let team_id = rows[1]
+        .team
+        .as_ref()
+        .expect("bundled @Sikemux message opens a team fold")
+        .id
+        .clone();
+    assert_eq!(
+        rows[2].team.as_ref().map(|team| team.id.as_str()),
+        Some(team_id.as_str())
+    );
+    let line = rows[2]
+        .team
+        .as_ref()
+        .and_then(|team| team.line.as_ref())
+        .expect("silent reply carries TeamLine");
+    assert_eq!(line.messages, 1);
+    assert_eq!(
+        line.latest.as_ref().map(|latest| latest.name.as_str()),
+        Some("Sikemux")
+    );
+
+    chat.at(1_795_487_905_000)
+        .prompt(json!({ "text": sikemux }))
+        .turn_started()
+        .update(chunk("All set.", "a2"))
+        .turn_completed(Some("end_turn"))
+        .update(json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "review", "description": "Review changes" }]
+        }));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[0].team.is_none());
+    assert_eq!(
+        rows[3].team.as_ref().map(|team| team.id.as_str()),
+        Some(team_id.as_str())
+    );
+    assert_eq!(
+        rows[3]
+            .team
+            .as_ref()
+            .and_then(|team| team.line.as_ref())
+            .map(|line| line.messages),
+        Some(2)
+    );
+    assert!(rows[4].team.is_none());
+}
+
+#[test]
+fn replayed_mixed_trigger_and_message_chunk_splits_and_stamps_both_rows() {
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nWebhook\n\nInspect payload.\n</agent-message>";
+    let sikemux = format!(
+        "<agent-message from=\"Sikemux\" agent-id=\"sikemux\" cli=\"sikemux\">\n{CALM_HEADING}\n- @Sho: Done.\n</agent-message>"
+    );
+
+    let mut chat = Chat::new();
+    chat.update(json!({
+        "sessionUpdate": "user_message_chunk",
+        "messageId": "replayed-1",
+        "_meta": { "sikemux": { "at": 1_795_487_910_000u64 } },
+        "content": { "type": "text", "text": format!("{trigger}\n\n{sikemux}") }
+    }));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].letters.len(), 1);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[0].team.is_none());
+    assert_eq!(rows[0].sent_at, Some(1_795_487_910_000));
+
+    assert_eq!(rows[1].letters.len(), 1);
+    assert_eq!(rows[1].letters[0].kind, LetterKind::Message);
+    assert_eq!(rows[1].sent_at, Some(1_795_487_910_000));
+    assert_eq!(rows[1].from_event, rows[0].from_event);
+    let line = rows[1]
+        .team
+        .as_ref()
+        .and_then(|team| team.line.as_ref())
+        .expect("replayed @Sikemux message folds");
+    assert_eq!(line.messages, 1);
+}
+
+#[test]
+fn mixed_answer_or_message_turns_keep_answers_and_triggers_visible() {
+    let answer = "<question-answer asker=\"@Chief\" asker-id=\"agent-chief\" question=\"Ship it?\">\nYes, go ahead.\n</question-answer>";
+    let msg = "<agent-message from=\"Sikemux\" agent-id=\"sikemux\" cli=\"sikemux\">\n- @Kei: Done.\n</agent-message>";
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nCron\n\nCheck deploy.\n</agent-message>";
+
+    let mut chat = Chat::new();
+    chat.prompt(json!({
+        "text": format!("{answer}\n\n{msg}"),
+        "paths": ["/tmp/proof.png"]
+    }))
+    .turn_started()
+    .update(chunk("Shipping now.", "a1"))
+    .turn_completed(Some("end_turn"))
+    .prompt(json!({ "text": format!("{msg}\n\n{trigger}") }))
+    .turn_started()
+    .update(chunk("Checked.", "a2"))
+    .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 6);
+
+    assert_eq!(rows[0].letters.len(), 1);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Answer);
+    assert_eq!(rows[0].letters[0].text, "Yes, go ahead.");
+    assert_eq!(rows[0].letters[0].attachments, vec!["/tmp/proof.png"]);
+    assert!(rows[0].team.is_none());
+
+    assert_eq!(rows[1].letters.len(), 1);
+    assert_eq!(rows[1].letters[0].kind, LetterKind::Message);
+    assert!(rows[1].attachments.is_empty());
+    assert!(rows[1].team.is_some());
+
+    assert_eq!(rows[3].letters.len(), 1);
+    assert_eq!(rows[3].letters[0].kind, LetterKind::Message);
+    assert!(rows[3].team.is_some());
+
+    assert_eq!(rows[4].letters.len(), 1);
+    assert_eq!(rows[4].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[4].team.is_none());
+}
+
+#[test]
+fn pure_trigger_pure_message_and_plain_user_turns_keep_single_row_behavior() {
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nMorning\n\nCheck board.\n</agent-message>";
+    let msg = "<agent-message from=\"Otter\" agent-id=\"agent-otter\" cli=\"claude\">\nReady for review.\n</agent-message>";
+
+    let mut chat = Chat::new();
+    chat.prompt(json!({ "text": trigger }))
+        .turn_started()
+        .update(chunk("Checked board.", "a1"))
+        .turn_completed(Some("end_turn"))
+        .prompt(json!({ "text": msg }))
+        .turn_started()
+        .update(chunk("Reviewing.", "a2"))
+        .turn_completed(Some("end_turn"))
+        .prompt(json!({ "text": "Thanks!" }))
+        .turn_started()
+        .update(chunk("Anytime.", "a3"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 6);
+
+    assert_eq!(rows[0].letters.len(), 1);
+    assert_eq!(rows[0].letters[0].kind, LetterKind::Trigger);
+    assert!(rows[0].team.is_none());
+
+    assert_eq!(rows[2].letters.len(), 1);
+    assert_eq!(rows[2].letters[0].kind, LetterKind::Message);
+    assert!(rows[2].team.is_some());
+
+    assert!(rows[4].letters.is_empty());
+    assert!(rows[4].team.is_none());
+}
+
+#[test]
+fn antigravity_update_steps_folds_into_plan_without_tool_row() {
+    let steps_call = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "steps-1",
+        "name": "update_steps",
+        "title": "Run update_steps",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "steps": [
+                { "title": "Inspect ACP adapter", "status": "done" },
+                { "title": "Fix fold formatting", "status": "in_progress" },
+                { "title": "Skip old workaround", "status": "skipped" },
+                { "title": "Run regression checks", "status": "pending" }
+            ]
+        }
+    });
+    let steps_done = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "steps-1",
+        "status": "completed"
+    });
+
+    assert_eq!(
+        plan_in(
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": "main", "update": steps_call }),
+        ),
+        Some(vec![
+            PlanEntry {
+                content: "Inspect ACP adapter".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Completed,
+            },
+            PlanEntry {
+                content: "Fix fold formatting".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::InProgress,
+            },
+            PlanEntry {
+                content: "Skip old workaround".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Completed,
+            },
+            PlanEntry {
+                content: "Run regression checks".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Pending,
+            },
+        ])
+    );
+
+    let mut chat = Chat::running();
+    chat.update(steps_call).update(steps_done).update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "steps-2",
+        "title": "Run update_steps",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": {
+            "steps": [
+                { "title": "Inspect ACP adapter", "status": "done" },
+                { "title": "Fix fold formatting", "status": "done" }
+            ]
+        }
+    }));
+
+    assert!(folded_tools(&mut chat).is_empty());
+    assert_eq!(
+        chat.head().plan,
+        Some(vec![
+            PlanEntry {
+                content: "Inspect ACP adapter".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Completed,
+            },
+            PlanEntry {
+                content: "Fix fold formatting".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Completed,
+            },
+        ])
+    );
+}
+
+#[test]
+fn antigravity_native_acp_tools_and_run_prefix_render_cleanly() {
+    use sikemux_view::chat::{ToolFamily, ToolIntent};
+    let mut chat = Chat::running();
+    chat.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "sched-timer",
+        "name": "schedule",
+        "title": "Run schedule",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "DurationSeconds": 90,
+            "Prompt": "Check Colab G4 provisioning status"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "sched-cron",
+        "title": "Run schedule",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "CronExpression": "*/5 * * * *",
+            "Prompt": "Poll build"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "task-status",
+        "name": "manage_task",
+        "title": "Run manage_task",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": {
+            "Action": "status",
+            "TaskId": "e7806363-b130-48a5-a024-c0cb30fab0d9/task-10"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "task-kill",
+        "name": "manage_task",
+        "title": "Run manage_task",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": {
+            "Action": "kill",
+            "TaskId": "e7806363-b130-48a5-a024-c0cb30fab0d9/task-10"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "sub-list",
+        "name": "manage_subagents",
+        "title": "Run manage_subagents",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": { "Action": "list" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "ask-1",
+        "name": "ask_question",
+        "title": "Run ask_question",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": { "questions": [{ "question": "Ship now?", "options": ["Yes", "No"] }] }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "web-1",
+        "name": "search_web",
+        "title": "\"rust acp\" on Web",
+        "kind": "search",
+        "status": "completed",
+        "rawInput": { "query": "rust acp" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "generic-run",
+        "title": "Run custom_acp_tool",
+        "kind": "other",
+        "status": "completed"
+    }));
+
+    let tools = folded_tools(&mut chat);
+    let by_id = |id: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.tool_call_id == id)
+            .unwrap_or_else(|| panic!("missing tool {id}"))
+    };
+
+    let timer = by_id("sched-timer");
+    assert_eq!(timer.row.verb.as_deref(), Some("wait"));
+    assert_eq!(timer.row.icon.as_deref(), Some("timer"));
+    assert_eq!(timer.row.target, "1m 30s");
+    assert_eq!(
+        timer.row.detail.as_deref(),
+        Some("Check Colab G4 provisioning status")
+    );
+    assert_eq!(timer.row.family, ToolFamily::Waiting);
+    assert_eq!(timer.row.intent, ToolIntent::Wait);
+
+    let cron = by_id("sched-cron");
+    assert_eq!(cron.row.verb.as_deref(), Some("schedule"));
+    assert_eq!(cron.row.icon.as_deref(), Some("timer"));
+    assert_eq!(cron.row.target, "*/5 * * * *");
+    assert_eq!(cron.row.detail.as_deref(), Some("Poll build"));
+
+    let status = by_id("task-status");
+    assert_eq!(status.row.verb.as_deref(), Some("check"));
+    assert_eq!(status.row.target, "task-10");
+    assert_eq!(status.row.family, ToolFamily::Waiting);
+
+    let kill = by_id("task-kill");
+    assert_eq!(kill.row.verb.as_deref(), Some("stop"));
+    assert_eq!(kill.row.target, "task-10");
+    assert_eq!(kill.row.family, ToolFamily::Shell);
+    assert_eq!(kill.row.intent, ToolIntent::Stop);
+
+    let sub_list = by_id("sub-list");
+    assert_eq!(sub_list.row.verb.as_deref(), Some("list"));
+    assert_eq!(sub_list.row.target, "subagents");
+    assert_eq!(sub_list.row.family, ToolFamily::Agents);
+
+    let ask = by_id("ask-1");
+    assert_eq!(ask.row.verb.as_deref(), Some("ask"));
+    assert_eq!(ask.row.target, "a question");
+    assert_eq!(ask.row.family, ToolFamily::Housekeeping);
+
+    let web = by_id("web-1");
+    assert_eq!(web.row.verb.as_deref(), Some("search"));
+    assert_eq!(web.row.target, "rust acp");
+    assert_eq!(web.row.family, ToolFamily::Web);
+
+    let generic = by_id("generic-run");
+    assert_eq!(generic.row.verb.as_deref(), Some("run"));
+    assert_eq!(generic.row.target, "custom_acp_tool");
+    assert_eq!(generic.row.activity.as_deref(), Some("run custom_acp_tool"));
 }

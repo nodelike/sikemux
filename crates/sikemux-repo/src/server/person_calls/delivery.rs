@@ -4,17 +4,14 @@ use std::time::Duration;
 use sikemux_calls::questions::AnswerParams;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, PersonCall, DO_NOT_DOING,
-};
+use sikemux_view::calls::{AnswerCallParams, CallAnswer, CallClient, CallResult, PersonCall};
 
 use super::{
     attached, client_of, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
-    NOT_A_CLIENT, ORG_WAITING,
+    NOT_A_CLIENT, ORG_WAITING, TEAMMATE_TRUST,
 };
 use crate::server::access::Peer;
 use crate::server::desktop_holds::{self, DesktopHolds};
-use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::{Core, CoreResult};
 
@@ -47,16 +44,12 @@ fn answer_of(
     if !picked && words.is_none() {
         return Err("pick an option or answer in your own words".into());
     }
-    if params.option.as_deref() == Some(DO_NOT_DOING) && note.is_none() {
-        return Err("say why you're not doing it".into());
-    }
     let typed = note.clone().or(words.clone());
     let answer = CallAnswer {
         option: params.option.clone(),
         options: Vec::new(),
-        note: note.filter(|_| !call.secret),
-        words: words.filter(|_| !call.secret),
-        none: false,
+        note,
+        words,
         by: client,
         at: epoch_ms(),
         waited_ms: epoch_ms().saturating_sub(call.raised_at),
@@ -73,16 +66,13 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
     let call = call_of(core, &params.id)?;
     let (answer, typed) = answer_of(&call, client, &params)?;
-    if call.secret && !params.paths.is_empty() {
-        return Err("a secret is typed into the call, never attached".into());
-    }
     crate::server::chat::prompt::check_attachments(&params.paths)?;
-    if call.kind == CallKind::Money {
-        core.remote().may_sign(peer)?;
-    }
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
         return Err(core.person_calls().unanswer(core, &call.id, error));
+    }
+    if params.from_push {
+        core.person_calls().note_push_action_tapped();
     }
     core.person_calls().changed(core);
     let core = core.clone();
@@ -134,22 +124,56 @@ pub(super) async fn deliver(
             if ids.is_empty() {
                 return Err(GONE.into());
             }
+            let answered_by = match &answer.by {
+                CallClient::Teammate { name, .. } => Some(name.clone()),
+                _ => None,
+            };
             let mut failed = None;
+            let mut delivered = Vec::new();
             for id in ids {
                 let params = AnswerParams {
-                    id,
+                    id: id.clone(),
                     answer: typed.clone(),
                     paths: paths.clone(),
                     choice: answer.option.as_ref().and_then(index),
+                    answered_by: answered_by.clone(),
                     ..AnswerParams::default()
                 };
-                if let Err(error) = (core.repo_above().questions_answer)(core, params).await {
-                    failed = failed.or(Some(error));
+                match (core.repo_above().questions_answer)(core, params).await {
+                    Ok(()) => delivered.push(id),
+                    Err(error) => failed = failed.or(Some(error)),
                 }
             }
             if let Some(error) = failed {
+                for id in delivered {
+                    core.person_calls()
+                        .leave_source(&call.id, Source::Question(id));
+                }
                 return Err(error.into());
             }
+            core.person_calls().settle(&call.id, CallResult::Heard);
+        }
+        Source::Forwarded {
+            org,
+            host,
+            forward_id,
+            ..
+        } => {
+            let action = sikemux_corekit::peer::ForwardedAskAction::Answer {
+                option: answer.option.clone(),
+                options: answer.options.clone(),
+                note: answer.note.clone(),
+                words: answer.words.clone().or(typed),
+            };
+            (core.repo_above().peer_reply_forwarded_ask)(
+                core,
+                org.clone(),
+                host.clone(),
+                forward_id.clone(),
+                action,
+            )
+            .await
+            .map_err(crate::server::CoreError::from)?;
             core.person_calls().settle(&call.id, CallResult::Heard);
         }
         Source::Raised
@@ -163,6 +187,12 @@ pub(super) async fn deliver(
         {
             let key = key_of(core, &call.id).unwrap_or_default();
             (core.repo_above().memory_call_answered)(core, call, &key);
+        }
+        Source::Raised
+            if key_of(core, &call.id).is_some_and(|key| key.starts_with(TEAMMATE_TRUST)) =>
+        {
+            let key = key_of(core, &call.id).unwrap_or_default();
+            (core.repo_above().teammate_trust_call_answered)(core, call, &key);
         }
         Source::Raised if key_of(core, &call.id).is_some_and(|key| DesktopHolds::is_key(&key)) => {
             let key = key_of(core, &call.id).unwrap_or_default();
@@ -181,7 +211,13 @@ async fn tell_askers(core: &Arc<Core>, call: &PersonCall, typed: Option<String>)
     let Some(said) = said(call, typed) else {
         return;
     };
-    let text = format!("The person answered \"{}\":\n{said}", call.question);
+    let text = match call.answer.as_ref().map(|answer| &answer.by) {
+        Some(CallClient::Teammate { name, .. }) => format!(
+            "{name} answered (forwarded by you) for \"{}\":\n{said}",
+            call.question
+        ),
+        _ => format!("The person answered \"{}\":\n{said}", call.question),
+    };
     tell(core, call, &text).await;
 }
 
@@ -227,6 +263,9 @@ fn call_any(core: &Core, id: &str) -> Option<PersonCall> {
 /// Tells every agent waiting on the call, waiting for any that has stopped.
 async fn tell(core: &Arc<Core>, call: &PersonCall, text: &str) {
     for asker in std::iter::once(&call.asker).chain(&call.joined) {
+        if asker.agent_id.is_empty() {
+            continue;
+        }
         let to = asker.agent_id.clone();
         let _ = (core.repo_above().messages_for_person_waiting)(core, to, text.to_owned()).await;
     }

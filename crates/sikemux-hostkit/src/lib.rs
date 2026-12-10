@@ -15,5 +15,5 @@ pub mod panic_reports;
 // reqwest is built without a TLS crypto backend of its own, so every HTTP
 // client in the app, the core and their plugins uses the one installed here.
 pub fn install_tls_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

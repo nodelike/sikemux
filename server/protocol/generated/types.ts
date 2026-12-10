@@ -48,6 +48,8 @@ export interface AccountEvent {
   reason?: RevokeReason;
   /** The stash item the event is about. On stash events but stash.seen, which is about the whole stash. */
   stashId?: StashItemId;
+  /** The fold that finished, on orgs.changed. */
+  foldId?: string;
 }
 
 export type AccountEventType =
@@ -421,6 +423,8 @@ export interface FoldPreview {
   doneTitle: string;
   /** What the confirmation screen says once the fold is done. */
   doneWords: string;
+  /** True when the fold was started from the Sikemux app rather than the web app. */
+  fromApp?: boolean;
 }
 
 export interface FoldSecret {
@@ -821,6 +825,14 @@ export interface LivePong {
   type: "pong";
 }
 
+/** Hosts only: an org teammate's live host presence changed. */
+export interface LivePresence {
+  type: "presence";
+  org: OrgId;
+  member: OrgMemberId;
+  online: boolean;
+}
+
 /** Hosts only: deliver a notification to one of the account's phones. The blob is sealed on the host with a key only that phone has, and the server passes it on unread. The server answers with pushed. */
 export interface LivePush {
   type: "push";
@@ -883,7 +895,8 @@ export type LiveServerMessage =
   | LiveRevoked
   | LivePing
   | LiveBye
-  | LivePushed;
+  | LivePushed
+  | LivePresence;
 
 /** What the Mac's browser sign-in handed back to it. The API trades the code at Clerk itself and keeps none of the tokens, so the Mac never holds one. */
 export interface MacSignIn {
@@ -918,6 +931,7 @@ export type MemberName = string;
 export interface MinimumVersions {
   macos: ChannelVersions;
   linux: ChannelVersions;
+  windows: ChannelVersions;
   ios: ChannelVersions;
   android: ChannelVersions;
 }
@@ -1039,6 +1053,54 @@ export interface Network {
   flags?: Flags;
 }
 
+/** Public OAuth client details the desktop needs to open a brokered provider's sign-in page. */
+export interface OauthBrokerConfig {
+  provider: string;
+  displayName: string;
+  clientId: string;
+  authorizationEndpoint: string;
+  redirectUri: string;
+  defaultScopes: string[];
+  extraAuthParams: OauthParam[];
+  issuer?: string;
+  issParameterSupported: boolean;
+  sendResource: boolean;
+}
+
+/** The authorization code and PKCE verifier the desktop sends to trade for tokens. */
+export interface OauthBrokerExchangeRequest {
+  code: string;
+  codeVerifier: string;
+  redirectUri: string;
+  resource?: string;
+}
+
+/** A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server. */
+export interface OauthBrokerRefreshRequest {
+  refreshToken: string;
+  resource?: string;
+}
+
+/** A token the desktop asks the broker to revoke at the upstream provider on sign-out. */
+export interface OauthBrokerRevokeRequest {
+  token: string;
+  tokenTypeHint?: string;
+}
+
+/** Tokens returned straight from the upstream provider to the desktop; the broker never stores them. */
+export interface OauthBrokerTokens {
+  accessToken: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  scope?: string;
+}
+
+/** An extra query parameter a provider requires on its authorization URL. */
+export interface OauthParam {
+  key: string;
+  value: string;
+}
+
 /** An org you are in. */
 export interface Org {
   id: OrgId;
@@ -1078,6 +1140,11 @@ export type OrgAuditAction =
   | "domain_joining_changed"
   | "domain_ours_changed"
   | "domain_removed"
+  | "repo_rule_added"
+  | "repo_rule_removed"
+  | "repo_request_created"
+  | "repo_request_approved"
+  | "repo_request_denied"
   | "policy_changed"
   | "seat_moved"
   | "vault_created"
@@ -1110,6 +1177,11 @@ export const orgAuditActionValues: readonly OrgAuditAction[] = [
   "domain_joining_changed",
   "domain_ours_changed",
   "domain_removed",
+  "repo_rule_added",
+  "repo_rule_removed",
+  "repo_request_created",
+  "repo_request_approved",
+  "repo_request_denied",
   "policy_changed",
   "seat_moved",
   "vault_created",
@@ -1144,6 +1216,8 @@ export interface OrgAuditEntry {
   /** A renamed org or team's old name. */
   previousName?: OrgTeamName;
   domain?: OrgDomainName;
+  /** The normalized Git org prefix or repository slug added to or removed from the org's allowlist. */
+  repoRule?: string;
   joining?: OrgDomainJoining;
   /** Whether a domain's addresses are the org's own, as an owner set it. */
   ours?: boolean;
@@ -1186,6 +1260,8 @@ export type OrgDailyQuestions = number;
 export interface OrgDomain {
   id: OrgDomainId;
   domain: OrgDomainName;
+  /** The normalized Git org prefix or repository slug added to or removed from the org's allowlist. */
+  repoRule?: string;
   joining: OrgDomainJoining;
   record: OrgDomainRecord;
   /** When the record was found; null until then, and nobody joins by the domain before it. */
@@ -1197,6 +1273,8 @@ export interface OrgDomain {
 
 export interface OrgDomainAdd {
   domain: OrgDomainName;
+  /** The normalized Git org prefix or repository slug added to or removed from the org's allowlist. */
+  repoRule?: string;
   joining: OrgDomainJoining;
 }
 
@@ -1311,6 +1389,8 @@ export interface OrgMember {
   id: OrgMemberId;
   role: OrgRole;
   name: string | null;
+  /** The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row. */
+  seatEmail?: string;
   imageUrl: string | null;
   /** What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them. */
   avatarSeed: string;
@@ -1339,6 +1419,8 @@ export interface OrgMembership {
   preview?: boolean;
   /** Only true: the host keeps what it holds of the org and shows nothing of it. */
   hidden?: boolean;
+  /** Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers. */
+  logo?: OrgLogoId;
 }
 
 /** The orgs the account is in, oldest first. orgs.changed says when to read it again. */
@@ -1354,6 +1436,8 @@ export interface OrgOffer {
   orgId: OrgId;
   name: OrgName;
   domain: OrgDomainName;
+  /** The normalized Git org prefix or repository slug added to or removed from the org's allowlist. */
+  repoRule?: string;
   joining: OrgDomainJoining;
   /** Whether a seat is free for you now; joining is refused while none is. */
   seatFree: boolean;
@@ -1379,6 +1463,73 @@ export interface OrgPolicy {
 export interface OrgRename {
   name: OrgName;
 }
+
+/** A member's request to add a repository to an org's allowed repositories list. */
+export interface OrgRepoRequest {
+  id: OrgRepoRequestId;
+  target: OrgRepoRuleTarget;
+  status: OrgRepoRequestStatus;
+  /** The name of the member who requested it, or null when unavailable. */
+  requestedBy: string | null;
+  /** The name of the owner or admin who decided it, or null while pending. */
+  decidedBy: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+/** A repository address submitted by a member for admin approval. */
+export interface OrgRepoRequestCreate {
+  target: OrgRepoRuleTarget;
+}
+
+/** A repository approval request's id. */
+export type OrgRepoRequestId = string;
+
+/** Pending repository approval requests for an org, oldest first. */
+export interface OrgRepoRequestList {
+  requests: OrgRepoRequest[];
+}
+
+/** Whether a member's repository approval request is waiting, approved, or denied. */
+export type OrgRepoRequestStatus = "pending" | "approved" | "denied";
+export const orgRepoRequestStatusValues: readonly OrgRepoRequestStatus[] = [
+  "pending",
+  "approved",
+  "denied",
+];
+
+/** An admin-approved Git org prefix or single repository for member auto-discovery. */
+export interface OrgRepoRule {
+  id: OrgRepoRuleId;
+  kind: OrgRepoRuleKind;
+  host: string;
+  owner: string;
+  repo: string | null;
+  createdAt: string;
+}
+
+/** A Git org prefix or repository address to allowlist for member discovery. */
+export interface OrgRepoRuleAdd {
+  target: OrgRepoRuleTarget;
+}
+
+/** An allowed repository rule's id. */
+export type OrgRepoRuleId = string;
+
+/** Whether an allowlist rule covers an entire Git org prefix or a single repository. */
+export type OrgRepoRuleKind = "git_org" | "repo";
+export const orgRepoRuleKindValues: readonly OrgRepoRuleKind[] = [
+  "git_org",
+  "repo",
+];
+
+/** The org's allowed Git orgs and repositories, oldest first. */
+export interface OrgRepoRuleList {
+  rules: OrgRepoRule[];
+}
+
+/** A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin. */
+export type OrgRepoRuleTarget = string;
 
 /** What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner. */
 export type OrgRole = "owner" | "admin" | "user";
@@ -1409,6 +1560,10 @@ export interface OrgShareList {
   shares: SharedProject[];
   /** The account's own registrations with the org. */
   mine: SharedProject[];
+  /** Admin-approved Git org prefixes and single repositories for local discovery on this host. */
+  allowedRepos?: OrgRepoRule[];
+  /** Normalized repository addresses this account has requested for approval in this org. */
+  pendingRepoRequests?: string[];
 }
 
 /** A named list of an org's members. It owns nothing: it stands in wherever a list of people goes. */
@@ -1544,6 +1699,10 @@ export interface OrgVaultHost {
   member: OrgMemberId;
   /** The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's. */
   computer?: string;
+  /** The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published. */
+  pqKey?: VaultPqKey;
+  /** The host's Ed25519 signature binding pqKey to hostKey. */
+  pqKeySignature?: VaultPqKeySignature;
 }
 
 /** The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64. */
@@ -1805,10 +1964,12 @@ export const planPayerValues: readonly PlanPayer[] = [
 ];
 
 /** A web client is the web app in a browser, which may only read its hosts' look. */
-export type Platform = "macos" | "linux" | "ios" | "android" | "web";
+export type Platform =
+  "macos" | "linux" | "windows" | "ios" | "android" | "web";
 export const platformValues: readonly Platform[] = [
   "macos",
   "linux",
+  "windows",
   "ios",
   "android",
   "web",
@@ -2075,6 +2236,8 @@ export interface ShareMember {
   imageUrl: string | null;
   /** Whether this is the account asking. */
   you: boolean;
+  /** Whether this member currently has a live host connected. */
+  online?: boolean;
 }
 
 /** Moves the account's registration of `project` with the org to `host`, the project's home. Refused when the account no longer shares `project` with the org, so a move never brings back a share the person ended. */
@@ -2149,6 +2312,8 @@ export interface ShareRegistration {
   org: OrgId;
   project: ProjectKey;
   host: DeviceKey;
+  /** The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured. */
+  repo?: string;
 }
 
 /** The share registry as one host sees it: each of its account's orgs whose Team plan is paid. shares.changed and orgs.changed say when to read it again. */
@@ -2437,6 +2602,8 @@ export interface Vault {
   entries: VaultEntry[];
   /** Entries removed from the vault, each at its last revision. A removed entry's id never comes back: the server refuses a write to it and a host takes no entry under it. Absent means none. */
   ended?: VaultEnded[];
+  /** The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping. */
+  hostPqKeys?: VaultHostPqKey[];
 }
 
 /** A host makes the account's vault, holding its key at generation 1. */
@@ -2488,11 +2655,30 @@ export interface VaultEntryReseal {
 /** Which vault key is current. It starts at 1 and goes up by one each time a host replaces the key. */
 export type VaultGeneration = number;
 
+/** One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature. */
+export interface VaultHostPqKey {
+  hostKey: DeviceKey;
+  pqKey: VaultPqKey;
+  signature: VaultPqKeySignature;
+}
+
 /** A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself. */
 export interface VaultKeysAdd {
   generation: VaultGeneration;
   keys: WrappedKey[];
 }
+
+/** A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url. */
+export type VaultPqKey = string;
+
+/** A host publishes its ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps. */
+export interface VaultPqKeyPut {
+  pqKey: VaultPqKey;
+  signature: VaultPqKeySignature;
+}
+
+/** The host's Ed25519 signature, in unpadded base64url, over `sikemux-vault-pq-key|v1|<hostKey>|<pqKey>`. */
+export type VaultPqKeySignature = string;
 
 /** How many times an entry was written. It starts at 1 and goes up by one each write. */
 export type VaultRevision = number;
@@ -2702,6 +2888,7 @@ export interface Definitions {
   LiveLeave: LiveLeave;
   LivePing: LivePing;
   LivePong: LivePong;
+  LivePresence: LivePresence;
   LivePush: LivePush;
   LivePushed: LivePushed;
   LiveReady: LiveReady;
@@ -2732,6 +2919,12 @@ export interface Definitions {
   ModStored: ModStored;
   Money: Money;
   Network: Network;
+  OauthBrokerConfig: OauthBrokerConfig;
+  OauthBrokerExchangeRequest: OauthBrokerExchangeRequest;
+  OauthBrokerRefreshRequest: OauthBrokerRefreshRequest;
+  OauthBrokerRevokeRequest: OauthBrokerRevokeRequest;
+  OauthBrokerTokens: OauthBrokerTokens;
+  OauthParam: OauthParam;
   Org: Org;
   OrgAuditAction: OrgAuditAction;
   OrgAuditCursor: OrgAuditCursor;
@@ -2772,6 +2965,17 @@ export interface Definitions {
   OrgPlan: OrgPlan;
   OrgPolicy: OrgPolicy;
   OrgRename: OrgRename;
+  OrgRepoRequest: OrgRepoRequest;
+  OrgRepoRequestCreate: OrgRepoRequestCreate;
+  OrgRepoRequestId: OrgRepoRequestId;
+  OrgRepoRequestList: OrgRepoRequestList;
+  OrgRepoRequestStatus: OrgRepoRequestStatus;
+  OrgRepoRule: OrgRepoRule;
+  OrgRepoRuleAdd: OrgRepoRuleAdd;
+  OrgRepoRuleId: OrgRepoRuleId;
+  OrgRepoRuleKind: OrgRepoRuleKind;
+  OrgRepoRuleList: OrgRepoRuleList;
+  OrgRepoRuleTarget: OrgRepoRuleTarget;
   OrgRole: OrgRole;
   OrgRoleChange: OrgRoleChange;
   OrgRuleAdding: OrgRuleAdding;
@@ -2917,7 +3121,11 @@ export interface Definitions {
   VaultEntryPut: VaultEntryPut;
   VaultEntryReseal: VaultEntryReseal;
   VaultGeneration: VaultGeneration;
+  VaultHostPqKey: VaultHostPqKey;
   VaultKeysAdd: VaultKeysAdd;
+  VaultPqKey: VaultPqKey;
+  VaultPqKeyPut: VaultPqKeyPut;
+  VaultPqKeySignature: VaultPqKeySignature;
   VaultRevision: VaultRevision;
   VaultRevisionParam: VaultRevisionParam;
   VaultRotate: VaultRotate;

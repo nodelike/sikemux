@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use reqwest::{Method, RequestBuilder};
-use ring::rand::SystemRandom;
-use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_plugin_api::codehost::asks::Merge;
@@ -514,7 +514,7 @@ pub fn sign_jwt(issuer: &str, pem: &str, now_secs: u64) -> GithubResult<String> 
     let claims = json!({ "iat": now_secs - 60, "exp": now_secs + 9 * 60, "iss": issuer });
     let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
     let message = format!("{header}.{claims}");
-    let mut signature = vec![0; key.public().modulus_len()];
+    let mut signature = vec![0; key.public_modulus_len()];
     key.sign(
         &RSA_PKCS1_SHA256,
         &SystemRandom::new(),

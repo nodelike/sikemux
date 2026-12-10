@@ -2231,6 +2231,7 @@ done
             avd: "Pixel_10_Pro_XL".into(),
             serial: "emulator-5554".into(),
             grpc: None,
+            pid: None,
         }];
         let android = crate::android::Android::with_test_devices(sdk, avds, running);
         let manager =
@@ -2981,6 +2982,160 @@ done
         .contains("inside the project or temp folder"));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sim_screenshot_allows_macos_tmp_and_keeps_containment() {
+        let project = tempfile::tempdir().unwrap();
+        let project_str = project.path().to_str().unwrap();
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("sikemux-sim-tmp-test-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let tmp_name = tmp_dir.path().file_name().unwrap().to_str().unwrap();
+
+        let via_tmp = format!("/tmp/{tmp_name}/nested/shot.png");
+        let resolved_tmp =
+            crate::tools::confine_output_path(project_str, &via_tmp).expect("/tmp path allowed");
+        assert_eq!(
+            resolved_tmp,
+            std::path::PathBuf::from(format!("/private/tmp/{tmp_name}/nested/shot.png"))
+        );
+
+        let via_private_tmp = format!("/private/tmp/{tmp_name}/direct.png");
+        let resolved_private = crate::tools::confine_output_path(project_str, &via_private_tmp)
+            .expect("/private/tmp path allowed");
+        assert_eq!(resolved_private, std::path::PathBuf::from(&via_private_tmp));
+
+        assert!(crate::tools::confine_output_path(
+            project_str,
+            &format!("/tmp/{tmp_name}/../outside.png")
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
+        assert!(crate::tools::confine_output_path(
+            project_str,
+            &format!("/private/tmp/{tmp_name}/../outside.png")
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
+
+        std::os::unix::fs::symlink("/private", tmp_dir.path().join("escape")).unwrap();
+        assert!(crate::tools::confine_output_path(
+            project_str,
+            &format!("/tmp/{tmp_name}/escape/outside.png")
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
+
+        std::os::unix::fs::symlink("/tmp", project.path().join("tmp-link")).unwrap();
+        assert!(
+            crate::tools::confine_output_path(project_str, "tmp-link/shot.png")
+                .unwrap_err()
+                .contains("inside the project or temp folder")
+        );
+    }
+
+    #[test]
+    fn sim_screenshot_full_resolution_toggles_point_size() {
+        let project = tempfile::tempdir().unwrap();
+        let project_str = project.path().to_str().unwrap();
+
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"devices\":[{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27\",\"state\":\"booted\"}]}"
+      ;;
+    *'"type":"screen"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"width\":390,\"height\":844,\"scale\":3,\"orientation\":\"portrait\"}"
+      ;;
+    *'"type":"tree"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"elements\":[{\"type\":\"Application\",\"label\":\"App\",\"frame\":{\"x\":0,\"y\":0,\"width\":390,\"height\":844},\"children\":[]}]}"
+      ;;
+    *'"type":"screenshot"'*)
+      case "$line" in
+        *'"pointSize":false'*'"format":"png"'*|*'"format":"png"'*'"pointSize":false'*)
+          echo "{\"id\":$id,\"type\":\"result\",\"png\":\"iVBORw0KGgo=\",\"width\":1170,\"height\":2532}"
+          ;;
+        *'"pointSize":false'*)
+          echo "{\"id\":$id,\"type\":\"result\",\"jpeg\":\"/9j/4AAQSkZJ\",\"width\":1170,\"height\":2532}"
+          ;;
+        *'"format":"png"'*)
+          echo "{\"id\":$id,\"type\":\"result\",\"png\":\"iVBORw0K\",\"width\":390,\"height\":844}"
+          ;;
+        *)
+          echo "{\"id\":$id,\"type\":\"result\",\"jpeg\":\"/9j/4AAQ\",\"width\":390,\"height\":844}"
+          ;;
+      esac
+      ;;
+    *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+  esac
+done
+"#;
+        let (_dir, manager) = helper(script);
+        run_now(
+            &manager,
+            "agent-res",
+            project_str,
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("attach");
+
+        let default_shot = run_now(
+            &manager,
+            "agent-res",
+            project_str,
+            "sim.screenshot",
+            &json!({}),
+        )
+        .expect("default screenshot");
+        assert_eq!(default_shot["width"], json!(390));
+        assert_eq!(default_shot["height"], json!(844));
+        assert_eq!(default_shot["mimeType"], json!("image/jpeg"));
+
+        let saved_1x = run_now(
+            &manager,
+            "agent-res",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "shots/1x.png", "fullResolution": false }),
+        )
+        .expect("1x png");
+        assert_eq!(saved_1x["width"], json!(390));
+        assert_eq!(saved_1x["height"], json!(844));
+        assert_eq!(saved_1x["bytes"], json!(6));
+
+        let saved_native = run_now(
+            &manager,
+            "agent-res",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "shots/native.png", "fullResolution": true }),
+        )
+        .expect("native png");
+        assert_eq!(saved_native["width"], json!(1170));
+        assert_eq!(saved_native["height"], json!(2532));
+        assert_eq!(saved_native["bytes"], json!(8));
+        assert_eq!(
+            std::fs::read(saved_native["path"].as_str().unwrap()).unwrap(),
+            vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+
+        let inline_native = run_now(
+            &manager,
+            "agent-res",
+            project_str,
+            "sim.screenshot",
+            &json!({ "fullResolution": true }),
+        )
+        .expect("native jpeg");
+        assert_eq!(inline_native["width"], json!(1170));
+        assert_eq!(inline_native["height"], json!(2532));
+        assert_eq!(inline_native["mimeType"], json!("image/jpeg"));
+    }
+
     #[test]
     fn settle_read_caps_continuously_animating_screens_without_snapping_transitions() {
         let dir = tempfile::tempdir().unwrap();
@@ -3117,6 +3272,250 @@ done
         let devices = listed["devices"].as_array().expect("devices array");
         assert_eq!(devices.len(), 1, "host Android devices leaked: {listed}");
         assert_eq!(devices[0]["udid"], json!("U-IOS"));
+    }
+
+    #[test]
+    fn persisted_booted_simulators_shut_down_after_restart_without_handover() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let claims_dir = dir.path().join("claims");
+        let state_file = dir.path().join("u1.state");
+        std::fs::write(&state_file, "shutdown").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  state=$(cat '{state}')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"$state\"}}]}}" ;;
+    *'"type":"boot"'*)
+      printf 'booted' > '{state}'
+      echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+    *'"type":"shutdown"'*)
+      printf 'shutdown' > '{state}'
+      echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+    *'"type":"screen"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"width\":393,\"height\":852,\"scale\":3}}" ;;
+    *'"type":"tree"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"App\",\"frame\":{{\"x\":0,\"y\":0,\"width\":393,\"height\":852}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Home\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}" ;;
+    *)
+      echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            state = state_file.display()
+        );
+        let helper_path = dir.path().join("sikemux-sim");
+        std::fs::write(&helper_path, &script).expect("write helper");
+        std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        // First run boots U1 and exits without draining (simulating a crash/force-quit).
+        let first = crate::SimulatorManager::with_helper_and_claims(
+            helper_path.clone(),
+            super::Steps::STAND_IN,
+            crate::claims::Claims::at(claims_dir.clone(), std::process::id()),
+        );
+        first.set_test_machine(
+            crate::load::Machine {
+                cores: 10,
+                free_memory: Some(16 << 30),
+                load: Some(1.0),
+            },
+            false,
+        );
+        run_now(
+            &first,
+            "agent-1",
+            "/tmp/p",
+            "sim.attach",
+            &json!({ "device": "U1" }),
+        )
+        .expect("attach boots U1");
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "booted");
+        first.step_aside();
+        drop(first);
+
+        // Second run starts fresh with no update-handover file; it must pick up persisted U1.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let second = crate::SimulatorManager::with_helper_and_claims(
+            helper_path,
+            super::Steps::STAND_IN,
+            crate::claims::Claims::at(claims_dir.clone(), std::process::id()),
+        );
+        second.set_test_machine(
+            crate::load::Machine {
+                cores: 10,
+                free_memory: Some(16 << 30),
+                load: Some(1.0),
+            },
+            false,
+        );
+        assert!(second.booted_by_sikemux().contains("U1"));
+        second.set_test_shutdown_grace(Duration::from_millis(30));
+        second.adopt_persisted_booted();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&state_file).unwrap() != "shutdown"
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "shutdown");
+        assert!(crate::claims::Claims::at(claims_dir, std::process::id())
+            .booted()
+            .is_empty());
+    }
+
+    #[test]
+    fn sleep_agent_and_forget_agent_clear_desk_and_shut_down_booted_device() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("u1.state");
+        std::fs::write(&state_file, "booted").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  state=$(cat '{state}')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"$state\"}}]}}" ;;
+    *'"type":"shutdown"'*)
+      printf 'shutdown' > '{state}'
+      echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+    *'"type":"screen"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"width\":393,\"height\":852,\"scale\":3}}" ;;
+    *'"type":"tree"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"App\",\"frame\":{{\"x\":0,\"y\":0,\"width\":393,\"height\":852}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Home\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}" ;;
+    *)
+      echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            state = state_file.display()
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let (_tmp, manager) = helper(&script);
+        manager.set_test_machine(
+            crate::load::Machine {
+                cores: 10,
+                free_memory: Some(16 << 30),
+                load: Some(1.0),
+            },
+            false,
+        );
+        manager.set_test_shutdown_grace(Duration::from_millis(30));
+        manager.note_booted("U1");
+
+        // Person picks U1 on the desk, then agent sleeps without ever attaching.
+        rt.block_on(manager.set_desk_device("agent-desk", "U1"))
+            .expect("set desk device");
+        manager.sleep_agent("agent-desk");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&state_file).unwrap() != "shutdown"
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "shutdown");
+
+        // Also verify forget_agent shuts down a desk-picked booted device.
+        std::fs::write(&state_file, "booted").unwrap();
+        manager.note_booted("U1");
+        rt.block_on(manager.set_desk_device("agent-gone", "U1"))
+            .expect("set desk device");
+        manager.forget_agent("agent-gone");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&state_file).unwrap() != "shutdown"
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "shutdown");
+    }
+
+    #[test]
+    fn headless_already_booted_simulator_shuts_down_after_detach_unless_external_ui_runs() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("u1.state");
+        std::fs::write(&state_file, "booted").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  state=$(cat '{state}')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"$state\"}}]}}" ;;
+    *'"type":"shutdown"'*)
+      printf 'shutdown' > '{state}'
+      echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+    *'"type":"screen"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"width\":393,\"height\":852,\"scale\":3}}" ;;
+    *'"type":"tree"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"App\",\"frame\":{{\"x\":0,\"y\":0,\"width\":393,\"height\":852}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Home\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}" ;;
+    *)
+      echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            state = state_file.display()
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let (_tmp, manager) = helper(&script);
+        let machine = crate::load::Machine {
+            cores: 10,
+            free_memory: Some(16 << 30),
+            load: Some(1.0),
+        };
+        manager.set_test_shutdown_grace(Duration::from_millis(30));
+
+        let call = |agent: &str, method: &str, params: serde_json::Value| {
+            rt.block_on(run(&manager, agent, "/tmp/p", method, &params))
+        };
+
+        // 1. External Simulator.app running: attaching and detaching leaves it booted.
+        manager.set_test_machine(machine, true);
+        call("agent-ext", "sim.attach", json!({ "device": "U1" })).expect("attach");
+        call("agent-ext", "sim.detach", json!({})).expect("detach");
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "booted");
+
+        // 2. No external simulator UI: attaching and detaching shuts down the orphaned headless sim.
+        manager.set_test_machine(machine, false);
+        call("agent-hl", "sim.attach", json!({ "device": "U1" })).expect("attach");
+        call("agent-hl", "sim.detach", json!({})).expect("detach");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&state_file).unwrap() != "shutdown"
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "shutdown");
     }
 
     /// An agent's whole round on a real simulator:

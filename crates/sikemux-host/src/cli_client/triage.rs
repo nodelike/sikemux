@@ -135,7 +135,6 @@ fn gather() -> Result<PathBuf, String> {
     }
     let tilde = |path: &Path| scrub(&path.to_string_lossy());
     let never_read: Vec<String> = [
-        "agent-secrets",
         "vault.json",
         "account",
         "browser",

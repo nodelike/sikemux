@@ -16,7 +16,7 @@ struct CallBody: View {
 
     private var calls: HostCalls { HostCalls.of(core) }
     private var chosen: [String] { draft.chosen(in: call) }
-    private var pictured: Bool { call.secret != true && call.options.contains { $0.picture != nil } }
+    private var pictured: Bool { call.options.contains { $0.picture != nil } }
     private var callCrew: Crew? { crew?.writtenBy(CallWords.desk(call)) }
 
     var body: some View {
@@ -24,14 +24,16 @@ struct CallBody: View {
             HStack(spacing: 8) {
                 CallWho(core: core, call: call)
                 Spacer(minLength: 8)
-                Button {
-                    Haptics.tap()
-                    AgentChat.open(core: core, agent: CallWords.desk(call)) { failure = $0 }
-                } label: {
-                    Text(CallWords.openChat).font(Theme.ui(13.5)).foregroundStyle(palette.secondary)
-                        .frame(minHeight: 32).contentShape(Rectangle())
+                if CallWords.hasAskerAgent(call) {
+                    Button {
+                        Haptics.tap()
+                        AgentChat.open(core: core, agent: CallWords.desk(call)) { failure = $0 }
+                    } label: {
+                        Text(CallWords.openChat).font(Theme.ui(13.5)).foregroundStyle(palette.secondary)
+                            .frame(minHeight: 32).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressFade())
                 }
-                .buttonStyle(PressFade())
             }
             let asked = CallWords.questionLines(call)
             CallMarksText(
@@ -46,7 +48,7 @@ struct CallBody: View {
                     .padding(.top, 10)
             }
             if let link = call.link {
-                CallLinkTile(link: link) { if call.kind == .look, canAnswer, !draft.sending { seenLook() } }
+                CallLinkTile(link: link) {}
                     .padding(.top, 14)
             }
             let pages = CallWords.pages(call)
@@ -55,7 +57,7 @@ struct CallBody: View {
             }
             pictures
             why
-            if call.kind != .look { tiles }
+            tiles
             if let against = call.against {
                 CallMarksText(
                     line: "**\(CallWords.againstIt)** \(against)", strong: palette.secondary, size: 13.5,
@@ -175,29 +177,24 @@ struct CallBody: View {
 
     @ViewBuilder
     private var extras: some View {
-        let runs = call.kind == .production ? call.action : nil
-        if runs != nil || call.secret == true {
+        let runs = call.action
+        if let runs {
             VStack(alignment: .leading, spacing: 6) {
-                if runs != nil {
-                    Button {
-                        draft.runsOpen.toggle()
-                    } label: {
-                        HStack(spacing: 6) {
-                            IconView(icon: Icons.chevron, size: 11).rotationEffect(.degrees(draft.runsOpen ? 90 : 0))
-                            Text(CallWords.whatRuns)
-                        }
-                        .font(Theme.ui(13))
-                        .foregroundStyle(palette.tertiary)
-                        .frame(minHeight: 32)
-                        .contentShape(Rectangle())
+                Button {
+                    draft.runsOpen.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        IconView(icon: Icons.chevron, size: 11).rotationEffect(.degrees(draft.runsOpen ? 90 : 0))
+                        Text(CallWords.whatRuns)
                     }
-                    .buttonStyle(.plain)
+                    .font(Theme.ui(13))
+                    .foregroundStyle(palette.tertiary)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
                 }
-                if let runs, draft.runsOpen {
+                .buttonStyle(.plain)
+                if draft.runsOpen {
                     Text(runs).font(Theme.mono(12.5)).foregroundStyle(palette.secondary).textSelection(.enabled)
-                }
-                if call.secret == true {
-                    Text(CallWords.kept(call.asker.name)).font(Theme.ui(12.5)).foregroundStyle(palette.tertiary)
                 }
             }
             .padding(.top, 8)
@@ -226,32 +223,23 @@ struct CallBody: View {
         }
     }
 
-    private var seen: Bool { call.kind != .production || calls.seen.contains(call.id) }
+    private var seen: Bool { true }
 
-    private var hasGo: Bool { call.kind == .look || call.kind == .do || !call.options.isEmpty }
+    private var hasGo: Bool { !call.options.isEmpty }
 
     private var ready: Bool {
-        if call.kind == .look { return canAnswer && !draft.sending }
-        if call.kind == .do, chosen.isEmpty { return false }
-        return CallBody.ready(call, draft, canAnswer: canAnswer, seen: seen)
+        CallBody.ready(call, draft, canAnswer: canAnswer, seen: seen)
     }
 
-    /// Whether a call's composer can send: something chosen or typed, and words when it is not being done, while
-    /// nothing is on its way.
     static func ready(_ call: PersonCall, _ draft: CallDraft, canAnswer: Bool, seen: Bool) -> Bool {
         let chosen = draft.chosen(in: call)
         let typed = !draft.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let answered = typed || (!chosen.isEmpty && !chosen.contains(CallWords.notDoingId))
+        let answered = typed || !chosen.isEmpty
         return answered && !draft.sending && canAnswer && seen
     }
 
     private var goWords: String {
-        let label = chosen.first.flatMap { id in call.options.first { $0.id == id }?.label }
-        switch call.kind {
-        case .look: return CallWords.seen
-        case .do: return label ?? CallWords.done
-        default: return seen ? CallWords.goWithThis : CallWords.connecting
-        }
+        seen ? CallWords.goWithThis : CallWords.connecting
     }
 
     @ViewBuilder
@@ -289,19 +277,9 @@ struct CallBody: View {
     }
 
     private func goWithThis() {
-        guard ready else { return }
-        if call.kind == .look { return seenLook() }
-        guard let params = draft.answer(call) else { return }
+        guard ready, let params = draft.answer(call) else { return }
         Haptics.select()
         Keyboard.dismiss()
-        calls.answer(call, params, report: report)
-    }
-
-    private func seenLook() {
-        Haptics.select()
-        Keyboard.dismiss()
-        let note = draft.typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        let params = AnswerCallParams(id: call.id, option: CallWords.seenId, note: note.isEmpty ? nil : note)
         calls.answer(call, params, report: report)
     }
 }
@@ -350,7 +328,11 @@ struct CallWho: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            AgentPill(agent: named(call.asker), size: 13).fixedSize()
+            if CallWords.hasAskerAgent(call) {
+                AgentPill(agent: named(call.asker), size: 13).fixedSize()
+            } else {
+                TeammatePill(name: CallWords.askerLabel(call), size: 13).fixedSize()
+            }
             Text("·").foregroundStyle(palette.inkFaint).accessibilityHidden(true)
             Text(Format.age(Format.date(millis: call.raisedAt))).foregroundStyle(palette.tertiary)
             if let about = call.about {
@@ -447,6 +429,7 @@ struct CallMarksText: View {
     var lineSpacing: CGFloat = 0
     let color: Color
     let crew: Crew?
+    var maxLines: Int? = nil
 
     var body: some View {
         FileGlyph.text(
@@ -457,6 +440,8 @@ struct CallMarksText: View {
         .tracking(tracking)
         .lineSpacing(lineSpacing)
         .foregroundStyle(color)
+        .lineLimit(maxLines)
+        .truncationMode(.tail)
         .pillRenderer(palette: palette)
         .fixedSize(horizontal: false, vertical: true)
     }

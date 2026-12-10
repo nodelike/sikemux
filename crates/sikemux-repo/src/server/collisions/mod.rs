@@ -39,6 +39,7 @@ const MAX_CALLS: usize = 256;
 /// Shell commands kept per agent, to tell whether it was running one when a
 /// file changed.
 const MAX_SHELL_RUNS: usize = 8;
+const MAX_EDIT_RUNS: usize = 32;
 /// How much of a shell command's text is kept to tell which files it names.
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
 /// How long a change on disk waits for an agent's edit tool to say it made it.
@@ -127,6 +128,7 @@ impl Version {
 struct File {
     versions: VecDeque<Version>,
     used: u64,
+    generation: u64,
 }
 
 impl File {
@@ -157,6 +159,12 @@ struct ShellRun {
     started: u64,
     ended: u64,
     command: Option<Arc<str>>,
+}
+
+struct EditRun {
+    path: PathBuf,
+    started: u64,
+    ended: u64,
 }
 
 /// Lines one agent changed that another had uncommitted, gathered over a
@@ -196,6 +204,7 @@ pub struct State {
     calls: HashMap<(String, String), Call>,
     /// When each agent's latest shell commands started and finished.
     shell_runs: HashMap<String, VecDeque<ShellRun>>,
+    edit_runs: HashMap<String, VecDeque<EditRun>>,
     overlaps: HashMap<(PathBuf, String, String), Overlap>,
     hits: VecDeque<Hit>,
     claims: HashMap<PathBuf, Claim>,
@@ -228,6 +237,161 @@ fn read(path: &Path) -> Option<Arc<str>> {
         .filter(|meta| meta.is_file() && meta.len() <= MAX_FILE_BYTES)
         .and_then(|_| std::fs::read_to_string(path).ok())
         .map(Arc::from)
+}
+
+fn same_snapshot(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.ino() != after.ino()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_stable(path: &Path) -> Option<(Arc<str>, Written)> {
+    let before = std::fs::metadata(path).ok()?;
+    if !before.is_file() || before.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let after = std::fs::metadata(path).ok()?;
+    if !after.is_file() || text.len() as u64 != after.len() || !same_snapshot(&before, &after) {
+        return None;
+    }
+    let now = epoch_ms();
+    let written = Written::exact(&after, now)
+        .filter(|written| written.at + GRACE_MS >= now)
+        .unwrap_or(Written {
+            at: now,
+            exact: false,
+        });
+    Some((Arc::from(text), written))
+}
+
+fn write_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let existing = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staging = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .and_then(|mut file| {
+            if let Some(perms) = existing {
+                let _ = file.set_permissions(perms);
+            }
+            file.write_all(bytes)?;
+            file.sync_all()
+        });
+    let result = written.and_then(|()| std::fs::rename(&staging, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    result
+}
+
+fn editing_locked(state: &State, path: &Path) -> bool {
+    state.calls.values().any(|call| {
+        matches!(call.kind.as_str(), "edit" | "delete" | "move")
+            && call.paths.iter().any(|called| called == path)
+    })
+}
+
+fn bump_generation(state: &mut State, path: &Path) {
+    if let Some(file) = state.files.get_mut(path) {
+        file.generation = file.generation.wrapping_add(1);
+    }
+}
+
+fn raw_input_path(update: &Value) -> Option<&str> {
+    let input = update.get("rawInput")?;
+    ["path", "Path", "file_path", "filePath"]
+        .into_iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+        .filter(|path| !path.is_empty())
+}
+
+fn during_agent_edit(
+    state: &State,
+    agent_id: &str,
+    path: &Path,
+    version: &Version,
+    now_text: Option<&str>,
+    seen_text: Option<&str>,
+) -> bool {
+    if version.by.is_some() {
+        return false;
+    }
+    if seen_text.is_some_and(|seen| *version.text == *seen) {
+        return false;
+    }
+    if version.settled && !version.text.is_empty() {
+        return false;
+    }
+    let matches_window = |started: u64, ended: Option<u64>| {
+        if ended.is_some_and(|ended| version.at > ended + GRACE_MS) {
+            return false;
+        }
+        if version.at >= started {
+            return true;
+        }
+        version.at + HEARD_LATE_MS >= started
+            && (version.text.is_empty()
+                || now_text.is_some_and(|now| now.starts_with(&*version.text)))
+    };
+    let open = state.calls.iter().any(|((agent, _), call)| {
+        agent == agent_id
+            && matches!(call.kind.as_str(), "edit" | "delete" | "move")
+            && call.paths.iter().any(|called| called == path)
+            && matches_window(call.at, None)
+    });
+    if open {
+        return true;
+    }
+    state.edit_runs.get(agent_id).is_some_and(|runs| {
+        runs.iter()
+            .any(|run| run.path == path && matches_window(run.started, Some(run.ended)))
+    })
+}
+
+fn edited_around(state: &State, agent_id: &str, path: &Path, at: u64) -> bool {
+    let open = state.calls.iter().any(|((agent, _), call)| {
+        agent == agent_id
+            && matches!(call.kind.as_str(), "edit" | "delete" | "move")
+            && call.paths.iter().any(|called| called == path)
+            && call.at <= at + HEARD_LATE_MS
+    });
+    if open {
+        return true;
+    }
+    state.edit_runs.get(agent_id).is_some_and(|runs| {
+        runs.iter().any(|run| {
+            run.path == path && run.started <= at + HEARD_LATE_MS && at <= run.ended + GRACE_MS
+        })
+    })
 }
 
 /// `path` with its folder's links resolved, whether or not it exists yet.
@@ -324,7 +488,7 @@ impl Collisions {
         let status = update.get("status").and_then(Value::as_str);
         let ended = matches!(status, Some("completed" | "failed"));
         let key = (agent_id.to_owned(), id.to_owned());
-        let (call, began) = {
+        let (read_targets, untracked_targets, began) = {
             let mut state = self.state.locked();
             if !state.calls.contains_key(&key) && state.calls.len() >= MAX_CALLS {
                 let oldest = state
@@ -349,11 +513,24 @@ impl Collisions {
                     call.paths.push(path);
                 }
             }
+            if matches!(call.kind.as_str(), "read" | "edit" | "delete" | "move") {
+                if let Some(path) = raw_input_path(update).map(|path| real(&cwd.join(path))) {
+                    if !call.paths.contains(&path) {
+                        call.paths.push(path);
+                    }
+                }
+            }
             if call.command.is_none() {
                 call.command = command_text(update);
             }
             let call = call.clone();
             let began = !was_command && !ended && call.kind == "execute";
+            let is_edit = matches!(call.kind.as_str(), "edit" | "delete" | "move");
+            if is_edit {
+                for path in &call.paths {
+                    bump_generation(&mut state, path);
+                }
+            }
             if ended {
                 state.calls.remove(&key);
                 if call.kind == "execute" {
@@ -366,40 +543,134 @@ impl Collisions {
                         ended: epoch_ms(),
                         command: call.command.clone(),
                     });
+                } else if is_edit {
+                    let ended_at = epoch_ms();
+                    let runs = state.edit_runs.entry(agent_id.to_owned()).or_default();
+                    for path in &call.paths {
+                        if runs.len() >= MAX_EDIT_RUNS {
+                            runs.pop_front();
+                        }
+                        runs.push_back(EditRun {
+                            path: path.clone(),
+                            started: call.at,
+                            ended: ended_at,
+                        });
+                    }
                 }
             }
-            (call, began)
+            let reading = call.kind == "read" && status == Some("completed");
+            let changing = is_edit && !ended;
+            let read_targets: Vec<(PathBuf, u64)> = if reading {
+                call.paths
+                    .iter()
+                    .filter(|path| !editing_locked(&state, path))
+                    .map(|path| {
+                        let generation = state.files.get(path).map_or(0, |file| file.generation);
+                        (path.clone(), generation)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let untracked_targets: Vec<PathBuf> = if changing {
+                call.paths
+                    .iter()
+                    .filter(|path| !state.files.contains_key(*path))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (read_targets, untracked_targets, began)
         };
-        let reading = call.kind == "read" && status == Some("completed");
-        let changing = matches!(call.kind.as_str(), "edit" | "delete" | "move") && !ended;
-        if !reading && !changing {
+        if read_targets.is_empty() && untracked_targets.is_empty() {
             return began;
         }
         let agent_id = agent_id.to_owned();
         let core = self.core.clone();
         off_thread(move || {
             let Some(core) = core.upgrade() else { return };
-            for path in &call.paths {
-                let Some(text) = read(path) else { continue };
-                if reading {
-                    core.collisions().keep_seen(&agent_id, path, text);
-                } else {
-                    core.collisions().observe(path, text, None);
+            for (path, expected_gen) in &read_targets {
+                let Some((text, written)) = read_stable(path) else {
+                    continue;
+                };
+                core.collisions()
+                    .keep_seen(&agent_id, path, text, written, *expected_gen);
+            }
+            for path in &untracked_targets {
+                let Some((text, written)) = read_stable(path) else {
+                    continue;
+                };
+                if !text.is_empty() {
+                    core.collisions().observe_untracked(path, text, written);
                 }
             }
         });
         began
     }
 
-    fn keep_seen(&self, agent_id: &str, path: &Path, text: Arc<str>) {
-        self.observe(path, text.clone(), None);
+    fn keep_seen(
+        &self,
+        agent_id: &str,
+        path: &Path,
+        text: Arc<str>,
+        written: Written,
+        expected_gen: u64,
+    ) {
+        let now = epoch_ms();
         let mut state = self.state.locked();
-        let at = epoch_ms();
+        if editing_locked(&state, path)
+            || state.files.get(path).map_or(0, |file| file.generation) != expected_gen
+        {
+            return;
+        }
+        let unclaimed = record_version(&mut state, path, text.clone(), written, None, now);
         let key = (agent_id.to_owned(), path.to_path_buf());
         let freed = state.seen.get(&key).map_or(0, |copy| copy.text.len());
         state.bytes = state.bytes.saturating_sub(freed) + text.len();
-        state.seen.insert(key, Copy { text, at });
+        state.seen.insert(key, Copy { text, at: now });
         fit(&mut state);
+        drop(state);
+        if unclaimed {
+            self.wake.at(now + GRACE_MS);
+        }
+    }
+
+    fn observe_untracked(&self, path: &Path, text: Arc<str>, written: Written) {
+        let now = epoch_ms();
+        let mut state = self.state.locked();
+        if state.files.contains_key(path) {
+            return;
+        }
+        record_version(&mut state, path, text, written, None, now);
+        fit(&mut state);
+    }
+
+    fn observe_disk(&self, path: &Path, text: Arc<str>, written: Written, expected_gen: u64) {
+        let now = epoch_ms();
+        let mut state = self.state.locked();
+        if editing_locked(&state, path) {
+            return;
+        }
+        let Some(file) = state.files.get(path) else {
+            return;
+        };
+        if file.generation != expected_gen {
+            return;
+        }
+        if file
+            .versions
+            .back()
+            .is_some_and(|last| last.by.is_some() && written.exact && written.at < last.at)
+        {
+            return;
+        }
+        let unclaimed = record_version(&mut state, path, text, written, None, now);
+        fit(&mut state);
+        drop(state);
+        if unclaimed {
+            self.wake.at(now + GRACE_MS);
+        }
     }
 
     /// Notes that `path` holds `text`, made by `by` when known. A change no
@@ -414,40 +685,8 @@ impl Collisions {
             None => Written::of(path, now),
         };
         let mut state = self.state.locked();
-        let tracked = state.files.contains_key(path);
-        let file = state.files.entry(path.to_path_buf()).or_default();
-        file.used = now;
-        let added = match file.versions.back_mut() {
-            Some(last) if *last.text == *text => {
-                if by.is_some() && last.by.is_none() {
-                    last.by = by.map(str::to_owned);
-                    last.settled = true;
-                }
-                0
-            }
-            _ => {
-                let mut freed = 0;
-                if file.versions.len() >= MAX_VERSIONS {
-                    freed = file.versions.pop_front().map_or(0, |old| old.text.len());
-                }
-                file.versions.push_back(Version {
-                    text: text.clone(),
-                    at: written.at,
-                    exact: written.exact,
-                    by: by.map(str::to_owned),
-                    settled: by.is_some() || !tracked,
-                });
-                state.bytes = state.bytes.saturating_sub(freed);
-                text.len()
-            }
-        };
-        state.bytes += added;
+        let unclaimed = record_version(&mut state, path, text, written, by, now);
         fit(&mut state);
-        let unclaimed = state
-            .files
-            .get(path)
-            .and_then(|file| file.versions.back())
-            .is_some_and(|last| !last.settled);
         drop(state);
         if unclaimed {
             self.wake.at(now + GRACE_MS);
@@ -455,11 +694,18 @@ impl Collisions {
     }
 
     pub fn disk_changed(&self, path: &Path) {
-        if !self.state.locked().files.contains_key(path) {
-            return;
-        }
-        if let Some(text) = read(path) {
-            self.observe(path, text, None);
+        let expected_gen = {
+            let state = self.state.locked();
+            if editing_locked(&state, path) {
+                return;
+            }
+            let Some(file) = state.files.get(path) else {
+                return;
+            };
+            file.generation
+        };
+        if let Some((text, written)) = read_stable(path) {
+            self.observe_disk(path, text, written, expected_gen);
         }
     }
 
@@ -474,12 +720,12 @@ impl Collisions {
                 Some(paths) => paths
                     .iter()
                     .map(|rel| root.join(rel))
-                    .filter(|path| state.files.contains_key(path))
+                    .filter(|path| state.files.contains_key(path) && !editing_locked(&state, path))
                     .collect(),
                 None => state
                     .files
                     .keys()
-                    .filter(|path| path.starts_with(&root))
+                    .filter(|path| path.starts_with(&root) && !editing_locked(&state, path))
                     .cloned()
                     .collect(),
             }
@@ -505,7 +751,41 @@ impl Collisions {
             let path = real(&cwd.join(&*path));
             let Some(now) = read(&path) else { continue };
             let (prior, base, until) = {
-                let state = self.state.locked();
+                let mut state = self.state.locked();
+                let seen_text = state
+                    .seen
+                    .get(&(agent_id.to_owned(), path.clone()))
+                    .map(|copy| copy.text.clone());
+                let drop_count = state.files.get(&path).map_or(0, |file| {
+                    file.versions
+                        .iter()
+                        .rev()
+                        .take_while(|version| {
+                            version.by.is_none()
+                                && (*version.text == *now
+                                    || during_agent_edit(
+                                        &state,
+                                        agent_id,
+                                        &path,
+                                        version,
+                                        Some(&now),
+                                        seen_text.as_deref(),
+                                    ))
+                        })
+                        .count()
+                });
+                if drop_count > 0 {
+                    let mut freed = 0;
+                    if let Some(file) = state.files.get_mut(&path) {
+                        for _ in 0..drop_count {
+                            if let Some(dropped) = file.versions.pop_back() {
+                                freed += dropped.text.len();
+                            }
+                        }
+                    }
+                    state.bytes = state.bytes.saturating_sub(freed);
+                }
+                bump_generation(&mut state, &path);
                 let file = state.files.get(&path);
                 (
                     file.and_then(|file| file.before(&now)),
@@ -530,7 +810,7 @@ impl Collisions {
             if let (Some(base), Some(prior)) = (&base, &prior) {
                 if base.text != prior.text
                     && prior.text != now
-                    && self.changed_by_others(core, agent_id, &path, base, until)
+                    && self.changed_by_others(core, agent_id, &path, base, until, Some(&now))
                 {
                     if let Some(result) = self.mend(core, agent_id, &path, base, &prior.text, &now)
                     {
@@ -573,18 +853,21 @@ impl Collisions {
         theirs: &str,
         ours: &str,
     ) -> Option<Arc<str>> {
+        if theirs.is_empty() && !ours.is_empty() && !base.text.is_empty() {
+            return None;
+        }
         let merged = merge::merge(&base.text, ours, theirs);
-        if merged.text == ours {
+        if merged.text == ours || (merged.text.is_empty() && !ours.is_empty()) {
             return None;
         }
         let result: Arc<str> = merged.text.as_str().into();
         if read(path).as_deref() != Some(ours) {
             return None;
         }
-        self.observe(path, result.clone(), Some(agent_id));
-        if std::fs::write(path, &*result).is_err() {
+        if write_atomic_preserving_mode(path, result.as_bytes()).is_err() {
             return None;
         }
+        self.observe(path, result.clone(), Some(agent_id));
         let mut state = self.state.locked();
         let note = mended_note(core, &state, agent_id, path, base, &merged.kept);
         tell(&mut state, agent_id, note);
@@ -855,6 +1138,48 @@ fn holds(core: &Core, place: &Path, agent: &str) -> bool {
         .is_none_or(|top| place.starts_with(&top))
 }
 
+fn record_version(
+    state: &mut State,
+    path: &Path,
+    text: Arc<str>,
+    written: Written,
+    by: Option<&str>,
+    now: u64,
+) -> bool {
+    let tracked = state.files.contains_key(path);
+    let file = state.files.entry(path.to_path_buf()).or_default();
+    file.used = now;
+    if by.is_some() {
+        file.generation = file.generation.wrapping_add(1);
+    }
+    let added = match file.versions.back_mut() {
+        Some(last) if *last.text == *text => {
+            if by.is_some() && last.by.is_none() {
+                last.by = by.map(str::to_owned);
+                last.settled = true;
+            }
+            0
+        }
+        _ => {
+            let mut freed = 0;
+            if file.versions.len() >= MAX_VERSIONS {
+                freed = file.versions.pop_front().map_or(0, |old| old.text.len());
+            }
+            file.versions.push_back(Version {
+                text,
+                at: written.at,
+                exact: written.exact,
+                by: by.map(str::to_owned),
+                settled: by.is_some() || !tracked,
+            });
+            state.bytes = state.bytes.saturating_sub(freed);
+            file.versions.back().map_or(0, |last| last.text.len())
+        }
+    };
+    state.bytes += added;
+    file.versions.back().is_some_and(|last| !last.settled)
+}
+
 /// Lets go of the least recently used files until what is kept fits.
 fn fit(state: &mut State) {
     while state.bytes > MAX_KEPT_BYTES || state.files.len() > MAX_FILES {
@@ -1040,6 +1365,7 @@ pub fn settle(core: &Arc<Core>) {
         state.bytes = state.bytes.saturating_sub(freed);
         state.calls.retain(|(caller, _), _| *caller != agent);
         state.shell_runs.remove(&agent);
+        state.edit_runs.remove(&agent);
     }
     let due: Vec<(PathBuf, String, String)> = state
         .overlaps
@@ -1188,7 +1514,7 @@ impl Collisions {
             let key = (agent.clone(), path.clone());
             let base = self.state.locked().seen.get(&key).cloned();
             if let Some(base) = base.filter(|base| base.at < at && base.text != prior) {
-                if self.changed_by_others(core, agent, &path, &base, at) {
+                if self.changed_by_others(core, agent, &path, &base, at, Some(&now)) {
                     self.mend(core, agent, &path, &base, &prior, &now);
                 }
             }
@@ -1234,7 +1560,11 @@ impl Collisions {
             return;
         }
         let writer_id = writer.map(|(agent, _)| agent).unwrap_or_default();
-        let maybe_own = |owner: &str| shells.contains(owner) || terminals.contains(owner);
+        let maybe_own = |owner: &str| {
+            shells.contains(owner)
+                || terminals.contains(owner)
+                || edited_around(&self.state.locked(), owner, &path, at)
+        };
         let owned: HashMap<u64, &str> = lines
             .iter()
             .filter(|line| line.agent_id != writer_id)
@@ -1287,6 +1617,7 @@ impl Collisions {
         path: &Path,
         seen: &Copy,
         until: u64,
+        now_text: Option<&str>,
     ) -> bool {
         let unclaimed: Vec<Written> = {
             let state = self.state.locked();
@@ -1303,6 +1634,14 @@ impl Collisions {
                 match &version.by {
                     Some(by) if by == agent_id => {}
                     Some(_) => return true,
+                    None if during_agent_edit(
+                        &state,
+                        agent_id,
+                        path,
+                        version,
+                        now_text,
+                        Some(&seen.text),
+                    ) => {}
                     None => unclaimed.push(version.written()),
                 }
             }
@@ -1331,6 +1670,50 @@ impl Collisions {
         place: &Path,
         written: Written,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let (shells, terminals) = self
+            .writers_with_named(core, listed, project, place, written)
+            .0;
+        (shells, terminals)
+    }
+
+    /// Whether `agent_id`'s shell command that could have written `place` at `written`
+    /// explicitly named `place`.
+    pub fn command_named(
+        &self,
+        core: &Core,
+        listed: &[super::listed::Listed],
+        project: &str,
+        agent_id: &str,
+        place: &Path,
+        written: Written,
+    ) -> bool {
+        let (_, naming) = self.writers_with_named(core, listed, project, place, written);
+        naming.contains(agent_id)
+    }
+
+    /// Whether `agent_id` had a shell command running at `written`'s exact timestamp.
+    pub fn ran_during(
+        &self,
+        core: &Core,
+        project: &str,
+        agent_id: &str,
+        place: &Path,
+        written: Written,
+    ) -> bool {
+        written.exact
+            && self
+                .commands(core, project, place, written.at, 0, 0)
+                .contains_key(agent_id)
+    }
+
+    fn writers_with_named(
+        &self,
+        core: &Core,
+        listed: &[super::listed::Listed],
+        project: &str,
+        place: &Path,
+        written: Written,
+    ) -> ((BTreeSet<String>, BTreeSet<String>), BTreeSet<String>) {
         let exact = written.exact
             && !self
                 .commands(core, project, place, written.at, 0, 0)
@@ -1347,20 +1730,22 @@ impl Collisions {
             .map(|(agent, _)| agent.clone())
             .collect();
         if !naming.is_empty() {
-            return (naming, BTreeSet::new());
+            return ((naming.clone(), BTreeSet::new()), naming);
         }
         let terminals = terminals_at_work(core, listed, project, place);
         if running.is_empty() {
-            return (in_background(core, project, place), terminals);
+            return ((in_background(core, project, place), terminals), naming);
         }
-        (running.into_keys().collect(), terminals)
+        ((running.into_keys().collect(), terminals), naming)
     }
 
     pub fn editing(&self, path: &Path) -> bool {
-        self.state.locked().calls.values().any(|call| {
-            matches!(call.kind.as_str(), "edit" | "delete" | "move")
-                && call.paths.iter().any(|called| called == path)
-        })
+        editing_locked(&self.state.locked(), path)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pending_notes(&self) -> Vec<(String, String)> {
+        self.state.locked().notes.clone()
     }
 
     /// The agents that could have changed `place`, a file or folder in
@@ -1483,6 +1868,9 @@ fn command_text(update: &Value) -> Option<Arc<str>> {
             .join(" "),
         _ => return None,
     };
+    if text.is_empty() {
+        return None;
+    }
     let mut end = text.len().min(MAX_COMMAND_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;

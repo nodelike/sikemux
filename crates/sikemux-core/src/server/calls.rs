@@ -2,6 +2,7 @@
 //! device gains a method here without its native code changing, so one a
 //! released app calls is never removed or renamed.
 
+use crate::server::changed::{ChangedCore, What};
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
@@ -214,9 +215,15 @@ calls! { core, client, method, params;
     "resumeSession" = ResumeSession: Full, counted => super::launching::resume_session(&core, params).await?,
     "reopenAgent" = ReopenAgent: Full, counted => super::launching::person_reopens(&core, params.agent_id).await?,
     "openChief" = OpenChief: Full, counted => super::chief::open(&core, params).await?,
+    "openSpaceChief" = OpenSpaceChief: Full, counted => super::chief::open_space(&core, params).await?,
+    "ensureSpaceHome" = EnsureSpaceHome: Full, counted => super::chief::ensure_space_home(&core, params)?,
     "takeOverChief" = TakeOverChief: Full, counted => super::hosts::rehome::take_over_here(&core, params).await?,
     "handOff" = HandOff: Full, counted => super::chat::handoff::hand_off(&core, params).await?,
     "dropHandoff" = DropHandoff: Full => super::chat::handoff::drop_handoff(&core, params)?,
+    "createBaton" = CreateBaton: Full, counted => super::batons::create_baton(&core, params).await?,
+    "listBatons" = ListBatons: Watch, any_program => super::batons::list_batons(&core, params)?,
+    "resumeBaton" = ResumeBaton: Full, counted => super::batons::resume_baton(&core, params).await?,
+    "deleteBaton" = DeleteBaton: Full => super::batons::delete_baton(&core, params)?,
     "keepHistory" = KeepHistory: Full => super::chat::cap::keep_history(&core, params)?,
     "rotationBrief" = RotationBrief: Watch => super::chat::rotation::read(&core, params)?,
     "activitySummary" = ActivitySummary: Watch, any_program => super::activity_log::summary_for(&core, params).await?,
@@ -276,9 +283,20 @@ calls! { core, client, method, params;
     "newProject" = NewProject: Owner, counted => super::new_project::create(&core, params).await?,
     "cloneProject" = CloneProject: Owner, counted => super::new_project::clone(&core, params).await?,
     "removeProject" = RemoveProject: Owner => workspace::remove_project(&core, params)?,
-    "updateProject" = UpdateProject: Owner => workspace::update_project(&core, params)?,
+    "updateProject" = UpdateProject: Owner => {
+        let space_changed = params.patch.contains_key("space");
+        let updated = workspace::update_project(&core, params)?;
+        if space_changed {
+            super::memory::rekey(&core, &[]);
+        }
+        updated
+    },
     "moveProject" = MoveProject: Owner => workspace::move_project(&core, params)?,
-    "setSpaces" = SetSpaces: Owner, counted => workspace::set_spaces(&core, params)?,
+    "setSpaces" = SetSpaces: Owner, counted => {
+        workspace::set_spaces(&core, params)?;
+        super::org_spaces::link(&core);
+        super::memory::rekey(&core, &[]);
+    },
     "setPinnedChats" = SetPinnedChats: Owner => workspace::set_pinned_chats(&core, params)?,
     "pinChat" = PinChat: Owner, counted => workspace::pin_chat(&core, params)?,
     "snoozeAgents" = SnoozeAgents: Full, counted => super::settling::snooze(&core, params)?,
@@ -291,8 +309,14 @@ calls! { core, client, method, params;
     "updateAgent" = UpdateAgent: Owner => workspace::update_agent(&core, params)?,
     "moveAgentToProject" = MoveAgentToProject: Owner, counted => super::move_agent::move_agent(&core, params).await?,
     "moveAgentToFolder" = MoveAgentToFolder: Owner => super::move_agent::move_to_folder(&core, params).await?,
-    "closeAgents" = CloseAgents: Owner => workspace::close_agents(&core, params)?,
-    "closeChat" = CloseChat: Full => workspace::close_agent(&core, params.agent_id)?,
+    "closeAgents" = CloseAgents: Owner => {
+        workspace::close_agents(&core, params)?;
+        core.changed(What::ViewNow);
+    },
+    "closeChat" = CloseChat: Full => {
+        workspace::close_agent(&core, params.agent_id)?;
+        core.changed(What::ViewNow);
+    },
     "createAgentWorktree" = CreateAgentWorktree: Owner, counted => {
         super::worktree::agent::for_agent(&core, params).await?
     },
@@ -373,12 +397,14 @@ calls! { core, client, method, params;
     "account": Watch => answer(core.account().shown()),
     "remoteImage" = RemoteImage: Watch => super::remote_image::fetch(core.remote_images(), params).await?,
     "accountPicture" = AccountPicture: Watch => super::account::picture(&core, &params.hash).await,
+    "orgLogo" = OrgLogo: Watch => super::account::org_logo(&core, &params.logo).await,
     "accountSignIn" = AccountSignIn: Owner, signs("Sign this computer in to your Sikemux account.") => super::account::sign_in(&core, client.peer.clone()).await?,
     "accountSignInByCode" = AccountSignInByCode: NoDevice, until(signed), signs("Sign this computer in to your Sikemux account.") => super::account::sign_in_by_code(&core, client.peer.clone()).await?,
     "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => super::account::sign_in_finished(&core).await?,
     "accountSignInCancel" = AccountSignInCancel: Owner => super::account::cancel_sign_in(&core),
     "accountSignOut" = AccountSignOut: Owner => super::account::sign_out(&core, &client.peer).await?,
     "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
+    "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token).await?,
     "sshHosts" = SshHosts: Watch, any_program => {
         let reading = core.clone();
         blocking(move || Ok(super::ssh::hosts(&reading))).await?
@@ -571,10 +597,11 @@ calls! { core, client, method, params;
     "trustHeldRemote" = TrustHeldRemote: NoDevice, signs("Bring back the devices and computers this computer set aside.") => remote::trust_held(&core).await?,
     "forgetHeldRemote" = ForgetHeldRemote: NoDevice => remote::discard_held(&core)?,
     "questions" = Questions: Watch, any_program => questions::views(&core),
+    // phone-compat: 0.2.0
     "answerQuestion" = AnswerQuestion: Full, counted => {
-        person_calls::answer_questions(&core, &client.peer, questions::AnswersParams { answers: vec![params] }).await?
+        questions::answer_from_client(&core, &client.peer, questions::AnswersParams { answers: vec![params] }).await?
     },
-    "answerQuestions" = AnswerQuestions: Full, counted => person_calls::answer_questions(&core, &client.peer, params).await?,
+    "answerQuestions" = AnswerQuestions: Full, counted => questions::answer_from_client(&core, &client.peer, params).await?,
     "takeoverTabClosed" = TakeoverTabClosed: Owner => questions::takeover_tab_closed(&core, params.agent_id, params.tab_id).await,
     "answerCall" = AnswerCall: Full, counted => person_calls::answer(&core, &client.peer, params).await?,
     "snoozeCall" = SnoozeCall: Full, counted => {
@@ -582,10 +609,28 @@ calls! { core, client, method, params;
         core.settling().notify();
         core.harness().questions.wake.now();
     },
+    "sendTargets" = SendTargets: Watch => super::peer_send::send_targets(&core, params),
+    "teamPresence" = TeamPresence: Watch => super::team_presence::team_presence(&core, params),
+    "teamOnline" = TeamOnline: Watch => super::team_presence::online(&core),
+    "forwardAskToTeammate" = ForwardAskToTeammate: Full, counted => super::peer_send::forward_ask(&core, &client.peer, params).await?,
+    "reclaimForwardedAsk" = ReclaimForwardedAsk: Full, counted => super::peer_send::reclaim_ask(&core, &client.peer, params).await?,
+    "sendBackForwardedAsk" = SendBackForwardedAsk: Full, counted => super::peer_send::send_back_ask(&core, &client.peer, params).await?,
+    "sendArtifactToTeammate" = SendArtifactToTeammate: Full, counted => super::peer_send::send_artifact(&core, &client.peer, params).await?,
+    "sendChatToTeammate" = SendChatToTeammate: Full, counted => super::peer_send::send_chat(&core, &client.peer, params).await?,
+    "sendScreenshotToTeammate" = SendScreenshotToTeammate: Full, counted => super::peer_send::send_screenshot(&core, &client.peer, params).await?,
+    "cancelTeammateSend" = CancelTeammateSend: Full => super::peer_send::cancel_send(&core, &client.peer, params).await?,
+    "continueReceivedChat" = ContinueReceivedChat: Full, counted => super::peer_send::continue_received_chat(&core, params).await?,
+    "attentionState" = AttentionState: Watch => super::attention_calls::state(&core).await?,
+    "setAttentionPolicy" = SetAttentionPolicy: Owner, counted => super::attention_calls::set_policy(&core, params).await?,
+    "flushDecisionDeck" = FlushDecisionDeck: Full, counted => super::attention_calls::flush_deck(&core, &client.peer, params).await?,
+    "releaseOutboundBundle" = ReleaseOutboundBundle: Owner, counted => super::attention_calls::release_bundle(&core, params).await?,
+    "graduatePlaybookRule" = GraduatePlaybookRule: Owner, counted => super::playbook::graduate(&core, client.peer.clone(), params).await?,
+    "dismissGraduationCandidate" = DismissGraduationCandidate: Owner, counted => super::playbook::dismiss_graduation(&core, client.peer.clone(), params).await?,
     "liveActivity" = LiveActivity: Watch => super::notify::live_activity(&core, &client.peer, params)?,
     // phone-compat: 0.2.0
     "callSeen" = CallSeen: Watch => { let _ = params; },
-    "callNotMine" = CallNotMine: Full, counted => person_calls::not_mine(&core, &client.peer, params).await?,
+    // phone-compat: 0.2.0
+    "callNotMine" = CallNotMine: Full, counted => { let _ = params; },
     "placePin" = PlacePin: Full, counted => super::pins::place(&core, params).await?,
     "placePins" = PlacePins: Full, counted => super::pins::place_batch(&core, params).await?,
     "notePin" = NotePin: Full, counted => super::pins::note(&core, params).await?,
@@ -597,16 +642,11 @@ calls! { core, client, method, params;
     "agentMessageRows" = AgentMessageRows: Watch, any_program => {
         messages::agent_message_rows(&core, params).await?
     },
-    "roomList" = RoomList: Watch, any_program => super::rooms::call_list(&core, params).await?,
-    "roomFeed" = RoomFeed: Watch, any_program => super::rooms::call_feed(&core, params).await?,
-    "roomPost" = RoomPost: Full, counted => super::rooms::call_post(&core, params).await?,
-    "roomPause" = RoomPause: Full, counted => super::rooms::call_pause(&core, params).await?,
-    "roomArtifact" = RoomArtifact: Watch, any_program => super::rooms::call_artifact(&core, params).await?,
-    "roomScoreRecord" = RoomScoreRecord: Full, any_program => super::rooms::call_score_record(&core, params).await?,
     "boards" = Boards: Watch, any_program => board::boards(&core),
     "board" = Board: Watch, any_program => board::board(&core, params).await?,
     "projectTasks" = ProjectTasks: Watch => super::task_list::read(&core, params).await?,
     "teammateAsking" = TeammateAsking: Full, counted => super::teammate_asks::set_asking(&core, params).await?,
+    "setTeammateAskTrust" = SetTeammateAskTrust: Full, counted => super::teammate_asks::set_trust(&core, params).await?,
     "boardAdd" = BoardAdd: Full, counted => board::person_add(&core, params).await?,
     "boardHandOff" = BoardHandOff: Full => board::hand_off(&core, params).await?,
     "boardResumeOwner" = BoardResumeOwner: Full => board::retired(params)?,
@@ -650,7 +690,17 @@ calls! { core, client, method, params;
     },
     "shareProject" = ShareProject: Full => super::shares::share(&core, params).await?,
     "unshareProject" = UnshareProject: Full => super::shares::unshare(&core, params).await?,
+    "setProjectSharePaused" = SetProjectSharePaused: Full => {
+        super::shares::set_paused(&core, params).await?
+    },
+    "dismissShareSuggestion" = DismissShareSuggestion: Full => {
+        super::shares::dismiss_suggestion(&core, params).await
+    },
+    "requestOrgRepoApproval" = RequestOrgRepoApproval: Full => {
+        super::shares::request_repo_approval(&core, params).await?
+    },
     "projectSharing" = ProjectSharing: Watch => super::shares::sharing(&core, &params.project).await,
+    "teamSharing" = TeamSharing: Watch => super::shares::team_sharing(&core).await,
     "triage" = Triage: Full => {
         super::triage::triage(&core, params).await?
     },
@@ -662,9 +712,6 @@ calls! { core, client, method, params;
     "promoteRules" = PromoteRules: Owner => memory::promote_all(&core, client.peer.clone(), params).await?,
     "keepSeededRules" = KeepSeededRules: Owner => memory::keep_seeded(&core, client.peer.clone(), params).await?,
     "seedRules" = SeedRules: Owner => memory::seed_again(&core, client.peer.clone(), params).await?,
-    "dreamNow" = DreamNow: Owner, counted => memory::dream_now(&core, params).await?,
-    "dreamStop" = DreamStop: Owner => memory::dream_stop(&core, params).await?,
-    "dreamUndo" = DreamUndo: Owner, counted => memory::dream_undo(&core, params).await?,
     "memoryCheckStale" = MemoryCheckStale: Owner => memory::check_stale(&core, client.peer.clone(), params).await?,
     "chatGoalUndo" = ChatGoalUndo: Full => {
         board::chat_goal::undo(&core, params.agent_id).await?
@@ -748,6 +795,13 @@ calls! { core, client, method, params;
     "lsp.symbols" = LspSymbols: Full => lsp::symbols(params).await?,
     "lsp.diagnostics" = LspDiagnostics: Full => lsp::diagnostics_of(params),
     "git.pullRequestUrl" = GitPullRequestUrl: Watch, any_program => super::git::pull_request_url(&core, &client.peer, params).await?,
+    "browserStreamStart" = BrowserStreamStart: Owner => super::browser_stream::start(&core, params).await?,
+    "browserStreamNext" = BrowserStreamNext: Owner => super::browser_stream::next(&core, params).await?,
+    "browserStreamInput" = BrowserStreamInput: Owner => super::browser_stream::input(&core, params).await?,
+    "browserStreamStop" = BrowserStreamStop: Owner => super::browser_stream::stop(&core, params).await?,
+    "browserTabs" = BrowserTabs: Owner => super::browser_stream::tabs(&core, params).await?,
+    "browserNewTab" = BrowserNewTab: Owner => super::browser_stream::new_tab(&core, params).await?,
+    "browserCloseTab" = BrowserCloseTab: Owner => super::browser_stream::close_tab(&core, params).await?,
 }
 
 pub(super) fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> CoreResult<T> {

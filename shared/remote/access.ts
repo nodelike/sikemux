@@ -5,7 +5,7 @@ export const ACCESS_OPTIONS: readonly { value: DeviceAccess; label: string; deta
     { value: "watch", label: "Watch only", detail: "See chats and terminals, answer what agents ask" },
 ];
 
-const PLATFORM_NAMES: Record<string, string> = { ios: "iOS", android: "Android", macos: "macOS", linux: "Linux", web: "Web" };
+const PLATFORM_NAMES: Record<string, string> = { ios: "iOS", android: "Android", macos: "macOS", linux: "Linux", windows: "Windows", web: "Web" };
 
 export function platformName(platform: string): string {
     return PLATFORM_NAMES[platform] ?? platform;

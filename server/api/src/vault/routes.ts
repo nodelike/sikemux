@@ -11,6 +11,7 @@ import {
   putEntry,
   removeEntry,
   rotateVault,
+  setVaultPqKey,
 } from "./change.ts";
 import { vaultState, vaultUses } from "./state.ts";
 
@@ -64,6 +65,16 @@ export function vaultRoutes({
       async (c) => {
         await createVault(db, asker(c), await readBody(c, "VaultCreate"));
         return c.json(await state(c), 201);
+      },
+    )
+    .put(
+      "/pq-key",
+      limitBody<AuthEnv>(8 * 1024),
+      asHost,
+      perUser(limiter, "vault-pq-key", 30),
+      async (c) => {
+        await setVaultPqKey(db, asker(c), await readBody(c, "VaultPqKeyPut"));
+        return c.body(null, 204);
       },
     )
     .put(

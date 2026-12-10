@@ -41,6 +41,37 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
+    "VaultPqKey": {
+      "description": "A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1579}$"
+    },
+    "VaultPqKeySignature": {
+      "description": "The host's Ed25519 signature, in unpadded base64url, over `sikemux-vault-pq-key|v1|<hostKey>|<pqKey>`.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{86}$"
+    },
+    "VaultPqKeyPut": {
+      "description": "A host publishes its ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps.",
+      "type": "object",
+      "properties": {
+        "pqKey": { "$ref": "#/$defs/VaultPqKey" },
+        "signature": { "$ref": "#/$defs/VaultPqKeySignature" }
+      },
+      "required": ["pqKey", "signature"],
+      "additionalProperties": false
+    },
+    "VaultHostPqKey": {
+      "description": "One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.",
+      "type": "object",
+      "properties": {
+        "hostKey": { "$ref": "devices.json#/$defs/DeviceKey" },
+        "pqKey": { "$ref": "#/$defs/VaultPqKey" },
+        "signature": { "$ref": "#/$defs/VaultPqKeySignature" }
+      },
+      "required": ["hostKey", "pqKey", "signature"],
+      "additionalProperties": false
+    },
     "WrappedKey": {
       "description": "The vault key, sealed for one host.",
       "type": "object",
@@ -120,6 +151,11 @@
           "description": "Entries removed from the vault, each at its last revision. A removed entry's id never comes back: the server refuses a write to it and a host takes no entry under it. Absent means none.",
           "type": "array",
           "items": { "$ref": "#/$defs/VaultEnded" }
+        },
+        "hostPqKeys": {
+          "description": "The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/VaultHostPqKey" }
         }
       },
       "required": [

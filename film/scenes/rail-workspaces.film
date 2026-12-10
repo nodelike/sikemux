@@ -1,0 +1,24 @@
+# The side rail's workspaces: host pills on top, two workspaces to swipe between, the dots
+# above the footer, and the footer's workspace menu.
+stage 1440 900
+window 1440 900
+signed-in
+project storefront line-shop
+chat Reiner
+title "Host chrome mockups for rails"
+host throne
+host nexus
+project-on throne invoice-parser https://github.com/acme/invoice-parser
+chat-on throne "Fix Remote Session reconnect"
+settle 6
+snap rail-workspaces
+key ctrl-2
+settle 3
+snap rail-workspaces-work
+rclick "throne"
+settle 2
+snap rail-workspaces-host-menu
+key escape
+click "Work"
+settle 2
+snap rail-workspaces-footer-menu

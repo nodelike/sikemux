@@ -4,6 +4,7 @@
 use crate::ui::Clicks;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::FluentBuilder;
@@ -130,6 +131,9 @@ impl Workbench {
         };
         let mut folded: Vec<Folded> = Vec::new();
         for project in &view.workspace.projects {
+            if project.space_home {
+                continue;
+            }
             let here = HostCopy {
                 place: Place::This,
                 project: project.id.clone(),
@@ -163,13 +167,23 @@ impl Workbench {
                 }),
             }
         }
-        let elsewhere = view.workspace.elsewhere.iter().map(|project| Folded {
-            name: project.name.clone(),
-            identity: project.identity.clone(),
-            own: None,
-            clones: Vec::new(),
-            copies: project.copies.iter().map(copy_of).collect(),
-        });
+        let elsewhere = view
+            .workspace
+            .elsewhere
+            .iter()
+            .filter(|project| {
+                !project
+                    .identity
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("ws:space:"))
+            })
+            .map(|project| Folded {
+                name: project.name.clone(),
+                identity: project.identity.clone(),
+                own: None,
+                clones: Vec::new(),
+                copies: project.copies.iter().map(copy_of).collect(),
+            });
         folded.extend(elsewhere);
         let order = &self.preferences().project_order;
         if self.project_sort() == ProjectSort::Manual && !order.is_empty() {
@@ -392,7 +406,15 @@ impl Workbench {
             Some(_) => {
                 let (followed, chosen): (Vec<_>, Vec<_>) =
                     (folded.here()).partition(|project| project.space_followed);
-                (chosen.into_iter().chain(followed)).find_map(|project| project.space.as_deref())
+                if let Some(space) = chosen.iter().find_map(|project| project.space.as_deref()) {
+                    Some(space)
+                } else if chosen.iter().any(|project| project.space_unassigned) {
+                    None
+                } else {
+                    followed
+                        .into_iter()
+                        .find_map(|project| project.space.as_deref())
+                }
             }
             None => (folded.identity.as_ref())
                 .and_then(|identity| self.preferences().elsewhere_spaces.get(identity))
@@ -446,6 +468,8 @@ fn copy_of(copy: &sikemux_view::workspace::ProjectCopy) -> HostCopy {
     }
 }
 
+pub type MenuItems = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
 /// What the copy switch offers: each copy, the one in front ticked, then a copy on each host
 /// without one.
 pub fn copy_menu(
@@ -453,10 +477,22 @@ pub fn copy_menu(
     folded: &Folded,
     cx: &Context<Workbench>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    let open_on = open_on_menu(bench, folded, cx);
+    let copy_to = (!bench.copy_targets(folded).is_empty())
+        .then(|| copy_to_menu(bench, folded, CopyRows::Verb, cx));
+    move |popup, window, cx| {
+        let popup = open_on(popup, window, cx);
+        match &copy_to {
+            Some(copy_to) => copy_to(popup.separator(), window, cx),
+            None => popup,
+        }
+    }
+}
+
+/// Each copy of `folded`, by its host, the one in front ticked; choosing one brings it in front.
+pub fn open_on_menu(bench: &Workbench, folded: &Folded, cx: &Context<Workbench>) -> MenuItems {
     let this = cx.weak_entity();
     let front = bench.front_copy(folded).cloned();
-    let targets = bench.copy_targets(folded);
-    let leaves = bench.rails.copy_leaves_uncommitted;
     let kinds: Vec<sikemux_view::device::HostKind> = folded
         .copies
         .iter()
@@ -464,7 +500,7 @@ pub fn copy_menu(
         .collect();
     let folded = folded.clone();
     let t = Tokens::get(cx).clone();
-    move |mut popup, _, cx| {
+    Rc::new(move |mut popup, _, cx| {
         for (copy, &kind) in folded.copies.iter().zip(&kinds) {
             let (this, chosen, identity) = (this.clone(), copy.clone(), folded.identity.clone());
             let git = copy.git.as_ref();
@@ -498,17 +534,55 @@ pub fn copy_menu(
                     }),
             );
         }
-        if targets.is_empty() {
-            return popup;
-        }
-        popup = popup.separator();
-        for (key, label, reached) in &targets {
-            let (this, from, identity) = (this.clone(), front.clone(), folded.identity.clone());
-            let (key, label) = (key.clone(), label.clone());
+        popup
+    })
+}
+
+/// How [`copy_to_menu`] names a host it offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CopyRows {
+    /// `Copy to <host>`, among other kinds of rows.
+    Verb,
+    /// The host's name and glyph alone, in a menu of only hosts to copy to.
+    Host,
+}
+
+/// A copy of `folded` on each host without one, those in reach first, then whether the copy
+/// brings the uncommitted changes.
+pub fn copy_to_menu(
+    bench: &Workbench,
+    folded: &Folded,
+    rows: CopyRows,
+    cx: &Context<Workbench>,
+) -> MenuItems {
+    let this = cx.weak_entity();
+    let front = bench.front_copy(folded).cloned();
+    let mut targets: Vec<_> = (bench.copy_targets(folded).into_iter())
+        .map(|(key, label, reached)| {
+            let kind = bench.host_kind_at(&bench.place_of(&key));
+            (key, label, reached, kind)
+        })
+        .collect();
+    targets.sort_by_key(|(_, _, reached, _)| !reached);
+    let leaves = bench.rails.copy_leaves_uncommitted;
+    let identity = folded.identity.clone();
+    let t = Tokens::get(cx).clone();
+    Rc::new(move |mut popup, _, cx| {
+        for (key, label, reached, kind) in &targets {
+            let (this, from, identity) = (this.clone(), front.clone(), identity.clone());
+            let (key, label, reached, kind) = (key.clone(), label.clone(), *reached, *kind);
+            let row = match rows {
+                CopyRows::Verb => {
+                    ui::MenuRow::new(t!("Copy to {label}", label = label)).icon(Icon::Copy)
+                }
+                CopyRows::Host => {
+                    let ink = if reached { t.host } else { t.text_tertiary };
+                    ui::MenuRow::new(label.clone())
+                        .mark(move || ui::icon(crate::hosts::host_icon(kind), 13.).text_color(ink))
+                }
+            };
             popup = popup.item(
-                ui::MenuRow::new(t!("Copy to {label}", label = label))
-                    .icon(Icon::Copy)
-                    .when(!reached, |row| row.hint(t!("out of reach")))
+                row.when(!reached, |row| row.hint(t!("out of reach")))
                     .item(cx)
                     .disabled(!reached)
                     .on_click(move |_, _, cx| {
@@ -529,8 +603,9 @@ pub fn copy_menu(
             );
         }
         let this = this.clone();
-        popup.item(
+        popup.separator().item(
             ui::MenuRow::new(t!("Bring uncommitted changes"))
+                .icon(Icon::Git)
                 .item(cx)
                 .checked(!leaves)
                 .on_click(move |_, _, cx| {
@@ -543,7 +618,7 @@ pub fn copy_menu(
                     });
                 }),
         )
-    }
+    })
 }
 
 /// `on <host> ▾`, which opens the copy switch of `folded`.
@@ -748,53 +823,39 @@ fn row_note(
         .into_any_element()
 }
 
-/// The host and how many hold `folded`, at the end of its row: the count of hosts when more than
-/// one holds it, the host's name when only another one does, else nothing. Two clones on one
-/// host count once.
-pub fn where_held(bench: &Workbench, folded: &Folded, cx: &App) -> Option<(AnyElement, f32)> {
-    let t = Tokens::get(cx);
+/// Where `folded` is held, for the row's tooltip, and the front copy's host in quiet text at
+/// the end of its row while another row reads the same name. Nothing when only this host holds it.
+pub fn where_held(
+    bench: &Workbench,
+    folded: &Folded,
+    named_alike: bool,
+    cx: &App,
+) -> (Option<SharedString>, Option<(AnyElement, f32)>) {
     let mut hosts: Vec<&HostCopy> = Vec::new();
     for copy in &folded.copies {
         if !hosts.iter().any(|held| held.place == copy.place) {
             hosts.push(copy);
         }
     }
-    let (label, kind): (SharedString, sikemux_view::device::HostKind) = match hosts.as_slice() {
-        [] => return None,
-        [only] if only.place == Place::This => return None,
-        [only] => (only.host.clone(), bench.host_kind_at(&only.place)),
-        [first, ..] => {
-            let place = bench
-                .front_copy(folded)
-                .map(|copy| &copy.place)
-                .unwrap_or(&first.place);
-            (hosts.len().to_string().into(), bench.host_kind_at(place))
-        }
-    };
-    let text_width = (label.chars().count() as f32 * 6.5).min(56.);
-    let width = crate::theme::ROW_GLYPH + 3. + text_width;
-    Some((
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(3.))
-            .text_color(t.host)
-            .child(crate::hosts::host_glyph(
-                crate::theme::ROW_GLYPH,
-                kind,
-                true,
-                cx,
-            ))
-            .child(
-                ui::text(label, TEXT_2XS, gpui_kit::FontWeight::MEDIUM)
-                    .max_w(px(56.))
-                    .overflow_hidden()
-                    .text_ellipsis(),
-            )
-            .into_any_element(),
-        width,
-    ))
+    if hosts.iter().all(|copy| copy.place == Place::This) {
+        return (None, None);
+    }
+    let names: Vec<&str> = hosts.iter().map(|copy| copy.host.as_ref()).collect();
+    let tip = SharedString::from(t!("On {host}", host = names.join(", ")));
+    let front = bench.front_copy(folded).or(hosts.first().copied());
+    let label = front
+        .filter(|copy| named_alike && copy.place != Place::This)
+        .map(|copy| {
+            let width = (copy.host.chars().count() as f32 * 6.5).min(56.);
+            let text = ui::text(copy.host.clone(), TEXT_2XS, gpui_kit::FontWeight::NORMAL)
+                .flex_none()
+                .max_w(px(56.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_color(Tokens::get(cx).text_tertiary);
+            (text.into_any_element(), width)
+        });
+    (Some(tip), label)
 }
 
 #[cfg(test)]

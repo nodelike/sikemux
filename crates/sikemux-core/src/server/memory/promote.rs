@@ -112,7 +112,7 @@ pub(crate) async fn promote_all(
 fn promote_one(core: &Core, project: &str, id: u64) -> Result<(), String> {
     let _one_at_a_time = core.memory().promotes.locked();
     let path = agents_file(project);
-    let (key, text, file) = {
+    let (key, text, saved) = {
         let mut state = core.memory().state.locked();
         let held = (state.own(project)).ok_or_else(|| format!("#{id} is not this project's"))?;
         let rule = (held.rules.iter().find(|rule| rule.id == id)).ok_or_else(|| {
@@ -123,20 +123,12 @@ fn promote_one(core: &Core, project: &str, id: u64) -> Result<(), String> {
         }
         let (key, text) = (held.key.clone(), rule.text.clone());
         state.promoting = Some(id);
-        let file = core.memory().save(&mut state, &key);
-        (key, text, file)
+        let saved = core.memory().saved(&mut state, &key);
+        (key, text, saved)
     };
-    let gone_on_disk = match file {
-        Some(file) => {
-            file.flush();
-            file.unsaved().map_or(Ok(()), |error| {
-                Err(format!(
-                    "Sikemux could not save that #{id} moved, so {FILE} was left alone: {error}"
-                ))
-            })
-        }
-        None => Ok(()),
-    };
+    let gone_on_disk = saved.map_err(|error| {
+        format!("Sikemux could not save that #{id} moved, so {FILE} was left alone: {error}")
+    });
     let written = gone_on_disk.and_then(|()| match &path {
         Ok(path) => write(path, &text),
         Err(stays) => Err(refusal(id, project, *stays)),

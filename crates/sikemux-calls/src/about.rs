@@ -40,4 +40,6 @@ pub struct Tools {
     pub brew: bool,
     pub aws: bool,
     pub rnd: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wsl_agents: Vec<String>,
 }

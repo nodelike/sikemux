@@ -77,8 +77,6 @@ fn offers_in_reply(core: &Arc<Core>, agent_id: &str) {
     follow_rule(core, agent_id, &project, offers);
 }
 
-/// A worker whose reply says it waits, with nothing set to wake it, is sent back once to set a
-/// wake or say what is left for its lead. Ending that way again makes its report urgent.
 fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
     let caught = unwoken(core, agent_id);
     let mut state = core.harness().questions.state.locked();
@@ -94,7 +92,7 @@ fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
     let lead = (core.names().name(&to)).map_or("your lead".to_owned(), |name| format!("@{name}"));
     let browser_nudge = super::super::goals::first_live_page(core, agent_id).map(|page| {
         format!(
-            " You have a live browser tab open ({}, {}); if you are waiting on the person to sign in, solve a CAPTCHA/OTP, or act in that tab, call `ask` with `kind: \"do\"`, a short `title`, and `tabId: \"{}\"` (then end your turn) instead of pausing in chat — that pins your tab and lets them take it over directly.",
+            " You have a live browser tab open ({}, {}); for login or 2FA check `vault_list` / `vault_fill` (passwords + TOTP) first, and if you are waiting on the person for a CAPTCHA, passkey/Touch ID, non-Vault OTP, or other manual step in that tab, call `ask` with a short `title` and `tabId: \"{}\"` (then end your turn) instead of pausing in chat: that pins your tab and lets them take it over directly.",
             page.id, page.url, page.id
         )
     });
@@ -111,8 +109,6 @@ fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
     });
 }
 
-/// Whoever hears about a worker whose reply says it waits while nothing is set to wake it: its
-/// lead while open, else the project's chief.
 pub(super) fn unwoken(core: &Core, agent_id: &str) -> Option<String> {
     core.names().reports_to(agent_id)?;
     let to = crate::server::roster::hears_of(core, agent_id)
@@ -132,13 +128,10 @@ pub(super) fn unwoken(core: &Core, agent_id: &str) -> Option<String> {
     (!woken).then_some(to)
 }
 
-/// Whether the agent's last turn ended waiting on nothing set to wake it, and Sikemux sent it
-/// back for that, in place of telling its lead.
 pub(crate) fn sent_back_unwoken(core: &Core, agent_id: &str) -> bool {
     (core.harness().questions.state.locked().unwoken).get(agent_id) == Some(&false)
 }
 
-/// Whether the agent's last turn ended waiting on nothing set to wake it.
 pub(crate) fn waits_unwoken(core: &Core, agent_id: &str) -> bool {
     (core.harness().questions.state.locked().unwoken).contains_key(agent_id)
 }
@@ -446,7 +439,6 @@ pub(super) fn tell_phones(core: &Core) {
         state.shown_devices = shown;
         let now: HashMap<String, Asking> = (state.open.iter())
             .filter(|question| question.listed_for_devices())
-            .filter(|question| question.kind != Some(CallKind::Look))
             .filter(|question| {
                 core.person_calls()
                     .question_snoozed_until(&question.id)

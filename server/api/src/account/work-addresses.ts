@@ -15,7 +15,7 @@ import type { Tables } from "../db.ts";
 import { ApiFailure, conflict, notFound, readBody } from "../http.ts";
 import { perUser } from "../limits.ts";
 import { offersFor } from "../orgs/domains.ts";
-import { isUuid } from "../orgs/shared.ts";
+import { isUuid, normalizeSeatEmail } from "../orgs/shared.ts";
 import { addressHash, domainOf } from "./proofs.ts";
 
 /** Where Google sends the person back to: the web app, which finishes on their own session. */
@@ -168,7 +168,11 @@ export function workAddressRoutes({
             );
           const marked = await trx
             .updateTable("work_address_sittings")
-            .set({ proven_at: new Date(), address_hash: hash })
+            .set({
+              proven_at: new Date(),
+              address_hash: hash,
+              email: normalizeSeatEmail(email),
+            })
             .where("id", "=", sitting.id)
             .where("proven_at", "is", null)
             .executeTakeFirst();

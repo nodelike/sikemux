@@ -6,7 +6,7 @@ default-members = ["crates/*", "plugins/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.4"
+version = "0.6.2"
 
 [workspace.dependencies]
 base64 = "0.22"
@@ -68,6 +68,10 @@ opt-level = "z"
 # Cargo drops the profile's strip from a package with an override, so the app's names it again.
 [profile.release.package.sikemux-gpui]
 codegen-units = 16
+opt-level = "z"
+strip = "symbols"
+[profile.release.package.sikemux-host]
+opt-level = "z"
 strip = "symbols"
 
 # Layout and drawing run every frame.
@@ -80,6 +84,8 @@ opt-level = 3
 [profile.release.package.taffy]
 opt-level = 3
 [profile.release.package.gpui-transcript]
+opt-level = 3
+[profile.release.package.gpui-terminal-grid]
 opt-level = 3
 
 # Accounts, pairing, sharing, sign-in keys, config files and web addresses are
@@ -208,8 +214,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.sikemux-wire]
 opt-level = 3
-[profile.release.package.sikemux-view]
-opt-level = 3
 [profile.release.package.vte]
 opt-level = 3
 [profile.release.package.unicode-width]
@@ -253,8 +257,6 @@ opt-level = 3
 [profile.release.package.bstr]
 opt-level = 3
 [profile.release.package.portable-pty]
-opt-level = 3
-[profile.release.package.ring]
 opt-level = 3
 [profile.release.package.base64]
 opt-level = 3
@@ -398,34 +400,228 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.postgres-types]
 opt-level = "z"
+[profile.release.package.sikemux-base]
+opt-level = "z"
+[profile.release.package.sikemux-buildinfo]
+opt-level = "z"
+[profile.release.package.sikemux-client]
+opt-level = "z"
+[profile.release.package.sikemux-kernel]
+opt-level = "z"
+[profile.release.package.sikemux-process]
+opt-level = "z"
+[profile.release.package.sikemux-release]
+opt-level = "z"
+[profile.release.package.gpui-kit]
+opt-level = "z"
+[profile.release.package.gpui-kit-assets]
+opt-level = "z"
+[profile.release.package.gpui-native-view]
+opt-level = "z"
+[profile.release.package.naga]
+opt-level = "z"
+[profile.release.package.read-fonts]
+opt-level = "z"
+[profile.release.package.ttf-parser]
+opt-level = "z"
+[profile.release.package.lsp-types]
+opt-level = "z"
+[profile.release.package.moxcms]
+opt-level = "z"
+[profile.release.package.goblin]
+opt-level = "z"
+[profile.release.package.gimli]
+opt-level = "z"
+[profile.release.package.serde-saphyr]
+opt-level = "z"
+[profile.release.package.jpeg-decoder]
+opt-level = "z"
+[profile.release.package.xml5ever]
+opt-level = "z"
+[profile.release.package.roxmltree]
+opt-level = "z"
+[profile.release.package.simplecss]
+opt-level = "z"
+[profile.release.package.svgtypes]
+opt-level = "z"
+[profile.release.package.chrono]
+opt-level = "z"
+[profile.release.package.tokio-rustls]
+opt-level = "z"
+[profile.release.package.tokio-websockets]
+opt-level = "z"
+[profile.release.package.hyper-rustls]
+opt-level = "z"
+[profile.release.package.tower-http]
+opt-level = "z"
+[profile.release.package.rustls-platform-verifier]
+opt-level = "z"
+[profile.release.package.security-framework]
+opt-level = "z"
+[profile.release.package.iroh-metrics]
+opt-level = "z"
+[profile.release.package.crash-handler]
+opt-level = "z"
+[profile.release.package.crash-context]
+opt-level = "z"
+[profile.release.package.objc2-web-kit]
+opt-level = "z"
+[profile.release.package.objc2-user-notifications]
+opt-level = "z"
+[profile.release.package.objc2-quick-look-ui]
+opt-level = "z"
+[profile.release.package.objc2-av-foundation]
+opt-level = "z"
+[profile.release.package.objc2-core-video]
+opt-level = "z"
+[profile.release.package.objc2-security]
+opt-level = "z"
+[profile.release.package.objc2-system-configuration]
+opt-level = "z"
+[profile.release.package.objc2-core-media]
+opt-level = "z"
+[profile.release.package.objc2-cloud-kit]
+opt-level = "z"
+[profile.release.package.objc2-core-data]
+opt-level = "z"
+[profile.release.package.objc2-core-image]
+opt-level = "z"
+[profile.release.package.aws-lc-sys]
+opt-level = "z"
+[profile.release.package.aws-lc-rs]
+opt-level = "z"
+[profile.release.package.rustls-pki-types]
+opt-level = "z"
+[profile.release.package.webpki-roots]
+opt-level = "z"
+[profile.release.package.ed25519-dalek]
+opt-level = "z"
+[profile.release.package.curve25519-dalek]
+opt-level = "z"
+[profile.release.package.pkcs8]
+opt-level = "z"
+[profile.release.package.der]
+opt-level = "z"
+[profile.release.package.spki]
+opt-level = "z"
+[profile.release.package.pem-rfc7468]
+opt-level = "z"
+[profile.release.package.aes]
+opt-level = "z"
+[profile.release.package.aes-gcm]
+opt-level = "z"
+[profile.release.package.chacha20]
+opt-level = "z"
+[profile.release.package.sha1]
+opt-level = "z"
+[profile.release.package.sha2]
+opt-level = "z"
+[profile.release.package.hmac]
+opt-level = "z"
+[profile.release.package.md-5]
+opt-level = "z"
+[profile.release.package.num-bigint]
+opt-level = "z"
+[profile.release.package.markup5ever]
+opt-level = "z"
+[profile.release.package.markdown]
+opt-level = "z"
+[profile.release.package.pulldown-cmark]
+opt-level = "z"
+[profile.release.package.sikemux-markdown]
+opt-level = "z"
+[profile.release.package.sikemux-fold]
+opt-level = "z"
+[profile.release.package.regex-syntax]
+opt-level = "z"
+[profile.release.package.accesskit]
+opt-level = "z"
+[profile.release.package.accesskit_consumer]
+opt-level = "z"
+[profile.release.package.accesskit_macos]
+opt-level = "z"
+[profile.release.package.flate2]
+opt-level = "z"
+[profile.release.package.miniz_oxide]
+opt-level = "z"
+[profile.release.package.fdeflate]
+opt-level = "z"
+[profile.release.package.async-compression]
+opt-level = "z"
+[profile.release.package.compression-codecs]
+opt-level = "z"
+[profile.release.package.notify]
+opt-level = "z"
+[profile.release.package.fsevent-sys]
+opt-level = "z"
+[profile.release.package.trash]
+opt-level = "z"
+[profile.release.package.tracing]
+opt-level = "z"
+[profile.release.package.tracing-core]
+opt-level = "z"
+[profile.release.package.backtrace]
+opt-level = "z"
+[profile.release.package.addr2line]
+opt-level = "z"
+[profile.release.package.findshlibs]
+opt-level = "z"
+[profile.release.package.encoding_rs]
+opt-level = "z"
+[profile.release.package.unicode-normalization]
+opt-level = "z"
+[profile.release.package.unicode-bidi]
+opt-level = "z"
+[profile.release.package.stringprep]
+opt-level = "z"
+[profile.release.package.lyon_tessellation]
+opt-level = "z"
+[profile.release.package.lyon_path]
+opt-level = "z"
+[profile.release.package.lyon_geom]
+opt-level = "z"
+[profile.release.package.lyon_algorithms]
+opt-level = "z"
+[profile.release.package.kurbo]
+opt-level = "z"
+[profile.release.package.pxfm]
+opt-level = "z"
+[profile.release.package.granit-parser]
+opt-level = "z"
+[profile.release.package.codespan-reporting]
+opt-level = "z"
+[profile.release.package.annotate-snippets]
+opt-level = "z"
+[profile.release.package.zed-font-kit]
+opt-level = "z"
 
 # GPUI from our fork of sonorahq/gpui, published under the gpui-pre names GPUI Kit pins.
 [patch.crates-io]
-gpui-pre = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-apple = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-collections = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-derive-refineable = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-http-client = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-linux = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-macos = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-macros = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-platform = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-refineable = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-scheduler = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-shared-string = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-sum-tree = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-util = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-wgpu = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-windows = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-ztracing = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-gpui-pre-ztracing-macro = { git = "https://github.com/sikemux/gpui", rev = "d50e44e3d0292dfd8f2873d23a0f28a66d92af03" }
-# GPUI Kit with menu icons at the small size, and the pointing hand on every click; all its crates
-# come from the one commit, so they share their types.
-gpui-base = { git = "https://github.com/sikemux/gpui-kit", rev = "e9bd79350a9b974c9fcd1a8b031a2e7fcdedbbeb" }
-gpui-component = { git = "https://github.com/sikemux/gpui-kit", rev = "e9bd79350a9b974c9fcd1a8b031a2e7fcdedbbeb" }
-gpui-component-macros = { git = "https://github.com/sikemux/gpui-kit", rev = "e9bd79350a9b974c9fcd1a8b031a2e7fcdedbbeb" }
-gpui-kit = { git = "https://github.com/sikemux/gpui-kit", rev = "e9bd79350a9b974c9fcd1a8b031a2e7fcdedbbeb" }
-gpui-kit-assets = { git = "https://github.com/sikemux/gpui-kit", rev = "e9bd79350a9b974c9fcd1a8b031a2e7fcdedbbeb" }
+gpui-pre = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-apple = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-collections = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-derive-refineable = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-http-client = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-linux = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-macos = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-macros = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-platform = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-refineable = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-scheduler = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-shared-string = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-sum-tree = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-util = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-wgpu = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-windows = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-ztracing = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+gpui-pre-ztracing-macro = { git = "https://github.com/sikemux/gpui", rev = "46265955ae812cdb68f9a589224741c8d5b329f8" }
+# GPUI Kit with section-scoped small menu icons, the pointing hand on every click, and a find field
+# that keeps the first typed character; all its crates come from the one commit, so they share their types.
+gpui-base = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
+gpui-component = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
+gpui-component-macros = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
+gpui-kit = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
+gpui-kit-assets = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
 # crash-handler 0.7 with 0.8.1's fix for crashing child processes, until minidumper-child takes 0.8.
 crash-handler = { git = "https://github.com/sikemux/crash-handling", rev = "7443679fda95eb546cd4ec33100a13d3c6674aab" }
 # irosashi with C Oniguruma and Shiki's injection rules, until frostybee/irosashi takes them.

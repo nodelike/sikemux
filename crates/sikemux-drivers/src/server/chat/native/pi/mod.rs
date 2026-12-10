@@ -677,6 +677,9 @@ impl Pi {
             .and_then(Value::as_u64)
             .unwrap_or_else(|| self.context_window(slug));
         self.driver.session.locked().context_window = window;
+        if window > 0 {
+            self.driver.sink.context_window(window);
+        }
         Ok(())
     }
 
@@ -786,6 +789,9 @@ impl Backend for Pi {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         driver.session.locked().context_window = window;
+        if window > 0 {
+            driver.sink.context_window(window);
+        }
 
         let mut pi = Self {
             process,

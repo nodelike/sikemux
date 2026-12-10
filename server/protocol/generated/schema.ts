@@ -97,6 +97,11 @@ export const schema = {
             "The stash item the event is about. On stash events but stash.seen, which is about the whole stash.",
           $ref: "#/$defs/StashItemId",
         },
+        foldId: {
+          description: "The fold that finished, on orgs.changed.",
+          type: "string",
+          pattern: "^[0-9a-f-]{36}$",
+        },
       },
       required: ["id", "type", "at"],
       additionalProperties: false,
@@ -692,6 +697,11 @@ export const schema = {
           description:
             "What the confirmation screen says once the fold is done.",
           type: "string",
+        },
+        fromApp: {
+          description:
+            "True when the fold was started from the Sikemux app rather than the web app.",
+          type: "boolean",
         },
       },
       required: [
@@ -1461,6 +1471,18 @@ export const schema = {
       required: ["type"],
       additionalProperties: false,
     },
+    LivePresence: {
+      description: "Hosts only: an org teammate's live host presence changed.",
+      type: "object",
+      properties: {
+        type: { const: "presence" },
+        org: { $ref: "#/$defs/OrgId" },
+        member: { $ref: "#/$defs/OrgMemberId" },
+        online: { type: "boolean" },
+      },
+      required: ["type", "org", "member", "online"],
+      additionalProperties: false,
+    },
     LivePush: {
       description:
         "Hosts only: deliver a notification to one of the account's phones. The blob is sealed on the host with a key only that phone has, and the server passes it on unread. The server answers with pushed.",
@@ -1594,6 +1616,7 @@ export const schema = {
         { $ref: "#/$defs/LivePing" },
         { $ref: "#/$defs/LiveBye" },
         { $ref: "#/$defs/LivePushed" },
+        { $ref: "#/$defs/LivePresence" },
       ],
       discriminator: { propertyName: "type" },
     },
@@ -1669,10 +1692,11 @@ export const schema = {
       properties: {
         macos: { $ref: "#/$defs/ChannelVersions" },
         linux: { $ref: "#/$defs/ChannelVersions" },
+        windows: { $ref: "#/$defs/ChannelVersions" },
         ios: { $ref: "#/$defs/ChannelVersions" },
         android: { $ref: "#/$defs/ChannelVersions" },
       },
-      required: ["macos", "linux", "ios", "android"],
+      required: ["macos", "linux", "windows", "ios", "android"],
       additionalProperties: false,
     },
     ModConflict: {
@@ -1910,6 +1934,102 @@ export const schema = {
       required: ["relays", "minimumVersions"],
       additionalProperties: false,
     },
+    OauthBrokerConfig: {
+      description:
+        "Public OAuth client details the desktop needs to open a brokered provider's sign-in page.",
+      type: "object",
+      properties: {
+        provider: { type: "string", minLength: 1, maxLength: 32 },
+        displayName: { type: "string", minLength: 1, maxLength: 64 },
+        clientId: { type: "string", minLength: 1, maxLength: 256 },
+        authorizationEndpoint: { type: "string", minLength: 1, maxLength: 512 },
+        redirectUri: { type: "string", minLength: 1, maxLength: 512 },
+        defaultScopes: {
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 256 },
+          maxItems: 64,
+        },
+        extraAuthParams: {
+          type: "array",
+          items: { $ref: "#/$defs/OauthParam" },
+          maxItems: 16,
+        },
+        issuer: { type: "string", minLength: 1, maxLength: 512 },
+        issParameterSupported: { type: "boolean" },
+        sendResource: { type: "boolean" },
+      },
+      required: [
+        "provider",
+        "displayName",
+        "clientId",
+        "authorizationEndpoint",
+        "redirectUri",
+        "defaultScopes",
+        "extraAuthParams",
+        "issParameterSupported",
+        "sendResource",
+      ],
+      additionalProperties: false,
+    },
+    OauthBrokerExchangeRequest: {
+      description:
+        "The authorization code and PKCE verifier the desktop sends to trade for tokens.",
+      type: "object",
+      properties: {
+        code: { type: "string", minLength: 1, maxLength: 4096 },
+        codeVerifier: { type: "string", minLength: 43, maxLength: 128 },
+        redirectUri: { type: "string", minLength: 1, maxLength: 512 },
+        resource: { type: "string", minLength: 1, maxLength: 512 },
+      },
+      required: ["code", "codeVerifier", "redirectUri"],
+      additionalProperties: false,
+    },
+    OauthBrokerRefreshRequest: {
+      description:
+        "A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server.",
+      type: "object",
+      properties: {
+        refreshToken: { type: "string", minLength: 1, maxLength: 4096 },
+        resource: { type: "string", minLength: 1, maxLength: 512 },
+      },
+      required: ["refreshToken"],
+      additionalProperties: false,
+    },
+    OauthBrokerRevokeRequest: {
+      description:
+        "A token the desktop asks the broker to revoke at the upstream provider on sign-out.",
+      type: "object",
+      properties: {
+        token: { type: "string", minLength: 1, maxLength: 4096 },
+        tokenTypeHint: { type: "string", minLength: 1, maxLength: 64 },
+      },
+      required: ["token"],
+      additionalProperties: false,
+    },
+    OauthBrokerTokens: {
+      description:
+        "Tokens returned straight from the upstream provider to the desktop; the broker never stores them.",
+      type: "object",
+      properties: {
+        accessToken: { type: "string", minLength: 1, maxLength: 8192 },
+        refreshToken: { type: "string", minLength: 1, maxLength: 8192 },
+        expiresIn: { type: "integer", minimum: 0 },
+        scope: { type: "string", maxLength: 4096 },
+      },
+      required: ["accessToken"],
+      additionalProperties: false,
+    },
+    OauthParam: {
+      description:
+        "An extra query parameter a provider requires on its authorization URL.",
+      type: "object",
+      properties: {
+        key: { type: "string", minLength: 1, maxLength: 64 },
+        value: { type: "string", minLength: 1, maxLength: 256 },
+      },
+      required: ["key", "value"],
+      additionalProperties: false,
+    },
     Org: {
       description: "An org you are in.",
       type: "object",
@@ -1961,6 +2081,11 @@ export const schema = {
         "domain_joining_changed",
         "domain_ours_changed",
         "domain_removed",
+        "repo_rule_added",
+        "repo_rule_removed",
+        "repo_request_created",
+        "repo_request_approved",
+        "repo_request_denied",
         "policy_changed",
         "seat_moved",
         "vault_created",
@@ -2018,6 +2143,12 @@ export const schema = {
           $ref: "#/$defs/OrgTeamName",
         },
         domain: { $ref: "#/$defs/OrgDomainName" },
+        repoRule: {
+          description:
+            "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          type: "string",
+          maxLength: 512,
+        },
         joining: { $ref: "#/$defs/OrgDomainJoining" },
         ours: {
           description:
@@ -2106,6 +2237,12 @@ export const schema = {
       properties: {
         id: { $ref: "#/$defs/OrgDomainId" },
         domain: { $ref: "#/$defs/OrgDomainName" },
+        repoRule: {
+          description:
+            "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          type: "string",
+          maxLength: 512,
+        },
         joining: { $ref: "#/$defs/OrgDomainJoining" },
         record: { $ref: "#/$defs/OrgDomainRecord" },
         verifiedAt: {
@@ -2137,6 +2274,12 @@ export const schema = {
       type: "object",
       properties: {
         domain: { $ref: "#/$defs/OrgDomainName" },
+        repoRule: {
+          description:
+            "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          type: "string",
+          maxLength: 512,
+        },
         joining: { $ref: "#/$defs/OrgDomainJoining" },
       },
       required: ["domain", "joining"],
@@ -2350,6 +2493,13 @@ export const schema = {
         id: { $ref: "#/$defs/OrgMemberId" },
         role: { $ref: "#/$defs/OrgRole" },
         name: { type: ["string", "null"], maxLength: 256 },
+        seatEmail: {
+          description:
+            "The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.",
+          type: "string",
+          minLength: 3,
+          maxLength: 320,
+        },
         imageUrl: { type: ["string", "null"], format: "uri", maxLength: 2048 },
         avatarSeed: {
           description:
@@ -2411,6 +2561,11 @@ export const schema = {
             "Only true: the host keeps what it holds of the org and shows nothing of it.",
           type: "boolean",
         },
+        logo: {
+          description:
+            "Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.",
+          $ref: "#/$defs/OrgLogoId",
+        },
       },
       required: ["id", "name", "role", "plan", "policy"],
       additionalProperties: false,
@@ -2439,6 +2594,12 @@ export const schema = {
         orgId: { $ref: "#/$defs/OrgId" },
         name: { $ref: "#/$defs/OrgName" },
         domain: { $ref: "#/$defs/OrgDomainName" },
+        repoRule: {
+          description:
+            "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          type: "string",
+          maxLength: 512,
+        },
         joining: { $ref: "#/$defs/OrgDomainJoining" },
         seatFree: {
           description:
@@ -2486,6 +2647,119 @@ export const schema = {
       required: ["name"],
       additionalProperties: false,
     },
+    OrgRepoRequest: {
+      description:
+        "A member's request to add a repository to an org's allowed repositories list.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/OrgRepoRequestId" },
+        target: { $ref: "#/$defs/OrgRepoRuleTarget" },
+        status: { $ref: "#/$defs/OrgRepoRequestStatus" },
+        requestedBy: {
+          description:
+            "The name of the member who requested it, or null when unavailable.",
+          type: ["string", "null"],
+          maxLength: 256,
+        },
+        decidedBy: {
+          description:
+            "The name of the owner or admin who decided it, or null while pending.",
+          type: ["string", "null"],
+          maxLength: 256,
+        },
+        createdAt: { type: "string", format: "date-time" },
+        decidedAt: { type: ["string", "null"], format: "date-time" },
+      },
+      required: [
+        "id",
+        "target",
+        "status",
+        "requestedBy",
+        "decidedBy",
+        "createdAt",
+        "decidedAt",
+      ],
+      additionalProperties: false,
+    },
+    OrgRepoRequestCreate: {
+      description:
+        "A repository address submitted by a member for admin approval.",
+      type: "object",
+      properties: { target: { $ref: "#/$defs/OrgRepoRuleTarget" } },
+      required: ["target"],
+      additionalProperties: false,
+    },
+    OrgRepoRequestId: {
+      description: "A repository approval request's id.",
+      type: "string",
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    },
+    OrgRepoRequestList: {
+      description:
+        "Pending repository approval requests for an org, oldest first.",
+      type: "object",
+      properties: {
+        requests: { type: "array", items: { $ref: "#/$defs/OrgRepoRequest" } },
+      },
+      required: ["requests"],
+      additionalProperties: false,
+    },
+    OrgRepoRequestStatus: {
+      description:
+        "Whether a member's repository approval request is waiting, approved, or denied.",
+      type: "string",
+      enum: ["pending", "approved", "denied"],
+    },
+    OrgRepoRule: {
+      description:
+        "An admin-approved Git org prefix or single repository for member auto-discovery.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/OrgRepoRuleId" },
+        kind: { $ref: "#/$defs/OrgRepoRuleKind" },
+        host: { type: "string", minLength: 1, maxLength: 253 },
+        owner: { type: "string", minLength: 1, maxLength: 256 },
+        repo: { type: ["string", "null"], minLength: 1, maxLength: 256 },
+        createdAt: { type: "string", format: "date-time" },
+      },
+      required: ["id", "kind", "host", "owner", "repo", "createdAt"],
+      additionalProperties: false,
+    },
+    OrgRepoRuleAdd: {
+      description:
+        "A Git org prefix or repository address to allowlist for member discovery.",
+      type: "object",
+      properties: { target: { $ref: "#/$defs/OrgRepoRuleTarget" } },
+      required: ["target"],
+      additionalProperties: false,
+    },
+    OrgRepoRuleId: {
+      description: "An allowed repository rule's id.",
+      type: "string",
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    },
+    OrgRepoRuleKind: {
+      description:
+        "Whether an allowlist rule covers an entire Git org prefix or a single repository.",
+      type: "string",
+      enum: ["git_org", "repo"],
+    },
+    OrgRepoRuleList: {
+      description: "The org's allowed Git orgs and repositories, oldest first.",
+      type: "object",
+      properties: {
+        rules: { type: "array", items: { $ref: "#/$defs/OrgRepoRule" } },
+      },
+      required: ["rules"],
+      additionalProperties: false,
+    },
+    OrgRepoRuleTarget: {
+      description:
+        "A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.",
+      type: "string",
+      minLength: 1,
+      maxLength: 512,
+    },
     OrgRole: {
       description:
         "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.",
@@ -2531,6 +2805,18 @@ export const schema = {
           description: "The account's own registrations with the org.",
           type: "array",
           items: { $ref: "#/$defs/SharedProject" },
+        },
+        allowedRepos: {
+          description:
+            "Admin-approved Git org prefixes and single repositories for local discovery on this host.",
+          type: "array",
+          items: { $ref: "#/$defs/OrgRepoRule" },
+        },
+        pendingRepoRequests: {
+          description:
+            "Normalized repository addresses this account has requested for approval in this org.",
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 512 },
         },
       },
       required: ["org", "members", "shares", "mine"],
@@ -2835,6 +3121,15 @@ export const schema = {
             "The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.",
           type: "string",
         },
+        pqKey: {
+          description:
+            "The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published.",
+          $ref: "#/$defs/VaultPqKey",
+        },
+        pqKeySignature: {
+          description: "The host's Ed25519 signature binding pqKey to hostKey.",
+          $ref: "#/$defs/VaultPqKeySignature",
+        },
       },
       required: ["hostKey", "member"],
       additionalProperties: false,
@@ -3025,7 +3320,7 @@ export const schema = {
       description: "The org's key sealed for one host, in URL-safe base64.",
       type: "string",
       pattern: "^[A-Za-z0-9_-]+$",
-      maxLength: 256,
+      maxLength: 4096,
     },
     OrgWrappedKey: {
       description: "The org's key, sealed for one member's host.",
@@ -3359,7 +3654,7 @@ export const schema = {
       description:
         "A web client is the web app in a browser, which may only read its hosts' look.",
       type: "string",
-      enum: ["macos", "linux", "ios", "android", "web"],
+      enum: ["macos", "linux", "windows", "ios", "android", "web"],
     },
     PluginId: {
       description: "The connector a sign-in is for, such as sikemux.github.",
@@ -3805,6 +4100,11 @@ export const schema = {
           description: "Whether this is the account asking.",
           type: "boolean",
         },
+        online: {
+          description:
+            "Whether this member currently has a live host connected.",
+          type: "boolean",
+        },
       },
       required: ["id", "name", "imageUrl", "you"],
       additionalProperties: false,
@@ -3926,6 +4226,13 @@ export const schema = {
         org: { $ref: "#/$defs/OrgId" },
         project: { $ref: "#/$defs/ProjectKey" },
         host: { $ref: "#/$defs/DeviceKey" },
+        repo: {
+          description:
+            "The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured.",
+          type: "string",
+          minLength: 1,
+          maxLength: 512,
+        },
       },
       required: ["org", "project", "host"],
       additionalProperties: false,
@@ -4458,6 +4765,12 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/VaultEnded" },
         },
+        hostPqKeys: {
+          description:
+            "The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping.",
+          type: "array",
+          items: { $ref: "#/$defs/VaultHostPqKey" },
+        },
       },
       required: [
         "generation",
@@ -4570,6 +4883,18 @@ export const schema = {
       minimum: 1,
       maximum: 999999999,
     },
+    VaultHostPqKey: {
+      description:
+        "One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        pqKey: { $ref: "#/$defs/VaultPqKey" },
+        signature: { $ref: "#/$defs/VaultPqKeySignature" },
+      },
+      required: ["hostKey", "pqKey", "signature"],
+      additionalProperties: false,
+    },
     VaultKeysAdd: {
       description:
         "A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself.",
@@ -4585,6 +4910,29 @@ export const schema = {
       },
       required: ["generation", "keys"],
       additionalProperties: false,
+    },
+    VaultPqKey: {
+      description:
+        "A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{1579}$",
+    },
+    VaultPqKeyPut: {
+      description:
+        "A host publishes its ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps.",
+      type: "object",
+      properties: {
+        pqKey: { $ref: "#/$defs/VaultPqKey" },
+        signature: { $ref: "#/$defs/VaultPqKeySignature" },
+      },
+      required: ["pqKey", "signature"],
+      additionalProperties: false,
+    },
+    VaultPqKeySignature: {
+      description:
+        "The host's Ed25519 signature, in unpadded base64url, over `sikemux-vault-pq-key|v1|<hostKey>|<pqKey>`.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{86}$",
     },
     VaultRevision: {
       description:

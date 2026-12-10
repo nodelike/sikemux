@@ -153,8 +153,9 @@ impl Workspaces {
                 return Ok(false);
             }
             // A chief is always titled by its role, never by its greeting, prompt or CLI title.
-            let chief =
-                (saved.projects.iter()).any(|project| project.chief.as_deref() == Some(agent_id));
+            let chief = (saved.projects.iter())
+                .any(|project| project.chief.as_deref() == Some(agent_id))
+                || (saved.spaces.iter()).any(|space| space.chief.as_deref() == Some(agent_id));
             if chief {
                 return Ok(false);
             }

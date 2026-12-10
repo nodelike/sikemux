@@ -15,9 +15,18 @@ use url::Url;
 use super::http::{send_pinned, validate_endpoint_url};
 
 pub const CIMD_CLIENT_ID: &str = "https://sikemux.com/oauth/client-metadata.json";
+pub const DEFAULT_BROKER_ORIGIN: &str = "https://api.sikemux.com";
 pub const CALLBACK_PATH: &str = "/oauth/mcp/callback";
 pub const REFRESH_AHEAD_SECS: u64 = 30;
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub fn broker_origin() -> String {
+    std::env::var(sikemux_process::vars::API_URL)
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_BROKER_ORIGIN.to_owned())
+}
 
 #[cfg(not(test))]
 const KEYCHAIN_SERVICE: &str = if cfg!(debug_assertions) {
@@ -50,6 +59,10 @@ pub struct TokenBundle {
     pub resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_origin: Option<String>,
     #[serde(default)]
     pub mode: TokenMode,
 }
@@ -76,6 +89,8 @@ impl TokenBundle {
             client_secret: None,
             resource: None,
             issuer: None,
+            broker_provider: None,
+            broker_origin: None,
             mode: TokenMode::Bearer,
         }
     }
@@ -92,6 +107,8 @@ impl TokenBundle {
             client_secret: None,
             resource: None,
             issuer: None,
+            broker_provider: None,
+            broker_origin: None,
             mode: TokenMode::Open,
         }
     }
@@ -166,6 +183,43 @@ struct DcrResponse {
 
 #[derive(Deserialize)]
 struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrokerParam {
+    key: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrokerConfigResponse {
+    client_id: String,
+    authorization_endpoint: String,
+    redirect_uri: String,
+    #[serde(default)]
+    default_scopes: Vec<String>,
+    #[serde(default)]
+    extra_auth_params: Vec<BrokerParam>,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    iss_parameter_supported: bool,
+    #[serde(default)]
+    send_resource: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrokerTokensResponse {
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -554,6 +608,153 @@ pub async fn run_browser_oauth(
         client_secret,
         resource: Some(discovery.resource.clone()),
         issuer: Some(discovery.auth_server.issuer.clone()),
+        broker_provider: None,
+        broker_origin: None,
+        mode: TokenMode::OAuth,
+    };
+    Ok((bundle, landed))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_brokered_oauth(
+    http: &Client,
+    server_name: &str,
+    provider: &str,
+    mcp_url: &Url,
+    preset_scopes: &[&str],
+    extra_scopes: Option<&str>,
+    sink: &StreamSink,
+) -> Result<(TokenBundle, sikemux_loopback::Landed), String> {
+    let origin = broker_origin();
+    let config_url = validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/config"))?;
+    let config: BrokerConfigResponse =
+        fetch_broker_json(http, Method::GET, &config_url, None).await?;
+
+    let callback = Callback::bind_any(
+        CALLBACK_PATH,
+        Finish::Page(Endings::sign_in("Sikemux", SIKEMUX_MARK)),
+    )
+    .await
+    .map_err(|error| error.0)?;
+    let loopback_url = Url::parse(callback.redirect_uri())
+        .map_err(|error| format!("invalid loopback callback URL: {error}"))?;
+    let loopback_port = loopback_url
+        .port()
+        .ok_or_else(|| "loopback callback is missing a port".to_owned())?;
+
+    let verifier = random_urlsafe(32)?;
+    let challenge = pkce_s256(&verifier);
+    let csrf = random_urlsafe(24)?;
+    let broker_state = format!("smx1.{loopback_port}.{csrf}");
+    let resource = canonical_resource_uri(mcp_url);
+
+    let mut scopes = BTreeSet::new();
+    if preset_scopes.is_empty() {
+        for scope in &config.default_scopes {
+            if !scope.is_empty() {
+                scopes.insert(scope.clone());
+            }
+        }
+    } else {
+        for scope in preset_scopes {
+            if !scope.is_empty() {
+                scopes.insert((*scope).to_owned());
+            }
+        }
+    }
+    if let Some(extra) = extra_scopes {
+        for scope in extra.split_whitespace() {
+            if !scope.is_empty() {
+                scopes.insert(scope.to_owned());
+            }
+        }
+    }
+
+    let mut auth_url = validate_endpoint_url(&config.authorization_endpoint)?;
+    {
+        let mut query = auth_url.query_pairs_mut();
+        query.append_pair("response_type", "code");
+        query.append_pair("client_id", &config.client_id);
+        query.append_pair("redirect_uri", &config.redirect_uri);
+        query.append_pair("code_challenge", &challenge);
+        query.append_pair("code_challenge_method", "S256");
+        query.append_pair("state", &broker_state);
+        if config.send_resource {
+            query.append_pair("resource", &resource);
+        }
+        if !scopes.is_empty() {
+            let joined = scopes.into_iter().collect::<Vec<_>>().join(" ");
+            query.append_pair("scope", &joined);
+        }
+        for param in &config.extra_auth_params {
+            query.append_pair(&param.key, &param.value);
+        }
+    }
+
+    if sink.send(json!({ "url": auth_url.as_str() })).is_err() {
+        return Err("sign-in was cancelled".into());
+    }
+
+    let landed = tokio::time::timeout(SIGN_IN_TIMEOUT, callback.code(&csrf))
+        .await
+        .map_err(|_| format!("{server_name} sign-in timed out in the browser"))?
+        .map_err(|error| error.0)?;
+
+    if config.iss_parameter_supported {
+        if let Some(expected_issuer) = config.issuer.as_deref() {
+            match landed.issuer() {
+                Some(iss) if issuer_matches(expected_issuer, iss) => {}
+                Some(iss) => {
+                    let reason = format!(
+                        "OAuth callback issuer mismatch: expected {expected_issuer}, got {iss}"
+                    );
+                    landed.answer(Err(reason.clone())).await;
+                    return Err(reason);
+                }
+                None => {
+                    let reason = "OAuth callback omitted required `iss` parameter".to_owned();
+                    landed.answer(Err(reason.clone())).await;
+                    return Err(reason);
+                }
+            }
+        }
+    }
+
+    let exchange_url =
+        validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/exchange"))?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("code".into(), json!(landed.code()));
+    payload.insert("codeVerifier".into(), json!(verifier));
+    payload.insert("redirectUri".into(), json!(config.redirect_uri));
+    if config.send_resource {
+        payload.insert("resource".into(), json!(resource));
+    }
+    let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    let tokens: BrokerTokensResponse =
+        match fetch_broker_json(http, Method::POST, &exchange_url, Some(body)).await {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                landed.answer(Err(error.clone())).await;
+                return Err(error);
+            }
+        };
+
+    let expires_at_unix = tokens
+        .expires_in
+        .map(|secs| now_unix().saturating_add(secs));
+    let bundle = TokenBundle {
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expires_at_unix,
+        scope: tokens.scope,
+        token_endpoint: None,
+        revocation_endpoint: None,
+        client_id: Some(config.client_id),
+        client_secret: None,
+        resource: config.send_resource.then_some(resource),
+        issuer: config.issuer,
+        broker_provider: Some(provider.to_owned()),
+        broker_origin: Some(origin),
         mode: TokenMode::OAuth,
     };
     Ok((bundle, landed))
@@ -611,6 +812,31 @@ pub async fn refresh_tokens(http: &Client, current: &TokenBundle) -> Result<Toke
         .as_deref()
         .filter(|t| !t.is_empty())
         .ok_or_else(|| "no refresh token available; sign in again".to_owned())?;
+    if let Some(provider) = current.broker_provider.as_deref() {
+        let origin = current.broker_origin.clone().unwrap_or_else(broker_origin);
+        let refresh_url =
+            validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/refresh"))?;
+        let mut payload = serde_json::Map::new();
+        payload.insert("refreshToken".into(), json!(refresh_token));
+        if let Some(resource) = &current.resource {
+            payload.insert("resource".into(), json!(resource));
+        }
+        let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+        let refreshed: BrokerTokensResponse =
+            fetch_broker_json(http, Method::POST, &refresh_url, Some(body)).await?;
+        let mut next = current.clone();
+        next.access_token = refreshed.access_token;
+        if let Some(new_refresh) = refreshed.refresh_token.filter(|t| !t.is_empty()) {
+            next.refresh_token = Some(new_refresh);
+        }
+        next.expires_at_unix = refreshed
+            .expires_in
+            .map(|secs| now_unix().saturating_add(secs));
+        if let Some(scope) = refreshed.scope {
+            next.scope = Some(scope);
+        }
+        return Ok(next);
+    }
     let token_endpoint = current
         .token_endpoint
         .as_deref()
@@ -645,12 +871,6 @@ pub async fn refresh_tokens(http: &Client, current: &TokenBundle) -> Result<Toke
 }
 
 pub async fn revoke_tokens(http: &Client, bundle: &TokenBundle) {
-    let Some(endpoint) = bundle.revocation_endpoint.as_deref() else {
-        return;
-    };
-    let Ok(url) = validate_endpoint_url(endpoint) else {
-        return;
-    };
     let mut tokens_to_revoke = Vec::new();
     if let Some(refresh) = bundle.refresh_token.as_deref().filter(|t| !t.is_empty()) {
         tokens_to_revoke.push(("refresh_token", refresh));
@@ -658,6 +878,32 @@ pub async fn revoke_tokens(http: &Client, bundle: &TokenBundle) {
     if !bundle.access_token.is_empty() {
         tokens_to_revoke.push(("access_token", bundle.access_token.as_str()));
     }
+    if let Some(provider) = bundle.broker_provider.as_deref() {
+        let origin = bundle.broker_origin.clone().unwrap_or_else(broker_origin);
+        let Ok(url) = validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/revoke"))
+        else {
+            return;
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        for (hint, token) in tokens_to_revoke {
+            let Ok(body) = serde_json::to_vec(&json!({
+                "token": token,
+                "tokenTypeHint": hint,
+            })) else {
+                continue;
+            };
+            let _ = send_pinned(http, Method::POST, &url, &headers, &[], Some(body)).await;
+        }
+        return;
+    }
+    let Some(endpoint) = bundle.revocation_endpoint.as_deref() else {
+        return;
+    };
+    let Ok(url) = validate_endpoint_url(endpoint) else {
+        return;
+    };
     for (hint, token) in tokens_to_revoke {
         let mut form = vec![
             ("token", token.to_owned()),
@@ -685,6 +931,39 @@ pub async fn revoke_tokens(http: &Client, bundle: &TokenBundle) {
         )
         .await;
     }
+}
+
+async fn fetch_broker_json<T: serde::de::DeserializeOwned>(
+    http: &Client,
+    method: Method,
+    url: &Url,
+    body: Option<Vec<u8>>,
+) -> Result<T, String> {
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    if body.is_some() {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    let (_, response) = send_pinned(http, method, url, &headers, &[], body).await?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        if let Ok(err_json) = serde_json::from_str::<Value>(&text) {
+            if let Some(msg) = err_json
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+            {
+                return Err(msg.to_owned());
+            }
+        }
+        return Err(format!(
+            "OAuth broker returned HTTP {status}: {}",
+            short_body(&text)
+        ));
+    }
+    serde_json::from_str::<T>(&text)
+        .map_err(|error| format!("invalid OAuth broker response: {error}"))
 }
 
 async fn exchange_token_form(

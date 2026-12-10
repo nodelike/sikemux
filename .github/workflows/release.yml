@@ -432,7 +432,7 @@ jobs:
       # the build; every crate's would need more memory than a runner has, and double it.
       - &keep_symbols
         name: Leave the symbols in for the dSYM
-        run: mkdir -p "${CARGO_HOME:-$HOME/.cargo}" && printf '[profile.release]\nstrip = "none"\ndebug = "line-tables-only"\n[profile.release.package."*"]\ndebug = false\n[profile.release.package.sikemux-gpui]\nstrip = "none"\n' >>"${CARGO_HOME:-$HOME/.cargo}/config.toml"
+        run: mkdir -p "${CARGO_HOME:-$HOME/.cargo}" && printf '[profile.release]\nstrip = "none"\ndebug = "line-tables-only"\n[profile.release.package."*"]\ndebug = false\n[profile.release.package.sikemux-gpui]\nstrip = "none"\n[profile.release.package.sikemux-host]\nstrip = "none"\n' >>"${CARGO_HOME:-$HOME/.cargo}/config.toml"
 
       - name: Build the core
         env:

@@ -11,8 +11,6 @@ use gpui_kit::{
 use sikemux_calls::call;
 use sikemux_calls::hosts::{HostRow, Reach as HostReach};
 use sikemux_calls::params::NoParams;
-use sikemux_corekit::accounts;
-use sikemux_view::device::AccountOrg;
 use sikemux_view::host_stats::HostAbout;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::accounts::protocol::RevokeReason;
@@ -63,17 +61,6 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "Between hosts",
         "Bring changes you haven't committed",
         "bring uncommitted changes transfer",
-    ),
-    section(
-        Account,
-        "Orgs",
-        "orgs org team teams groups plan billing members new org",
-    ),
-    row(
-        Account,
-        "Orgs",
-        "Add an account",
-        "add account org seat another work fold link merge",
     ),
     section(Account, "Delete account", "delete account… remove web"),
 ];
@@ -614,176 +601,6 @@ fn between_hosts(
     rows::section(n!("Between hosts"), None, None, lit, body, cx)
 }
 
-fn plan_state(org: &AccountOrg, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
-    let (mark, label, color) = match org.active {
-        true => (
-            ui::dot(ui::Tone::Ok, cx).into_any_element(),
-            match org.preview {
-                true => t!("Free during preview"),
-                false => t!("Active"),
-            },
-            t.text_secondary,
-        ),
-        false => (
-            ui::plan_lapsed_mark(10., cx).into_any_element(),
-            t!("Plan lapsed"),
-            t.warn,
-        ),
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .text_size(theme::ui_text(TEXT_2XS_H))
-        .text_color(color)
-        .child(mark)
-        .child(label)
-        .into_any_element()
-}
-
-fn open_web(
-    id: &'static str,
-    label: &'static str,
-    path: &'static str,
-    variant: ui::Variant,
-    this: &Entity<Workbench>,
-) -> ui::Button {
-    let this = this.clone();
-    ui::Button::new(id, label, variant)
-        .trail(ui::icon(Icon::ExternalLink, 11.))
-        .on_click(move |_, _, cx| {
-            this.update(cx, |_, cx| {
-                cx.open_url(&format!("{}{path}", accounts::app_base()))
-            })
-        })
-}
-
-/// The orgs the account is in, each with its role and whether its plan runs.
-fn orgs_section(
-    bench: &Workbench,
-    orgs: &[AccountOrg],
-    lit: bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let add_control: AnyElement = match bench.adding_account.as_ref() {
-        Some(state) => {
-            let copy_this = this.clone();
-            let cancel_this = this.clone();
-            let status = if state.busy {
-                t!("Starting sign-in…")
-            } else {
-                t!("Waiting for sign-in…")
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(ui::working(12., t.accent))
-                .child(
-                    div()
-                        .text_size(theme::ui_text(TEXT_2XS_H))
-                        .text_color(t.text_secondary)
-                        .child(status),
-                )
-                .when(state.link.is_some(), |row| {
-                    row.child(
-                        ui::Button::new(
-                            "account-add-copy",
-                            if state.copied {
-                                t!("Copied")
-                            } else {
-                                t!("Copy link")
-                            },
-                            ui::Variant::Outline,
-                        )
-                        .icon(if state.copied {
-                            Icon::Check
-                        } else {
-                            Icon::Copy
-                        })
-                        .on_click(move |_, _, cx| {
-                            copy_this.update(cx, |bench, cx| bench.copy_add_account_link(cx))
-                        }),
-                    )
-                })
-                .child(
-                    ui::Button::new("account-add-cancel", t!("Cancel"), ui::Variant::Ghost)
-                        .on_click(move |_, _, cx| {
-                            cancel_this.update(cx, |bench, cx| bench.cancel_add_account(cx))
-                        }),
-                )
-                .into_any_element()
-        }
-        None => {
-            let start_this = this.clone();
-            ui::Button::new(
-                "account-add-account",
-                t!("Add an account"),
-                ui::Variant::Outline,
-            )
-            .icon(Icon::Plus)
-            .on_click(move |_, _, cx| {
-                start_this.update(cx, |bench, cx| bench.start_add_account(cx))
-            })
-            .into_any_element()
-        }
-    };
-    let body = div()
-        .flex()
-        .flex_col()
-        .children(orgs.iter().map(|org| {
-            rows::row_with(
-                Some(ui::org_mark(&org.name, &org.id, 24.).into_any_element()),
-                org.name.clone(),
-                Some(ui::org_role_name(org.role).into()),
-                plan_state(org, cx),
-                cx,
-            )
-        }))
-        .child(rows::row(
-            t!("Add an account"),
-            Some(t!(
-                "Bring an org seat from another account into this session."
-            )),
-            add_control,
-            cx,
-        ))
-        .child(rows::row_keeping_control(
-            None,
-            t!("People, groups, billing and each org's policy are on app.sikemux.com"),
-            None,
-            open_web(
-                "account-orgs-open",
-                t!("Open"),
-                "/team",
-                ui::Variant::Outline,
-                this,
-            ),
-            cx,
-        ));
-    rows::section_with(
-        n!("Orgs"),
-        (!orgs.is_empty()).then(|| orgs.len().to_string().into()),
-        Some(
-            open_web(
-                "account-org-new",
-                t!("New org"),
-                "/team",
-                ui::Variant::Outline,
-                this,
-            )
-            .into_any_element(),
-        ),
-        Some(t!("The orgs you're in. Their model keys and skills show beside your own.").into()),
-        lit,
-        body,
-        cx,
-    )
-}
-
 fn delete_section(lit: bool, this: &Entity<Workbench>, cx: &App) -> AnyElement {
     let this = this.clone();
     let delete = ui::Button::new(
@@ -846,14 +663,12 @@ pub fn render(
         ),
     };
     let signed_in = account.is_some();
-    let orgs: Vec<_> = accounts::shown_orgs(account).cloned().collect();
     let mut sections = vec![
         rows::section(n!("Account"), None, None, lit("Account"), hero, cx),
         your_hosts(bench, fields, signed_in, lit("Your hosts"), this, cx),
     ];
     if signed_in {
         sections.push(between_hosts(bench, fields, lit("Between hosts"), this, cx));
-        sections.push(orgs_section(bench, &orgs, lit("Orgs"), this, cx));
         sections.push(delete_section(lit("Delete account"), this, cx));
     }
     sections

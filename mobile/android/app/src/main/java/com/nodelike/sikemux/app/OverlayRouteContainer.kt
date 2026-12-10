@@ -15,7 +15,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,6 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.artifacts.ArtifactItem
+import com.nodelike.sikemux.artifacts.ArtifactLife
 import com.nodelike.sikemux.artifacts.ArtifactScreen
 import com.nodelike.sikemux.asks.CallScreen
 import com.nodelike.sikemux.auth.DeleteAccountScreen
@@ -166,52 +170,93 @@ internal fun OverlayRoute(
             else -> null
         }
     HostScopedTheme(container, hostCore) {
-        when (currentRoute) {
-            is Route.Chat -> ChatHostScreen(currentRoute, container, goBack)
-            is Route.NewChat -> NewChatHostScreen(currentRoute, container, goBack)
-            is Route.Call ->
-                CallScreen(
-                    store = container.callStore,
-                    core = currentRoute.core,
-                    callId = currentRoute.callId,
-                    onBack = goBack,
-                    onOpenCall = { core, id -> container.router.replaceTop(Route.Call(core, id)) },
-                    onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
-                    onOpenArtifact = { core, pageId, title ->
-                        container.router.push(Route.Artifact(core, pageId, title))
-                    },
-                    onSecure = onCallSecure,
-                    hostFiles = container.hostFiles,
-                )
-            is Route.Artifact ->
-                ArtifactScreen(
-                    store = container.artifactStore,
-                    item = resolveArtifactItem(container, currentRoute),
-                    onBack = goBack,
-                    hub = container.hub,
-                    onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
-                )
-            is Route.Pairing ->
-                PairingScreen(
-                    core = currentRoute.core,
-                    hub = container.hub,
-                    identityStore = container.identityStore,
-                    hostJoins = container.hostJoins,
-                    onBack = goBack,
-                    onHostSignInCode = { _ -> container.router.push(Route.HostSignIn()) },
-                )
-            is Route.HostSignIn ->
-                HostSignInScreen(
-                    store = container.accountStore,
-                    onBack = goBack,
-                    onDone = {
-                        container.accountStore.hosts.read()
-                        container.router.pop()
-                    },
-                )
-            Route.DeleteAccount -> DeleteAccountScreen(container.accountStore, goBack)
-            is Route.ShareChat -> ShareChatRoute(currentRoute, container)
-            Route.Home, Route.SignIn -> Unit
+        key(routeKey(currentRoute)) {
+            when (currentRoute) {
+                is Route.Chat -> ChatHostScreen(currentRoute, container, goBack)
+                is Route.NewChat -> NewChatHostScreen(currentRoute, container, goBack)
+                is Route.Call ->
+                    CallScreen(
+                        hub = container.hub,
+                        store = container.callStore,
+                        core = currentRoute.core,
+                        callId = currentRoute.callId,
+                        onBack = goBack,
+                        onOpenCall = { core, id -> container.router.replaceTop(Route.Call(core, id)) },
+                        onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
+                        onOpenArtifact = { core, pageId, title ->
+                            container.router.push(Route.Artifact(core, pageId, title))
+                        },
+                        onOpenPlaybook = container.router::openPlaybookSheet,
+                        onSecure = onCallSecure,
+                        hostFiles = container.hostFiles,
+                    )
+                is Route.Artifact ->
+                    ArtifactScreen(
+                        store = container.artifactStore,
+                        item = resolveArtifactItem(container, currentRoute),
+                        onBack = goBack,
+                        hub = container.hub,
+                        onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
+                    )
+                is Route.Pairing ->
+                    PairingScreen(
+                        core = currentRoute.core,
+                        hub = container.hub,
+                        identityStore = container.identityStore,
+                        hostJoins = container.hostJoins,
+                        onBack = goBack,
+                        onHostSignInCode = { _ -> container.router.push(Route.HostSignIn()) },
+                    )
+                is Route.HostSignIn ->
+                    HostSignInScreen(
+                        store = container.accountStore,
+                        onBack = goBack,
+                        onDone = {
+                            container.accountStore.hosts.read()
+                            container.router.pop()
+                        },
+                    )
+                Route.DeleteAccount -> DeleteAccountScreen(container.accountStore, goBack)
+                is Route.ShareChat -> ShareChatRoute(currentRoute, container)
+                Route.Home, Route.SignIn -> Unit
+            }
         }
+    }
+}
+
+internal fun routeKey(route: Route): Any =
+    when (route) {
+        is Route.Chat -> "chat:${route.core}:${route.agentId}"
+        is Route.Call -> "call:${route.core}:${route.callId}"
+        is Route.Artifact -> "artifact:${route.core}:${route.pageId}"
+        is Route.Pairing -> "pairing:${route.core}"
+        is Route.NewChat ->
+            "new-chat:${route.core.orEmpty()}:${route.projectId.orEmpty()}:${route.launcherId.orEmpty()}"
+        is Route.ShareChat -> "share:${route.shareId}"
+        Route.Home, Route.SignIn, is Route.HostSignIn, Route.DeleteAccount -> route
+    }
+
+@Composable
+internal fun resolveArtifactItem(
+    container: AppContainer,
+    route: Route.Artifact,
+): ArtifactItem {
+    val lists by container.artifactStore.lists.collectAsState()
+    return remember(lists, route) {
+        lists.values
+            .asSequence()
+            .flatMap { it.items.asSequence() }
+            .firstOrNull { it.core == route.core && it.id == route.pageId }
+            ?: ArtifactItem(
+                core = route.core,
+                id = route.pageId,
+                title = route.title ?: "Artifact",
+                project = null,
+                agent = null,
+                shownAtMs = System.currentTimeMillis(),
+                versions = 0L,
+                life = ArtifactLife.WithAsk,
+                shared = null,
+            )
     }
 }

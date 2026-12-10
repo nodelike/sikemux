@@ -7,10 +7,10 @@ use crate::server::remote_state::RemoteParts;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use reqwest::Method;
-use ring::rand::{SecureRandom, SystemRandom};
 use sikemux_process::sync::Locked;
 
 use super::account::api::{as_host, host_request};

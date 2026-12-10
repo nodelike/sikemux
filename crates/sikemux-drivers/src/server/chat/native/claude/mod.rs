@@ -45,9 +45,6 @@ pub use config::{saved_window, terminal_cache_env};
 use control::Control;
 use reader::{Asking, Reader, ReaderState, Shared, Turn};
 
-/// Claude Code tells the model it writes to a terminal, so charts went to text the chat cannot draw.
-const SHOWING_PAGES: &str = "Your replies show in Sikemux's chat, not a terminal. Show a chart, diagram, mockup or comparison as an HTML page with page_preview then page_show.";
-
 /// Claude Code offers its claude.ai Artifact tools to any caller it does not know as the SDK,
 /// which `CLAUDE_ENTRYPOINT` must not be; they cost about 13K tokens on every new chat.
 const CLAUDE_AI_ARTIFACT_TOOLS: &str = "Artifact,ArtifactComments,ArtifactData,ArtifactCheck";
@@ -405,11 +402,20 @@ impl Claude {
         shared.locked().tool_hook = rotates;
         let account = account_root(AgentKind::Claude, None, &launch.env);
         let autocompact_model = effective_autocompact_model(model, account.as_deref());
+        let learned_size = autocompact_model.as_deref().and_then(|model| {
+            if claude_model::names_long_window(model) {
+                Some(claude_model::LONG_WINDOW)
+            } else {
+                account
+                    .as_deref()
+                    .and_then(|root| claude_windows::of(root, model))
+            }
+        });
         args.extend([
             "--autocompact".to_owned(),
             format!(
                 "{}k",
-                cap::claude_window(autocompact_model.as_deref()) / 1000
+                cap::claude_compact_window(autocompact_model.as_deref(), learned_size) / 1000
             ),
         ]);
         if let Some(model) = model {
@@ -417,7 +423,10 @@ impl Claude {
         }
         let tools = servers::tool_servers(launch);
         let sikemux_lines: &[&str] = if servers::offers_sikemux_tools(&tools) {
-            &[crate::server::gestures::PERSONALITY, SHOWING_PAGES]
+            &[
+                crate::server::gestures::PERSONALITY,
+                crate::server::gestures::CHAT_VISUALS,
+            ]
         } else {
             &[]
         };

@@ -37,7 +37,8 @@ pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};
 pub use file_card::{file_head, Opens};
 pub use find_bar::FindBar;
 pub use floats::{
-    card_tooltip, float, menu, menu_button, tooltip, MenuRow, FLOAT_INSET, PANEL_INSET,
+    card_tooltip, float, icon_gutter, marked_item, menu, menu_button, menu_label, tooltip, MenuRow,
+    FLOAT_INSET, PANEL_INSET,
 };
 pub use gpui_clicks::Clicks;
 pub(crate) use lists::relist;
@@ -53,8 +54,8 @@ use std::f32::consts::TAU;
 
 use gpui_kit::{
     canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Render,
-    SharedString, Stateful, Styled, StyledText, Svg, Window,
+    HighlightStyle, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder,
+    Render, SharedString, Stateful, Styled, StyledImage, StyledText, Svg, Window,
 };
 
 use sikemux_view::workspace::AgentFace;
@@ -258,6 +259,23 @@ pub fn still_mark(
 /// Someone's initials on a colour of their own, picked by `key` when there is one, else
 /// their name, as today's history and code host draw people without a picture.
 pub fn initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
+    let hue = hue_of(if key.is_empty() { name } else { key });
+    initials_disc(name, size)
+        .rounded_full()
+        .bg(gpui_kit::hsla(hue, 0.62, 0.64, 1.))
+        .text_color(Tokens::get(cx).on_accent)
+}
+
+/// A person's initials on a quiet tint of their own hue, as [`org_mark`] draws an org's letter.
+pub fn quiet_initials(name: &str, key: &str, size: f32) -> Div {
+    let hue = hue_of(if key.is_empty() { name } else { key });
+    initials_disc(name, size)
+        .rounded_full()
+        .bg(gpui_kit::hsla(hue, 0.5, 0.5, 0.2))
+        .text_color(gpui_kit::hsla(hue, 0.6, 0.68, 1.))
+}
+
+fn initials_disc(name: &str, size: f32) -> Div {
     let parts: Vec<&str> = name.split_whitespace().collect();
     let initials: String = match parts.as_slice() {
         [] => "?".into(),
@@ -269,31 +287,43 @@ pub fn initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
             .collect::<String>()
             .to_uppercase(),
     };
-    let hue = hue_of(if key.is_empty() { name } else { key });
     div()
         .size(px(size))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
-        .bg(gpui_kit::hsla(hue, 0.62, 0.64, 1.))
-        .text_color(Tokens::get(cx).on_accent)
         .text_size(px(size * 0.47))
         .font_weight(FontWeight::SEMIBOLD)
         .child(initials)
 }
 
 /// A hue of its own for `key`, as a fraction of the colour wheel.
-fn hue_of(key: &str) -> f32 {
+pub(crate) fn hue_of(key: &str) -> f32 {
     let hash = key.chars().fold(0u32, |hash, character| {
         hash.wrapping_mul(31).wrapping_add(character as u32)
     });
     (hash % 360) as f32 / 360.
 }
 
-/// An org's first letter in a rounded square tinted a colour of its own, picked by its id.
-pub fn org_mark(name: &str, id: &str, size: f32) -> Div {
+/// An org's logo in a rounded square, or its first letter tinted by its id when it has none.
+pub fn org_mark(name: &str, id: &str, size: f32, cx: &App) -> Div {
+    if let Some(logo) = cx
+        .try_global::<crate::picture::OrgLogos>()
+        .and_then(|logos| logos.image(id))
+    {
+        return div()
+            .size(px(size))
+            .flex_none()
+            .rounded(theme::radius_2())
+            .overflow_hidden()
+            .child(
+                img(logo)
+                    .size_full()
+                    .rounded(theme::radius_2())
+                    .object_fit(ObjectFit::Cover),
+            );
+    }
     let hue = hue_of(id);
     let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     div()
@@ -509,6 +539,40 @@ pub fn dot(tone: Tone, cx: &App) -> Div {
         }
         Tone::Failed => dot.bg(t.danger),
     }
+}
+
+pub fn proof_badge(badge: &sikemux_view::proof::ProofBadge, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let (glyph, icon_color, text_color) = match badge.state {
+        sikemux_view::proof::ProofState::Verified => (Icon::ShieldCheck, t.live, t.text_secondary),
+        sikemux_view::proof::ProofState::Failed => (Icon::AlertCircle, t.danger, t.danger),
+        sikemux_view::proof::ProofState::Unverified | sikemux_view::proof::ProofState::Unknown => {
+            (Icon::Warning, t.warn, t.warn)
+        }
+    };
+    let text = match (badge.state, badge.passed) {
+        (sikemux_view::proof::ProofState::Verified, count) if count > 1 => {
+            format!("{} ({count})", badge.label)
+        }
+        _ => badge.label.clone(),
+    };
+    div()
+        .flex_none()
+        .h(px(19.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .rounded(theme::radius_2())
+        .bg(t.surface_raised)
+        .border(theme::border())
+        .border_color(t.border)
+        .text_size(theme::ui_text(theme::TEXT_2XS_H))
+        .font_features(theme::tabular())
+        .text_color(text_color)
+        .whitespace_nowrap()
+        .child(icon(glyph, 11.).text_color(icon_color))
+        .child(text)
 }
 
 /// The spinner a row of running work ends on.

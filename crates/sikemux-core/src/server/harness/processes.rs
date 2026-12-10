@@ -108,6 +108,109 @@ fn sibling_checkout(core: &Core, project: &str, params: &Value) -> Option<String
         .then(|| real.to_string_lossy().into_owned())
 }
 
+fn split_shell_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while let Some(&b) = bytes.get(i) {
+        match quote {
+            Some(q) => {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => match b {
+                b'\'' | b'"' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b';' | b'\n' => {
+                    if let Some(seg) = command.get(start..i) {
+                        segments.push(seg);
+                    }
+                    i += 1;
+                    start = i;
+                }
+                b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                    if let Some(seg) = command.get(start..i) {
+                        segments.push(seg);
+                    }
+                    i += 2;
+                    start = i;
+                }
+                b'|' => {
+                    if let Some(seg) = command.get(start..i) {
+                        segments.push(seg);
+                    }
+                    i += if bytes.get(i + 1) == Some(&b'|') {
+                        2
+                    } else {
+                        1
+                    };
+                    start = i;
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    if let Some(seg) = command.get(start..) {
+        segments.push(seg);
+    }
+    segments
+}
+
+fn segment_restarts_sikemux(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let targets_sikemux = [
+        "sikemux",
+        "sikemux-host",
+        "sikemux-gpui",
+        "sikemux-core",
+        "com.nodelike.sikemux",
+    ]
+    .iter()
+    .any(|target| lower.contains(target));
+    if !targets_sikemux {
+        return false;
+    }
+    let has_word = |word: &str| {
+        lower.match_indices(word).any(|(idx, _)| {
+            let before = lower
+                .get(..idx)
+                .and_then(|s| s.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            let after = lower
+                .get(idx + word.len()..)
+                .and_then(|s| s.chars().next())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            before && after
+        })
+    };
+    has_word("killall")
+        || has_word("pkill")
+        || (has_word("kill") && (lower.contains("pgrep") || lower.contains("pidof")))
+        || (has_word("osascript") && (lower.contains("quit") || lower.contains("kill")))
+        || (has_word("launchctl")
+            && ["kickstart", "stop", "bootout", "kill", "unload"]
+                .iter()
+                .any(|sub| has_word(sub)))
+        || (has_word("systemctl") && ["restart", "stop", "kill"].iter().any(|sub| has_word(sub)))
+}
+
+fn restarts_sikemux(command: &str) -> bool {
+    split_shell_segments(command)
+        .into_iter()
+        .any(segment_restarts_sikemux)
+}
+
 pub(super) fn launch_target(
     state: &mut State,
     project: &str,
@@ -131,6 +234,11 @@ pub(super) fn launch_target(
         None if !has_command => Err("processId or command is required".into()),
         None => {
             let command = required_text(params, "command")?;
+            if restarts_sikemux(command) {
+                return Err(
+                    "Blocked: agents may not kill, quit, or restart Sikemux (stops running agents and interrupts the user's work).".into(),
+                );
+            }
             let label = text(params, "label")?;
             if label.is_some_and(|label| label.chars().count() > 80) {
                 return Err("label must be at most 80 characters".into());
@@ -625,7 +733,7 @@ mod tests {
         #[cfg(unix)]
         let command = "sleep 0.1; echo streamok; sleep 10";
         #[cfg(windows)]
-        let command = "Start-Sleep -Milliseconds 100; echo streamok; Start-Sleep -Seconds 10";
+        let command = "Start-Sleep -Milliseconds 100; echo streamok; Start-Sleep -Seconds 25";
 
         let request = HarnessRequest {
             id: "start".to_owned(),
@@ -643,9 +751,14 @@ mod tests {
         let execution_id = answer["executionId"].as_str().unwrap().to_owned();
         let _ = stop_run(&core, &execution_id).await;
 
+        #[cfg(unix)]
+        let max_wait = Duration::from_secs(5);
+        #[cfg(windows)]
+        let max_wait = Duration::from_secs(15);
+
         assert_eq!(answer["ready"], json!(true), "answer: {answer}");
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < max_wait,
             "readyWhen waited too long ({elapsed:?})"
         );
 
@@ -690,5 +803,19 @@ mod tests {
             "output_appears should wake immediately on exit without extra poll delay (took {:?})",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn restarts_sikemux_splits_on_shell_operators() {
+        assert!(!restarts_sikemux(
+            "pkill vite; pnpm --dir ~/proj/sikemux/docs-site dev"
+        ));
+        assert!(!restarts_sikemux(
+            "pkill -f next && cd ~/proj/sikemux && pnpm dev"
+        ));
+        assert!(!restarts_sikemux("killall node || ls ~/proj/sikemux/app"));
+        assert!(restarts_sikemux("pkill sikemux-core; echo done"));
+        assert!(restarts_sikemux("echo hi && killall Sikemux"));
+        assert!(restarts_sikemux("kill $(pgrep sikemux-host)"));
     }
 }

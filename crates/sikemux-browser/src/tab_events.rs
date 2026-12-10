@@ -54,21 +54,29 @@ pub(crate) struct TabListener {
 }
 
 impl TabListener {
+    fn current_owner(&self, manager: &BrowserManager) -> String {
+        manager
+            .owner_of(&self.tab_id)
+            .unwrap_or_else(|| self.agent_id.clone())
+    }
+
     pub(crate) fn note(&self, update: impl FnOnce(&mut TabPage)) {
         if let Some(manager) = self.manager.upgrade() {
-            manager.note_page(&self.agent_id, &self.tab_id, update);
+            let owner = self.current_owner(&manager);
+            manager.note_page(&owner, &self.tab_id, update);
         }
     }
 
     /// Closes the tab `after` this long, if its page is then still one `at` accepts.
     fn close_if(&self, at: fn(&str) -> bool, after: Duration) {
-        let (manager, agent) = (self.manager.clone(), self.agent_id.clone());
+        let (manager, fallback_agent) = (self.manager.clone(), self.agent_id.clone());
         let tab = self.tab_id.clone();
         crate::spawn(async move {
             tokio::time::sleep(after).await;
             let Some(manager) = manager.upgrade() else {
                 return;
             };
+            let agent = manager.owner_of(&tab).unwrap_or(fallback_agent);
             if manager
                 .page_address(&agent, &tab)
                 .is_some_and(|url| at(&url))
@@ -107,11 +115,12 @@ impl TabEvents for TabListener {
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
+        let owner = self.current_owner(&manager);
         manager.note_tab_load(&self.tab_id, started);
         let (view, focus_lent) = manager
             .agents
             .locked()
-            .get(&self.agent_id)
+            .get(&owner)
             .map(|agent| {
                 let view = agent.views.get(&self.tab_id).cloned();
                 (view, agent.focus_lent.contains(&self.tab_id))
@@ -121,17 +130,13 @@ impl TabEvents for TabListener {
             crate::manager::lend_page_focus(view, true);
         }
         if !started {
-            let saved_scroll = manager
-                .agents
-                .locked()
-                .get_mut(&self.agent_id)
-                .and_then(|agent| {
-                    agent.cleared.take_if(|(tab, _)| *tab == self.tab_id);
-                    agent.scroll_y.remove(&self.tab_id)
-                });
+            let saved_scroll = manager.agents.locked().get_mut(&owner).and_then(|agent| {
+                agent.cleared.take_if(|(tab, _)| *tab == self.tab_id);
+                agent.scroll_y.remove(&self.tab_id)
+            });
             let desk = manager
                 .display_desk(&self.tab_id)
-                .unwrap_or_else(|| self.agent_id.clone());
+                .unwrap_or_else(|| owner.clone());
             manager.clear_foot(&desk);
             if let Some((view, y)) = view.clone().zip(saved_scroll).filter(|(_, y)| *y > 0.0) {
                 let script = format!(
@@ -143,8 +148,8 @@ impl TabEvents for TabListener {
                 });
             }
             if let Some(view) = view {
-                let (agent, tab) = (self.agent_id.clone(), self.tab_id.clone());
-                crate::spawn(async move { favicon::refresh(&manager, agent, tab, view).await });
+                let tab = self.tab_id.clone();
+                crate::spawn(async move { favicon::refresh(&manager, owner, tab, view).await });
             }
         }
     }
@@ -178,19 +183,12 @@ impl TabEvents for TabListener {
             opener,
         };
         let manager = self.manager.upgrade()?;
+        let owner = self.current_owner(&manager);
         let projected_to = manager.projected_to(&self.tab_id);
-        let fixed = manager.viewport(&self.agent_id, &self.tab_id);
-        let profile = manager.tab_profile(&self.agent_id, &self.tab_id);
+        let fixed = manager.viewport(&owner, &self.tab_id);
+        let profile = manager.tab_profile(&owner, &self.tab_id);
         let (new_tab_id, tab) = manager
-            .add_tab_in_profile(
-                &self.agent_id,
-                &url,
-                Some(opened_by),
-                fixed,
-                true,
-                false,
-                profile,
-            )
+            .add_tab_in_profile(&owner, &url, Some(opened_by), fixed, true, false, profile)
             .ok()?;
         if let Some(target_desk) = projected_to {
             let _ = manager.project_tab(&new_tab_id, &target_desk);
@@ -203,7 +201,8 @@ impl TabEvents for TabListener {
         else {
             return;
         };
-        let (agent, tab) = (self.agent_id.clone(), self.tab_id.clone());
+        let agent = self.current_owner(&manager);
+        let tab = self.tab_id.clone();
         crate::spawn(async move { manager.close_window(&agent, &tab, &opened_from) });
     }
 
@@ -211,14 +210,15 @@ impl TabEvents for TabListener {
         if !self.downloads.locked().admit(Instant::now()) {
             return None;
         }
-        self.manager
-            .upgrade()?
-            .download_started(&self.agent_id, &self.tab_id, &url, suggested)
+        let manager = self.manager.upgrade()?;
+        let owner = self.current_owner(&manager);
+        manager.download_started(&owner, &self.tab_id, &url, suggested)
     }
 
     fn download_finished(&self, url: String, saved: bool) {
         if let Some(manager) = self.manager.upgrade() {
-            manager.download_finished(&self.agent_id, &self.tab_id, &url, saved);
+            let owner = self.current_owner(&manager);
+            manager.download_finished(&owner, &self.tab_id, &url, saved);
         }
     }
 
@@ -235,8 +235,10 @@ impl TabEvents for TabListener {
         manager.announce();
     }
 
-    fn upload(&self) -> Option<Vec<PathBuf>> {
-        self.manager.upgrade()?.take_upload(&self.tab_id)
+    fn upload(&self, cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
+        self.manager
+            .upgrade()?
+            .take_upload(&self.tab_id, cross_origin_frame)
     }
 
     fn document(&self, event: DocumentEvent) {

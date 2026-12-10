@@ -1,6 +1,6 @@
 ---
 title: Desk tabs
-description: "Each agent's browser tabs, beside its chat."
+description: "Watch and interact with each coding agent's live WebKit browser tabs right beside its chat without stealing focus or disrupting your main browser."
 ---
 
 Every agent has a **desk**: the pane beside its chat where it opens pages, files and process terminals for you. `⌘J` shows or hides the desk of the agent in front.
@@ -14,6 +14,8 @@ An agent that asks for a simulator without naming one takes the warmest free dev
 Android emulators run with no window of their own and show only on the desk. Phones plugged in with USB debugging on are listed too, and don't count toward how many simulators may run. When an agent attaches an emulator, display size, density and font scale left changed by an earlier session go back to the emulator's own. When an emulator is short of space, installing an app clears caches first, and then removes the old copy before installing again. With no Android SDK on your computer, the device menu offers **Set up Android Emulator**. Nothing connects to `dl.google.com` until you press **Set up**: Sikemux then downloads Google's platform tools, emulator and one Google Play system image, about 2.6 GB, into its own folder, makes a Pixel to run them on and starts it, with no Android Studio or Java. An SDK you already have, such as Android Studio's, is used instead. **Settings → Developer → Phones and simulators** shows how the **iPhone and iPad** simulators and **Android** stand at a glance, and offers the same setup on the Android row.
 
 A page's tab shows a spinner in place of its site icon while it loads, and a globe when the site has no icon. The bar over the page has back, forward and reload (`⌘[`, `⌘]`, `⌘R`) and the page's address. **Open in default browser**, beside the snip button, opens the page in your own browser, a local page as its file. `⌘⇧T` opens a new page. Right-click a tab to close it, copy a page's link, or copy a file's path or relative path, or reveal it in Finder.
+
+Once you click or type in a page, the agent leaves it to you. A pill in the address bar, **Hand to** and the agent's name, gives it back, and the agent picks up the page as you left it, with no reload. A tab's right-click menu offers the same, and **Hand off to** another agent of the team, up to five, to move the live tab to that agent's desk. A tab another agent or person handed over says **From** and who, with their note when you point at it. Agents hand tabs to each other, and to you, the same way.
 
 `⌘L` opens an address field over the middle of the page, which dims under it. As you type, it finishes a site you have visited before and lists the pages that match, with a Google search when what you typed reads as one. With nothing typed it lists the sites you visit most. The arrow keys pick a row, Return opens it, and Escape or a click anywhere else closes the field.
 
@@ -29,9 +31,9 @@ To leave notes on an agent's artifact instead, use its [Pin](/browser/agents-and
 
 ## Browser profiles
 
-A browser profile keeps its own cookies and sign-ins, so one site can be open as two accounts. Each tab opens in one, picked in this order: the profile the project pins under **General** in [Project Home](/agents/playbook/#settings)'s Settings, then its Space's profile, then the global default.
+A browser profile keeps its own cookies and sign-ins, so one site can be open as two accounts. Each tab opens in one, picked in this order: the profile the project pins under **General** in [Project Home](/agents/playbook/#settings)'s Settings, then its workspace's profile, then the global default.
 
-The pill in a tab's address bar shows its profile; with only one profile it's just an icon. Click it to switch the tab, which reloads it as that profile, or to open a new tab in another from the button on that profile's row. **New profile…** opens a box asking for a name, with **Agent access** folded under it, and creates it in place: from the pill it also switches the tab. The same picker sets a Space's profile, from **Browser Profile** when you right-click the Space or in **Edit Spaces…**, and the project's pin in Project Home, where **Follow space** leaves it to the Space.
+The pill in a tab's address bar shows its profile; with only one profile it's just an icon. Click it to switch the tab, which reloads it as that profile, or to open a new tab in another from the button on that profile's row. **New profile…** opens a box asking for a name, with **Agent access** folded under it, and creates it in place: from the pill it also switches the tab. The same picker sets a workspace's profile in **Settings → Workspaces** (opened from **Edit Workspaces…** in the footer or **Workspace Settings…** when you right-click a workspace), and the project's pin in Project Home, where **Follow workspace** leaves it to the workspace.
 
 **Settings → Browser** lists every profile under **Profiles**, the default one marked **Default** on its row. Click a row to fold it open: rename it, write **What it’s for** so agents know when to pick it, see what uses it under **Used by**, and set **Agents may use it**. Its **More** menu has **Make it the default**, **Clear its site data…** and **Delete profile…**. Agent access is one of:
 

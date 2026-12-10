@@ -4,7 +4,14 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { clerkBackend } from "../src/account/clerk.ts";
 import type { Database } from "../src/db.ts";
 import { resendInviteMailer, type InviteEmail } from "../src/orgs/mail.ts";
-import { caller, emptyTables, events, migratedDatabase } from "./accounts.ts";
+import {
+  caller,
+  emptyTables,
+  events,
+  hostAuthorization,
+  migratedDatabase,
+  registered,
+} from "./accounts.ts";
 import { teamPlan } from "./billing.ts";
 import { FakeClerk } from "./clerk.ts";
 import { body, testApp } from "./support.ts";
@@ -205,11 +212,80 @@ describe("orgs", () => {
     expect(await planChanges()).toEqual([ADMIN, MEMBER, MEMBER, ADMIN]);
   });
 
+  it("tell existing org members when someone joins so their hosts refresh team presence", async () => {
+    const orgId = await createOrg(10);
+    await addMember(orgId, ADMIN, "admin");
+    const before = (await events(database)).length;
+
+    await addMember(orgId, MEMBER, "user");
+    const after = (await events(database))
+      .slice(before)
+      .filter((event) => event.type === "orgs.changed")
+      .map((event) => event.user_id)
+      .sort();
+    expect(after).toEqual([ADMIN, MEMBER, OWNER]);
+  });
+
   it("refuse deleting the account of an org's only owner while others are in it", async () => {
     await fullOrg();
     const token = await sessionToken(OWNER, { claims: { fva: [0, -1] } });
     const response = await call("/v1/account", token, { method: "DELETE" });
     expect(response.status).toBe(409);
+  });
+
+  it("give hosts an org's logo id and let them read, not change, its logo", async () => {
+    const orgId = await fullOrg();
+    const png = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const uploaded = await app.request(`/v1/orgs/${orgId}/logo`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${await sessionToken(OWNER)}`,
+        "content-type": "image/png",
+      },
+      body: png,
+    });
+    expect(uploaded.status).toBe(200);
+    const org = await body(uploaded, "Org");
+    expect(org.logo).toBeTruthy();
+
+    const memberHost = await registered(app, MEMBER, "host");
+    const memberships = await app.request("/v1/account/orgs", {
+      headers: {
+        authorization: hostAuthorization(memberHost, "GET", "/v1/account/orgs"),
+      },
+    });
+    expect(memberships.status).toBe(200);
+    const listed = await body(memberships, "OrgMemberships");
+    expect(listed.orgs[0]?.logo).toBe(org.logo);
+
+    const logoPath = `/v1/orgs/${orgId}/logo`;
+    const fetched = await app.request(logoPath, {
+      headers: {
+        authorization: hostAuthorization(memberHost, "GET", logoPath),
+      },
+    });
+    expect(fetched.status).toBe(200);
+    expect(fetched.headers.get("content-type")).toBe("image/png");
+    expect(Buffer.from(await fetched.arrayBuffer())).toEqual(png);
+
+    const ownerHost = await registered(app, OWNER, "host");
+    const putAsHost = await app.request(logoPath, {
+      method: "PUT",
+      headers: {
+        authorization: hostAuthorization(ownerHost, "PUT", logoPath),
+        "content-type": "image/png",
+      },
+    });
+    expect(putAsHost.status).toBe(403);
+    const deleteAsHost = await app.request(logoPath, {
+      method: "DELETE",
+      headers: {
+        authorization: hostAuthorization(ownerHost, "DELETE", logoPath),
+      },
+    });
+    expect(deleteAsHost.status).toBe(403);
   });
 });
 

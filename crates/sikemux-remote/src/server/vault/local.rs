@@ -23,6 +23,12 @@ const KEY_SERVICE: &str = if cfg!(debug_assertions) {
     "sikemux-vault-key"
 };
 
+const PQ_KEY_SERVICE: &str = if cfg!(debug_assertions) {
+    "sikemux-vault-pq-dev"
+} else {
+    "sikemux-vault-pq"
+};
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Local {
@@ -153,6 +159,27 @@ pub fn kept_key(
     let text = sikemux_keychain::read(KEY_SERVICE, account).ok()??;
     let kept: KeptKey = serde_json::from_str(&text).ok()?;
     (kept.vault == vault && kept.generation == generation).then_some(kept.key)
+}
+
+pub fn host_pq_key(
+    data_dir: Option<&Path>,
+    host_key: &str,
+) -> Result<Option<super::seal::PqKeyPair>, String> {
+    if data_dir.is_none() {
+        return Ok(None);
+    }
+    if let Some(text) =
+        sikemux_keychain::read(PQ_KEY_SERVICE, host_key).map_err(|error| error.to_string())?
+    {
+        if let Some(pair) = super::seal::PqKeyPair::decode(&text) {
+            return Ok(Some(pair));
+        }
+    }
+    let pair = super::seal::PqKeyPair::generate()
+        .ok_or_else(|| "could not generate ML-KEM-768 vault key".to_owned())?;
+    sikemux_keychain::write(PQ_KEY_SERVICE, host_key, &pair.encode())
+        .map_err(|error| error.to_string())?;
+    Ok(Some(pair))
 }
 
 fn marks_path(data_dir: &Path) -> PathBuf {

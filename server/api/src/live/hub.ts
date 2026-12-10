@@ -1,3 +1,4 @@
+import type { LivePresence, LiveRole } from "@sikemux/protocol";
 import type { Kysely } from "kysely";
 
 import type { Tables } from "../db.ts";
@@ -11,25 +12,35 @@ export interface Connection {
 
 export interface Member {
   readonly userId: string;
+  readonly role: LiveRole;
   /** The device's key; the web app has none. */
   readonly deviceKey: string | null;
   wake(): void;
   replaced(): void;
+  notifyPresence?(message: LivePresence): void;
 }
 
 /** The connections that have said who they are, by account and by device. */
 export class Hub {
   private readonly byUser = new Map<string, Set<Member>>();
+  private readonly hostsByUser = new Map<string, Set<Member>>();
   private readonly byDevice = new Map<string, Member>();
   private readonly pending = new Set<string>();
   private readonly lastSwept = new Map<string, number>();
   private readonly connections = new Set<Connection>();
   private flushTimer: NodeJS.Timeout | undefined;
+  private closing = false;
 
   private readonly options: LiveOptions;
+  private readonly onHostPresence:
+    ((userId: string, online: boolean) => void) | undefined;
 
-  constructor(options: LiveOptions) {
+  constructor(
+    options: LiveOptions,
+    onHostPresence?: (userId: string, online: boolean) => void,
+  ) {
     this.options = options;
+    this.onHostPresence = onHostPresence;
   }
 
   /** Every open connection, including those still proving who they are. */
@@ -47,18 +58,30 @@ export class Hub {
 
   /** Adds a connection, replacing an older one for the same device. False when its account has too many. */
   admit(member: Member): boolean {
+    const wasHostOnline = this.hasHost(member.userId);
     const older = member.deviceKey
       ? this.byDevice.get(member.deviceKey)
       : undefined;
     if (older) {
-      this.remove(older);
+      this.removeInternal(older);
       older.replaced();
     }
     const sockets = this.byUser.get(member.userId) ?? new Set();
-    if (sockets.size >= this.options.socketsPerUser) return false;
+    if (sockets.size >= this.options.socketsPerUser) {
+      if (older && wasHostOnline && !this.hasHost(member.userId))
+        this.emitHostPresence(member.userId, false);
+      return false;
+    }
     sockets.add(member);
     this.byUser.set(member.userId, sockets);
     if (member.deviceKey) this.byDevice.set(member.deviceKey, member);
+    if (member.role === "host") {
+      const hosts = this.hostsByUser.get(member.userId) ?? new Set();
+      hosts.add(member);
+      this.hostsByUser.set(member.userId, hosts);
+    }
+    if (!wasHostOnline && this.hasHost(member.userId))
+      this.emitHostPresence(member.userId, true);
     return true;
   }
 
@@ -67,15 +90,41 @@ export class Hub {
     return this.byDevice.has(deviceKey);
   }
 
+  /** Whether the user currently has at least one connected host. */
+  hasHost(userId: string): boolean {
+    return (this.hostsByUser.get(userId)?.size ?? 0) > 0;
+  }
+
+  notifyHostPresence(userId: string, message: LivePresence) {
+    for (const member of this.hostsByUser.get(userId) ?? [])
+      member.notifyPresence?.(message);
+  }
+
   remove(member: Member) {
+    const wasHostOnline = this.hasHost(member.userId);
+    this.removeInternal(member);
+    if (wasHostOnline && !this.hasHost(member.userId))
+      this.emitHostPresence(member.userId, false);
+  }
+
+  private removeInternal(member: Member) {
     const sockets = this.byUser.get(member.userId);
     sockets?.delete(member);
     if (sockets?.size === 0) {
       this.byUser.delete(member.userId);
       this.lastSwept.delete(member.userId);
     }
+    if (member.role === "host") {
+      const hosts = this.hostsByUser.get(member.userId);
+      hosts?.delete(member);
+      if (hosts?.size === 0) this.hostsByUser.delete(member.userId);
+    }
     if (member.deviceKey && this.byDevice.get(member.deviceKey) === member)
       this.byDevice.delete(member.deviceKey);
+  }
+
+  private emitHostPresence(userId: string, online: boolean) {
+    if (!this.closing) this.onHostPresence?.(userId, online);
   }
 
   /** Wakes the account's connections, once for every notification within the coalescing window. */
@@ -119,6 +168,7 @@ export class Hub {
   }
 
   closeAll(spreadMs: number) {
+    this.closing = true;
     return byeAll(this.connections, spreadMs);
   }
 }
@@ -136,9 +186,14 @@ const WINDOWS: PresenceWindows = {
   seenMs: 2 * 60_000,
 };
 
+export interface PresenceSource {
+  online(deviceKey: string): boolean;
+  hasHost?(userId: string): boolean;
+}
+
 /** Which devices are connected now, as the live server's hub knows once it is attached. */
 export class Presence {
-  private hub: Pick<Hub, "online"> | undefined;
+  private hub: PresenceSource | undefined;
   private attachedAt = 0;
   private readonly windows: PresenceWindows;
 
@@ -146,13 +201,17 @@ export class Presence {
     this.windows = windows;
   }
 
-  attach(hub: Pick<Hub, "online">, at = Date.now()) {
+  attach(hub: PresenceSource, at = Date.now()) {
     this.hub = hub;
     this.attachedAt = at;
   }
 
   online(deviceKey: string): boolean {
     return this.hub?.online(deviceKey) ?? false;
+  }
+
+  hasHost(userId: string): boolean {
+    return this.hub?.hasHost?.(userId) ?? false;
   }
 
   /**

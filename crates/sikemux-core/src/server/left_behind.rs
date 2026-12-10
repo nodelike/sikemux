@@ -138,11 +138,7 @@ pub(crate) fn asks(core: &Core, now: u64) -> (Vec<Unowned>, Option<u64>) {
     }
     let open_calls: Vec<sikemux_view::calls::PersonCall> = super::person_calls::shown(core)
         .into_iter()
-        .filter(|call| {
-            call.state == sikemux_view::calls::CallState::Open
-                && !call.snoozed()
-                && call.kind != sikemux_view::calls::CallKind::Look
-        })
+        .filter(|call| call.state == sikemux_view::calls::CallState::Open && !call.snoozed())
         .collect();
     let mut told = Vec::new();
     let mut lines: HashMap<String, Vec<String>> = HashMap::new();

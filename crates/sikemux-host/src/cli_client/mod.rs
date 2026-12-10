@@ -20,7 +20,6 @@ mod chat;
 mod doctor;
 mod endpoint;
 mod open;
-mod score;
 mod triage;
 
 use doctor::*;
@@ -69,7 +68,6 @@ fn run_inner() -> Result<i32, String> {
         }
         "tool" => return execute_tool(rest),
         "chat" => return chat::chat(rest),
-        "score" => return score::score(rest),
         "doctor" => return doctor(),
         "triage" => return triage::triage(rest),
         "prune-target" => return prune_target(rest),
@@ -111,8 +109,6 @@ Files and projects
 Chats
   chat         List, start, message, read and stop chats
                [list|start|send|read|stop]
-  score        Record a core-verified metric on a room scoreboard
-               [record --goal ID --metric NAME --value N]
 
 Troubleshooting
   doctor       Show the latest hang report
@@ -147,7 +143,6 @@ fn command_help(command: &str) -> Option<&'static str> {
         "chat" => "Usage: sikemux chat list [--all]\n       sikemux chat start PROJECT MESSAGE [--title TASK] [--agent NAME] [--model NAME] [--wait]\n       sikemux chat send CHAT MESSAGE [--wait]\n       sikemux chat read CHAT\n       sikemux chat stop CHAT\n\nDrives Sikemux's chats from a terminal or a script. PROJECT is a project's name\nor folder, or . for the one that holds this folder. CHAT is a chat's name or id.\nA MESSAGE of - is read from stdin. A busy chat gets a message as its next turn.\n\nThe first time, outside an agent's terminal, it asks you to allow this terminal in\nSikemux, with read-only or full access, and keeps the sign-in for 30 days. In an\nagent's terminal it acts as that agent instead.\n\n  --all         List chats in every project, not only this folder's\n  --agent NAME  Start this agent, such as claude or codex\n  --model NAME  Start it on this model\n  --title TASK  Name the task in a few words; an agent's terminal needs it\n  -w, --wait    Wait for the chat's turn to end, then print what it said\n  --json        Print the answer as JSON\n\nExits with 1 when the chat stopped.\n",
         "triage" => "Usage: sikemux triage [--agent claude|codex] [--print]\n\nGathers the end of Sikemux's logs and its latest crash and hang reports, with\ntokens, keys, email addresses and your home folder taken out, into a private\ntemporary folder. Then it starts Claude Code, or Codex, in this terminal with a\nplaybook for finding what went wrong. It asks you what happened, reads the logs\nand Sikemux's source for your version, and asks before it fixes or posts anything.\n\n  --agent NAME  Start claude or codex, rather than the first one on PATH\n  --print       Only gather, then print the folder and the prompt to give an agent\n",
         "tool" => "Usage: sikemux tool METHOD [JSON_PARAMS]\n\nCalls one of the tools Sikemux gives agents by its method, such as\nbrowser.navigate, as the agent in this terminal.\n",
-        "score" => "Usage: sikemux score record [--goal ID] [--topic TOPIC] --metric NAME --value N [--cmd VERIFIER] [--project DIR] [--json]\n\nRecords a metric on a project room's Verified Scoreboard. When --cmd is given,\nit runs the verifier command, captures its exit code and output summary, and\nrecords coreVerified provenance only when the command exits 0.\n",
         "core" => "Usage: sikemux core [--socket PATH] [--cli-endpoint PATH] [--data-dir PATH]\n\nRuns the core in the foreground. The service and the app start it this way; to\nmanage it, use `sikemux start`, `stop` and `status` instead.\n",
         _ => return None,
     })

@@ -45,6 +45,7 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun ToolDetailSection(
@@ -122,20 +123,13 @@ private fun ToolTerminalOutput(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val context = LocalContext.current
-    var copiedCmd by remember { mutableStateOf(false) }
-    var copiedOut by remember { mutableStateOf(false) }
     val trimmed = remember(output?.text) { output?.text.orEmpty().trimEnd('\n') }
     val lines = remember(trimmed) { if (trimmed.isEmpty()) emptyList() else trimmed.split('\n') }
     val folds = lines.size > 8
     val wholeKey = "$group/${part.id}/whole"
     val whole = isFoldOpen(wholeKey, false)
     val shown = remember(lines, folds, whole) { if (folds && !whole) lines.takeLast(8).joinToString("\n") else trimmed }
-    val exitText =
-        if (part.tool.status == ToolStatus.FAILED) {
-            part.output?.exitCode?.let { "exit $it" } ?: "failed"
-        } else {
-            null
-        }
+    val exitText = toolExitLabel(part)
     var decodedImage by remember(output?.image?.data) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(output?.image?.data) {
         decodedImage = output?.image?.data?.let { ImageDecoders.decodeBase64(it) }
@@ -143,10 +137,9 @@ private fun ToolTerminalOutput(
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
         if (command != null) {
-            ToolCommandBar(command = command, copied = copiedCmd) {
+            ToolCommandBar(command = command) {
                 copyToClipboard(context, command, label = "Command")
                 Haptics.copy()
-                copiedCmd = true
             }
         }
         if (exitText != null || lines.isNotEmpty()) {
@@ -155,7 +148,12 @@ private fun ToolTerminalOutput(
                 lineCount = lines.size,
                 folds = folds,
                 whole = whole,
+                canCopy = shown.isNotEmpty(),
                 onToggleWhole = { setFold(wholeKey, !whole) },
+                onCopy = {
+                    copyToClipboard(context, trimmed, label = "Output")
+                    Haptics.copy()
+                },
             )
         }
         decodedImage?.let { img ->
@@ -177,12 +175,6 @@ private fun ToolTerminalOutput(
             whole = whole,
             waiting = waiting,
             hasOutput = part.output != null && output?.image == null,
-            copied = copiedOut,
-            onCopy = {
-                copyToClipboard(context, trimmed, label = "Output")
-                Haptics.copy()
-                copiedOut = true
-            },
         )
         if ((output?.cut ?: part.output?.cut) == true && (!folds || whole)) {
             Text(
@@ -194,14 +186,27 @@ private fun ToolTerminalOutput(
     }
 }
 
+private fun toolExitLabel(part: ChatPart.Tool): String? =
+    if (part.tool.status == ToolStatus.FAILED) {
+        part.output?.exitCode?.let { "exit $it" } ?: "failed"
+    } else {
+        null
+    }
+
 @Composable
 private fun ToolCommandBar(
     command: String,
-    copied: Boolean,
     onCopy: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_200L)
+            copied = false
+        }
+    }
     Row(
         horizontalArrangement = Arrangement.spacedBy(7.dp),
         verticalAlignment = Alignment.Top,
@@ -219,7 +224,13 @@ private fun ToolCommandBar(
             color = palette.ink,
             modifier = Modifier.weight(1f),
         )
-        CopyPillButton(copied = copied, onClick = onCopy)
+        CopyPillButton(
+            copied = copied,
+            onClick = {
+                onCopy()
+                copied = true
+            },
+        )
     }
 }
 
@@ -229,14 +240,23 @@ private fun ToolOutputMetaBar(
     lineCount: Int,
     folds: Boolean,
     whole: Boolean,
+    canCopy: Boolean,
     onToggleWhole: () -> Unit,
+    onCopy: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_200L)
+            copied = false
+        }
+    }
     Row(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().height(26.dp),
+        modifier = Modifier.fillMaxWidth().height(28.dp),
     ) {
         if (exitText != null) {
             Text(
@@ -277,6 +297,15 @@ private fun ToolOutputMetaBar(
                 )
             }
         }
+        if (canCopy) {
+            CopyPillButton(
+                copied = copied,
+                onClick = {
+                    onCopy()
+                    copied = true
+                },
+            )
+        }
     }
 }
 
@@ -286,8 +315,6 @@ private fun ToolOutputBody(
     whole: Boolean,
     waiting: String?,
     hasOutput: Boolean,
-    copied: Boolean,
-    onCopy: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -314,14 +341,9 @@ private fun ToolOutputBody(
                         style = typography.mono(11.5f).copy(lineHeight = 19.sp),
                         color = palette.secondary,
                         softWrap = false,
-                        modifier = scrollMod.padding(start = 12.dp, end = 48.dp, top = 10.dp, bottom = 10.dp),
+                        modifier = scrollMod.padding(horizontal = 12.dp, vertical = 10.dp),
                     )
                 }
-                CopyPillButton(
-                    copied = copied,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
-                    onClick = onCopy,
-                )
             }
         waiting != null -> Text(text = waiting, style = typography.ui(10.5f), color = palette.inkFaint)
         hasOutput -> Text(text = "No output", style = typography.ui(10.5f), color = palette.inkFaint)

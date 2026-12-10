@@ -46,8 +46,14 @@ const MAX_AGENTS: usize = 256;
 #[derive(Default)]
 pub struct Outside {
     checkouts: Mutex<HashMap<PathBuf, Checkout>>,
-    /// The checkout each agent works in, as last found.
-    tops: Mutex<HashMap<String, Option<PathBuf>>>,
+    /// The checkout each agent works in, as last found for its cwd/worktree.
+    tops: Mutex<HashMap<String, CachedTop>>,
+}
+
+struct CachedTop {
+    cwd: Option<PathBuf>,
+    worktree: Option<PathBuf>,
+    top: Option<PathBuf>,
 }
 
 struct Checkout {
@@ -176,9 +182,7 @@ impl Outside {
 
     /// The top folder of the checkout `agent_id` works in, none outside one.
     pub fn top_of(&self, core: &Core, agent_id: &str) -> Option<PathBuf> {
-        if let Some(top) = self.tops.locked().get(agent_id) {
-            return top.clone();
-        }
+        let workspace_agent = core.workspaces().agent(agent_id);
         let cwd = match core.chats().get(agent_id) {
             Some(chat) => Some(chat.launch.cwd.clone()),
             None => core
@@ -186,10 +190,22 @@ impl Outside {
                 .iter()
                 .find(|session| session.owner().agent_id.as_deref() == Some(agent_id))
                 .and_then(|session| session.owner().project.clone())
-                .map(PathBuf::from),
+                .map(PathBuf::from)
+                .or_else(|| workspace_agent.as_ref().map(|agent| agent.cwd.clone())),
         };
-        let top = cwd
-            .and_then(|cwd| super::git(&cwd, &["rev-parse", "--show-toplevel"]).ok())
+        let worktree = workspace_agent
+            .and_then(|agent| agent.worktree)
+            .filter(|tree| !crate::server::worktree::snapshot::is_snapshot(&tree.path))
+            .map(|tree| tree.path);
+        if let Some(cached) = self.tops.locked().get(agent_id) {
+            if cached.cwd == cwd && cached.worktree == worktree {
+                return cached.top.clone();
+            }
+        }
+        let top = [cwd.as_deref(), worktree.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|dir| super::git(dir, &["rev-parse", "--show-toplevel"]).ok())
             .map(|top| PathBuf::from(top.trim()))
             .filter(|top| top.is_absolute())
             .map(|top| sikemux_process::files::real_path(&top).unwrap_or(top));
@@ -197,7 +213,14 @@ impl Outside {
         if tops.len() >= MAX_AGENTS {
             tops.clear();
         }
-        tops.insert(agent_id.to_owned(), top.clone());
+        tops.insert(
+            agent_id.to_owned(),
+            CachedTop {
+                cwd,
+                worktree,
+                top: top.clone(),
+            },
+        );
         top
     }
 
@@ -315,7 +338,7 @@ impl Outside {
                     matches!(agent.status, AgentStatus::Working | AgentStatus::Blocked)
                         && tops
                             .get(&agent.agent_id)
-                            .is_some_and(|at| at.as_ref() == Some(&top))
+                            .is_some_and(|entry| entry.top.as_ref() == Some(&top))
                 })
             };
             let (shells, terminals) = core
@@ -333,6 +356,121 @@ impl Outside {
             }
         }
         next
+    }
+
+    pub fn flush_for(
+        &self,
+        core: &Core,
+        store: &Store,
+        top: &Path,
+        agent_id: &str,
+        paths: &[PathBuf],
+    ) {
+        let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
+        let watched = self
+            .checkouts
+            .locked()
+            .get(&top)
+            .map(|checkout| (checkout.project.clone(), checkout.seen.clone()));
+        let was_watched = watched.is_some();
+        let (project, seen) = match watched {
+            Some((project, seen)) => (project, seen),
+            None if !paths.is_empty() => (
+                core.workspaces().project_of(&top),
+                Arc::new(Mutex::new(Seen::default())),
+            ),
+            None => return,
+        };
+        let now = epoch_ms();
+        let listed = (core.repo_above().roster_listed)(core);
+        let other_working = listed.iter().any(|agent| {
+            agent.agent_id != agent_id
+                && matches!(agent.status, AgentStatus::Working)
+                && match self.top_of(core, &agent.agent_id) {
+                    Some(at) => at == top,
+                    None => agent.project == project,
+                }
+        });
+        let mut candidates: Vec<(PathBuf, Written, bool)> = seen
+            .locked()
+            .changed
+            .iter()
+            .map(|(path, written)| (path.clone(), *written, true))
+            .collect();
+        let queued: HashSet<PathBuf> = candidates.iter().map(|(path, _, _)| path.clone()).collect();
+        if !paths.is_empty() {
+            store.priors(&top, |priors| {
+                for path in paths {
+                    let path =
+                        sikemux_process::files::real_path(path).unwrap_or_else(|_| path.clone());
+                    if queued.contains(&path) {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    if !meta.is_file() || priors.fresh(&path.to_string_lossy(), &meta) {
+                        continue;
+                    }
+                    if let Some(written) = Written::exact(&meta, now) {
+                        candidates.push((path, written, false));
+                    }
+                }
+            });
+        }
+        let sole_writer = |path: &Path, written: Written| {
+            let (shells, terminals) = core
+                .collisions()
+                .writers(core, &listed, &project, path, written);
+            shells.len() == 1 && shells.contains(agent_id) && terminals.is_empty()
+        };
+        let mut due = Vec::new();
+        let mut settled = Vec::new();
+        for (path, written, was_seen) in candidates {
+            if core.collisions().editing(&path) || !sole_writer(&path, written) {
+                continue;
+            }
+            let last = std::fs::metadata(&path)
+                .ok()
+                .and_then(|meta| Written::exact(&meta, now))
+                .filter(|last| last.at >= written.at)
+                .unwrap_or(written);
+            if last.at != written.at && !sole_writer(&path, last) {
+                continue;
+            }
+            if other_working
+                && !core
+                    .collisions()
+                    .command_named(core, &listed, &project, agent_id, &path, last)
+            {
+                continue;
+            }
+            if !was_watched
+                && !core
+                    .collisions()
+                    .ran_during(core, &project, agent_id, &path, last)
+                && !core
+                    .collisions()
+                    .command_named(core, &listed, &project, agent_id, &path, last)
+            {
+                continue;
+            }
+            if was_seen {
+                settled.push(path.clone());
+            }
+            due.push((path, written));
+        }
+        if due.is_empty() {
+            return;
+        }
+        if !settled.is_empty() {
+            let mut seen = seen.locked();
+            for path in &settled {
+                seen.changed.remove(path);
+            }
+        }
+        let mut agents = Some(listed);
+        look(core, store, &top, &project, &seen, due, &mut agents);
     }
 
     /// The person saved `path` in Sikemux's editor: the change is theirs.
@@ -389,8 +527,9 @@ fn watch(core: &Arc<Core>, top: &Path, seen: Arc<Mutex<Seen>>) -> Option<WatchHa
 }
 
 fn inside(top: &Path, path: &Path) -> Option<String> {
-    let inside = path.strip_prefix(top).ok()?.to_str()?;
-    (!inside.is_empty() && !inside.contains('\n')).then(|| inside.to_owned())
+    let inside = path.strip_prefix(top).ok()?;
+    let text = inside.to_str()?;
+    (!text.is_empty() && !text.contains('\n')).then(|| super::git_path(inside))
 }
 
 /// Which of a checkout's files [`reconcile`] looks at.
@@ -436,7 +575,7 @@ fn reconcile(store: &Store, top: &Path, seen: &Mutex<Seen>, look: Look<'_>) {
         let mut seen = seen.locked();
         for entry in status.split('\0').filter(|entry| entry.len() > 3) {
             let (code, path) = entry.split_at(3);
-            let path = top.join(path.trim_end_matches('/'));
+            let path = super::join_git_path(top, path.trim_end_matches('/'));
             match code {
                 "!! " => seen.ignore(path),
                 _ => {
@@ -827,8 +966,8 @@ fn learn_ignored<'a>(
             .filter(|folder| file.starts_with(*folder))
             .min_by_key(|folder| folder.len());
         match topmost {
-            Some(folder) => seen.ignore(top.join(folder.trim_end_matches('/'))),
-            None if all_ignored => seen.ignore(top.join(file)),
+            Some(folder) => seen.ignore(super::join_git_path(top, folder.trim_end_matches('/'))),
+            None if all_ignored => seen.ignore(super::join_git_path(top, file)),
             None => {}
         }
     }

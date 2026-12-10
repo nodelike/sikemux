@@ -167,7 +167,6 @@ fun WorkerAgentRow(
     worker: RemoteAgent,
     nowMs: Long,
     paired: Boolean,
-    showHostTag: Boolean,
     onOpenChat: (core: String, agentId: String) -> Unit,
     modifier: Modifier = Modifier,
     leadName: String? = null,
@@ -183,7 +182,7 @@ fun WorkerAgentRow(
     var told by remember(worker.agentId) { mutableStateOf(false) }
 
     val who = worker.name?.let(::atHandle) ?: worker.title
-    val hostNote = if (worker.reachable) worker.host else "${worker.host} · out of reach"
+    val awayHost = if (worker.reachable) null else "${worker.host} away"
 
     Column(modifier = modifier.fillMaxWidth()) {
         AgentRowFrame(
@@ -191,7 +190,7 @@ fun WorkerAgentRow(
             agentName = worker.name,
             leadName = leadName,
             place = projectTag,
-            subtitle = if (showHostTag) hostNote else null,
+            awayHost = awayHost,
             dim = !worker.reachable,
             onClick = {
                 haptics.tabSwitch()
@@ -246,7 +245,7 @@ private fun AgentRowFrame(
     end: @Composable () -> Unit,
     modifier: Modifier = Modifier,
     place: String? = null,
-    subtitle: String? = null,
+    awayHost: String? = null,
     after: (@Composable () -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
@@ -270,7 +269,7 @@ private fun AgentRowFrame(
             modifier =
                 Modifier
                     .weight(1f)
-                    .defaultMinSize(minHeight = if (subtitle == null) 40.dp else 44.dp)
+                    .defaultMinSize(minHeight = 40.dp)
                     .clip(shape)
                     .background(if (pressed && clickable) palette.active else Color.Transparent)
                     .then(
@@ -290,27 +289,14 @@ private fun AgentRowFrame(
             Box(contentAlignment = Alignment.Center, modifier = Modifier.size(20.dp)) {
                 mark()
             }
-            Column(
-                verticalArrangement = Arrangement.spacedBy(1.dp),
+            Text(
+                text = primaryLabel,
+                style = typography.rowCompact,
+                color = if (dim) palette.tertiary else palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
-            ) {
-                Text(
-                    text = primaryLabel,
-                    style = typography.rowCompact,
-                    color = if (dim) palette.tertiary else palette.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (subtitle != null) {
-                    Text(
-                        text = subtitle,
-                        style = typography.ui(12f),
-                        color = palette.tertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+            )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
                 verticalAlignment = Alignment.CenterVertically,
@@ -323,6 +309,16 @@ private fun AgentRowFrame(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = 72.dp),
+                    )
+                }
+                if (awayHost != null) {
+                    Text(
+                        text = awayHost,
+                        style = typography.ui(11.5f),
+                        color = palette.tertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 108.dp),
                     )
                 }
                 if (leadName != null) {

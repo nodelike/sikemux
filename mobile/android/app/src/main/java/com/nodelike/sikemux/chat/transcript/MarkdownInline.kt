@@ -1,22 +1,23 @@
 package com.nodelike.sikemux.chat.transcript
 
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.text.InlineTextContent
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.BaselineShift
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,52 +32,9 @@ import com.nodelike.sikemux.design.InlinePillSizer
 import com.nodelike.sikemux.design.JetBrainsMonoFamily
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
-import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.appendInline
-import com.nodelike.sikemux.design.currentInlinePillSizer
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
-
-@Composable
-fun RichProseText(
-    nodes: List<MdNode>,
-    style: ProseStyle,
-    crew: TranscriptCrew,
-    whyChips: List<WhyChip>,
-    marks: FindMarks?,
-    callbacks: MarkdownCallbacks,
-    fontWeight: FontWeight = FontWeight.Normal,
-    letterSpacingSp: Float = 0f,
-    textAlign: TextAlign = TextAlign.Start,
-    modifier: Modifier = Modifier,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val pillSizer = currentInlinePillSizer()
-    val built =
-        remember(nodes, style, crew, whyChips, marks, palette, pillSizer) {
-            InlineMarkdownBuilder(crew, whyChips, marks, palette, callbacks, pillSizer).build(nodes)
-        }
-    val textStyle =
-        remember(typography.body.fontFamily, fontWeight, style, letterSpacingSp) {
-            TextStyle(
-                fontFamily = typography.body.fontFamily,
-                fontWeight = fontWeight,
-                fontStyle = if (style.italic) FontStyle.Italic else FontStyle.Normal,
-                fontSize = style.sizeSp.sp,
-                lineHeight = style.lineHeightSp.sp,
-                letterSpacing = letterSpacingSp.sp,
-                color = style.color,
-            )
-        }
-    Text(
-        text = built.annotated,
-        inlineContent = built.inlines,
-        style = textStyle,
-        textAlign = textAlign,
-        modifier = modifier.fillMaxWidth(),
-    )
-}
 
 internal data class BuiltInline(
     val annotated: AnnotatedString,
@@ -90,13 +48,30 @@ internal class InlineMarkdownBuilder(
     private val palette: SikemuxPalette,
     private val callbacks: MarkdownCallbacks,
     private val pillSizer: InlinePillSizer = InlinePillSizer.Fallback,
+    private val fontSizeSp: Float = 14.5f,
+    skipFindChars: Int = 0,
 ) {
     private val inlines = LinkedHashMap<String, InlineTextContent>()
-    private val cursor = marks?.let { FindCursor(it.base) }
+    private val cursor = marks?.let { FindCursor(it.base + skipFindChars) }
     private var inlineSeq = 0
 
-    fun build(nodes: List<MdNode>): BuiltInline {
-        val annotated = buildAnnotatedString { appendNodes(nodes, allowPaths = true) }
+    fun build(
+        nodes: List<MdNode>,
+        quietAsideFrom: Int = nodes.size,
+    ): BuiltInline {
+        val annotated =
+            buildAnnotatedString {
+                if (quietAsideFrom < nodes.size) {
+                    appendNodes(nodes.subList(0, quietAsideFrom), allowPaths = true)
+                    withSpan(
+                        SpanStyle(fontWeight = FontWeight.Normal, fontStyle = FontStyle.Italic, color = palette.inkDim),
+                    ) {
+                        appendNodes(nodes.subList(quietAsideFrom, nodes.size), allowPaths = true)
+                    }
+                } else {
+                    appendNodes(nodes, allowPaths = true)
+                }
+            }
         return BuiltInline(annotated, inlines)
     }
 
@@ -110,10 +85,18 @@ internal class InlineMarkdownBuilder(
     }
 
     private fun registerIcon(
-        widthDp: Float,
-        heightDp: Float,
-        content: @Composable () -> Unit,
-    ): String = registerInline(pillSizer.iconPlaceholder(widthDp, heightDp), content)
+        vector: ImageVector,
+        tint: Color,
+    ): String =
+        registerInline(pillSizer.iconPlaceholder()) {
+            val iconSize = with(LocalDensity.current) { (fontSizeSp * 0.83f).sp.toDp() }
+            Box(
+                contentAlignment = Alignment.BottomStart,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                BrandMark(vector = vector, size = iconSize, tint = tint)
+            }
+        }
 
     private fun AnnotatedString.Builder.appendPlain(
         text: String,
@@ -183,7 +166,10 @@ internal class InlineMarkdownBuilder(
         addStyle(
             SpanStyle(
                 fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Normal,
+                fontStyle = FontStyle.Normal,
                 fontSize = 12.5.sp,
+                letterSpacing = 0.sp,
                 color = palette.accent,
                 background = palette.accentSoft,
             ),
@@ -199,14 +185,17 @@ internal class InlineMarkdownBuilder(
         val linkInk = palette.accent.mixedWith(palette.ink, 0.5f)
         HostFileRules.serviceMarkIcon(url)?.let { iconName ->
             PhoneIcons.named(iconName)?.let { vector ->
-                val id = registerIcon(16f, 15f) { BrandMark(vector = vector, size = 12.dp, tint = linkInk) }
+                val id = registerIcon(vector = vector, tint = linkInk)
                 appendInline(id, "")
             }
         }
         pushLink(
             LinkAnnotation.Clickable(
                 tag = url,
-                styles = TextLinkStyles(SpanStyle(color = linkInk, textDecoration = TextDecoration.Underline)),
+                styles =
+                    TextLinkStyles(
+                        SpanStyle(color = linkInk, textDecoration = TextDecoration.Underline, letterSpacing = 0.sp),
+                    ),
             ) { callbacks.onOpenUrl(url) },
         )
         content()
@@ -293,10 +282,7 @@ internal class InlineMarkdownBuilder(
     ) {
         val imagePath = if (allowPaths) HostFileRules.imagePath(el.href) else null
         if (allowPaths && HostFileRules.namesFile(el.href)) {
-            val iconId =
-                registerIcon(15f, 14f) {
-                    BrandMark(vector = PhoneIcons.File, size = 12.dp, tint = palette.inkDim)
-                }
+            val iconId = registerIcon(vector = PhoneIcons.File, tint = palette.inkDim)
             appendInline(iconId, "")
         }
         val plainCode = { FindText.words(MdElement.P(el.c), false) }
@@ -307,7 +293,7 @@ internal class InlineMarkdownBuilder(
         } else if (el.code == true) {
             appendCodeChip(plainCode())
         } else {
-            appendNodes(el.c, false)
+            withSpan(SpanStyle(letterSpacing = 0.sp)) { appendNodes(el.c, false) }
         }
     }
 
@@ -338,10 +324,7 @@ internal class InlineMarkdownBuilder(
         when {
             web != null -> appendWebLink(web) { appendNodes(el.c, false) }
             imgPath != null -> {
-                val iconId =
-                    registerIcon(15f, 14f) {
-                        BrandMark(vector = PhoneIcons.File, size = 12.dp, tint = palette.inkDim)
-                    }
+                val iconId = registerIcon(vector = PhoneIcons.File, tint = palette.inkDim)
                 appendInline(iconId, "")
                 appendHostImageLink(imgPath) { appendNodes(el.c, false) }
             }

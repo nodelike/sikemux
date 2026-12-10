@@ -33,13 +33,6 @@ pub(super) struct Question {
     pub(super) choices: Vec<QuestionChoice>,
     /// The asker waits for the answer; otherwise it goes on and hears the answer later.
     pub(super) blocked: bool,
-    /// The answer is a secret, such as a password, so the question goes
-    /// straight to the person and the answer never enters a transcript.
-    #[serde(default)]
-    pub(super) secret: bool,
-    /// What the asker says makes it the person's to decide.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) kind: Option<CallKind>,
     /// The agent whose work it is about, when that is not the asker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) about: Option<CallAsker>,
@@ -55,6 +48,9 @@ pub(super) struct Question {
     /// Live browser tab attached to a do call for zero-reload human takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tab: Option<CallTab>,
+    /// What the agent it is about, else the asker, had in front on its desk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) front: Option<CallFront>,
     /// What the asker, or the agent it is about, opened for the person just before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) opened: Vec<CallOpened>,
@@ -114,14 +110,9 @@ impl Question {
             multi: false,
             blocked: self.blocked,
             assumption: None,
-            secret: self.secret,
             at: self.at,
             state,
             via_note: self.undelivered.clone().or(via_note),
-            secret_note: self.secret.then(|| format!(
-                "Kept private. {} reads it from a file only your account can open, and it never shows in the chat.",
-                self.name
-            )),
             answer: None,
             ticket: None,
             production: false,
@@ -141,19 +132,10 @@ impl Question {
 
     /// It as a call to the person.
     pub(super) fn call(&self) -> PersonCall {
-        let kind = match () {
-            _ if self.secret || self.approval.is_some() => CallKind::Access,
-            _ => self.kind.unwrap_or(CallKind::Taste),
-        };
-        let (options, pick) = match kind {
-            CallKind::Do => (form_options(&[DO_DONE, DO_NOT_DOING], &self.choices), None),
-            CallKind::Look => (form_options(&[LOOK_SEEN], &self.choices), None),
-            _ => call_options(&self.choices),
-        };
+        let (options, pick) = call_options(&self.choices);
         PersonCall {
             id: self.id.clone(),
             project: self.project.clone(),
-            kind,
             title: self.header.clone(),
             asker: CallAsker {
                 agent_id: self.agent_id.clone(),
@@ -164,11 +146,15 @@ impl Question {
             joined: Vec::new(),
             about: self.about.clone(),
             from_person: self.from_person.clone(),
+            from_note: None,
+            forwarded: None,
+            returned_by: None,
             page: self.page.clone(),
             more_pages: self.more_pages.clone(),
             shown_in: Vec::new(),
             link: self.link.clone(),
             tab: self.tab.clone(),
+            front: self.front.clone(),
             question: self.text.clone(),
             headline: String::new(),
             context: None,
@@ -178,17 +164,26 @@ impl Question {
             against: None,
             evidence: Vec::new(),
             opened: self.opened.clone(),
-            action: None,
+            action: self
+                .approval
+                .as_ref()
+                .and_then(|approval| approval.action_summary()),
             brief: None,
             place: None,
             can_hand_back: false,
             multi: false,
-            secret: self.secret,
             raised_at: self.at,
             state: CallState::Open,
             snoozed_until: None,
             answer: None,
             outcome: None,
+            proof: None,
+            lane: sikemux_view::attention::AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: self
+                .approval
+                .as_ref()
+                .is_some_and(|approval| approval.is_budget_hold()),
         }
     }
 
@@ -196,6 +191,17 @@ impl Question {
     /// inbox do: a question another host took to put to the person is listed there alone.
     pub(super) fn listed_for_devices(&self) -> bool {
         self.asks_person() && !(self.relayed.is_some() && self.relay_taken)
+    }
+
+    /// Like [`Self::listed_for_devices`], falling back locally when the relayed host is unreachable.
+    pub(super) fn listed_for_devices_on(&self, core: &Core) -> bool {
+        if !self.asks_person() {
+            return false;
+        }
+        match (self.relayed.as_deref(), self.relay_taken) {
+            (Some(host), true) => !core.hosts().reachable(host),
+            _ => true,
+        }
     }
 
     pub(super) fn asks_person(&self) -> bool {
@@ -277,8 +283,6 @@ pub(super) struct State {
 pub(crate) struct Questions {
     pub(super) state: Mutex<State>,
     pub(super) kept: Kept,
-    pub(super) secrets: Option<std::path::PathBuf>,
-    pub(super) secrets_cache: Mutex<Vec<String>>,
     pub(super) pictures: Option<std::path::PathBuf>,
     /// Moves questions on and tells the window and phones of them.
     pub(crate) wake: Wake,
@@ -289,9 +293,6 @@ pub(crate) struct ForPerson {
     pub id: String,
     pub agent_id: String,
     pub text: String,
-    pub blocked: bool,
-    /// It asks for a secret, such as a password or a token.
-    pub secret: bool,
     /// The answers it can be given in one tap, in order.
     pub answers: Vec<String>,
     /// The picture each of `answers` shows, when its asker gave them.
@@ -305,7 +306,7 @@ pub(super) fn call_options(choices: &[QuestionChoice]) -> (Vec<CallOption>, Opti
     let options = (choices.iter().enumerate())
         .map(|(index, choice)| CallOption {
             id: id(index),
-            label: choice.label.clone(),
+            label: sikemux_view::calls::strip_option_prefix(index, &choice.label).to_owned(),
             detail: choice.detail.clone(),
             picture: choice.picture.clone(),
         })
@@ -314,49 +315,16 @@ pub(super) fn call_options(choices: &[QuestionChoice]) -> (Vec<CallOption>, Opti
     (options, pick)
 }
 
-/// The fixed answers of a do or look call, by the ids clients know them by, over the choices the
-/// question holds in the same order.
-pub(super) fn form_options(ids: &[&str], choices: &[QuestionChoice]) -> Vec<CallOption> {
-    (ids.iter().zip(choices))
-        .map(|(id, choice)| CallOption {
-            id: (*id).to_owned(),
-            label: choice.label.clone(),
-            detail: None,
-            picture: None,
-        })
-        .collect()
-}
-
-/// The choices a do or look call is answered by, in the order of [`form_options`].
-pub(super) fn form_choices(kind: CallKind) -> Option<Vec<QuestionChoice>> {
-    let labels: &[&str] = match kind {
-        CallKind::Do => &["Done", "Not doing"],
-        CallKind::Look => &["Seen"],
-        _ => return None,
-    };
-    Some(
-        (labels.iter())
-            .map(|label| QuestionChoice {
-                label: (*label).to_owned(),
-                detail: None,
-                picture: None,
-                recommended: false,
-            })
-            .collect(),
-    )
-}
-
 pub(super) struct Asked {
     pub(super) text: String,
     pub(super) header: Option<String>,
     pub(super) choices: Vec<QuestionChoice>,
     pub(super) blocked: bool,
-    pub(super) secret: bool,
-    pub(super) kind: Option<CallKind>,
     pub(super) about: Option<CallAsker>,
     pub(super) pages: Vec<CallPage>,
     pub(super) link: Option<CallLink>,
     pub(super) tab: Option<CallTab>,
+    pub(super) front: Option<CallFront>,
     pub(super) approval: Option<Approval>,
     pub(super) dialog: Option<String>,
 }
@@ -378,17 +346,6 @@ impl Questions {
                 None => known,
             }
         });
-        let secrets = data_dir.map(|dir| dir.join(SECRETS));
-        if let Some(entries) = secrets
-            .as_deref()
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-        {
-            for entry in entries.flatten() {
-                if !known(&entry.file_name().to_string_lossy()) {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
         let pictures = data_dir.map(|dir| dir.join(PICTURES));
         if let Some(entries) = pictures
             .as_deref()
@@ -404,15 +361,7 @@ impl Questions {
                 }
             }
         }
-        let secrets_cache = Mutex::new(
-            secrets
-                .as_deref()
-                .map(Self::load_secrets)
-                .unwrap_or_default(),
-        );
         Self {
-            secrets,
-            secrets_cache,
             pictures,
             state: Mutex::new(State {
                 dirty: !record.open.is_empty(),
@@ -446,7 +395,7 @@ impl Questions {
             .locked()
             .open
             .iter()
-            .any(|question| question.kind != Some(CallKind::Look) && question.is_about(agent_id))
+            .any(|question| question.is_about(agent_id))
     }
 
     /// The open questions changed: the window is told, and they are kept.
@@ -525,18 +474,25 @@ impl Questions {
         waiting
     }
 
-    /// The questions put to the person, oldest first: of those an agent waits on, only its
-    /// latest.
+    /// The questions put to the person, oldest first.
+    #[cfg(test)]
     pub(crate) fn for_person(&self) -> Vec<ForPerson> {
+        self.for_person_matching(|question| question.listed_for_devices())
+    }
+
+    /// The questions put to the person, falling back locally when a relayed host is unreachable.
+    pub(crate) fn for_person_on(&self, core: &Core) -> Vec<ForPerson> {
+        self.for_person_matching(|question| question.listed_for_devices_on(core))
+    }
+
+    fn for_person_matching(&self, keep: impl Fn(&Question) -> bool) -> Vec<ForPerson> {
         let state = self.state.locked();
-        let questions: Vec<ForPerson> = (state.open.iter())
-            .filter(|question| question.listed_for_devices())
+        (state.open.iter())
+            .filter(|question| keep(question))
             .map(|question| ForPerson {
                 id: question.id.clone(),
                 agent_id: question.agent_id.clone(),
                 text: question.text.clone(),
-                blocked: question.blocked,
-                secret: question.secret,
                 answers: (question.choices.iter())
                     .map(|choice| choice.label.clone())
                     .collect(),
@@ -552,18 +508,6 @@ impl Questions {
                 },
                 at: question.at,
             })
-            .collect();
-        let mut latest: HashMap<&str, (u64, &str)> = HashMap::new();
-        for question in questions.iter().filter(|question| question.blocked) {
-            let kept = latest.entry(&question.agent_id).or_insert((0, ""));
-            if kept.1.is_empty() || kept.0 < question.at {
-                *kept = (question.at, &question.id);
-            }
-        }
-        let shown: HashSet<String> = latest.values().map(|(_, id)| (*id).to_owned()).collect();
-        (questions.iter())
-            .filter(|question| !question.blocked || shown.contains(&question.id))
-            .cloned()
             .collect()
     }
 
@@ -620,7 +564,9 @@ impl Questions {
                 "{id} is your own open call \"{}\", not a question {name} asked you. If it is settled, withdraw it with ask, edit: \"{id}\" and withdraw: true; then send this without answers",
                 call.header.as_deref().unwrap_or(&call.text)
             ),
-            None => format!("{name} has no open question {id} that it asked you; it was answered already, or leave out answers to send this as a plain message"),
+            None => format!(
+                "{name} has no open question {id} that it asked you; it was answered already, or leave out answers to send this as a plain message"
+            ),
         }
     }
 
@@ -784,5 +730,54 @@ impl Questions {
         if state.open.len() != before {
             self.changed(&mut state);
         }
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn open_question(id: &str, agent_id: &str, at: u64) -> Question {
+        Question {
+            id: id.into(),
+            agent_id: agent_id.into(),
+            name: "Agent".into(),
+            cli: "claude".into(),
+            project: "/proj".into(),
+            asked: format!("Q {id}"),
+            text: format!("Q {id}"),
+            header: None,
+            choices: Vec::new(),
+            blocked: true,
+            about: None,
+            page: None,
+            more_pages: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            opened: Vec::new(),
+            at,
+            stage: Stage::Person { lead: None },
+            relayed: None,
+            relay_taken: false,
+            undelivered: None,
+            from_host: None,
+            from_person: None,
+            approval: None,
+            dialog: None,
+            holds: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn for_person_keeps_all_open_questions_from_cli_batch() {
+        let questions = Questions::new(None, |_| true);
+        {
+            let mut state = questions.state.locked();
+            state.open.push(open_question("q1", "agent-1", 10));
+            state.open.push(open_question("q2", "agent-1", 20));
+        }
+        let ids: Vec<String> = questions.for_person().into_iter().map(|q| q.id).collect();
+        assert_eq!(ids, vec!["q1", "q2"]);
     }
 }

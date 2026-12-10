@@ -149,6 +149,9 @@ pub struct GoalAgent {
     pub offer: Option<String>,
 }
 
+/// The id a desk's simulator goes by where a page's id would.
+pub const SIMULATOR_TAB: &str = "simulator";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDesk {
@@ -158,6 +161,9 @@ pub struct AgentDesk {
     /// The device its simulator shows, once it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulator: Option<String>,
+    /// What it shows in front: a page by id, or [`SIMULATOR_TAB`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front: Option<String>,
     /// The person's ask open on it, by number, which what opens on it now goes under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<u64>,
@@ -169,6 +175,8 @@ pub struct DeskPage {
     pub id: String,
     pub title: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artifact: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

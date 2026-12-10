@@ -218,12 +218,11 @@ impl BrowserManager {
                         .order
                         .iter()
                         .filter(|tab_id| {
-                            let is_artifact = agent.strip.is_artifact(tab_id)
-                                || agent
-                                    .strip
-                                    .pages
-                                    .get(*tab_id)
-                                    .is_some_and(|page| self.shows_page(&page.url));
+                            let is_artifact = agent
+                                .strip
+                                .pages
+                                .get(*tab_id)
+                                .is_some_and(|page| self.is_artifact_page(page));
                             agent
                                 .strip
                                 .may_unload_idle_artifact(tab_id, is_artifact, now)
@@ -258,12 +257,11 @@ impl BrowserManager {
             let Some(agent) = agents.get_mut(agent_id) else {
                 return;
             };
-            let is_artifact = agent.strip.is_artifact(tab_id)
-                || agent
-                    .strip
-                    .pages
-                    .get(tab_id)
-                    .is_some_and(|page| self.shows_page(&page.url));
+            let is_artifact = agent
+                .strip
+                .pages
+                .get(tab_id)
+                .is_some_and(|page| self.is_artifact_page(page));
             if !agent
                 .strip
                 .may_unload_idle_artifact(tab_id, is_artifact, now)

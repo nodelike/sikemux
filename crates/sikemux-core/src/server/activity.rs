@@ -128,6 +128,7 @@ impl ActivityCore for Core {
                 self.journal_agent(agent_id, Happened::Failed);
                 super::settling::needs_person(self, agent_id);
                 self.came_to_rest(agent_id);
+                super::questions::turn_ended(self, agent_id);
                 super::pins::turn_ended(self, agent_id, false);
                 self.seen().wants_a_look(agent_id);
                 self.inbox().ended(agent_id, Some(message), None);

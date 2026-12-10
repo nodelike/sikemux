@@ -38,11 +38,18 @@ pub(super) struct Shared {
     pub(super) writes: bool,
     /// The org's members by membership, each with their first name when the org's list has one.
     pub(super) members: BTreeMap<String, Option<String>>,
+    /// For a child repo inside a polyrepo parent folder, its display name and relative path.
+    pub(super) child_name: Option<String>,
+    pub(super) child_rel: Option<String>,
 }
 
 impl Shared {
     pub(super) fn key(&self) -> String {
         format!("org:{}:{}", self.org, self.project)
+    }
+
+    pub(super) fn project_hash(&self) -> &str {
+        &self.project
     }
 
     fn entry_id(&self) -> String {
@@ -309,6 +316,7 @@ async fn sync(core: &Arc<Core>) {
     };
     let Some(Sharing {
         shared,
+        admin_review,
         shut,
         aside,
         orgs,
@@ -316,42 +324,71 @@ async fn sync(core: &Arc<Core>) {
     else {
         return;
     };
+    let active_admin_review: Vec<Shared> = admin_review
+        .iter()
+        .filter(|entry| super::waiting::needs_admin_sync(core, entry))
+        .cloned()
+        .collect();
     {
         let memory = core.memory();
         let mut state = memory.state.locked();
-        end(core, &mut state, &shared, &aside);
+        end(core, &mut state, &shared, &active_admin_review, &aside);
         let reshut = state.shut != shut;
         let cleared = super::waiting::follow_shares(core, &mut state, &orgs);
         state.shared = shared.clone();
+        state.admin_review = admin_review.clone();
         state.shut = shut;
         if reshut || cleared {
             drop(state);
             tell_clients(core, false);
         }
     }
-    for (local, shared) in &shared {
-        mirror(core, shared);
-        if shared.writes {
-            push(core, shared).await;
-        } else if unwritten(core, shared) {
-            let why = if shared.active {
-                format!("{}'s owners and admins approve its rules now", shared.name)
-            } else {
-                format!(
-                    "{}'s plan has ended, so its rules can't change",
-                    shared.name
-                )
-            };
-            give_back(core, shared, &why);
+    let mut synced_keys: HashSet<String> = HashSet::new();
+    let mut managed_keys: HashSet<String> = HashSet::new();
+    for (local, entries) in &shared {
+        for shared in entries {
+            if vault::manages_org(core, &shared.org) {
+                managed_keys.insert(shared.key());
+            }
+            if synced_keys.insert(shared.key()) {
+                mirror(core, shared);
+                if shared.writes {
+                    push(core, shared).await;
+                } else if unwritten(core, shared) {
+                    let why = if shared.active {
+                        format!("{}'s owners and admins approve its rules now", shared.name)
+                    } else {
+                        format!(
+                            "{}'s plan has ended, so its rules can't change",
+                            shared.name
+                        )
+                    };
+                    give_back(core, shared, &why);
+                }
+            }
+            super::waiting::sync(core, local, shared).await;
         }
-        super::waiting::sync(core, local, shared).await;
     }
+    for shared in &active_admin_review {
+        managed_keys.insert(shared.key());
+        if synced_keys.insert(shared.key()) {
+            mirror(core, shared);
+            if unwritten(core, shared) {
+                push(core, shared).await;
+            }
+        }
+        super::waiting::judge_admin(core, shared).await;
+    }
+    super::waiting::withdraw_stale_calls(core, &managed_keys);
 }
 
 /// The projects open here that this account's person shares with one org, by their store's key.
 #[derive(Default)]
 struct Sharing {
-    shared: HashMap<String, Shared>,
+    shared: HashMap<String, Vec<Shared>>,
+    /// Org-shared projects that teammates share and this owner/admin can review rules for,
+    /// even when this host does not share them locally.
+    admin_review: Vec<Shared>,
     /// Those whose org's vault this host cannot open, with the org's name.
     shut: HashMap<String, String>,
     /// The orgs whose vault this host holds no key to and has not heard from yet, and those it
@@ -376,45 +413,70 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
             }
         }
     }
-    let (mut shared, mut shut, mut aside) = (HashMap::new(), HashMap::new(), HashSet::new());
+    let (mut shared, mut shut, mut aside) = (
+        HashMap::<String, Vec<Shared>>::new(),
+        HashMap::new(),
+        HashSet::new(),
+    );
     let mut shared_orgs = HashMap::new();
-    for identity in (core.workspaces().projects().into_iter()).filter_map(|known| known.identity) {
-        let project = crate::server::shares::key(&identity);
-        let mut mine = (registry.orgs.iter())
-            .filter(|list| list.mine.iter().any(|share| share.project == project));
-        let (Some(list), None) = (mine.next(), mine.next()) else {
-            continue;
-        };
-        shared_orgs.insert(identity.clone(), list.org.clone());
-        let (Some(me), Some(org)) = (
-            list.members.iter().find(|member| member.you),
-            orgs.iter().find(|org| org.id == list.org),
-        ) else {
-            continue;
-        };
-        if org.hidden {
-            aside.insert(list.org.clone());
+    let mut approves_cache: HashMap<String, bool> = HashMap::new();
+    for known in core.workspaces().projects() {
+        let folder = known.path.to_string_lossy().into_owned();
+        let local_key = known.identity.clone().unwrap_or_else(|| folder.clone());
+        let targets = crate::server::shares::opted_in_identities(core, &known.path);
+        if targets.is_empty() {
             continue;
         }
-        match vault::holds_key(core, &list.org) {
-            Some(true) => {}
-            Some(false) => {
-                shut.insert(identity, org.name.clone());
+        let mut entries = Vec::new();
+        for target in targets {
+            let project = crate::server::shares::key(&target.identity);
+            let mut mine = (registry.orgs.iter())
+                .filter(|list| list.mine.iter().any(|share| share.project == project));
+            let (Some(list), None) = (mine.next(), mine.next()) else {
                 continue;
-            }
-            None => {
+            };
+            shared_orgs
+                .entry(local_key.clone())
+                .or_insert_with(|| list.org.clone());
+            let (Some(me), Some(org)) = (
+                list.members.iter().find(|member| member.you),
+                orgs.iter().find(|org| org.id == list.org),
+            ) else {
+                continue;
+            };
+            if org.hidden {
                 aside.insert(list.org.clone());
                 continue;
             }
-        }
-        let manages = vault::manages_org(core, &list.org);
-        let approves = crate::server::account::org_policy(core, &list.org)
-            .await
-            .admins_approve_rules;
-        let writes = org.active && (manages || !approves);
-        shared.insert(
-            identity,
-            Shared {
+            match vault::holds_key(core, &list.org) {
+                Some(true) => {}
+                Some(false) => {
+                    shut.entry(local_key.clone())
+                        .or_insert_with(|| org.name.clone());
+                    continue;
+                }
+                None => {
+                    aside.insert(list.org.clone());
+                    continue;
+                }
+            }
+            let manages = vault::manages_org(core, &list.org);
+            let approves = match approves_cache.get(&list.org).copied() {
+                Some(value) => value,
+                None => {
+                    let value = crate::server::account::org_policy(core, &list.org)
+                        .await
+                        .admins_approve_rules;
+                    approves_cache.insert(list.org.clone(), value);
+                    value
+                }
+            };
+            let writes = org.active && (manages || !approves);
+            let (child_name, child_rel) = match target.child {
+                Some(child) => (Some(child.name), Some(child.rel_path)),
+                None => (None, None),
+            };
+            entries.push(Shared {
                 org: list.org.clone(),
                 name: org.name.clone(),
                 project,
@@ -427,11 +489,69 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
                         (member.id.clone(), first.map(str::to_owned))
                     })
                     .collect(),
-            },
-        );
+                child_name,
+                child_rel,
+            });
+        }
+        if !entries.is_empty() {
+            shared.insert(local_key, entries);
+        }
+    }
+    let local_shared_keys: HashSet<(String, String)> = shared
+        .values()
+        .flat_map(|entries| {
+            entries
+                .iter()
+                .map(|entry| (entry.org.clone(), entry.project.clone()))
+        })
+        .collect();
+    let mut admin_review = Vec::new();
+    for list in &registry.orgs {
+        if !vault::manages_org(core, &list.org) {
+            continue;
+        }
+        let (Some(me), Some(org)) = (
+            list.members.iter().find(|member| member.you),
+            orgs.iter().find(|org| org.id == list.org),
+        ) else {
+            continue;
+        };
+        if org.hidden || !org.active {
+            continue;
+        }
+        if vault::holds_key(core, &list.org) != Some(true) {
+            continue;
+        }
+        let members: BTreeMap<String, Option<String>> = (list.members.iter())
+            .map(|member| {
+                let first = member.name.split_whitespace().next();
+                (member.id.clone(), first.map(str::to_owned))
+            })
+            .collect();
+        let mut seen_projects: HashSet<String> = HashSet::new();
+        for share in &list.shares {
+            if local_shared_keys.contains(&(list.org.clone(), share.project.clone())) {
+                continue;
+            }
+            if !seen_projects.insert(share.project.clone()) {
+                continue;
+            }
+            admin_review.push(Shared {
+                org: list.org.clone(),
+                name: org.name.clone(),
+                project: share.project.clone(),
+                member: me.id.clone(),
+                active: org.active,
+                writes: true,
+                members: members.clone(),
+                child_name: None,
+                child_rel: None,
+            });
+        }
     }
     Some(Sharing {
         shared,
+        admin_review,
         shut,
         aside,
         orgs: shared_orgs,
@@ -441,20 +561,33 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
 /// Ends each org's store kept here that no project open here is shared with any more, leaving
 /// those of `aside` orgs alone: what this account's person put there comes back to the project's
 /// own store, and the rest goes.
-fn end(core: &Core, state: &mut State, now: &HashMap<String, Shared>, aside: &HashSet<String>) {
-    let open: HashSet<String> = now.values().map(Shared::key).collect();
+fn end(
+    core: &Core,
+    state: &mut State,
+    now: &HashMap<String, Vec<Shared>>,
+    admin_review: &[Shared],
+    aside: &HashSet<String>,
+) {
+    let open: HashSet<String> = now
+        .values()
+        .flat_map(|entries| entries.iter().map(Shared::key))
+        .chain(admin_review.iter().map(Shared::key))
+        .collect();
     let waits = |key: &str| {
         (key.strip_prefix("org:")
             .and_then(|rest| rest.split(':').next()))
         .is_some_and(|org| aside.contains(org))
     };
     let was = |key: &str| {
-        (state.shared.iter())
-            .find(|(_, was)| was.key() == key)
-            .map(|(local, was)| KeptFor {
-                local: local.clone(),
-                member: was.member.clone(),
-            })
+        (state.shared.iter()).find_map(|(local, entries)| {
+            entries
+                .iter()
+                .find(|was| was.key() == key)
+                .map(|was| KeptFor {
+                    local: local.clone(),
+                    member: was.member.clone(),
+                })
+        })
     };
     let ended: Vec<(String, Option<KeptFor>)> = (state.held.values())
         .filter(|held| held.store == Store::Org && !open.contains(&held.key) && !waits(&held.key))
@@ -498,7 +631,7 @@ fn forget_org(core: &Core, state: &mut State, key: &str, kept_for: Option<KeptFo
         }
         core.memory().save(state, &to);
     }
-    core.memory().forget(state, key);
+    core.memory().forget(key);
 }
 
 /// Brings the vault's entry into the project's org store here, keeping the changes made here
@@ -661,8 +794,12 @@ fn drop_copies(state: &mut State, shared: &Shared) -> Option<String> {
 
 /// The key of the project's own store on this host.
 fn local_key(state: &State, shared: &Shared) -> Option<String> {
+    let key = shared.key();
     (state.keys.values())
-        .find(|key| (state.shared.get(*key)).is_some_and(|is| is.key() == shared.key()))
+        .find(|local| {
+            (state.shared.get(*local))
+                .is_some_and(|entries| entries.iter().any(|is| is.key() == key))
+        })
         .cloned()
 }
 
@@ -896,10 +1033,7 @@ pub(super) fn too_big(held: &Held) -> Option<String> {
 
 /// Why `by` may not change or move entry `id`, kept in the org's store of `project`.
 pub(super) fn refused(state: &State, project: &str, key: &str, by_agent: bool) -> Option<String> {
-    let shared = state.shared.get(&state.key_of(project))?;
-    if shared.key() != key {
-        return None;
-    }
+    let shared = state.org_shared_for_key(project, key)?;
     if by_agent {
         return Some(format!(
             "That is {}'s rule; only a person changes it, from the Playbook",

@@ -197,6 +197,9 @@ final class Hub {
             edit(&changed)
             return changed
         }
+        #if DEBUG
+            if Showcase.current != nil { return }
+        #endif
         Task {
             await PairedStore.shared.update(core, edit)
             await reloadDevices()
@@ -491,11 +494,19 @@ final class Hub {
         }
     }
 
-    fileprivate func deliver(_ box: ListenerBox, chats: [ChatDelivery], view: DeviceView?) {
+    fileprivate func deliver(_ box: ListenerBox, chats: [ChatDelivery], view: DeviceView?, viewFailed: Bool = false) {
         guard let found = hosts[box.core], found.current === box else { return }
         found.lastActivityAt = Date()
         if !chats.isEmpty {
             for listen in found.chats.values { listen(chats) }
+        }
+        if viewFailed {
+            drop(
+                found,
+                reason: String(localized: "Update this app to connect."),
+                error: MobileError.Outdated(macIsOlder: false)
+            )
+            return
         }
         guard let view else { return }
         Cards.reconcile(host: found.core, view: view, fresh: found.awaitingView)
@@ -560,6 +571,10 @@ final class Hub {
             HostArtifacts.forget(found.core)
             ChatSession.forgetHost(found.core)
             LimitsStore.shared.forgetHost(found.core)
+            found.rawView = nil
+            found.overlays.removeAll()
+            found.view = nil
+        } else if case .outdated = blocked {
             found.rawView = nil
             found.overlays.removeAll()
             found.view = nil
@@ -751,16 +766,20 @@ final class ListenerBox: CoreListener {
             }
         }
         var view: DeviceView?
+        var viewFailed = false
         if let viewJson {
             do {
                 view = try JSONDecoder().decode(DeviceView.self, from: Data(viewJson.utf8))
             } catch {
+                viewFailed = true
                 print("sikemux: could not read the host's view: \(error)")
             }
         }
-        guard !chats.isEmpty || view != nil else { return }
+        guard !chats.isEmpty || view != nil || viewFailed else { return }
         DispatchQueue.main.async {
-            MainActor.assumeIsolated { Hub.shared.deliver(self, chats: chats, view: view) }
+            MainActor.assumeIsolated {
+                Hub.shared.deliver(self, chats: chats, view: view, viewFailed: viewFailed)
+            }
         }
     }
 

@@ -30,7 +30,7 @@ import {
   rememberReturn,
   takeSignInProblem,
 } from "./navigation.ts";
-import { Btn, Problem, Txt } from "./ui.tsx";
+import { Btn, btnClass, Problem, Txt } from "./ui.tsx";
 
 type ClerkEnvironment = {
   __internal_environment?: {
@@ -307,8 +307,8 @@ export function SignIn({
     step.kind === "email" ? (
       joining && !intro ? (
         <>
-          Already use Sikemux? Sign in the way you always do. The invite works
-          with any account, so you don&rsquo;t need your {joining} address.
+          Open in the Sikemux app to add {joining} to your Mac, or sign in here
+          with your work or personal account.
         </>
       ) : (
         (intro?.lede ??
@@ -378,12 +378,27 @@ export function SignIn({
       {step.kind === "email" ? (
         <>
           {notice}
+          {inviteToken ? (
+            <>
+              <a
+                className={btnClass({ className: "wide" })}
+                href={`sikemux://join#${inviteToken}`}
+              >
+                Open in Sikemux
+              </a>
+              <div className="orl" role="separator">
+                <span>or sign in on the web</span>
+              </div>
+            </>
+          ) : null}
           <div className="ways">
             {providers.map((provider, index) => (
               <Btn
                 key={provider.strategy}
                 quiet={
-                  busy !== undefined ? busy !== provider.action : index !== 0
+                  busy !== undefined
+                    ? busy !== provider.action
+                    : Boolean(inviteToken) || index !== 0
                 }
                 onClick={() => withProvider(provider.strategy)}
                 disabled={busy !== undefined}

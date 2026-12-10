@@ -74,7 +74,6 @@ pub(super) fn calm_letter(core: &Core, queued: &Queued) -> Option<AgentLetter> {
             .map_or_else(|| "agent".to_owned(), |chat| chat.launch.provider.clone()),
         question: String::new(),
         text: text.to_owned(),
-        secret: false,
         attachments: Vec::new(),
         tree: None,
         question_tree: None,

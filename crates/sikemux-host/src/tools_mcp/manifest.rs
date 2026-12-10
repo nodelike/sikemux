@@ -259,13 +259,13 @@ impl Manifest {
             json!({ "type": "object", "description": "Arguments for that tool." }),
         );
         vec![
-            declaration(
+            always_load_antigravity(declaration(
                 &self.guide.name,
                 "Read Sikemux workflow topics, search tools (query), inspect a connector's actions (connector), or inspect one tool's parameters (tool) before calling it.",
                 &guide_props,
                 &[],
-            ),
-            declaration(
+            )),
+            always_load_antigravity(declaration(
                 GATEWAY_CALL,
                 &format!(
                     "Invoke a Sikemux tool by name. Call {} with tool: \"<name>\" first if unsure of its parameters.",
@@ -273,7 +273,7 @@ impl Manifest {
                 ),
                 &call_props,
                 &["name".to_owned()],
-            ),
+            )),
         ]
     }
 
@@ -644,6 +644,13 @@ fn advertised(schema: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(advertised).collect()),
         other => other.clone(),
     }
+}
+
+fn always_load_antigravity(mut declared: Value) -> Value {
+    if let Some(fields) = declared.as_object_mut() {
+        fields.insert("_meta".into(), json!({ "antigravity/alwaysLoad": true }));
+    }
+    declared
 }
 
 fn declaration(

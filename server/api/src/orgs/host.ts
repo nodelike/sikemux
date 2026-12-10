@@ -56,6 +56,7 @@ export function membershipRoutes({
       const rows = await db
         .selectFrom("orgs")
         .innerJoin("org_users", "org_users.org_id", "orgs.id")
+        .leftJoin("org_logos", "org_logos.org_id", "orgs.id")
         .select([
           "orgs.id",
           "orgs.name",
@@ -63,6 +64,7 @@ export function membershipRoutes({
           "orgs.rule_adding",
           "orgs.asking",
           "orgs.daily_questions",
+          "org_logos.id as logo",
         ])
         .select((eb) => [teamActive(eb).as("active"), teamFree(eb).as("free")])
         .where("org_users.user_id", "=", userId)
@@ -86,6 +88,7 @@ export function membershipRoutes({
           policy: policyBody(row),
           ...(row.free ? { preview: true } : {}),
           ...(show !== "shown" ? { hidden: true } : {}),
+          ...(row.logo ? { logo: row.logo } : {}),
         })),
       };
       return c.json(body);

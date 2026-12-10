@@ -89,6 +89,8 @@ pub struct Strip {
     pub worktree: Option<AnyElement>,
     /// A worktree agent's pull request, beside the worktree.
     pub pull: Option<AnyElement>,
+    /// Recent teammate asks answered from this chat's work, right-aligned quiet footprint.
+    pub asked_by: Option<AnyElement>,
     /// Active triggers and project automations, right-aligned quiet telemetry.
     pub listening: Option<AnyElement>,
     pub account: Option<AnyElement>,
@@ -143,8 +145,12 @@ pub struct Composer {
     aside: Option<(AsideRoom, DrawAside)>,
     /// Controls of the composer's owner at the start of the bar, after the attach button.
     leading: Option<AnyElement>,
+    /// Optional chip row drawn at the top of the composer above the input.
+    header: Option<AnyElement>,
     /// Words on the send button in place of its arrow.
     send_label: Option<SharedString>,
+    /// Allows sending even while the draft text and attachments are empty (e.g. a bound pick chip).
+    can_send_empty: bool,
     /// The chat's text size, as a share of its designed size.
     text_scale: f32,
     /// What the agent predicts the person sends next, which the empty draft says with Tab
@@ -191,7 +197,9 @@ impl Composer {
             heard: None,
             aside: None,
             leading: None,
+            header: None,
             send_label: None,
+            can_send_empty: false,
             text_scale: 1.,
             suggestion: None,
             slim: false,
@@ -218,6 +226,16 @@ impl Composer {
 
     pub fn leading(mut self, leading: AnyElement) -> Self {
         self.leading = Some(leading);
+        self
+    }
+
+    pub fn header(mut self, header: AnyElement) -> Self {
+        self.header = Some(header);
+        self
+    }
+
+    pub fn can_send_empty(mut self, allow: bool) -> Self {
+        self.can_send_empty = allow;
         self
     }
 
@@ -363,7 +381,9 @@ impl RenderOnce for Composer {
             }
             None => (None, None, None, None),
         };
-        let drafted = tiles.is_some() || !self.draft.read(cx).value().trim().is_empty();
+        let drafted = self.can_send_empty
+            || tiles.is_some()
+            || !self.draft.read(cx).value().trim().is_empty();
         let text_size = px(14.5 * self.text_scale);
         let suggestion = (self.suggestion)
             .filter(|_| self.draft.read(cx).value().is_empty())
@@ -575,6 +595,7 @@ impl RenderOnce for Composer {
                         .rounded(theme::radius_3())
                         .bg(fill)
                         .when(!self.slim, |box_| box_.backdrop_blur(px(COMPOSER_BLUR)))
+                        .children(self.header)
                         .children(tiles)
                         .child(
                             div()
@@ -802,6 +823,7 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
         .into_any_element(),
         None => host_name(false).into_any_element(),
     };
+    let has_asked_by = strip.asked_by.is_some();
     let has_listening = strip.listening.is_some();
     let has_account = strip.account.is_some();
     let line = div()
@@ -838,9 +860,24 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
         }))
         .children(strip.worktree)
         .children(strip.pull)
-        .child(div().flex_1().when(has_listening || has_account, |spacer| {
-            spacer.min_w(SPACE_1H)
-        }))
+        .child(
+            div()
+                .flex_1()
+                .when(has_asked_by || has_listening || has_account, |spacer| {
+                    spacer.min_w(SPACE_1H)
+                }),
+        )
+        .children(strip.asked_by)
+        .when(has_asked_by && (has_listening || has_account), |line| {
+            line.child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(11.))
+                    .mx(SPACE_0)
+                    .bg(t.border_strong.opacity(0.75)),
+            )
+        })
         .children(strip.listening)
         .when(has_listening && has_account, |line| {
             line.child(

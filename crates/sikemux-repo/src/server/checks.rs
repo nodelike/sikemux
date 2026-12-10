@@ -30,9 +30,11 @@ use super::wake::Wake;
 use crate::git::{all_said, tail, Git};
 use crate::server::codehost::ci::Shown;
 use crate::server::codehost::repo::{self as codehost, Checks as CiChecks, CI_START_WAIT_MS};
+use crate::server::repo_above::ReceiptInput;
 use crate::server::Core;
 use crate::tasks::config::ProjectCheck;
 use culprit::{Hunted, Search};
+use sikemux_view::proof::{ProofKind, RiskTier};
 
 /// How long a check may run, and how much of what it says is kept.
 const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -545,6 +547,33 @@ async fn run_batch(
         );
         state.failing.contains_key(&project)
     };
+    {
+        let (owner, project_owned, dir_owned, command_owned, sha_owned, agents_owned) = (
+            core.clone(),
+            project.clone(),
+            dir.clone(),
+            command.clone(),
+            newest.clone(),
+            agents.clone(),
+        );
+        let passed = ran.passed;
+        let took_ms = ran.took_ms;
+        let excerpt = (!passed).then(|| tail(&ran.text));
+        tokio::task::spawn_blocking(move || {
+            record_check_receipt(
+                &owner,
+                &project_owned,
+                &dir_owned,
+                ProofKind::ProjectCheck,
+                command_owned,
+                passed,
+                &sha_owned,
+                agents_owned,
+                took_ms,
+                excerpt,
+            );
+        });
+    }
     if ran.passed {
         core.checks().state.locked().running.remove(&project);
         ended(
@@ -842,12 +871,65 @@ async fn wait_for_ci(
             let checks = codehost::commit_checks(repo, None, tip, &workflows).await;
             match &checks {
                 Ok(CiChecks::Passed) => {
-                    (core.repo_above().board_ci_ruled)(&core, &project, tip, &[])
+                    (core.repo_above().board_ci_ruled)(&core, &project, tip, &[]);
+                    let ci_agents: Vec<String> = commits
+                        .iter()
+                        .filter(|commit| held.contains(&commit.sha))
+                        .flat_map(|commit| commit.agents.iter().cloned())
+                        .collect();
+                    let (owner, project_owned, dir_owned, label_owned, tip_owned) = (
+                        core.clone(),
+                        project.clone(),
+                        dir.clone(),
+                        label.clone(),
+                        tip.clone(),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        record_check_receipt(
+                            &owner,
+                            &project_owned,
+                            &dir_owned,
+                            ProofKind::Ci,
+                            label_owned,
+                            true,
+                            &tip_owned,
+                            ci_agents,
+                            0,
+                            None,
+                        );
+                    });
                 }
-                Ok(CiChecks::Failed(_)) => {
+                Ok(CiChecks::Failed(what)) => {
                     if let Some(failed) = codehost::failed_jobs(repo, tip, &workflows).await {
                         (core.repo_above().board_ci_ruled)(&core, &project, tip, &failed);
                     }
+                    let ci_agents: Vec<String> = commits
+                        .iter()
+                        .filter(|commit| held.contains(&commit.sha))
+                        .flat_map(|commit| commit.agents.iter().cloned())
+                        .collect();
+                    let (owner, project_owned, dir_owned, label_owned, tip_owned, excerpt) = (
+                        core.clone(),
+                        project.clone(),
+                        dir.clone(),
+                        label.clone(),
+                        tip.clone(),
+                        Some(what.clone()),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        record_check_receipt(
+                            &owner,
+                            &project_owned,
+                            &dir_owned,
+                            ProofKind::Ci,
+                            label_owned,
+                            false,
+                            &tip_owned,
+                            ci_agents,
+                            0,
+                            excerpt,
+                        );
+                    });
                 }
                 _ => {}
             }
@@ -1007,6 +1089,59 @@ fn newest_with(dir: &Path, commits: Vec<Commit>) -> (Vec<Commit>, Vec<Commit>) {
         .partition(|commit| holds(&newest, &commit.sha));
     held.sort_by_key(|commit| commit.sha == newest);
     (held, others)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_check_receipt(
+    core: &Core,
+    project: &str,
+    dir: &Path,
+    kind: ProofKind,
+    command: String,
+    passed: bool,
+    sha: &str,
+    agents: Vec<String>,
+    duration_ms: u64,
+    output_excerpt: Option<String>,
+) {
+    let tree_hash = Git::quick(dir)
+        .output(&["rev-parse", &format!("{sha}^{{tree}}")])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|hash| !hash.is_empty())
+        .unwrap_or_else(|| sha.to_owned());
+    let tier = Git::quick(dir)
+        .output(&[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            sha,
+        ])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            RiskTier::classify_paths(text.split('\0'))
+        })
+        .unwrap_or(RiskTier::Standard);
+    (core.repo_above().board_record_receipt)(
+        core,
+        project,
+        ReceiptInput {
+            kind,
+            tier,
+            command,
+            exit_code: if passed { 0 } else { 1 },
+            tree_hash,
+            commit: Some(sha.to_owned()),
+            agents,
+            duration_ms,
+            output_excerpt,
+        },
+    );
 }
 
 /// A check ended.

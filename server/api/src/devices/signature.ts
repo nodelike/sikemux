@@ -60,24 +60,42 @@ export function pushTokenMessage(
   return `sikemux-push|${nonce}|${key}|${tokenHash}`;
 }
 
+/** What a host signs to bind its ML-KEM-768 vault encapsulation key to its Ed25519 host key. */
+export function vaultPqKeyMessage(hostKey: string, pqKey: string): string {
+  return `sikemux-vault-pq-key|v1|${hostKey}|${pqKey}`;
+}
+
 /** Whether `signature` (hex) is `key`'s (hex) Ed25519 signature over `message`. */
 export function signedBy(
   key: string,
   message: string,
   signature: string,
 ): boolean {
+  return verifyEd25519(key, message, Buffer.from(signature, "hex"));
+}
+
+/** Whether `signature` (unpadded base64url) is `key`'s (hex) Ed25519 signature over `message`. */
+export function signedByBase64Url(
+  key: string,
+  message: string,
+  signature: string,
+): boolean {
+  return verifyEd25519(key, message, Buffer.from(signature, "base64url"));
+}
+
+function verifyEd25519(
+  key: string,
+  message: string,
+  signature: Buffer,
+): boolean {
+  if (signature.length !== 64) return false;
   try {
     const publicKey = createPublicKey({
       key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(key, "hex")]),
       format: "der",
       type: "spki",
     });
-    return verify(
-      null,
-      Buffer.from(message, "utf8"),
-      publicKey,
-      Buffer.from(signature, "hex"),
-    );
+    return verify(null, Buffer.from(message, "utf8"), publicKey, signature);
   } catch {
     return false;
   }

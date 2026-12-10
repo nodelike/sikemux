@@ -71,7 +71,7 @@ pub struct AgentMenu {
 
 impl AgentMenu {
     pub fn new(bench: &Workbench, agent_id: &str, cx: &Context<Workbench>) -> Option<Self> {
-        let workspace = &bench.this_view()?.workspace;
+        let workspace = &bench.shown()?.workspace;
         let agent = workspace
             .agents
             .iter()
@@ -134,7 +134,7 @@ impl AgentMenu {
             title: agent.title.clone(),
             own_tags: agent.tags.clone(),
             asleep: agent.asleep,
-            place: Place::This,
+            place: bench.place(),
             record: Some(agent),
             elsewhere: None,
         })
@@ -378,6 +378,21 @@ impl AgentMenu {
             );
         }
         if record.is_some() {
+            let (bench, baton_agent) = (self.bench.clone(), id.clone());
+            popup = popup.item(
+                PopupMenuItem::new(t!("Hand off baton"))
+                    .icon(Icon::HandOff)
+                    .on_click(move |_, _, cx| {
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.create_baton(
+                                &baton_agent,
+                                sikemux_calls::baton::BatonReason::Manual,
+                                false,
+                                cx,
+                            );
+                        });
+                    }),
+            );
             let (bench, moved) = (self.bench.clone(), id.clone());
             popup = popup.item(
                 PopupMenuItem::new(t!("Move to Project…"))

@@ -288,6 +288,9 @@ fn forget_starting_terminal() {
         std::env::remove_var(name);
     }
     crate::agent_shell::leave();
+    if crate::git_guard::shim::is_browser_shim_env(std::env::var("BROWSER").ok().as_deref()) {
+        std::env::remove_var("BROWSER");
+    }
     let path = std::env::var("PATH").unwrap_or_default();
     if let Some(path) = crate::git_guard::shim::path_without_shim(&path) {
         std::env::set_var("PATH", path);

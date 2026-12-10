@@ -187,6 +187,10 @@ struct Shared {
     projects: HashMap<String, String>,
     /// Devices Sikemux booted, which it shuts down once nobody holds them.
     booted: HashSet<String>,
+    /// Already-booted headless simulators an agent attached while no external simulator UI ran.
+    adopted_headless: HashSet<String>,
+    /// Generation counter per device so re-attaching or a newer detach supersedes an earlier idle timer.
+    shutdown_gen: HashMap<String, u64>,
     /// Whether each agent was offered the tools when it listed them.
     offered: HashMap<String, bool>,
     /// Agents waiting for room to start a simulator, first come first served.
@@ -212,6 +216,8 @@ pub struct SimulatorManager {
     me: Weak<SimulatorManager>,
     #[cfg(all(test, unix))]
     test_machine: Mutex<Option<(load::Machine, bool)>>,
+    #[cfg(all(test, unix))]
+    test_shutdown_grace: Mutex<Option<Duration>>,
 }
 
 /// The tool call the current task is running.
@@ -292,6 +298,22 @@ impl SimulatorManager {
         )
     }
 
+    #[cfg(test)]
+    #[cfg(unix)]
+    pub(crate) fn with_helper_and_claims(
+        path: PathBuf,
+        steps: tools::Steps,
+        claims: Claims,
+    ) -> Arc<Self> {
+        Self::made(
+            Arc::new(NoHost),
+            Some(path),
+            android::Android::isolated(),
+            steps,
+            claims,
+        )
+    }
+
     fn made(
         host: Arc<dyn Host>,
         helper: Option<PathBuf>,
@@ -299,7 +321,8 @@ impl SimulatorManager {
         steps: tools::Steps,
         claims: Claims,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|me| Self {
+        let persisted = claims.booted();
+        let manager = Arc::new_cyclic(|me| Self {
             sim: SimManager::default(),
             android,
             host,
@@ -313,12 +336,37 @@ impl SimulatorManager {
             me: me.clone(),
             #[cfg(all(test, unix))]
             test_machine: Mutex::default(),
-        })
+            #[cfg(all(test, unix))]
+            test_shutdown_grace: Mutex::default(),
+        });
+        if !persisted.is_empty() {
+            manager.shared.locked().booted.extend(persisted);
+        }
+        manager
+    }
+
+    /// Schedules idle shutdown for persisted Sikemux-booted devices that nobody holds now,
+    /// such as simulators left behind by a crash or non-handover restart.
+    pub fn adopt_persisted_booted(&self) {
+        let unheld: Vec<String> = self
+            .claims
+            .booted()
+            .into_iter()
+            .filter(|udid| !self.is_held(udid))
+            .collect();
+        if !unheld.is_empty() {
+            self.adopt_booted(unheld);
+        }
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn set_test_machine(&self, machine: load::Machine, external_ui: bool) {
         *self.test_machine.locked() = Some((machine, external_ui));
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_test_shutdown_grace(&self, grace: Duration) {
+        *self.test_shutdown_grace.locked() = Some(grace);
     }
 
     #[cfg(all(test, unix))]
@@ -553,6 +601,8 @@ impl SimulatorManager {
         let previous = {
             let mut shared = self.shared.locked();
             shared.detached.remove(agent_id);
+            let next_gen = shared.shutdown_gen.entry(device.udid.clone()).or_insert(0);
+            *next_gen = next_gen.wrapping_add(1);
             shared
                 .projects
                 .insert(project.to_owned(), device.udid.clone());
@@ -655,18 +705,27 @@ impl SimulatorManager {
     pub fn sleep_agent(&self, agent_id: &str) {
         self.cancel(agent_id);
         self.leave_line(agent_id);
-        self.release_for(agent_id, DetachReason::Asleep);
+        let desk = self.shared.locked().desk.remove(agent_id);
+        let released = self.release_for(agent_id, DetachReason::Asleep);
+        if let Some(udid) = desk.filter(|udid| released.as_ref().is_none_or(|d| d.udid != *udid)) {
+            self.shut_down_when_idle(udid, false);
+        }
     }
 
     /// The agent is gone: it stopped, crashed or was closed.
     pub fn forget_agent(&self, agent_id: &str) {
         self.cancel(agent_id);
-        self.release(agent_id);
-        let mut shared = self.shared.locked();
-        shared.detached.remove(agent_id);
-        shared.desk.remove(agent_id);
-        shared.offered.remove(agent_id);
-        shared.line.leave(agent_id);
+        let desk = {
+            let mut shared = self.shared.locked();
+            shared.detached.remove(agent_id);
+            shared.offered.remove(agent_id);
+            shared.line.leave(agent_id);
+            shared.desk.remove(agent_id)
+        };
+        let released = self.release(agent_id);
+        if let Some(udid) = desk.filter(|udid| released.as_ref().is_none_or(|d| d.udid != *udid)) {
+            self.shut_down_when_idle(udid, false);
+        }
     }
 
     /// Stops following a device's log, and shuts it down a while later if
@@ -675,18 +734,36 @@ impl SimulatorManager {
         self.shut_down_when_idle(device.udid, true);
     }
 
+    fn shutdown_grace(&self) -> Option<Duration> {
+        #[cfg(all(test, unix))]
+        if let Some(grace) = *self.test_shutdown_grace.locked() {
+            return Some(grace);
+        }
+        self.helper.is_none().then_some(SHUTDOWN_GRACE)
+    }
+
     fn shut_down_when_idle(&self, udid: String, stop_logs: bool) {
-        let Some(manager) = self.me.upgrade().filter(|_| self.helper.is_none()) else {
+        let Some(grace) = self.shutdown_grace() else {
             return;
         };
-        sikemux_base::runtime::spawn(async move {
+        let Some(manager) = self.me.upgrade() else {
+            return;
+        };
+        let generation = {
+            let mut shared = self.shared.locked();
+            let entry = shared.shutdown_gen.entry(udid.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        let _ = sikemux_base::runtime::try_spawn(async move {
             if stop_logs && !manager.is_held(&udid) {
                 let _ = manager.request("stopLogs", json!({ "udid": udid })).await;
             }
-            tokio::time::sleep(SHUTDOWN_GRACE).await;
-            if manager.unheld_boot(&udid) {
+            tokio::time::sleep(grace).await;
+            let current = manager.shared.locked().shutdown_gen.get(&udid).copied();
+            if current == Some(generation) && manager.unheld_boot(&udid) {
                 let _ = manager.request("shutdown", json!({ "udid": udid })).await;
-                manager.shared.locked().booted.remove(&udid);
+                manager.forget_booted(&udid);
             }
         });
     }
@@ -700,10 +777,13 @@ impl SimulatorManager {
             || self.claims.holder(udid).is_some()
     }
 
-    /// Sikemux booted the device and no agent anywhere holds it now.
+    /// Sikemux booted (or adopted headless) the device and no agent anywhere holds it now.
     fn unheld_boot(&self, udid: &str) -> bool {
+        let (_, external_ui, _) = self.machine_and_external_ui();
         let shared = self.shared.locked();
-        shared.booted.contains(udid)
+        let tracked = shared.booted.contains(udid)
+            || (!external_ui && shared.adopted_headless.contains(udid));
+        tracked
             && !shared
                 .attachments
                 .values()
@@ -715,12 +795,23 @@ impl SimulatorManager {
     /// Lets go of everything as Sikemux quits, and shuts down the devices it
     /// booted that no other copy of Sikemux holds.
     pub fn drain(&self) {
-        let udids: Vec<String> = self.shared.locked().booted.iter().cloned().collect();
+        let (_, external_ui, _) = self.machine_and_external_ui();
+        let udids: Vec<String> = {
+            let shared = self.shared.locked();
+            let mut all: HashSet<String> = shared.booted.clone();
+            if !external_ui {
+                all.extend(shared.adopted_headless.iter().cloned());
+            }
+            all.into_iter().collect()
+        };
         self.step_aside();
         let unheld: Vec<String> = udids
             .into_iter()
             .filter(|udid| self.claims.holder(udid).is_none())
             .collect();
+        for udid in &unheld {
+            self.forget_booted(udid);
+        }
         let (emulators, unheld): (Vec<String>, Vec<String>) = unheld
             .into_iter()
             .partition(|udid| android::is_android(udid));
@@ -813,7 +904,9 @@ impl SimulatorManager {
             .filter(|udid| !taken.contains(udid))
             .collect();
         self.adopt_booted(idle);
-        self.shared.locked().booted.extend(taken.iter().cloned());
+        for udid in &taken {
+            self.note_booted(udid);
+        }
         self.follow_logs(taken);
         agents
     }
@@ -821,7 +914,7 @@ impl SimulatorManager {
     /// Takes over devices an earlier run booted and nobody holds, so they shut down after the usual wait.
     pub fn adopt_booted(&self, udids: Vec<String>) {
         for udid in udids {
-            self.shared.locked().booted.insert(udid.clone());
+            self.note_booted(&udid);
             self.shut_down_when_idle(udid, false);
         }
     }
@@ -862,11 +955,37 @@ impl SimulatorManager {
 
     /// A device Sikemux booted, whether for an agent or from a desk tab.
     pub fn note_booted(&self, udid: &str) {
-        self.shared.locked().booted.insert(udid.to_owned());
+        {
+            let mut shared = self.shared.locked();
+            shared.booted.insert(udid.to_owned());
+            shared.adopted_headless.remove(udid);
+            let entry = shared.shutdown_gen.entry(udid.to_owned()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+        self.claims.mark_booted(udid);
+    }
+
+    pub(crate) fn note_adopted_headless(&self, udid: &str) {
+        if android::is_phone(udid) {
+            return;
+        }
+        let (_, external_ui, _) = self.machine_and_external_ui();
+        if external_ui {
+            return;
+        }
+        let mut shared = self.shared.locked();
+        if !shared.booted.contains(udid) {
+            shared.adopted_headless.insert(udid.to_owned());
+        }
     }
 
     pub(crate) fn forget_booted(&self, udid: &str) {
-        self.shared.locked().booted.remove(udid);
+        {
+            let mut shared = self.shared.locked();
+            shared.booted.remove(udid);
+            shared.adopted_headless.remove(udid);
+        }
+        self.claims.unmark_booted(udid);
     }
 
     fn machine_and_external_ui(&self) -> (load::Machine, bool, bool) {
@@ -1103,12 +1222,17 @@ impl SimulatorManager {
             return;
         };
         sikemux_base::runtime::spawn(async move {
-            let ours = manager.shared.locked().booted.contains(&device.udid);
-            if ours && manager.claims.holder(&device.udid).is_none() {
+            let (_, external_ui, _) = manager.machine_and_external_ui();
+            let tracked = {
+                let shared = manager.shared.locked();
+                shared.booted.contains(&device.udid)
+                    || (!external_ui && shared.adopted_headless.contains(&device.udid))
+            };
+            if tracked && manager.claims.holder(&device.udid).is_none() {
                 let _ = manager
                     .request("shutdown", json!({ "udid": device.udid }))
                     .await;
-                manager.shared.locked().booted.remove(&device.udid);
+                manager.forget_booted(&device.udid);
             }
         });
     }
@@ -1373,10 +1497,15 @@ impl SimulatorManager {
     /// The person picked `udid` on this agent's desk. An attached agent moves to
     /// it now; one that has not attached yet is given it when it does.
     pub async fn set_desk_device(&self, agent_id: &str, udid: &str) -> SimResult<()> {
-        self.shared
+        let previous = self
+            .shared
             .locked()
             .desk
-            .insert(agent_id.to_owned(), udid.to_owned());
+            .insert(agent_id.to_owned(), udid.to_owned())
+            .filter(|prev| prev != udid);
+        if let Some(previous) = previous {
+            self.shut_down_when_idle(previous, false);
+        }
         let Some(project) = self
             .shared
             .locked()

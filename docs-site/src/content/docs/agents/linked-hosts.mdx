@@ -1,17 +1,19 @@
 ---
 title: Linked hosts
-description: "Agents that start workers on your other hosts, and the sign-ins they use there."
+description: "Spawn and coordinate coding agent workers across linked Mac and Linux hosts over encrypted iroh relays with shared repos and account vault sign-ins."
 ---
 
 Every host signed in to your account links with every other on its own, so an agent on one starts workers on another. A host that turned on **Require approval for new devices** asks you first; if you turn a link down there, the other host stops asking. A host that can't be reached or is busy is tried again on its own, more slowly each time, up to every five minutes, while the rest link. **Settings → Account → Your hosts** lists them with when each was last seen, and **Add host** to set up another. Removing a host from your account unlinks it everywhere. A host that was off when it was removed learns of it the next time it reaches another, and lets the link and its teams go.
 
 A worker on another host runs there on that host's own sign-in for its CLI, in a checkout of its own. Its commits come back to a branch in the lead's checkout each time its turn ends, and `git_commit` with `land: true` lands them on main as it would on the lead's host. A lead or worker that went to sleep stays on its team and wakes when its teammate writes to it; only closing an agent takes it off. A question a worker asks waits for you on both hosts, and answering it on either closes it on the other.
 
-On its lead's host a worker is a row like any other agent's, under its lead with the laptop mark every host wears beside its name, in its host's colour, that names its host when you point at it: its title, counts, turn and tags, and in the inbox what it waits on you for and how its turn went. Click the row to open its chat on its host. Its Close button and right-click menu work from there too: rename it, edit its title, tag, snooze, settle, sleep, resume or close it, and answer its permission requests. Its buddy, pin, project, worktree, permissions and sharing are changed on the host it runs on. While that host is out of reach the row dims, and the mark's tooltip says so. A worker that closed reopens on its host when its lead asks: tell the lead to reopen it, or write to it by name, and it takes up its session again in its checkout there.
+On its lead's host a worker is a row like any other agent's, under its lead: its title, counts, turn and tags, and in the inbox what it waits on you for and how its turn went. Hover the row to see which host it runs on. Click the row to open its chat on its host. Its Close button and right-click menu work from there too: rename it, edit its title, tag, snooze, settle, sleep, resume or close it, and answer its permission requests. Its buddy, pin, project, worktree, permissions and sharing are changed on the host it runs on. While that host is out of reach the row dims and shows the host as away. A worker that closed reopens on its host when its lead asks: tell the lead to reopen it, or write to it by name, and it takes up its session again in its checkout there.
 
 ## Which host a worker goes to
 
 A lead names the host for a worker, or lets Sikemux pick: with `host: "auto"`, or by what the worker needs, such as `linux`, `macos`, `gpu`, `docker` or a tool it has to run, Sikemux places it on the host that fits and is least busy, and says why. `agent_list` shows each linked host with its memory and processor, how hard it is pressed, and the tools and agent CLIs it has. Point at another host's mark for what is pressing on it and when it was last heard from.
+
+A worker started with no host goes to a linked host by itself when this one is under strain, its memory, processor or disk pressed hard, and another host is connected; it stays here when no other host fits, and always for a folder that isn't a Git repository.
 
 A worker on another host keeps its own title on its lead's host, can be moved to another host, and lands its commits with `git_commit` and `land: true` without that host holding any of your Git credentials. It stays open until its lead has read its report.
 
@@ -29,7 +31,9 @@ A project's board is the same on every linked host that holds its repository. It
 
 ## Sign-ins
 
-An agent uses the sign-ins of the host it runs on, whichever host started or messaged it: that host's [connectors](/agents/connectors/) such as Jira, GitHub, AWS or Slack, its saved databases and its browser tabs. A worker on another host gets that host's sign-ins. A sign-in in your [account vault](/agents/connectors/#account-vault) reaches every host on your account.
+An agent uses the sign-ins of the host it runs on, whichever host started or messaged it: that host's [connectors](/agents/connectors/) such as Jira, GitHub, AWS or Slack, its saved databases and its browser tabs. A worker on another host gets that host's sign-ins.
+
+A host with no Sikemux window open, such as a server, has no desk of its own. Its agents' browser tools then use the desk of your **Browser Home**: this computer when its window is open, else a linked host with its window open, a laptop before a server. A page at `localhost` on the agent's host opens there too, through the link. Agents see which host it is in `agent_list`, and can start a worker on it with `host: "browser-home"`. A sign-in in your [account vault](/agents/connectors/#account-vault) reaches every host on your account.
 
 ## Sending a project to another host
 

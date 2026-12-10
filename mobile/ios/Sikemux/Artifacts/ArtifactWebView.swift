@@ -7,7 +7,6 @@ struct ArtifactWebView: UIViewRepresentable {
     let pageId: String
     let html: String
     let lazyAssets: Bool
-    var bottomClearance: CGFloat = 0
     let onFinish: @MainActor () -> Void
     let onFail: @MainActor (String) -> Void
 
@@ -16,7 +15,6 @@ struct ArtifactWebView: UIViewRepresentable {
             core: core,
             pageId: pageId,
             html: html,
-            bottomClearance: bottomClearance,
             onFinish: onFinish,
             onFail: onFail
         )
@@ -43,21 +41,17 @@ struct ArtifactWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onFinish = onFinish
         context.coordinator.onFail = onFail
-        context.coordinator.bottomClearance = bottomClearance
         context.coordinator.schemeHandler.update(core: core, pageId: pageId, html: html)
 
         let loadKey = "\(pageId)|\(lazyAssets)|\(html.hashValue)"
         if context.coordinator.lastLoadedKey != loadKey || context.coordinator.lastLoadedHTML != html {
             context.coordinator.lastLoadedKey = loadKey
             context.coordinator.lastLoadedHTML = html
-            context.coordinator.appliedClearance = -1
             if lazyAssets {
                 webView.load(URLRequest(url: ArtifactSchemeHandler.documentURL(pageId: pageId)))
             } else {
                 webView.loadHTMLString(html, baseURL: nil)
             }
-        } else {
-            context.coordinator.applyFootPaddingIfNeeded(in: webView)
         }
     }
 
@@ -69,8 +63,6 @@ struct ArtifactWebView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let schemeHandler: ArtifactSchemeHandler
-        var bottomClearance: CGFloat
-        var appliedClearance = -1
         var onFinish: @MainActor () -> Void
         var onFail: @MainActor (String) -> Void
         var lastLoadedHTML: String?
@@ -80,42 +72,54 @@ struct ArtifactWebView: UIViewRepresentable {
             core: String,
             pageId: String,
             html: String,
-            bottomClearance: CGFloat,
             onFinish: @escaping @MainActor () -> Void,
             onFail: @escaping @MainActor (String) -> Void
         ) {
             self.schemeHandler = ArtifactSchemeHandler(core: core, pageId: pageId, html: html)
-            self.bottomClearance = bottomClearance
             self.onFinish = onFinish
             self.onFail = onFail
         }
 
-        func applyFootPaddingIfNeeded(in webView: WKWebView) {
-            let covered = max(0, Int(bottomClearance.rounded()))
-            guard appliedClearance != covered else { return }
-            appliedClearance = covered
-            let script = """
-                ((covered) => {
-                  if (!document.body) return;
-                  const id = "__sikemuxFoot";
-                  let el = document.getElementById(id);
-                  if (!el) {
-                    el = document.createElement("style");
-                    el.id = id;
-                    (document.head || document.documentElement).appendChild(el);
-                  }
-                  el.textContent = "";
-                  if (covered <= 0) return;
-                  const own = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
-                  el.textContent = "body { padding-bottom: " + (own + covered) + "px !important; }";
-                })(\(covered));
-                """
-            webView.evaluateJavaScript(script, completionHandler: nil)
-        }
+        private static let mobileLayoutScript = """
+            (() => {
+              if (!document.body) return;
+              const id = "__sikemuxMobile";
+              if (!document.getElementById(id)) {
+                const style = document.createElement("style");
+                style.id = id;
+                style.textContent =
+                  ".__sikemuxTableWrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }" +
+                  "table.__sikemuxWideTable { width: max-content !important; min-width: 100%; max-width: none !important; table-layout: auto !important; }" +
+                  "table.__sikemuxWideTable th, table.__sikemuxWideTable td { min-width: 112px; max-width: 240px; white-space: normal; overflow-wrap: break-word; }";
+                (document.head || document.documentElement).appendChild(style);
+              }
+              const viewport = document.documentElement.clientWidth || window.innerWidth || 0;
+              if (viewport > 600) return;
+              for (const table of document.querySelectorAll("table")) {
+                if (table.closest(".__sikemuxTableWrap")) continue;
+                let cols = 0;
+                for (const row of table.rows) {
+                  let count = 0;
+                  for (const cell of row.cells) count += Math.max(1, cell.colSpan || 1);
+                  if (count > cols) cols = count;
+                }
+                const overflows = table.scrollWidth > viewport;
+                if (cols < 3 && !overflows) continue;
+                const parentStyle = table.parentElement ? getComputedStyle(table.parentElement) : null;
+                const parentScrolls = parentStyle && (parentStyle.overflowX === "auto" || parentStyle.overflowX === "scroll");
+                if (cols >= 3) table.classList.add("__sikemuxWideTable");
+                if (!parentScrolls && table.parentNode) {
+                  const wrap = document.createElement("div");
+                  wrap.className = "__sikemuxTableWrap";
+                  table.parentNode.insertBefore(wrap, table);
+                  wrap.appendChild(table);
+                }
+              }
+            })();
+            """
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            appliedClearance = -1
-            applyFootPaddingIfNeeded(in: webView)
+            webView.evaluateJavaScript(Self.mobileLayoutScript, completionHandler: nil)
             onFinish()
         }
 

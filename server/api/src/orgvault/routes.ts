@@ -34,7 +34,7 @@ const CHANGES = /^(0|[1-9][0-9]{0,14})$/;
 /** The most one sealed value takes in a body, with room for the fields around it. */
 const SEALED_BYTES = 87_400 + 256;
 /** The most one wrapped key takes in a body, with its host's key and the field names. */
-const WRAP_BYTES = 256 + 128;
+const WRAP_BYTES = 4096 + 128;
 /** The most one vouch takes in a body. */
 const VOUCH_BYTES = 180_000 + 512;
 

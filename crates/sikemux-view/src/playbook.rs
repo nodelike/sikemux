@@ -16,12 +16,64 @@ pub struct Playbook {
     pub notes: Vec<Entry>,
     pub landing: Landing,
     pub automation: Vec<RunsAlone>,
-    /// Background memory consolidation state and reversible dream log.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dreaming: Option<DreamState>,
     /// Project decisions (standing and overruled), newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<crate::slice::Decision>,
+    /// Signed Kernel Spec ledger digest (`spec:<head>:<prefix>`) covering rules and decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graduation_candidates: Vec<GraduationCandidate>,
+    /// Semantic worker role routing table (project overrides merged over defaults).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_routes: Vec<RoleRoute>,
+    /// Name of the Space this project or Space home belongs to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_name: Option<String>,
+    /// True when this Playbook is opened directly for a Space entourage home.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub space_home: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraduationCandidate {
+    pub id: String,
+    pub project: String,
+    pub pattern: String,
+    pub proposed_rule: String,
+    pub sample_question: String,
+    pub picked_label: String,
+    pub matches: u32,
+    pub total: u32,
+    pub match_pct: u8,
+    pub overrules: u32,
+    pub last_at: u64,
+}
+
+/// One model choice inside a semantic role's ordered routing chain.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleCandidate {
+    pub cli: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// How a semantic worker role (such as `engineering`, `design`, `review`, `research`, `writing`,
+/// `triage`) picks a CLI, model, effort and fallback chain when `agent_spawn` passes `role`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleRoute {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<RoleCandidate>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
 }
 
 /// A rule or knowledge Sikemux keeps, as the Playbook lists it.
@@ -87,6 +139,15 @@ pub struct Entry {
     /// nothing kept here reaches the org.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shut: bool,
+    /// For a polyrepo org rule, which child repository's org store holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// For a polyrepo project entry, the shared child repositories it may be moved to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_targets: Vec<String>,
+    /// Display name of the Space that owns this entry when `store == Store::Space`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,79 +226,4 @@ pub enum RunsAlone {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         from_github: bool,
     },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DreamStatus {
-    #[default]
-    Idle,
-    Running,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamCounts {
-    pub merged: u32,
-    pub retired: u32,
-    pub pinned: u32,
-    pub needs_check: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DreamChangeKind {
-    Merge,
-    Retire,
-    Pin,
-    Contradiction,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamNoteSummary {
-    pub id: u64,
-    pub text: String,
-    pub who: String,
-    pub at: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamChangeView {
-    pub id: String,
-    pub kind: DreamChangeKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<String>,
-    pub before: Vec<DreamNoteSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub short: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub undone: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamRunView {
-    pub id: String,
-    pub ran_at: u64,
-    pub how: String,
-    pub checked: u32,
-    pub duration_ms: u64,
-    pub counts: DreamCounts,
-    pub changes: Vec<DreamChangeView>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DreamState {
-    pub status: DreamStatus,
-    #[serde(default)]
-    pub progress: u32,
-    #[serde(default)]
-    pub total: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub runs: Vec<DreamRunView>,
 }

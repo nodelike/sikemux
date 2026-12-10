@@ -2,7 +2,7 @@
 //! title being edited. Each is held here, and [`Overlay`] says of each what it does with the keys
 //! and where it draws, so the window answers what is open from one list.
 
-use gpui_kit::{AnyElement, Context, Entity, IntoElement};
+use gpui_kit::{AnyElement, Context, IntoElement};
 
 use crate::agents::retitle::Retitling;
 use crate::asking::Asking;
@@ -80,13 +80,12 @@ overlays! {
     adding_browser_profile: crate::browser_profiles::AddBrowserProfile => AddingBrowserProfile, Dialog, true, crate::browser_profiles::add_modal_view;
     buddy_picker: crate::buddy_picker::BuddyPicker => BuddyPicker, Dialog, true, crate::buddy_picker::view;
     sharing: crate::share::Sharing => Sharing, Dialog, true, crate::share::view;
+    sending_teammate: crate::send_to::SendToTeammate => SendToTeammate, Dialog, true, crate::send_to::view;
     installing_mod: crate::mod_install::Installing => InstallingMod, Dialog, true, crate::mod_install::view;
     installing_theme: crate::theme_install::Installing => InstallingTheme, Dialog, true, crate::theme_install::view;
     /// A task its checks held back, waiting on the person. Its card hangs under the top bar and
     /// asks nothing of the keys.
     run_check: crate::tasks::run_check::RunCheck => RunCheck, InPlace, false;
-    /// Edit Spaces, while it is open under the space switch.
-    space_editor: Entity<crate::space_editor::SpaceEditor> => SpaceEditor, InPlace, true;
     /// The welcome, the release notes or the diagnostics.
     experience: crate::screens::experience::Experience => Experience, Over, true;
     /// A custom command running in a terminal over the window.

@@ -4,7 +4,19 @@ import type { TOCItemType } from "fumadocs-core/toc";
 import { Docs } from "@/components/docs";
 import { mdxComponents } from "@/components/mdx";
 import Layout from "@/components/layout.astro";
-import { markdownUrl, source } from "@/lib/source";
+import { HOWTO_SCHEMAS, PAGE_FAQS, neighborsForUrl, normalizeUrl } from "@/lib/catalog";
+import {
+  alternatesForPage,
+  canonicalUrl,
+  formatUpdatedDate,
+  lastModifiedForPage,
+  localeForSlugs,
+  markdownUrl,
+  ogImageUrlForSlugs,
+  readingTimeMinutes,
+  sectionForPage,
+  source,
+} from "@/lib/source";
 
 export function getStaticPaths() {
   return source.getPages().map((page) => ({
@@ -23,35 +35,121 @@ const toc: TOCItemType[] = headings.map((heading) => ({
 }));
 
 const isLanding = page.slugs.length === 0;
-const pageUrl = new URL(page.url, Astro.site).href;
+const normalizedPath = normalizeUrl(page.url);
+const pageUrl = canonicalUrl(page.url, Astro.site);
+const mdPath = markdownUrl(page.slugs);
+const mdHref = new URL(mdPath, Astro.site ?? "https://docs.sikemux.com").href;
+const ogImage = ogImageUrlForSlugs(page.slugs, Astro.site);
+const ogImageAlt = isLanding
+  ? "Sikemux Docs: Own your software factory. Multi-agent workspace for macOS, Linux, Windows, iPhone, and Android."
+  : `${title} | Sikemux Docs. ${description}`;
+const locale = localeForSlugs(page.slugs);
+const alternates = alternatesForPage(page, Astro.site);
+const dateModified = lastModifiedForPage(page);
+const updatedLabel = formatUpdatedDate(dateModified);
+const readingMinutes = readingTimeMinutes(entry.body ?? "");
+const section = sectionForPage(page);
+const neighbors = neighborsForUrl(normalizedPath);
+const prevHref = neighbors.prev ? canonicalUrl(neighbors.prev.url, Astro.site) : undefined;
+const nextHref = neighbors.next ? canonicalUrl(neighbors.next.url, Astro.site) : undefined;
+
+const pageTitle = isLanding ? "Sikemux Docs | Own Your Software Factory" : `${title} | Sikemux Docs`;
+
 const orgId = "https://sikemux.com/#organization";
 const organization = {
   "@context": "https://schema.org",
   "@type": "Organization",
   "@id": orgId,
   name: "Sikemux",
-  alternateName: "sikemux",
+  alternateName: "Nodelike",
   url: "https://sikemux.com/",
   logo: "https://sikemux.com/apple-touch-icon.png",
   sameAs: [
+    "https://sikemux.com/",
     "https://github.com/nodelike/sikemux",
     "https://x.com/sikemux",
     "https://discord.gg/UKfmHpF9kX",
     "https://apps.apple.com/app/sikemux/id6819588876",
   ],
 };
+
+const softwareApplication = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "Sikemux",
+  applicationCategory: "DeveloperApplication",
+  operatingSystem: "macOS, Linux, Windows, iOS, Android",
+  softwareVersion: "0.6",
+  url: "https://sikemux.com/",
+  downloadUrl: "https://sikemux.com/#download",
+  description:
+    "Local-first multi-agent workspace for Claude Code, Codex, OpenCode, Antigravity, and more with isolated git worktrees, MCP connectors, and phone companions.",
+  publisher: { "@id": orgId },
+};
+
+const breadcrumbs = [
+  { name: "Sikemux", item: "https://sikemux.com/" },
+  { name: "Docs", item: "https://docs.sikemux.com/" },
+  ...(section ? [{ name: section.name, item: canonicalUrl(section.url, Astro.site) }] : []),
+  { name: title, item: pageUrl },
+].map((crumb, index) => ({ "@type": "ListItem", position: index + 1, ...crumb }));
+
+const faqItems = PAGE_FAQS[normalizedPath];
+const faqSchema = faqItems
+  ? {
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      mainEntity: faqItems.map((item) => ({
+        "@type": "Question",
+        name: item.question,
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: item.answer,
+        },
+      })),
+    }
+  : undefined;
+
+const howToSpec = HOWTO_SCHEMAS[normalizedPath];
+const howToSchema = howToSpec
+  ? {
+      "@context": "https://schema.org",
+      "@type": "HowTo",
+      name: howToSpec.name,
+      description: howToSpec.description,
+      step: howToSpec.steps.map((step, index) => ({
+        "@type": "HowToStep",
+        position: index + 1,
+        name: step.name,
+        text: step.text,
+        ...(step.url ? { url: step.url } : {}),
+      })),
+    }
+  : undefined;
+
 const structuredData: Record<string, unknown>[] = isLanding
   ? [
       {
         "@context": "https://schema.org",
         "@type": "WebSite",
         "@id": "https://docs.sikemux.com/#website",
-        name: "Sikemux docs",
-        alternateName: ["Sikemux", "sikemux docs"],
+        name: "Sikemux Docs",
+        alternateName: ["Sikemux", "Sikemux Documentation"],
         url: "https://docs.sikemux.com/",
+        inLanguage: locale.lang,
         publisher: { "@id": orgId },
+        potentialAction: {
+          "@type": "SearchAction",
+          target: {
+            "@type": "EntryPoint",
+            urlTemplate: "https://docs.sikemux.com/?q={search_term_string}",
+          },
+          "query-input": "required name=search_term_string",
+        },
       },
       organization,
+      softwareApplication,
+      ...(faqSchema ? [faqSchema] : []),
     ]
   : [
       {
@@ -60,36 +158,56 @@ const structuredData: Record<string, unknown>[] = isLanding
         headline: title,
         description,
         url: pageUrl,
-        isPartOf: { "@type": "WebSite", name: "Sikemux docs", url: "https://docs.sikemux.com/" },
+        mainEntityOfPage: pageUrl,
+        inLanguage: locale.lang,
+        image: ogImage,
+        ...(dateModified ? { dateModified } : {}),
+        author: { "@type": "Organization", "@id": orgId, name: "Sikemux", url: "https://sikemux.com/" },
         publisher: organization,
+        isPartOf: {
+          "@type": "WebSite",
+          "@id": "https://docs.sikemux.com/#website",
+          name: "Sikemux Docs",
+          url: "https://docs.sikemux.com/",
+        },
       },
       {
         "@context": "https://schema.org",
         "@type": "BreadcrumbList",
-        itemListElement: [
-          { "@type": "ListItem", position: 1, name: "Sikemux", item: "https://sikemux.com/" },
-          { "@type": "ListItem", position: 2, name: "Docs", item: "https://docs.sikemux.com/" },
-          { "@type": "ListItem", position: 3, name: title, item: pageUrl },
-        ],
+        itemListElement: breadcrumbs,
       },
+      ...(howToSchema ? [howToSchema] : []),
+      ...(faqSchema ? [faqSchema] : []),
     ];
 ---
 
 <Layout
-  title={isLanding ? "Sikemux docs · own your software factory" : `${title} · Sikemux`}
+  title={pageTitle}
   description={description}
+  lang={locale.lang}
+  ogLocale={locale.ogLocale}
+  ogType={isLanding ? "website" : "article"}
+  ogImage={ogImage}
+  ogImageAlt={ogImageAlt}
+  modifiedTime={dateModified}
+  markdownHref={mdHref}
+  prevHref={prevHref}
+  nextHref={nextHref}
+  alternates={alternates}
   structuredData={structuredData}
 >
   <Docs
     client:load
-    tree={source.getPageTree()}
     pathname={Astro.url.pathname}
     params={Astro.params}
     title={title}
     description={description}
     toc={toc}
-    markdownUrl={markdownUrl(page.slugs)}
-    kind={page.slugs.length === 0 ? "landing" : "page"}
+    markdownUrl={mdPath}
+    readingMinutes={readingMinutes}
+    updatedLabel={updatedLabel}
+    section={section}
+    kind={isLanding ? "landing" : "page"}
     editUrl={`https://github.com/nodelike/sikemux/edit/main/docs-site/src/content/docs/${page.path}`}
   >
     <Content components={mdxComponents} />

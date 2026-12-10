@@ -55,6 +55,30 @@ pub fn normalized_remote(url: &str) -> String {
     format!("{host}/{path}").to_lowercase()
 }
 
+/// The `(host, owner)` of a normalized repository identity, such as `("github.com", "swishx")`
+/// from `"github.com/swishx/infra"` or `"github.com/swishx/mono//pkg"`. Returns `None` for
+/// root-commit identities or identities without both a host and an owner.
+pub fn identity_git_org(identity: &str) -> Option<(String, String)> {
+    let (host, owner, _) = identity_git_repo(identity)?;
+    Some((host, owner))
+}
+
+/// The `(host, owner, repo)` of a normalized repository identity, such as
+/// `("github.com", "swishx", "infra")` from `"github.com/swishx/infra"` or
+/// `"github.com/swishx/mono//pkg"`. Returns `None` for root-commit identities or
+/// identities missing host, owner, or repository name.
+pub fn identity_git_repo(identity: &str) -> Option<(String, String, String)> {
+    let repo = identity.split("//").next().unwrap_or(identity);
+    let mut parts = repo.splitn(3, '/');
+    let host = parts.next()?.trim();
+    let owner = parts.next()?.trim();
+    let repo_name = parts.next()?.trim().trim_end_matches('/');
+    if host.is_empty() || owner.is_empty() || repo_name.is_empty() || !host.contains('.') {
+        return None;
+    }
+    Some((host.to_owned(), owner.to_owned(), repo_name.to_owned()))
+}
+
 /// The code host behind one of its own SSH names, such as GitHub's `ssh.github.com` on port 443.
 fn code_host(host: &str) -> Option<&'static str> {
     match host {
@@ -164,6 +188,21 @@ pub fn root_commit(path: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub const MAX_CHILD_REPOS: usize = 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChildRepo {
+    pub name: String,
+    pub rel_path: String,
+    pub identity: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectIdentities {
+    Single(String),
+    Children(Vec<ChildRepo>),
+}
+
 /// What a project is known by on every host (ADR 0023): its `upstream`, else
 /// `origin`, else first remote, normalised, else its repository's first commit, which every copy shares,
 /// then its folder within the repository when it is not the top, so one
@@ -180,6 +219,47 @@ pub fn project_identity(path: &str) -> Option<String> {
         "" => Some(repository),
         within => Some(format!("{repository}//{within}")),
     }
+}
+
+/// Resolves a project folder to either a single git repository identity or up to
+/// [`MAX_CHILD_REPOS`] immediate child repositories (skipping hidden folders and symlinks).
+pub fn project_identities(path: &str) -> Option<ProjectIdentities> {
+    if let Some(identity) = project_identity(path) {
+        return Some(ProjectIdentities::Single(identity));
+    }
+    let entries = std::fs::read_dir(path).ok()?;
+    let mut candidates: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                return None;
+            }
+            let child_path = entry.path();
+            let meta = std::fs::symlink_metadata(&child_path).ok()?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return None;
+            }
+            if std::fs::symlink_metadata(child_path.join(".git")).is_err() {
+                return None;
+            }
+            Some((name, child_path))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.truncate(MAX_CHILD_REPOS);
+    let children: Vec<ChildRepo> = candidates
+        .into_iter()
+        .filter_map(|(name, child_path)| {
+            let identity = project_identity(&child_path.to_string_lossy())?;
+            Some(ChildRepo {
+                rel_path: name.clone(),
+                name,
+                identity,
+            })
+        })
+        .collect();
+    (!children.is_empty()).then_some(ProjectIdentities::Children(children))
 }
 
 /// The repository's origin and its current branch, which a new pull request

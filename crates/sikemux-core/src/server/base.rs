@@ -87,7 +87,16 @@ pub(super) fn above() -> Above {
 pub(super) fn workspace_above() -> WorkspaceAbove {
     WorkspaceAbove {
         projects_changed: git::follow_projects,
-        project_removed: pins::project_removed,
+        project_removed: |core, path| {
+            pins::project_removed(core, path);
+            shares::project_removed(core, path);
+            if let (Some(core), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+                let project = path.to_owned();
+                runtime.spawn(async move {
+                    harness::stop_runs(&core, harness::RunSelector::of_project(&project)).await;
+                });
+            }
+        },
         code_hosts_picked: |core, path| {
             git::read_hosts(core, vec![path.to_owned()]);
             codehost::picked(core, path);
@@ -99,6 +108,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         },
         agent_closed: |core, agent_id| {
             chat::rotation::forget(core, agent_id);
+            memory::agent_closed(core, agent_id);
             finished::moved(core);
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
@@ -216,6 +226,7 @@ fn tool_updated(core: &Core, chat: &Chat, update: &Value) {
     let noted = (chat.edits.downcast_ref::<edits::Open>()).and_then(|open| open.note(update));
     if let Some((tool_call_id, changes)) = noted {
         core.edits().record(chat, tool_call_id, changes);
+        super::peer::changed(core);
     }
 }
 
@@ -328,20 +339,19 @@ pub(super) fn chat_above() -> ChatAbove {
             Box::pin(async move {
                 let mut context = chief::digest(core, agent).await;
                 context.extend(messages::calm_reports(core, agent));
-                context.extend(super::rooms::turn_delta(core, agent));
                 context
             })
         },
         turn_digest_result: |core, agent, ok| {
             chief::digest_delivered(core, agent, ok);
-            super::rooms::delta_delivered(core, agent, ok);
         },
         agent_accounts_note_live: agent_accounts::note_live,
-        board_standing_since: board::goal::standing_since,
+        board_standing_since: memory::spec::standing_since,
         memory_after_compaction: memory::after_compaction,
         memory_for_chat: memory::for_chat,
         memory_revision: memory::revision,
         memory_delta: memory::delta_since,
+        memory_jit: memory::jit_for_text,
         questions_ask_for_dialog: questions::ask_for_dialog,
         turn_state_now: turn_state::now,
         agent_accounts_turn_ended: agent_accounts::turn_ended,
@@ -378,10 +388,17 @@ pub(super) fn chat_above() -> ChatAbove {
 
 pub(super) fn remote_above() -> RemoteAbove {
     RemoteAbove {
-        hosts_retry_now: |core| core.hosts().retry_now(),
+        hosts_retry_now: |core| {
+            core.hosts().retry_now();
+            super::peer::wake(core);
+        },
+        hosts_device_connected: hosts::device_connected,
         page_shares_retry_now: harness::pages::network_back,
         page_shares_signed_in: harness::pages::signed_in,
-        hosts_wake: |core| core.hosts().wake.now(),
+        hosts_wake: |core| {
+            core.hosts().wake.now();
+            super::peer::wake(core);
+        },
         hosts_relink: |core| core.hosts().relink.now(),
         serve_link: |core, connection| Box::pin(hosts::serve(core, connection)),
         serve_peer: |core, connection| Box::pin(super::peer::serve(core, connection)),
@@ -389,6 +406,7 @@ pub(super) fn remote_above() -> RemoteAbove {
         forget_hosts_off_account: hosts::account::forget_hosts_off_account,
         host_rows: hosts::rows,
         linked_hosts: hosts::views,
+        account_changed: super::org_spaces::link,
         check_updates_soon: |core| core.updates().check_soon(),
         vault_books: |core| {
             (core.config().plugins)
@@ -400,6 +418,7 @@ pub(super) fn remote_above() -> RemoteAbove {
             mods::heard(core, events);
         },
         shares_heard: shares::heard,
+        presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
             stash::catch_up(core);
             mods::catch_up(core);
@@ -434,6 +453,15 @@ pub(super) fn remote_above() -> RemoteAbove {
             calls
         },
         turn_state_set_a_wake: turn_state::set_a_wake,
+        attention_allows_push: |core, call, now| {
+            core.attention()
+                .allows_push(call, person_calls::taste_answered_today(core, now), now)
+        },
+        attention_quiet_now: |core, now| core.attention().is_quiet_at(now),
+        attention_mute_completion_pushes: |core| {
+            core.attention().policy().mute_non_urgent_completion_pushes
+        },
+        attention_note_quiet_held: |core| core.attention().note_quiet_hours_held(None),
     }
 }
 
@@ -521,6 +549,26 @@ pub(super) fn repo_above() -> RepoAbove {
         board_ci_ruled: board::ci_ruled,
         board_ci_card: board::ci_card,
         board_check_passed: board::check_passed,
+        board_record_receipt: |core, project, input| {
+            let host_key = core.remote().host_key().map(|key| key.public().to_string());
+            board::verifier::record(
+                core,
+                project,
+                board::verifier::NewReceipt {
+                    kind: input.kind,
+                    tier: input.tier,
+                    command: input.command,
+                    exit_code: input.exit_code,
+                    tree_hash: input.tree_hash,
+                    commit: input.commit,
+                    agents: input.agents,
+                    card_id: None,
+                    host_key,
+                    duration_ms: input.duration_ms,
+                    output_excerpt: input.output_excerpt,
+                },
+            );
+        },
         board_committed: board::committed,
         harness_note_repository: |core, project, kind| {
             core.harness().note_repository(project, kind)
@@ -533,6 +581,10 @@ pub(super) fn repo_above() -> RepoAbove {
             Box::pin(account_calls::answered(core, call, key))
         },
         memory_call_answered: super::memory::waiting_answered,
+        teammate_trust_call_answered: super::teammate_asks::trust_call_answered,
+        memory_land_diff: memory::on_land_diff,
+        peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
+        peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,
     }
 }
 
@@ -540,7 +592,7 @@ pub(super) fn board_above() -> BoardAbove {
     BoardAbove {
         person_name: memory::moving::first_name,
         memory_brief: memory::brief,
-        memory_decision_changed: memory::decision_changed,
+        memory_decision_changed: memory::spec::on_board_decisions_changed,
         messages_from_board: |core, to, text, note| {
             Box::pin(messages::from_board(core, to, text, note))
         },
@@ -554,6 +606,7 @@ pub(super) fn board_above() -> BoardAbove {
                 Some(reached)
             })
         },
+        trigger_letter: messages::trigger_letter,
         messages_overruled: |core, overruled| {
             Box::pin(async move {
                 let answered = messages::Answered {
@@ -561,7 +614,6 @@ pub(super) fn board_above() -> BoardAbove {
                     asker: overruled.asker,
                     asker_id: overruled.asker_id.clone(),
                     cli: overruled.cli,
-                    secret: false,
                 };
                 let answers = vec![(answered, overruled.text, overruled.note, Vec::new())];
                 messages::answer(core, overruled.asker_id, answers).await
@@ -606,6 +658,11 @@ pub(super) fn board_above() -> BoardAbove {
         records_elsewhere: hosts::record::elsewhere,
         records_act: hosts::record::act_waiting,
         records_post: hosts::record::post_home,
+        resolve_auto_worker: |core, project, cwd, role| {
+            Box::pin(super::role_routing::resolve_board_worker(
+                core, project, cwd, role,
+            ))
+        },
     }
 }
 
@@ -615,14 +672,150 @@ pub(super) fn access_of(method: &str) -> Rule {
 }
 
 fn task_ended(core: &Core, id: SessionId, code: Option<u32>, signal: Option<String>) {
-    let run = core.harness().run_on(id).map(|run| run.execution_id);
-    if let Some(failed) = core.harness().session_exited(id, code, signal) {
+    let run = core.harness().run_on(id);
+    let was_active = run.as_ref().is_some_and(|run| {
+        !matches!(
+            run.status,
+            sikemux_agents::harness::runs::RunStatus::Stopped
+                | sikemux_agents::harness::runs::RunStatus::Stopping
+        )
+    });
+    if let Some(failed) = core.harness().session_exited(id, code, signal.clone()) {
         harness::tell_agent_run_failed(core, failed);
     }
     tasks::ended(core, id);
-    if let Some(execution_id) = run {
-        core.line().run_ended(core, &execution_id);
+    if let Some(run) = run {
+        core.line().run_ended(core, &run.execution_id);
+        if was_active {
+            record_process_verification_receipt(core, &run, code, signal.as_deref());
+        }
     }
+}
+
+fn is_verification_command(command: Option<&str>, label: Option<&str>) -> bool {
+    let label_lc = label.unwrap_or_default().to_ascii_lowercase();
+    if [
+        "test",
+        "check",
+        "lint",
+        "clippy",
+        "verify",
+        "typecheck",
+        "build",
+    ]
+    .iter()
+    .any(|word| label_lc.contains(word))
+    {
+        return true;
+    }
+    let cmd = command.unwrap_or_default().to_ascii_lowercase();
+    [
+        "cargo test",
+        "cargo clippy",
+        "cargo check",
+        "cargo nextest",
+        "pnpm check",
+        "pnpm test",
+        "pnpm lint",
+        "pnpm typecheck",
+        "npm test",
+        "npm run check",
+        "npm run lint",
+        "vitest",
+        "jest",
+        "pytest",
+        "go test",
+        "tsc ",
+        "eslint",
+        "swift test",
+        "gradle test",
+        "./gradlew test",
+        "make check",
+        "make test",
+    ]
+    .iter()
+    .any(|needle| cmd.contains(needle))
+}
+
+fn record_process_verification_receipt(
+    core: &Core,
+    run: &sikemux_agents::harness::runs::Run,
+    code: Option<u32>,
+    signal: Option<&str>,
+) {
+    let Some(agent_id) = run.agent_id.clone() else {
+        return;
+    };
+    if !is_verification_command(run.command.as_deref(), run.label.as_deref()) {
+        return;
+    }
+    let Some(core_arc) = core.arc() else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let exit_code = code.map(|c| c as i32).unwrap_or(1);
+    let duration_ms = run.started_at.map_or(0, |started| {
+        sikemux_process::clock::epoch_ms().saturating_sub(started)
+    });
+    let command = run
+        .command
+        .clone()
+        .or_else(|| run.label.clone())
+        .unwrap_or_else(|| run.task_id.clone());
+    let project = run.project.clone();
+    let cwd = run
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&project));
+    let excerpt = match (exit_code, signal) {
+        (0, _) => None,
+        (_, Some(sig)) => Some(format!("exited from signal {sig}")),
+        (code, None) => Some(format!("exited with code {code}")),
+    };
+    runtime.spawn_blocking(move || {
+        let sha = crate::git::Git::quick(&cwd)
+            .output(&["rev-parse", "HEAD"])
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let tree_hash = sha
+            .as_deref()
+            .and_then(|sha| {
+                crate::git::Git::quick(&cwd)
+                    .output(&["rev-parse", &format!("{sha}^{{tree}}")])
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| sha.clone())
+            .unwrap_or_else(|| "working-tree".to_owned());
+        let host_key = core_arc
+            .remote()
+            .host_key()
+            .map(|key| key.public().to_string());
+        board::verifier::record(
+            &core_arc,
+            &project,
+            board::verifier::NewReceipt {
+                kind: sikemux_view::proof::ProofKind::ProcessCheck,
+                tier: sikemux_view::proof::RiskTier::Standard,
+                command,
+                exit_code,
+                tree_hash,
+                commit: sha,
+                agents: vec![agent_id],
+                card_id: None,
+                host_key,
+                duration_ms,
+                output_excerpt: excerpt,
+            },
+        );
+    });
 }
 
 fn agent_exited(

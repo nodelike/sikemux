@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Test
 
 class OverlayBackStateTest {
@@ -112,4 +113,13 @@ class OverlayBackStateTest {
             assertEquals(0, commits)
             assertEquals(0f, state.progress)
         }
+
+    @Test
+    fun `switching between two chats on the same host uses distinct overlay route keys`() {
+        val chief = Route.Chat("core-1", "chief")
+        val asagiri = Route.Chat("core-1", "asagiri")
+
+        assertNotEquals(routeKey(chief), routeKey(asagiri))
+        assertEquals(routeKey(chief), routeKey(Route.Chat("core-1", "chief")))
+    }
 }

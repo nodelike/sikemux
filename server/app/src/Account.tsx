@@ -47,6 +47,7 @@ import {
   PeoplePage,
   PolicyPage,
   PricingPage,
+  ReposPage,
   StartPage,
 } from "./pages.ts";
 import { RestoreAccount, useAccountState } from "./RestoreAccount.tsx";
@@ -156,7 +157,12 @@ export function Account({
     onEvents: (events) => {
       devices.apply(events);
       signIns.apply(events);
-      if (events.some((event) => event.type === "plan.changed"))
+      if (
+        events.some(
+          (event) =>
+            event.type === "plan.changed" || event.type === "orgs.changed",
+        )
+      )
         setPlanVersion((version) => version + 1);
     },
     onResync: () => {
@@ -241,6 +247,8 @@ export function Account({
       />
     ) : current.page === "domains" ? (
       <DomainsPage key={current.org.id} org={current.org} team={team} />
+    ) : current.page === "repos" ? (
+      <ReposPage key={current.org.id} org={current.org} team={team} />
     ) : current.page === "audit-log" ? (
       <AuditLogPage key={current.org.id} org={current.org} />
     ) : current.page === "policy" ? (

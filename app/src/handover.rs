@@ -180,28 +180,29 @@ fn restore(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 }
 
 fn restore_simulators(bench: &mut Workbench, cx: &mut Context<Workbench>) -> Vec<String> {
-    let Some(path) = handover_path() else {
-        return Vec::new();
-    };
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    let _ = std::fs::remove_file(&path);
-    let fresh = serde_json::from_slice::<Handover>(&bytes)
-        .ok()
-        .filter(|handover| now().saturating_sub(handover.saved_at) <= FRESH_FOR.as_secs());
-    let Some(handover) = fresh else {
-        adopt_booted(bench, &bytes, cx);
-        return Vec::new();
-    };
-    let devices = bench.sims.update(cx, |sims, _| {
-        let devices = sims.engine().restore(handover.simulators);
-        sims.restored();
-        devices
-    });
-    for agent in &devices {
-        bench.show_simulator(agent, cx);
-    }
+    let devices = (|| {
+        let path = handover_path()?;
+        let bytes = std::fs::read(&path).ok()?;
+        let _ = std::fs::remove_file(&path);
+        let fresh = serde_json::from_slice::<Handover>(&bytes)
+            .ok()
+            .filter(|handover| now().saturating_sub(handover.saved_at) <= FRESH_FOR.as_secs());
+        let Some(handover) = fresh else {
+            adopt_booted(bench, &bytes, cx);
+            return None;
+        };
+        let devices = bench.sims.update(cx, |sims, _| {
+            let devices = sims.engine().restore(handover.simulators);
+            sims.restored();
+            devices
+        });
+        for agent in &devices {
+            bench.show_simulator(agent, cx);
+        }
+        Some(devices)
+    })()
+    .unwrap_or_default();
+    bench.sims.read(cx).engine().adopt_persisted_booted();
     devices
 }
 

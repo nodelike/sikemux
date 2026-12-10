@@ -1,0 +1,12 @@
+{
+  "provider": "figma",
+  "displayName": "Figma",
+  "clientId": "figma-client-123",
+  "authorizationEndpoint": "https://www.figma.com/oauth/mcp",
+  "redirectUri": "https://api.sikemux.com/v1/oauth/broker/figma/callback",
+  "defaultScopes": ["mcp:connect"],
+  "extraAuthParams": [],
+  "issuer": "https://api.figma.com",
+  "issParameterSupported": true,
+  "sendResource": true
+}

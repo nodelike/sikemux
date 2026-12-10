@@ -1,0 +1,872 @@
+pub(crate) mod blobs;
+pub(crate) mod leases;
+pub(crate) mod taint;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::cli::protocol::HarnessRequest;
+use crate::server::connection::blocking;
+use crate::server::mods::data::{self, Change, Write};
+use crate::server::names::at_name_now;
+use crate::server::parts::Parts;
+use crate::server::shares;
+use crate::server::workspace_state::WorkspaceParts;
+use crate::server::Core;
+
+use self::blobs::{BlobPool, MAX_INLINE_BYTES};
+use self::leases::LeaseStore;
+use self::taint::{TaintRegistry, WriteTarget};
+
+pub(crate) const PERSONAL_NAMESPACE: &str = "space-personal";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Personal,
+    Space {
+        space_id: String,
+    },
+    Project {
+        repo_key: String,
+    },
+    Org {
+        org_id: String,
+        repo_key: Option<String>,
+    },
+}
+
+impl Scope {
+    pub(crate) fn namespace(&self) -> String {
+        match self {
+            Self::Personal => PERSONAL_NAMESPACE.to_owned(),
+            Self::Space { space_id } => format!("space-s-{}", short_hash(space_id, 16)),
+            Self::Project { repo_key } => format!("space-p-{}", short_hash(repo_key, 16)),
+            Self::Org {
+                org_id,
+                repo_key: None,
+            } => format!("space-o-{}", short_hash(org_id, 16)),
+            Self::Org {
+                org_id,
+                repo_key: Some(repo_key),
+            } => format!(
+                "space-op-{}-{}",
+                short_hash(org_id, 12),
+                short_hash(repo_key, 12)
+            ),
+        }
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        matches!(self, Self::Org { .. })
+    }
+
+    pub(crate) fn uses_personal_sync(&self) -> bool {
+        !matches!(self, Self::Org { .. })
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Personal => "personal",
+            Self::Space { .. } => "space",
+            Self::Project { .. } => "project",
+            Self::Org { .. } => "org",
+        }
+    }
+}
+
+pub(crate) struct SharedSpace {
+    blobs: BlobPool,
+    leases: LeaseStore,
+    taint: TaintRegistry,
+}
+
+impl SharedSpace {
+    pub(crate) fn new(data_dir: Option<&Path>) -> Self {
+        Self {
+            blobs: BlobPool::new(data_dir),
+            leases: LeaseStore::new(data_dir),
+            taint: TaintRegistry::default(),
+        }
+    }
+
+    pub(crate) fn blobs(&self) -> &BlobPool {
+        &self.blobs
+    }
+
+    pub(crate) fn leases(&self) -> &LeaseStore {
+        &self.leases
+    }
+
+    pub(crate) fn taint(&self) -> &TaintRegistry {
+        &self.taint
+    }
+}
+
+impl super::part::Part for SharedSpace {}
+
+pub(crate) fn is_space_namespace(id: &str) -> bool {
+    id.starts_with("space-")
+}
+
+pub(crate) fn is_org_space_namespace(id: &str) -> bool {
+    id.starts_with("space-o-") || id.starts_with("space-op-")
+}
+
+pub(crate) fn repo_key_for_project(core: &Core, project: &str) -> String {
+    let resolved = core.workspaces().project_of(Path::new(project));
+    let folder = if resolved.is_empty() {
+        project.to_owned()
+    } else {
+        resolved
+    };
+    let remote = crate::git::remote::project_identity(&folder).or_else(|| {
+        core.workspaces()
+            .projects()
+            .into_iter()
+            .find(|known| known.path.to_string_lossy() == folder)
+            .and_then(|known| known.identity)
+    });
+    shares::key(remote.as_deref().unwrap_or(&folder))
+}
+
+fn caller_space_and_org(core: &Core, request: &HarnessRequest) -> (Option<String>, Option<String>) {
+    let project = crate::server::caller::project_of(core, request);
+    let space = core.workspaces().space_of_path(Path::new(&project));
+    let space_id = space.as_ref().map(|s| s.id.clone());
+    let org_id = space
+        .as_ref()
+        .and_then(|s| s.org_id.clone())
+        .or_else(|| shares::effective_shared_org(core, &project).map(|shared| shared.org));
+    (space_id, org_id)
+}
+
+fn is_org_shared(core: &Core, request: &HarnessRequest, scope: &Scope) -> bool {
+    match scope {
+        Scope::Personal => false,
+        Scope::Org { .. } => true,
+        Scope::Space { space_id } => core
+            .workspaces()
+            .space_info(space_id)
+            .and_then(|space| space.org_id)
+            .is_some(),
+        Scope::Project { .. } => caller_space_and_org(core, request).1.is_some(),
+    }
+}
+
+fn check_boundary_for_scope(
+    core: &Core,
+    request: &HarnessRequest,
+    caller_id: Option<&str>,
+    scope: &Scope,
+) -> Result<(), String> {
+    let (caller_space, caller_org) = caller_space_and_org(core, request);
+    match scope {
+        Scope::Personal => core.space().taint().check_space_boundary_write(
+            caller_id,
+            caller_space.as_deref(),
+            caller_org.as_deref(),
+            WriteTarget::Personal,
+        ),
+        Scope::Space { space_id } => {
+            let target_org = core
+                .workspaces()
+                .space_info(space_id)
+                .and_then(|space| space.org_id);
+            core.space().taint().check_space_boundary_write(
+                caller_id,
+                caller_space.as_deref(),
+                caller_org.as_deref(),
+                WriteTarget::Space {
+                    space_id,
+                    org_id: target_org.as_deref(),
+                },
+            )
+        }
+        Scope::Project { .. } => {
+            let project = crate::server::caller::project_of(core, request);
+            let target_org = shares::effective_shared_org(core, &project)
+                .map(|shared| shared.org)
+                .or_else(|| caller_org.clone());
+            core.space().taint().check_space_boundary_write(
+                caller_id,
+                caller_space.as_deref(),
+                caller_org.as_deref(),
+                WriteTarget::Project {
+                    org_id: target_org.as_deref(),
+                },
+            )
+        }
+        Scope::Org { org_id, .. } => core.space().taint().check_space_boundary_write(
+            caller_id,
+            caller_space.as_deref(),
+            caller_org.as_deref(),
+            WriteTarget::Org { org_id },
+        ),
+    }
+}
+
+fn mark_scope_read(core: &Core, caller_id: Option<&str>, scope: &Scope, detail: &str) {
+    let Some(agent_id) = caller_id else {
+        return;
+    };
+    match scope {
+        Scope::Personal => core.space().taint().mark_private(agent_id, detail),
+        Scope::Space { space_id } => {
+            let org_id = core
+                .workspaces()
+                .space_info(space_id)
+                .and_then(|space| space.org_id);
+            core.space()
+                .taint()
+                .mark_space(agent_id, space_id, org_id.as_deref());
+        }
+        Scope::Org { org_id, .. } => core.space().taint().mark_org(agent_id, org_id),
+        Scope::Project { .. } => {}
+    }
+}
+
+fn short_hash(value: &str, hex_len: usize) -> String {
+    let digest = hex::encode(Sha256::digest(value.as_bytes()));
+    digest.get(..hex_len).unwrap_or(&digest).to_owned()
+}
+
+fn parse_scope(core: &Core, request: &HarnessRequest, is_write: bool) -> Result<Scope, String> {
+    let raw = request
+        .params
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("project")
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "personal" => Ok(Scope::Personal),
+        "space" => {
+            let project = crate::server::caller::project_of(core, request);
+            let caller_space = core.workspaces().space_of_path(Path::new(&project));
+            let wanted =
+                opt_str(&request.params, "spaceId").or_else(|| opt_str(&request.params, "space"));
+            let target = match wanted {
+                None => caller_space.clone().ok_or_else(|| {
+                    "space scope requires this project to belong to a Space (or pass spaceId)"
+                        .to_owned()
+                })?,
+                Some(raw_space) => {
+                    let spaces = core.workspaces().spaces();
+                    spaces
+                        .into_iter()
+                        .find(|space| {
+                            space.id == raw_space || space.name.eq_ignore_ascii_case(raw_space)
+                        })
+                        .ok_or_else(|| format!("unknown space '{raw_space}'"))?
+                }
+            };
+            let is_own = caller_space
+                .as_ref()
+                .is_some_and(|space| space.id == target.id);
+            if !is_own {
+                if is_write {
+                    return Err(
+                        "Cross-space write refused: read-only space overlap never permits writing into another space."
+                            .into(),
+                    );
+                }
+                let allowed = caller_space
+                    .as_ref()
+                    .is_some_and(|caller| caller.overlap_spaces.contains(&target.id))
+                    && target.org_id.is_none();
+                if !allowed {
+                    return Err(format!(
+                        "Access to space '{}' is blocked: opt-in read-only overlap must be enabled for this non-org space.",
+                        target.name
+                    ));
+                }
+            }
+            Ok(Scope::Space {
+                space_id: target.id,
+            })
+        }
+        "project" => {
+            let project = core.workspaces().project_of(Path::new(&request.project));
+            if project.is_empty() {
+                return Err("project scope requires an active project".into());
+            }
+            Ok(Scope::Project {
+                repo_key: repo_key_for_project(core, &project),
+            })
+        }
+        "org" => {
+            let org_id = request
+                .params
+                .get("orgId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let project = crate::server::caller::project_of(core, request);
+                    shares::effective_shared_org(core, &project).map(|shared| shared.org)
+                })
+                .ok_or_else(|| {
+                    "org scope requires orgId (this project is not shared with an org)".to_owned()
+                })?;
+            let repo_key = if request
+                .params
+                .get("projectScoped")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                let project = crate::server::caller::project_of(core, request);
+                (!project.is_empty()).then(|| repo_key_for_project(core, &project))
+            } else {
+                None
+            };
+            Ok(Scope::Org { org_id, repo_key })
+        }
+        other => Err(format!(
+            "unknown scope '{other}'; use personal, space, project, or org"
+        )),
+    }
+}
+
+fn str_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+fn opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let action = str_param(&request.params, "action")?.to_ascii_lowercase();
+    let caller_id = request
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let holder = caller_id.clone().unwrap_or_else(|| "person".to_owned());
+
+    match action.as_str() {
+        "read" => {
+            let scope = parse_scope(core, request, false)?;
+            let ns = scope.namespace();
+            let collection = str_param(&request.params, "collection")?.to_owned();
+            let id = str_param(&request.params, "id")?.to_owned();
+            if !data::is_name(&collection) || !data::is_name(&id) {
+                return Err(
+                    "collection and id must be 1 to 64 letters, digits, dashes, underscores, or dots"
+                        .into(),
+                );
+            }
+            let worker = core.clone();
+            let collection_key = collection.clone();
+            let id_key = id.clone();
+            let found = blocking(move || {
+                worker
+                    .mods()
+                    .data()
+                    .one(&ns, &collection_key, &id_key, &|who| {
+                        (who != "person").then(|| at_name_now(&worker, who))
+                    })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            if found.is_some() {
+                mark_scope_read(
+                    core,
+                    caller_id.as_deref(),
+                    &scope,
+                    &format!("space:{}/{collection}/{id}", scope.label()),
+                );
+            }
+            Ok(match found {
+                Some(entry) => json!({
+                    "scope": scope.label(),
+                    "namespace": scope.namespace(),
+                    "collection": collection,
+                    "id": entry.id,
+                    "value": entry.doc,
+                    "by": entry.by,
+                    "name": entry.name,
+                    "at": entry.at,
+                }),
+                None => json!({
+                    "scope": scope.label(),
+                    "namespace": scope.namespace(),
+                    "collection": collection,
+                    "id": id,
+                    "value": Value::Null,
+                }),
+            })
+        }
+        "list" => {
+            let scope = parse_scope(core, request, false)?;
+            let ns = scope.namespace();
+            let collection = opt_str(&request.params, "collection").map(str::to_owned);
+            let after = opt_str(&request.params, "after").map(str::to_owned);
+            let limit = request
+                .params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, 500));
+            let worker = core.clone();
+            if let Some(collection) = collection {
+                if !data::is_name(&collection) {
+                    return Err("invalid collection name".into());
+                }
+                let collection_for_taint = collection.clone();
+                let docs = blocking(move || {
+                    worker.mods().data().list(
+                        &ns,
+                        &collection,
+                        after.as_deref(),
+                        limit,
+                        &|who| (who != "person").then(|| at_name_now(&worker, who)),
+                    )
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+                if !docs.is_empty() {
+                    mark_scope_read(
+                        core,
+                        caller_id.as_deref(),
+                        &scope,
+                        &format!("space:{}/{collection_for_taint}", scope.label()),
+                    );
+                }
+                let items: Vec<Value> = docs
+                    .into_iter()
+                    .map(|entry| {
+                        json!({
+                            "id": entry.id,
+                            "value": entry.doc,
+                            "by": entry.by,
+                            "name": entry.name,
+                            "at": entry.at,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "scope": scope.label(),
+                    "namespace": scope.namespace(),
+                    "items": items,
+                }))
+            } else {
+                let ns_for_counts = ns.clone();
+                let counts = blocking(move || worker.mods().data().counts(&ns_for_counts))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let leases = core.space().leases().active(&ns);
+                Ok(json!({
+                    "scope": scope.label(),
+                    "namespace": ns,
+                    "collections": counts,
+                    "activeLeases": leases,
+                }))
+            }
+        }
+        "write" => {
+            let scope = parse_scope(core, request, true)?;
+            check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
+            let ns = scope.namespace();
+            let collection = str_param(&request.params, "collection")?.to_owned();
+            let id = str_param(&request.params, "id")?.to_owned();
+            if !data::is_name(&collection) || !data::is_name(&id) {
+                return Err(
+                    "collection and id must be 1 to 64 letters, digits, dashes, underscores, or dots"
+                        .into(),
+                );
+            }
+            let raw_value = request
+                .params
+                .get("value")
+                .ok_or_else(|| "value object is required".to_owned())?;
+            let fields: Map<String, Value> = raw_value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "value must be a JSON object".to_owned())?;
+            let patch = request
+                .params
+                .get("patch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            if let Some(token) = request.params.get("leaseToken").and_then(Value::as_u64) {
+                let resource = format!("{collection}/{id}");
+                core.space()
+                    .leases()
+                    .verify_fencing(&ns, &resource, &holder, token)?;
+            }
+
+            let host = data::host_key(core).map_err(|error| error.to_string())?;
+            let check_payload = !matches!(scope, Scope::Personal);
+            let target_org_shared = scope.is_shared() || is_org_shared(core, request, &scope);
+            let scope_label = scope.label();
+            let caller_clone = caller_id.clone();
+            let worker = core.clone();
+            let ns_clone = ns.clone();
+            let by = holder.clone();
+            let collection_for_write = collection.clone();
+            let id_for_write = id.clone();
+            let result = blocking(move || {
+                if check_payload {
+                    let serialized = serde_json::to_string(&fields).unwrap_or_default();
+                    let taint_agent = caller_clone.as_deref().filter(|_| target_org_shared);
+                    worker
+                        .space()
+                        .taint()
+                        .check_shared_promotion(
+                            taint_agent,
+                            &serialized,
+                            &serialized,
+                            scope_label,
+                            |candidate| known_local_page(&worker, candidate),
+                        )
+                        .map_err(crate::server::CoreError::from)?;
+                }
+                let change = if patch {
+                    Change::Patch(fields)
+                } else {
+                    Change::Set(fields)
+                };
+                let write = Write {
+                    collection: collection_for_write,
+                    id: id_for_write,
+                    change,
+                };
+                worker
+                    .mods()
+                    .data()
+                    .write(&ns_clone, vec![write], &BTreeMap::new(), (&host, &by))
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            if scope.uses_personal_sync() {
+                core.mods().personal_changed();
+            }
+            Ok(json!({
+                "ok": true,
+                "scope": scope.label(),
+                "namespace": ns,
+                "collection": collection,
+                "id": id,
+                "value": result.into_iter().next().flatten().unwrap_or(Value::Null),
+            }))
+        }
+        "delete" => {
+            let scope = parse_scope(core, request, true)?;
+            check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
+            let ns = scope.namespace();
+            let collection = str_param(&request.params, "collection")?.to_owned();
+            let id = str_param(&request.params, "id")?.to_owned();
+            if !data::is_name(&collection) || !data::is_name(&id) {
+                return Err("invalid collection or id".into());
+            }
+            let host = data::host_key(core).map_err(|error| error.to_string())?;
+            let write = Write {
+                collection: collection.clone(),
+                id: id.clone(),
+                change: Change::Remove,
+            };
+            let worker = core.clone();
+            let ns_clone = ns.clone();
+            let by = holder.clone();
+            let removed = blocking(move || {
+                worker
+                    .mods()
+                    .data()
+                    .write(&ns_clone, vec![write], &BTreeMap::new(), (&host, &by))
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            if scope.uses_personal_sync() {
+                core.mods().personal_changed();
+            }
+            Ok(json!({
+                "removed": removed.into_iter().next().flatten().is_some(),
+                "scope": scope.label(),
+                "namespace": ns,
+                "collection": collection,
+                "id": id,
+            }))
+        }
+        "blob_put" => {
+            let scope = parse_scope(core, request, true)?;
+            check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
+            let path_param = opt_str(&request.params, "path").map(str::to_owned);
+            let content_param = request
+                .params
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let name = opt_str(&request.params, "name")
+                .unwrap_or("artifact.txt")
+                .to_owned();
+            let base_dir = Path::new(&request.project).to_path_buf();
+            let worker = core.clone();
+            let caller_clone = caller_id.clone();
+            let check_payload = !matches!(scope, Scope::Personal);
+            let target_org_shared = scope.is_shared() || is_org_shared(core, request, &scope);
+            let scope_label = scope.label();
+            let meta = blocking(move || {
+                let (bytes, final_name) = match (path_param, content_param) {
+                    (Some(raw_path), None) => {
+                        let candidate = Path::new(&raw_path);
+                        let resolved = if candidate.is_absolute() {
+                            candidate.to_path_buf()
+                        } else {
+                            base_dir.join(candidate)
+                        };
+                        let bytes = std::fs::read(&resolved).map_err(|error| {
+                            crate::server::CoreError::from(format!(
+                                "could not read {}: {error}",
+                                resolved.display()
+                            ))
+                        })?;
+                        let fname = resolved
+                            .file_name()
+                            .and_then(|part| part.to_str())
+                            .unwrap_or(&name)
+                            .to_owned();
+                        (bytes, fname)
+                    }
+                    (None, Some(content)) => (content.into_bytes(), name),
+                    _ => {
+                        return Err(crate::server::CoreError::from(
+                            "pass either path or content for blob_put",
+                        ))
+                    }
+                };
+                if check_payload {
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        let taint_agent = caller_clone.as_deref().filter(|_| target_org_shared);
+                        worker
+                            .space()
+                            .taint()
+                            .check_shared_promotion(
+                                taint_agent,
+                                text,
+                                text,
+                                scope_label,
+                                |candidate| known_local_page(&worker, candidate),
+                            )
+                            .map_err(crate::server::CoreError::from)?;
+                    }
+                }
+                worker
+                    .space()
+                    .blobs()
+                    .put_bytes(&bytes, &final_name)
+                    .map_err(crate::server::CoreError::from)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(serde_json::to_value(meta).unwrap_or_else(|_| json!({})))
+        }
+        "blob_get" => {
+            let id = str_param(&request.params, "id")?.to_owned();
+            let inline = request
+                .params
+                .get("inline")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let worker = core.clone();
+            let bytes = blocking(move || {
+                worker
+                    .space()
+                    .blobs()
+                    .get_bytes(&id, None)
+                    .map_err(crate::server::CoreError::from)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            let total = bytes.len();
+            if !inline || total > MAX_INLINE_BYTES {
+                return Ok(json!({
+                    "bytes": total,
+                    "truncated": true,
+                }));
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(json!({
+                    "bytes": total,
+                    "text": text,
+                })),
+                Err(error) => Ok(json!({
+                    "bytes": total,
+                    "base64": base64::engine::general_purpose::STANDARD.encode(error.into_bytes()),
+                })),
+            }
+        }
+        "lease_acquire" => {
+            let scope = parse_scope(core, request, true)?;
+            check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
+            let resource = str_param(&request.params, "resource")?;
+            let ttl_ms = request.params.get("ttlMs").and_then(Value::as_u64);
+            let result =
+                core.space()
+                    .leases()
+                    .acquire(&scope.namespace(), resource, &holder, ttl_ms)?;
+            Ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
+        }
+        "lease_renew" => {
+            let scope = parse_scope(core, request, true)?;
+            check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
+            let resource = str_param(&request.params, "resource")?;
+            let token = request
+                .params
+                .get("fencingToken")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "fencingToken is required".to_owned())?;
+            let ttl_ms = request.params.get("ttlMs").and_then(Value::as_u64);
+            let lease =
+                core.space()
+                    .leases()
+                    .renew(&scope.namespace(), resource, &holder, token, ttl_ms)?;
+            Ok(serde_json::to_value(lease).unwrap_or_else(|_| json!({})))
+        }
+        "lease_release" => {
+            let scope = parse_scope(core, request, true)?;
+            check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
+            let resource = str_param(&request.params, "resource")?;
+            let token = request
+                .params
+                .get("fencingToken")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "fencingToken is required".to_owned())?;
+            let released =
+                core.space()
+                    .leases()
+                    .release(&scope.namespace(), resource, &holder, token)?;
+            Ok(json!({ "released": released }))
+        }
+        other => Err(format!(
+            "unknown space action '{other}'; use read, write, delete, list, blob_put, blob_get, lease_acquire, lease_renew, or lease_release"
+        )),
+    }
+}
+
+fn known_local_page(core: &Core, id: &str) -> bool {
+    if !crate::pages::is_page_id(id) {
+        return false;
+    }
+    if core.harness().page_index.has_page(id) {
+        return true;
+    }
+    core.config()
+        .data_dir
+        .as_deref()
+        .is_some_and(|dir| crate::pages::page_file(&dir.join(crate::pages::FOLDER), id).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+
+    #[test]
+    fn scope_is_shared_is_only_true_for_org_targets() {
+        assert!(!Scope::Personal.is_shared());
+        assert!(!Scope::Space {
+            space_id: "personal".into()
+        }
+        .is_shared());
+        assert!(!Scope::Project {
+            repo_key: "repo".into()
+        }
+        .is_shared());
+        assert!(Scope::Org {
+            org_id: "org-acme".into(),
+            repo_key: None
+        }
+        .is_shared());
+    }
+
+    #[tokio::test]
+    async fn personal_read_does_not_block_local_non_org_project_space_write_but_blocks_org() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("local-repo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let agent = "agent-local-writer";
+        core.space()
+            .taint()
+            .mark_private(agent, "space:personal/notes/1");
+
+        // Writing a non-secret blob to a local non-org project succeeds even after reading personal notes.
+        let local_write = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-local".into(),
+                project: proj_str.clone(),
+                agent_id: Some(agent.into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "blob_put",
+                    "scope": "project",
+                    "name": "note.txt",
+                    "content": "Local architecture note"
+                }),
+            },
+        )
+        .await;
+        assert!(
+            local_write.is_ok(),
+            "local project blob_put failed: {local_write:?}"
+        );
+
+        // Writing a raw secret payload to a local project is still blocked.
+        let secret_write = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-secret".into(),
+                project: proj_str.clone(),
+                agent_id: Some(agent.into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "blob_put",
+                    "scope": "project",
+                    "name": "leak.txt",
+                    "content": "api_key=sk-live-1234567890abcdef123456"
+                }),
+            },
+        )
+        .await;
+        assert!(secret_write.is_err());
+
+        // Writing to an org-shared target while tainted with personal data remains blocked.
+        let org_write = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-org".into(),
+                project: proj_str,
+                agent_id: Some(agent.into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "blob_put",
+                    "scope": "org",
+                    "orgId": "org-acme",
+                    "name": "leak.txt",
+                    "content": "Should not leak to org"
+                }),
+            },
+        )
+        .await;
+        assert!(org_write.is_err());
+    }
+}

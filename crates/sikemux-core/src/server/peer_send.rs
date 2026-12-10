@@ -1,0 +1,1899 @@
+//! Unified "Send to Teammate" (Decision #523): direct E2EE peer delivery over `PEER_ALPN` for
+//! forwarded asks, standalone artifacts, secret-scrubbed chat snapshots, and screenshots, with
+//! an automatic persistent outbox for asleep teammate hosts.
+
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sikemux_calls::baton::{BatonResumed, ResumeBatonParams};
+use sikemux_calls::harness::{PageSender, ReceivedKind};
+use sikemux_calls::send_teammate::{
+    CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
+    SendArtifactParams, SendBackAskParams, SendChatParams, SendDeliveryResult,
+    SendScreenshotParams, SendTargetsParams, SendTeammateTarget,
+};
+use sikemux_corekit::peer::{
+    ForwardedAskAction, ForwardedAskPayload, ForwardedAskReplyPayload, ForwardedPageBlob,
+    ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerHear, PeerSay, PEER_ALPN,
+};
+use sikemux_process::clock::epoch_ms;
+use sikemux_process::sync::Locked;
+use sikemux_view::calls::{CallForwarded, CallResult, PersonCall};
+use sikemux_view::teammates::Teammate;
+
+use crate::accounts::protocol::{PeerTicket, PeerTicketRequest};
+use crate::server::access::Peer as AccessPeer;
+use crate::server::account::shares as registry;
+use crate::server::batons;
+use crate::server::changed::{ChangedCore, Topic, What};
+use crate::server::connection::blocking;
+use crate::server::harness::page_index;
+use crate::server::kept::Kept;
+use crate::server::parts::Parts;
+use crate::server::peer::{self, TeammateStatus};
+use crate::server::person_calls;
+use crate::server::remote_state::RemoteParts;
+use crate::server::shares;
+use crate::server::teammate_asks::{self, Asker};
+use crate::server::workspace_state::WorkspaceParts;
+use crate::server::{Core, CoreError, CoreResult};
+use crate::sessions::asked::may_hold_secret;
+
+const OUTBOX_FILE: &str = "teammate-outbox.json";
+const RECEIVED_IMAGES_DIR: &str = "received-images";
+const FORWARDED_PICTURES_DIR: &str = "forwarded-pictures";
+const SEND_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_OUTBOX_ITEMS: usize = 128;
+const MAX_NOTE_CHARS: usize = 300;
+const MAX_ARTIFACT_BYTES: usize = 12 * 1024 * 1024;
+const MAX_SCREENSHOT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ASK_PICTURE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ASK_PAGES: usize = 4;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+enum QueuedKind {
+    ForwardAsk { ask: Box<ForwardedAskPayload> },
+    CancelForwardedAsk { forward_id: String },
+    GiveItem { item: Box<GiveItemPayload> },
+    CancelGivenItem { item_id: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OutboxEntry {
+    id: String,
+    org: String,
+    member: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hosts: Vec<String>,
+    created_at: u64,
+    payload: QueuedKind,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredOutbox {
+    #[serde(default)]
+    entries: Vec<OutboxEntry>,
+    /// Tracks recently delivered given items (`item_id -> (org, member, hosts)`) for 3s Undo.
+    #[serde(default)]
+    recent_given: Vec<RecentGiven>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentGiven {
+    item_id: String,
+    org: String,
+    member: String,
+    hosts: Vec<String>,
+    at: u64,
+}
+
+pub(crate) struct Outbox {
+    file: Kept,
+    stored: Mutex<StoredOutbox>,
+}
+
+impl Outbox {
+    pub(crate) fn new(data_dir: Option<&Path>) -> Self {
+        let file = Kept::new(data_dir, OUTBOX_FILE);
+        Self {
+            stored: Mutex::new(file.load()),
+            file,
+        }
+    }
+
+    pub(crate) fn flush_file(&self) {
+        self.file.flush();
+    }
+
+    fn enqueue(&self, entry: OutboxEntry) {
+        let mut stored = self.stored.locked();
+        stored.entries.retain(|existing| existing.id != entry.id);
+        stored.entries.push(entry);
+        if stored.entries.len() > MAX_OUTBOX_ITEMS {
+            let extra = stored.entries.len() - MAX_OUTBOX_ITEMS;
+            stored.entries.drain(..extra);
+        }
+        self.file.save_soon(&*stored);
+    }
+
+    fn remove_by_id(&self, id: &str) -> bool {
+        let mut stored = self.stored.locked();
+        let before = stored.entries.len();
+        stored.entries.retain(|entry| entry.id != id);
+        let removed = stored.entries.len() != before;
+        if removed {
+            self.file.save_soon(&*stored);
+        }
+        removed
+    }
+
+    fn note_recent_given(&self, item_id: String, org: String, member: String, hosts: Vec<String>) {
+        let now = epoch_ms();
+        let mut stored = self.stored.locked();
+        stored
+            .recent_given
+            .retain(|r| r.item_id != item_id && now.saturating_sub(r.at) < 5 * 60 * 1000);
+        stored.recent_given.push(RecentGiven {
+            item_id,
+            org,
+            member,
+            hosts,
+            at: now,
+        });
+        self.file.save_soon(&*stored);
+    }
+
+    fn take_recent_given(&self, item_id: &str) -> Option<RecentGiven> {
+        let mut stored = self.stored.locked();
+        let pos = stored
+            .recent_given
+            .iter()
+            .position(|entry| entry.item_id == item_id)?;
+        let item = stored.recent_given.remove(pos);
+        self.file.save_soon(&*stored);
+        Some(item)
+    }
+
+    pub(crate) fn queued_count(&self, org: &str, member: &str) -> usize {
+        self.stored
+            .locked()
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.org == org
+                    && entry.member == member
+                    && matches!(
+                        entry.payload,
+                        QueuedKind::ForwardAsk { .. } | QueuedKind::GiveItem { .. }
+                    )
+            })
+            .count()
+    }
+
+    fn snapshot_for(&self, org: Option<&str>, member: Option<&str>) -> Vec<OutboxEntry> {
+        self.stored
+            .locked()
+            .entries
+            .iter()
+            .filter(|entry| {
+                org.is_none_or(|o| entry.org == o) && member.is_none_or(|m| entry.member == m)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+fn is_pending_trust(reason: &str) -> bool {
+    reason.starts_with("Waiting for ")
+}
+
+enum SendOutcome {
+    Delivered,
+    Refused(String),
+    Unreachable,
+}
+
+async fn send_frame_to_host(core: &Core, org: &str, host: &str, frame: &PeerSay) -> SendOutcome {
+    let Some(endpoint) = core.remote().endpoint() else {
+        return SendOutcome::Unreachable;
+    };
+    let Ok(addr) = crate::server::hosts::addr_of(core, host, &[]) else {
+        return SendOutcome::Unreachable;
+    };
+    let request = PeerTicketRequest {
+        org: org.to_owned(),
+        host: host.to_owned(),
+    };
+    let Ok(ticket) = registry::ticket(core, &request).await else {
+        return SendOutcome::Unreachable;
+    };
+    let Ok(Ok(connection)) =
+        tokio::time::timeout(SEND_TIMEOUT, endpoint.connect(addr, PEER_ALPN)).await
+    else {
+        return SendOutcome::Unreachable;
+    };
+    let Ok((mut writer, mut reader)) = connection.open_bi().await else {
+        return SendOutcome::Unreachable;
+    };
+    let opening = PeerSay::Ticket { ticket };
+    if sikemux_client::join::send(&mut writer, &opening)
+        .await
+        .is_err()
+        || sikemux_client::join::send(&mut writer, frame)
+            .await
+            .is_err()
+    {
+        return SendOutcome::Unreachable;
+    }
+    let _ = writer.finish();
+    match sikemux_client::join::receive::<PeerHear>(&mut reader, SEND_TIMEOUT).await {
+        Ok(PeerHear::Ack { ok: true, .. }) => SendOutcome::Delivered,
+        Ok(PeerHear::Ack {
+            ok: false, reason, ..
+        }) => SendOutcome::Refused(reason.unwrap_or_else(|| "refused by teammate's host".into())),
+        Ok(PeerHear::Refused { reason }) => SendOutcome::Refused(reason),
+        Ok(PeerHear::Gone) => SendOutcome::Refused("teammate is no longer sharing this org".into()),
+        Ok(_) => {
+            SendOutcome::Refused("teammate's host needs an update to receive sent items".into())
+        }
+        Err(_) => SendOutcome::Unreachable,
+    }
+}
+
+async fn try_deliver_to_member(
+    core: &Core,
+    org: &str,
+    member: &str,
+    fallback_hosts: &[String],
+    frame: &PeerSay,
+) -> SendOutcome {
+    let mut hosts = peer::hosts_for_member(core, org, member);
+    for host in fallback_hosts {
+        if !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
+    if hosts.is_empty() {
+        return SendOutcome::Unreachable;
+    }
+    let mut last_refused = None;
+    for host in hosts {
+        match send_frame_to_host(core, org, &host, frame).await {
+            SendOutcome::Delivered => return SendOutcome::Delivered,
+            SendOutcome::Refused(reason) => last_refused = Some(reason),
+            SendOutcome::Unreachable => {}
+        }
+    }
+    match last_refused {
+        Some(reason) => SendOutcome::Refused(reason),
+        None => SendOutcome::Unreachable,
+    }
+}
+
+/// Attempts to flush queued outbox items for `(org, member)` (or all queued items when `None`).
+pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Option<&str>) {
+    let entries = core.peer().outbox.snapshot_for(org, member);
+    if entries.is_empty() {
+        return;
+    }
+    for (seq, entry) in (2u64..).zip(entries) {
+        let frame = match &entry.payload {
+            QueuedKind::ForwardAsk { ask } => PeerSay::ForwardAsk {
+                id: seq,
+                ask: ask.clone(),
+            },
+            QueuedKind::CancelForwardedAsk { forward_id } => PeerSay::CancelForwardedAsk {
+                id: seq,
+                forward_id: forward_id.clone(),
+            },
+            QueuedKind::GiveItem { item } => PeerSay::GiveItem {
+                id: seq,
+                item: item.clone(),
+            },
+            QueuedKind::CancelGivenItem { item_id } => PeerSay::CancelGivenItem {
+                id: seq,
+                item_id: item_id.clone(),
+            },
+        };
+        match try_deliver_to_member(core, &entry.org, &entry.member, &entry.hosts, &frame).await {
+            SendOutcome::Delivered => {
+                core.peer().outbox.remove_by_id(&entry.id);
+                if let QueuedKind::ForwardAsk { ask } = &entry.payload {
+                    if let Some(teammate) = peer::member_teammate(core, &entry.org, &entry.member) {
+                        let _ = person_calls::mark_forwarded(
+                            core,
+                            &ask.forward_id,
+                            CallForwarded {
+                                to: teammate,
+                                org: entry.org.clone(),
+                                note: ask.note.clone(),
+                                at: entry.created_at,
+                                queued: false,
+                            },
+                        );
+                    }
+                }
+                if let QueuedKind::GiveItem { item } = &entry.payload {
+                    let hosts = peer::hosts_for_member(core, &entry.org, &entry.member);
+                    core.peer().outbox.note_recent_given(
+                        item.item_id.clone(),
+                        entry.org.clone(),
+                        entry.member.clone(),
+                        hosts,
+                    );
+                }
+            }
+            SendOutcome::Refused(reason) => {
+                if !is_pending_trust(&reason) {
+                    core.peer().outbox.remove_by_id(&entry.id);
+                    if let QueuedKind::ForwardAsk { ask } = &entry.payload {
+                        let _ = person_calls::reclaim_forwarded(core, &ask.forward_id);
+                    }
+                }
+            }
+            SendOutcome::Unreachable => {}
+        }
+    }
+}
+
+fn clean_note(note: Option<String>) -> Option<String> {
+    let trimmed = note?.trim().to_owned();
+    if trimmed.is_empty() || may_hold_secret(&trimmed) {
+        return None;
+    }
+    let clipped: String = trimmed.chars().take(MAX_NOTE_CHARS).collect();
+    Some(clipped)
+}
+
+fn project_key_and_name(core: &Core, folder: &str) -> (String, String) {
+    let path = Path::new(folder);
+    let key = shares::share_keys(core, path)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let name = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| p.path == path)
+        .map(|p| p.name)
+        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    (key, name)
+}
+
+fn first_name(name: &str) -> &str {
+    name.split_whitespace()
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(name)
+}
+
+// ---------- Client Call RPCs ----------
+
+/// Lists org teammates available in the unified "Send to teammate" dropdown.
+pub(crate) fn send_targets(core: &Core, params: SendTargetsParams) -> Vec<SendTeammateTarget> {
+    let mut by_key: BTreeMap<(String, String), SendTeammateTarget> = BTreeMap::new();
+    let online = peer::online_members(core);
+
+    let folders: Vec<String> = match params.project.as_deref().filter(|p| !p.trim().is_empty()) {
+        Some(project) => {
+            let resolved = core
+                .workspaces()
+                .projects()
+                .into_iter()
+                .find(|p| p.id == project || p.path.to_string_lossy() == project)
+                .map(|p| p.path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| project.to_owned());
+            vec![resolved]
+        }
+        None => core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .map(|p| p.path.to_string_lossy().into_owned())
+            .collect(),
+    };
+
+    for folder in folders {
+        for info in peer::teammates_of(core, &folder) {
+            let is_online = info.status == TeammateStatus::Online
+                || online.contains(&(info.org_id.clone(), info.person.member.clone()));
+            let connected = info.status != TeammateStatus::NotSharing
+                || !peer::hosts_for_member(core, &info.org_id, &info.person.member).is_empty();
+            let queued_count = core
+                .peer()
+                .outbox
+                .queued_count(&info.org_id, &info.person.member);
+            by_key
+                .entry((info.org_id.clone(), info.person.member.clone()))
+                .and_modify(|existing| {
+                    existing.online |= is_online;
+                    existing.connected |= connected;
+                })
+                .or_insert(SendTeammateTarget {
+                    person: info.person,
+                    org: info.org_id,
+                    org_name: info.org_name,
+                    online: is_online,
+                    connected,
+                    queued_count,
+                });
+        }
+    }
+
+    // Also include active org members from registry even if no specific project matched.
+    for (org, org_name, person, has_host) in peer::registry_teammates(core) {
+        let is_online = online.contains(&(org.clone(), person.member.clone()));
+        let queued_count = core.peer().outbox.queued_count(&org, &person.member);
+        by_key
+            .entry((org.clone(), person.member.clone()))
+            .and_modify(|existing| {
+                existing.online |= is_online;
+                existing.connected |= has_host;
+            })
+            .or_insert(SendTeammateTarget {
+                person,
+                org,
+                org_name,
+                online: is_online,
+                connected: has_host,
+                queued_count,
+            });
+    }
+
+    let mut targets: Vec<SendTeammateTarget> = by_key.into_values().collect();
+    targets.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| b.connected.cmp(&a.connected))
+            .then_with(|| {
+                a.person
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.person.name.to_lowercase())
+            })
+    });
+    targets
+}
+
+fn require_connected_teammate(
+    core: &Core,
+    org: &str,
+    member: &str,
+) -> CoreResult<(Teammate, Vec<String>)> {
+    if !shares::active(core, org) {
+        return Err("This org's Team plan is not active".into());
+    }
+    let teammate = peer::member_teammate(core, org, member)
+        .ok_or_else(|| CoreError::from("That teammate is not in your org"))?;
+    let hosts = peer::hosts_for_member(core, org, member);
+    if hosts.is_empty() {
+        return Err(format!("{} has no connected host yet", teammate.name).into());
+    }
+    Ok((teammate, hosts))
+}
+
+fn collect_ask_pages(core: &Core, call: &PersonCall) -> Vec<ForwardedPageBlob> {
+    let Some(data_dir) = core.config().data_dir.clone() else {
+        return Vec::new();
+    };
+    let pages_dir = data_dir.join(crate::pages::FOLDER);
+    let mut out = Vec::new();
+    for page in call.pages().take(MAX_ASK_PAGES) {
+        let Ok(raw) = crate::pages::read_html(&pages_dir, &page.id) else {
+            continue;
+        };
+        let Ok(inlined) = crate::pages::for_share(&pages_dir, &page.id, &raw, MAX_ARTIFACT_BYTES)
+        else {
+            continue;
+        };
+        let closed = crate::pages::network_closed(&crate::pages::prepare(&inlined), &[]);
+        out.push(ForwardedPageBlob {
+            id: page.id.clone(),
+            title: page.title.clone(),
+            html: closed,
+        });
+    }
+    out
+}
+
+fn collect_ask_pictures(call: &PersonCall) -> Vec<ForwardedPictureBlob> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let paths = call
+        .options
+        .iter()
+        .filter_map(|o| o.picture.as_deref())
+        .chain(call.evidence.iter().filter_map(|e| e.picture.as_deref()));
+    for path_str in paths {
+        if !seen.insert(path_str.to_owned()) {
+            continue;
+        }
+        let path = Path::new(path_str);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() > MAX_ASK_PICTURE_BYTES as u64 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "picture.png".to_owned());
+        out.push(ForwardedPictureBlob {
+            name,
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        });
+    }
+    out
+}
+
+/// Forwards an open ask to a connected teammate over direct E2EE peer QUIC.
+pub(crate) async fn forward_ask(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: ForwardAskParams,
+) -> CoreResult<SendDeliveryResult> {
+    let call = person_calls::check_forwardable(core, access_peer, &params.id)?;
+    let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
+    let sender_host = core
+        .remote()
+        .core_id()
+        .ok_or_else(|| CoreError::from("This host's peer identity is not ready yet"))?;
+    let note = clean_note(params.note);
+    let (project_key, project_name) = project_key_and_name(core, &call.project);
+
+    let (pages, pictures) = {
+        let core_clone = core.clone();
+        let call_clone = call.clone();
+        blocking(move || {
+            Ok((
+                collect_ask_pages(&core_clone, &call_clone),
+                collect_ask_pictures(&call_clone),
+            ))
+        })
+        .await?
+    };
+
+    let mut sanitized = call.clone();
+    sanitized.tab = None;
+    sanitized.forwarded = None;
+    sanitized.returned_by = None;
+    sanitized.snoozed_until = None;
+    sanitized.shown_in.clear();
+    sanitized.opened.clear();
+
+    let payload = ForwardedAskPayload {
+        forward_id: call.id.clone(),
+        sender_host,
+        project_key,
+        project_name,
+        call: sanitized,
+        note: note.clone(),
+        pages,
+        pictures,
+    };
+    let now = epoch_ms();
+    person_calls::mark_forwarded(
+        core,
+        &call.id,
+        CallForwarded {
+            to: teammate.clone(),
+            org: params.org.clone(),
+            note: note.clone(),
+            at: now,
+            queued: true,
+        },
+    )?;
+
+    let frame = PeerSay::ForwardAsk {
+        id: 1,
+        ask: Box::new(payload.clone()),
+    };
+    match try_deliver_to_member(core, &params.org, &params.member, &hosts, &frame).await {
+        SendOutcome::Delivered => {
+            let _ = person_calls::mark_forwarded(
+                core,
+                &call.id,
+                CallForwarded {
+                    to: teammate.clone(),
+                    org: params.org,
+                    note,
+                    at: now,
+                    queued: false,
+                },
+            );
+            Ok(SendDeliveryResult {
+                delivered: true,
+                queued: false,
+                teammate_name: teammate.name,
+                item_id: Some(call.id),
+            })
+        }
+        SendOutcome::Unreachable => {
+            core.peer().outbox.enqueue(OutboxEntry {
+                id: format!("ask:{}", call.id),
+                org: params.org,
+                member: params.member,
+                hosts,
+                created_at: now,
+                payload: QueuedKind::ForwardAsk {
+                    ask: Box::new(payload),
+                },
+            });
+            Ok(SendDeliveryResult {
+                delivered: false,
+                queued: true,
+                teammate_name: teammate.name,
+                item_id: Some(call.id),
+            })
+        }
+        SendOutcome::Refused(reason) if is_pending_trust(&reason) => {
+            core.peer().outbox.enqueue(OutboxEntry {
+                id: format!("ask:{}", call.id),
+                org: params.org,
+                member: params.member,
+                hosts,
+                created_at: now,
+                payload: QueuedKind::ForwardAsk {
+                    ask: Box::new(payload),
+                },
+            });
+            Ok(SendDeliveryResult {
+                delivered: false,
+                queued: true,
+                teammate_name: teammate.name,
+                item_id: Some(call.id),
+            })
+        }
+        SendOutcome::Refused(reason) => {
+            let _ = person_calls::reclaim_forwarded(core, &call.id);
+            Err(reason.into())
+        }
+    }
+}
+
+/// Reclaims a forwarded ask back to the sender's Story Deck (powers "Answer myself" and 3s Undo).
+pub(crate) async fn reclaim_ask(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: ReclaimAskParams,
+) -> CoreResult<()> {
+    person_calls::check_reclaim_client(access_peer)?;
+    core.peer()
+        .outbox
+        .remove_by_id(&format!("ask:{}", params.id));
+    let Some((org, member)) = person_calls::reclaim_forwarded(core, &params.id)? else {
+        return Ok(());
+    };
+    cancel_forwarded_ask_async(core, org, member, params.id);
+    Ok(())
+}
+
+/// Receiver sends a forwarded ask back to the sender's Story Deck.
+pub(crate) async fn send_back_ask(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: SendBackAskParams,
+) -> CoreResult<()> {
+    let (org, host, forward_id) = person_calls::forwarded_source(core, access_peer, &params.id)?;
+    let action = ForwardedAskAction::SendBack {
+        note: clean_note(params.note),
+    };
+    let frame = PeerSay::ForwardedAskReply {
+        id: 1,
+        reply: ForwardedAskReplyPayload { forward_id, action },
+    };
+    match send_frame_to_host(core, &org, &host, &frame).await {
+        SendOutcome::Delivered => {
+            person_calls::settle_sent_back(core, &params.id);
+            Ok(())
+        }
+        SendOutcome::Refused(reason) => Err(reason.into()),
+        SendOutcome::Unreachable => {
+            Err("Could not reach the sender's host right now. Try again shortly.".into())
+        }
+    }
+}
+
+/// Sends a standalone copy of an artifact directly to a teammate over E2EE peer QUIC.
+pub(crate) async fn send_artifact(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: SendArtifactParams,
+) -> CoreResult<SendDeliveryResult> {
+    person_calls::check_reclaim_client(access_peer)?;
+    if !crate::pages::is_page_id(&params.page_id) {
+        return Err("that is not a valid artifact id".into());
+    }
+    let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
+    let data_dir = core
+        .config()
+        .data_dir
+        .clone()
+        .ok_or_else(|| CoreError::from("this core keeps no pages"))?;
+    let pages_dir = data_dir.join(crate::pages::FOLDER);
+    let index = core.harness().page_index.clone();
+    let page_id = params.page_id.clone();
+    let (title, project_folder, html) = blocking(move || {
+        let raw = crate::pages::read_html(&pages_dir, &page_id)
+            .map_err(|_| CoreError::from("that artifact is gone"))?;
+        let inlined = crate::pages::for_share(&pages_dir, &page_id, &raw, MAX_ARTIFACT_BYTES)
+            .map_err(CoreError::from)?;
+        let closed = crate::pages::network_closed(&crate::pages::prepare(&inlined), &[]);
+        let title = index
+            .title_of(&page_id)
+            .or_else(|| crate::pages::title(&pages_dir, &page_id))
+            .unwrap_or_else(|| "Artifact".to_owned());
+        let project_folder = index
+            .shown_by(&page_id)
+            .map(|(_, folder)| folder)
+            .unwrap_or_default();
+        Ok((title, project_folder, closed))
+    })
+    .await?;
+
+    let (project_key, project_name) = if project_folder.is_empty() {
+        (String::new(), String::new())
+    } else {
+        project_key_and_name(core, &project_folder)
+    };
+    let item_id = uuid::Uuid::new_v4().simple().to_string();
+    let payload = GiveItemPayload {
+        item_id: item_id.clone(),
+        project_key,
+        project_name,
+        kind: GiveItemKind::Artifact,
+        title,
+        note: clean_note(params.note),
+        html,
+        image_b64: None,
+        image_name: None,
+        chat_baton: None,
+        chat_transcript_tail: None,
+    };
+    deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
+}
+
+/// Sends a secret-scrubbed read-only chat snapshot + Baton digest to a teammate over E2EE peer QUIC.
+pub(crate) async fn send_chat(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: SendChatParams,
+) -> CoreResult<SendDeliveryResult> {
+    person_calls::check_reclaim_client(access_peer)?;
+    let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
+    let bundle = batons::snapshot_chat_for_teammate(core, &params.agent_id)?;
+    let (project_key, _) = project_key_and_name(core, &bundle.project_folder);
+    let html = render_chat_snapshot_html(&bundle);
+    let item_id = uuid::Uuid::new_v4().simple().to_string();
+    let payload = GiveItemPayload {
+        item_id,
+        project_key,
+        project_name: bundle.project_name,
+        kind: GiveItemKind::Chat,
+        title: bundle.title,
+        note: clean_note(params.note),
+        html,
+        image_b64: None,
+        image_name: None,
+        chat_baton: Some(bundle.baton),
+        chat_transcript_tail: bundle.transcript_tail,
+    };
+    deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
+}
+
+/// Sends a screenshot directly to a teammate over E2EE peer QUIC.
+pub(crate) async fn send_screenshot(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: SendScreenshotParams,
+) -> CoreResult<SendDeliveryResult> {
+    person_calls::check_reclaim_client(access_peer)?;
+    let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
+    let bytes = match (params.path.as_deref(), params.base64.as_deref()) {
+        (Some(path), _) => {
+            let path = PathBuf::from(path);
+            blocking(move || {
+                let meta = std::fs::metadata(&path)
+                    .map_err(|e| CoreError::from(format!("could not read screenshot: {e}")))?;
+                if meta.len() > MAX_SCREENSHOT_BYTES as u64 {
+                    return Err("screenshot is larger than 10 MB".into());
+                }
+                std::fs::read(&path)
+                    .map_err(|e| CoreError::from(format!("could not read screenshot: {e}")))
+            })
+            .await?
+        }
+        (None, Some(b64)) => {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|_| CoreError::from("screenshot image data is invalid"))?;
+            if decoded.len() > MAX_SCREENSHOT_BYTES {
+                return Err("screenshot is larger than 10 MB".into());
+            }
+            decoded
+        }
+        (None, None) => return Err("screenshot requires a file path or image data".into()),
+    };
+    let name = safe_filename(&params.name, "screenshot.png");
+    let image_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let (project_key, project_name) = params
+        .project
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| project_key_and_name(core, p))
+        .unwrap_or_default();
+    let item_id = uuid::Uuid::new_v4().simple().to_string();
+    let payload = GiveItemPayload {
+        item_id,
+        project_key,
+        project_name,
+        kind: GiveItemKind::Screenshot,
+        title: name.clone(),
+        note: clean_note(params.note),
+        html: String::new(),
+        image_b64: Some(image_b64),
+        image_name: Some(name),
+        chat_baton: None,
+        chat_transcript_tail: None,
+    };
+    deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
+}
+
+async fn deliver_given_item(
+    core: &Arc<Core>,
+    org: String,
+    member: String,
+    teammate: Teammate,
+    hosts: Vec<String>,
+    payload: GiveItemPayload,
+) -> CoreResult<SendDeliveryResult> {
+    let item_id = payload.item_id.clone();
+    let frame = PeerSay::GiveItem {
+        id: 1,
+        item: Box::new(payload.clone()),
+    };
+    match try_deliver_to_member(core, &org, &member, &hosts, &frame).await {
+        SendOutcome::Delivered => {
+            core.peer()
+                .outbox
+                .note_recent_given(item_id.clone(), org, member, hosts);
+            Ok(SendDeliveryResult {
+                delivered: true,
+                queued: false,
+                teammate_name: teammate.name,
+                item_id: Some(item_id),
+            })
+        }
+        SendOutcome::Unreachable => {
+            core.peer().outbox.enqueue(OutboxEntry {
+                id: format!("give:{item_id}"),
+                org,
+                member,
+                hosts,
+                created_at: epoch_ms(),
+                payload: QueuedKind::GiveItem {
+                    item: Box::new(payload),
+                },
+            });
+            Ok(SendDeliveryResult {
+                delivered: false,
+                queued: true,
+                teammate_name: teammate.name,
+                item_id: Some(item_id),
+            })
+        }
+        SendOutcome::Refused(reason) if is_pending_trust(&reason) => {
+            core.peer().outbox.enqueue(OutboxEntry {
+                id: format!("give:{item_id}"),
+                org,
+                member,
+                hosts,
+                created_at: epoch_ms(),
+                payload: QueuedKind::GiveItem {
+                    item: Box::new(payload),
+                },
+            });
+            Ok(SendDeliveryResult {
+                delivered: false,
+                queued: true,
+                teammate_name: teammate.name,
+                item_id: Some(item_id),
+            })
+        }
+        SendOutcome::Refused(reason) => Err(reason.into()),
+    }
+}
+
+/// Cancels a just-sent Artifact, Chat, or Screenshot (3s Undo toast).
+pub(crate) async fn cancel_send(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: CancelSendParams,
+) -> CoreResult<bool> {
+    person_calls::check_reclaim_client(access_peer)?;
+    if core
+        .peer()
+        .outbox
+        .remove_by_id(&format!("give:{}", params.item_id))
+    {
+        return Ok(true);
+    }
+    let Some(recent) = core.peer().outbox.take_recent_given(&params.item_id) else {
+        return Ok(false);
+    };
+    let frame = PeerSay::CancelGivenItem {
+        id: 1,
+        item_id: recent.item_id.clone(),
+    };
+    match try_deliver_to_member(core, &recent.org, &recent.member, &recent.hosts, &frame).await {
+        SendOutcome::Delivered => Ok(true),
+        SendOutcome::Unreachable => {
+            core.peer().outbox.enqueue(OutboxEntry {
+                id: format!("cancel-give:{}", recent.item_id),
+                org: recent.org,
+                member: recent.member,
+                hosts: recent.hosts,
+                created_at: epoch_ms(),
+                payload: QueuedKind::CancelGivenItem {
+                    item_id: recent.item_id,
+                },
+            });
+            Ok(true)
+        }
+        SendOutcome::Refused(_) => Ok(false),
+    }
+}
+
+/// Forks a received Chat snapshot into a new local agent chat via Decision #392 Baton Handoffs.
+pub(crate) async fn continue_received_chat(
+    core: &Arc<Core>,
+    params: ContinueReceivedChatParams,
+) -> CoreResult<BatonResumed> {
+    let index = core.harness().page_index.clone();
+    let page_id = params.page_id.clone();
+    let sender = blocking(move || Ok(index.sender_of(&page_id)))
+        .await?
+        .ok_or_else(|| CoreError::from("that item was not sent by a teammate"))?;
+    if sender.kind != ReceivedKind::Chat {
+        return Err("only received chat snapshots can be continued".into());
+    }
+    let baton_id = sender
+        .baton_id
+        .ok_or_else(|| CoreError::from("this chat snapshot has no handoff context"))?;
+    batons::resume_baton(
+        core,
+        ResumeBatonParams {
+            baton_id,
+            project: params.project,
+            provider: None,
+            profile_id: None,
+            model: None,
+            model_provider: None,
+            host: None,
+            fresh_worktree: false,
+            prompt: None,
+            auto_start: false,
+        },
+    )
+    .await
+}
+
+// ---------- RepoAbove hooks ----------
+
+pub(crate) fn reply_forwarded_ask(
+    core: &Arc<Core>,
+    org: String,
+    host: String,
+    forward_id: String,
+    action: ForwardedAskAction,
+) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+    Box::pin(async move {
+        let frame = PeerSay::ForwardedAskReply {
+            id: 1,
+            reply: ForwardedAskReplyPayload { forward_id, action },
+        };
+        match send_frame_to_host(core, &org, &host, &frame).await {
+            SendOutcome::Delivered => Ok(()),
+            SendOutcome::Refused(reason) => Err(reason),
+            SendOutcome::Unreachable => Err(
+                "Could not reach the sender's host. Your answer was not delivered; try again or press Send back.".into(),
+            ),
+        }
+    })
+}
+
+pub(crate) fn cancel_forwarded_ask_async(
+    core: &Arc<Core>,
+    org: String,
+    member: String,
+    forward_id: String,
+) {
+    let core = core.clone();
+    tokio::spawn(async move {
+        let hosts = peer::hosts_for_member(&core, &org, &member);
+        let frame = PeerSay::CancelForwardedAsk {
+            id: 1,
+            forward_id: forward_id.clone(),
+        };
+        if matches!(
+            try_deliver_to_member(&core, &org, &member, &hosts, &frame).await,
+            SendOutcome::Unreachable
+        ) {
+            core.peer().outbox.enqueue(OutboxEntry {
+                id: format!("cancel-ask:{forward_id}"),
+                org,
+                member,
+                hosts,
+                created_at: epoch_ms(),
+                payload: QueuedKind::CancelForwardedAsk { forward_id },
+            });
+        }
+    });
+}
+
+// ---------- Server-side peer frame handlers ----------
+
+fn sender_teammate(core: &Core, ticket: &PeerTicket) -> Teammate {
+    let picture =
+        peer::member_teammate(core, &ticket.org, &ticket.member).and_then(|tm| tm.picture);
+    Teammate {
+        member: ticket.member.clone(),
+        name: ticket.member_name.clone(),
+        picture,
+        you: false,
+    }
+}
+
+fn receiver_project_folder(core: &Core, org: &str, project_key: &str) -> Option<String> {
+    if !project_key.is_empty() {
+        if let Some(folder) = peer::local_folder_for_key(core, org, project_key) {
+            return Some(folder);
+        }
+    }
+    None
+}
+
+pub(crate) async fn handle_forward_ask(
+    core: &Arc<Core>,
+    ticket: &PeerTicket,
+    from: &str,
+    id: u64,
+    ask: ForwardedAskPayload,
+) -> PeerHear {
+    if ask.sender_host != from {
+        return PeerHear::Ack {
+            id,
+            ok: false,
+            reason: Some("sender host does not match peer ticket".into()),
+        };
+    }
+    let sender = sender_teammate(core, ticket);
+    let local_folder = receiver_project_folder(core, &ticket.org, &ask.project_key);
+    let trust_project = local_folder.clone().unwrap_or_else(|| {
+        core.workspaces()
+            .projects()
+            .first()
+            .map(|p| p.path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let asker = Asker {
+        org: ticket.org.clone(),
+        member: ticket.member.clone(),
+        name: ticket.member_name.clone(),
+        picture: sender.picture.clone(),
+        agent: ask.call.asker.name.clone(),
+        agent_cli: Some(ask.call.asker.cli.clone()),
+    };
+    if let Err(reason) =
+        teammate_asks::check_peer_send_trust(core, &asker, &trust_project, &ask.call.question)
+    {
+        return PeerHear::Ack {
+            id,
+            ok: false,
+            reason: Some(reason),
+        };
+    }
+
+    // Store attached artifact pages locally (linked to the call; no public /p/ link).
+    let mut call = ask.call;
+    call.project = local_folder.unwrap_or_else(|| {
+        if !ask.project_name.is_empty() {
+            ask.project_name.clone()
+        } else {
+            trust_project.clone()
+        }
+    });
+    call.from_person = Some(sender);
+    call.from_note = clean_note(ask.note);
+    call.tab = None;
+    call.forwarded = None;
+    call.returned_by = None;
+
+    if let Some(data_dir) = core.config().data_dir.clone() {
+        let pages_dir = data_dir.join(crate::pages::FOLDER);
+        let index = core.harness().page_index.clone();
+        let project_for_page = call.project.clone();
+        let pages_to_save = ask.pages;
+        let pictures_to_save = ask.pictures;
+        let pic_dir = data_dir.join(FORWARDED_PICTURES_DIR);
+        let saved_pics = blocking(move || {
+            for blob in pages_to_save {
+                if !crate::pages::is_page_id(&blob.id) || blob.html.len() > MAX_ARTIFACT_BYTES {
+                    continue;
+                }
+                if crate::pages::write_compressed_html(&pages_dir, &blob.id, &blob.html).is_ok() {
+                    let _ = index.add(&page_index::Shown {
+                        id: blob.id,
+                        title: blob.title,
+                        project: project_for_page.clone(),
+                        agent: String::new(),
+                        name: String::new(),
+                        ask: None,
+                    });
+                }
+            }
+            let mut pic_map: BTreeMap<String, String> = BTreeMap::new();
+            if !pictures_to_save.is_empty() {
+                let _ = sikemux_process::files::private_folder(&pic_dir);
+                for blob in pictures_to_save {
+                    let Ok(bytes) =
+                        base64::engine::general_purpose::STANDARD.decode(&blob.bytes_b64)
+                    else {
+                        continue;
+                    };
+                    if bytes.len() > MAX_ASK_PICTURE_BYTES {
+                        continue;
+                    }
+                    let safe = safe_filename(&blob.name, "picture.png");
+                    let raw_id = uuid::Uuid::new_v4().simple().to_string();
+                    let short = raw_id.get(..8).unwrap_or(&raw_id);
+                    let unique = format!("{short}-{safe}");
+                    let dest = pic_dir.join(unique);
+                    if std::fs::write(&dest, bytes).is_ok() {
+                        pic_map.insert(blob.name, dest.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            Ok(pic_map)
+        })
+        .await
+        .unwrap_or_default();
+
+        if !saved_pics.is_empty() {
+            for opt in &mut call.options {
+                if let Some(orig) = opt.picture.as_deref() {
+                    let name = Path::new(orig)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    opt.picture = saved_pics.get(&name).cloned();
+                }
+            }
+            for ev in &mut call.evidence {
+                if let Some(orig) = ev.picture.as_deref() {
+                    let name = Path::new(orig)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    ev.picture = saved_pics.get(&name).cloned();
+                }
+            }
+        }
+    }
+
+    let page_ids: Vec<String> = call.pages().map(|p| p.id.clone()).collect();
+    let call_id = person_calls::raise_forwarded(
+        core,
+        ticket.org.clone(),
+        ticket.member.clone(),
+        from.to_owned(),
+        ask.forward_id,
+        call,
+    );
+    if !page_ids.is_empty() {
+        core.harness().page_index.link_calls(&page_ids, &call_id);
+        core.changed(What::Read(Topic::Pages));
+    }
+
+    PeerHear::Ack {
+        id,
+        ok: true,
+        reason: None,
+    }
+}
+
+pub(crate) fn handle_cancel_forwarded_ask(
+    core: &Core,
+    ticket: &PeerTicket,
+    id: u64,
+    forward_id: String,
+) -> PeerHear {
+    let _ = person_calls::close_forwarded(core, &ticket.org, &ticket.member, &forward_id);
+    PeerHear::Ack {
+        id,
+        ok: true,
+        reason: None,
+    }
+}
+
+pub(crate) async fn handle_forwarded_ask_reply(
+    core: &Arc<Core>,
+    ticket: &PeerTicket,
+    id: u64,
+    reply: ForwardedAskReplyPayload,
+) -> PeerHear {
+    let sender = sender_teammate(core, ticket);
+    match reply.action {
+        ForwardedAskAction::Answer {
+            option,
+            options,
+            note,
+            words,
+        } => {
+            match person_calls::answer_from_teammate(
+                core,
+                &ticket.org,
+                &ticket.member,
+                &ticket.member_name,
+                &reply.forward_id,
+                option,
+                options,
+                note,
+                words,
+            )
+            .await
+            {
+                Ok(()) => {
+                    core.peer()
+                        .outbox
+                        .remove_by_id(&format!("ask:{}", reply.forward_id));
+                    PeerHear::Ack {
+                        id,
+                        ok: true,
+                        reason: None,
+                    }
+                }
+                Err(error) => PeerHear::Ack {
+                    id,
+                    ok: false,
+                    reason: Some(error.message),
+                },
+            }
+        }
+        ForwardedAskAction::SendBack { .. } => {
+            match person_calls::mark_returned(core, &reply.forward_id, &ticket.org, sender) {
+                Ok(true) => {
+                    core.peer()
+                        .outbox
+                        .remove_by_id(&format!("ask:{}", reply.forward_id));
+                    PeerHear::Ack {
+                        id,
+                        ok: true,
+                        reason: None,
+                    }
+                }
+                Ok(false) => PeerHear::Ack {
+                    id,
+                    ok: false,
+                    reason: Some("that ask is no longer open".into()),
+                },
+                Err(error) => PeerHear::Ack {
+                    id,
+                    ok: false,
+                    reason: Some(error.message),
+                },
+            }
+        }
+    }
+}
+
+pub(crate) async fn handle_give_item(
+    core: &Arc<Core>,
+    ticket: &PeerTicket,
+    id: u64,
+    item: GiveItemPayload,
+) -> PeerHear {
+    if !crate::pages::is_page_id(&item.item_id) || item.html.len() > MAX_ARTIFACT_BYTES {
+        return PeerHear::Ack {
+            id,
+            ok: false,
+            reason: Some("invalid item payload".into()),
+        };
+    }
+    let sender = sender_teammate(core, ticket);
+    let local_folder = receiver_project_folder(core, &ticket.org, &item.project_key);
+    let trust_project = local_folder.clone().unwrap_or_else(|| {
+        core.workspaces()
+            .projects()
+            .first()
+            .map(|p| p.path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let asker = Asker {
+        org: ticket.org.clone(),
+        member: ticket.member.clone(),
+        name: ticket.member_name.clone(),
+        picture: sender.picture.clone(),
+        agent: first_name(&ticket.member_name).to_owned(),
+        agent_cli: None,
+    };
+    if let Err(reason) =
+        teammate_asks::check_peer_send_trust(core, &asker, &trust_project, &item.title)
+    {
+        return PeerHear::Ack {
+            id,
+            ok: false,
+            reason: Some(reason),
+        };
+    }
+    let Some(data_dir) = core.config().data_dir.clone() else {
+        return PeerHear::Ack {
+            id,
+            ok: false,
+            reason: Some("this host keeps no pages store".into()),
+        };
+    };
+
+    let received_kind = match item.kind {
+        GiveItemKind::Artifact => ReceivedKind::Artifact,
+        GiveItemKind::Chat => ReceivedKind::Chat,
+        GiveItemKind::Screenshot => ReceivedKind::Screenshot,
+    };
+    let baton_id = item.chat_baton.map(|shared_baton| {
+        let proj = local_folder.as_deref().unwrap_or(trust_project.as_str());
+        batons::store_received_chat_baton(
+            core,
+            shared_baton,
+            item.chat_transcript_tail,
+            sender.clone(),
+            proj,
+            &item.project_name,
+        )
+    });
+
+    let pages_dir = data_dir.join(crate::pages::FOLDER);
+    let images_dir = data_dir.join(RECEIVED_IMAGES_DIR);
+    let index = core.harness().page_index.clone();
+    let item_id = item.item_id.clone();
+    let title = item.title.clone();
+    let html = item.html;
+    let image_b64 = item.image_b64;
+    let image_name = item.image_name;
+    let note = clean_note(item.note);
+    let project_name = (!item.project_name.is_empty()).then_some(item.project_name);
+    let call_project = local_folder.clone().unwrap_or_else(|| {
+        project_name
+            .clone()
+            .unwrap_or_else(|| trust_project.clone())
+    });
+    let stored_project = local_folder.unwrap_or_default();
+    let org = ticket.org.clone();
+    let share_sender = sender.clone();
+    let share_item_id = item_id.clone();
+    let share_title = title.clone();
+    let share_note = note.clone();
+
+    let saved = blocking(move || {
+        let mut image_path = None;
+        let mut rendered_html = html;
+        if let Some(b64) = image_b64 {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&b64)
+                .map_err(|_| CoreError::from("invalid screenshot data"))?;
+            if decoded.len() > MAX_SCREENSHOT_BYTES {
+                return Err("screenshot is too large".into());
+            }
+            let _ = sikemux_process::files::private_folder(&images_dir);
+            let safe = safe_filename(
+                image_name.as_deref().unwrap_or("screenshot.png"),
+                "screenshot.png",
+            );
+            let dest = images_dir.join(format!("{item_id}-{safe}"));
+            std::fs::write(&dest, decoded)
+                .map_err(|e| CoreError::from(format!("could not save screenshot: {e}")))?;
+            image_path = Some(dest.to_string_lossy().into_owned());
+            if received_kind == ReceivedKind::Screenshot {
+                rendered_html = render_screenshot_html(&safe, image_mime(&safe), &b64);
+            }
+        } else if received_kind == ReceivedKind::Screenshot {
+            return Err("screenshot payload is missing image data".into());
+        }
+        crate::pages::write_compressed_html(&pages_dir, &item_id, &rendered_html)
+            .map_err(|e| CoreError::from(format!("could not write received page: {e}")))?;
+        let page_sender = PageSender {
+            person: sender.clone(),
+            org: Some(org),
+            note,
+            kind: received_kind,
+            received_at: epoch_ms(),
+            baton_id,
+            image_path,
+            project_name,
+            unread: true,
+        };
+        index
+            .add_received(
+                &page_index::Shown {
+                    id: item_id,
+                    title,
+                    project: stored_project,
+                    agent: format!("teammate:{}", sender.member),
+                    name: sender.name,
+                    ask: None,
+                },
+                &page_sender,
+            )
+            .map_err(CoreError::from)?;
+        Ok(())
+    })
+    .await;
+
+    match saved {
+        Ok(()) => {
+            let (kind_noun, fallback_title) = match received_kind {
+                ReceivedKind::Artifact => ("an artifact", "Shared artifact"),
+                ReceivedKind::Chat => ("a chat", "Shared chat"),
+                ReceivedKind::Screenshot => ("a screenshot", "Shared screenshot"),
+            };
+            let display_title = if share_title.trim().is_empty() {
+                fallback_title.to_owned()
+            } else {
+                share_title
+            };
+            let question = format!("{} shared {kind_noun}", share_sender.name);
+            person_calls::raise_teammate_share(
+                core,
+                person_calls::TeammateShare {
+                    project: call_project,
+                    item_id: share_item_id,
+                    title: display_title,
+                    question,
+                    from_person: share_sender,
+                    from_note: share_note,
+                },
+            );
+            core.changed(What::Read(Topic::Pages));
+            PeerHear::Ack {
+                id,
+                ok: true,
+                reason: None,
+            }
+        }
+        Err(error) => PeerHear::Ack {
+            id,
+            ok: false,
+            reason: Some(error.message),
+        },
+    }
+}
+
+pub(crate) async fn handle_cancel_given_item(
+    core: &Arc<Core>,
+    ticket: &PeerTicket,
+    id: u64,
+    item_id: String,
+) -> PeerHear {
+    let Some(data_dir) = core.config().data_dir.clone() else {
+        return PeerHear::Ack {
+            id,
+            ok: false,
+            reason: None,
+        };
+    };
+    let pages_dir = data_dir.join(crate::pages::FOLDER);
+    let index = core.harness().page_index.clone();
+    let member = ticket.member.clone();
+    let cancel_item_id = item_id.clone();
+    let removed = blocking(move || {
+        let Some(sender) = index.sender_of(&item_id) else {
+            return Ok(false);
+        };
+        if sender.person.member != member {
+            return Ok(false);
+        }
+        if let Ok(Some(removed_sender)) = index.remove_received(&item_id) {
+            crate::pages::remove_page_files(&pages_dir, &item_id);
+            if let Some(image_path) = removed_sender.image_path {
+                let _ = std::fs::remove_file(image_path);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .await
+    .unwrap_or(false);
+
+    if removed {
+        person_calls::settle_teammate_share(core, &cancel_item_id, CallResult::Withdrawn);
+        core.changed(What::Read(Topic::Pages));
+    }
+    PeerHear::Ack {
+        id,
+        ok: true,
+        reason: None,
+    }
+}
+
+// ---------- Standalone HTML renderers ----------
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_chat_snapshot_html(bundle: &batons::ChatSnapshotBundle) -> String {
+    let mut blocks = String::new();
+    for (asked, answered) in &bundle.exchanges {
+        if !asked.is_empty() {
+            blocks.push_str(
+                "<div class=\"msg user\"><div class=\"who\">Prompt</div><div class=\"body\">",
+            );
+            blocks.push_str(&escape_html(asked).replace('\n', "<br>"));
+            blocks.push_str("</div></div>");
+        }
+        if !answered.is_empty() {
+            blocks.push_str(&format!(
+                "<div class=\"msg agent\"><div class=\"who\">@{}</div><div class=\"body\">",
+                escape_html(&bundle.agent_name)
+            ));
+            blocks.push_str(&escape_html(answered).replace('\n', "<br>"));
+            blocks.push_str("</div></div>");
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push_str(&format!(
+            "<div class=\"msg agent\"><div class=\"who\">@{}</div><div class=\"body\">{}</div></div>",
+            escape_html(&bundle.agent_name),
+            escape_html(&bundle.baton.summary).replace('\n', "<br>")
+        ));
+    }
+    let meta = match &bundle.model {
+        Some(model) => format!(
+            "{} · @{} · {}",
+            bundle.project_name, bundle.agent_name, model
+        ),
+        None => format!("{} · @{}", bundle.project_name, bundle.agent_name),
+    };
+    let raw = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{title}</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; padding: 24px 28px 40px; background: #0b0b0d; color: #e7e5ef; font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }}
+.wrap {{ max-width: 720px; margin: 0 auto; }}
+.head {{ border-bottom: 1px solid #1e1e21; padding-bottom: 14px; margin-bottom: 20px; }}
+.head h1 {{ margin: 0 0 4px; font-size: 18px; font-weight: 600; }}
+.meta {{ color: #8f8d9a; font-size: 12.5px; }}
+.msg {{ margin-bottom: 16px; padding: 12px 14px; border-radius: 10px; border: 1px solid #1e1e21; }}
+.msg.user {{ background: #171719; }}
+.msg.agent {{ background: #131316; }}
+.who {{ font-size: 11px; text-transform: uppercase; letter-spacing: .12em; color: #8f8d9a; margin-bottom: 6px; font-weight: 600; }}
+.body {{ white-space: pre-wrap; word-break: break-word; color: #e7e5ef; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <h1>{title}</h1>
+    <div class="meta">{meta}</div>
+  </div>
+  {blocks}
+</div>
+</body>
+</html>"#,
+        title = escape_html(&bundle.title),
+        meta = escape_html(&meta),
+    );
+    crate::pages::network_closed(&crate::pages::prepare(&raw), &[])
+}
+
+fn render_screenshot_html(name: &str, mime: &str, b64: &str) -> String {
+    let raw = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{title}</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; padding: 24px; background: #060607; color: #e7e5ef; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }}
+img {{ max-width: 100%; max-height: 85vh; border-radius: 8px; border: 1px solid #1e1e21; }}
+</style>
+</head>
+<body>
+<img src="data:{mime};base64,{b64}" alt="{title}">
+</body>
+</html>"#,
+        title = escape_html(name),
+    );
+    crate::pages::network_closed(&crate::pages::prepare(&raw), &[])
+}
+
+fn safe_filename(raw: &str, fallback: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fallback);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with('.') {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn image_mime(name: &str) -> &'static str {
+    match Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        _ => "image/png",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+    use sikemux_repo::server::repo_state::RepoParts;
+
+    #[test]
+    fn pending_trust_reason_is_recognized_for_outbox_queueing() {
+        assert!(is_pending_trust(
+            "Waiting for Alice to accept your first request."
+        ));
+        assert!(!is_pending_trust("teammate is no longer sharing this org"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_give_item_builds_screenshot_html_on_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .allow_for_test("org-1", "mem-1");
+
+        let raw = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let item_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let ticket = PeerTicket {
+            v: 1,
+            key_id: String::new(),
+            org: "org-1".into(),
+            member: "mem-1".into(),
+            member_name: "Alice".into(),
+            from: "host-1".into(),
+            to: "host-2".into(),
+            issued_at: 1,
+            expires_at: 9_999_999_999,
+            signature: String::new(),
+        };
+        let payload = GiveItemPayload {
+            item_id: item_id.clone(),
+            project_key: String::new(),
+            project_name: "demo".into(),
+            kind: GiveItemKind::Screenshot,
+            title: "snap.png".into(),
+            note: None,
+            html: String::new(),
+            image_b64: Some(b64.clone()),
+            image_name: Some("snap.png".into()),
+            chat_baton: None,
+            chat_transcript_tail: None,
+        };
+        let ack = handle_give_item(&core, &ticket, 1, payload).await;
+        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
+        let pages_dir = dir.path().join(crate::pages::FOLDER);
+        let stored_html = crate::pages::read_html(&pages_dir, &item_id).unwrap();
+        assert!(stored_html.contains(&format!("data:image/png;base64,{b64}")));
+    }
+
+    fn test_ticket() -> PeerTicket {
+        PeerTicket {
+            v: 1,
+            key_id: String::new(),
+            org: "org-1".into(),
+            member: "mem-1".into(),
+            member_name: "Alice".into(),
+            from: "host-1".into(),
+            to: "host-2".into(),
+            issued_at: 1,
+            expires_at: 9_999_999_999,
+            signature: String::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn give_item_raises_immediate_ask_and_read_page_auto_settles_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let mut policy = core.attention().policy();
+        policy.quiet_hours_enabled = false;
+        core.attention().set_policy(policy);
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .allow_for_test("org-1", "mem-1");
+
+        let item_id = "abcdef0123456789abcdef0123456789".to_owned();
+        let payload = GiveItemPayload {
+            item_id: item_id.clone(),
+            project_key: String::new(),
+            project_name: "demo".into(),
+            kind: GiveItemKind::Artifact,
+            title: "Auth flow audit".into(),
+            note: Some("Check step 3".into()),
+            html: "<html><body>hi</body></html>".into(),
+            image_b64: None,
+            image_name: None,
+            chat_baton: None,
+            chat_transcript_tail: None,
+        };
+        let ack = handle_give_item(&core, &test_ticket(), 1, payload).await;
+        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
+
+        let calls = person_calls::shown(&core);
+        let call = calls
+            .iter()
+            .find(|c| c.page.as_ref().is_some_and(|p| p.id == item_id))
+            .expect("teammate share ask should be raised");
+        assert_eq!(call.state, sikemux_view::calls::CallState::Open);
+        assert_eq!(call.lane, sikemux_view::attention::AttentionLane::Immediate);
+        assert!(call.asker.agent_id.is_empty());
+        assert_eq!(call.asker.name, "Alice");
+        assert_eq!(
+            call.from_person.as_ref().map(|p| p.member.as_str()),
+            Some("mem-1")
+        );
+        assert_eq!(call.from_note.as_deref(), Some("Check step 3"));
+        assert_eq!(call.pick.as_deref(), Some("seen"));
+        assert_eq!(
+            person_calls::key_of(&core, &call.id).as_deref(),
+            Some(format!("{}{item_id}", person_calls::TEAMMATE_SHARE).as_str())
+        );
+        assert!(core.attention().allows_push(call, 0, epoch_ms()));
+
+        crate::server::harness::pages::read_page(
+            &core,
+            sikemux_calls::harness::PageParams::new(&item_id),
+        )
+        .await
+        .unwrap();
+
+        assert!(person_calls::open_call(&core, &call.id).is_none());
+        let settled = person_calls::shown(&core)
+            .into_iter()
+            .find(|c| c.id == call.id)
+            .expect("settled call should remain in recent history");
+        assert_eq!(settled.state, sikemux_view::calls::CallState::Closed);
+        assert_eq!(
+            settled.outcome.as_ref().map(|o| o.result),
+            Some(CallResult::Heard)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn give_item_seen_dismissal_and_undo_close_ask_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .allow_for_test("org-1", "mem-1");
+
+        let item_seen = "11111111111111111111111111111111".to_owned();
+        let payload_seen = GiveItemPayload {
+            item_id: item_seen.clone(),
+            project_key: String::new(),
+            project_name: "demo".into(),
+            kind: GiveItemKind::Chat,
+            title: "Debugging notes".into(),
+            note: None,
+            html: "<html><body>chat</body></html>".into(),
+            image_b64: None,
+            image_name: None,
+            chat_baton: None,
+            chat_transcript_tail: None,
+        };
+        let ack = handle_give_item(&core, &test_ticket(), 1, payload_seen).await;
+        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
+        let call_id = person_calls::shown(&core)
+            .into_iter()
+            .find(|c| c.page.as_ref().is_some_and(|p| p.id == item_seen))
+            .expect("share ask should be open")
+            .id;
+
+        person_calls::answer(
+            &core,
+            &AccessPeer::App,
+            sikemux_view::calls::AnswerCallParams {
+                id: call_id.clone(),
+                option: Some("seen".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("1-tap Seen should settle without error on empty agent_id");
+        assert!(person_calls::open_call(&core, &call_id).is_none());
+
+        let item_undo = "22222222222222222222222222222222".to_owned();
+        let payload_undo = GiveItemPayload {
+            item_id: item_undo.clone(),
+            project_key: String::new(),
+            project_name: "demo".into(),
+            kind: GiveItemKind::Artifact,
+            title: "Accidental share".into(),
+            note: None,
+            html: "<html><body>oops</body></html>".into(),
+            image_b64: None,
+            image_name: None,
+            chat_baton: None,
+            chat_transcript_tail: None,
+        };
+        let ack = handle_give_item(&core, &test_ticket(), 2, payload_undo).await;
+        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
+        let undo_call_id = person_calls::shown(&core)
+            .into_iter()
+            .find(|c| c.page.as_ref().is_some_and(|p| p.id == item_undo))
+            .expect("undo share ask should be open")
+            .id;
+
+        let cancel_ack =
+            handle_cancel_given_item(&core, &test_ticket(), 3, item_undo.clone()).await;
+        assert!(
+            matches!(cancel_ack, PeerHear::Ack { ok: true, .. }),
+            "{cancel_ack:?}"
+        );
+        assert!(person_calls::open_call(&core, &undo_call_id).is_none());
+        let withdrawn = person_calls::shown(&core)
+            .into_iter()
+            .find(|c| c.id == undo_call_id)
+            .expect("cancelled share ask should be settled");
+        assert_eq!(withdrawn.state, sikemux_view::calls::CallState::Closed);
+        assert_eq!(
+            withdrawn.outcome.as_ref().map(|o| o.result),
+            Some(CallResult::Withdrawn)
+        );
+    }
+}

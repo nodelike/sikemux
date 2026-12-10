@@ -39,7 +39,7 @@ struct LimitsHeaderButton: View {
     }
 }
 
-/// Option A Usage & Limits sheet: host filter pills, real brand icons, multi-account cards, tick rulers, and resets.
+/// Compact Mac tab-rail-footer half-sheet: 44pt rows expanding in place into the full account card.
 struct LimitsSheet: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var still
@@ -50,6 +50,7 @@ struct LimitsSheet: View {
     private let store = LimitsStore.shared
     private let hub = Hub.shared
     @State private var hostFilter: String?
+    @State private var expandedAccountId: String?
     @State private var armedResetKey: String?
     @State private var initialized = false
 
@@ -66,10 +67,17 @@ struct LimitsSheet: View {
     var body: some View {
         MinuteClock { now in
             let groups = LimitsFormat.group(byHost: store.byHost, devices: devices, hostFilter: effectiveFilter)
+            let entries = LimitsFormat.flatten(groups)
+            let windowsById = Dictionary(
+                uniqueKeysWithValues: entries.map { ($0.id, LimitsFormat.orderedWindows($0.item.account, now: now)) }
+            )
+            let railById = windowsById.mapValues { LimitsFormat.railWindows(from: $0) }
+            let twoRulers = railById.values.contains { $0.count > 1 }
+            let resetsLeft = LimitsFormat.totalResetsLeft(entries)
             let subtitle = subtitleText(now: now)
 
             VStack(spacing: 0) {
-                header(subtitle: subtitle)
+                compactHeader(subtitle: subtitle, resetsLeft: resetsLeft)
                 if devices.count > 1 {
                     hostFilterBar
                 }
@@ -80,14 +88,33 @@ struct LimitsSheet: View {
                                 .font(Theme.ui(13))
                                 .foregroundStyle(palette.danger)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.bottom, 12)
+                                .padding(.bottom, 8)
                         }
 
-                        if groups.isEmpty {
+                        if entries.isEmpty {
                             emptyState
                         } else {
-                            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                                harnessBlock(group, first: index == 0, now: now)
+                            VStack(spacing: 2) {
+                                ForEach(entries) { entry in
+                                    let isExpanded = expandedAccountId == entry.id
+                                    let windows = windowsById[entry.id] ?? []
+                                    let railWindows = railById[entry.id] ?? []
+                                    if isExpanded {
+                                        expandedAccountCard(
+                                            entry: entry,
+                                            windows: windows,
+                                            now: now
+                                        )
+                                        .transition(still ? .identity : .opacity)
+                                    } else {
+                                        compactRow(
+                                            entry: entry,
+                                            railWindows: railWindows,
+                                            twoRulers: twoRulers
+                                        )
+                                        .transition(still ? .identity : .opacity)
+                                    }
+                                }
                             }
                         }
                     }
@@ -105,20 +132,45 @@ struct LimitsSheet: View {
         }
     }
 
-    private func header(subtitle: String) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Usage & Limits")
-                    .font(Theme.ui(20, .semibold))
-                    .tracking(-0.4)
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(Theme.ui(13))
-                    .foregroundStyle(palette.tertiary)
-                    .lineLimit(1)
+    private func toggleExpand(_ id: String) {
+        Haptics.select()
+        armedResetKey = nil
+        let next = expandedAccountId == id ? nil : id
+        if still {
+            expandedAccountId = next
+        } else {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                expandedAccountId = next
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func compactHeader(subtitle: String, resetsLeft: Int) -> some View {
+        HStack(spacing: 8) {
+            Text("LIMITS")
+                .font(Theme.ui(10.5, .semibold))
+                .tracking(0.85)
+                .foregroundStyle(palette.inkDim)
+                .lineLimit(1)
+
+            Hairline(color: palette.border)
+
+            if resetsLeft > 0 {
+                let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+                Text(resetsLeft == 1 ? "1 reset" : "\(resetsLeft) resets")
+                    .font(Theme.ui(11, .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
+            }
+
+            Text(subtitle)
+                .font(Theme.ui(11.5))
+                .foregroundStyle(palette.tertiary)
+                .lineLimit(1)
 
             Button {
                 Haptics.select()
@@ -128,7 +180,7 @@ struct LimitsSheet: View {
             } label: {
                 RefreshSpinIcon(spinning: store.refreshing && !still)
                     .foregroundStyle(store.refreshing ? palette.secondary : palette.tertiary)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 34, height: 34)
                     .contentShape(Circle())
             }
             .buttonStyle(PressFade())
@@ -136,7 +188,7 @@ struct LimitsSheet: View {
             .opacity(hasOnlineTarget ? 1 : 0.45)
             .accessibilityLabel("Refresh usage limits")
         }
-        .padding(.bottom, 12)
+        .padding(.bottom, 8)
     }
 
     private var hostFilterBar: some View {
@@ -144,6 +196,7 @@ struct LimitsSheet: View {
             HStack(spacing: 8) {
                 filterChip(label: "All", selected: hostFilter == nil, dot: nil) {
                     Haptics.select()
+                    expandedAccountId = nil
                     armedResetKey = nil
                     hostFilter = nil
                 }
@@ -159,12 +212,13 @@ struct LimitsSheet: View {
                         }
                     filterChip(label: device.displayName, selected: hostFilter == device.core, dot: dot) {
                         Haptics.select()
+                        expandedAccountId = nil
                         armedResetKey = nil
                         hostFilter = device.core
                     }
                 }
             }
-            .padding(.bottom, 12)
+            .padding(.bottom, 8)
         }
     }
 
@@ -191,74 +245,165 @@ struct LimitsSheet: View {
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
-    @ViewBuilder
-    private func harnessBlock(_ group: HarnessUsageGroup, first: Bool, now: Date) -> some View {
-        let single = group.accounts.count == 1
-        let only = group.accounts.first
-        let foldedLabel: String? = {
-            guard single, let only else { return nil }
-            let safe = LimitsFormat.safeAccountName(only.account.label, provider: group.provider, index: 0, total: 1)
-            return safe.caseInsensitiveCompare(group.displayName) == .orderedSame ? nil : safe
-        }()
-        let foldedTier: String? = {
-            guard single, let only else { return nil }
-            if let tier = only.account.usage?.tier, !tier.isEmpty { return tier }
-            if let plan = only.account.usage?.plan, !plan.isEmpty { return plan }
-            return nil
-        }()
+    private func compactRow(
+        entry: CompactLimitEntry,
+        railWindows: [LimitWindowDisplay],
+        twoRulers: Bool
+    ) -> some View {
+        let account = entry.item.account
+        let displayName = LimitsFormat.safeAccountName(
+            account.label,
+            provider: entry.provider,
+            index: entry.indexInProvider,
+            total: entry.totalInProvider
+        )
+        let primary = railWindows.first
+        let secondary = railWindows.count > 1 ? railWindows[1] : nil
+        let figuresWidth: CGFloat = twoRulers ? 68 : 36
 
-        let windowsByAccount = group.accounts.map { LimitsFormat.orderedWindows($0.account, now: now) }
+        return Button {
+            toggleExpand(entry.id)
+        } label: {
+            HStack(spacing: 10) {
+                AccountFace(
+                    seed: LimitsFormat.marbleSeed(account),
+                    place: entry.indexInProvider,
+                    provider: entry.provider,
+                    ringColor: palette.overlay
+                )
+
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(displayName)
+                        .font(Theme.ui(13.5, .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                    if account.next == true {
+                        Text("Next")
+                            .font(Theme.ui(10.5, .semibold))
+                            .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(width: 96, alignment: .leading)
+
+                compactRulersSlot(
+                    signedIn: account.signedIn,
+                    primary: primary,
+                    secondary: secondary
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                compactFiguresSlot(
+                    signedIn: account.signedIn,
+                    primary: primary,
+                    secondary: secondary,
+                    width: figuresWidth
+                )
+
+                IconView(icon: Icons.chevron, size: 12)
+                    .foregroundStyle(palette.inkFaint)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(CompactRowPressStyle(highlight: palette.active))
+        .accessibilityLabel("Expand \(displayName) limits")
+    }
+
+    @ViewBuilder
+    private func compactRulersSlot(
+        signedIn: Bool,
+        primary: LimitWindowDisplay?,
+        secondary: LimitWindowDisplay?
+    ) -> some View {
+        if !signedIn {
+            Text("Signed out")
+                .font(Theme.ui(12))
+                .foregroundStyle(palette.tertiary)
+                .lineLimit(1)
+        } else if let primary {
+            VStack(spacing: 3) {
+                LimitTickRuler(fraction: primary.fraction, signal: primary.signal, height: 8)
+                if let secondary {
+                    LimitTickRuler(fraction: secondary.fraction, signal: secondary.signal, height: 3)
+                }
+            }
+        } else {
+            LimitTickRuler(fraction: 0, signal: .calm, height: 8)
+        }
+    }
+
+    @ViewBuilder
+    private func compactFiguresSlot(
+        signedIn: Bool,
+        primary: LimitWindowDisplay?,
+        secondary: LimitWindowDisplay?,
+        width: CGFloat
+    ) -> some View {
+        if !signedIn {
+            Color.clear.frame(width: width, height: 1)
+        } else if let primary {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(primary.roundedPercent)%")
+                    .font(Theme.ui(12.5, .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(railPercentColor(primary.signal, primary: true))
+                    .lineLimit(1)
+                if let secondary {
+                    Text("\(secondary.roundedPercent)%")
+                        .font(Theme.ui(11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(railPercentColor(secondary.signal, primary: false))
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: width, alignment: .trailing)
+        } else {
+            Text("–")
+                .font(Theme.ui(12))
+                .foregroundStyle(palette.tertiary)
+                .frame(width: width, alignment: .trailing)
+        }
+    }
+
+    private func railPercentColor(_ signal: LimitSignal, primary: Bool) -> Color {
+        switch signal {
+        case .danger: palette.danger
+        case .warn: palette.warn
+        case .calm: primary ? palette.ink : palette.tertiary
+        }
+    }
+
+    private func expandedAccountCard(
+        entry: CompactLimitEntry,
+        windows: [LimitWindowDisplay],
+        now: Date
+    ) -> some View {
         let labelWidth: CGFloat = {
-            let maxLen = windowsByAccount.lazy.flatMap { $0 }.map(\.label.count).max() ?? 0
+            let maxLen = windows.map(\.label.count).max() ?? 0
             if maxLen > 11 { return 116 }
             if maxLen > 6 { return 72 }
             return 52
         }()
-        let reserveCountdown = windowsByAccount.contains { windows in
-            windows.contains { $0.pastReset || !LimitsFormat.countdown(until: $0.resetsAt, now: now).isEmpty }
+        let reserveCountdown = windows.contains {
+            $0.pastReset || !LimitsFormat.countdown(until: $0.resetsAt, now: now).isEmpty
         }
 
-        HStack(spacing: 8) {
-            AgentMark(provider: group.provider, size: 15)
-                .foregroundStyle(palette.secondary)
-            Text(group.displayName.uppercased())
-                .font(Theme.ui(10.5, .semibold))
-                .tracking(0.85)
-                .foregroundStyle(palette.inkDim)
-                .lineLimit(1)
-            if let foldedLabel {
-                Text(foldedLabel)
-                    .font(Theme.ui(11.5, .medium))
-                    .foregroundStyle(palette.tertiary)
-                    .lineLimit(1)
-            }
-            Hairline(color: palette.border)
-            if let foldedTier {
-                tierBadge(foldedTier)
-            }
+        return InsetCard {
+            accountSection(
+                item: entry.item,
+                provider: entry.provider,
+                index: entry.indexInProvider,
+                total: entry.totalInProvider,
+                windows: windows,
+                labelWidth: labelWidth,
+                reserveCountdown: reserveCountdown,
+                now: now,
+                onCollapse: { toggleExpand(entry.id) }
+            )
         }
-        .padding(.horizontal, 2)
-        .padding(.top, first ? 2 : 16)
-        .padding(.bottom, 8)
-
-        InsetCard {
-            ForEach(Array(group.accounts.enumerated()), id: \.element.id) { index, item in
-                if index > 0 {
-                    InsetDivider(inset: 14)
-                }
-                accountSection(
-                    item: item,
-                    provider: group.provider,
-                    index: index,
-                    total: group.accounts.count,
-                    showHeader: !single,
-                    windows: windowsByAccount[index],
-                    labelWidth: labelWidth,
-                    reserveCountdown: reserveCountdown,
-                    now: now
-                )
-            }
-        }
+        .padding(.vertical, 4)
     }
 
     private func accountSection(
@@ -266,11 +411,11 @@ struct LimitsSheet: View {
         provider: String,
         index: Int,
         total: Int,
-        showHeader: Bool,
         windows: [LimitWindowDisplay],
         labelWidth: CGFloat,
         reserveCountdown: Bool,
-        now: Date
+        now: Date,
+        onCollapse: @escaping () -> Void
     ) -> some View {
         let account = item.account
         let stale = LimitsFormat.isStale(account, now: now)
@@ -285,16 +430,16 @@ struct LimitsSheet: View {
         )
 
         return VStack(alignment: .leading, spacing: 4) {
-            if showHeader {
-                accountHeader(
-                    seed: LimitsFormat.marbleSeed(account),
-                    place: index,
-                    displayName: displayName,
-                    tier: tier,
-                    isNext: account.next == true
-                )
-                .padding(.bottom, 4)
-            }
+            accountHeader(
+                seed: LimitsFormat.marbleSeed(account),
+                place: index,
+                provider: provider,
+                displayName: displayName,
+                tier: tier,
+                isNext: account.next == true,
+                onCollapse: onCollapse
+            )
+            .padding(.bottom, 4)
 
             if !account.signedIn {
                 Text("Not signed in")
@@ -345,34 +490,49 @@ struct LimitsSheet: View {
     private func accountHeader(
         seed: String,
         place: Int,
+        provider: String,
         displayName: String,
         tier: String?,
-        isNext: Bool
+        isNext: Bool,
+        onCollapse: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 8) {
-            MarbleAvatar(seed: seed, place: place, size: 20)
+        Button(action: onCollapse) {
+            HStack(spacing: 8) {
+                AccountFace(
+                    seed: seed,
+                    place: place,
+                    provider: provider,
+                    ringColor: palette.raised
+                )
 
-            Text(displayName)
-                .font(Theme.ui(13.5, .semibold))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(displayName)
+                    .font(Theme.ui(13.5, .semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-            if isNext {
-                Text("Next")
-                    .font(Theme.ui(10.5, .semibold))
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(palette.accent.opacity(0.14))
-                    )
+                if isNext {
+                    Text("Next")
+                        .font(Theme.ui(10.5, .semibold))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(palette.accent.opacity(0.14))
+                        )
+                }
+                if let tier {
+                    tierBadge(tier)
+                }
+                IconView(icon: Icons.chevron, size: 12)
+                    .foregroundStyle(palette.tertiary)
+                    .rotationEffect(.degrees(90))
             }
-            if let tier {
-                tierBadge(tier)
-            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(PressFade())
+        .accessibilityLabel("Collapse \(displayName) limits")
     }
 
     private func tierBadge(_ text: String) -> some View {
@@ -551,10 +711,51 @@ struct LimitsSheet: View {
     }
 }
 
+private struct AccountFace: View {
+    @Environment(\.palette) private var palette
+    let seed: String
+    let place: Int
+    let provider: String
+    let ringColor: Color
+    var orbSize: CGFloat = 20
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            MarbleAvatar(seed: seed, place: place, size: orbSize)
+                .frame(width: orbSize + 3, height: orbSize + 3, alignment: .topLeading)
+
+            ZStack {
+                Circle()
+                    .fill(ringColor)
+                    .frame(width: 14, height: 14)
+                Circle()
+                    .fill(palette.raised)
+                    .overlay(Circle().fill(palette.active))
+                    .frame(width: 11, height: 11)
+                AgentMark(provider: provider, size: 8.5)
+                    .foregroundStyle(palette.secondary)
+            }
+        }
+        .frame(width: orbSize + 3, height: orbSize + 3)
+    }
+}
+
+private struct CompactRowPressStyle: ButtonStyle {
+    let highlight: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+        configuration.label
+            .background(shape.fill(configuration.isPressed ? highlight : Color.clear))
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 private struct LimitTickRuler: View {
     @Environment(\.palette) private var palette
     let fraction: Double
     let signal: LimitSignal
+    var height: CGFloat = 14
 
     var body: some View {
         let litColor: Color =
@@ -592,7 +793,7 @@ private struct LimitTickRuler: View {
             context.stroke(unlitPath, with: .color(unlitColor), style: style)
             context.stroke(litPath, with: .color(litColor), style: style)
         }
-        .frame(height: 14)
+        .frame(height: height)
     }
 }
 
@@ -601,7 +802,7 @@ private struct RefreshSpinIcon: View {
     @State private var angle: Double = 0
 
     var body: some View {
-        IconView(icon: Icons.refresh, size: 18)
+        IconView(icon: Icons.refresh, size: 16)
             .rotationEffect(.degrees(angle))
             .onChange(of: spinning, initial: true) { _, now in
                 if now {

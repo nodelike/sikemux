@@ -476,6 +476,24 @@ async function mergeOrgs(
     .where("added_by", "=", sourceUserId)
     .execute();
 
+  await trx
+    .updateTable("org_repo_rules")
+    .set({ added_by: targetUserId })
+    .where("added_by", "=", sourceUserId)
+    .execute();
+
+  await trx
+    .updateTable("org_repo_requests")
+    .set({ requested_by: targetUserId })
+    .where("requested_by", "=", sourceUserId)
+    .execute();
+
+  await trx
+    .updateTable("org_repo_requests")
+    .set({ decided_by: targetUserId })
+    .where("decided_by", "=", sourceUserId)
+    .execute();
+
   const orgs = await trx
     .selectFrom("org_users")
     .select("org_id")
@@ -498,7 +516,7 @@ async function mergeOrgs(
 
     const seat = await trx
       .selectFrom("org_users")
-      .select(["id", "role"])
+      .select(["id", "role", "seat_email"])
       .where("org_id", "=", orgId)
       .where("user_id", "=", sourceUserId)
       .executeTakeFirst();
@@ -506,7 +524,7 @@ async function mergeOrgs(
 
     const kept = await trx
       .selectFrom("org_users")
-      .select(["id", "role"])
+      .select(["id", "role", "seat_email"])
       .where("org_id", "=", orgId)
       .where("user_id", "=", targetUserId)
       .executeTakeFirst();
@@ -533,13 +551,7 @@ async function mergeOrgs(
         shareChangedOrgs.add(orgId);
       }
     } else {
-      if (ROLE_RANK[seat.role] > ROLE_RANK[kept.role]) {
-        await trx
-          .updateTable("org_users")
-          .set({ role: seat.role })
-          .where("id", "=", kept.id)
-          .execute();
-      } else {
+      if (ROLE_RANK[seat.role] <= ROLE_RANK[kept.role]) {
         role = kept.role;
       }
 
@@ -569,6 +581,14 @@ async function mergeOrgs(
         .executeTakeFirst();
 
       await trx.deleteFrom("org_users").where("id", "=", seat.id).execute();
+      const nextSeatEmail = kept.seat_email ?? seat.seat_email;
+      if (role !== kept.role || nextSeatEmail !== kept.seat_email) {
+        await trx
+          .updateTable("org_users")
+          .set({ role, seat_email: nextSeatEmail })
+          .where("id", "=", kept.id)
+          .execute();
+      }
       await dropUnshared(trx, orgId);
       if (movedShares.length > 0 || remainingShares !== undefined)
         shareChangedOrgs.add(orgId);

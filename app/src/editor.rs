@@ -274,11 +274,13 @@ impl Editors {
 pub fn pane(
     bench: &Workbench,
     this: &Entity<Workbench>,
+    place: &Place,
     path: &str,
+    in_front: bool,
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let key = FileKey::new(bench.place(), path);
+    let key = FileKey::new(place.clone(), path);
     let path = key.path.clone();
     let t = Tokens::get(cx).clone();
     if bench.editors.read(cx).viewers.contains_key(&key) {
@@ -303,7 +305,7 @@ pub fn pane(
         });
         return div().size_full().into_any_element();
     };
-    if bench.claims_keys(TakesKeys::File(path.clone())) {
+    if in_front && bench.claims_keys(TakesKeys::File(path.clone())) {
         let focused = key.clone();
         cx.defer_in(window, move |bench, window, cx| {
             let Some(document) = bench.editors.read(cx).open.get(&focused) else {
@@ -1834,5 +1836,62 @@ impl Workbench {
                 .preview(preview),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::*;
+    use gpui::{Render, TestAppContext, VisualTestContext};
+
+    struct Harness {
+        state: Entity<EditorState>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(Editor::new(&self.state).appearance(false).h_full())
+        }
+    }
+
+    fn settle(window: &mut VisualTestContext) {
+        for _ in 0..3 {
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_word_typed_into_find_reaches_the_find_field(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::install(cx);
+            install(cx);
+        });
+        let text = "# the shared secret\nPORT=8081\n";
+        let (harness, window) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx)
+                    .soft_wrap(false)
+                    .line_number(true);
+                state.set_value(text, window, cx);
+                state
+            });
+            Harness { state }
+        });
+        let state = window.read_entity(&harness, |harness, _| harness.state.clone());
+        window.update(|window, cx| state.update(cx, |state, cx| state.focus(window, cx)));
+        settle(window);
+        window.dispatch_action(Search);
+        settle(window);
+        window.simulate_input("secret");
+        settle(window);
+        window.update(|_, cx| {
+            let state = state.read(cx);
+            assert_eq!(state.value(), text, "the keys must not reach the file");
+            assert_eq!(state.search_session().query, "secret");
+        });
     }
 }

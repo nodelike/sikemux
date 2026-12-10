@@ -16,7 +16,7 @@ use gpui_kit::{
     InteractiveElement, IntoElement, KeyBinding, ParentElement, SharedString, Styled, Window,
 };
 use serde_json::Value;
-use sikemux_calls::account::SeatFoldLink;
+use sikemux_calls::account::{JoinOrgParams, SeatFoldLink};
 use sikemux_calls::call;
 use sikemux_calls::outside::OutsideAnswer;
 use sikemux_calls::outside::OutsideWaiting;
@@ -696,6 +696,62 @@ impl Workbench {
         Target::here(&self.asks).call_typed::<call::AccountSignOut>(NoParams {});
     }
 
+    pub fn prompt_join_org(&mut self, cx: &mut Context<Self>) {
+        self.prompt(
+            t!("Join org"),
+            "",
+            move |bench, entered, _, cx| {
+                let Some(token) = extract_invite_token(&entered) else {
+                    bench.notify(
+                        crate::toast::error(t!(
+                            "Paste a full org invite link, including what follows the #."
+                        )),
+                        cx,
+                    );
+                    return;
+                };
+                bench.join_org_by_token(token, cx);
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn join_org_by_token(&mut self, token: String, cx: &mut Context<Self>) {
+        if self
+            .this_view()
+            .and_then(|view| view.account.as_deref())
+            .is_none()
+        {
+            self.notify(
+                crate::toast::error(t!("Sign in to Sikemux first to join an org.")),
+                cx,
+            );
+            return;
+        }
+        let asked =
+            Target::here(&self.asks).request_typed::<call::AccountJoinOrg>(JoinOrgParams { token });
+        cx.spawn(async move |this, cx| {
+            let result = asked.await;
+            let _ = this.update(cx, |bench, cx| match result {
+                Ok(joined) => {
+                    bench.notify(
+                        crate::toast::success(t!("Joined {org}", org = joined.name)),
+                        cx,
+                    );
+                    bench.redraw(
+                        crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    bench.notify(crate::toast::error(error), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn start_add_account(&mut self, cx: &mut Context<Self>) {
         if self.adding_account.as_ref().is_some_and(|state| state.busy) {
             return;
@@ -765,7 +821,7 @@ impl Workbench {
         state.copy_generation = state.copy_generation.wrapping_add(1);
         let (generation, copy_generation) = (state.generation, state.copy_generation);
         cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.notify(crate::toast::success(t!("Sign-in link copied")), cx);
+        self.notify(crate::toast::success(t!("Link copied")), cx);
         self.redraw(
             crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
             cx,
@@ -798,11 +854,12 @@ impl Workbench {
     }
 
     pub(crate) fn settle_add_account(&mut self, cx: &mut Context<Self>) {
-        let Some(baseline) = self
-            .adding_account
-            .as_ref()
-            .map(|state| state.baseline_orgs.clone())
-        else {
+        let Some((baseline, fold_id)) = self.adding_account.as_ref().map(|state| {
+            (
+                state.baseline_orgs.clone(),
+                state.link.as_ref().map(|link| link.id.clone()),
+            )
+        }) else {
             return;
         };
         let account = self.this_view().and_then(|view| view.account.as_deref());
@@ -810,18 +867,10 @@ impl Workbench {
             self.cancel_add_account(cx);
             return;
         };
-        let added: Vec<String> = sikemux_corekit::accounts::shown_orgs(Some(account))
-            .filter(|org| !baseline.contains(&org.id))
-            .map(|org| org.name.clone())
-            .collect();
-        if added.is_empty() {
+        let Some(note) = settle_add_account_note(&baseline, fold_id.as_deref(), account) else {
             return;
-        }
-        self.adding_account = None;
-        let note = match added.as_slice() {
-            [name] => t!("{name} added to your account", name = name),
-            many => t!("{count} orgs added to your account", count = many.len()),
         };
+        self.adding_account = None;
         self.notify(crate::toast::success(note), cx);
         self.redraw(
             crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
@@ -850,6 +899,35 @@ impl Workbench {
     }
 }
 
+pub(crate) fn valid_invite_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn extract_invite_token(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if valid_invite_token(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    if let Some((_, fragment)) = trimmed.rsplit_once('#') {
+        let candidate = fragment.trim();
+        if valid_invite_token(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    if let Ok(url) = url::Url::parse(trimmed) {
+        if let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "token") {
+            let candidate = value.trim();
+            if valid_invite_token(candidate) {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
 static ADD_ACCOUNT_GEN: AtomicU64 = AtomicU64::new(1);
 const ADD_ACCOUNT_TTL: Duration = Duration::from_secs(10 * 60);
 const COPIED_FLASH: Duration = Duration::from_millis(1600);
@@ -868,5 +946,88 @@ impl Workbench {
     pub(crate) fn outside_read(&mut self, cx: &mut Context<Self>) {
         waiting_moved(self, cx);
         self.parts.redraw(&self.parts.over, cx);
+    }
+}
+
+fn settle_add_account_note(
+    baseline: &HashSet<String>,
+    fold_id: Option<&str>,
+    account: &sikemux_view::device::AccountInfo,
+) -> Option<String> {
+    let added: Vec<String> = sikemux_corekit::accounts::shown_orgs(Some(account))
+        .filter(|org| !baseline.contains(&org.id))
+        .map(|org| org.name.clone())
+        .collect();
+    let folded = fold_id
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| account.last_fold_id.as_deref() == Some(id));
+    if added.is_empty() && !folded {
+        return None;
+    }
+    Some(match added.as_slice() {
+        [name] => t!("{name} added to your account", name = name),
+        [_, ..] => t!("{count} orgs added to your account", count = added.len()),
+        [] => t!("Seat linked to your account").to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod add_account_tests {
+    use super::settle_add_account_note;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use std::collections::HashSet;
+
+    fn account(orgs: Vec<AccountOrg>, last_fold_id: Option<&str>) -> AccountInfo {
+        AccountInfo {
+            name: Some("Kishore".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            orgs,
+            last_fold_id: last_fold_id.map(str::to_owned),
+        }
+    }
+
+    fn org(id: &str, name: &str) -> AccountOrg {
+        AccountOrg {
+            id: id.into(),
+            name: name.into(),
+            role: OrgRole::Owner,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }
+    }
+
+    #[test]
+    fn settles_when_fold_completes_for_existing_org() {
+        let baseline = HashSet::from([String::from("org-swishx")]);
+        let before = account(vec![org("org-swishx", "SwishX")], Some("fold-previous"));
+        assert_eq!(
+            settle_add_account_note(&baseline, Some("fold-current"), &before),
+            None
+        );
+
+        let after = account(vec![org("org-swishx", "SwishX")], Some("fold-current"));
+        assert_eq!(
+            settle_add_account_note(&baseline, Some("fold-current"), &after),
+            Some("Seat linked to your account".into())
+        );
+    }
+
+    #[test]
+    fn names_new_org_when_fold_adds_one() {
+        let baseline = HashSet::from([String::from("org-swishx")]);
+        let after = account(
+            vec![org("org-swishx", "SwishX"), org("org-acme", "Acme")],
+            Some("fold-current"),
+        );
+        assert_eq!(
+            settle_add_account_note(&baseline, Some("fold-current"), &after),
+            Some("Acme added to your account".into())
+        );
     }
 }

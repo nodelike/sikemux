@@ -2,6 +2,7 @@ import type { Org, OrgAuditEntry, OrgRole } from "@sikemux/protocol";
 import { formatDay } from "@shared/lib/format";
 import {
   IconActivity,
+  IconGit,
   IconGlobe,
   IconLock,
   IconRefresh,
@@ -283,6 +284,8 @@ function dayName(day: number): string {
 function Glyph({ action }: { action: OrgAuditEntry["action"] }) {
   if (action.startsWith("team_")) return <IconStack size={14} />;
   if (action.startsWith("domain_")) return <IconGlobe size={14} />;
+  if (action.startsWith("repo_rule_") || action.startsWith("repo_request_"))
+    return <IconGit size={14} />;
   if (action === "policy_changed") return <IconShieldCheck size={14} />;
   if (action.startsWith("vault_")) return <IconLock size={14} />;
   if (action.startsWith("plan_") || action === "seats_changed")
@@ -417,6 +420,34 @@ function auditLine(
           ]);
     case "domain_removed":
       return renderParts(["removed ", strong(domain)]);
+    case "repo_rule_added":
+      return renderParts([
+        "allowed ",
+        strong(entry.repoRule ?? "a repository"),
+      ]);
+    case "repo_rule_removed":
+      return renderParts([
+        "removed ",
+        strong(entry.repoRule ?? "a repository"),
+        " from allowed repositories",
+      ]);
+    case "repo_request_created":
+      return renderParts([
+        "requested approval for ",
+        strong(entry.repoRule ?? "a repository"),
+      ]);
+    case "repo_request_approved":
+      return renderParts([
+        "approved ",
+        strong(entry.repoRule ?? "a repository"),
+        ...(entry.about ? [" for ", strong(about)] : []),
+      ]);
+    case "repo_request_denied":
+      return renderParts([
+        "denied ",
+        strong(entry.repoRule ?? "a repository"),
+        ...(entry.about ? [" for ", strong(about)] : []),
+      ]);
     case "policy_changed":
       if (entry.ruleAdding)
         return renderParts([

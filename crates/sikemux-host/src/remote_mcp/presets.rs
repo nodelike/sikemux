@@ -1,4 +1,5 @@
 use serde::Serialize;
+use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,6 +13,10 @@ pub struct Preset {
     pub icon_key: &'static str,
     pub request_offline_access: bool,
     pub optional_auth: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_broker: Option<&'static str>,
+    #[serde(skip_serializing)]
+    pub default_scopes: &'static [&'static str],
 }
 
 pub const PRESETS: &[Preset] = &[
@@ -25,6 +30,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "notion",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "sentry",
@@ -36,6 +43,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "sentry",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "atlassian",
@@ -47,6 +56,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "atlassian",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "stripe",
@@ -58,6 +69,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "stripe",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "supabase",
@@ -69,6 +82,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "supabase",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "posthog",
@@ -80,6 +95,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "posthog",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "datadog",
@@ -91,6 +108,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "datadog",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "intercom",
@@ -102,6 +121,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "intercom",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "neon",
@@ -113,6 +134,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "neon",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "netlify",
@@ -124,17 +147,21 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "netlify",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "railway",
         id: "mcp.railway",
         name: "Railway",
-        url: "https://backboard.railway.com/mcp",
+        url: "https://mcp.railway.com",
         category: "cloud",
         summary: "Services, deployments, variables and runtime logs.",
         icon_key: "railway",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "prisma",
@@ -146,6 +173,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "prisma",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "workos",
@@ -157,6 +186,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "workos",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "todoist",
@@ -168,6 +199,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "todoist",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "huggingface",
@@ -179,6 +212,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "huggingface",
         request_offline_access: true,
         optional_auth: true,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "context7",
@@ -190,6 +225,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "context7",
         request_offline_access: false,
         optional_auth: true,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "figma",
@@ -201,17 +238,21 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "figma",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: Some("figma"),
+        default_scopes: &["mcp:connect"],
     },
     Preset {
         slug: "asana",
         id: "mcp.asana",
         name: "Asana",
-        url: "https://mcp.asana.com/sse",
+        url: "https://mcp.asana.com/v2/mcp",
         category: "issues",
         summary: "Tasks, projects, goals and status updates.",
         icon_key: "asana",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: Some("asana"),
+        default_scopes: &["default"],
     },
     Preset {
         slug: "hubspot",
@@ -223,6 +264,69 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "hubspot",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: Some("hubspot"),
+        default_scopes: &[],
+    },
+    Preset {
+        slug: "slack",
+        id: "mcp.slack",
+        name: "Slack MCP",
+        url: "https://mcp.slack.com/mcp",
+        category: "issues",
+        summary: "Official Slack remote MCP for messages, channels, threads and canvases.",
+        icon_key: "slack",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("slack"),
+        default_scopes: &[],
+    },
+    Preset {
+        slug: "gmail",
+        id: "mcp.gmail",
+        name: "Gmail",
+        url: "https://gmailmcp.googleapis.com/mcp/v1",
+        category: "issues",
+        summary: "Google Workspace Gmail remote MCP for reading, searching and drafting email.",
+        icon_key: "gmail",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("google"),
+        default_scopes: &[
+            "https://www.googleapis.com/auth/gmail.modify",
+            "https://www.googleapis.com/auth/userinfo.email",
+        ],
+    },
+    Preset {
+        slug: "google_drive",
+        id: "mcp.google_drive",
+        name: "Google Drive",
+        url: "https://drivemcp.googleapis.com/mcp/v1",
+        category: "data",
+        summary: "Google Workspace Drive remote MCP for searching, reading and managing files.",
+        icon_key: "google_drive",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("google"),
+        default_scopes: &[
+            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/userinfo.email",
+        ],
+    },
+    Preset {
+        slug: "google_calendar",
+        id: "mcp.google_calendar",
+        name: "Google Calendar",
+        url: "https://calendarmcp.googleapis.com/mcp/v1",
+        category: "issues",
+        summary: "Google Workspace Calendar remote MCP for events, schedules and availability.",
+        icon_key: "google_calendar",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("google"),
+        default_scopes: &[
+            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/userinfo.email",
+        ],
     },
     Preset {
         slug: "paypal",
@@ -234,6 +338,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "paypal",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "webflow",
@@ -245,6 +351,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "webflow",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
     Preset {
         slug: "canva",
@@ -256,6 +364,8 @@ pub const PRESETS: &[Preset] = &[
         icon_key: "canva",
         request_offline_access: true,
         optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
     },
 ];
 
@@ -276,4 +386,23 @@ pub fn lookup(named: &str) -> Option<&'static Preset> {
             || preset.slug.eq_ignore_ascii_case(trimmed)
             || preset.name.eq_ignore_ascii_case(trimmed)
     })
+}
+
+/// Infers a stateless OAuth broker provider for custom remote MCP servers hosted on
+/// known non-DCR platforms (such as tenant-scoped Microsoft Agent 365 or extra Google Workspace MCPs).
+pub fn inferred_broker_for_url(url: &Url) -> Option<&'static str> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host.ends_with(".svc.cloud.microsoft") {
+        return Some("microsoft");
+    }
+    if host == "mcp.googleapis.com" || host.ends_with("mcp.googleapis.com") {
+        return Some("google");
+    }
+    match host.as_str() {
+        "mcp.slack.com" => Some("slack"),
+        "mcp.figma.com" => Some("figma"),
+        "mcp.asana.com" => Some("asana"),
+        "mcp.hubspot.com" => Some("hubspot"),
+        _ => None,
+    }
 }

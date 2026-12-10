@@ -66,7 +66,7 @@ pub(crate) fn introduced(core: &Core) -> CoreResult<()> {
 /// /usr/bin/git that only offers to install them.
 fn git_works() -> bool {
     let found = find_executable("git").or_else(|| {
-        cfg!(windows).then(sikemux_process::user_environment::reread)?;
+        sikemux_process::user_environment::reread();
         find_executable("git")
     });
     let Some(git) = found else {
@@ -84,14 +84,27 @@ fn git_works() -> bool {
 }
 
 pub(crate) async fn tools() -> CoreResult<Tools> {
-    blocking(|| {
+    let tools = blocking(|| {
         Ok(Tools {
             shell: sikemux_pty::user_shell::configured_shell(),
             git: git_works(),
             brew: find_executable("brew").is_some(),
             aws: find_executable("aws").is_some(),
             rnd: find_executable("rnd").is_some(),
+            wsl_agents: Vec::new(),
         })
     })
-    .await
+    .await?;
+    #[cfg(windows)]
+    let tools = {
+        let mut tools = tools;
+        let has_native_agent = crate::agent_catalog::all()
+            .into_iter()
+            .any(|def| !crate::launch::discovery::candidates(def, None).is_empty());
+        if !has_native_agent {
+            tools.wsl_agents = crate::launch::wsl::installed_agents().await;
+        }
+        tools
+    };
+    Ok(tools)
 }

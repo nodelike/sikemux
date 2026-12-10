@@ -11,6 +11,8 @@ pub mod android_sdk;
 pub mod cgroups;
 pub mod clock;
 pub mod command;
+#[cfg(target_os = "macos")]
+pub mod detached;
 
 use command::{Child, Command, Stdio};
 pub mod files;

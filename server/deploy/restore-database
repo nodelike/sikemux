@@ -46,11 +46,11 @@ live_psql() {
 }
 
 if [ -t 0 ]; then
-  echo "paste the age private key (AGE-SECRET-KEY-1...), then press Ctrl-D" >&2
+  echo "paste the age private key (AGE-SECRET-KEY-PQ-1...), then press Ctrl-D" >&2
 fi
 identity="$(cat)"
 case "$identity" in
-  *AGE-SECRET-KEY-1*) ;;
+  *AGE-SECRET-KEY-*) ;;
   *) echo "no age private key on stdin" >&2; exit 1 ;;
 esac
 if [ -f "$recipients" ]; then

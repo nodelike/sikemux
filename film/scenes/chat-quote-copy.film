@@ -1,0 +1,29 @@
+# Two drafted posts in quotes, one with bullets between paragraphs and one with links, hovered
+# so each shows its Copy button beside the reply button, on Aura Noir.
+stage 1440 900
+window 1440 900
+replies chat-quote-copy.json
+project storefront shop
+prefer themeId aura-noir
+chat Wren
+title "Draft the launch posts"
+say "Draft the launch posts for the benchmark."
+settle 8
+front Wren
+settle 2
+snap quotes
+move 700,330 0.3
+wait 0.8
+snap first-hover
+move 700,420 0.3
+wait 0.8
+snap bullet-hover
+move 1075,277 0.3
+wait 0.5
+snap copy-pointed
+move 700,560 0.3
+wait 0.8
+snap second-hover
+move 700,640 0.3
+wait 0.8
+snap low-hover

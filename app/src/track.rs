@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     canvas, div, px, relative, AnimationExt, AnyElement, App, Context, DispatchPhase, Div,
@@ -12,8 +12,9 @@ use gpui_kit::{
     ScrollEvent, ScrollSource, Styled, Task, TouchPhase, Window,
 };
 
-use crate::panes;
+use crate::panes::{self, DrawnTab};
 use crate::swipe::{self, Ends, Swipe, Swiped};
+use crate::visits::Visit;
 use crate::workbench::Workbench;
 use sikemux_view::prefs::TabRailPage;
 
@@ -54,6 +55,8 @@ pub struct Slide<K> {
     motion: Option<Motion<K>>,
     /// What was in front as the slide last knew it, to tell a switch from a redraw.
     front: Option<K>,
+    /// The tab a landed swipe just stepped away from, ignored while the core catches up.
+    leaving: Option<(K, Instant)>,
     handle: Handle,
     moves: usize,
     settle: Option<Task<()>>,
@@ -65,6 +68,7 @@ impl<K> Default for Slide<K> {
             swipe: Swipe::default(),
             motion: None,
             front: None,
+            leaving: None,
             handle: Handle::default(),
             moves: 0,
             settle: None,
@@ -146,6 +150,7 @@ impl<K: Clone + PartialEq> Slide<K> {
     fn reset_swipe(&mut self) -> bool {
         let was_held = self.swipe.held();
         self.swipe = Swipe::default();
+        self.leaving = None;
         self.handle.held.set(false);
         clear_active(Rc::as_ptr(&self.handle.width) as usize);
         was_held
@@ -187,6 +192,7 @@ impl<K: Clone + PartialEq> Slide<K> {
             Swiped::Gliding => Scrolled::Glided,
             Swiped::Moved => {
                 self.motion = None;
+                self.leaving = None;
                 Scrolled::Moved
             }
             Swiped::Landed { step, from, speed } => {
@@ -199,6 +205,7 @@ impl<K: Clone + PartialEq> Slide<K> {
                 let Some(target) = beside(step) else {
                     return Scrolled::Landed((vec![(front.clone(), 0)], 0., speed, step, None));
                 };
+                self.leaving = Some((front.clone(), Instant::now()));
                 self.front = Some(target.clone());
                 let shown = vec![(front.clone(), -step), (target.clone(), 0)];
                 Scrolled::Landed((shown, from, speed, step, Some(target)))
@@ -241,7 +248,13 @@ impl<K: Clone + PartialEq> Slide<K> {
     }
 
     /// Notes what is in front now, answering what was before when it changed.
-    fn moved_to(&mut self, now: Option<K>) -> Option<(K, K)> {
+    fn moved_to(&mut self, now: Option<K>, timeout: Duration) -> Option<(K, K)> {
+        if let Some((from, at)) = &self.leaving {
+            if at.elapsed() < timeout && now.as_ref() == Some(from) {
+                return None;
+            }
+            self.leaving = None;
+        }
         let was = std::mem::replace(&mut self.front, now.clone());
         match (was, now) {
             (Some(was), Some(now)) if was != now && !self.swipe.held() => Some((was, now)),
@@ -253,19 +266,24 @@ impl<K: Clone + PartialEq> Slide<K> {
 impl Workbench {
     /// Follows a scroll over the stage; true when the stage took it as a swipe between tabs.
     fn swipe_stage(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
-        let Some(front) = self.tab() else {
+        let Some(front) = self.stage_visit() else {
             if self.track.reset_swipe() {
                 self.parts.redraw_stage(cx);
             }
             return false;
         };
-        if event.touch_phase == TouchPhase::Started && !pages_sideways(front) {
+        let Some(tab) = self.tab_at(&front) else {
+            if self.track.reset_swipe() {
+                self.parts.redraw_stage(cx);
+            }
+            return false;
+        };
+        if event.touch_phase == TouchPhase::Started && !pages_sideways(tab) {
             if self.track.reset_swipe() {
                 self.parts.redraw_stage(cx);
             }
             return false;
         }
-        let front = front.id.clone();
         let around = self.around_visit();
         match self.track.scroll(event, &front, &around) {
             Scrolled::Ignored => return false,
@@ -343,19 +361,73 @@ impl Workbench {
         self.parts.redraw(&self.parts.agents, cx);
     }
 
+    /// Follows a scroll over the side rail; true when it took it as a swipe between workspaces.
+    fn swipe_spaces(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+        let order = self.workspace_order();
+        let front = self.shown_space();
+        let around = Around::in_order(&order, &front);
+        match self.rails.spaces.scroll(event, &front, &around) {
+            Scrolled::Ignored => return false,
+            Scrolled::Glided => return true,
+            Scrolled::Moved => {}
+            Scrolled::Landed((shown, from, speed, _, target)) => {
+                if let Some(target) = target {
+                    self.set_space(target);
+                }
+                let moved = self.rails.spaces.travel(shown, from, Some(speed));
+                settle_part(
+                    self,
+                    moved,
+                    |bench: &mut Self| &mut bench.rails.spaces,
+                    crate::workbench::PartSet::SIDE,
+                    cx,
+                );
+            }
+        }
+        self.parts.redraw(&self.parts.side, cx);
+        true
+    }
+
+    /// Shows another workspace's projects, springing over to it.
+    pub fn show_space(&mut self, space: Option<String>, cx: &mut Context<Self>) {
+        let was = self.shown_space();
+        self.set_space(space);
+        let order = self.workspace_order();
+        if let Some(moved) = self.rails.spaces.turn(was, self.shown_space(), &order) {
+            settle_part(
+                self,
+                moved,
+                |bench: &mut Self| &mut bench.rails.spaces,
+                crate::workbench::PartSet::SIDE,
+                cx,
+            );
+        }
+        self.parts.redraw(&self.parts.side, cx);
+        crate::team_presence::moved(self, cx);
+    }
+
     /// Pans one tab over when the tab in front changed some other way than a swipe.
     pub(crate) fn front_moved(&mut self, cx: &mut Context<Self>) {
-        let Some(strip) = self.strip() else {
-            self.track.front = None;
+        let now = self.current_visit();
+        let Some((was, now)) = self.track.moved_to(now, crate::visits::STEP_ARRIVES) else {
             return;
         };
-        let order: Vec<String> = self.tabs(&strip).iter().map(|tab| tab.id.clone()).collect();
-        let now = self.tab().map(|tab| tab.id.clone());
-        let Some((was, now)) = self.track.moved_to(now) else {
+        if was.place != now.place || was.strip != now.strip {
+            if self.track.motion.take().is_some() {
+                self.parts.redraw_stage(cx);
+            }
             return;
-        };
+        }
+        let order: Vec<String> = self
+            .tabs(&now.strip)
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
         let at = |id: &str| order.iter().position(|tab| tab == id);
-        let (Some(from), Some(to)) = (at(&was), at(&now)) else {
+        let (Some(from), Some(to)) = (at(&was.tab), at(&now.tab)) else {
+            if self.track.motion.take().is_some() {
+                self.parts.redraw_stage(cx);
+            }
             return;
         };
         let way = if to > from { 1 } else { -1 };
@@ -425,18 +497,23 @@ fn pages_sideways(tab: &sikemux_view::layout::Tab) -> bool {
 /// The stage's tabs: the one in front, with the one beside it while they move.
 pub fn stage(
     bench: &Workbench,
-    front: &sikemux_view::layout::Tab,
+    front: &Visit,
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let strip = bench.strip();
-    let tabs = strip.as_ref().map_or(&[][..], |strip| bench.tabs(strip));
-    let (shown, start, motion) = bench.track.shown(front.id.clone(), || bench.around_visit());
+    let (shown, start, motion) = bench.track.shown(front.clone(), || bench.around_visit());
     let cards = shown
         .into_iter()
-        .filter_map(|(id, place)| {
-            let tab = tabs.iter().find(|tab| tab.id == id)?;
-            Some((panes::tab(bench, tab, window, cx), place))
+        .filter_map(|(visit, place)| {
+            let tab = bench.tab_at(&visit)?;
+            let drawn = DrawnTab {
+                place: &visit.place,
+                strip: &visit.strip,
+                tab,
+                in_front: place == 0,
+                lands_wider: bench.rails.stage_lands_wider,
+            };
+            Some((panes::tab(bench, drawn, window, cx), place))
         })
         .collect();
     let this = cx.entity().downgrade();
@@ -481,6 +558,39 @@ pub fn rail(
         Between::Seam(crate::theme::Tokens::get(cx).border),
         move |event, cx| {
             this.update(cx, |bench, cx| bench.swipe_rail(event, cx))
+                .unwrap_or(false)
+        },
+    )
+    .flex_1()
+    .min_h_0()
+    .w_full()
+    .into_any_element()
+}
+
+/// The side rail's workspaces: the one shown, with the one beside it while they move.
+pub fn workspaces(
+    bench: &Workbench,
+    page: impl Fn(&Workbench, Option<String>, bool, &mut Context<Workbench>) -> AnyElement,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let order = bench.workspace_order();
+    let front = bench.shown_space();
+    let around = Around::in_order(&order, &front);
+    let (shown, start, motion) = bench.rails.spaces.shown(front, || around);
+    let cards = shown
+        .into_iter()
+        .map(|(shown, place)| (page(bench, shown, place == 0, cx), place))
+        .collect();
+    let this = cx.entity().downgrade();
+    row(
+        "space-track",
+        &bench.rails.spaces.handle,
+        cards,
+        start,
+        motion,
+        Between::Seam(crate::theme::Tokens::get(cx).border),
+        move |event, cx| {
+            this.update(cx, |bench, cx| bench.swipe_spaces(event, cx))
                 .unwrap_or(false)
         },
     )
@@ -588,7 +698,10 @@ fn lane(
 
 /// Settles any swipe still held when focus leaves the window.
 pub(crate) fn cancel_active(cx: &mut App) {
-    finish_active(TouchPhase::Cancelled, cx);
+    let Some(active) = ACTIVE.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    cx.defer(move |cx| finish(active, TouchPhase::Cancelled, cx));
 }
 
 fn active_owner() -> Option<usize> {
@@ -628,6 +741,10 @@ fn finish_active(phase: TouchPhase, cx: &mut App) {
     let Some(active) = ACTIVE.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
+    finish(active, phase, cx);
+}
+
+fn finish(active: ActiveSwipe, phase: TouchPhase, cx: &mut App) {
     let event = ScrollEvent {
         position: Point::default(),
         delta: ScrollDelta::Pixels(Point::default()),
@@ -989,11 +1106,12 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| SwipeHarness::new());
         cx.run_until_parked();
 
-        // Missed Ended (e.g. macOS Cancelled or swallowed by WKWebView) settled by cancel_active.
+        // Missed Ended (e.g. macOS Cancelled or swallowed by WKWebView) settled by cancel_active,
+        // including when called while the swipe's owning view is being updated (window deactivation).
         cx.simulate_event(scroll(200., 0., TouchPhase::Started));
         cx.simulate_event(scroll(200., -40., TouchPhase::Moved));
         view.read_with(cx, |view, _| assert!(view.slide.swipe.held()));
-        cx.update(|_, cx| cancel_active(cx));
+        view.update(cx, |_, cx| cancel_active(cx));
         view.read_with(cx, |view, _| {
             assert!(!view.slide.swipe.held());
             assert_eq!(view.slide.swipe.offset, 0.);
@@ -1024,5 +1142,136 @@ mod tests {
             assert!(!view.slide.swipe.held());
             assert_eq!(view.slide.swipe.offset, 0.);
         });
+    }
+
+    #[test]
+    fn cross_project_swipe_shows_incoming_visit_and_lands_without_stale_bounce() {
+        use std::time::Duration;
+
+        use crate::hosts::Place;
+        use crate::swipe::Ends;
+        use crate::visits::Visit;
+        use crate::workbench::Strip;
+
+        let proj_a = Visit {
+            place: Place::This,
+            strip: Strip::Project("sikemux".into()),
+            tab: "tab-chief".into(),
+        };
+        let proj_b = Visit {
+            place: Place::This,
+            strip: Strip::Project("other-project".into()),
+            tab: "tab-other".into(),
+        };
+        let proj_c = Visit {
+            place: Place::This,
+            strip: Strip::Project("third-project".into()),
+            tab: "tab-third".into(),
+        };
+        let around = Around {
+            previous: Some(proj_b.clone()),
+            next: None,
+            ends: Ends {
+                previous: true,
+                next: false,
+            },
+        };
+
+        let mut slide = Slide::<Visit>::default();
+        slide.handle.width.set(400.);
+        slide.front = Some(proj_a.clone());
+
+        // Drag right (go back) across projects: incoming project's visit must be shown at -1.
+        assert!(matches!(
+            slide.scroll(&scroll(200., 0., TouchPhase::Started), &proj_a, &around),
+            Scrolled::Ignored
+        ));
+        assert!(matches!(
+            slide.scroll(&scroll(200., 160., TouchPhase::Moved), &proj_a, &around),
+            Scrolled::Moved
+        ));
+        let (shown, offset, motion) = slide.shown(proj_a.clone(), || Around {
+            previous: Some(proj_b.clone()),
+            next: None,
+            ends: Ends {
+                previous: true,
+                next: false,
+            },
+        });
+        assert!(motion.is_none());
+        assert!(offset < 0.);
+        assert_eq!(shown, vec![(proj_a.clone(), 0), (proj_b.clone(), -1)]);
+
+        // Release past commit threshold: lands on proj_b with both cards for the landing spring.
+        let Scrolled::Landed((landed_shown, from, speed, step, target)) =
+            slide.scroll(&scroll(200., 0., TouchPhase::Ended), &proj_a, &around)
+        else {
+            panic!("expected Landed");
+        };
+        assert_eq!(step, -1);
+        assert_eq!(target, Some(proj_b.clone()));
+        assert_eq!(landed_shown, vec![(proj_a.clone(), 1), (proj_b.clone(), 0)]);
+        assert!(from > 0.);
+        let _ = slide.travel(landed_shown, from, Some(speed));
+
+        // A stale layout update still reporting proj_a before ActivateTab settles must be ignored.
+        let timeout = Duration::from_secs(3);
+        assert_eq!(slide.moved_to(Some(proj_a.clone()), timeout), None);
+        assert_eq!(slide.front, Some(proj_b.clone()));
+        assert!(slide.motion.is_some());
+
+        // When the core catches up with proj_b, moved_to reports no change so the spring finishes.
+        assert_eq!(slide.moved_to(Some(proj_b.clone()), timeout), None);
+        assert!(slide.motion.is_some());
+
+        // A subsequent click to a third project is still observed immediately.
+        assert_eq!(
+            slide.moved_to(Some(proj_c.clone()), timeout),
+            Some((proj_b.clone(), proj_c.clone()))
+        );
+    }
+
+    #[test]
+    fn cancelled_cross_project_swipe_springs_back_without_changing_front() {
+        use crate::hosts::Place;
+        use crate::swipe::Ends;
+        use crate::visits::Visit;
+        use crate::workbench::Strip;
+
+        let proj_a = Visit {
+            place: Place::This,
+            strip: Strip::Project("sikemux".into()),
+            tab: "tab-chief".into(),
+        };
+        let proj_b = Visit {
+            place: Place::This,
+            strip: Strip::Project("other-project".into()),
+            tab: "tab-other".into(),
+        };
+        let around = Around {
+            previous: Some(proj_b.clone()),
+            next: None,
+            ends: Ends {
+                previous: true,
+                next: false,
+            },
+        };
+
+        let mut slide = Slide::<Visit>::default();
+        slide.handle.width.set(400.);
+        slide.front = Some(proj_a.clone());
+
+        slide.scroll(&scroll(200., 0., TouchPhase::Started), &proj_a, &around);
+        slide.scroll(&scroll(200., 40., TouchPhase::Moved), &proj_a, &around);
+        let Scrolled::Landed((landed_shown, from, _speed, step, target)) =
+            slide.scroll(&scroll(200., 0., TouchPhase::Cancelled), &proj_a, &around)
+        else {
+            panic!("expected Landed on cancel");
+        };
+        assert_eq!(step, 0);
+        assert_eq!(target, None);
+        assert!(from < 0.);
+        assert_eq!(landed_shown, vec![(proj_a.clone(), 0), (proj_b, -1)]);
+        assert_eq!(slide.front, Some(proj_a));
     }
 }

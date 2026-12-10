@@ -1,0 +1,6 @@
+{
+  "accessToken": "access-token-example",
+  "refreshToken": "refresh-token-example",
+  "expiresIn": 3600,
+  "scope": "mcp:connect"
+}

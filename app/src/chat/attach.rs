@@ -728,9 +728,6 @@ pub fn takes_drops(pane: Div, agent: &str, this: WeakEntity<Workbench>) -> Div {
 /// Whether `agent`'s composer takes `chat` as context: any chat but its own that names an
 /// agent or a saved chat. A composer outside a chat takes none.
 fn takes_chat(chat: &DraggedChat, agent: &str) -> bool {
-    if sikemux_view::chat::is_room_composer(agent) {
-        return chat.agent.is_some();
-    }
     crate::calls::reply::About::of(agent).is_none()
         && (chat.agent.is_some() || chat.recent.is_some())
         && chat.agent.as_ref().is_none_or(|(id, _)| id != agent)
@@ -746,9 +743,6 @@ pub fn drop_hint(words: &'static str, agent: &str, bench: &Workbench, cx: &App) 
         let named = chat.agent.as_ref().map(|(_, name)| format!("@{name}"));
         let title = chat.label.clone();
         match named {
-            Some(named) if sikemux_view::chat::is_room_composer(agent) => {
-                (t!("Mention {named}", named = named), Some(title))
-            }
             Some(named) => (t!("Add {named} as context", named = named), Some(title)),
             None => (t!("Add \"{title}\" as context", title = title), None),
         }

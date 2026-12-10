@@ -34,7 +34,6 @@ import com.nodelike.sikemux.core.AgentLetter
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.PartTree
 import com.nodelike.sikemux.core.ToolRow
-import com.nodelike.sikemux.core.TriggerFired
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -114,9 +113,9 @@ internal fun LettersMessageRow(
                                             .padding(horizontal = 14.dp, vertical = 10.dp),
                                 ) {
                                     Text(
-                                        text = if (ans.secret == true) "Kept private" else ans.text,
+                                        text = ans.text,
                                         style = typography.ui(14f),
-                                        color = if (ans.secret == true) palette.tertiary else palette.ink,
+                                        color = palette.ink,
                                     )
                                 }
                             }
@@ -128,13 +127,14 @@ internal fun LettersMessageRow(
                     val trigger = letter.trigger
                     if (trigger != null) {
                         prevWasMessage = false
-                        val foldKey = "${message.id}/letter/${group.at}/fired"
-                        val open = ctx.isFoldOpen(foldKey, false)
                         FiredTriggerRow(
+                            keyPrefix = "${message.id}/letter/${group.at}",
                             trigger = trigger,
+                            tree = letter.tree,
                             atMs = message.sentAt,
-                            open = open,
-                            onToggle = { ctx.setFold(foldKey, !open) },
+                            crew = crew,
+                            ctx = ctx,
+                            mdCallbacks = mdCallbacks,
                         )
                     } else {
                         val separated = prevWasMessage
@@ -182,57 +182,6 @@ internal fun LettersMessageRow(
                 strip = strip.copy(text = letters.joinToString("\n\n") { it.text }),
                 mine = false,
             )
-        }
-    }
-}
-
-@Composable
-private fun FiredTriggerRow(
-    trigger: TriggerFired,
-    atMs: Long?,
-    open: Boolean,
-    onToggle: () -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 22.dp)
-                    .clickable {
-                        Haptics.treeFold(!open)
-                        onToggle()
-                    },
-        ) {
-            BrandMark(
-                vector = PhoneIcons.Chevron,
-                size = 10.dp,
-                tint = palette.inkFaint,
-                modifier = Modifier.rotate(if (open) 90f else 0f),
-            )
-            BrandMark(vector = PhoneIcons.Timer, size = 13.dp, tint = palette.cmd)
-            Text(
-                text = trigger.title,
-                style = typography.ui(12.5f, FontWeight.SemiBold),
-                color = palette.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            atMs?.let { Text(text = ChatWords.clock(it), style = typography.ui(11.5f), color = palette.inkFaint) }
-        }
-        AnimatedVisibility(
-            visible = open,
-            enter = expandVertically(tween(150)) + fadeIn(tween(120)),
-            exit = shrinkVertically(tween(120)) + fadeOut(tween(100)),
-        ) {
-            LetterFrame(modifier = Modifier.padding(top = 4.dp)) {
-                Text(text = trigger.prompt, style = typography.ui(14f), color = palette.ink)
-            }
         }
     }
 }

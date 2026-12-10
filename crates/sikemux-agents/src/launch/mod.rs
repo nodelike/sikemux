@@ -11,6 +11,7 @@ pub mod providers;
 pub mod skills;
 pub mod terminal;
 pub mod tools;
+pub mod wsl;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

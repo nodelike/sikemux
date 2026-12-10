@@ -35,6 +35,7 @@ private fun DevicePlatform.label(): String =
         DevicePlatform.Android -> "Android"
         DevicePlatform.Macos -> "macOS"
         DevicePlatform.Linux -> "Linux"
+        DevicePlatform.Windows -> "Windows"
         DevicePlatform.Web -> "A browser"
         DevicePlatform.Unknown -> "A host"
     }

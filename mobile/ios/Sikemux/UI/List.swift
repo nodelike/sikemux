@@ -41,7 +41,7 @@ struct Rows<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(spacing: 2) { content }
+        VStack(spacing: 0) { content }
     }
 }
 
@@ -56,10 +56,8 @@ struct Row<Mark: View, End: View, After: View>: View {
     var name: String?
     /// The agent it works under, named before its own name when the row does not hang under that agent's row.
     var lead: String?
-    /// The linked host the agent runs on, marked before its name as the Mac's rail marks it and said to VoiceOver.
-    var host: String?
-    /// The host's mark: a laptop or a server.
-    var hostIcon: IconDef = Icons.laptop
+    /// Quiet note when a linked host is out of reach (`"<host> away"`), matching Mac and Notch rows.
+    var hostAway: String?
     /// Quiet words after the title on its line, such as what a chief's chat is on.
     var aside: String?
     var detail: String?
@@ -162,7 +160,7 @@ struct Row<Mark: View, End: View, After: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if inlinePlace != nil || named != nil || lead != nil || host != nil || End.self != EmptyView.self {
+            if inlinePlace != nil || named != nil || lead != nil || hostAway != nil || End.self != EmptyView.self {
                 HStack(spacing: 6) {
                     if let inlinePlace {
                         Text(inlinePlace)
@@ -171,11 +169,12 @@ struct Row<Mark: View, End: View, After: View>: View {
                             .lineLimit(1)
                             .frame(maxWidth: 72, alignment: .trailing)
                     }
-                    if let host {
-                        IconView(icon: hostIcon, size: 11)
-                            .foregroundStyle(palette.host)
-                            .opacity(dim ? 0.55 : 1)
-                            .accessibilityLabel(host)
+                    if let hostAway {
+                        Text(hostAway)
+                            .font(Theme.ui(11.5))
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     if let lead {
                         Text(verbatim: "@\(lead) ›")
@@ -196,23 +195,23 @@ struct Row<Mark: View, End: View, After: View>: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .frame(minHeight: oneLine ? 40 : 48)
+        .padding(.vertical, 5)
+        .frame(minHeight: oneLine ? 36 : 48)
         .contentShape(Rectangle())
     }
 }
 
 extension Row where After == EmptyView {
     init(
-        title: String? = nil, folder: Bool = false, name: String? = nil, lead: String? = nil, host: String? = nil,
-        hostIcon: IconDef = Icons.laptop, aside: String? = nil, detail: String? = nil,
+        title: String? = nil, folder: Bool = false, name: String? = nil, lead: String? = nil, hostAway: String? = nil,
+        aside: String? = nil, detail: String? = nil,
         detailText: Text? = nil, place: String? = nil, inlinePlace: String? = nil, under: String? = nil,
         underText: Text? = nil, dim: Bool = false,
         detailLines: Int = 1, onPress: (() -> Void)? = nil, onLongPress: (() -> Void)? = nil,
         @ViewBuilder mark: () -> Mark, @ViewBuilder end: () -> End
     ) {
         self.init(
-            title: title, folder: folder, name: name, lead: lead, host: host, hostIcon: hostIcon, aside: aside,
+            title: title, folder: folder, name: name, lead: lead, hostAway: hostAway, aside: aside,
             detail: detail, detailText: detailText, place: place, inlinePlace: inlinePlace,
             under: under,
             underText: underText, dim: dim,

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import * as Sentry from "@sentry/node";
 
+import { ApiFailure } from "./http.ts";
 import { version } from "./version.ts";
 
 const TRACES_SAMPLE_RATE = 0.05;
@@ -140,7 +141,13 @@ export function startSentry(env: NodeJS.ProcessEnv) {
     integrations: (defaults) => [
       fingerprintFromLog,
       // It pauses on every exception in a debugger to read variables, which are never sent.
-      ...defaults.filter(({ name }) => name !== "LocalVariablesAsync"),
+      ...defaults.filter(
+        ({ name }) => name !== "LocalVariablesAsync" && name !== "Hono",
+      ),
+      // An ApiFailure is an answer the API chose, such as 503 for a feature this server lacks.
+      Sentry.honoIntegration({
+        shouldHandleError: (error) => !(error instanceof ApiFailure),
+      }),
       // Paths from the API's folder, the same in every release's folder on citadel.
       Sentry.rewriteFramesIntegration({
         root: fileURLToPath(new URL("..", import.meta.url)),

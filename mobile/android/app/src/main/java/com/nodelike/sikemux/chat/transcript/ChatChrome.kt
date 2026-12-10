@@ -4,11 +4,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -45,6 +48,8 @@ internal fun ChatHeaderBar(
     face: AgentFace? = null,
     turn: TurnState? = null,
     faceMotion: Boolean = false,
+    browserTabCount: Int? = null,
+    onOpenBrowser: () -> Unit = {},
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -97,8 +102,39 @@ internal fun ChatHeaderBar(
                 Text(text = handle, style = typography.ui(12f), color = palette.tertiary, maxLines = 1)
             }
         }
+        if (browserTabCount != null) {
+            BrowserHeaderButton(tabCount = browserTabCount, onClick = onOpenBrowser)
+        }
         IconActionButton(onClick = onOpenMenu, contentDescription = "Chat actions", tint = palette.tertiary) {
             BrandMark(vector = PhoneIcons.MoreVertical, size = 16.dp)
+        }
+    }
+}
+
+@Composable
+private fun BrowserHeaderButton(
+    tabCount: Int,
+    onClick: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val label = if (tabCount == 0) "Browser" else "Browser, $tabCount open tabs"
+    IconActionButton(onClick = onClick, contentDescription = label, tint = palette.tertiary) {
+        Box {
+            BrandMark(vector = PhoneIcons.Monitor, size = 16.dp)
+            if (tabCount > 0) {
+                Box(
+                    modifier =
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 3.dp, y = (-2).dp)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(palette.ground)
+                            .padding(1.dp)
+                            .clip(CircleShape)
+                            .background(palette.live),
+                )
+            }
         }
     }
 }

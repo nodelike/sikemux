@@ -24,9 +24,11 @@ pub(crate) use agents::account_dialog;
 pub(super) mod keybindings;
 pub(super) mod outside;
 pub(super) mod settled;
+pub(super) mod team;
 mod theme_file;
 pub(super) mod vault;
 mod week_card;
+pub(crate) mod workspaces;
 
 /// What the pages keep while settings are open: what the core last answered
 /// for them, and the fields being typed in.
@@ -42,7 +44,9 @@ pub struct State {
     pub general: Option<general::Fields>,
     pub keybindings: Option<keybindings::Fields>,
     pub settled: Option<settled::Fields>,
+    pub team: Option<team::Fields>,
     pub vault: Option<vault::Fields>,
+    pub workspaces: workspaces::Fields,
     /// The vault tab a search found before the vault page was first made.
     pub vault_section: Option<&'static str>,
     /// The command a search found, which the shortcuts page opens filtered to.
@@ -102,6 +106,14 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
     let agents: Option<Make> = match &pages.agents {
         None => Some(agents::make),
         Some(fields) if agents::stale(fields, page) => Some(agents::rebuild_choices),
+        Some(_)
+            if page == Page::Agents
+                && bench.agent_setup.found.is_none()
+                && !bench.agent_setup.checking
+                && bench.agent_setup.load_error.is_none() =>
+        {
+            Some(|bench, _, cx| crate::agents::setup::read(bench, cx))
+        }
         Some(_) => None,
     };
     let connectors: Option<Make> = match &pages.connectors {
@@ -113,6 +125,11 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
     let agent_vault: Option<Make> = match &pages.vault {
         None => Some(vault::make),
         Some(fields) if fields.stale => Some(vault::read),
+        Some(_) => None,
+    };
+    let team_page: Option<Make> = match &pages.team {
+        None => Some(team::make),
+        Some(fields) if fields.stale => Some(|bench, _, cx| team::read(bench, cx)),
         Some(_) => None,
     };
     let missing = |made: bool, make: Make| (!made).then_some(make);
@@ -129,6 +146,10 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
             };
             [bp].into()
         }
+        Page::Workspaces => [
+            workspaces::stale(&pages.workspaces, bench).then_some(workspaces::make_names as Make)
+        ]
+        .into(),
         Page::Keyboard => [
             missing(pages.keybindings.is_some(), keybindings::make),
             missing(pages.actions.is_some(), actions::make),
@@ -154,6 +175,7 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
         Page::Usage => [missing(pages.activity.is_some(), activity::make)].into(),
         Page::Skills | Page::Models => [agents].into(),
         Page::Account => [missing(pages.account.seen.is_some(), account::read_seen)].into(),
+        Page::Team => [team_page].into(),
         Page::About => Vec::new(),
     }
     .into_iter()
@@ -183,9 +205,11 @@ pub fn render(
         (_, Some(Sub::Archived)) => settled::render(bench, pages, &lit, this, cx),
         (_, Some(Sub::AddModels)) => agents::render(bench, pages, page, sub, &lit, this, cx),
         (Page::Account, None) => account::render(bench, &lit, this, cx),
+        (Page::Team, None) => team::render(bench, pages, &lit, this, cx),
         (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
         (Page::General, None) => general::render(bench, pages, &lit, this, cx),
         (Page::Browser, None) => browser_profiles::render(bench, pages, &lit, this, cx),
+        (Page::Workspaces, None) => workspaces::render(bench, pages, &lit, this, cx),
         (Page::Keyboard, None) => keybindings::render(bench, pages, &lit, this, cx),
         (Page::Appearance, None) => appearance::render(bench, pages, &lit, this, window, cx),
         (Page::Agents | Page::Skills | Page::Models, None) => {
@@ -212,6 +236,7 @@ pub(super) fn header_action(
 ) -> Option<AnyElement> {
     match (page, sub) {
         (Page::Browser, None) => Some(browser_profiles::header_action(bench, this, cx)),
+        (Page::Workspaces, None) => Some(workspaces::header_action(this)),
         (Page::Models, Some(Sub::AddModels)) => Some(agents::add_models_action(this)),
         _ => None,
     }
@@ -281,6 +306,16 @@ pub fn agent_vault_changed(bench: &Workbench, cx: &mut App) {
         bench,
         cx,
         |pages| pages.vault.as_mut(),
+        |fields, _| fields.stale = true,
+    );
+}
+
+/// Marks Settings -> Team stale when boards, account, memory, or Story Deck calls change.
+pub fn team_changed(bench: &Workbench, cx: &mut App) {
+    change_form(
+        bench,
+        cx,
+        |pages| pages.team.as_mut(),
         |fields, _| fields.stale = true,
     );
 }

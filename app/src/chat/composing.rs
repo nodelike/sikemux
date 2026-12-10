@@ -50,11 +50,7 @@ impl Workbench {
     pub fn composing(&self, owner: &str) -> Option<&Composing> {
         match self.chats.open.get(owner) {
             Some(chat) => chat.composer.as_ref(),
-            None => self
-                .chats
-                .replies
-                .get(owner)
-                .or_else(|| self.rooms.composing(owner)),
+            None => self.chats.replies.get(owner),
         }
     }
 
@@ -62,10 +58,7 @@ impl Workbench {
         if let Some(chat) = self.chats.open.get_mut(owner) {
             return chat.composer.as_mut();
         }
-        if let Some(reply) = self.chats.replies.get_mut(owner) {
-            return Some(reply);
-        }
-        self.rooms.composing_mut(owner)
+        self.chats.replies.get_mut(owner)
     }
 
     /// Empties `owner`'s composer once what it held has gone, and keeps it so.
@@ -87,7 +80,6 @@ impl Workbench {
         (self.chats.open.iter())
             .filter_map(|(agent, chat)| Some((agent.as_str(), chat.composer.as_ref()?)))
             .chain((self.chats.replies.iter()).map(|(owner, reply)| (owner.as_str(), reply)))
-            .chain(self.rooms.composers())
     }
 }
 
@@ -99,13 +91,11 @@ pub(super) enum Waiting {
     Permission(Box<PermissionAsk>),
 }
 
-/// The draft, the field a secret answer is typed into, and what the draft last said while empty.
+/// The draft and what it last said while empty.
 pub struct Composing {
     pub draft: Entity<TextareaState>,
     /// Where the composer is drawn, apart from the chat around it.
     pub view: Entity<ComposerView>,
-    pub secret: Entity<TextareaState>,
-    pub secret_focused: bool,
     pub hint: SharedString,
     /// What the agent predicts the person sends next, while the empty draft offers it.
     pub suggested: Option<SharedString>,
@@ -144,7 +134,7 @@ pub struct Composing {
     pub arrived: Option<(Sent, super::draft::Kept, u64)>,
     pub saving: super::draft::Saving,
     pub _keeping: Task<()>,
-    pub _heard: [Subscription; 2],
+    pub _heard: [Subscription; 1],
 }
 
 /// Where the message being sent stands.
@@ -353,19 +343,13 @@ pub struct ComposerView {
 }
 
 impl gpui::Render for ComposerView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (owner, agent) = (self.owner.clone(), self.agent.clone());
         self.bench
             .update(cx, |bench, cx| match agent {
                 Some(agent) => {
                     let chat = bench.chats.open.get(&agent.id)?;
                     mounted_composer(bench, &agent, chat, cx)
-                }
-                None if sikemux_view::chat::is_room_composer(&owner) => {
-                    if let Some(composing) = bench.rooms.composing_mut(&owner) {
-                        composing.take_arrived(window, cx);
-                    }
-                    crate::rooms::composer(bench, &owner, cx)
                 }
                 None => crate::calls::reply::composer(bench, &owner, cx),
             })
@@ -491,7 +475,11 @@ pub fn drafting(
         .as_ref()
         .filter(|menu| menu.answers(composing.draft.read(cx)));
     let dock = shown.and_then(|menu| {
-        let repo = (bench.project())
+        let project = bench
+            .agent_by_id(owner)
+            .and_then(|agent| bench.project_by_id(&agent.place, &agent.project))
+            .or_else(|| bench.project());
+        let repo = project
             .and_then(|project| project.code_host.as_ref())
             .map(|host| host.repo.clone());
         mention::dock(bench, owner, menu, repo.as_deref(), cx)
@@ -681,7 +669,7 @@ pub(super) fn composer(
         )
         .suggestion(composing.suggested.clone());
     let (mut composer, tray_open) = with_stash(bench, &agent.id, composer, cx);
-    let saved = bench.shown().and_then(|view| {
+    let saved = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
             .agents
             .iter()
@@ -986,6 +974,10 @@ pub(super) fn strip(
         }),
         worktree,
         pull: crate::worktrees::head::pull_badge(bench, &agent.id, cx),
+        asked_by: {
+            let asks = head.map_or(&[][..], |head| head.asked_by.as_slice());
+            super::asked_by::item(bench, agent, asks, cx)
+        },
         listening: {
             let own = head.map_or(&[][..], |head| head.triggers.as_slice());
             let local_project = project
@@ -1094,10 +1086,7 @@ impl Chat {
         to: Option<(&str, bool)>,
     ) -> String {
         let open: Vec<&Question> = questions.filter(|question| question.asks(agent)).collect();
-        if let Some(current) = self
-            .current(&open)
-            .filter(|question| !question.secret && !self.is_folded(&open))
-        {
+        if let Some(current) = self.current(&open).filter(|_| !self.is_folded(&open)) {
             let ix = open
                 .iter()
                 .position(|question| question.id == current.id)
@@ -1175,9 +1164,7 @@ impl Chat {
             composing.tracked_context.clear();
         }
         self.recalled = None;
-        let answering = self
-            .current(open)
-            .filter(|question| !question.secret && !self.is_folded(open));
+        let answering = self.current(open).filter(|_| !self.is_folded(open));
         if let Some(id) = answering.map(|question| question.id.clone()) {
             let shown = match text.is_empty() {
                 true => paths.join(", "),
@@ -1290,12 +1277,6 @@ impl Workbench {
                 .auto_grow(lines, 12)
                 .submit_on_enter(true)
         });
-        let secret = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 6)
-                .submit_on_enter(true)
-                .placeholder(t!("Type or paste the answer"))
-        });
         let sending = {
             let owner = owner.to_owned();
             let was_empty = Cell::new(true);
@@ -1320,7 +1301,7 @@ impl Workbench {
                             if bench
                                 .feeds
                                 .questions_outside_calls()
-                                .any(|question| question.asks(&owner) && !question.secret)
+                                .any(|question| question.asks(&owner))
                             {
                                 bench.parts.redraw(&bench.parts.stage, cx);
                             }
@@ -1330,26 +1311,6 @@ impl Workbench {
                         }
                         bench.offer(&owner, cx);
                         bench.typed_draft(&owner, cx);
-                    }
-                    _ => {}
-                },
-            )
-        };
-        let keeping = {
-            let owner = owner.to_owned();
-            cx.subscribe_in(
-                &secret,
-                window,
-                move |bench, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => {
-                        bench.keep_secret(&owner, window, cx);
-                    }
-                    InputEvent::Change => bench.parts.redraw(&bench.parts.stage, cx),
-                    InputEvent::Focus | InputEvent::Blur => {
-                        if let Some(composing) = bench.composing_mut(&owner) {
-                            composing.secret_focused = matches!(event, InputEvent::Focus);
-                        }
-                        bench.parts.redraw(&bench.parts.stage, cx);
                     }
                     _ => {}
                 },
@@ -1373,8 +1334,6 @@ impl Workbench {
         Composing {
             draft,
             view,
-            secret,
-            secret_focused: false,
             mic,
             hint: SharedString::default(),
             suggested: None,
@@ -1395,7 +1354,7 @@ impl Workbench {
             arrived: None,
             saving: Default::default(),
             _keeping: Task::ready(()),
-            _heard: [sending, keeping],
+            _heard: [sending],
         }
     }
 
@@ -1623,7 +1582,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match About::of(agent) {
-            Some(About::Call(call)) => return self.reply(call, cx),
+            Some(About::Call(call)) => return self.reply(call, window, cx),
             Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
             None => {}
         }
@@ -1632,9 +1591,6 @@ impl Workbench {
             .update(cx, |voice, cx| voice.send_after_words(agent, primary, cx));
         if waits {
             return;
-        }
-        if sikemux_view::chat::is_room_composer(agent) {
-            return self.post_room_composer(agent, window, cx);
         }
         let preparing = self
             .chats
@@ -1722,33 +1678,6 @@ impl Workbench {
         draft.update(cx, |draft, cx| draft.set_value("", window, cx));
         self.keep_draft(agent, cx);
         self.redraw_composer(agent, cx);
-        self.parts.redraw(&self.parts.stage, cx);
-    }
-
-    pub fn keep_secret(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self
-            .chats
-            .open
-            .get(agent)
-            .and_then(|chat| Some(chat.composer.as_ref()?.secret.clone()))
-        else {
-            return;
-        };
-        let text = field.read(cx).value().to_string();
-        let sending = self
-            .chats
-            .open
-            .get(agent)
-            .is_some_and(Chat::sending_answers);
-        if text.is_empty() || sending {
-            return;
-        }
-        self.answer(
-            agent,
-            |chat, open| chat.keep_secret(text, open).map(Into::into),
-            cx,
-        );
-        field.update(cx, |field, cx| field.set_value("", window, cx));
         self.parts.redraw(&self.parts.stage, cx);
     }
 

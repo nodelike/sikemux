@@ -74,6 +74,13 @@ pub enum TurnEnd {
         failure: Failure,
         response: Option<Value>,
     },
+    /// The vendor session rejected the prompt before running any tools (e.g. a poisoned
+    /// Antigravity trajectory returning pre-generation 400 INVALID_ARGUMENT). The chat loop
+    /// starts a fresh session once carrying text-only history and retries, or surfaces `failure`.
+    PoisonedSession {
+        failure: Failure,
+        response: Option<Value>,
+    },
     /// The agent turned the prompt down with this error.
     Refused(String),
     /// The agent can take no more turns in this session, for this reason, and
@@ -357,6 +364,9 @@ pub trait Told: Send + Sync {
 
     /// The session called the model with `context` tokens.
     fn called(&self, context: u64);
+
+    /// The session reported its active model context window in tokens.
+    fn context_window(&self, _window: u64) {}
 
     /// The session was compacted down to `context` tokens.
     fn compacted(&self, context: u64);

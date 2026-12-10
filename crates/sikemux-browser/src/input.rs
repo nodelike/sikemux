@@ -17,6 +17,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{msg_send, sel, MainThreadMarker, Message};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSView, NSWindow};
+use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSProcessInfo, NSString};
 use objc2_web_kit::WKWebView;
 
@@ -131,6 +132,48 @@ pub fn mouse(
         Mouse::Drag => webview.mouseDragged(&event),
         Mouse::Up => webview.mouseUp(&event),
     }
+    Ok(())
+}
+
+extern "C-unwind" {
+    fn CGEventSetWindowLocation(event: &CGEvent, at: NSPoint);
+}
+
+pub fn scroll(
+    webview: &WKWebView,
+    x: f64,
+    y: f64,
+    delta_x: f64,
+    delta_y: f64,
+) -> Result<(), String> {
+    let webview = webview.retain();
+    let window = webview.window().ok_or("the tab is not in a window")?;
+    note(|last| last.agent_pointer = Some(Instant::now()));
+    // SAFETY: main thread (where `Tab` runs every call), and `webview` is retained.
+    let zoom = unsafe { webview.pageZoom() }.max(0.01);
+    let height = webview.bounds().size.height;
+    let local = if webview.isFlipped() {
+        NSPoint::new(x * zoom, y * zoom)
+    } else {
+        NSPoint::new(x * zoom, height - y * zoom)
+    };
+    let location = webview.convertPoint_toView(local, None);
+    let wheel_y = (-delta_y).round().clamp(-32_000.0, 32_000.0) as i32;
+    let wheel_x = (-delta_x).round().clamp(-32_000.0, 32_000.0) as i32;
+    let cg_event =
+        CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, wheel_y, wheel_x, 0)
+            .ok_or("Core Graphics refused the scroll event")?;
+    CGEvent::set_integer_value_field(Some(&cg_event), CGEventField(88), 1);
+    CGEvent::set_integer_value_field(
+        Some(&cg_event),
+        CGEventField(51),
+        window.windowNumber() as i64,
+    );
+    let top_down = NSPoint::new(location.x, window.frame().size.height - location.y);
+    // SAFETY: Core Graphics setter taking a live CGEvent and top-down window point.
+    unsafe { CGEventSetWindowLocation(&cg_event, top_down) };
+    let ns_event = NSEvent::eventWithCGEvent(&cg_event).ok_or("AppKit refused the scroll event")?;
+    webview.scrollWheel(&ns_event);
     Ok(())
 }
 
@@ -483,15 +526,6 @@ pub fn note_person(event: &NSEvent) {
                 crate::person::touched(&tab_id);
             }
             PERSON_CLICKED.with(|slot| *slot.borrow_mut() = clicked.as_deref().map(Weak::from));
-        }
-        NSEventType::ScrollWheel => {
-            note(|last| last.person_pointer = Some(now));
-            if let Some(tab_id) = clicked_view(event)
-                .as_deref()
-                .and_then(crate::macos::tab_id_holding)
-            {
-                crate::person::interacted(&tab_id);
-            }
         }
         _ => note(|last| last.person_pointer = Some(now)),
     }

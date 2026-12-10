@@ -177,6 +177,100 @@ pub fn confine_to_project(project: &str, path: &str) -> std::io::Result<Option<P
     Ok(target.starts_with(&root).then_some(target))
 }
 
+/// An output file path the agent gave, which may not exist yet and must resolve inside its project
+/// or the system temp folder.
+pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+    {
+        return Err("screenshot path must name a file inside the project or temp folder".into());
+    }
+    let project_root =
+        real_path(project).map_err(|error| format!("project path is unavailable: {error}"))?;
+    let expanded = crate::paths::expand_home(trimmed);
+    if expanded
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("screenshot path must be inside the project or temp folder".into());
+    }
+    let (candidate, allowed_roots) = if expanded.is_absolute() {
+        let mut roots = vec![project_root];
+        if let Ok(temp_root) = real_path(std::env::temp_dir()) {
+            if !roots.contains(&temp_root) {
+                roots.push(temp_root);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(tmp_root) = real_path("/tmp") {
+            if !roots.contains(&tmp_root) {
+                roots.push(tmp_root);
+            }
+        }
+        (expanded, roots)
+    } else {
+        let candidate = project_root.join(&expanded);
+        (candidate, vec![project_root])
+    };
+    let in_allowed_root = |path: &Path| {
+        allowed_roots.iter().all(|root| path != root)
+            && allowed_roots.iter().any(|root| path.starts_with(root))
+    };
+    let in_or_eq_allowed_root =
+        |path: &Path| allowed_roots.iter().any(|root| path.starts_with(root));
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.is_dir() {
+            return Err(format!("{} is a directory", candidate.display()));
+        }
+        let real =
+            real_path(&candidate).map_err(|error| format!("invalid screenshot path: {error}"))?;
+        if real.is_dir() {
+            return Err(format!("{} is a directory", candidate.display()));
+        }
+        if !in_allowed_root(&real) {
+            return Err("screenshot path must be inside the project or temp folder".into());
+        }
+        return Ok(real);
+    }
+    let Some(existing) = candidate
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| fs::symlink_metadata(ancestor).is_ok())
+    else {
+        return Err("screenshot path must be inside the project or temp folder".into());
+    };
+    let real_existing =
+        real_path(existing).map_err(|error| format!("invalid screenshot path: {error}"))?;
+    if !in_or_eq_allowed_root(&real_existing) {
+        return Err("screenshot path must be inside the project or temp folder".into());
+    }
+    let tail = candidate
+        .strip_prefix(existing)
+        .map_err(|_| "screenshot path must be inside the project or temp folder".to_owned())?;
+    let mut target = real_existing;
+    let mut saw_normal = false;
+    for component in tail.components() {
+        match component {
+            Component::Normal(part) => {
+                target.push(part);
+                saw_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("screenshot path must be inside the project or temp folder".into());
+            }
+        }
+    }
+    if !saw_normal || !in_allowed_root(&target) {
+        return Err("screenshot path must name a file inside the project or temp folder".into());
+    }
+    Ok(target)
+}
+
 fn staging_path(parent: &Path, path: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path

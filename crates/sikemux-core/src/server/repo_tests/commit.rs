@@ -395,3 +395,725 @@ async fn a_push_asked_for_during_another_agents_sends_its_own_commits_after() {
         wait_for("the second agent's commit goes", Box::new(sent));
     });
 }
+
+/// @Akaza edited StoryDeckHero.kt with both Edit/Write and a Bash/python command in an isolated
+/// own worktree; git_commit left the Bash hunk behind as "no agent", forcing a second commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolated_own_worktree_commits_unattributed_bash_hunks_without_paths() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let hero = tree.join("StoryDeckHero.kt");
+    let base = "fun top() = 1\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, base).unwrap();
+    std::fs::write(tree.join("old.txt"), "remove me\n").unwrap();
+    git_in(&tree, &["add", "StoryDeckHero.kt", "old.txt"]);
+    git_in(&tree, &["commit", "-qm", "seed hero"]);
+
+    let after_edit = "fun top() = 10\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, after_edit).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &tree, "agent", &hero, base, after_edit);
+
+    let after_bash = "fun top() = 10\n\n\nfun bottom() = 20\n";
+    std::fs::write(&hero, after_bash).unwrap();
+    std::fs::write(tree.join("Generated.kt"), "val generated = true\n").unwrap();
+    std::fs::remove_file(tree.join("old.txt")).unwrap();
+
+    let committed = repos
+        .git_commit(serde_json::json!({ "message": "fix story deck hero" }))
+        .await
+        .unwrap();
+    assert_eq!(committed["left"].as_array().unwrap().len(), 0);
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_in(&tree, &["show", "HEAD:StoryDeckHero.kt"]),
+        after_bash.trim_end()
+    );
+    assert_eq!(
+        git_in(&tree, &["show", "HEAD:Generated.kt"]),
+        "val generated = true"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_checkout_still_leaves_unattributed_hunks_and_protects_other_agents() {
+    let repos = TwoRepos::new().await;
+    let web = repos.folder.join("web");
+    let hero = web.join("StoryDeckHero.kt");
+    let base = "fun a() = 1\n\n\nfun b() = 2\n\n\nfun c() = 3\n";
+    std::fs::write(&hero, base).unwrap();
+    git_in(&web, &["add", "StoryDeckHero.kt"]);
+    git_in(&web, &["commit", "-qm", "seed shared hero"]);
+
+    let project = repos.core.workspaces().view().projects[0].id.clone();
+    let lead_in_web = serde_json::json!({
+        "id": "lead-web", "title": "claude", "provider": "claude",
+        "project": project, "cwd": web, "permissionMode": "bypass",
+    });
+    repos
+        .core
+        .workspaces()
+        .put_agent_draft(serde_json::from_value(lead_in_web).unwrap())
+        .unwrap();
+    let open = HashSet::from(["lead-web".to_owned(), "stray".to_owned()]);
+    for id in ["lead-web", "stray"] {
+        repos.core.names().give(
+            Starting {
+                agent_id: id,
+                project: repos.folder.to_string_lossy().into_owned(),
+                provider: None,
+                resume_id: None,
+            },
+            open.clone(),
+        );
+    }
+
+    let step1 = "fun a() = 10\n\n\nfun b() = 2\n\n\nfun c() = 3\n";
+    std::fs::write(&hero, step1).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &web, "lead-web", &hero, base, step1);
+
+    let step2 = "fun a() = 10\n\n\nfun b() = 2\n\n\nfun c() = 30\n";
+    std::fs::write(&hero, step2).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &web, "stray", &hero, step1, step2);
+
+    let step3 = "fun a() = 10\n\n\nfun b() = 20\n\n\nfun c() = 30\n";
+    std::fs::write(&hero, step3).unwrap();
+
+    let committed = repos
+        .git_commit_by(
+            "lead-web",
+            serde_json::json!({ "message": "lead hunk only" }),
+        )
+        .await
+        .unwrap();
+    let head = git_in(&web, &["show", "HEAD:StoryDeckHero.kt"]);
+    assert!(head.contains("fun a() = 10"), "{head}");
+    assert!(head.contains("fun b() = 2\n"), "{head}");
+    assert!(head.contains("fun c() = 3"), "{head}");
+    assert!(!head.contains("fun b() = 20"), "{head}");
+    assert!(!head.contains("fun c() = 30"), "{head}");
+    let left = committed["left"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["path"], "StoryDeckHero.kt");
+}
+
+/// stray changes main.go, which is committed when `committed`, then a change no tool reported
+/// loses the record's place in the file before lead-web replaces two old lines beside it. What
+/// lead-web's commit of main.go answered, and main.go as committed.
+async fn lead_commits_beside_a_lost_place(committed: bool) -> (Result<Value, String>, String) {
+    let repos = TwoRepos::new().await;
+    let web = repos.folder.join("web");
+    let main = web.join("main.go");
+    let base = "a\nb\nold1\nold2\nc\n";
+    std::fs::write(&main, base).unwrap();
+    git_in(&web, &["add", "main.go"]);
+    git_in(&web, &["commit", "-qm", "seed main"]);
+
+    let project = repos.core.workspaces().view().projects[0].id.clone();
+    for id in ["lead-web", "stray"] {
+        let in_web = serde_json::json!({
+            "id": id, "title": "claude", "provider": "claude",
+            "project": project, "cwd": web, "permissionMode": "bypass",
+        });
+        repos
+            .core
+            .workspaces()
+            .put_agent_draft(serde_json::from_value(in_web).unwrap())
+            .unwrap();
+    }
+    let open = HashSet::from(["lead-web".to_owned(), "stray".to_owned()]);
+    for id in ["lead-web", "stray"] {
+        repos.core.names().give(
+            Starting {
+                agent_id: id,
+                project: repos.folder.to_string_lossy().into_owned(),
+                provider: None,
+                resume_id: None,
+            },
+            open.clone(),
+        );
+    }
+
+    let stray_done = "A\nb\nold1\nold2\nc\n";
+    std::fs::write(&main, stray_done).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &web, "stray", &main, base, stray_done);
+    if committed {
+        let later = format!("{} +0000", sikemux_process::clock::epoch_ms() / 1000 + 60);
+        let made = sikemux_process::user_environment::command("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["commit", "-qam", "stray's change"])
+            .env("GIT_COMMITTER_DATE", later)
+            .current_dir(&web)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    let unrecorded = "A\nb\nnote\nold1\nold2\nc\n";
+    std::fs::write(&main, unrecorded).unwrap();
+    let lead_done = "A\nb\nnote\nnew\nc\n";
+    std::fs::write(&main, lead_done).unwrap();
+    repos.core.edits().record_formatted(
+        &repos.core,
+        &web,
+        "lead-web",
+        &main,
+        unrecorded,
+        lead_done,
+    );
+
+    let answer = repos
+        .git_commit_by(
+            "lead-web",
+            serde_json::json!({ "message": "lead's hunk", "paths": ["main.go"] }),
+        )
+        .await;
+    (answer, git_in(&web, &["show", "HEAD:main.go"]))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_whose_lines_were_committed_does_not_hold_back_a_hunk_it_never_touched() {
+    let (answer, head) = lead_commits_beside_a_lost_place(true).await;
+    answer.unwrap();
+    assert_eq!(head, "A\nb\nnote\nnew\nc");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_whose_lines_are_uncommitted_still_holds_back_a_hunk_it_may_be_in() {
+    let (answer, head) = lead_commits_beside_a_lost_place(false).await;
+    assert!(
+        answer.as_ref().is_err_and(|why| why.contains("(stray)")),
+        "{answer:?}"
+    );
+    assert_eq!(head, "a\nb\nold1\nold2\nc");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_worktree_shared_with_a_helper_does_not_auto_take_unattributed_hunks() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let project = repos.core.workspaces().view().projects[0].id.clone();
+    let helper = serde_json::json!({
+        "id": "second", "title": "claude", "provider": "claude",
+        "project": project, "cwd": tree, "permissionMode": "bypass",
+    });
+    repos
+        .core
+        .workspaces()
+        .put_agent_draft(serde_json::from_value(helper).unwrap())
+        .unwrap();
+
+    let hero = tree.join("StoryDeckHero.kt");
+    let base = "fun top() = 1\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, base).unwrap();
+    git_in(&tree, &["add", "StoryDeckHero.kt"]);
+    git_in(&tree, &["commit", "-qm", "seed hero"]);
+
+    let after_edit = "fun top() = 10\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, after_edit).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &tree, "agent", &hero, base, after_edit);
+
+    let after_unowned = "fun top() = 10\n\n\nfun bottom() = 20\n";
+    std::fs::write(&hero, after_unowned).unwrap();
+
+    let committed = repos
+        .git_commit(serde_json::json!({ "message": "agent hunk only" }))
+        .await
+        .unwrap();
+    let head = git_in(&tree, &["show", "HEAD:StoryDeckHero.kt"]);
+    assert!(head.contains("fun top() = 10"), "{head}");
+    assert!(head.contains("fun bottom() = 2"), "{head}");
+    assert!(!head.contains("fun bottom() = 20"), "{head}");
+    let left = committed["left"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["by"], serde_json::json!(["no agent"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_shared_checkout_flushes_the_callers_bash_edit_before_grace() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let repo = sikemux_process::files::real_path(home.path()).unwrap();
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    git_in(&repo, &["config", "user.name", "t"]);
+    git_in(&repo, &["config", "user.email", "t@t"]);
+    let hero = repo.join("StoryDeckHero.kt");
+    let other = repo.join("UntouchedByBash.kt");
+    let base = "fun top() = 1\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, base).unwrap();
+    std::fs::write(&other, "val x = 1\n").unwrap();
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed"]);
+
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = crate::server::workspace::add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let writer = serde_json::json!({
+        "id": "writer", "title": "claude", "provider": "claude",
+        "project": project.id, "cwd": repo, "permissionMode": "bypass",
+    });
+    core.workspaces()
+        .put_agent_draft(serde_json::from_value(writer).unwrap())
+        .unwrap();
+    core.names().give(
+        Starting {
+            agent_id: "writer",
+            project: repo.to_string_lossy().into_owned(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        HashSet::from(["writer".to_owned()]),
+    );
+
+    std::fs::write(&other, "val x = 999\n").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    core.edits().working("writer");
+    core.edits().flush_for(&repo, "writer", Vec::new());
+
+    let after_edit = "fun top() = 10\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, after_edit).unwrap();
+    core.edits()
+        .record_formatted(&core, &repo, "writer", &hero, base, after_edit);
+
+    let start = serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "bash-1",
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": "python3 -c 'edit StoryDeckHero.kt'" }
+    });
+    core.collisions().saw("writer", &repo, &start);
+    core.edits().command_began("writer");
+    let after_bash = "fun top() = 10\n\n\nfun bottom() = 20\n";
+    std::fs::write(&hero, after_bash).unwrap();
+    let end = serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "bash-1",
+        "kind": "execute",
+        "status": "completed",
+        "rawInput": { "command": "python3 -c 'edit StoryDeckHero.kt'" }
+    });
+    core.collisions().saw("writer", &repo, &end);
+
+    let request = HarnessRequest {
+        id: "1".into(),
+        project: repo.to_string_lossy().into_owned(),
+        agent_id: Some("writer".into()),
+        method: "git.commit".into(),
+        params: serde_json::json!({ "message": "commit edit and bash hunk together" }),
+    };
+    let committed = call(&core, &request).await.unwrap();
+    assert_eq!(
+        git_in(&repo, &["show", "HEAD:StoryDeckHero.kt"]),
+        after_bash.trim_end()
+    );
+    assert_eq!(
+        git_in(&repo, &["show", "HEAD:UntouchedByBash.kt"]),
+        "val x = 1"
+    );
+    let left = committed["left"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["path"], "UntouchedByBash.kt");
+}
+
+/// @Ashiro worked in child-repo worktree `marketingiq-web.worktrees/story-in-input` under a
+/// non-git polyrepo parent while its session cwd briefly moved to non-git
+/// `notes/ads-studio/story-in-input`: `git_commit` with `paths` fell back to snapshotting the
+/// large non-git folder ("folder exceeds 512 MB") instead of resolving the git worktree.
+#[tokio::test(flavor = "multi_thread")]
+async fn child_worktree_with_moved_non_git_cwd_commits_paths_without_snapshotting_large_folder() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let ads_rel =
+        "app/(app-v2)/v2/w/[workspaceSlug]/studio/ads/_components/input/AdsMessageSection.tsx";
+    let test_rel = "__tests__/ads-edit-in-chat.test.tsx";
+    for root in [repos.folder.join("web"), tree.clone()] {
+        let ads = root.join(ads_rel);
+        std::fs::create_dir_all(ads.parent().unwrap()).unwrap();
+        std::fs::write(&ads, "export const Ads = () => 1;\n").unwrap();
+        git_in(&root, &["add", ads_rel]);
+        git_in(&root, &["commit", "-qm", "seed ads"]);
+    }
+
+    let notes = repos.folder.join("notes/ads-studio/story-in-input");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::File::create(notes.join("render.mov"))
+        .unwrap()
+        .set_len(512 * 1024 * 1024 + 1)
+        .unwrap();
+    repos
+        .core
+        .workspaces()
+        .edit_agent("agent", |agent| agent.cwd = notes.clone())
+        .unwrap();
+
+    let ads = tree.join(ads_rel);
+    let test_file = tree.join(test_rel);
+    std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+    std::fs::write(&ads, "export const Ads = () => 2;\n").unwrap();
+    std::fs::write(&test_file, "test('ads', () => {});\n").unwrap();
+
+    let request = HarnessRequest {
+        id: "1".into(),
+        project: notes.to_string_lossy().into_owned(),
+        agent_id: Some("agent".into()),
+        method: "git.commit".into(),
+        params: serde_json::json!({
+            "message": "edit ads in chat",
+            "paths": [test_rel, ads_rel],
+        }),
+    };
+    let committed = call(&repos.core, &request).await.unwrap();
+    assert!(committed.get("commit").is_some(), "{committed}");
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{ads_rel}")]),
+        "export const Ads = () => 2;"
+    );
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{test_rel}")]),
+        "test('ads', () => {});"
+    );
+
+    let missing = repos
+        .git_commit(serde_json::json!({
+            "message": "missing",
+            "paths": ["does-not-exist.tsx"],
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        !missing.contains("512 MB") && !missing.contains("snapshot"),
+        "{missing}"
+    );
+}
+
+/// @Ashiro edited files via Bash/python in an isolated child-repo worktree after its cwd visited a
+/// non-git folder: `git_commit` without `paths` must resolve the worktree and attribute those
+/// changes to the agent rather than reporting "no agent".
+#[tokio::test(flavor = "multi_thread")]
+async fn child_worktree_with_moved_non_git_cwd_attributes_bash_edits_without_paths() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let ads_rel =
+        "app/(app-v2)/v2/w/[workspaceSlug]/studio/ads/_components/input/AdsMessageSection.tsx";
+    let test_rel = "__tests__/ads-edit-in-chat.test.tsx";
+    let ads = tree.join(ads_rel);
+    std::fs::create_dir_all(ads.parent().unwrap()).unwrap();
+    std::fs::write(&ads, "export const Ads = () => 1;\n").unwrap();
+    git_in(&tree, &["add", ads_rel]);
+    git_in(&tree, &["commit", "-qm", "seed ads"]);
+
+    let notes = repos.folder.join("notes/ads-studio/story-in-input");
+    std::fs::create_dir_all(&notes).unwrap();
+    repos
+        .core
+        .workspaces()
+        .edit_agent("agent", |agent| agent.cwd = notes.clone())
+        .unwrap();
+
+    repos.core.edits().working("agent");
+    assert_eq!(
+        repos.core.edits().checkout_of(&repos.core, "agent"),
+        Some(tree.clone())
+    );
+
+    let test_file = tree.join(test_rel);
+    std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+    std::fs::write(&ads, "export const Ads = () => 2;\n").unwrap();
+    std::fs::write(&test_file, "test('ads', () => {});\n").unwrap();
+
+    let committed = repos
+        .git_commit(serde_json::json!({ "message": "commit bash edits in worktree" }))
+        .await
+        .unwrap();
+    assert_eq!(committed["left"].as_array().unwrap().len(), 0);
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{ads_rel}")]),
+        "export const Ads = () => 2;"
+    );
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{test_rel}")]),
+        "test('ads', () => {});"
+    );
+}
+
+/// Even when an agent in a non-git polyrepo has no recorded `worktree` and its cwd moved into a
+/// large non-git subfolder, `git_commit` with `paths` resolves the dirty child-repo worktree
+/// without snapshotting, and `git_commit` without `paths` flushes and attributes its own Bash
+/// edits in that worktree while still leaving unrelated unattributed files untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn polyrepo_agent_without_worktree_record_commits_and_attributes_child_worktree_bash_edits() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let ads_rel =
+        "app/(app-v2)/v2/w/[workspaceSlug]/studio/ads/_components/input/AdsMessageSection.tsx";
+    let test_rel = "__tests__/ads-edit-in-chat.test.tsx";
+    let untouched_rel = "Untouched.tsx";
+    for root in [repos.folder.join("web"), tree.clone()] {
+        let ads = root.join(ads_rel);
+        std::fs::create_dir_all(ads.parent().unwrap()).unwrap();
+        std::fs::write(&ads, "export const Ads = () => 1;\n").unwrap();
+        std::fs::write(root.join(untouched_rel), "export const X = 1;\n").unwrap();
+        git_in(&root, &["add", ads_rel, untouched_rel]);
+        git_in(&root, &["commit", "-qm", "seed ads"]);
+    }
+
+    let notes = repos.folder.join("notes/ads-studio/story-in-input");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::File::create(notes.join("render.mov"))
+        .unwrap()
+        .set_len(512 * 1024 * 1024 + 1)
+        .unwrap();
+    repos
+        .core
+        .workspaces()
+        .edit_agent("lead", |agent| agent.cwd = notes.clone())
+        .unwrap();
+
+    let ads = tree.join(ads_rel);
+    let test_file = tree.join(test_rel);
+    std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+    std::fs::write(&ads, "export const Ads = () => 2;\n").unwrap();
+    std::fs::write(&test_file, "test('ads', () => {});\n").unwrap();
+
+    let with_paths = repos
+        .git_commit_by(
+            "lead",
+            serde_json::json!({
+                "message": "commit worktree paths from polyrepo subfolder",
+                "paths": [test_rel, ads_rel],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(with_paths.get("commit").is_some(), "{with_paths}");
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+
+    std::fs::write(tree.join(untouched_rel), "export const X = 999;\n").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+
+    let after_edit = "export const Ads = () => 3;\n";
+    std::fs::write(&ads, after_edit).unwrap();
+    repos.core.edits().record_formatted(
+        &repos.core,
+        &tree,
+        "lead",
+        &ads,
+        "export const Ads = () => 2;\n",
+        after_edit,
+    );
+
+    let start = serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "bash-poly-1",
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": "python3 -c 'edit ads-edit-in-chat.test.tsx'" }
+    });
+    repos.core.collisions().saw("lead", &notes, &start);
+    std::fs::write(&test_file, "test('ads v2', () => {});\n").unwrap();
+    let end = serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "bash-poly-1",
+        "kind": "execute",
+        "status": "completed",
+        "rawInput": { "command": "python3 -c 'edit ads-edit-in-chat.test.tsx'" }
+    });
+    repos.core.collisions().saw("lead", &notes, &end);
+
+    let without_paths = repos
+        .git_commit_by(
+            "lead",
+            serde_json::json!({ "message": "commit edit and bash file in child worktree" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{ads_rel}")]),
+        "export const Ads = () => 3;"
+    );
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{test_rel}")]),
+        "test('ads v2', () => {});"
+    );
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{untouched_rel}")]),
+        "export const X = 1;"
+    );
+    let left = without_paths["left"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["path"], untouched_rel);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trailers_stay_out_of_external_repos_respect_opt_out_and_preserve_dco_order() {
+    use crate::server::chat::Origin;
+    use crate::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+    let repos = TwoRepos::new().await;
+    let wt = repos.folder.join("web.worktrees/feat-web");
+    let _chat = repos
+        .core
+        .chats()
+        .insert(
+            &repos.core,
+            ChatLaunch {
+                agent_id: "agent".into(),
+                provider: "claude".into(),
+                cwd: wt.clone(),
+                program: "/bin/false".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                mcp_servers: Vec::new(),
+                resume_id: None,
+                permission_mode: PermissionMode::Bypass,
+                model: None,
+                model_provider: None,
+                effort: None,
+                account: None,
+                fallbacks: Vec::new(),
+            },
+            Origin::default(),
+            None,
+        )
+        .unwrap();
+    let external_dir = tempfile::tempdir().unwrap();
+    let external = sikemux_process::files::real_path(external_dir.path()).unwrap();
+    git_in(&external, &["init", "-q", "-b", "main"]);
+    git_in(&external, &["config", "user.name", "Test"]);
+    git_in(&external, &["config", "user.email", "test@example.com"]);
+    std::fs::write(external.join("README.md"), "upstream\n").unwrap();
+    git_in(&external, &["add", "README.md"]);
+    git_in(&external, &["commit", "-qm", "initial"]);
+
+    // 1. External repo outside project root: neither hook RPC nor git_commit injects trailers.
+    let wt_file = wt.join("dco.txt");
+    std::fs::write(&wt_file, "change\n").unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &wt, "agent", &wt_file, "", "change\n");
+
+    let ext_file = external.join("fix.txt");
+    std::fs::write(&ext_file, "patch\n").unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &external, "agent", &ext_file, "", "patch\n");
+    git_in(&external, &["add", "fix.txt"]);
+    let footer_req = HarnessRequest {
+        id: "1".into(),
+        project: external.to_string_lossy().into_owned(),
+        agent_id: Some("agent".into()),
+        method: "git.footer".into(),
+        params: serde_json::json!({}),
+    };
+    let ext_answer = crate::server::edits::footer::call(&repos.core, &footer_req, None)
+        .await
+        .unwrap();
+    assert_eq!(ext_answer["footer"], serde_json::json!([]));
+    assert!(ext_answer["note"].is_null());
+
+    let ext_committed = repos
+        .git_commit(serde_json::json!({
+            "message": "Upstream fix\n\nSigned-off-by: Test <test@example.com>",
+            "paths": [ext_file.to_string_lossy()],
+        }))
+        .await
+        .unwrap();
+    let ext_sha = ext_committed["commit"].as_str().unwrap();
+    let ext_msg = git_in(&external, &["log", "-1", "--format=%B", ext_sha]);
+    assert!(
+        !ext_msg.contains("Agent:") && !ext_msg.contains("Agent-Signature:"),
+        "external commit must not contain agent trailers: {ext_msg}"
+    );
+    assert!(
+        git(
+            &external,
+            &["notes", "--ref=refs/notes/committers", "show", ext_sha]
+        )
+        .is_err(),
+        "external repo must not receive sikemux notes"
+    );
+
+    // 2. Project worktree commit with Signed-off-by: trailers ARE added BEFORE Signed-off-by.
+    let wt_footer_req = HarnessRequest {
+        id: "2".into(),
+        project: wt.to_string_lossy().into_owned(),
+        agent_id: Some("agent".into()),
+        method: "git.footer".into(),
+        params: serde_json::json!({}),
+    };
+    let wt_answer = crate::server::edits::footer::call(&repos.core, &wt_footer_req, None)
+        .await
+        .unwrap();
+    assert!(
+        wt_answer["footer"]
+            .as_array()
+            .is_some_and(|lines| lines.iter().any(|line| line
+                .as_str()
+                .is_some_and(|text| text.starts_with("Agent: ")))),
+        "project worktree footer RPC must include Agent trailer: {wt_answer}"
+    );
+
+    let dco_committed = repos
+        .git_commit(serde_json::json!({
+            "message": "Internal fix\n\nSigned-off-by: Test <test@example.com>",
+            "paths": [wt_file.to_string_lossy()],
+        }))
+        .await
+        .unwrap();
+    let dco_sha = dco_committed["commit"].as_str().unwrap();
+    let dco_msg = git_in(&wt, &["log", "-1", "--format=%B", dco_sha]);
+    let trailer_block = dco_msg.trim_end().rsplit("\n\n").next().unwrap();
+    let trailer_lines: Vec<&str> = trailer_block.lines().collect();
+    assert!(
+        trailer_lines.iter().any(|line| line.starts_with("Agent: ")),
+        "project worktree commit must include Agent trailer: {dco_msg}"
+    );
+    assert_eq!(
+        trailer_lines.last().copied(),
+        Some("Signed-off-by: Test <test@example.com>"),
+        "Signed-off-by must remain the final trailer: {dco_msg}"
+    );
+
+    // 3. Project repo with git config --bool sikemux.trailers false: NO Agent trailers added.
+    git_in(&wt, &["config", "--bool", "sikemux.trailers", "false"]);
+    let opt_out_file = wt.join("opt_out.txt");
+    std::fs::write(&opt_out_file, "quiet\n").unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &wt, "agent", &opt_out_file, "", "quiet\n");
+    let opt_out_committed = repos
+        .git_commit(serde_json::json!({
+            "message": "Opt out commit",
+            "paths": [opt_out_file.to_string_lossy()],
+        }))
+        .await
+        .unwrap();
+    let opt_out_sha = opt_out_committed["commit"].as_str().unwrap();
+    let opt_out_msg = git_in(&wt, &["log", "-1", "--format=%B", opt_out_sha]);
+    assert!(
+        !opt_out_msg.contains("Agent:") && !opt_out_msg.contains("Agent-Signature:"),
+        "sikemux.trailers=false must omit agent trailers: {opt_out_msg}"
+    );
+}

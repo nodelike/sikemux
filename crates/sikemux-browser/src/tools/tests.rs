@@ -1,0 +1,720 @@
+use super::*;
+use crate::{PAGE_SCRIPT, RECORDS_SCRIPT};
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn blind_fill_redaction_scrubs_outputs_errors_and_cleans_staged_files() {
+    assert!(is_vault_ref("vault:vlt_123.password"));
+    assert!(is_vault_ref("  vault:vlt_doc "));
+    assert!(!is_vault_ref("regular input"));
+
+    let secrets = vec![
+        "4242 4242 4242 4242".to_owned(),
+        "4242424242424242".to_owned(),
+        "s3cr3t-token!".to_owned(),
+    ];
+    let mut payload = json!({
+        "state": {
+            "elements": "[1] Card 4242 4242 4242 4242",
+            "console": ["Submitted 4242424242424242 with s3cr3t-token!"]
+        },
+        "error": "Failed typing s3cr3t-token!"
+    });
+    redact_value(&mut payload, &secrets);
+    let serialized = serde_json::to_string(&payload).unwrap_or_default();
+    assert!(!serialized.contains("4242 4242 4242 4242"));
+    assert!(!serialized.contains("4242424242424242"));
+    assert!(!serialized.contains("s3cr3t-token!"));
+
+    let err = redact_text("page rejected 4242424242424242", &secrets);
+    assert!(!err.contains("4242424242424242"));
+    assert!(err.contains("••••••••"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nonce");
+    std::fs::create_dir_all(&nested).unwrap();
+    let staged = nested.join("passport.pdf");
+    std::fs::write(&staged, b"secret-pdf").unwrap();
+    assert!(staged.is_file());
+    {
+        let _guard = StagedFilesGuard(vec![staged.clone()]);
+    }
+    assert!(!staged.exists(), "staged document must be deleted on drop");
+    assert!(
+        !nested.exists(),
+        "empty staging directory must be removed on drop"
+    );
+}
+
+#[test]
+fn looking_at_the_page_with_no_tab_leaves_the_desk_shut() {
+    assert!(!brings_the_desk_out("browser.state", false));
+    assert!(!brings_the_desk_out("browser.page", false));
+    assert!(brings_the_desk_out("browser.state", true));
+    assert!(brings_the_desk_out("browser.navigate", false));
+    assert!(brings_the_desk_out("browser.drive", false));
+}
+
+#[test]
+fn a_call_names_its_element_by_number_text_or_selector() {
+    assert_eq!(
+        element_target(&json!({ "text": "Save", "role": "button" }), "index"),
+        json!({ "text": "Save", "role": "button" })
+    );
+    assert_eq!(
+        element_target(&json!({ "selector": "#go", "role": "button" }), "index"),
+        json!({ "selector": "#go" })
+    );
+    assert_eq!(
+        element_target(&json!({ "x": 3, "y": 4 }), "index"),
+        Value::Null
+    );
+    assert_eq!(
+        element_target(&json!({ "fromIndex": 2, "text": "ignored" }), "fromIndex"),
+        json!({ "index": 2 })
+    );
+}
+
+#[test]
+fn typing_that_went_nowhere_or_doubled_up_is_called_out() {
+    let after = |value: &str, replaced: bool| json!({ "value": value, "replaced": replaced });
+    assert!(typing_missed("hello", &after("hello", true)).is_none());
+    assert!(typing_missed("hello", &after("", true))
+        .unwrap()
+        .contains("still empty"));
+    assert!(typing_missed("hello", &after("goodbye", true))
+        .unwrap()
+        .contains("does not hold"));
+    assert!(
+        typing_missed("adjunctive", &after("adjunctiveadjunctive", false))
+            .unwrap()
+            .contains("replace: true")
+    );
+    assert!(typing_missed("", &after("", true)).is_none());
+    assert!(typing_missed(
+        "secret",
+        &json!({ "value": "\u{2022}\u{2022}", "valueLength": 6 })
+    )
+    .is_none());
+    assert!(typing_missed(
+        "alice@example.com",
+        &json!({ "value": "", "consumed": true })
+    )
+    .is_none());
+    assert_eq!(
+        trimmed_expression("document.title;"),
+        Some("document.title")
+    );
+    assert_eq!(trimmed_expression("document.title"), None);
+}
+
+#[test]
+fn a_fragment_change_is_told_apart_from_a_new_page() {
+    assert!(crate::address::same_document(
+        "https://a.test/doc",
+        "https://a.test/doc#size"
+    ));
+    assert!(crate::address::same_document(
+        "https://a.test/doc#a",
+        "https://a.test/doc#b"
+    ));
+    assert!(!crate::address::same_document(
+        "https://a.test/doc",
+        "https://a.test/other#size"
+    ));
+    assert!(!crate::address::same_document(
+        "https://a.test/doc#a",
+        "https://a.test/doc"
+    ));
+}
+
+#[test]
+fn an_annotated_picture_lists_only_the_elements_it_boxed() {
+    let page = json!({ "elements": "[1] <a> Home (/)\n[12] <button> Save\n[2] <button> Hidden" });
+    let listed = marked_elements(&page, &json!({ "marked": [12, 1] }));
+    assert_eq!(listed, json!("[1] <a> Home (/)\n[12] <button> Save"));
+}
+
+/// A dispatched click is untrusted, and pages that check refuse it.
+#[test]
+fn clicks_and_keys_are_never_played_by_the_page_script() {
+    for synthetic in [
+        r#"Event("click""#,
+        r#"Event("mousedown""#,
+        r#"Event("keydown""#,
+    ] {
+        assert!(
+            !PAGE_SCRIPT.contains(synthetic),
+            "page.js dispatches {synthetic}"
+        );
+    }
+}
+
+/// The page script runs in a world of its own, which cannot see the
+/// globals the recorder leaves among the page's scripts.
+#[test]
+fn only_the_records_script_reads_the_recorder() {
+    for global in ["__sikemuxNet", "__sikemuxConsole"] {
+        assert!(!PAGE_SCRIPT.contains(global), "page.js reads {global}");
+        assert!(
+            RECORDS_SCRIPT.contains(global),
+            "records.js misses {global}"
+        );
+    }
+    assert!(answer_of(RECORDS_SCRIPT.trim(), "network", &[json!(5)]).contains("})).network(5) }"));
+}
+
+#[test]
+fn navigated_eval_error_produces_clear_navigated_result_and_dialog_error_matches_contract() {
+    assert!(native::is_navigated_error(native::EVAL_NAVIGATED));
+    assert!(native::is_navigated_error(
+        "Execution context was destroyed."
+    ));
+    assert!(native::is_navigated_error(
+        "the frame is no longer reachable"
+    ));
+    assert!(!native::is_navigated_error(
+        "ReferenceError: x is not defined"
+    ));
+
+    let res = navigated_script_result(None);
+    assert_eq!(res["navigated"], json!(true));
+    assert_eq!(res["result"], Value::Null);
+    assert!(res["note"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("navigated"));
+
+    let dialog = crate::PageDialog {
+        kind: "confirm",
+        message: "Submit GST form?".into(),
+        default_text: None,
+        auth: None,
+    };
+    assert_eq!(
+        native::dialog_blocked_error(&dialog),
+        "blocked by confirm dialog: \"Submit GST form?\" — handle with browser_dialog or tab.dialog"
+    );
+
+    let auth = crate::AuthChallenge {
+        scheme: "basic",
+        host: "127.0.0.1".into(),
+        port: Some(18006),
+        realm: Some("NoVNC".into()),
+        is_proxy: false,
+        previous_failures: 0,
+    };
+    assert_eq!(auth.display_host(), "127.0.0.1:18006");
+    let auth_dialog = auth.page_dialog(Some("operator".into()));
+    assert_eq!(auth_dialog.kind, "auth");
+    assert_eq!(auth_dialog.default_text.as_deref(), Some("operator"));
+    assert!(native::dialog_blocked_error(&auth_dialog)
+        .contains("blocked by HTTP basic auth challenge on 127.0.0.1:18006 (realm \"NoVNC\")"));
+
+    assert_eq!(
+        crate::parse_www_authenticate(r#"Basic realm="NoVNC Desk""#),
+        ("basic", Some("NoVNC Desk".into()))
+    );
+    assert_eq!(
+        crate::parse_www_authenticate(r#"Digest realm="Admin \"Zone\"", nonce="abc""#),
+        ("digest", Some("Admin \"Zone\"".into()))
+    );
+    assert_eq!(crate::parse_www_authenticate("Basic"), ("basic", None));
+}
+
+#[test]
+fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_md_artifacts() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+
+    let run_case = |viewport_attr: Option<(&str, bool)>,
+                    desktop_sw: u64,
+                    mobile_sw: u64,
+                    body_overflow_x: &str,
+                    elements_js: &str,
+                    text_nodes_js: &str|
+     -> Value {
+        let meta_js = match viewport_attr {
+            Some((content, auto)) => format!(
+                "{{ getAttribute: (k) => k === 'content' ? {} : null, hasAttribute: (k) => k === 'data-sikemux-auto' ? {} : false }}",
+                serde_json::to_string(content).unwrap(),
+                auto
+            ),
+            None => "null".to_owned(),
+        };
+        let mobile_script = preview_mobile_check_script(false);
+        let (lint_raw, mobile_raw): (String, String) = ctx.with(|ctx| {
+            let harness = format!(
+                r#"(() => {{
+                const makeEl = (spec) => {{
+                    const el = {{
+                        nodeType: 1,
+                        tagName: (spec.tag || "DIV").toUpperCase(),
+                        id: spec.id || "",
+                        className: spec.className || "",
+                        hidden: !!spec.hidden,
+                        open: spec.open !== false,
+                        textContent: spec.text || "",
+                        parentElement: null,
+                        _style: Object.assign({{
+                            display: "block",
+                            visibility: "visible",
+                            opacity: "1",
+                            overflowX: "visible",
+                            pointerEvents: "auto",
+                            fontSize: "16px",
+                            color: "rgb(24, 24, 27)",
+                            backgroundColor: "rgb(255, 255, 255)",
+                            appearance: "none",
+                            borderTopStyle: "solid",
+                        }}, spec.style || {{}}),
+                        _rect: Object.assign({{ left: 0, top: 0, right: 358, bottom: 40, width: 358, height: 40 }}, spec.rect || {{}}),
+                        _attrs: spec.attrs || {{}},
+                        getBoundingClientRect() {{ return this._rect; }},
+                        getAttribute(k) {{ return this._attrs[k] ?? null; }},
+                        closest(sel) {{
+                            const tags = sel.toUpperCase().split(",").map((s) => s.trim());
+                            for (let cur = this; cur; cur = cur.parentElement) {{
+                                if (tags.includes(cur.tagName)) return cur;
+                            }}
+                            return null;
+                        }},
+                        contains(other) {{
+                            for (let cur = other; cur; cur = cur.parentElement) {{
+                                if (cur === this) return true;
+                            }}
+                            return false;
+                        }},
+                    }};
+                    return el;
+                }};
+                globalThis.__buildScene = (vw, sw) => {{
+                    const elements = ({elements_js}).map(makeEl);
+                    const byId = Object.fromEntries(elements.filter((e) => e.id).map((e) => [e.id, e]));
+                    const body = makeEl({{
+                        tag: "BODY",
+                        style: {{ overflowX: {body_overflow_x:?} }},
+                        rect: {{ left: 0, top: 0, right: vw, bottom: 800, width: vw, height: 800 }},
+                    }});
+                    body.scrollWidth = sw;
+                    const doc = makeEl({{
+                        tag: "HTML",
+                        rect: {{ left: 0, top: 0, right: vw, bottom: 800, width: vw, height: 800 }},
+                    }});
+                    doc.clientWidth = vw;
+                    doc.scrollWidth = sw;
+                    body.parentElement = doc;
+                    for (let i = 0; i < elements.length; i++) {{
+                        const spec = ({elements_js})[i];
+                        elements[i].parentElement = spec.parent && byId[spec.parent] ? byId[spec.parent] : body;
+                    }}
+                    const textSpecs = {text_nodes_js};
+                    const textNodes = textSpecs.map((t) => ({{
+                        nodeValue: t.text,
+                        parentElement: t.parent && byId[t.parent] ? byId[t.parent] : body,
+                    }}));
+                    body.querySelectorAll = (sel) => sel === "*" ? elements : [];
+                    globalThis.window = globalThis;
+                    globalThis.innerWidth = vw;
+                    globalThis.NodeFilter = {{ SHOW_TEXT: 4 }};
+                    globalThis.getComputedStyle = (el) => (el && el._style) || {{}};
+                    globalThis.document = {{
+                        documentElement: doc,
+                        body,
+                        fonts: [],
+                        querySelector: (sel) => sel.includes("viewport") ? ({meta_js}) : null,
+                        createTreeWalker: () => {{
+                            let idx = 0;
+                            return {{ nextNode: () => idx < textNodes.length ? textNodes[idx++] : null }};
+                        }},
+                    }};
+                }};
+                }})();"#
+            );
+            ctx.eval::<(), _>(harness.as_str()).unwrap();
+            let run_lint = format!(
+                "__buildScene(1120, {desktop_sw}); (() => {{\n{PREVIEW_LINT_SCRIPT}\n}})()"
+            );
+            let lint_raw = ctx.eval::<String, _>(run_lint.as_str()).unwrap();
+            let run_mobile = format!(
+                "__buildScene(390, {mobile_sw}); (() => {{\n{mobile_script}\n}})()"
+            );
+            let mobile_raw = ctx.eval::<String, _>(run_mobile.as_str()).unwrap();
+            (lint_raw, mobile_raw)
+        });
+
+        let lint: Value = serde_json::from_str(&lint_raw).unwrap();
+        let mobile: Value = serde_json::from_str(&mobile_raw).unwrap();
+        let warnings = lint["warnings"].as_array().cloned().unwrap_or_default();
+        let mut result = json!({});
+        merge_mobile_check(&mut result, warnings, Some(mobile));
+        result
+    };
+
+    // 1. Desktop-only overflowing HTML artifact (missing viewport + 900px fixed grid).
+    let prepared_bad = sikemux_base::pages::prepare(
+        "<!doctype html><html><head><title>Desktop Only</title></head><body><div class=\"dashboard-grid\" style=\"width:900px\">Wide</div></body></html>",
+    );
+    assert!(prepared_bad.contains("data-sikemux-auto"));
+    let bad = run_case(
+        Some(("width=device-width, initial-scale=1", true)),
+        1120,
+        900,
+        "visible",
+        r#"[{ tag: "DIV", id: "grid", className: "dashboard-grid", text: "Wide", rect: { left: 16, right: 916, width: 900, height: 200 } }]"#,
+        r#"[{ parent: "grid", text: "Wide desktop dashboard metrics" }]"#,
+    );
+    assert_eq!(bad["mobileCheck"]["ok"], json!(false));
+    assert_eq!(
+        bad["mobileCheck"]["issues"],
+        json!(["missingViewport", "mobileHorizontalOverflow"])
+    );
+    let bad_warnings = bad["warnings"].as_array().unwrap();
+    assert!(bad_warnings.iter().any(|w| {
+        w["kind"] == "mobileHorizontalOverflow"
+            && w["overflowPx"] == 510
+            && w["offenders"] == json!(["div#grid.dashboard-grid (900px)"])
+    }));
+
+    // 2. Clipped fixed-width card under body overflow-x:hidden + tiny prose text,
+    //    while allowing a wide table inside an overflow-x:auto wrapper.
+    let clipped = run_case(
+        Some(("width=device-width, initial-scale=1", false)),
+        1120,
+        390,
+        "hidden",
+        r#"[
+            { tag: "DIV", id: "wrap", className: "md-table-wrap", style: { overflowX: "auto" }, rect: { left: 16, right: 374, width: 358, height: 120 } },
+            { tag: "TABLE", id: "tbl", parent: "wrap", text: "Col1 Col2", rect: { left: 16, right: 720, width: 704, height: 100 } },
+            { tag: "DIV", id: "card", className: "pricing-card", text: "Plan", rect: { left: 16, right: 640, width: 624, height: 120 } },
+            { tag: "P", id: "tiny", style: { fontSize: "10px" }, text: "Tiny text", rect: { left: 16, right: 374, width: 358, height: 40 } }
+        ]"#,
+        r#"[
+            { parent: "tiny", text: "This body paragraph is intentionally rendered at ten pixels so the mobile readability check flags it cleanly." }
+        ]"#,
+    );
+    assert_eq!(clipped["mobileCheck"]["ok"], json!(false));
+    assert_eq!(
+        clipped["mobileCheck"]["issues"],
+        json!(["mobileClippedContent", "mobileSmallText"])
+    );
+    let clipped_warnings = clipped["warnings"].as_array().unwrap();
+    assert!(clipped_warnings.iter().any(|w| {
+        w["kind"] == "mobileClippedContent"
+            && w["offenders"] == json!(["div#card.pricing-card (right 640px)"])
+    }));
+    assert!(clipped_warnings
+        .iter()
+        .any(|w| w["kind"] == "mobileSmallText" && w["bodyFontPx"].as_f64() == Some(10.0)));
+
+    // 3. Clean responsive HTML + built-in Markdown artifact pass with zero mobile issues.
+    let dir = tempfile::tempdir().unwrap();
+    let md_path = dir.path().join("summary.md");
+    std::fs::write(
+        &md_path,
+        "# Summary\n\nClean responsive write-up with a wide table.\n\n| A | B | C | D |\n| - | - | - | - |\n| 1 | 2 | 3 | 4 |\n",
+    )
+    .unwrap();
+    let md_html =
+        sikemux_base::pages::prepare(&sikemux_base::pages::build(&md_path, None, None).unwrap());
+    assert!(md_html.contains("name=\"viewport\""));
+    assert!(!md_html.contains("data-sikemux-auto"));
+    let clean = run_case(
+        Some(("width=device-width, initial-scale=1", false)),
+        1120,
+        390,
+        "visible",
+        r#"[
+            { tag: "DIV", id: "wrap", className: "md-table-wrap", style: { overflowX: "auto" }, rect: { left: 16, right: 374, width: 358, height: 120 } },
+            { tag: "TABLE", id: "tbl", parent: "wrap", text: "A B C D", rect: { left: 16, right: 640, width: 624, height: 100 } },
+            { tag: "P", id: "bodyp", style: { fontSize: "16px" }, text: "Readable", rect: { left: 16, right: 374, width: 358, height: 48 } },
+            { tag: "SPAN", id: "eyebrow", style: { fontSize: "11px" }, text: "REPORT", rect: { left: 16, right: 80, width: 64, height: 14 } }
+        ]"#,
+        r#"[
+            { parent: "eyebrow", text: "REPORT" },
+            { parent: "bodyp", text: "Clean responsive write-up rendered at sixteen pixels with an inner horizontally scrollable table wrapper." }
+        ]"#,
+    );
+    assert_eq!(clean["mobileCheck"], json!({ "width": 390, "ok": true }));
+    assert!(clean.get("warnings").is_none());
+
+    // 4. Three-column HTML table & flex/grid prose columns that fit 390px horizontally
+    //    without overflowing, yet crush multi-word prose into narrow vertical strips.
+    let crushed = run_case(
+        Some(("width=device-width, initial-scale=1", false)),
+        1120,
+        390,
+        "visible",
+        r#"[
+            { tag: "TABLE", id: "cmp", rect: { left: 16, right: 374, width: 358, height: 220 } },
+            { tag: "TD", id: "cell-short", parent: "cmp", text: "$12 / mo", style: { fontSize: "14px" }, rect: { left: 16, right: 120, width: 104, height: 32 } },
+            { tag: "TD", id: "cell-crushed", parent: "cmp", text: "Runs on your awake Mac with residential IP and signed-in sessions", style: { fontSize: "14px", lineHeight: "19px" }, rect: { left: 120, right: 236, width: 116, height: 152 } },
+            { tag: "DIV", id: "cards", style: { display: "grid" }, rect: { left: 16, right: 374, width: 358, height: 160 } },
+            { tag: "DIV", id: "narrow-col", parent: "cards", text: "Multiple sentences squeezed inside a tiny column on phones", style: { fontSize: "14px", lineHeight: "19px" }, rect: { left: 16, right: 126, width: 110, height: 133 } }
+        ]"#,
+        r#"[]"#,
+    );
+    assert_eq!(crushed["mobileCheck"]["ok"], json!(false));
+    assert_eq!(
+        crushed["mobileCheck"]["issues"],
+        json!(["mobileCrushedColumns"])
+    );
+    let crushed_warnings = crushed["warnings"].as_array().unwrap();
+    assert!(crushed_warnings.iter().any(|w| {
+        w["kind"] == "mobileCrushedColumns"
+            && w["count"] == 2
+            && w["offenders"]
+                == json!([
+                    "td#cell-crushed (116px wide, ~8 lines)",
+                    "div#narrow-col (110px wide, ~7 lines)"
+                ])
+    }));
+
+    // 5. Same prose stacked cleanly at <= 640px (full width) passes without warnings.
+    let stacked = run_case(
+        Some(("width=device-width, initial-scale=1", false)),
+        1120,
+        390,
+        "visible",
+        r#"[
+            { tag: "TABLE", id: "cmp", rect: { left: 16, right: 374, width: 358, height: 180 } },
+            { tag: "TD", id: "cell-stacked", parent: "cmp", text: "Runs on your awake Mac with residential IP and signed-in sessions", style: { display: "block", fontSize: "14px", lineHeight: "19px" }, rect: { left: 16, right: 374, width: 358, height: 48 } }
+        ]"#,
+        r#"[]"#,
+    );
+    assert_eq!(stacked["mobileCheck"], json!({ "width": 390, "ok": true }));
+    assert!(stacked.get("warnings").is_none());
+}
+
+#[test]
+fn page_preview_lint_warns_when_used_declared_font_fails_or_stays_unloaded() {
+    let run_fonts = |body_font: &str, fonts_js: &str| -> Vec<Value> {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let raw: String = ctx.with(|ctx| {
+            let harness = format!(
+                r#"(() => {{
+                    const doc = {{ scrollWidth: 1120, clientWidth: 1120, _style: {{ fontFamily: "{body_font}" }}, hasAttribute: () => false }};
+                    const body = {{
+                        scrollWidth: 1120,
+                        _style: {{ fontFamily: "{body_font}", backgroundColor: "rgb(255, 255, 255)" }},
+                        hasAttribute: () => false,
+                        querySelectorAll: () => [],
+                    }};
+                    globalThis.window = globalThis;
+                    globalThis.NodeFilter = {{ SHOW_TEXT: 4 }};
+                    globalThis.getComputedStyle = (el) => (el && el._style) || {{}};
+                    globalThis.document = {{
+                        documentElement: doc,
+                        body,
+                        fonts: {fonts_js},
+                        querySelector: (sel) => sel.includes("viewport") ? {{ hasAttribute: () => false, getAttribute: () => "width=device-width, initial-scale=1" }} : null,
+                        createTreeWalker: () => ({{ nextNode: () => null }}),
+                    }};
+                }})();
+                (() => {{
+                    {PREVIEW_LINT_SCRIPT}
+                }})()"#
+            );
+            ctx.eval::<String, _>(harness.as_str()).unwrap()
+        });
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        parsed["warnings"].as_array().cloned().unwrap_or_default()
+    };
+
+    // 1. Used @font-face stuck "unloaded" (WebKit silent CSP/file:// fallback) warns explicitly.
+    let unloaded = run_fonts(
+        "'Figtree', sans-serif",
+        r#"[{ family: '"Figtree"', status: "unloaded" }]"#,
+    );
+    assert!(
+        unloaded.iter().any(|w| {
+            w["kind"] == "failedFonts"
+                && w["fonts"] == json!(["Figtree"])
+                && w["message"].as_str().is_some_and(|m| m.contains("Figtree"))
+        }),
+        "{unloaded:?}"
+    );
+
+    // 2. Loaded family with another unused weight still "unloaded" produces no false positive.
+    let loaded_with_extra_weight = run_fonts(
+        "'Figtree', sans-serif",
+        r#"[{ family: '"Figtree"', status: "loaded" }, { family: '"Figtree"', status: "unloaded" }]"#,
+    );
+    assert!(
+        !loaded_with_extra_weight
+            .iter()
+            .any(|w| w["kind"] == "failedFonts"),
+        "{loaded_with_extra_weight:?}"
+    );
+
+    // 3. Explicit "error" status always warns.
+    let errored = run_fonts(
+        "sans-serif",
+        r#"[{ family: "BrokenFont", status: "error" }]"#,
+    );
+    assert!(
+        errored
+            .iter()
+            .any(|w| w["kind"] == "failedFonts" && w["fonts"] == json!(["BrokenFont"])),
+        "{errored:?}"
+    );
+}
+
+#[test]
+fn png_dimensions_reads_ihdr_width_and_height() {
+    let mut header = Vec::new();
+    header.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    header.extend_from_slice(&13u32.to_be_bytes());
+    header.extend_from_slice(b"IHDR");
+    header.extend_from_slice(&2400u32.to_be_bytes());
+    header.extend_from_slice(&1350u32.to_be_bytes());
+    assert_eq!(png_dimensions(&header), Some((2400, 1350)));
+    assert_eq!(
+        png_dimensions(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x09"),
+        None
+    );
+    assert_eq!(png_dimensions(b"not a png image at all!!"), None);
+}
+
+#[test]
+fn hidden_screenshot_warning_only_fires_when_document_is_not_visible() {
+    assert_eq!(hidden_screenshot_warning(Some("visible")), None);
+    assert_eq!(hidden_screenshot_warning(None), None);
+    assert_eq!(hidden_screenshot_warning(Some("")), None);
+
+    let warning = hidden_screenshot_warning(Some("hidden")).expect("hidden tab warns");
+    assert!(warning.contains("hidden"), "{warning}");
+    assert!(warning.contains("requestAnimationFrame"), "{warning}");
+    assert!(warning.contains("animations"), "{warning}");
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn untargeted_drive_navigate_and_handoff_do_not_pre_mark_active_artifact_or_sibling() {
+    use crate::{BrowserDownload, BrowserShortcut, Host, ParentView, TabPage};
+    use sikemux_process::sync::Locked;
+    use std::sync::Arc;
+
+    struct TestHost;
+    impl Host for TestHost {
+        fn window(&self) -> Result<ParentView, String> {
+            Err("headless".into())
+        }
+        fn state_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn cache_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn videos_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn tabs_changed(&self) {}
+        fn downloaded(&self, _: &BrowserDownload) {}
+        fn acting(&self, _: &str) {}
+        fn shortcut(&self, _: BrowserShortcut) {}
+    }
+
+    assert!(manages_own_acting("browser.drive", &json!({})));
+    assert!(manages_own_acting(
+        "browser.navigate",
+        &json!({ "url": "https://colab.research.google.com", "newTab": true })
+    ));
+    assert!(manages_own_acting(
+        "browser.navigate",
+        &json!({ "go": "reload" })
+    ));
+    assert!(manages_own_acting("browser.handoff", &json!({})));
+    assert!(manages_own_acting("browser.tab.close", &json!({})));
+    assert!(manages_own_acting(
+        "browser.record",
+        &json!({ "stop": true })
+    ));
+    assert!(!manages_own_acting("browser.click", &json!({})));
+    assert!(!manages_own_acting("browser.state", &json!({})));
+    assert!(!manages_own_acting("browser.record", &json!({})));
+
+    let manager = BrowserManager::new(Arc::new(TestHost));
+    let agent = "agent-chief";
+
+    let pages_dir = tempfile::tempdir().unwrap();
+    let page_file = pages_dir
+        .path()
+        .join("3b6b3e1234567890abcdef1234567890.html");
+    std::fs::write(&page_file, "<!doctype html><title>Artifact</title>").unwrap();
+    let artifact_url = manager.local_page_url(&page_file, None, None).unwrap();
+
+    {
+        let mut agents = manager.agents.locked();
+        let entry = agents.entry(agent.to_owned()).or_default();
+        entry.strip.insert(
+            "tab-colab".into(),
+            TabPage {
+                url: "https://colab.research.google.com".into(),
+                ..TabPage::default()
+            },
+        );
+        entry.strip.insert(
+            "tab-sibling".into(),
+            TabPage {
+                url: "https://example.com".into(),
+                ..TabPage::default()
+            },
+        );
+        entry.strip.insert(
+            "tab-artifact".into(),
+            TabPage {
+                title: "Evidence-Backed GPU Plan".into(),
+                url: artifact_url,
+                preview: true,
+                artifact_group: Some((agent.to_owned(), "Evidence-Backed GPU Plan".into())),
+                ..TabPage::default()
+            },
+        );
+    }
+
+    let run_call = |method: &'static str, params: Value| {
+        let manager = Arc::clone(&manager);
+        let req = HarnessRequest {
+            id: "req-1".into(),
+            method: method.into(),
+            params,
+            project: String::new(),
+            agent_id: Some(agent.into()),
+        };
+        std::thread::spawn(move || execute_with_host(&manager, &req, None, None, &[]))
+            .join()
+            .unwrap()
+    };
+
+    // browser.drive without top-level tabId while artifact tab is active must not mark artifact or siblings.
+    let _ = run_call("browser.drive", json!({ "script": "return 1;" }));
+    let acting_after_drive: Vec<String> = manager
+        .snapshot(agent)
+        .unwrap()
+        .tabs
+        .into_iter()
+        .filter(|t| t.acting)
+        .map(|t| t.id)
+        .collect();
+    assert!(acting_after_drive.is_empty(), "{acting_after_drive:?}");
+
+    // Switch active tab to sibling browser tab and run browser.drive (no tabId) + browser.handoff status:
+    // sibling browser tab must stay unhighlighted when untouched.
+    {
+        let mut agents = manager.agents.locked();
+        agents.get_mut(agent).unwrap().strip.activate("tab-sibling");
+    }
+    let _ = run_call("browser.drive", json!({ "script": "return 1;" }));
+    let _ = run_call("browser.handoff", json!({}));
+    let acting_after_sibling: Vec<String> = manager
+        .snapshot(agent)
+        .unwrap()
+        .tabs
+        .into_iter()
+        .filter(|t| t.acting)
+        .map(|t| t.id)
+        .collect();
+    assert!(acting_after_sibling.is_empty(), "{acting_after_sibling:?}");
+}

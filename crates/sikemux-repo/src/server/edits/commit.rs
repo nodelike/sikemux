@@ -3,6 +3,7 @@
 //! moves only if no one moved it meanwhile. The checkout's files stay as they
 //! are, and the shared index takes in only what was committed.
 
+use crate::server::chat_state::ChatParts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
@@ -18,7 +19,7 @@ use uuid::Uuid;
 use super::committer;
 use super::footer::{agent, attributed, known};
 use super::named;
-use super::owners::{git, run, traced, Diff, FileOwners, Hunk, Owners};
+use super::owners::{git, run, traced_for_commit, Diff, FileOwners, Hunk, Owners};
 use crate::cli::protocol::HarnessRequest;
 use crate::server::connection::blocking;
 use crate::server::repo_events::{commit_made, CommitMade};
@@ -143,6 +144,13 @@ struct Change {
     removed: u64,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CallResult {
+    Git(Box<Done>),
+    Snapshot(crate::server::worktree::snapshot::SnapshotDone),
+}
+
 /// `git_commit`: commits the calling agent's lines in its checkout, then
 /// when asked brings a checkout of its own up to the branch it was cut from,
 /// lands them on that branch, and pushes its unpushed commits.
@@ -167,7 +175,55 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
     let project = PathBuf::from(&request.project);
     let core = core.clone();
     blocking(move || {
-        let (dir, named) = checkout_for(&core, &agent_id, &project, &named)?;
+        let agent = core.workspaces().agent(&agent_id);
+        let agent_dir = agent
+            .as_ref()
+            .map_or_else(|| project.clone(), |agent| agent.cwd.clone());
+        let workspace_root = workspace_project_root(&core, &agent_id);
+        let has_git_worktree = agent
+            .as_ref()
+            .and_then(|agent| agent.worktree.as_ref())
+            .is_some_and(|tree| {
+                !crate::server::worktree::snapshot::is_snapshot(&tree.path)
+                    && crate::server::worktree::snapshot::in_git(&tree.path)
+            });
+        if !has_git_worktree && crate::server::worktree::snapshot::find_root(&agent_dir).is_some() {
+            let snap = crate::server::worktree::snapshot::commit_workspace(
+                &agent_dir,
+                &agent_id,
+                message.as_deref(),
+                &named,
+                sync,
+                land,
+                push,
+            )?;
+            return Ok(CallResult::Snapshot(snap));
+        }
+        let in_or_holds_git = |dir: &Path| {
+            crate::server::worktree::snapshot::in_git(dir)
+                || crate::server::worktree::snapshot::holds_checkouts(dir)
+        };
+        let (dir, named) = match checkout_for(&core, &agent_id, &project, &named) {
+            Ok(found) => found,
+            Err(_)
+                if !has_git_worktree
+                    && !in_or_holds_git(&agent_dir)
+                    && !in_or_holds_git(&project)
+                    && !workspace_root.as_deref().is_some_and(in_or_holds_git) =>
+            {
+                let snap = crate::server::worktree::snapshot::commit_workspace(
+                    &agent_dir,
+                    &agent_id,
+                    message.as_deref(),
+                    &named,
+                    sync,
+                    land,
+                    push,
+                )?;
+                return Ok(CallResult::Snapshot(snap));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let message = message.or_else(|| Underway::of(&dir).ok()?.message);
         if message.is_none() && !(sync || land || push) {
             return Err("message must be the commit message".to_owned().into());
@@ -191,12 +247,12 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             true => match super::land::sync(&core, &agent_id, &dir) {
                 Ok(synced) => Some(synced),
                 Err(why) if committed.is_some() => {
-                    return Ok(Done {
+                    return Ok(CallResult::Git(Box::new(Done {
                         committed,
                         nothing_committed,
                         not_synced: Some(why),
                         ..Done::default()
-                    })
+                    })))
                 }
                 Err(why) => return Err(why.into()),
             },
@@ -216,20 +272,30 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                 match queued {
                     Ok(queued) => Some(queued),
                     Err(why) if committed.is_some() || synced.is_some() => {
-                        return Ok(Done {
+                        return Ok(CallResult::Git(Box::new(Done {
                             committed,
                             nothing_committed,
                             synced,
                             not_landed: Some(why),
                             ..Done::default()
-                        })
+                        })))
                     }
                     Err(why) => return Err(why.into()),
                 }
             }
             false => None,
         };
-        let pushed = match push && !land {
+        let push_already_landed = push
+            && land
+            && own.as_ref().is_some_and(|tree| {
+                matches!(&queued, Some(Landing::Here(queued)) if queued.is_empty())
+                    && tree
+                        .base
+                        .as_deref()
+                        .is_some_and(|base| super::queue::ahead_of_origin(&tree.repo, base))
+            });
+        let should_push = (push && !land) || push_already_landed;
+        let pushed = match should_push {
             true => {
                 let from = match own {
                     Some(tree)
@@ -253,10 +319,10 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             }
             false => None,
         };
-        let still_pushing = (push && !land && not_pushed.is_none() && pushed.is_none()).then(|| {
+        let still_pushing = (should_push && not_pushed.is_none() && pushed.is_none()).then(|| {
             "The push is still running, often the repository's pre-push hook, or goes after another agent's from the same checkout, and has no time limit. End your turn or go on with other work: Sikemux wakes you with how it went and the end of the hook's output once it ends.".to_owned()
         });
-        Ok(Done {
+        Ok(CallResult::Git(Box::new(Done {
             committed,
             nothing_committed,
             not_pushed,
@@ -265,7 +331,7 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             queued,
             pushed,
             ..Done::default()
-        })
+        })))
     })
     .await
     .map_err(|error| error.to_string())
@@ -329,7 +395,11 @@ fn push_turn(
     checked_before_push(core, runtime, from, &turn.agent)?;
     let agents = std::slice::from_ref(&turn.agent);
     match turn.force {
-        true => super::push::force_push(core, from, agents, "origin"),
+        true => {
+            let pushed = super::push::force_push(core, from, agents, "origin")?;
+            core.activity_log().core_used("check.override");
+            Ok(pushed)
+        }
         false => super::push::push(core, from, agents, "origin"),
     }
 }
@@ -370,9 +440,10 @@ fn lands_from(core: &Core, agent_id: &str, project: &Path, dir: &Path) -> Result
             .agent(agent_id)
             .map_or_else(|| project.to_owned(), |agent| agent.cwd),
     };
+    let real = |p: &Path| sikemux_process::files::real_path(p).unwrap_or_else(|_| p.to_owned());
     let top = super::land::top(dir)?;
     match super::land::top(&home) {
-        Ok(home) if home != top => Err(format!(
+        Ok(home) if real(&home) != real(&top) => Err(format!(
             "Nothing was committed or landed: land takes your checkout, {}, and these paths are in {}, which has no branch on record to land on. Push its own branch with push: true and no land.",
             home.display(),
             top.display()
@@ -448,10 +519,11 @@ fn checked_before_push(
     let Some(runtime) = runtime.filter(|_| super::push::is_main_checkout(from)) else {
         return Ok(());
     };
-    let top = PathBuf::from(super::push::line(super::owners::git(
+    let raw_top = PathBuf::from(super::push::line(super::owners::git(
         from,
         &["rev-parse", "--show-toplevel"],
     )?));
+    let top = sikemux_process::files::real_path(&raw_top).unwrap_or(raw_top);
     let Ok(branch) = super::owners::git(&top, &["symbolic-ref", "--short", "-q", "HEAD"]) else {
         return Ok(());
     };
@@ -465,12 +537,38 @@ fn checked_before_push(
     ))
 }
 
+fn git_worktree_of(core: &Core, agent_id: &str) -> Option<PathBuf> {
+    let tree = super::land::own_checkout(core, agent_id)?;
+    if crate::server::worktree::snapshot::is_snapshot(&tree.path) {
+        return None;
+    }
+    git(&tree.path, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|top| PathBuf::from(top.trim()))
+        .map(|top| sikemux_process::files::real_path(&top).unwrap_or(top))
+}
+
+fn workspace_project_root(core: &Core, agent_id: &str) -> Option<PathBuf> {
+    let from_workspace = core
+        .workspaces()
+        .agent(agent_id)
+        .and_then(|agent| core.workspaces().project_info(&agent.project))
+        .map(|project| project.path);
+    from_workspace.or_else(|| {
+        core.names()
+            .get(agent_id)
+            .map(|named| PathBuf::from(named.project))
+    })
+}
+
 /// The checkout to commit in, the one holding the `named` paths, which may lie
 /// outside the project's own, with those paths as they lie there. A relative
-/// path is looked for in the agent's own folder, then the project's, then among
-/// the files the agent changed; from a folder of repositories, one of them holds
-/// it. With no paths, the agent's own checkout, else the project's, else the one
-/// holding what the agent changed and has not committed.
+/// path is looked for in the agent's own folder (or its own git worktree when
+/// its cwd moved outside git), then the project's, then among the files the
+/// agent changed; from a folder of repositories, one of them (or its linked
+/// worktree) holds it. With no paths, the agent's own checkout, else its git
+/// worktree, else the project's, else the one holding what the agent changed
+/// and has not committed.
 pub fn checkout_for(
     core: &Core,
     agent_id: &str,
@@ -481,15 +579,28 @@ pub fn checkout_for(
         .workspaces()
         .agent(agent_id)
         .map_or_else(|| project.to_owned(), |agent| agent.cwd);
+    let worktree = git_worktree_of(core, agent_id);
+    let workspace_root =
+        workspace_project_root(core, agent_id).filter(|root| root != project && root.is_dir());
     let mut edited: Option<HashSet<String>> = None;
     let mut changed = || -> HashSet<String> {
         edited
             .get_or_insert_with(|| core.edits().paths_of(core, agent_id))
             .clone()
     };
+    let mut holding: Option<Vec<PathBuf>> = None;
     let named: Vec<String> = named
         .iter()
-        .map(|path| placed(path, &own, project, &mut changed))
+        .map(|path| {
+            placed(
+                path,
+                &own,
+                worktree.as_deref(),
+                project,
+                &mut changed,
+                &mut holding,
+            )
+        })
         .collect();
     let mut tops = BTreeSet::new();
     let mut found = Vec::with_capacity(named.len());
@@ -502,25 +613,36 @@ pub fn checkout_for(
         let (path, top) = match git(folder, &["rev-parse", "--show-toplevel"]) {
             Ok(top) => (path.clone(), top),
             Err(_) => {
-                let repo = repo_below(project, place)?
-                    .ok_or_else(|| format!("{path} is not in a git checkout"))?;
                 let inside = place.strip_prefix(project).unwrap_or(place);
+                let repo = match repo_below(project, place)? {
+                    Some(repo) => Some(repo),
+                    None => match workspace_root.as_deref() {
+                        Some(root) => repo_below(root, inside)?,
+                        None => None,
+                    },
+                }
+                .ok_or_else(|| format!("{path} is not in a git checkout"))?;
                 let top = git(&repo, &["rev-parse", "--show-toplevel"])?;
                 (repo.join(inside).to_string_lossy().into_owned(), top)
             }
         };
         found.push(path);
-        tops.insert(PathBuf::from(top.trim()));
+        let raw_top = PathBuf::from(top.trim());
+        tops.insert(sikemux_process::files::real_path(&raw_top).unwrap_or(raw_top));
     }
     match tops.len() {
         0 => {
-            if let Some(folder) = [own.as_path(), project]
+            if let Some(folder) = [own.as_path()]
                 .into_iter()
+                .chain(worktree.as_deref())
+                .chain([project])
                 .find(|folder| git(folder, &["rev-parse", "--show-toplevel"]).is_ok())
             {
-                return Ok((folder.to_owned(), found));
+                let real = sikemux_process::files::real_path(folder)
+                    .unwrap_or_else(|_| folder.to_owned());
+                return Ok((real, found));
             }
-            let mut holding = uncommitted_in(&changed());
+            let mut holding = holding.unwrap_or_else(|| uncommitted_in(&changed()));
             match holding.len() {
                 1 => Ok((holding.pop().unwrap_or_default(), found)),
                 0 => Err(format!(
@@ -550,34 +672,65 @@ pub fn checkout_for(
     }
 }
 
-/// Where the relative `path` an agent in `own` named lies: in its folder, then
-/// the project's, then the one file it changed whose path ends so. Absolute
-/// paths stay as they are.
+/// Where the relative `path` an agent in `own` named lies: in its folder (or
+/// its git worktree first when `own` is outside git), then the project's, then
+/// the one file it changed whose path ends so, else the single checkout holding
+/// its uncommitted edits. Absolute paths stay as they are.
 fn placed(
     path: &str,
     own: &Path,
+    worktree: Option<&Path>,
     project: &Path,
     changed: &mut impl FnMut() -> HashSet<String>,
+    holding: &mut Option<Vec<PathBuf>>,
 ) -> String {
     let given = Path::new(path);
     if given.is_absolute() {
         return path.to_owned();
     }
-    if let Some(found) = [own, project]
+    let own_in_git = own.ancestors().any(|folder| folder.join(".git").exists());
+    let roots: [Option<&Path>; 3] = if own_in_git {
+        [Some(own), worktree, Some(project)]
+    } else {
+        [worktree, Some(own), Some(project)]
+    };
+    if let Some(found) = roots
         .into_iter()
+        .flatten()
         .map(|folder| folder.join(given))
         .find(|place| place.symlink_metadata().is_ok())
     {
         return found.to_string_lossy().into_owned();
     }
-    let ending = format!("/{}", path.trim_start_matches("./").trim_end_matches('/'));
-    let changed = changed();
-    let mut ends = changed.iter().filter(|file| file.ends_with(&ending));
+    let normalized = super::git_path(given);
+    let ending = format!(
+        "/{}",
+        normalized.trim_start_matches("./").trim_end_matches('/')
+    );
+    let files = changed();
+    let mut ends = files
+        .iter()
+        .filter(|file| super::git_path(Path::new(file)).ends_with(&ending));
     if let (Some(file), None) = (ends.next(), ends.next()) {
         return file.clone();
     }
-    let in_git = own.ancestors().any(|folder| folder.join(".git").exists());
-    let folder = if in_git { own } else { project };
+    if !own_in_git && worktree.is_none() {
+        let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
+        if let [top] = tops.as_slice() {
+            let candidate = top.join(given);
+            let committed = format!("HEAD:{normalized}");
+            if candidate.symlink_metadata().is_ok()
+                || git(top, &["cat-file", "-e", &committed]).is_ok()
+            {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let folder = if own_in_git {
+        own
+    } else {
+        worktree.unwrap_or(project)
+    };
     folder.join(given).to_string_lossy().into_owned()
 }
 
@@ -594,10 +747,12 @@ fn uncommitted_in(files: &HashSet<String>) -> Vec<PathBuf> {
             continue;
         };
         if let Ok(inside) = file.strip_prefix(top) {
+            let real_top =
+                sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
             by_top
-                .entry(top.to_owned())
+                .entry(real_top)
                 .or_default()
-                .push(format!(":(top,literal){}", inside.display()));
+                .push(format!(":(top,literal){}", super::git_path(inside)));
         }
     }
     by_top
@@ -611,8 +766,9 @@ fn uncommitted_in(files: &HashSet<String>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// For a `folder` outside any repository whose repositories lie one level down:
-/// the one holding `path`, given from the folder or whole. None when none does.
+/// For a `folder` outside any repository whose repositories (and their
+/// `.worktrees/*` checkouts) lie below: the one holding `path`, given from the
+/// folder or whole. None when none does.
 pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
     let Some(inside) = path
         .strip_prefix(folder)
@@ -625,19 +781,59 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
     if git(folder, &["rev-parse", "--show-toplevel"]).is_ok() {
         return Ok(None);
     }
-    let committed = format!("HEAD:{}", inside.display());
-    let mut holding: Vec<PathBuf> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|repo| repo.join(".git").exists())
-        .filter(|repo| {
-            repo.join(inside).symlink_metadata().is_ok()
-                || git(repo, &["cat-file", "-e", &committed]).is_ok()
-        })
-        .collect();
+    let inside_git = super::git_path(inside);
+    let committed = format!("HEAD:{inside_git}");
+    let mut direct: Vec<PathBuf> = Vec::new();
+    let mut trees: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let candidate = entry.path();
+        if candidate.join(".git").exists() {
+            direct.push(candidate);
+        } else if candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".worktrees"))
+        {
+            for tree in std::fs::read_dir(&candidate)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let tree = tree.path();
+                if tree.join(".git").exists() {
+                    trees.push(tree);
+                }
+            }
+        }
+    }
+    let has_path = |repo: &PathBuf| {
+        repo.join(inside).symlink_metadata().is_ok()
+            || git(repo, &["cat-file", "-e", &committed]).is_ok()
+    };
+    direct.retain(has_path);
+    trees.retain(has_path);
+    let mut holding: Vec<PathBuf> = direct.iter().chain(&trees).cloned().collect();
     holding.sort();
+    if holding.len() > 1 {
+        let changed: Vec<PathBuf> = holding
+            .iter()
+            .filter(|repo| {
+                let literal = format!(":(literal){inside_git}");
+                git(repo, &["status", "--porcelain", "--", &literal])
+                    .is_ok_and(|status| !status.trim().is_empty())
+            })
+            .cloned()
+            .collect();
+        if changed.len() == 1 {
+            return Ok(changed.into_iter().next());
+        }
+        if changed.len() > 1 {
+            holding = changed;
+        } else if !direct.is_empty() {
+            direct.sort();
+            holding = direct;
+        }
+    }
     match holding.len() {
         0 | 1 => Ok(holding.pop()),
         _ => Err(format!(
@@ -671,7 +867,7 @@ pub fn commit(
     for _ in 0..ATTEMPTS {
         let branch = git(dir, &["symbolic-ref", "-q", "HEAD"])
             .map_or_else(|_| "HEAD".to_owned(), |branch| branch.trim().to_owned());
-        let (owners, diff) = traced(core, dir, false)?;
+        let (owners, diff) = traced_for_commit(core, dir, agent_id)?;
         let named = named
             .iter()
             .map(|path| in_checkout(&diff.top, dir, path))
@@ -679,11 +875,12 @@ pub fn commit(
         let underway = Underway::of(&diff.top)?;
         let merging = underway.paths(&diff)?;
         let mine = super::owners::standing_for(&owners, core, agent_id);
+        let sole_own = sole_in_own_checkout(core, agent_id, &diff.top);
         let Plan {
             mut changes,
             left,
             unchanged,
-        } = plan(&owners, &diff, mine, &named, &merging)?;
+        } = plan(&owners, &diff, mine, &named, &merging, sole_own)?;
         if changes.is_empty() && !unchanged.is_empty() {
             return Err(Refusal::NothingYours(format!(
                 "Nothing was committed: {} {} nothing uncommitted in {}. A file changed in another checkout goes by its absolute path.",
@@ -711,7 +908,8 @@ pub fn commit(
             .map(|me| agent(core, me))
             .or_else(|| known(core, dir, agent_id));
         let key = core.remote().host_key();
-        let attributed = attributed(dir);
+        let managed = super::footer::in_managed_project(core, dir);
+        let attributed = managed && attributed(dir);
         let signed = |commit: &Commit| {
             if !attributed {
                 return message.to_owned();
@@ -738,24 +936,26 @@ pub fn commit(
         );
         match moved {
             Ok(_) => {
-                if let Some(signer) = signer.as_ref().filter(|_| !attributed) {
+                if let Some(signer) = signer.as_ref().filter(|_| managed && !attributed) {
                     committer::record(core, &diff.top, &commit, signer);
                 }
-                tidy(core, &diff.top, agent_id, &changes, &unformatted);
+                tidy(core, &diff.top, agent_id, &commit, &changes, &unformatted);
                 underway.finish();
                 let resolved = !underway.merged.is_empty();
                 let note = share(&diff.top, &changes, &blobs, resolved).err();
                 let paths: Vec<String> = changes.iter().map(|change| change.path.clone()).collect();
-                commit_made(
-                    core,
-                    CommitMade {
-                        agent: agent_id,
-                        top: &diff.top,
-                        sha: &commit,
-                        paths: &paths,
-                        message: &message,
-                    },
-                );
+                if managed {
+                    commit_made(
+                        core,
+                        CommitMade {
+                            agent: agent_id,
+                            top: &diff.top,
+                            sha: &commit,
+                            paths: &paths,
+                            message: &message,
+                        },
+                    );
+                }
                 return Ok(Committed {
                     commit,
                     branch,
@@ -845,22 +1045,40 @@ fn tidy(
     core: &Core,
     top: &Path,
     agent_id: &str,
+    commit: &str,
     changes: &[Change],
     unformatted: &[Option<Vec<u8>>],
 ) {
+    let mut at = None;
     for (change, before) in changes.iter().zip(unformatted) {
         let (Some(before), Some(content)) = (before, &change.content) else {
             continue;
         };
-        let file = top.join(&change.path);
+        let file = super::join_git_path(top, &change.path);
         if std::fs::read(&file).is_ok_and(|now| now == *before)
             && std::fs::write(&file, content).is_ok()
         {
             if let (Ok(before_text), Ok(after_text)) =
                 (std::str::from_utf8(before), std::str::from_utf8(content))
             {
-                core.edits()
-                    .record_formatted(core, top, agent_id, &file, before_text, after_text);
+                let recorded_at = *at.get_or_insert_with(|| {
+                    git(top, &["show", "-s", "--format=%ct", commit])
+                        .ok()
+                        .and_then(|ts| ts.trim().parse::<u64>().ok())
+                        .map_or_else(
+                            || sikemux_process::clock::epoch_ms().saturating_sub(1000),
+                            |sec| sec.saturating_sub(1).saturating_mul(1000),
+                        )
+                });
+                core.edits().record_formatted_at(
+                    core,
+                    top,
+                    agent_id,
+                    &file,
+                    before_text,
+                    after_text,
+                    recorded_at,
+                );
             }
         }
     }
@@ -933,7 +1151,7 @@ pub fn in_checkout(top: &Path, dir: &Path, path: &str) -> Result<String, String>
     }
     let real = sikemux_process::files::real_path(&clean).unwrap_or(clean);
     real.strip_prefix(top)
-        .map(|inside| inside.to_string_lossy().into_owned())
+        .map(super::git_path)
         .map_err(|_| format!("{path} is outside this checkout"))
 }
 
@@ -947,6 +1165,54 @@ pub fn names(paths: &[String], file: &str) -> bool {
     })
 }
 
+/// Whether `top` is `agent_id`'s own isolated worktree with no other open agent working in it.
+fn sole_in_own_checkout(core: &Core, agent_id: &str, top: &Path) -> bool {
+    let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
+    let own_top = match super::land::own_checkout_of(core, agent_id, &top) {
+        Some(own) => super::land::top(&own.path)
+            .ok()
+            .map(|path| sikemux_process::files::real_path(&path).unwrap_or(path))
+            .unwrap_or_else(|| top.clone()),
+        None => {
+            if super::push::is_main_checkout(&top) {
+                return false;
+            }
+            let agent_in_top = core.workspaces().agent(agent_id).is_some_and(|agent| {
+                let real = sikemux_process::files::real_path(&agent.cwd).unwrap_or(agent.cwd);
+                real.starts_with(&top)
+            }) || core.chats().get(agent_id).is_some_and(|chat| {
+                let real = sikemux_process::files::real_path(&chat.launch.cwd)
+                    .unwrap_or_else(|_| chat.launch.cwd.clone());
+                real.starts_with(&top)
+            });
+            if !agent_in_top {
+                return false;
+            }
+            top.clone()
+        }
+    };
+    let inside = |path: &Path| {
+        let real = sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
+        real.starts_with(&own_top) || real.starts_with(&top)
+    };
+    let another_in_workspace = core.workspaces().view().agents.iter().any(|other| {
+        other.id != agent_id
+            && (inside(&other.cwd)
+                || other
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|tree| inside(&tree.path)))
+    });
+    if another_in_workspace {
+        return false;
+    }
+    !core
+        .chats()
+        .all()
+        .iter()
+        .any(|chat| chat.agent_id() != agent_id && inside(&chat.launch.cwd))
+}
+
 /// What the commit holds of each changed file, what it leaves out, and the
 /// `named` paths with nothing uncommitted, for the committing agent whose
 /// authors are `mine`: with `named` paths, only changes in them. A lockfile
@@ -957,6 +1223,7 @@ fn plan(
     mine: HashSet<usize>,
     named: &[String],
     merging: &[String],
+    sole_own: bool,
 ) -> Result<Plan, String> {
     let whole: Vec<String> = named.iter().chain(merging).cloned().collect();
     let mut paths: BTreeSet<&str> = diff
@@ -966,11 +1233,20 @@ fn plan(
         .map(String::as_str)
         .collect();
     let deleted = match &diff.base {
-        Some(base) if !named.is_empty() => {
+        Some(base) if !named.is_empty() || sole_own => {
             let specs: Vec<String> = named.iter().map(|path| literal(path)).collect();
-            let mut args = vec!["diff", "-z", "--name-only", "--no-renames"];
-            args.extend(["--diff-filter=D", base, "--"]);
-            args.extend(specs.iter().map(String::as_str));
+            let mut args = vec![
+                "diff",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=D",
+                base,
+            ];
+            if !specs.is_empty() {
+                args.push("--");
+                args.extend(specs.iter().map(String::as_str));
+            }
             git(&diff.top, &args)?
         }
         _ => String::new(),
@@ -1003,14 +1279,19 @@ fn plan(
     let mut changes = Vec::new();
     let mut left = Vec::new();
     for path in rest {
-        planner.take(path, names(&whole, path), &mut changes, &mut left)?;
+        planner.take(
+            path,
+            sole_own || names(&whole, path),
+            &mut changes,
+            &mut left,
+        )?;
     }
     for lock in locks {
         let follows = changes.iter().any(|change| locks_for(lock, &change.path));
         if named.is_empty() || follows || names(&whole, lock) {
             planner.take(
                 lock,
-                follows || names(&whole, lock),
+                sole_own || follows || names(&whole, lock),
                 &mut changes,
                 &mut left,
             )?;
@@ -1713,7 +1994,7 @@ mod tests {
         };
         let diff = super::super::owners::read_diff(&top, false, false, None, false).unwrap();
         let mine = HashSet::from([0]);
-        let changes = plan(&owners, &diff, mine, &["Cargo.toml".to_owned()], &[])
+        let changes = plan(&owners, &diff, mine, &["Cargo.toml".to_owned()], &[], false)
             .unwrap()
             .changes;
         let taken: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
@@ -1750,7 +2031,7 @@ mod tests {
         let diff = super::super::owners::read_diff(&top, false, false, None, false).unwrap();
         let taken = |named: &[&str]| {
             let named: Vec<String> = named.iter().map(|path| (*path).to_owned()).collect();
-            let changes = plan(&owners, &diff, HashSet::from([0, 1]), &named, &[])
+            let changes = plan(&owners, &diff, HashSet::from([0, 1]), &named, &[], false)
                 .unwrap()
                 .changes;
             changes
@@ -1800,7 +2081,7 @@ mod tests {
             authors: Vec::new(),
             files: Vec::new(),
         };
-        let changes = plan(&nobody, &diff, HashSet::new(), &[], &merging)
+        let changes = plan(&nobody, &diff, HashSet::new(), &[], &merging, false)
             .unwrap()
             .changes;
         let message = underway.message.clone().unwrap();
@@ -1820,5 +2101,34 @@ mod tests {
             git_in(&top, &["diff", "--name-only", "main", "HEAD"]),
             "a.txt"
         );
+    }
+
+    #[test]
+    fn a_path_in_two_repositories_goes_to_the_one_where_it_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = sikemux_process::files::real_path(root.path()).unwrap();
+        for repo in ["web", "web-build"] {
+            let repo = root.join(repo);
+            std::fs::create_dir_all(repo.join("src/[id]")).unwrap();
+            std::fs::write(repo.join("src/[id]/api.ts"), "a\n").unwrap();
+            std::fs::create_dir_all(repo.join("src/i")).unwrap();
+            std::fs::write(repo.join("src/i/api.ts"), "a\n").unwrap();
+            let git = |args: &[&str]| run(&repo, args, None, None).unwrap();
+            git(&["init", "-q"]);
+            git(&["add", "."]);
+            git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "base",
+            ]);
+        }
+        std::fs::write(root.join("web/src/[id]/api.ts"), "b\n").unwrap();
+        std::fs::write(root.join("web-build/src/i/api.ts"), "b\n").unwrap();
+        let place = root.join("src/[id]/api.ts");
+        assert_eq!(repo_below(&root, &place).unwrap(), Some(root.join("web")));
     }
 }

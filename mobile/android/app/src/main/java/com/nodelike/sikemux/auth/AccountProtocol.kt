@@ -22,6 +22,7 @@ enum class DevicePlatform(
 ) : WireValue {
     Macos("macos"),
     Linux("linux"),
+    Windows("windows"),
     Ios("ios"),
     Android("android"),
     Web("web"),

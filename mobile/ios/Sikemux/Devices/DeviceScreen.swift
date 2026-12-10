@@ -37,28 +37,30 @@ private struct DeviceStandalone: View {
             : nil
 
         Screen {
-            Nav(
-                title: {
-                    HostTitle(
-                        name: hostName, online: showOnline, connecting: connecting,
-                        project: view.map { DeviceBody.projectLabel($0, device: device) },
-                        onPick: view.flatMap { !$0.workspace.projects.isEmpty ? { picking = true } : nil })
-                },
-                end: {
-                    if view != nil, !status.unpaired {
-                        if status.online && !searching && section != .artifacts {
-                            IconButton(icon: Icons.search, label: "Search chats") {
-                                Haptics.tap()
-                                searching = true
+            if section != .asks || searching {
+                Nav(
+                    title: {
+                        HostTitle(
+                            name: hostName, online: showOnline, connecting: connecting,
+                            project: view.map { DeviceBody.projectLabel($0, device: device) },
+                            onPick: view.flatMap { !$0.workspace.projects.isEmpty ? { picking = true } : nil })
+                    },
+                    end: {
+                        if view != nil, !status.unpaired {
+                            if status.online && !searching && section != .artifacts {
+                                IconButton(icon: Icons.search, label: "Search chats") {
+                                    Haptics.tap()
+                                    searching = true
+                                }
                             }
                         }
-                    }
-                    if device != nil { IconButton(icon: Icons.more, label: "Options") { options = true } }
-                })
+                        if device != nil { IconButton(icon: Icons.more, label: "Options") { options = true } }
+                    })
+            }
 
             ZStack {
-                DeviceBody(core: core, searching: $searching, section: section)
-                if !searching && !status.unpaired && (pendingAsks > 0 || onNewChat != nil) {
+                DeviceBody(core: core, searching: $searching, section: section, onExitAsks: { section = .agents })
+                if !searching && !status.unpaired && section != .asks && (pendingAsks > 0 || onNewChat != nil) {
                     HomeCornerOverlay(
                         pendingAsks: pendingAsks,
                         onAsksTab: section == .asks,
@@ -102,6 +104,7 @@ struct DeviceBody: View {
     let core: String
     @Binding var searching: Bool
     let section: HomeSection
+    var onExitAsks: (() -> Void)? = nil
     private let hub = Hub.shared
 
     @State private var held: String?
@@ -206,9 +209,10 @@ struct DeviceBody: View {
                 .opacity(showOnline ? 1 : 0.5)
                 .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
             case .asks:
-                deviceTabScroll(showOnline: showOnline, isArtifacts: false) {
-                    CallsTab(core: core, view: view, scope: scope)
-                }
+                CallsTab(core: core, view: view, scope: scope, onBack: onExitAsks)
+                    .pausesBackdrop()
+                    .opacity(showOnline ? 1 : 0.5)
+                    .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
             case .artifacts:
                 deviceTabScroll(showOnline: showOnline, isArtifacts: true) {
                     ArtifactsTab(core: core, view: view, scope: scope, active: true)

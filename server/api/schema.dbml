@@ -45,11 +45,15 @@ Table devices {
   mac_signed_in_at timestamptz
   followed_channel text [note: 'followed_channel = ANY (ARRAY[\'stable\', \'nightly\', \'staff\'])']
   followed_at timestamptz
+  vault_pq_key text [note: '(vault_pq_key IS NULL) OR ((vault_pq_key ~ \'^[A-Za-z0-9_-]+$\') AND (length(vault_pq_key) = 1579))']
+  vault_pq_key_signature text [note: '(vault_pq_key_signature IS NULL) OR ((vault_pq_key_signature ~ \'^[A-Za-z0-9_-]+$\') AND (length(vault_pq_key_signature) = 86))']
 
   indexes {
     (user_id, created_at) [name: 'devices_by_user', note: 'created_at desc']
     sign_in_session [name: 'devices_sign_in_session', note: 'where (sign_in_session IS NOT NULL)']
   }
+
+  Note: '(vault_pq_key IS NULL) = (vault_pq_key_signature IS NULL)'
 }
 
 Table challenges {
@@ -410,11 +414,13 @@ Table org_users {
   invited_by text
   joined_at timestamptz [not null, default: `now()`]
   id uuid [not null, unique, default: `gen_random_uuid()`]
+  seat_email text [note: '(seat_email IS NULL) OR ((seat_email = lower(seat_email)) AND ((length(seat_email) >= 3) AND (length(seat_email) <= 320)) AND (POSITION((\'@\') IN (seat_email)) > 1))']
 
   indexes {
     (org_id, user_id) [pk]
     (id, user_id) [unique]
     user_id [name: 'org_users_by_user']
+    org_id [name: 'org_users_org_seat_email_key', unique, note: 'where (seat_email IS NOT NULL)']
   }
 }
 
@@ -659,7 +665,7 @@ Table org_vault_keys {
   org_id uuid [not null]
   host_key text [not null, note: 'host_key ~ \'^[0-9a-f]{64}$\'']
   generation integer [not null, note: 'generation >= 1']
-  wrapped text [not null, note: '(wrapped ~ \'^[A-Za-z0-9_-]+$\') AND (length(wrapped) <= 256)']
+  wrapped text [not null, note: '(wrapped ~ \'^[A-Za-z0-9_-]+$\') AND (length(wrapped) <= 4096)']
   wrapped_by text [not null]
   created_at timestamptz [not null, default: `now()`]
 
@@ -767,6 +773,7 @@ Table work_address_sittings {
   created_at timestamptz [not null, default: `now()`]
   proven_at timestamptz
   joined_at timestamptz
+  email text [note: '(email IS NULL) OR ((email = lower(email)) AND ((length(email) >= 3) AND (length(email) <= 320)) AND (POSITION((\'@\') IN (email)) > 1))']
 
   indexes {
     user_id [name: 'work_address_sittings_by_user']
@@ -914,6 +921,100 @@ Table page_uploads {
   }
 }
 
+Table org_mod_counters {
+  org_id uuid [pk]
+  seq bigint [not null, default: 0, note: 'seq >= 0']
+  sealed_bytes bigint [not null, default: 0, note: 'sealed_bytes >= 0']
+  file_bytes bigint [not null, default: 0, note: 'file_bytes >= 0']
+  cleared_seq bigint [not null, default: 0]
+
+  Note: '(cleared_seq >= 0) AND (cleared_seq <= seq)'
+}
+
+Table org_mod_documents {
+  org_id uuid [not null]
+  mod_id text [not null, note: 'mod_id ~ \'^[a-z0-9][a-z0-9-]{0,63}$\'']
+  doc_id text [not null, note: 'doc_id ~ \'^[0-9a-f]{64}$\'']
+  generation integer [not null, note: 'generation >= 1']
+  sealed text [not null, note: '(sealed ~ \'^[A-Za-z0-9_-]+$\') AND (length(sealed) <= 87400)']
+  removed boolean [not null]
+  revision integer [not null, note: 'revision >= 1']
+  seq bigint [not null, note: 'seq >= 1']
+  updated_by text [not null]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (org_id, mod_id, doc_id) [pk]
+    (org_id, seq) [name: 'org_mod_documents_by_seq', unique]
+    updated_at [name: 'org_mod_documents_removed_by_age', note: 'where removed']
+  }
+}
+
+Table org_mod_purges {
+  org_id uuid [not null]
+  seq bigint [not null, note: 'seq >= 1']
+  mod_id text [not null, note: 'mod_id ~ \'^[a-z0-9][a-z0-9-]{0,63}$\'']
+  purged_by text [not null]
+  purged_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (org_id, seq) [pk]
+    purged_at [name: 'org_mod_purges_by_age']
+  }
+}
+
+Table org_mod_files {
+  org_id uuid [not null]
+  mod_id text [not null, note: 'mod_id ~ \'^[a-z0-9][a-z0-9-]{0,63}$\'']
+  file_id text [not null, note: 'file_id ~ \'^[0-9a-f]{64}$\'']
+  generation integer [not null, note: 'generation >= 1']
+  stored_as text [not null, unique, note: 'stored_as ~ \'^[A-Za-z0-9_-]{22}$\'']
+  size bigint [not null, note: 'size >= 0']
+  stored_by text [not null]
+  stored_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (org_id, mod_id, file_id) [pk]
+  }
+}
+
+Table org_repo_rules {
+  id uuid [pk, default: `gen_random_uuid()`]
+  org_id uuid [not null]
+  kind text [not null, note: 'kind = ANY (ARRAY[\'git_org\', \'repo\'])']
+  host text [not null]
+  owner text [not null]
+  repo text
+  added_by text [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (org_id, host, owner) [name: 'org_repo_rules_git_org_unique', unique, note: 'where (kind = \'git_org\')']
+    (org_id, created_at, id) [name: 'org_repo_rules_org_idx']
+    (org_id, host, owner, repo) [name: 'org_repo_rules_repo_unique', unique, note: 'where (kind = \'repo\')']
+  }
+
+  Note: '((kind = \'git_org\') AND (repo IS NULL)) OR ((kind = \'repo\') AND (repo IS NOT NULL))'
+}
+
+Table org_repo_requests {
+  id uuid [pk, default: `gen_random_uuid()`]
+  org_id uuid [not null]
+  requested_by text [not null]
+  target text [not null]
+  status text [not null, default: 'pending', note: 'status = ANY (ARRAY[\'pending\', \'approved\', \'denied\'])']
+  decided_by text
+  created_at timestamptz [not null, default: `now()`]
+  decided_at timestamptz
+
+  indexes {
+    (org_id, status, created_at, id) [name: 'org_repo_requests_org_status_idx']
+    (org_id, target) [name: 'org_repo_requests_pending_unique', unique, note: 'where (status = \'pending\')']
+  }
+
+  Note: '((status = \'pending\') AND (decided_by IS NULL) AND (decided_at IS NULL)) OR ((status <> \'pending\') AND (decided_at IS NOT NULL))'
+}
+
 Ref: devices.user_id > users.id [delete: cascade]
 Ref: update_channels.update_id > updates.id [delete: cascade]
 Ref: events.user_id > users.id [delete: cascade]
@@ -973,3 +1074,9 @@ Ref: org_logos.org_id - orgs.id [delete: cascade]
 Ref: org_vault_vouches.host_key > devices.key [delete: cascade]
 Ref: org_vault_vouches.org_id > org_vaults.org_id [delete: cascade]
 Ref: page_uploads.user_id > users.id [delete: cascade]
+Ref: org_mod_counters.org_id - org_vaults.org_id [delete: cascade]
+Ref: org_mod_documents.org_id > org_mod_counters.org_id [delete: cascade]
+Ref: org_mod_purges.org_id > org_mod_counters.org_id [delete: cascade]
+Ref: org_mod_files.org_id > org_mod_counters.org_id [delete: cascade]
+Ref: org_repo_rules.org_id > orgs.id [delete: cascade]
+Ref: org_repo_requests.org_id > orgs.id [delete: cascade]

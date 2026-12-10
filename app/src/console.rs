@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
@@ -19,6 +20,10 @@ const LOG: &str = "app.log";
 const LOG_BEFORE: &str = "app.1.log";
 const PREVIOUS_LOG: &str = "app-previous.log";
 const LOG_CAP: u64 = 1 << 20;
+const PANIC_TAIL_LINES: usize = 12;
+const BACKTRACE_TAIL_LINES: usize = 80;
+const ASSERT_TAIL_LINES: usize = 4;
+const TAIL_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct Entry {
@@ -50,12 +55,13 @@ pub fn install() {
         .name("console".into())
         .spawn(move || {
             let mut log = crate::core::logs_dir().and_then(|dir| Log::start(&dir));
+            let mut classifier = Classifier::default();
             for line in BufReader::new(lines).lines() {
                 let Ok(line) = line else { break };
                 if let Some(printed) = printed.as_mut() {
                     let _ = writeln!(printed, "{line}");
                 }
-                let entry = entry(line);
+                let entry = classifier.entry(line, Instant::now());
                 if let Some(log) = log.as_mut().filter(|_| entry.level != "log") {
                     log.write(&entry);
                 }
@@ -99,29 +105,103 @@ impl Log {
         let mut line = entry.to_json().to_string();
         line.push('\n');
         if self.file.write_all(line.as_bytes()).is_ok() {
+            let _ = self.file.flush();
             self.size += line.len() as u64;
         }
     }
 }
 
-fn entry(line: String) -> Entry {
-    let level = if line.starts_with("thread '") && line.contains("panicked") {
-        "uncaught"
-    } else if line.starts_with("sikemux") {
-        sikemux_hostkit::crash_reports::printed_error(&line);
-        "error"
-    } else {
-        "log"
-    };
-    let text = match line.char_indices().nth(MAX_TEXT) {
-        Some((end, _)) => format!("{}…", line.get(..end).unwrap_or_default()),
-        None => line,
-    };
-    Entry {
-        level,
-        at: Utc::now(),
-        text,
+#[derive(Default)]
+struct Classifier {
+    tail_remaining: usize,
+    tail_until: Option<Instant>,
+}
+
+impl Classifier {
+    fn classify(&mut self, line: &str, now: Instant) -> (&'static str, bool) {
+        if is_rust_panic_header(line) {
+            self.tail_remaining = PANIC_TAIL_LINES;
+            self.tail_until = Some(now + TAIL_WINDOW);
+            return ("uncaught", true);
+        }
+        if is_backtrace_header(line) {
+            self.tail_remaining = BACKTRACE_TAIL_LINES;
+            self.tail_until = Some(now + TAIL_WINDOW);
+            return ("uncaught", false);
+        }
+        if is_native_fatal(line) {
+            if line.contains("*** Terminating app") {
+                self.tail_remaining = BACKTRACE_TAIL_LINES;
+                self.tail_until = Some(now + TAIL_WINDOW);
+            } else if line.contains("Assertion failed:") {
+                self.tail_remaining = self.tail_remaining.max(ASSERT_TAIL_LINES);
+                self.tail_until = Some(now + TAIL_WINDOW);
+            } else {
+                self.tail_remaining = 0;
+            }
+            return ("uncaught", true);
+        }
+        if line.starts_with("sikemux") {
+            self.tail_remaining = 0;
+            return ("error", true);
+        }
+        if self.tail_remaining > 0 && self.tail_until.is_some_and(|until| now <= until) {
+            self.tail_remaining -= 1;
+            self.tail_until = Some(now + TAIL_WINDOW);
+            if line.starts_with("note: run with")
+                || line.starts_with("note: Some details are omitted")
+            {
+                self.tail_remaining = 0;
+            } else if line.trim() == ")" {
+                self.tail_remaining = self.tail_remaining.min(1);
+            }
+            return ("uncaught", false);
+        }
+        self.tail_remaining = 0;
+        ("log", false)
     }
+
+    fn entry(&mut self, line: String, now: Instant) -> Entry {
+        let (level, report_error) = self.classify(&line, now);
+        if report_error {
+            sikemux_hostkit::crash_reports::printed_error(&line);
+        }
+        let text = match line.char_indices().nth(MAX_TEXT) {
+            Some((end, _)) => format!("{}…", line.get(..end).unwrap_or_default()),
+            None => line,
+        };
+        Entry {
+            level,
+            at: Utc::now(),
+            text,
+        }
+    }
+}
+
+fn is_rust_panic_header(line: &str) -> bool {
+    line.starts_with("thread '") && line.contains("panicked")
+}
+
+fn is_backtrace_header(line: &str) -> bool {
+    line.starts_with("stack backtrace:") || line.contains("*** First throw call stack:")
+}
+
+fn is_native_fatal(line: &str) -> bool {
+    [
+        "Assertion failed:",
+        "*** Terminating app",
+        "NSInternalInconsistencyException",
+        "QuartzCore",
+        "Metal",
+        "SIGABRT",
+        "SIGSEGV",
+        "SIGBUS",
+        "SIGILL",
+        "fatal runtime error:",
+        "libc++abi: terminating",
+    ]
+    .iter()
+    .any(|needle| line.contains(needle))
 }
 
 fn keep(entry: Entry) {
@@ -221,4 +301,73 @@ pub fn read(params: &Value) -> Result<Value, String> {
         );
     }
     Ok(Value::Object(answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_assertions_and_multiline_panics_persist_while_noise_stays_out() {
+        let dir = tempfile::tempdir().ok();
+        let Some(dir) = dir else { return };
+        let Some(mut log) = Log::start(dir.path()) else {
+            return;
+        };
+        let mut classifier = Classifier::default();
+        let now = Instant::now();
+        let lines = [
+            "CoreText note: Client requested name .SFNS-Regular",
+            "Assertion failed: (ctx != NULL), function new_metal_context, file CAOGLMetalContext.mm, line 123.",
+            "*** Terminating app due to uncaught exception 'NSInternalInconsistencyException', reason: 'bad state'",
+            "*** First throw call stack:",
+            "(",
+            "    0   CoreFoundation  0x00000001 __exceptionPreprocess + 176",
+            ")",
+            "libc++abi: terminating due to uncaught exception of type NSException",
+            "ordinary webkit noise after exception",
+            "QuartzCore: failed to create context",
+            "Metal: device lost",
+            "fatal signal SIGABRT received",
+            "received SIGSEGV at 0x0",
+            "thread 'tokio-runtime-worker' panicked at app/src/foo.rs:42:5:",
+            "index out of bounds: the len is 3 but the index is 5",
+            "stack backtrace:",
+            "   0: std::panicking::begin_panic_handler",
+            "note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.",
+            "ordinary noise after panic",
+        ];
+
+        for line in lines {
+            let item = classifier.entry(line.to_owned(), now);
+            if item.level != "log" {
+                log.write(&item);
+            }
+        }
+
+        let written = std::fs::read_to_string(dir.path().join(LOG)).unwrap_or_default();
+        let kept: Vec<String> = written
+            .lines()
+            .filter_map(Entry::of_json)
+            .map(|item| item.text)
+            .collect();
+
+        assert!(kept.iter().any(|l| l.contains("Assertion failed:")));
+        assert!(kept.iter().any(|l| l.contains("*** Terminating app")));
+        assert!(kept
+            .iter()
+            .any(|l| l.contains("NSInternalInconsistencyException")));
+        assert!(kept.iter().any(|l| l.contains("__exceptionPreprocess")));
+        assert!(kept.iter().any(|l| l.contains("QuartzCore:")));
+        assert!(kept.iter().any(|l| l.contains("Metal:")));
+        assert!(kept.iter().any(|l| l.contains("SIGABRT")));
+        assert!(kept.iter().any(|l| l.contains("SIGSEGV")));
+        assert!(kept.iter().any(|l| l.contains("index out of bounds")));
+        assert!(kept.iter().any(|l| l.contains("begin_panic_handler")));
+        assert!(!kept.iter().any(|l| l.contains("CoreText note")));
+        assert!(!kept.iter().any(|l| l.contains("ordinary webkit noise")));
+        assert!(!kept
+            .iter()
+            .any(|l| l.contains("ordinary noise after panic")));
+    }
 }

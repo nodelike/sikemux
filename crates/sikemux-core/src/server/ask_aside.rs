@@ -169,6 +169,7 @@ fn answer_with(
             answer: answer.clone(),
             teammate: None,
             task: None,
+            repo: None,
         },
     );
     let mut reply = reply(&answer, claim);

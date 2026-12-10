@@ -91,6 +91,10 @@ pub async fn mouse(view: &Tab, kind: Mouse, x: f64, y: f64, clicks: isize) -> Re
     on_tab(view, move |tab| input::mouse(tab, kind, x, y, clicks)).await
 }
 
+pub async fn scroll(view: &Tab, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<(), String> {
+    on_tab(view, move |tab| input::scroll(tab, x, y, delta_x, delta_y)).await
+}
+
 #[cfg(target_os = "macos")]
 pub async fn key(view: &Tab, name: &str) -> Result<(), String> {
     let stroke = input::parse_key(name)?;
@@ -267,6 +271,126 @@ pub(crate) async fn download_asset(
     {
         let _ = (view, url, dir, filename, max_bytes);
         None
+    }
+}
+
+pub(crate) enum StreamCapture {
+    Unchanged {
+        hash: u64,
+        width: u32,
+        height: u32,
+    },
+    Changed {
+        jpeg: Vec<u8>,
+        hash: u64,
+        width: u32,
+        height: u32,
+    },
+}
+
+pub(crate) fn frame_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for chunk in bytes.chunks(8) {
+        let mut word = [0u8; 8];
+        if let Some(dst) = word.get_mut(..chunk.len()) {
+            dst.copy_from_slice(chunk);
+        }
+        hash ^= u64::from_le_bytes(word);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^ (bytes.len() as u64)
+}
+
+pub(crate) async fn snapshot_stream(
+    view: &Tab,
+    max_width: Option<f64>,
+    quality: f64,
+    last_hash: Option<u64>,
+) -> Result<StreamCapture, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        view.run(move |webview| {
+            crate::macos::snapshot_stream_jpeg(
+                webview,
+                max_width,
+                quality,
+                last_hash,
+                Box::new(move |result| {
+                    let _ = sender.send(result);
+                }),
+            );
+        });
+        match tokio::time::timeout(EVAL_TIMEOUT, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("the tab went away".into()),
+            Err(_) => Err("snapshot timed out".into()),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (max_width, quality);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        view.run(move |webview| {
+            #[cfg(target_os = "linux")]
+            let size = {
+                use gtk::prelude::WidgetExt as _;
+                use webkit2gtk::WebViewExt as _;
+                let alloc = webview.allocation();
+                let zoom = webview.zoom_level().max(0.01);
+                (
+                    (f64::from(alloc.width()) / zoom).round().max(1.0) as u32,
+                    (f64::from(alloc.height()) / zoom).round().max(1.0) as u32,
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            let size = (1200u32, 800u32);
+            #[cfg(target_os = "linux")]
+            crate::linux::page::snapshot_jpeg(
+                webview,
+                None,
+                Box::new(move |result| {
+                    let _ = sender.send((result, size));
+                }),
+            );
+            #[cfg(windows)]
+            crate::windows::page::snapshot_jpeg(
+                webview,
+                None,
+                Box::new(move |result| {
+                    let _ = sender.send((result, size));
+                }),
+            );
+            #[cfg(not(any(target_os = "linux", windows)))]
+            crate::no_engine::page::snapshot_jpeg(
+                webview,
+                None,
+                Box::new(move |result| {
+                    let _ = sender.send((result, size));
+                }),
+            );
+        });
+        let (result, (width, height)) = match tokio::time::timeout(EVAL_TIMEOUT, receiver).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => return Err("the tab went away".into()),
+            Err(_) => return Err("snapshot timed out".into()),
+        };
+        let jpeg = result?;
+        let hash = frame_hash(&jpeg);
+        if last_hash == Some(hash) {
+            Ok(StreamCapture::Unchanged {
+                hash,
+                width,
+                height,
+            })
+        } else {
+            Ok(StreamCapture::Changed {
+                jpeg,
+                hash,
+                width,
+                height,
+            })
+        }
     }
 }
 

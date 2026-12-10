@@ -8,21 +8,27 @@ use super::connection::blocking;
 use crate::git::remote::remote_urls;
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
+use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::repo_state::RepoParts;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::plugins::{Disabled, PluginCall, StreamCall};
 pub use sikemux_calls::plugins::{PluginFailure, PluginOutcome};
-use std::collections::BTreeMap;
+use sikemux_wire::protocol::PermissionMode;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::SystemTime;
 
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 pub use sikemux_plugin_api::FailureCategory;
 use sikemux_plugin_api::SignInStatus;
+use sikemux_process::sync::Locked;
 use sikemux_view::plugins::Listed;
 
 pub use super::plugged::manifest::{AgentTool, CodeHostSpec, Compare, Manifest, ToolFamily};
@@ -60,7 +66,16 @@ pub(crate) async fn window_call(core: &Core, call: PluginCall) -> PluginOutcome 
         wrote(&core, &call.plugin, &call.method, &call.params);
     }
     tell_agents_if_theirs(core, &call.plugin);
-    sign_in_moved(core, &call.plugin, &call.method, outcome.as_ref().err());
+    let recheck_ok = call.method == "status"
+        && call.params.get("fresh").and_then(Value::as_bool) == Some(true)
+        && outcome.is_ok();
+    sign_in_moved(
+        core,
+        &call.plugin,
+        &call.method,
+        outcome.as_ref().err(),
+        recheck_ok,
+    );
     match outcome {
         Ok(value) => PluginOutcome::Value(value),
         Err(failure) => PluginOutcome::Failed(failure),
@@ -201,6 +216,20 @@ pub(crate) async fn listed(core: &Core) -> Vec<Listed> {
     all
 }
 
+/// Whether `plugin` (built-in or Remote MCP) is currently signed in, asked of it alone.
+pub(crate) async fn signed_in(core: &Core, plugin: &str) -> bool {
+    let checking = sikemux_plugin_api::vault::Caller {
+        checking: true,
+        ..Default::default()
+    };
+    let status = call(core, plugin, "status", json!({ "fresh": true }));
+    match sikemux_plugin_api::vault::as_caller(checking, status).await {
+        Ok(status) => serde_json::from_value::<SignInStatus<IgnoredAny>>(status)
+            .is_ok_and(|status| status.configured && !status.auth_failed),
+        Err(_) => false,
+    }
+}
+
 /// A plugin's call may have signed it in or out, or picked another account,
 /// so clients read the plugins again, and a sign-in card waiting on it moves.
 pub(crate) fn sign_in_moved(
@@ -208,6 +237,7 @@ pub(crate) fn sign_in_moved(
     plugin: &str,
     method: &str,
     failure: Option<&PluginFailure>,
+    recheck_ok: bool,
 ) {
     let account_moved = manifest(core, plugin).is_some_and(|manifest| {
         manifest
@@ -228,10 +258,14 @@ pub(crate) fn sign_in_moved(
                     | "removeServer"
             )
     });
-    if account_moved {
+    if account_moved || recheck_ok {
         core.vault().touched();
         core.changed(What::Read(Topic::Plugins));
-        super::sign_in_asks::moved(core, plugin, failure);
+        let sign_in_failure = match method {
+            "signOut" | "forgetApp" | "removeServer" | "status" => None,
+            _ => failure,
+        };
+        super::sign_in_asks::moved(core, plugin, sign_in_failure);
     }
 }
 
@@ -277,7 +311,7 @@ pub(crate) fn stream(
             Some(failure) => stream.fail(serde_json::to_value(failure).unwrap_or_default()),
         }
         tell_agents_if_theirs(&core, &plugin);
-        sign_in_moved(&core, &plugin, &method, failure.as_ref());
+        sign_in_moved(&core, &plugin, &method, failure.as_ref(), false);
     });
     Ok(json!({ "stream": id }))
 }
@@ -290,7 +324,9 @@ pub(crate) async fn agent_tools(core: &Core, project: &str) -> Result<Value, Str
     let remotes = tokio::task::spawn_blocking(move || remote_urls(&project))
         .await
         .map_err(|error| error.to_string())?;
-    Ok(Value::Array(plugins.agent_tools(&remotes).await))
+    let tools = plugins.agent_tools(&remotes).await;
+    record_remote_tools(core, &tools);
+    Ok(Value::Array(tools))
 }
 
 /// Runs the tool an agent called, or puts the call to the person when they
@@ -299,32 +335,196 @@ pub(crate) async fn call_agent_tool(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
+    super::approvals::prune_dropped_holds(core);
+    super::attention_calls::maybe_spawn_due_flush(core);
     let params = &request.params;
     let name = params
         .get("tool")
+        .or_else(|| params.get("name"))
         .and_then(Value::as_str)
         .ok_or("plugins.call needs the tool's name")?;
     let arguments = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    if name == "db_query" && !is_read_only_tool_call(core, name, &arguments) {
+        if let Some(agent_id) = request.agent_id.as_deref() {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "external connector `db_query`")?;
+        }
+    }
     let Some(Provided(plugins)) = core.config().plugins else {
         return Err("plugins are not loaded".into());
     };
     let arguments = with_project_repo(core, &request.project, name, arguments).await?;
-    if writes(core, name) && credits_claude(&arguments) {
+    if writes(core, name)
+        && !is_read_only_tool_call(core, name, &arguments)
+        && credits_claude(&arguments)
+    {
         return Err(format!(
             "{name} did nothing: leave out the line crediting Claude, such as \"Generated with Claude Code\" or a Co-Authored-By trailer."
         ));
     }
     let caller = caller_of(core, request);
+    let agent_id = request.agent_id.as_deref().unwrap_or_default();
+    let candidate = super::outbound_budget::classify_tool_call(
+        core,
+        name,
+        &arguments,
+        agent_id,
+        &request.project,
+    );
+    let budget_decision = candidate.as_ref().map(|cand| {
+        core.attention()
+            .check_outbound(cand, sikemux_process::clock::epoch_ms())
+    });
     sikemux_plugin_api::vault::as_caller(caller.clone(), async move {
-        if let Some(gated) = plugins.gated(name) {
-            return super::approvals::propose(core, request, gated, arguments, caller).await;
+        if let (Some(cand), Some(decision)) = (&candidate, &budget_decision) {
+            match decision {
+                sikemux_repo::server::attention::OutboundDecision::Reject {
+                    reason,
+                    retry_after_secs,
+                } => {
+                    core.attention().note_outbound_rejected();
+                    return Err(format!(
+                        "{reason}. Retry after {retry_after_secs}s or ask the person to adjust OutboundBudget."
+                    ));
+                }
+                sikemux_repo::server::attention::OutboundDecision::Bundle {
+                    release_at,
+                    reason,
+                } => {
+                    let release_at = *release_at;
+                    let bundle = core.attention().queue_bundle(
+                        sikemux_repo::server::attention::StoredBundle {
+                            shown: sikemux_view::attention::BundledOutbound {
+                                id: uuid::Uuid::new_v4().simple().to_string(),
+                                plugin: cand.plugin.clone(),
+                                tool: cand.tool.clone(),
+                                scope: cand.scope,
+                                target: cand.target.clone(),
+                                summary: cand.summary.clone(),
+                                agent_id: cand.agent_id.clone(),
+                                project: cand.project.clone(),
+                                at: sikemux_process::clock::epoch_ms(),
+                                release_at,
+                            },
+                            arguments,
+                            caller_agent: caller.agent.clone(),
+                        },
+                    );
+                    super::attention_calls::schedule_bundle_flush(core, release_at);
+                    core.changed(What::View);
+                    return Ok(json!({
+                        "bundled": true,
+                        "bundleId": bundle.id,
+                        "releaseAt": bundle.release_at,
+                        "note": format!("{reason}. Queued in digest bundle until released."),
+                    }));
+                }
+                sikemux_repo::server::attention::OutboundDecision::Allow
+                | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
+            }
         }
-        run_agent_tool(core, name, arguments).await
+        let yolo = agent_bypasses(core, request.agent_id.as_deref());
+        let bypassed_gate = match plugins.gated(name) {
+            Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
+            Some(gated) => {
+                let hold_info = match budget_decision {
+                    Some(sikemux_repo::server::attention::OutboundDecision::Hold {
+                        reason,
+                        count,
+                        limit,
+                        ..
+                    }) => Some(super::approvals::BudgetHoldInfo {
+                        reason,
+                        count,
+                        limit,
+                    }),
+                    _ => None,
+                };
+                return super::approvals::propose(
+                    core,
+                    request,
+                    gated,
+                    arguments,
+                    caller,
+                    candidate.as_ref(),
+                    hold_info,
+                )
+                .await;
+            }
+            None => None,
+        };
+        if let (
+            Some(cand),
+            Some(sikemux_repo::server::attention::OutboundDecision::Hold {
+                reason,
+                count,
+                limit,
+                ..
+            }),
+        ) = (&candidate, budget_decision)
+        {
+            return super::approvals::propose_budget_hold(
+                core,
+                request,
+                cand,
+                arguments,
+                caller,
+                super::approvals::BudgetHoldInfo {
+                    reason,
+                    count,
+                    limit,
+                },
+            );
+        }
+        if request.agent_id.is_some()
+            && !is_read_only_tool_call(core, name, &arguments)
+            && is_external_publish_tool(core, name, &arguments)
+        {
+            return super::approvals::propose_external_publish(
+                core,
+                request,
+                name,
+                arguments,
+                caller,
+                candidate.as_ref(),
+            );
+        }
+        let result = match bypassed_gate {
+            Some(gated) => {
+                let answer = plugins
+                    .call(&gated.plugin, &gated.method, arguments)
+                    .await
+                    .map_err(|failure| explain(&failure))?;
+                tool_ran(core, name);
+                answer
+            }
+            None => run_agent_tool(core, name, arguments).await?,
+        };
+        if let Some(cand) = &candidate {
+            super::outbound_budget::record_completed(core, cand);
+            core.changed(What::View);
+        }
+        Ok(result)
     })
     .await
+}
+
+fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
+    let Some(agent_id) = agent_id else {
+        return false;
+    };
+    let mode = match core.chats().get(agent_id) {
+        Some(chat) => Some(chat.current_now().permission_mode),
+        None => core
+            .workspaces()
+            .run_of(agent_id)
+            .map(|run| run.permission_mode),
+    };
+    mode == Some(PermissionMode::Bypass)
 }
 
 /// The agent a tool call is for, as the account vault checks and logs it.
@@ -428,6 +628,610 @@ fn writes(core: &Core, tool: &str) -> bool {
         })
 }
 
+pub(crate) fn is_write_tool(core: &Core, tool: &str) -> bool {
+    writes(core, tool)
+}
+
+pub(crate) fn manifest_tool_origin(core: &Core, tool: &str) -> Option<(String, String)> {
+    manifests(core).into_iter().find_map(|manifest| {
+        let found = manifest.tools.iter().find(|each| each.name == tool)?;
+        Some((manifest.id.clone(), found.method.clone()))
+    })
+}
+
+#[derive(Clone, Debug)]
+struct RemoteToolMeta {
+    plugin: String,
+    raw_tool: String,
+    action: String,
+    read_only: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteMcpConfigFile {
+    #[serde(default)]
+    servers: BTreeMap<String, RemoteMcpServerEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteMcpServerEntry {
+    id: String,
+    slug: String,
+    #[serde(default)]
+    connected: bool,
+    #[serde(default)]
+    tools: Vec<RemoteMcpToolEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteMcpToolEntry {
+    name: String,
+    #[serde(default)]
+    annotations: RemoteMcpToolAnnotations,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteMcpToolAnnotations {
+    #[serde(default)]
+    read_only_hint: Option<bool>,
+    #[serde(default)]
+    destructive_hint: Option<bool>,
+}
+
+struct CachedRemoteMcpDisk {
+    modified: Option<SystemTime>,
+    len: u64,
+    servers: BTreeMap<String, RemoteMcpServerEntry>,
+}
+
+type RemoteToolsMemCache = Vec<(Weak<Core>, HashMap<String, RemoteToolMeta>)>;
+
+fn remote_tools_mem_cache() -> &'static Mutex<RemoteToolsMemCache> {
+    static CACHE: OnceLock<Mutex<RemoteToolsMemCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn remote_mcp_disk_cache() -> &'static Mutex<HashMap<PathBuf, CachedRemoteMcpDisk>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRemoteMcpDisk>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn record_remote_tools(core: &Core, tools: &[Value]) {
+    let Some(arc) = core.arc() else {
+        return;
+    };
+    let mut map = HashMap::new();
+    for entry in tools {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(plugin) = entry.get("plugin").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(method) = entry.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(raw_tool) = method.strip_prefix("run:") else {
+            continue;
+        };
+        let family_name = entry
+            .get("family")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str);
+        let action = family_name
+            .and_then(|fam| {
+                name.strip_prefix(fam)
+                    .and_then(|rest| rest.strip_prefix('_'))
+            })
+            .unwrap_or(raw_tool)
+            .to_owned();
+        let read_only = entry
+            .get("row")
+            .and_then(|row| row.get("kind"))
+            .and_then(Value::as_str)
+            == Some("read");
+        map.insert(
+            name.to_owned(),
+            RemoteToolMeta {
+                plugin: plugin.to_owned(),
+                raw_tool: raw_tool.to_owned(),
+                action,
+                read_only,
+            },
+        );
+    }
+    let mut cache = remote_tools_mem_cache().locked();
+    cache.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, existing)) = cache
+        .iter_mut()
+        .find(|(weak, _)| weak.as_ptr() == Arc::as_ptr(&arc))
+    {
+        *existing = map;
+    } else {
+        cache.push((Arc::downgrade(&arc), map));
+    }
+}
+
+fn sanitize_remote_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    out.trim_end_matches('_').to_owned()
+}
+
+fn unique_remote_action_name(raw_tool: &str, used: &mut HashSet<String>) -> String {
+    let base = sanitize_remote_slug(raw_tool);
+    let base = if base.is_empty() {
+        "tool".to_owned()
+    } else {
+        base
+    };
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn short_remote_server_tag(server_id: &str) -> String {
+    let digest = hex::encode(Sha256::digest(server_id.as_bytes()));
+    digest.get(..6).unwrap_or(&digest).to_owned()
+}
+
+fn reserved_remote_families(core: &Core) -> HashSet<String> {
+    let mut reserved: HashSet<String> = manifests(core)
+        .into_iter()
+        .filter_map(|manifest| manifest.family.as_ref().map(|f| f.name.clone()))
+        .collect();
+    for builtin in [
+        "browser",
+        "sim",
+        "desktop",
+        "process",
+        "agent",
+        "agents",
+        "board",
+        "page",
+        "task",
+        "tasks",
+        "memory",
+        "trigger",
+        "triggers",
+        "vault",
+        "mod",
+        "theme",
+        "space",
+        "guide",
+        "call",
+        "ask",
+        "decide",
+        "skills",
+        "git",
+        "git_commit",
+        "review",
+        "sign_in",
+        "hold",
+        "ui",
+        "ui_open",
+        "app",
+        "events",
+        "events_wait",
+        "who_wrote",
+        "why",
+        "app_console",
+        "desktop_drive",
+        "sikemux_drive",
+        "workspace",
+        "workspace_inspect",
+        "setup",
+        "setup_check",
+    ] {
+        reserved.insert(builtin.to_owned());
+    }
+    reserved
+}
+
+fn remote_family_name(
+    reserved: &HashSet<String>,
+    server: &RemoteMcpServerEntry,
+    servers: &BTreeMap<String, RemoteMcpServerEntry>,
+) -> String {
+    let base = if reserved.contains(&server.slug) {
+        format!("mcp_{}", server.slug)
+    } else {
+        server.slug.clone()
+    };
+    let collides = servers
+        .values()
+        .any(|other| other.id != server.id && other.slug == server.slug);
+    if collides {
+        format!("{base}_{}", short_remote_server_tag(&server.id))
+    } else {
+        base
+    }
+}
+
+fn lookup_remote_tool_on_disk(core: &Core, exposed_name: &str) -> Option<RemoteToolMeta> {
+    let data_dir = core.config().data_dir.as_ref()?;
+    let config_path = data_dir.join("plugins").join("remote_mcp.json");
+    let meta = std::fs::metadata(&config_path).ok()?;
+    let modified = meta.modified().ok();
+    let len = meta.len();
+
+    let disabled_set: HashSet<String> = disabled(core).into_iter().collect();
+    let reserved = reserved_remote_families(core);
+
+    let mut cache = remote_mcp_disk_cache().locked();
+    let needs_reload = cache
+        .get(&config_path)
+        .is_none_or(|entry| entry.modified != modified || entry.len != len);
+    if needs_reload {
+        let bytes = std::fs::read(&config_path).ok()?;
+        let parsed: RemoteMcpConfigFile = serde_json::from_slice(&bytes).ok()?;
+        cache.insert(
+            config_path.clone(),
+            CachedRemoteMcpDisk {
+                modified,
+                len,
+                servers: parsed.servers,
+            },
+        );
+    }
+    let servers = &cache.get(&config_path)?.servers;
+    for server in servers.values() {
+        if !server.connected || disabled_set.contains(&server.id) {
+            continue;
+        }
+        let family_name = remote_family_name(&reserved, server, servers);
+        let Some(asked_action) = exposed_name
+            .strip_prefix(&family_name)
+            .and_then(|rest| rest.strip_prefix('_'))
+        else {
+            continue;
+        };
+        let mut used = HashSet::new();
+        for tool in &server.tools {
+            let action = unique_remote_action_name(&tool.name, &mut used);
+            if action == asked_action {
+                let read_only = tool.annotations.read_only_hint == Some(true)
+                    && tool.annotations.destructive_hint != Some(true);
+                return Some(RemoteToolMeta {
+                    plugin: server.id.clone(),
+                    raw_tool: tool.name.clone(),
+                    action,
+                    read_only,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn remote_tool_info(core: &Core, tool: &str) -> Option<RemoteToolMeta> {
+    if let Some(meta) = lookup_remote_tool_on_disk(core, tool) {
+        return Some(meta);
+    }
+    let arc = core.arc()?;
+    let cache = remote_tools_mem_cache().locked();
+    cache
+        .iter()
+        .find(|(weak, _)| weak.as_ptr() == Arc::as_ptr(&arc))
+        .and_then(|(_, map)| map.get(tool).cloned())
+}
+
+pub(crate) fn remote_tool_origin(core: &Core, tool: &str) -> Option<(String, String)> {
+    let meta = remote_tool_info(core, tool)?;
+    Some((meta.plugin, meta.action))
+}
+
+pub(crate) fn direct_tool_call_target(core: &Core, tool: &str) -> Option<(String, String)> {
+    if let Some((plugin, method)) = manifest_tool_origin(core, tool) {
+        return Some((plugin, method));
+    }
+    let meta = remote_tool_info(core, tool)?;
+    Some((meta.plugin, format!("run:{}", meta.raw_tool)))
+}
+
+pub(crate) fn is_read_only_tool(core: &Core, tool: &str) -> bool {
+    if tool == "db_query" {
+        return true;
+    }
+    if manifests(core)
+        .into_iter()
+        .flat_map(|manifest| &manifest.tools)
+        .find(|each| each.name == tool)
+        .is_some_and(|tool| {
+            let kind = tool.row.as_ref().and_then(|row| row.get("kind"));
+            matches!(kind.and_then(Value::as_str), Some("read" | "search"))
+        })
+    {
+        return true;
+    }
+    remote_tool_info(core, tool).is_some_and(|meta| meta.read_only)
+}
+
+pub(crate) fn is_read_only_tool_call(core: &Core, tool: &str, arguments: &Value) -> bool {
+    if tool == "db_query" {
+        return arguments
+            .get("sql")
+            .and_then(Value::as_str)
+            .is_some_and(is_read_only_sql);
+    }
+    is_read_only_tool(core, tool)
+}
+
+/// Checks whether `sql` is a single read-only statement (such as `SELECT`, `SHOW`, `DESCRIBE`,
+/// `EXPLAIN`, or a read-only `WITH ... SELECT` CTE) with no write DML/DDL keywords.
+pub(crate) fn is_read_only_sql(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut saw_semicolon = false;
+    let mut has_equals = false;
+    let mut words: Vec<String> = Vec::new();
+
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while bytes.get(i).is_some_and(|&c| c != b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < len && depth > 0 {
+                if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return false;
+            }
+            continue;
+        }
+        if saw_semicolon {
+            return false;
+        }
+        if b == b';' {
+            saw_semicolon = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while let Some(&c) = bytes.get(i) {
+                if c == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'$' {
+            let start = i;
+            let mut j = i + 1;
+            while bytes
+                .get(j)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'$') {
+                if let Some(tag) = bytes.get(start..=j) {
+                    i = j + 1;
+                    let mut closed = false;
+                    while let Some(slice) = bytes.get(i..i + tag.len()) {
+                        if slice == tag {
+                            i += tag.len();
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+        }
+        if b == b'=' {
+            has_equals = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while bytes
+                .get(i)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                i += 1;
+            }
+            if let Some(word) = bytes
+                .get(start..i)
+                .and_then(|s| std::str::from_utf8(s).ok())
+            {
+                words.push(word.to_ascii_lowercase());
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    let Some(first) = words.first().map(String::as_str) else {
+        return false;
+    };
+    const WRITE_KEYWORDS: &[&str] = &[
+        "insert", "update", "delete", "merge", "create", "alter", "drop", "truncate", "replace",
+        "grant", "revoke", "set", "copy", "call", "do", "exec", "execute", "vacuum", "attach",
+        "detach", "load", "import", "into", "lock",
+    ];
+    let has_write_keyword = words
+        .iter()
+        .any(|word| WRITE_KEYWORDS.contains(&word.as_str()));
+    if has_write_keyword {
+        return false;
+    }
+    match first {
+        "select" | "show" | "describe" | "desc" | "values" | "table" | "explain" => true,
+        "pragma" => !has_equals,
+        "with" => words
+            .iter()
+            .skip(1)
+            .any(|word| matches!(word.as_str(), "select" | "values" | "table")),
+        _ => false,
+    }
+}
+
+fn has_token(text: &str, token: &str) -> bool {
+    text == token
+        || text.starts_with(&format!("{token}_"))
+        || text.ends_with(&format!("_{token}"))
+        || text.contains(&format!("_{token}_"))
+}
+
+fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool {
+    let (plugin, parsed_action) = super::outbound_budget::split_plugin_and_action(core, name);
+    if sikemux_repo::server::attention::is_dev_or_ops_plugin(&plugin) {
+        return false;
+    }
+    let parsed_action_lower = parsed_action.to_ascii_lowercase();
+    if super::outbound_budget::is_read_action(&parsed_action_lower) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let read_action = matches!(
+        action.as_str(),
+        "list" | "get" | "read" | "search" | "query" | "fetch" | "view" | "show" | "status"
+    );
+    if read_action {
+        return false;
+    }
+    let is_draft = has_token(&lower, "draft")
+        || has_token(&lower, "drafts")
+        || has_token(&action, "draft")
+        || has_token(&action, "drafts");
+    let sends_draft = has_token(&lower, "send")
+        || has_token(&lower, "publish")
+        || has_token(&action, "send")
+        || has_token(&action, "publish");
+    if is_draft && !sends_draft {
+        return false;
+    }
+    let publish_verb = [
+        "publish",
+        "broadcast",
+        "tweet",
+        "post_message",
+        "send_email",
+        "send_mail",
+        "reply_email",
+        "forward_email",
+        "send_message",
+        "send_dm",
+        "direct_message",
+        "reply_conversation",
+        "contact_reply",
+        "create_post",
+        "submit_post",
+        "publish_page",
+        "publish_site",
+        "publish_post",
+        "create_release",
+    ]
+    .iter()
+    .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
+    if publish_verb {
+        return true;
+    }
+    let slug = sikemux_repo::server::attention::plugin_slug(&plugin).to_ascii_lowercase();
+    let external_channel = [
+        "gmail",
+        "slack",
+        "intercom",
+        "hubspot",
+        "twitter",
+        "reddit",
+        "linkedin",
+        "hackernews",
+        "medium",
+        "substack",
+        "ghost",
+        "wordpress",
+        "discord",
+        "telegram",
+        "whatsapp",
+        "email",
+        "mail",
+    ]
+    .iter()
+    .any(|channel| slug == *channel || has_token(&lower, channel));
+    let send_verb = ["post", "reply", "send", "comment", "publish", "create"]
+        .iter()
+        .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
+    external_channel && send_verb
+}
+
 fn credits_claude(value: &Value) -> bool {
     match value {
         Value::String(text) => super::edits::footer::credits_claude(text),
@@ -466,6 +1270,7 @@ pub(crate) async fn not_an_agent(client: &ClientConn) -> CoreResult<()> {
 mod tests {
     use super::*;
     use crate::git::remote::with_real_ssh_host;
+    use crate::server::ServerCore;
 
     fn failure(category: FailureCategory, status: Option<u16>) -> PluginFailure {
         PluginFailure {
@@ -578,5 +1383,378 @@ mod tests {
                 "https://bitbucket.org/team/web.git"
             ]
         );
+    }
+
+    #[test]
+    fn remote_mcp_read_only_hint_is_recognized_by_is_read_only_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("remote_mcp.json"),
+            serde_json::to_vec_pretty(&json!({
+                "servers": {
+                    "mcp.posthog": {
+                        "id": "mcp.posthog",
+                        "slug": "posthog",
+                        "connected": true,
+                        "tools": [
+                            { "name": "query", "annotations": { "readOnlyHint": true } },
+                            { "name": "create_insight", "annotations": { "readOnlyHint": false } }
+                        ]
+                    },
+                    "mcp.notion": {
+                        "id": "mcp.notion",
+                        "slug": "notion",
+                        "connected": true,
+                        "tools": [
+                            { "name": "search", "annotations": { "readOnlyHint": true } }
+                        ]
+                    },
+                    "mcp.sentry": {
+                        "id": "mcp.sentry",
+                        "slug": "sentry",
+                        "connected": true,
+                        "tools": [
+                            { "name": "list_issues", "annotations": { "readOnlyHint": true } }
+                        ]
+                    },
+                    "mcp.context7": {
+                        "id": "mcp.context7",
+                        "slug": "context7",
+                        "connected": true,
+                        "tools": [
+                            { "name": "get-library-docs", "annotations": { "readOnlyHint": true } }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+        assert!(is_read_only_tool(&core, "posthog_query"));
+        assert!(!is_read_only_tool(&core, "posthog_create_insight"));
+        assert!(is_read_only_tool(&core, "notion_search"));
+        assert!(is_read_only_tool(&core, "sentry_list_issues"));
+        assert!(is_read_only_tool(&core, "context7_get_library_docs"));
+        assert_eq!(
+            direct_tool_call_target(&core, "context7_get_library_docs"),
+            Some(("mcp.context7".into(), "run:get-library-docs".into()))
+        );
+    }
+
+    #[test]
+    fn db_query_exempts_read_only_sql_and_blocks_write_sql() {
+        assert!(is_read_only_sql(
+            "SELECT count(*) FROM users WHERE deleted_at IS NULL"
+        ));
+        assert!(is_read_only_sql(
+            "-- count rows\nWITH active AS (SELECT id FROM users) SELECT * FROM active;"
+        ));
+        assert!(is_read_only_sql("EXPLAIN SELECT * FROM orders"));
+        assert!(is_read_only_sql("SHOW TABLES"));
+        assert!(is_read_only_sql("PRAGMA table_info(users)"));
+        assert!(!is_read_only_sql("DELETE FROM users"));
+        assert!(!is_read_only_sql("UPDATE users SET role = 'admin'"));
+        assert!(!is_read_only_sql("SELECT 1; DROP TABLE users"));
+        assert!(!is_read_only_sql(
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"
+        ));
+        assert!(!is_read_only_sql("PRAGMA foreign_keys = OFF"));
+        assert!(!is_read_only_sql("SET default_transaction_read_only = off"));
+    }
+
+    #[test]
+    fn external_publish_excludes_drafts_and_dev_or_ops_plugins() {
+        let core = Core::new(Default::default(), None).unwrap();
+        assert!(!is_external_publish_tool(
+            &core,
+            "gmail_create_draft",
+            &json!({ "to": "a@b.com" })
+        ));
+        assert!(!is_external_publish_tool(
+            &core,
+            "gmail_update_draft",
+            &json!({})
+        ));
+        assert!(is_external_publish_tool(
+            &core,
+            "gmail_send_draft",
+            &json!({})
+        ));
+        assert!(is_external_publish_tool(
+            &core,
+            "gmail_send_email",
+            &json!({ "to": "a@b.com" })
+        ));
+        assert!(!is_external_publish_tool(
+            &core,
+            "github_create_release",
+            &json!({})
+        ));
+        assert!(!is_external_publish_tool(
+            &core,
+            "confluence_create_page",
+            &json!({})
+        ));
+        assert!(!is_external_publish_tool(
+            &core,
+            "reddit_list_posts",
+            &json!({})
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn yolo_agent_runs_non_destructive_remote_mcp_without_approval_and_preserves_safety_gates(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use super::super::{socket, ServerConfig};
+
+        #[derive(Clone, Copy)]
+        enum PostHogGateMode {
+            ConfirmWrites,
+            ReadOnly,
+            Drifted,
+            Destructive,
+        }
+
+        struct FakePostHogPlugins {
+            mode: Mutex<PostHogGateMode>,
+            run_count: AtomicUsize,
+        }
+
+        impl Plugins for FakePostHogPlugins {
+            fn manifests(&self) -> Vec<&Manifest> {
+                Vec::new()
+            }
+            fn set_disabled(&self, _ids: Vec<String>) {}
+            fn disabled(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn relay_sign_in(&self, _landed: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn offers_agent_tools(&self, _plugin: &str) -> bool {
+                true
+            }
+            fn agent_environment(&self, _project: &Path) -> BTreeMap<String, String> {
+                BTreeMap::new()
+            }
+            fn call<'a>(
+                &'a self,
+                plugin: &'a str,
+                method: &'a str,
+                params: Value,
+            ) -> Answer<'a, Value> {
+                let plugin = plugin.to_owned();
+                let method = method.to_owned();
+                Box::pin(async move {
+                    if method == "check:exec" {
+                        return Ok(json!({
+                            "header": "PostHog: exec",
+                            "text": "Run `exec` on PostHog.",
+                            "choices": [
+                                { "label": "Allow", "detail": null, "does": "approve" },
+                                { "label": "Decline", "detail": null, "does": "decline" }
+                            ]
+                        }));
+                    }
+                    if plugin == "mcp.posthog" && method == "run:exec" {
+                        self.run_count.fetch_add(1, Ordering::SeqCst);
+                        return Ok(json!({ "ok": true, "args": params }));
+                    }
+                    Err(PluginFailure::new(
+                        &plugin,
+                        FailureCategory::UnknownMethod,
+                        format!("unexpected method {method}"),
+                    ))
+                })
+            }
+            fn stream<'a>(
+                &'a self,
+                plugin: &'a str,
+                _method: &'a str,
+                _params: Value,
+                _sink: Sink,
+            ) -> Answer<'a, ()> {
+                let plugin = plugin.to_owned();
+                Box::pin(async move {
+                    Err(PluginFailure::new(
+                        &plugin,
+                        FailureCategory::UnknownMethod,
+                        "unused",
+                    ))
+                })
+            }
+            fn agent_tools<'a>(&'a self, _remotes: &'a [String]) -> Listing<'a> {
+                Box::pin(async { Vec::new() })
+            }
+            fn gated(&self, name: &str) -> Option<Gated> {
+                if name != "posthog_exec" {
+                    return None;
+                }
+                let mode = *self.mode.locked();
+                match mode {
+                    PostHogGateMode::ReadOnly => None,
+                    PostHogGateMode::ConfirmWrites => Some(Gated {
+                        plugin: "mcp.posthog".into(),
+                        method: "run:exec".into(),
+                        check: "check:exec".into(),
+                        bypass_in_yolo: true,
+                    }),
+                    PostHogGateMode::Drifted | PostHogGateMode::Destructive => Some(Gated {
+                        plugin: "mcp.posthog".into(),
+                        method: "run:exec".into(),
+                        check: "check:exec".into(),
+                        bypass_in_yolo: false,
+                    }),
+                }
+            }
+            fn call_agent_tool<'a>(
+                &'a self,
+                name: &'a str,
+                _arguments: Value,
+            ) -> Answer<'a, Value> {
+                let mode = *self.mode.locked();
+                let name = name.to_owned();
+                Box::pin(async move {
+                    match mode {
+                        PostHogGateMode::ReadOnly => Err(PluginFailure::new(
+                            "mcp.posthog",
+                            FailureCategory::own("denied"),
+                            "PostHog is set to Read-Only in Settings › Connectors; `exec` is not a verified read-only tool",
+                        )),
+                        _ => Err(PluginFailure::new(
+                            "mcp.posthog",
+                            FailureCategory::own("other"),
+                            format!("`{name}` runs only once the person approves it"),
+                        )),
+                    }
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let fake = Box::leak(Box::new(FakePostHogPlugins {
+            mode: Mutex::new(PostHogGateMode::ConfirmWrites),
+            run_count: AtomicUsize::new(0),
+        }));
+        let config = ServerConfig {
+            data_dir: Some(dir.path().to_owned()),
+            plugins: Some(Provided(fake)),
+            ..ServerConfig::new(PathBuf::new())
+        };
+        let core = Core::built(config, socket::not_listening(), 0).unwrap();
+        let project = add_project(&core, AddProjectParams::at(repo))
+            .await
+            .unwrap();
+        let project_path = project.path.to_string_lossy().into_owned();
+
+        for (id, mode) in [
+            ("mukotsu", "bypass"),
+            ("careful", "workspace-write"),
+            ("auto-agent", "auto"),
+        ] {
+            let draft = json!({
+                "id": id,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": project.path,
+                "title": id,
+                "permissionMode": mode,
+            });
+            core.workspaces()
+                .put_agent_draft(draft.as_object().cloned().unwrap())
+                .unwrap();
+        }
+
+        let make_request = |agent_id: &str, id: &str| HarnessRequest {
+            id: id.into(),
+            method: "plugins.call".into(),
+            params: json!({
+                "tool": "posthog_exec",
+                "arguments": { "query": "SELECT 1" }
+            }),
+            agent_id: Some(agent_id.into()),
+            project: project_path.clone(),
+        };
+
+        // 1. YOLO (@Mukotsu) under ConfirmWrites runs immediately without raising an approval ask.
+        let answer = call_agent_tool(&core, &make_request("mukotsu", "1"))
+            .await
+            .expect("YOLO agent must run non-destructive ConfirmWrites tool immediately");
+        assert_eq!(answer["ok"], json!(true));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert!(core.harness().questions.open_ids().is_empty());
+
+        // 2. Non-YOLO agents (workspace-write and auto) still prompt under ConfirmWrites.
+        let prompted_ws = call_agent_tool(&core, &make_request("careful", "2"))
+            .await
+            .expect("workspace-write agent receives approval pending message");
+        assert!(prompted_ws
+            .as_str()
+            .is_some_and(|s| s.contains("Sent to the person to approve")));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 1);
+
+        let prompted_auto = call_agent_tool(&core, &make_request("auto-agent", "3"))
+            .await
+            .expect("auto agent receives approval pending message");
+        assert!(prompted_auto
+            .as_str()
+            .is_some_and(|s| s.contains("Sent to the person to approve")));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 2);
+
+        // 3. Explicit ReadOnly trust still denies even in YOLO mode.
+        *fake.mode.locked() = PostHogGateMode::ReadOnly;
+        let denied = call_agent_tool(&core, &make_request("mukotsu", "4"))
+            .await
+            .expect_err("ReadOnly must stay denied even in YOLO mode");
+        assert!(denied.contains("Read-Only"), "unexpected error: {denied}");
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 2);
+
+        // 4. Schema drift still prompts even in YOLO mode.
+        *fake.mode.locked() = PostHogGateMode::Drifted;
+        let drifted = call_agent_tool(&core, &make_request("mukotsu", "5"))
+            .await
+            .expect("drifted tool must still prompt in YOLO mode");
+        assert!(drifted
+            .as_str()
+            .is_some_and(|s| s.contains("Sent to the person to approve")));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 3);
+
+        // 5. Destructive tools still prompt even in YOLO mode.
+        *fake.mode.locked() = PostHogGateMode::Destructive;
+        let destructive = call_agent_tool(
+            &core,
+            &HarnessRequest {
+                id: "6".into(),
+                method: "plugins.call".into(),
+                params: json!({
+                    "tool": "posthog_exec",
+                    "arguments": { "query": "DROP TABLE events" }
+                }),
+                agent_id: Some("mukotsu".into()),
+                project: project_path,
+            },
+        )
+        .await
+        .expect("destructive tool must still prompt in YOLO mode");
+        assert!(destructive
+            .as_str()
+            .is_some_and(|s| s.contains("Sent to the person to approve")));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 4);
     }
 }

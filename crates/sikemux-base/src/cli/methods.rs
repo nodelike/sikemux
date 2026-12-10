@@ -20,6 +20,7 @@ pub const BROWSER_METHODS: &[&str] = &[
     "browser.record",
     "browser.wait",
     "browser.tab.close",
+    "browser.handoff",
     "browser.page",
 ];
 
@@ -88,11 +89,12 @@ pub const HARNESS_METHODS: &[&str] = &[
     "trigger.remove",
     "git.commit",
     "skills.manage",
-    "room.call",
+    "space.call",
     "app.console",
     "theme.read",
     "theme.set",
     "vault.list",
     "vault.request",
     "vault.fill",
+    "sikemux.drive",
 ];

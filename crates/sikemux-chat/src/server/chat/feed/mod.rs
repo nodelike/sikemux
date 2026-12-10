@@ -87,6 +87,7 @@ pub struct Inner {
     /// What viewers of the chat's share link wrote, oldest first.
     guests: Vec<GuestMessage>,
     triggers: Vec<ChatTrigger>,
+    asked_by: Vec<sikemux_view::task_list::TeammateAsk>,
     /// What the core's mailbox holds for the agent, as the agent will read it.
     mail: Vec<String>,
     goal: Option<ChatGoal>,
@@ -226,8 +227,15 @@ fn line_of(path: &std::path::Path, text: &str) -> Option<u64> {
     Some(before.matches('\n').count() as u64 + 1)
 }
 
-/// Every exchange with the person, and each shell command the agent ran with whether it failed.
-pub type HandedOver = (Vec<(String, String)>, Vec<(String, Option<bool>)>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exchange {
+    pub asked: String,
+    pub answered: String,
+    pub person: bool,
+}
+
+/// Every exchange the chat holds, and each shell command the agent ran with whether it failed.
+pub type HandedOver = (Vec<Exchange>, Vec<(String, Option<bool>)>);
 
 impl Feed {
     /// Whether the feed holds no rows folded from its events, as after it let them go.
@@ -306,6 +314,7 @@ impl Feed {
                 queued: Vec::new(),
                 guests: Vec::new(),
                 triggers: Vec::new(),
+                asked_by: Vec::new(),
                 mail: Vec::new(),
                 goal: None,
                 handoff: None,
@@ -424,6 +433,7 @@ impl Feed {
                 queued: Vec::new(),
                 guests: Vec::new(),
                 triggers: Vec::new(),
+                asked_by: Vec::new(),
                 mail: Vec::new(),
                 goal: None,
                 handoff: None,
@@ -533,6 +543,7 @@ impl Feed {
                 fold.set_queued(queued_view(&inner.queued));
                 fold.set_guests(inner.guests.clone());
                 fold.set_triggers(inner.triggers.clone());
+                fold.set_asked_by(inner.asked_by.clone());
                 fold.set_mail(&inner.mail);
                 fold.set_goal(inner.goal.clone());
                 fold.set_handoff(inner.handoff.clone());
@@ -844,6 +855,18 @@ impl Feed {
         inner.triggers = triggers.clone();
         if let Some(fold) = inner.fold.as_mut() {
             fold.set_triggers(triggers);
+            self.flush_locked(&mut inner);
+        }
+    }
+
+    pub fn set_asked_by(&self, asked_by: Vec<sikemux_view::task_list::TeammateAsk>) {
+        let mut inner = self.inner.locked();
+        if inner.asked_by == asked_by {
+            return;
+        }
+        inner.asked_by = asked_by.clone();
+        if let Some(fold) = inner.fold.as_mut() {
+            fold.set_asked_by(asked_by);
             self.flush_locked(&mut inner);
         }
     }
@@ -1287,6 +1310,15 @@ impl Feed {
         inner.replay.exchanges(count, longest)
     }
 
+    /// The newest exchanges with anyone (the person, triggers, board cards, or other agents),
+    /// as [`Replay::all_exchanges`] picks them.
+    pub fn all_exchanges(&self, count: usize, longest: usize) -> Vec<Exchange> {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.all_exchanges(count, longest)
+    }
+
     /// What the agent wrote back to its newest messages, as [`Replay::answers`] picks it.
     pub fn answers(&self, count: usize, longest: usize) -> Vec<String> {
         let mut inner = self.inner.locked();
@@ -1295,8 +1327,8 @@ impl Feed {
         inner.replay.answers(count, longest)
     }
 
-    /// Every exchange with the person, whole, and the commands the agent ran with their
-    /// outcomes, for another agent taking the chat over.
+    /// Every exchange (from the person, triggers, board cards, or other agents), whole, and the
+    /// commands the agent ran with their outcomes, for another agent taking the chat over.
     pub fn handed_over(&self) -> HandedOver {
         let mut inner = self.inner.locked();
         inner.replay.reload();
@@ -1335,6 +1367,13 @@ impl Feed {
         inner.replay.reload();
         self.account(&inner);
         inner.replay.person_wrote_directly()
+    }
+
+    pub fn has_person_prompt(&self) -> bool {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.has_person_prompt()
     }
 
     pub fn last_answer(&self) -> Option<String> {

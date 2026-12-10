@@ -25,6 +25,8 @@ type Reached<'a> = Doing<'a, Option<String>>;
 type Decision<'a> = (u64, &'a str);
 type Undone =
     for<'a> fn(&'a Arc<Core>, &'a str, Option<u64>, Decision<'a>, Overrule) -> Doing<'a, ()>;
+type ResolveAutoWorker =
+    for<'a> fn(&'a Arc<Core>, &'a str, &'a Path, &'a str) -> Doing<'a, Option<AutoWorker>>;
 
 /// An answer the person gave, for the agent it goes to.
 pub struct Overruled {
@@ -36,6 +38,15 @@ pub struct Overruled {
     pub note: String,
 }
 
+/// The launcher and model a role route picked for an automatic board trigger card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoWorker {
+    pub launcher: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 pub struct BoardAbove {
     /// The signed-in person's first name, for what they decide.
     pub person_name: fn(&Core) -> Option<String>,
@@ -43,13 +54,16 @@ pub struct BoardAbove {
     /// Knowledge is picked by the words of `task`, a lead's own, when given, and
     /// of the agent's card.
     pub memory_brief: fn(&Core, &str, Option<&str>) -> Option<String>,
-    /// Records a project decision change so memory deltas and search indexes stay fresh.
-    pub memory_decision_changed: fn(&Core, &str, String),
+    /// Syncs project decisions into the unified signed Kernel Spec ledger and delta stream.
+    pub memory_decision_changed:
+        fn(&Core, &str, Vec<sikemux_view::slice::Decision>, u64, bool, String),
     /// Hands an agent a note from the board about its cards, with a line for the app.
     pub messages_from_board: for<'a> fn(&'a Arc<Core>, String, String, String) -> Told<'a>,
     /// Hands an agent a trigger's note, reopening it when it has closed and waking it when it
     /// sleeps, and answers the agent that took it, or none when it could not be reopened.
     pub messages_reopening: for<'a> fn(&'a Arc<Core>, String, String, String) -> Reached<'a>,
+    /// A trigger's text as the letter its agent reads, under the given note.
+    pub trigger_letter: fn(String, String) -> String,
     /// Hands an agent the person's overruling of a decision as an answer.
     pub messages_overruled: for<'a> fn(&'a Arc<Core>, Overruled) -> Told<'a>,
     /// Whether a question the agent asked the person blocks it.
@@ -98,4 +112,7 @@ pub struct BoardAbove {
     /// Sends the home of the project at this folder a change to its record, to make once it is
     /// in reach, when another host keeps it; answers whether it went.
     pub records_post: fn(&Core, &str, &str, Value) -> bool,
+    /// Resolves the launcher, model and effort for an automatic board trigger card from the
+    /// project's role routing, or none to fall back to the default usable launcher.
+    pub resolve_auto_worker: ResolveAutoWorker,
 }

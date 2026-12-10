@@ -5,13 +5,14 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, WeakEntity,
 };
-use sikemux_view::calls::{CallKind, PersonCall};
+use sikemux_view::calls::{CallFront, PersonCall};
 
 use super::{
     asker_mark, profile_badge, prose, snooze_menu_items, snoozed_disclosure, tab_takeover_state,
     teammate_chip, TabTakeoverState,
 };
 use crate::core::Target;
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{self, radius_2, Tokens, SPACE_2};
 use crate::ui::{self, Button, Clicks, Variant};
@@ -211,8 +212,6 @@ pub(crate) fn ask_row(
     let hover = t.surface_hover;
     let id_open = call.id.clone();
     let title = prose::plain_name(call);
-    let prod = (call.kind == CallKind::Production)
-        .then(|| ui::icon(Icon::Rocket, 12.).text_color(t.warn).flex_none());
     let teammate = call
         .from_person
         .as_ref()
@@ -251,6 +250,7 @@ pub(crate) fn ask_row(
         .child(age)
         .child(snooze);
 
+    let proof = call.proof.as_ref().map(|badge| ui::proof_badge(badge, cx));
     div()
         .id(SharedString::from(format!("{id_prefix}-row-{}", call.id)))
         .group(row_group)
@@ -278,8 +278,7 @@ pub(crate) fn ask_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
                         .child(title),
-                )
-                .children(prod),
+                ),
         )
         .child(
             div()
@@ -287,12 +286,15 @@ pub(crate) fn ask_row(
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .children(proof)
                 .children(tab_profile)
                 .children(tab_btn.map(|btn| div().flex_none().child(btn)))
                 .children(teammate)
-                .child(asker_pill_slot(
-                    id_prefix, "asker", call, target, bench, read, cx,
-                ))
+                .children(
+                    (!call.asker.agent_id.is_empty()).then(|| {
+                        asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx)
+                    }),
+                )
                 .child(tail),
         )
         .into_any_element()
@@ -315,8 +317,6 @@ pub(crate) fn snoozed_ask_row(
     let id_open = call.id.clone();
     let id_wake = call.id.clone();
     let title = prose::plain_name(call);
-    let prod = (call.kind == CallKind::Production)
-        .then(|| ui::icon(Icon::Rocket, 12.).text_color(t.warn).flex_none());
     let teammate = call.from_person.as_ref().map(|person| {
         div()
             .opacity(0.55)
@@ -384,8 +384,7 @@ pub(crate) fn snoozed_ask_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
                         .child(title),
-                )
-                .children(prod),
+                ),
         )
         .child(
             div()
@@ -394,10 +393,10 @@ pub(crate) fn snoozed_ask_row(
                 .items_center()
                 .gap(px(8.))
                 .children(teammate)
-                .child(
+                .children((!call.asker.agent_id.is_empty()).then(|| {
                     asker_pill_slot(id_prefix, "snoozed-asker", call, target, bench, read, cx)
-                        .opacity(0.55),
-                )
+                        .opacity(0.55)
+                }))
                 .children(until)
                 .child(unsnooze),
         )
@@ -459,6 +458,16 @@ pub(super) fn asker_pill(
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> AnyElement {
+    if call.asker.agent_id.is_empty() {
+        if let Some(person) = &call.from_person {
+            return teammate_chip(
+                person,
+                true,
+                bench.upgrade().as_ref().map(|strong| strong.read(cx)),
+                cx,
+            );
+        }
+    }
     match bench.upgrade() {
         Some(strong) => asker_pill_in(call, target, bench, strong.read(cx), cx),
         None => crate::chat::unknown_agent_pill(
@@ -482,6 +491,11 @@ fn asker_pill_in(
     read: &Workbench,
     cx: &App,
 ) -> AnyElement {
+    if call.asker.agent_id.is_empty() {
+        if let Some(person) = &call.from_person {
+            return teammate_chip(person, true, Some(read), cx);
+        }
+    }
     if let Some(known) = read.agent_by_id(&call.asker.agent_id) {
         return crate::chat::agent_pill(&known, 11.5, bench, cx).into_any_element();
     }
@@ -517,7 +531,9 @@ fn tab_row_controls_in(
     t: &Tokens,
     cx: &App,
 ) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
-    let tab = call.tab.as_ref()?;
+    let Some(tab) = call.tab.as_ref() else {
+        return front_control(call, target, bench, id_prefix);
+    };
     let state = tab_takeover_state(bench_read, target.place(), tab, cx);
     let profile = bench_read
         .non_default_profile_name(tab.profile_id.as_deref())
@@ -577,4 +593,39 @@ fn tab_row_controls_in(
             .into_any_element(),
     };
     Some((profile, action))
+}
+
+fn front_control(
+    call: &PersonCall,
+    target: &Target,
+    bench: &WeakEntity<Workbench>,
+    id_prefix: &str,
+) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
+    let front = call.front.as_ref()?;
+    if !matches!(target.place(), Place::This) {
+        return None;
+    }
+    let (label, icon, variant) = match front {
+        CallFront::Tab { .. } => (t!("Open tab"), Icon::Globe, Variant::Outline),
+        CallFront::Simulator { named: true, .. } => {
+            (t!("Open simulator"), Icon::Phone, Variant::Primary)
+        }
+        CallFront::Simulator { .. } => (t!("Open simulator"), Icon::Phone, Variant::Outline),
+    };
+    let (bench, id) = (bench.clone(), call.id.clone());
+    let button = Button::new(
+        SharedString::from(format!("{id_prefix}-front-{}", call.id)),
+        label,
+        variant,
+    )
+    .icon(icon)
+    .sized(22., 8., 11.5)
+    .on_click(move |_, _, cx| {
+        cx.stop_propagation();
+        bench
+            .update(cx, |bench, cx| bench.open_call_front(&id, cx))
+            .ok();
+    })
+    .into_any_element();
+    Some((None, button))
 }

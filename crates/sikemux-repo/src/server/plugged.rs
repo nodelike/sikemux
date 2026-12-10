@@ -39,6 +39,7 @@ pub struct Gated {
     pub plugin: String,
     pub method: String,
     pub check: String,
+    pub bypass_in_yolo: bool,
 }
 
 pub trait Plugins: Send + Sync {

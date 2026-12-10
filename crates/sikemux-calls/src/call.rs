@@ -13,6 +13,8 @@ crate::calls! {
     "goalReports" GoalReports (crate::board::GoalReportsParams) -> Vec<sikemux_view::slice::GoalReport>;
     "chatGoalUndo" ChatGoalUndo (crate::board::ChatGoalParams) -> ();
     "openChief" OpenChief (crate::chief::OpenChiefParams) -> crate::chief::OpenedChief;
+    "openSpaceChief" OpenSpaceChief (crate::chief::OpenSpaceChiefParams) -> crate::chief::OpenedSpaceChief;
+    "ensureSpaceHome" EnsureSpaceHome (crate::chief::OpenSpaceChiefParams) -> crate::chief::SpaceHome;
     "takeOverChief" TakeOverChief (crate::chief::OpenChiefParams) -> crate::chief::OpenedChief;
     "runCustomCommand" RunCustomCommand (crate::custom_command::RunCustomParams) -> crate::custom_command::CommandRan;
     "hostDiagnosis" HostDiagnosis (crate::diagnosis::DiagnosisParams) -> sikemux_view::host_stats::HostDiagnosis;
@@ -37,9 +39,6 @@ crate::calls! {
     "promoteRules" PromoteRules (crate::memory::MemoryParams) -> sikemux_view::memory::MemoryView;
     "keepSeededRules" KeepSeededRules (crate::memory::KeepSeededParams) -> sikemux_view::memory::MemoryView;
     "seedRules" SeedRules (crate::memory::MemoryParams) -> sikemux_view::memory::MemoryView;
-    "dreamNow" DreamNow (crate::memory::DreamNowParams) -> sikemux_view::playbook::DreamState;
-    "dreamStop" DreamStop (crate::memory::MemoryParams) -> sikemux_view::playbook::DreamState;
-    "dreamUndo" DreamUndo (crate::memory::DreamChangeParams) -> sikemux_view::playbook::DreamState;
     "memoryCheckStale" MemoryCheckStale (crate::memory::MemoryCheckStaleParams) -> sikemux_view::playbook::Playbook;
     "moveAgentToProject" MoveAgentToProject (crate::move_agent::MoveParams) -> sikemux_view::workspace::WorkspaceAgent;
     "moveAgentToFolder" MoveAgentToFolder (crate::move_agent::MoveToFolder) -> sikemux_view::workspace::WorkspaceAgent;
@@ -86,6 +85,7 @@ crate::calls! {
     "vaultKeepNew" VaultKeepNew (crate::vault::KeepNewParams) -> ();
     "themeFromPixels" ThemeFromPixels (crate::wallpaper::PixelsParams) -> sikemux_view::theme::Theme;
     "accountPicture" AccountPicture (crate::account::AccountPictureParams) -> Option<crate::remote_image::PictureData>;
+    "orgLogo" OrgLogo (crate::account::OrgLogoParams) -> Option<crate::remote_image::PictureData>;
     "lsp.claim" LspClaim (crate::lsp::LspClaim) -> Vec<String>;
     "lsp.install" LspInstall (crate::lsp::LspLanguage) -> String;
     "lsp.start" LspStart (crate::lsp::LspServer) -> ();
@@ -127,6 +127,10 @@ crate::calls! {
     "reopenAgent" ReopenAgent (crate::params::AgentParams) -> crate::launching::SessionTaken;
     "handOff" HandOff (crate::chat::HandOffParams) -> crate::chat::ChatHandedOff;
     "dropHandoff" DropHandoff (crate::chat::DropHandoffParams) -> ();
+    "createBaton" CreateBaton (crate::baton::CreateBatonParams) -> crate::baton::BatonPacket;
+    "listBatons" ListBatons (crate::baton::ListBatonsParams) -> Vec<crate::baton::BatonPacket>;
+    "resumeBaton" ResumeBaton (crate::baton::ResumeBatonParams) -> crate::baton::BatonResumed;
+    "deleteBaton" DeleteBaton (crate::baton::DeleteBatonParams) -> ();
     "keepHistory" KeepHistory (crate::chat::KeepHistoryParams) -> ();
     "rotationBrief" RotationBrief (crate::chat::RotationBriefParams) -> crate::chat::RotationBriefRead;
     "agentSessions" AgentSessions (crate::saved::SessionSearchParams) -> Vec<sikemux_agents::sessions::search::SessionMatch>;
@@ -190,6 +194,7 @@ crate::calls! {
     "accountSignInCancel" AccountSignInCancel (crate::params::NoParams) -> ();
     "accountSignOut" AccountSignOut (crate::params::NoParams) -> ();
     "accountBringSeat" AccountBringSeat (crate::params::NoParams) -> crate::account::SeatFoldLink;
+    "accountJoinOrg" AccountJoinOrg (crate::account::JoinOrgParams) -> crate::account::JoinedOrg;
     "sshHosts" SshHosts (crate::params::NoParams) -> Vec<crate::ssh::SshHost>;
     "cancelResume" CancelResume (crate::agent_accounts::ChatAccountsParams) -> ();
     "forgetAgentStatus" ForgetAgentStatus (crate::agent_accounts::Forget) -> ();
@@ -269,6 +274,23 @@ crate::calls! {
     "questions" Questions (crate::params::NoParams) -> Vec<sikemux_view::questions::AgentQuestion>;
     "answerCall" AnswerCall (sikemux_view::calls::AnswerCallParams) -> ();
     "snoozeCall" SnoozeCall (sikemux_view::calls::SnoozeCallParams) -> ();
+    "sendTargets" SendTargets (crate::send_teammate::SendTargetsParams) -> Vec<crate::send_teammate::SendTeammateTarget>;
+    "teamPresence" TeamPresence (sikemux_view::teammates::TeamPresenceParams) -> Option<sikemux_view::teammates::TeamPresence>;
+    "teamOnline" TeamOnline (crate::params::NoParams) -> Vec<sikemux_view::teammates::OrgOnline>;
+    "forwardAskToTeammate" ForwardAskToTeammate (crate::send_teammate::ForwardAskParams) -> crate::send_teammate::SendDeliveryResult;
+    "reclaimForwardedAsk" ReclaimForwardedAsk (crate::send_teammate::ReclaimAskParams) -> ();
+    "sendBackForwardedAsk" SendBackForwardedAsk (crate::send_teammate::SendBackAskParams) -> ();
+    "sendArtifactToTeammate" SendArtifactToTeammate (crate::send_teammate::SendArtifactParams) -> crate::send_teammate::SendDeliveryResult;
+    "sendChatToTeammate" SendChatToTeammate (crate::send_teammate::SendChatParams) -> crate::send_teammate::SendDeliveryResult;
+    "sendScreenshotToTeammate" SendScreenshotToTeammate (crate::send_teammate::SendScreenshotParams) -> crate::send_teammate::SendDeliveryResult;
+    "cancelTeammateSend" CancelTeammateSend (crate::send_teammate::CancelSendParams) -> bool;
+    "continueReceivedChat" ContinueReceivedChat (crate::send_teammate::ContinueReceivedChatParams) -> crate::baton::BatonResumed;
+    "attentionState" AttentionState (crate::params::NoParams) -> sikemux_view::attention::AttentionStateView;
+    "setAttentionPolicy" SetAttentionPolicy (sikemux_view::attention::AttentionPolicy) -> sikemux_view::attention::AttentionStateView;
+    "flushDecisionDeck" FlushDecisionDeck (crate::attention::FlushDeckParams) -> crate::attention::FlushDeckResult;
+    "releaseOutboundBundle" ReleaseOutboundBundle (crate::attention::ReleaseBundleParams) -> ();
+    "graduatePlaybookRule" GraduatePlaybookRule (crate::playbook::GraduateRuleParams) -> sikemux_view::playbook::Playbook;
+    "dismissGraduationCandidate" DismissGraduationCandidate (crate::playbook::DismissGraduationParams) -> sikemux_view::playbook::Playbook;
     "callSeen" CallSeen (sikemux_view::calls::CallParams) -> ();
     "callNotMine" CallNotMine (sikemux_view::calls::CallParams) -> ();
     "placePin" PlacePin (sikemux_view::pins::PlacePinParams) -> sikemux_view::pins::PlacedPin;
@@ -372,6 +394,7 @@ crate::calls! {
     "board" Board (crate::board::BoardParams) -> crate::board::ProjectBoard;
     "projectTasks" ProjectTasks (crate::board::BoardParams) -> sikemux_view::task_list::ProjectTasks;
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
+    "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
     "boardAdd" BoardAdd (crate::board::BoardAddParams) -> crate::board::ProjectBoard;
     "boardHandOff" BoardHandOff (crate::board::BoardHandOffParams) -> crate::board::HandedOff;
     "boardResumeOwner" BoardResumeOwner (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
@@ -390,7 +413,11 @@ crate::calls! {
     "boardDecide" BoardDecide (crate::board::DecideParams) -> crate::board::ProjectBoard;
     "shareProject" ShareProject (crate::board::ShareProjectParams) -> sikemux_view::teammates::ProjectSharing;
     "unshareProject" UnshareProject (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
+    "setProjectSharePaused" SetProjectSharePaused (crate::board::SetSharePausedParams) -> sikemux_view::teammates::ProjectSharing;
+    "dismissShareSuggestion" DismissShareSuggestion (crate::board::DismissShareSuggestionParams) -> sikemux_view::teammates::TeamSharing;
+    "requestOrgRepoApproval" RequestOrgRepoApproval (crate::board::RequestOrgRepoApprovalParams) -> sikemux_view::teammates::TeamSharing;
     "projectSharing" ProjectSharing (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
+    "teamSharing" TeamSharing (crate::params::NoParams) -> sikemux_view::teammates::TeamSharing;
     "boardRetry" BoardRetry (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
     "boardPass" BoardPass (crate::board::BoardPassParams) -> crate::board::ProjectBoard;
     "boardNote" BoardNote (crate::board::BoardNoteParams) -> crate::board::ProjectBoard;
@@ -404,10 +431,11 @@ crate::calls! {
     "browserProfileSetSpace" BrowserProfileSetSpace (crate::browser_profiles::BrowserProfileSetSpaceParams) -> crate::browser_profiles::BrowserProfileSetSpaceAnswer;
     "browserProfileSetProject" BrowserProfileSetProject (crate::browser_profiles::BrowserProfileSetProjectParams) -> ();
     "browserProfileResolve" BrowserProfileResolve (crate::browser_profiles::BrowserProfileResolveParams) -> crate::browser_profiles::BrowserProfileResolveAnswer;
-    "roomList" RoomList (crate::rooms::RoomListParams) -> Vec<sikemux_view::rooms::RoomSummary>;
-    "roomFeed" RoomFeed (crate::rooms::RoomFeedParams) -> sikemux_view::rooms::RoomFeed;
-    "roomPost" RoomPost (crate::rooms::RoomPostParams) -> sikemux_view::rooms::RoomPost;
-    "roomPause" RoomPause (crate::rooms::RoomPauseParams) -> sikemux_view::rooms::RoomSummary;
-    "roomArtifact" RoomArtifact (crate::rooms::RoomArtifactParams) -> sikemux_view::rooms::RoomArtifactData;
-    "roomScoreRecord" RoomScoreRecord (crate::rooms::RoomScoreRecordParams) -> sikemux_view::rooms::RoomPost;
+    "browserStreamStart" BrowserStreamStart (crate::browser_stream::BrowserStreamStartParams) -> crate::browser_stream::BrowserStreamFrame;
+    "browserStreamNext" BrowserStreamNext (crate::browser_stream::BrowserStreamNextParams) -> crate::browser_stream::BrowserStreamFrame;
+    "browserStreamInput" BrowserStreamInput (crate::browser_stream::BrowserStreamInputParams) -> crate::browser_stream::BrowserStreamInputResult;
+    "browserStreamStop" BrowserStreamStop (crate::browser_stream::BrowserStreamStopParams) -> ();
+    "browserTabs" BrowserTabs (crate::browser_stream::BrowserTabsParams) -> crate::browser_stream::BrowserTabList;
+    "browserNewTab" BrowserNewTab (crate::browser_stream::BrowserNewTabParams) -> crate::browser_stream::BrowserTabOpened;
+    "browserCloseTab" BrowserCloseTab (crate::browser_stream::BrowserCloseTabParams) -> ();
 }

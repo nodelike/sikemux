@@ -1,4 +1,4 @@
-// AWS: a read-only aws tool for agents, on the profiles in ~/.aws/config.
+// AWS: an aws tool for agents, on the profiles in ~/.aws/config.
 // Every API call shells out to the `aws` CLI so the heavy SDK crates stay out
 // of the binary; the CLI reuses the user's existing SSO token cache and
 // ~/.aws/config resolution rules (sso_session refs, source_profile chains,
@@ -15,6 +15,7 @@ mod elb;
 mod error;
 mod logs;
 mod metrics;
+mod route53;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -53,7 +54,10 @@ impl Plugin for Aws {
         Box::pin(async move {
             match method {
                 "profiles" => reply(auth::profiles().await),
-                "status" => reply(auth::status(ctx).await),
+                "status" => {
+                    let fresh = input.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+                    reply(auth::status(ctx, fresh).await)
+                }
                 "setDefaultAccount" => {
                     let Account { profile } = params(input)?;
                     reply(Account {
@@ -75,7 +79,7 @@ impl Plugin for Aws {
 
     fn stream<'a>(
         &'a self,
-        _ctx: &'a PluginContext,
+        ctx: &'a PluginContext,
         method: &'a str,
         input: Value,
         sink: StreamSink,
@@ -84,7 +88,8 @@ impl Plugin for Aws {
             match method {
                 "signIn" => {
                     let ProfileParams { profile } = params(input)?;
-                    sink.send(reply(auth::sso_login(profile).await)?)
+                    let result = auth::sso_login(ctx, profile).await?;
+                    sink.send(reply(result)?)
                 }
                 _ => Err(PluginError::unknown_method(method)),
             }

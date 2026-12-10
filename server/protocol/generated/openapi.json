@@ -1698,6 +1698,14 @@
           "204": {
             "description": "The org's other members' hosts find it, and hear shares.changed. The account's registration of the project in any other org of its own ends in the same step."
           },
+          "403": {
+            "description": "The org has allowed repositories configured and this repository is not on its allowed list.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
           "404": {
             "description": "You are not in an org with that id whose Team plan is paid, or none of your hosts has that key.",
             "content": {
@@ -1972,8 +1980,8 @@
       "post": {
         "operationId": "joinOrg",
         "summary": "Accept an invite and join its org",
-        "security": [{ "session": [] }],
-        "description": "Only the phone's and the web app's sign-ins.",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2153,8 +2161,8 @@
       "get": {
         "operationId": "getOrgLogo",
         "summary": "An org's logo, as anyone in it",
-        "security": [{ "session": [] }],
-        "description": "Only the phone's and the web app's sign-ins.",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
         "parameters": [
           {
             "name": "orgId",
@@ -3768,6 +3776,405 @@
         }
       }
     },
+    "/v1/orgs/{orgId}/repos": {
+      "get": {
+        "operationId": "listOrgRepoRules",
+        "summary": "An org's allowed Git orgs and repositories, as any member",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The org's allowed Git org prefixes and single repositories, oldest first.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRuleList" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "addOrgRepoRule",
+        "summary": "Add an allowed Git org prefix or repository, as an owner or an admin",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/OrgRepoRuleAdd" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The normalized allowlist rule.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRule" }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not a valid OrgRepoRuleAdd, or the target is not a Git org prefix or repository address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "403": {
+            "description": "Only the org's owners and admins may do this.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "The org allows that target already, reached the rule limit, or its Team plan lapsed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/repos/{ruleId}": {
+      "delete": {
+        "operationId": "removeOrgRepoRule",
+        "summary": "Remove an allowed Git org prefix or repository, as an owner or an admin",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "ruleId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The rule is removed. Repositories already connected by members stay connected."
+          },
+          "403": {
+            "description": "Only the org's owners and admins may do this.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet. Or the org has no repository rule with that id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/repo-requests": {
+      "get": {
+        "operationId": "listOrgRepoRequests",
+        "summary": "Pending repository approval requests for an org (all pending for owners and admins, own pending for regular members)",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The pending repository approval requests, oldest first.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRequestList" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createOrgRepoRequest",
+        "summary": "Submit a repository for admin approval on the org's allowed list",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/OrgRepoRequestCreate" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The pending repository approval request.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRequest" }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not a valid OrgRepoRequestCreate, or the target is not a repository address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "The repository is already allowed by the org, already pending approval, or the org's Team plan lapsed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/repo-requests/{requestId}/approve": {
+      "post": {
+        "operationId": "approveOrgRepoRequest",
+        "summary": "Approve a pending repository request and add it to the org's allowed list, as an owner or an admin",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "requestId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The approved repository request.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRequest" }
+              }
+            }
+          },
+          "403": {
+            "description": "Only the org's owners and admins may do this.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or the org has no repository request with that id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "The request was already decided, the org reached the rule limit, or its Team plan lapsed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/repo-requests/{requestId}/deny": {
+      "post": {
+        "operationId": "denyOrgRepoRequest",
+        "summary": "Deny a pending repository request, as an owner or an admin",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "requestId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The denied repository request.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRequest" }
+              }
+            }
+          },
+          "403": {
+            "description": "Only the org's owners and admins may do this.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or the org has no repository request with that id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "The request was already decided.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/orgs/{orgId}/audit": {
       "get": {
         "operationId": "listOrgAudit",
@@ -5133,6 +5540,33 @@
         }
       }
     },
+    "/v1/vault/pq-key": {
+      "put": {
+        "operationId": "setVaultPqKey",
+        "summary": "Publish this host's ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/VaultPqKeyPut" }
+            }
+          }
+        },
+        "responses": {
+          "204": { "description": "The host's ML-KEM-768 key is stored." },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/vault/keys": {
       "put": {
         "operationId": "addVaultKeys",
@@ -6361,6 +6795,461 @@
         }
       }
     },
+    "/v1/orgs/{orgId}/mods/documents": {
+      "post": {
+        "operationId": "pushOrgModDocuments",
+        "summary": "Store encrypted org Shared Space or mod LWW-CRDT documents under the org vault key",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ModsPush" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What was stored and what conflicted.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ModsPushed" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid push payload or X-Org-Vault-Generation mismatch.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "403": {
+            "description": "Host does not hold the org vault key or Team plan is inactive.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Org or org vault not found.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "Org vault key generation changed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "413": {
+            "description": "Org sealed document limit exceeded.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "pullOrgModDocuments",
+        "summary": "Pull encrypted org Shared Space or mod LWW-CRDT documents and purges after a seq",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": { "$ref": "#/components/schemas/ModSeqParam" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Encrypted org documents and purges since the cursor.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ModsPulled" }
+              }
+            }
+          },
+          "400": {
+            "description": "since is missing or invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Account is not a member of that org.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/mods/{mod}/files": {
+      "get": {
+        "operationId": "listOrgModFiles",
+        "summary": "List encrypted 64-hex blob ids held for an org space or mod",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "mod",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Encrypted blob ids.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ModFiles" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid namespace id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Account is not a member of that org.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/mods/{mod}/files/{file}": {
+      "put": {
+        "operationId": "putOrgModFile",
+        "summary": "Store an encrypted 64-hex blob for an org space or mod under the org vault key",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "mod",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": { "type": "string", "format": "binary" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored or already present.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ModFileStored" }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing X-Org-Vault-Generation or invalid id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "403": {
+            "description": "Host does not hold the org vault key or Team plan is inactive.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "Org vault key generation changed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "413": {
+            "description": "File or org blob quota exceeded.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "Server keeps no files for org spaces.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "getOrgModFile",
+        "summary": "Read an encrypted 64-hex blob for an org space or mod",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "mod",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The sealed bytes.",
+            "content": {
+              "application/octet-stream": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "404": {
+            "description": "Org or file not found.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "removeOrgModFile",
+        "summary": "Remove an encrypted 64-hex blob from an org space or mod",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "mod",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "Removed." },
+          "403": {
+            "description": "Host does not hold the org vault key or Team plan is inactive.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/mods/{mod}/documents": {
+      "delete": {
+        "operationId": "purgeOrgModDocuments",
+        "summary": "Purge every document and blob of an org space or mod namespace",
+        "security": [{ "host": [] }],
+        "description": "Only a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "mod",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Purged.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ModsPurged" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid namespace id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires org owner/admin with active Team plan and org vault key.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Org or org vault not found.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/billing/catalog": {
       "get": {
         "operationId": "getBillingCatalog",
@@ -7248,6 +8137,351 @@
           }
         }
       }
+    },
+    "/v1/oauth/broker/{provider}/config": {
+      "get": {
+        "operationId": "getOauthBrokerConfig",
+        "summary": "Public OAuth client details for signing in to a brokered Remote MCP provider",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Public OAuth parameters for the provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OauthBrokerConfig" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The provider's OAuth app credentials are not configured on this server.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oauth/broker/{provider}/callback": {
+      "get": {
+        "operationId": "oauthBrokerCallback",
+        "summary": "Stateless OAuth redirect relay back to the desktop's local loopback listener",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirects the browser to the desktop's 127.0.0.1 loopback callback with the authorization code and unwrapped CSRF state."
+          },
+          "400": {
+            "description": "The OAuth state envelope is missing or invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oauth/broker/{provider}/exchange": {
+      "post": {
+        "operationId": "exchangeOauthBrokerCode",
+        "summary": "Statelessly exchange an OAuth authorization code and PKCE verifier for tokens using server-held client credentials",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OauthBrokerExchangeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tokens returned from the upstream provider without server-side persistence.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OauthBrokerTokens" }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body or redirect URI is invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "401": {
+            "description": "The upstream provider refused the authorization code or PKCE verifier.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The provider is not configured on this server or could not be reached.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oauth/broker/{provider}/refresh": {
+      "post": {
+        "operationId": "refreshOauthBrokerToken",
+        "summary": "Statelessly refresh an OAuth access token using server-held client credentials",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OauthBrokerRefreshRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Refreshed tokens returned from the upstream provider without server-side persistence.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OauthBrokerTokens" }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body is invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "401": {
+            "description": "The upstream provider refused the refresh token.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The provider is not configured on this server or could not be reached.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/oauth/broker/{provider}/revoke": {
+      "post": {
+        "operationId": "revokeOauthBrokerToken",
+        "summary": "Statelessly revoke an OAuth token at the upstream provider on sign-out",
+        "security": [],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OauthBrokerRevokeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Revocation sent, or the provider does not offer a revocation endpoint."
+          },
+          "400": {
+            "description": "The request body is invalid.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown broker provider.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "503": {
+            "description": "The provider is not configured on this server.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7332,6 +8566,11 @@
           "stashId": {
             "description": "The stash item the event is about. On stash events but stash.seen, which is about the whole stash.",
             "$ref": "#/components/schemas/StashItemId"
+          },
+          "foldId": {
+            "description": "The fold that finished, on orgs.changed.",
+            "type": "string",
+            "pattern": "^[0-9a-f-]{36}$"
           }
         },
         "required": ["id", "type", "at"],
@@ -7907,6 +9146,10 @@
           "doneWords": {
             "description": "What the confirmation screen says once the fold is done.",
             "type": "string"
+          },
+          "fromApp": {
+            "description": "True when the fold was started from the Sikemux app rather than the web app.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8622,6 +9865,18 @@
         "required": ["type"],
         "additionalProperties": false
       },
+      "LivePresence": {
+        "description": "Hosts only: an org teammate's live host presence changed.",
+        "type": "object",
+        "properties": {
+          "type": { "const": "presence" },
+          "org": { "$ref": "#/components/schemas/OrgId" },
+          "member": { "$ref": "#/components/schemas/OrgMemberId" },
+          "online": { "type": "boolean" }
+        },
+        "required": ["type", "org", "member", "online"],
+        "additionalProperties": false
+      },
       "LivePush": {
         "description": "Hosts only: deliver a notification to one of the account's phones. The blob is sealed on the host with a key only that phone has, and the server passes it on unread. The server answers with pushed.",
         "type": "object",
@@ -8743,7 +9998,8 @@
           { "$ref": "#/components/schemas/LiveRevoked" },
           { "$ref": "#/components/schemas/LivePing" },
           { "$ref": "#/components/schemas/LiveBye" },
-          { "$ref": "#/components/schemas/LivePushed" }
+          { "$ref": "#/components/schemas/LivePushed" },
+          { "$ref": "#/components/schemas/LivePresence" }
         ],
         "discriminator": { "propertyName": "type" }
       },
@@ -8820,10 +10076,11 @@
         "properties": {
           "macos": { "$ref": "#/components/schemas/ChannelVersions" },
           "linux": { "$ref": "#/components/schemas/ChannelVersions" },
+          "windows": { "$ref": "#/components/schemas/ChannelVersions" },
           "ios": { "$ref": "#/components/schemas/ChannelVersions" },
           "android": { "$ref": "#/components/schemas/ChannelVersions" }
         },
-        "required": ["macos", "linux", "ios", "android"],
+        "required": ["macos", "linux", "windows", "ios", "android"],
         "additionalProperties": false
       },
       "ModConflict": {
@@ -9065,6 +10322,116 @@
         "required": ["relays", "minimumVersions"],
         "additionalProperties": false
       },
+      "OauthBrokerConfig": {
+        "description": "Public OAuth client details the desktop needs to open a brokered provider's sign-in page.",
+        "type": "object",
+        "properties": {
+          "provider": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "clientId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "authorizationEndpoint": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "redirectUri": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "defaultScopes": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "maxItems": 64
+          },
+          "extraAuthParams": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OauthParam" },
+            "maxItems": 16
+          },
+          "issuer": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "issParameterSupported": { "type": "boolean" },
+          "sendResource": { "type": "boolean" }
+        },
+        "required": [
+          "provider",
+          "displayName",
+          "clientId",
+          "authorizationEndpoint",
+          "redirectUri",
+          "defaultScopes",
+          "extraAuthParams",
+          "issParameterSupported",
+          "sendResource"
+        ],
+        "additionalProperties": false
+      },
+      "OauthBrokerExchangeRequest": {
+        "description": "The authorization code and PKCE verifier the desktop sends to trade for tokens.",
+        "type": "object",
+        "properties": {
+          "code": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "codeVerifier": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 128
+          },
+          "redirectUri": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "resource": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "required": ["code", "codeVerifier", "redirectUri"],
+        "additionalProperties": false
+      },
+      "OauthBrokerRefreshRequest": {
+        "description": "A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server.",
+        "type": "object",
+        "properties": {
+          "refreshToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "resource": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "required": ["refreshToken"],
+        "additionalProperties": false
+      },
+      "OauthBrokerRevokeRequest": {
+        "description": "A token the desktop asks the broker to revoke at the upstream provider on sign-out.",
+        "type": "object",
+        "properties": {
+          "token": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "tokenTypeHint": { "type": "string", "minLength": 1, "maxLength": 64 }
+        },
+        "required": ["token"],
+        "additionalProperties": false
+      },
+      "OauthBrokerTokens": {
+        "description": "Tokens returned straight from the upstream provider to the desktop; the broker never stores them.",
+        "type": "object",
+        "properties": {
+          "accessToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192
+          },
+          "refreshToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192
+          },
+          "expiresIn": { "type": "integer", "minimum": 0 },
+          "scope": { "type": "string", "maxLength": 4096 }
+        },
+        "required": ["accessToken"],
+        "additionalProperties": false
+      },
+      "OauthParam": {
+        "description": "An extra query parameter a provider requires on its authorization URL.",
+        "type": "object",
+        "properties": {
+          "key": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "value": { "type": "string", "minLength": 1, "maxLength": 256 }
+        },
+        "required": ["key", "value"],
+        "additionalProperties": false
+      },
       "Org": {
         "description": "An org you are in.",
         "type": "object",
@@ -9116,6 +10483,11 @@
           "domain_joining_changed",
           "domain_ours_changed",
           "domain_removed",
+          "repo_rule_added",
+          "repo_rule_removed",
+          "repo_request_created",
+          "repo_request_approved",
+          "repo_request_denied",
           "policy_changed",
           "seat_moved",
           "vault_created",
@@ -9169,6 +10541,11 @@
             "$ref": "#/components/schemas/OrgTeamName"
           },
           "domain": { "$ref": "#/components/schemas/OrgDomainName" },
+          "repoRule": {
+            "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+            "type": "string",
+            "maxLength": 512
+          },
           "joining": { "$ref": "#/components/schemas/OrgDomainJoining" },
           "ours": {
             "description": "Whether a domain's addresses are the org's own, as an owner set it.",
@@ -9256,6 +10633,11 @@
         "properties": {
           "id": { "$ref": "#/components/schemas/OrgDomainId" },
           "domain": { "$ref": "#/components/schemas/OrgDomainName" },
+          "repoRule": {
+            "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+            "type": "string",
+            "maxLength": 512
+          },
           "joining": { "$ref": "#/components/schemas/OrgDomainJoining" },
           "record": { "$ref": "#/components/schemas/OrgDomainRecord" },
           "verifiedAt": {
@@ -9285,6 +10667,11 @@
         "type": "object",
         "properties": {
           "domain": { "$ref": "#/components/schemas/OrgDomainName" },
+          "repoRule": {
+            "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+            "type": "string",
+            "maxLength": 512
+          },
           "joining": { "$ref": "#/components/schemas/OrgDomainJoining" }
         },
         "required": ["domain", "joining"],
@@ -9503,6 +10890,12 @@
           "id": { "$ref": "#/components/schemas/OrgMemberId" },
           "role": { "$ref": "#/components/schemas/OrgRole" },
           "name": { "type": ["string", "null"], "maxLength": 256 },
+          "seatEmail": {
+            "description": "The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.",
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 320
+          },
           "imageUrl": {
             "type": ["string", "null"],
             "format": "uri",
@@ -9566,6 +10959,10 @@
           "hidden": {
             "description": "Only true: the host keeps what it holds of the org and shows nothing of it.",
             "type": "boolean"
+          },
+          "logo": {
+            "description": "Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.",
+            "$ref": "#/components/schemas/OrgLogoId"
           }
         },
         "required": ["id", "name", "role", "plan", "policy"],
@@ -9596,6 +10993,11 @@
           "orgId": { "$ref": "#/components/schemas/OrgId" },
           "name": { "$ref": "#/components/schemas/OrgName" },
           "domain": { "$ref": "#/components/schemas/OrgDomainName" },
+          "repoRule": {
+            "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+            "type": "string",
+            "maxLength": 512
+          },
           "joining": { "$ref": "#/components/schemas/OrgDomainJoining" },
           "seatFree": {
             "description": "Whether a seat is free for you now; joining is refused while none is.",
@@ -9642,6 +11044,123 @@
         "required": ["name"],
         "additionalProperties": false
       },
+      "OrgRepoRequest": {
+        "description": "A member's request to add a repository to an org's allowed repositories list.",
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/components/schemas/OrgRepoRequestId" },
+          "target": { "$ref": "#/components/schemas/OrgRepoRuleTarget" },
+          "status": { "$ref": "#/components/schemas/OrgRepoRequestStatus" },
+          "requestedBy": {
+            "description": "The name of the member who requested it, or null when unavailable.",
+            "type": ["string", "null"],
+            "maxLength": 256
+          },
+          "decidedBy": {
+            "description": "The name of the owner or admin who decided it, or null while pending.",
+            "type": ["string", "null"],
+            "maxLength": 256
+          },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "decidedAt": { "type": ["string", "null"], "format": "date-time" }
+        },
+        "required": [
+          "id",
+          "target",
+          "status",
+          "requestedBy",
+          "decidedBy",
+          "createdAt",
+          "decidedAt"
+        ],
+        "additionalProperties": false
+      },
+      "OrgRepoRequestCreate": {
+        "description": "A repository address submitted by a member for admin approval.",
+        "type": "object",
+        "properties": {
+          "target": { "$ref": "#/components/schemas/OrgRepoRuleTarget" }
+        },
+        "required": ["target"],
+        "additionalProperties": false
+      },
+      "OrgRepoRequestId": {
+        "description": "A repository approval request's id.",
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
+      "OrgRepoRequestList": {
+        "description": "Pending repository approval requests for an org, oldest first.",
+        "type": "object",
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrgRepoRequest" }
+          }
+        },
+        "required": ["requests"],
+        "additionalProperties": false
+      },
+      "OrgRepoRequestStatus": {
+        "description": "Whether a member's repository approval request is waiting, approved, or denied.",
+        "type": "string",
+        "enum": ["pending", "approved", "denied"]
+      },
+      "OrgRepoRule": {
+        "description": "An admin-approved Git org prefix or single repository for member auto-discovery.",
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/components/schemas/OrgRepoRuleId" },
+          "kind": { "$ref": "#/components/schemas/OrgRepoRuleKind" },
+          "host": { "type": "string", "minLength": 1, "maxLength": 253 },
+          "owner": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "repo": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "createdAt": { "type": "string", "format": "date-time" }
+        },
+        "required": ["id", "kind", "host", "owner", "repo", "createdAt"],
+        "additionalProperties": false
+      },
+      "OrgRepoRuleAdd": {
+        "description": "A Git org prefix or repository address to allowlist for member discovery.",
+        "type": "object",
+        "properties": {
+          "target": { "$ref": "#/components/schemas/OrgRepoRuleTarget" }
+        },
+        "required": ["target"],
+        "additionalProperties": false
+      },
+      "OrgRepoRuleId": {
+        "description": "An allowed repository rule's id.",
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
+      "OrgRepoRuleKind": {
+        "description": "Whether an allowlist rule covers an entire Git org prefix or a single repository.",
+        "type": "string",
+        "enum": ["git_org", "repo"]
+      },
+      "OrgRepoRuleList": {
+        "description": "The org's allowed Git orgs and repositories, oldest first.",
+        "type": "object",
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrgRepoRule" }
+          }
+        },
+        "required": ["rules"],
+        "additionalProperties": false
+      },
+      "OrgRepoRuleTarget": {
+        "description": "A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
       "OrgRole": {
         "description": "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.",
         "type": "string",
@@ -9686,6 +11205,16 @@
             "description": "The account's own registrations with the org.",
             "type": "array",
             "items": { "$ref": "#/components/schemas/SharedProject" }
+          },
+          "allowedRepos": {
+            "description": "Admin-approved Git org prefixes and single repositories for local discovery on this host.",
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrgRepoRule" }
+          },
+          "pendingRepoRequests": {
+            "description": "Normalized repository addresses this account has requested for approval in this org.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 512 }
           }
         },
         "required": ["org", "members", "shares", "mine"],
@@ -9981,6 +11510,14 @@
           "computer": {
             "description": "The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.",
             "type": "string"
+          },
+          "pqKey": {
+            "description": "The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published.",
+            "$ref": "#/components/schemas/VaultPqKey"
+          },
+          "pqKeySignature": {
+            "description": "The host's Ed25519 signature binding pqKey to hostKey.",
+            "$ref": "#/components/schemas/VaultPqKeySignature"
           }
         },
         "required": ["hostKey", "member"],
@@ -10164,7 +11701,7 @@
         "description": "The org's key sealed for one host, in URL-safe base64.",
         "type": "string",
         "pattern": "^[A-Za-z0-9_-]+$",
-        "maxLength": 256
+        "maxLength": 4096
       },
       "OrgWrappedKey": {
         "description": "The org's key, sealed for one member's host.",
@@ -10479,7 +12016,7 @@
       "Platform": {
         "description": "A web client is the web app in a browser, which may only read its hosts' look.",
         "type": "string",
-        "enum": ["macos", "linux", "ios", "android", "web"]
+        "enum": ["macos", "linux", "windows", "ios", "android", "web"]
       },
       "PluginId": {
         "description": "The connector a sign-in is for, such as sikemux.github.",
@@ -10894,6 +12431,10 @@
           "you": {
             "description": "Whether this is the account asking.",
             "type": "boolean"
+          },
+          "online": {
+            "description": "Whether this member currently has a live host connected.",
+            "type": "boolean"
           }
         },
         "required": ["id", "name", "imageUrl", "you"],
@@ -11007,7 +12548,13 @@
         "properties": {
           "org": { "$ref": "#/components/schemas/OrgId" },
           "project": { "$ref": "#/components/schemas/ProjectKey" },
-          "host": { "$ref": "#/components/schemas/DeviceKey" }
+          "host": { "$ref": "#/components/schemas/DeviceKey" },
+          "repo": {
+            "description": "The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
         },
         "required": ["org", "project", "host"],
         "additionalProperties": false
@@ -11533,6 +13080,11 @@
             "description": "Entries removed from the vault, each at its last revision. A removed entry's id never comes back: the server refuses a write to it and a host takes no entry under it. Absent means none.",
             "type": "array",
             "items": { "$ref": "#/components/schemas/VaultEnded" }
+          },
+          "hostPqKeys": {
+            "description": "The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping.",
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/VaultHostPqKey" }
           }
         },
         "required": [
@@ -11639,6 +13191,17 @@
         "minimum": 1,
         "maximum": 999999999
       },
+      "VaultHostPqKey": {
+        "description": "One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.",
+        "type": "object",
+        "properties": {
+          "hostKey": { "$ref": "#/components/schemas/DeviceKey" },
+          "pqKey": { "$ref": "#/components/schemas/VaultPqKey" },
+          "signature": { "$ref": "#/components/schemas/VaultPqKeySignature" }
+        },
+        "required": ["hostKey", "pqKey", "signature"],
+        "additionalProperties": false
+      },
       "VaultKeysAdd": {
         "description": "A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself.",
         "type": "object",
@@ -11653,6 +13216,26 @@
         },
         "required": ["generation", "keys"],
         "additionalProperties": false
+      },
+      "VaultPqKey": {
+        "description": "A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url.",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{1579}$"
+      },
+      "VaultPqKeyPut": {
+        "description": "A host publishes its ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps.",
+        "type": "object",
+        "properties": {
+          "pqKey": { "$ref": "#/components/schemas/VaultPqKey" },
+          "signature": { "$ref": "#/components/schemas/VaultPqKeySignature" }
+        },
+        "required": ["pqKey", "signature"],
+        "additionalProperties": false
+      },
+      "VaultPqKeySignature": {
+        "description": "The host's Ed25519 signature, in unpadded base64url, over `sikemux-vault-pq-key|v1|<hostKey>|<pqKey>`.",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{86}$"
       },
       "VaultRevision": {
         "description": "How many times an entry was written. It starts at 1 and goes up by one each write.",

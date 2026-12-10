@@ -53,7 +53,6 @@ pub fn of(kind: PaneKind) -> Kind {
         PaneKind::InstallSikemux => kind_of(Icon::Server, "Sikemux", Never, true),
         PaneKind::Stash => kind_of(Icon::Stack, t!("Stash"), Never, true),
         PaneKind::Hosts => kind_of(Icon::Gauge, t!("Devices"), Never, true),
-        PaneKind::Room => kind_of(Icon::Message, t!("Room"), Always, true),
         PaneKind::Unknown => kind_of(Icon::Window, t!("Needs a newer Sikemux"), Never, true),
     }
 }
@@ -134,7 +133,6 @@ pub fn make(
 ) {
     match kind {
         PaneKind::Git => bench.git_pane(window, cx),
-        PaneKind::Room => bench.ensure_front_room(window, cx),
         PaneKind::Agent
         | PaneKind::Terminal
         | PaneKind::Files
@@ -147,11 +145,11 @@ pub fn make(
     }
 }
 
-/// Draws the view `id` of `tab`, a `kind` showing `target`.
+/// Draws the view `id` of `drawn`, a `kind` showing `target`.
 pub fn draw(
     kind: PaneKind,
     bench: &Workbench,
-    tab: &str,
+    drawn: crate::panes::DrawnTab<'_>,
     id: &str,
     target: &str,
     window: &Window,
@@ -162,22 +160,29 @@ pub fn draw(
             .child(crate::terminal::pane(
                 bench,
                 &cx.entity(),
-                &bench.place(),
+                drawn.place,
                 target,
                 cx,
             ))
             .into_any_element(),
         PaneKind::Files => ui::pane(cx)
-            .child(crate::editor::pane(bench, &cx.entity(), target, window, cx))
+            .child(crate::editor::pane(
+                bench,
+                &cx.entity(),
+                drawn.place,
+                target,
+                drawn.in_front,
+                window,
+                cx,
+            ))
             .into_any_element(),
-        PaneKind::Git => crate::git::pane(bench, window, cx),
-        PaneKind::Agent => crate::home::agent_view(bench, tab, id, target, cx),
-        PaneKind::Desk => crate::desk::pane(bench, target, window, cx),
+        PaneKind::Git => crate::git::pane(bench, drawn.place, target, drawn.in_front, window, cx),
+        PaneKind::Agent => crate::home::agent_view(bench, drawn, id, target, cx),
+        PaneKind::Desk => crate::desk::pane(bench, drawn, target, window, cx),
         PaneKind::ProjectSettings => crate::playbook::pane(bench, target, window, cx),
         PaneKind::InstallSikemux => crate::hosts::install_pane::pane(bench, target, cx),
         PaneKind::Stash => crate::stash::pane(bench, cx),
         PaneKind::Hosts => crate::hosts::page::pane(bench, target, window, cx),
-        PaneKind::Room => crate::rooms::pane(bench, target, window, cx),
         PaneKind::Unknown => ui::pane(cx)
             .child(
                 div()
@@ -216,7 +221,6 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
             Some(page) => page.focus(window, cx),
             None => bench.keys.focus.focus(window, cx),
         },
-        PaneKind::Room => crate::rooms::focus(bench, target, window, cx),
         PaneKind::Files
         | PaneKind::Git
         | PaneKind::ProjectSettings

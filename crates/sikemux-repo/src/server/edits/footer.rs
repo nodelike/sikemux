@@ -29,14 +29,43 @@ use crate::server::repo_events::CommitMade;
 use crate::server::Core;
 use crate::trailers::{self, Agent, Commit, PendingNote};
 
-/// Whether commits made in `dir` may name the agents that wrote them. Work
-/// repositories turn it off with `git config sikemux.attribution false`.
+fn git_bool_config(dir: &Path, key: &str) -> Option<bool> {
+    git(dir, &["config", "--type=bool", "--get", key])
+        .ok()
+        .map(|value| value.trim() != "false")
+}
+
+/// Whether commits made in `dir` may name the agents that wrote them.
+/// Repositories or global git config turn it off with
+/// `git config --bool sikemux.trailers false` (or `sikemux.attribution false`).
 pub fn attributed(dir: &Path) -> bool {
-    git(
-        dir,
-        &["config", "--type=bool", "--get", "sikemux.attribution"],
-    )
-    .map_or(true, |value| value.trim() != "false")
+    if let Some(enabled) = git_bool_config(dir, "sikemux.trailers") {
+        return enabled;
+    }
+    git_bool_config(dir, "sikemux.attribution").unwrap_or(true)
+}
+
+/// Whether the git checkout `dir` lies in belongs to a Sikemux-managed project
+/// (its main checkout, a linked worktree, a child repository inside it, or a
+/// monorepo containing a project registered at a subfolder).
+pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
+    let Ok(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let canonical =
+        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
+    let top = canonical(Path::new(top.trim()));
+    let main_top = crate::git::main_checkout(&top)
+        .map(|main| canonical(&main))
+        .unwrap_or(top);
+    core.workspaces().project_paths().iter().any(|project| {
+        let project = canonical(project);
+        main_top.starts_with(&project)
+            || (project.starts_with(&main_top)
+                && crate::git::main_checkout(&project)
+                    .map(|main| canonical(&main))
+                    .is_some_and(|main| main == main_top))
+    })
 }
 
 /// The footer of a commit the core makes by itself for `signers`, such as a land check's fix
@@ -53,26 +82,121 @@ pub fn of_core_commit(
     }
 }
 
-/// Whether `text` credits Claude, as a Co-Authored-By trailer or a "Generated
-/// with Claude Code" line does. The person never wants that on anything an
-/// agent writes; Sikemux's footer credits the agent already.
+/// Whether `text` credits Claude in its trailing footer outside fenced code blocks, as a
+/// Co-Authored-By trailer or a "Generated with Claude Code" line does. Quoting those lines
+/// inside fenced code blocks or body prose is ignored.
 pub fn credits_claude(text: &str) -> bool {
-    text.lines().any(is_claude_credit)
+    !trailing_claude_credit_indices(text).is_empty()
 }
 
-/// `text` without its lines crediting Claude.
+/// `text` without its trailing lines crediting Claude outside fenced code blocks.
 pub fn without_claude_credit(text: &str) -> String {
+    let drop_indices = trailing_claude_credit_indices(text);
+    if drop_indices.is_empty() {
+        return text.trim_end().to_owned();
+    }
     let kept: Vec<&str> = text
         .lines()
-        .filter(|line| !is_claude_credit(line))
+        .enumerate()
+        .filter(|(idx, _)| !drop_indices.contains(idx))
+        .map(|(_, line)| line)
         .collect();
     kept.join("\n").trim_end().to_owned()
 }
 
+fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start();
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    (count >= 3).then_some((first, count))
+}
+
+fn trailing_claude_credit_indices(text: &str) -> std::collections::HashSet<usize> {
+    let mut active_fence: Option<(u8, usize)> = None;
+    let annotated: Vec<(usize, &str, bool)> = text
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            let inside = if let Some((ch, count)) = active_fence {
+                if let Some((end_ch, end_count)) = fence_marker(line) {
+                    let rest = line
+                        .trim_start()
+                        .get(end_count..)
+                        .map(str::trim)
+                        .unwrap_or_default();
+                    if end_ch == ch && end_count >= count && rest.is_empty() {
+                        active_fence = None;
+                    }
+                }
+                true
+            } else if let Some(marker) = fence_marker(line) {
+                active_fence = Some(marker);
+                true
+            } else {
+                false
+            };
+            (idx, line, inside)
+        })
+        .collect();
+
+    let mut matches = std::collections::HashSet::new();
+    for (idx, line, inside) in annotated.into_iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !matches.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if inside {
+            break;
+        }
+        if is_claude_credit(line) {
+            matches.insert(idx);
+        } else if is_trailer_or_divider(trimmed) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    matches
+}
+
+fn is_trailer_or_divider(trimmed: &str) -> bool {
+    if trimmed.len() >= 3
+        && (trimmed.bytes().all(|b| b == b'-')
+            || trimmed.bytes().all(|b| b == b'*')
+            || trimmed.bytes().all(|b| b == b'_'))
+    {
+        return true;
+    }
+    let Some((key, value)) = trimmed.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && !value.trim().is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn is_claude_credit(line: &str) -> bool {
-    let line = line.trim().to_lowercase();
-    (line.contains("claude") || line.contains("anthropic"))
-        && (line.starts_with("co-authored-by:") || line.contains("generated with"))
+    let trimmed = line.trim();
+    if trimmed.starts_with('>') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.contains("claude") || lower.contains("anthropic")) {
+        return false;
+    }
+    if lower.starts_with("co-authored-by:") {
+        return true;
+    }
+    let stripped = lower.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    stripped.starts_with("generated with")
 }
 
 /// The footer for committing what `dir` has staged, or what `index` holds when
@@ -466,6 +590,9 @@ pub async fn call(
         serde_json::from_value(request.params.clone()).map_err(|error| error.to_string())?;
     let (core, dir) = (core.clone(), PathBuf::from(&request.project));
     let (footer, note) = blocking(move || {
+        if !in_managed_project(&core, &dir) {
+            return Ok((Vec::new(), None));
+        }
         if let Some(remaking) = (!pending.amend).then(|| remaking(&dir)).flatten() {
             return Ok(remade(&core, &dir, pending.index.as_deref(), &remaking)?);
         }
@@ -511,7 +638,7 @@ pub fn commit(
                 .collect()
         })
         .unwrap_or_default();
-    let signed = !staged.is_empty() || fallback.is_some();
+    let signed = in_managed_project(core, dir) && (!staged.is_empty() || fallback.is_some());
     let mut command = crate::git::git_command(dir);
     command.args(["commit", "-F", "-"]).args(args);
     if signed {
@@ -573,6 +700,9 @@ pub async fn made(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
     let agent = (request.agent_id.clone()).ok_or("only an agent's commits are told")?;
     let (core, dir) = (core.clone(), PathBuf::from(&request.project));
     blocking(move || {
+        if !in_managed_project(&core, &dir) {
+            return Ok(Value::Null);
+        }
         head_made(&core, &agent, &dir)?;
         Ok(Value::Null)
     })
@@ -687,5 +817,50 @@ mod tests {
         let wrote = note::read(&dir, &[sha.as_str()], &hosts);
         let wrote = &wrote[&sha];
         assert!(keys.iter().all(|key| wrote.contains_key(key)));
+    }
+
+    #[test]
+    fn credits_claude_matches_trailing_footers_only_and_ignores_code_fences_and_discussions() {
+        assert!(credits_claude(
+            "Fix bug\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
+        ));
+        assert!(credits_claude(
+            "Fix bug\n\nCo-Authored-By: Claude Opus <noreply@anthropic.com>\nSigned-off-by: Alice <a@b.com>"
+        ));
+        assert!(credits_claude(
+            "## Summary\n- Done\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
+        ));
+        assert_eq!(
+            without_claude_credit("Fix bug\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n"),
+            "Fix bug"
+        );
+
+        let quoted_fence = "Repro:\n```\nCo-Authored-By: Claude <noreply@anthropic.com>\n🤖 Generated with Claude Code\n```\n";
+        assert!(!credits_claude(quoted_fence));
+        assert_eq!(without_claude_credit(quoted_fence), quoted_fence.trim_end());
+
+        let discussion = "Bug report: \"Generated with Claude Code\" caused false positives.\n\nWe fixed it in footer.rs.";
+        assert!(!credits_claude(discussion));
+
+        let title = "Fix credits_claude false positive on \"Generated with Claude Code\"";
+        assert!(!credits_claude(title));
+
+        let blockquote = "Summary:\n> Co-Authored-By: Claude <noreply@anthropic.com>";
+        assert!(!credits_claude(blockquote));
+    }
+
+    #[test]
+    fn sikemux_trailers_config_turns_off_trailers_and_overrides_attribution() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = sikemux_process::files::real_path(root.path()).unwrap();
+        git_in(&dir, &["init", "-q", "-b", "main"]);
+        assert!(attributed(&dir));
+
+        git_in(&dir, &["config", "--bool", "sikemux.trailers", "false"]);
+        assert!(!attributed(&dir));
+
+        git_in(&dir, &["config", "--bool", "sikemux.attribution", "false"]);
+        git_in(&dir, &["config", "--bool", "sikemux.trailers", "true"]);
+        assert!(attributed(&dir));
     }
 }

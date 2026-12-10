@@ -1,6 +1,7 @@
 import type { Server } from "node:http";
 
 import type { Verifier } from "../auth.ts";
+import { teamActive } from "../billing/team.ts";
 import type { Database } from "../db.ts";
 import type { RateLimiter } from "../limits.ts";
 import type { Logger } from "../log.ts";
@@ -46,7 +47,14 @@ export const LIVE_PATH = "/v1/live";
 export function attachLive(server: Server, services: LiveServices): Live {
   const options = { ...LIVE_OPTIONS, ...services.options };
   const { database, limiter, log, appOrigin } = services;
-  const hub = new Hub(options);
+  let stopping = false;
+  const hub = new Hub(options, (userId) => {
+    if (stopping) return;
+    void broadcastHostPresence(database.db, hub, userId, () => stopping).catch(
+      (error: unknown) =>
+        log.warn({ err: error }, "broadcasting host presence failed"),
+    );
+  });
   const lastSeen = new LastSeenBatcher(
     database.db,
     log,
@@ -74,7 +82,6 @@ export function attachLive(server: Server, services: LiveServices): Live {
     open: () => hub.open,
     accept: (ws, ip) => new LiveSocket(ws, ip, context).start(),
   });
-  let stopping = false;
 
   const watchers = services.watchers ?? [];
   let listener: Listener | undefined = listenForEvents(
@@ -115,4 +122,38 @@ export function attachLive(server: Server, services: LiveServices): Live {
       listener = undefined;
     },
   };
+}
+
+async function broadcastHostPresence(
+  db: Database["db"],
+  hub: Hub,
+  userId: string,
+  isStopping: () => boolean,
+) {
+  const peers = await db
+    .selectFrom("org_users as self")
+    .innerJoin("orgs", "orgs.id", "self.org_id")
+    .innerJoin("org_users as peer", (join) =>
+      join
+        .onRef("peer.org_id", "=", "self.org_id")
+        .onRef("peer.user_id", "!=", "self.user_id"),
+    )
+    .select([
+      "self.org_id as org",
+      "self.id as member",
+      "peer.user_id as peerUserId",
+    ])
+    .where("self.user_id", "=", userId)
+    .where(teamActive)
+    .execute();
+  if (isStopping() || peers.length === 0) return;
+  const online = hub.hasHost(userId);
+  for (const { org, member, peerUserId } of peers) {
+    hub.notifyHostPresence(peerUserId, {
+      type: "presence",
+      org,
+      member,
+      online,
+    });
+  }
 }

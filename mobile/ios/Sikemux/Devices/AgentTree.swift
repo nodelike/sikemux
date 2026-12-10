@@ -326,8 +326,7 @@ private struct TreePath: Shape {
     let depth: Int
     let lines: [AgentTree.Line]
     let open: Bool
-    /// The gap between rows, which the spines run across.
-    private let gap: CGFloat = 2
+    private let overlap: CGFloat = 0.5
 
     func path(in rect: CGRect) -> Path {
         let middle = rect.midY
@@ -339,14 +338,14 @@ private struct TreePath: Shape {
             case .blank:
                 break
             case .through, .tick:
-                path.move(to: CGPoint(x: spine, y: -gap))
-                path.addLine(to: CGPoint(x: spine, y: rect.maxY + gap))
+                path.move(to: CGPoint(x: spine, y: -overlap))
+                path.addLine(to: CGPoint(x: spine, y: rect.maxY + overlap))
                 if line == .tick {
                     path.move(to: CGPoint(x: spine, y: middle))
                     path.addLine(to: CGPoint(x: spine + 8, y: middle))
                 }
             case .corner:
-                path.move(to: CGPoint(x: spine, y: -gap))
+                path.move(to: CGPoint(x: spine, y: -overlap))
                 path.addLine(to: CGPoint(x: spine, y: middle - 4))
                 path.addQuadCurve(to: CGPoint(x: spine + 4, y: middle), control: CGPoint(x: spine, y: middle))
                 path.addLine(to: CGPoint(x: spine + 8, y: middle))
@@ -354,7 +353,7 @@ private struct TreePath: Shape {
         }
         if open {
             path.move(to: CGPoint(x: x(depth), y: middle + 12))
-            path.addLine(to: CGPoint(x: x(depth), y: rect.maxY + gap))
+            path.addLine(to: CGPoint(x: x(depth), y: rect.maxY + overlap))
         }
         return path
     }

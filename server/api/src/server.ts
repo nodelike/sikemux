@@ -7,7 +7,6 @@ import type { Duplex } from "node:stream";
 import { appleSignIn } from "./account/apple.ts";
 import { clerkMacSignIn } from "./devices/mac-sign-in.ts";
 import { workGoogle } from "./account/work-google.ts";
-import { admittingVerifier } from "./account/admission.ts";
 import { clerkBackend } from "./account/clerk.ts";
 import { sweepClerk } from "./account/clerk-sweeper.ts";
 import { ReviewAccount } from "./account/review-sign-in.ts";
@@ -25,6 +24,7 @@ import { HookHosts } from "./hooks/hosts.ts";
 import { attachHooks } from "./hooks/server.ts";
 import { Presence } from "./live/hub.ts";
 import { attachLive } from "./live/server.ts";
+import { createOauthBroker } from "./oauth-broker/providers.ts";
 import { openPreviews } from "./pages/preview/previews.ts";
 import { PageViewBatcher } from "./pages/store.ts";
 import { resendInviteMailer } from "./orgs/mail.ts";
@@ -48,7 +48,7 @@ const SWEEP_MS = 60_000;
 
 export async function startServer(config: Config, log: Logger) {
   const database = openDatabase(config.databaseUrl, log);
-  const signInVerifier = clerkVerifier({
+  const verifier = clerkVerifier({
     issuer: config.clerkIssuer,
     macClientId: config.macClientId,
     authorizedParties: [config.appOrigin],
@@ -61,13 +61,6 @@ export async function startServer(config: Config, log: Logger) {
     log.warn(
       "CLERK_SECRET_KEY is not set: deleted accounts and removed phones' sessions wait to be deleted in Clerk",
     );
-  const verifier = admittingVerifier(
-    signInVerifier,
-    database.db,
-    clerk,
-    config.addressProofKey,
-    log,
-  );
   const review =
     config.reviewAccountUserId && clerk
       ? new ReviewAccount(config.reviewAccountUserId)
@@ -154,6 +147,13 @@ export async function startServer(config: Config, log: Logger) {
   const inviteMail = config.resend ? resendInviteMailer(config.resend) : null;
   if (!inviteMail)
     log.warn("RESEND_API_KEY is not set: email org invites answer unavailable");
+  const configuredBrokerProviders = Object.keys(config.oauthBroker);
+  if (configuredBrokerProviders.length > 0)
+    log.info(
+      { providers: configuredBrokerProviders },
+      "stateless Remote MCP OAuth broker configured",
+    );
+  const oauthBroker = createOauthBroker(config.oauthBroker, config.apiOrigin);
   const standing = new StandingCache();
   attachStandingCache(database.db, standing);
   const pageViews = new PageViewBatcher(database.db, log);
@@ -188,9 +188,9 @@ export async function startServer(config: Config, log: Logger) {
     appOrigin: config.appOrigin,
     apiOrigin: config.apiOrigin,
     verifier,
-    signInVerifier,
     addressProofKey: config.addressProofKey,
     workGoogle: config.workGoogle ? workGoogle(config.workGoogle) : null,
+    oauthBroker,
     limiter,
     relayAccess,
     clerk,

@@ -72,6 +72,7 @@ fun AccountSheet(
     onDelete: () -> Unit,
     onClose: () -> Unit,
     onOpened: () -> Unit = {},
+    onPlaybook: (() -> Unit)? = null,
 ) {
     val engine = LocalHaptics.current
     val scope = rememberCoroutineScope()
@@ -112,6 +113,18 @@ fun AccountSheet(
                     icon = { BrandMark(PhoneIcons.Bell, size = 18.dp, tint = SikemuxTheme.palette.secondary) },
                     end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
                 )
+                if (onPlaybook != null) {
+                    InsetDivider()
+                    InsetActionRow(
+                        title = "Attention and Playbook",
+                        onClick = {
+                            engine.tabSwitch()
+                            onPlaybook()
+                        },
+                        icon = { BrandMark(PhoneIcons.Settings, size = 18.dp, tint = SikemuxTheme.palette.secondary) },
+                        end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
+                    )
+                }
                 InsetDivider()
                 LockRow(store = lock)
                 InsetDivider()

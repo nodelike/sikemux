@@ -115,9 +115,15 @@ fn find(core: &Core, project: &str) -> Vec<SeededRule> {
         .unwrap_or_default()
 }
 
-/// Where the model is asked: the core's own folder, outside every project.
+/// Where the model is asked: a folder of the core's own, outside every project.
 fn asked_in(core: &Core) -> PathBuf {
-    (core.memory().folder.clone()).unwrap_or_else(std::env::temp_dir)
+    let Some(folder) = core.memory().seeding.clone() else {
+        return std::env::temp_dir();
+    };
+    match std::fs::create_dir_all(&folder) {
+        Ok(()) => folder,
+        Err(_) => std::env::temp_dir(),
+    }
 }
 
 #[derive(Deserialize)]

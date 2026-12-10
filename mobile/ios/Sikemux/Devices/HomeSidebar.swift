@@ -31,11 +31,22 @@ enum HomeSection: String, CaseIterable, Hashable {
     }
 }
 
+enum ProjectSidebarStanding: Hashable {
+    case needsYou(Int)
+    case working
+    case done
+    case quiet
+}
+
 struct SidebarProject: Identifiable, Hashable {
     let key: String
     let name: String
     let shared: SharedOrg?
     let agentCount: Int
+    let asksCount: Int
+    let artifactsCount: Int
+    let crew: [String]
+    let standing: ProjectSidebarStanding
     let pathsByCore: [String: Set<String>]
     let projectIdsByCore: [String: Set<String>]
     let primaryProject: ProjectInfo?
@@ -43,13 +54,46 @@ struct SidebarProject: Identifiable, Hashable {
     var id: String { key }
 }
 
+enum SidebarHostDotState: Int, Hashable {
+    case online = 0
+    case connecting = 1
+    case offline = 2
+}
+
+struct SidebarHost: Identifiable, Hashable {
+    let core: String
+    let name: String
+    let hostKind: HostKind
+    let dotState: SidebarHostDotState
+    let agentCount: Int
+    let selected: Bool
+
+    var id: String { core }
+
+    var metaText: String {
+        switch dotState {
+        case .online:
+            if agentCount <= 0 { return String(localized: "Online") }
+            return agentCount == 1 ? String(localized: "1 agent") : String(localized: "\(agentCount) agents")
+        case .connecting:
+            return String(localized: "Connecting…")
+        case .offline:
+            return String(localized: "Offline")
+        }
+    }
+}
+
 struct HomeSidebarData {
-    let agentsCount: Int
-    let asksCount: Int
-    let artifactsCount: Int
+    let allAgentsCount: Int
+    let allAsksCount: Int
+    let allArtifactsCount: Int
+    let totalAsksCount: Int
     let projects: [SidebarProject]
     let selectedProjectKey: String?
-    let hostsSummary: String
+    let hosts: [SidebarHost]
+    let singleHost: Bool
+    let searchAgents: [SidebarSearchAgent]
+    let searchRecents: [SidebarSearchRecent]
 }
 
 @MainActor
@@ -57,14 +101,34 @@ enum HomeSidebarBuilder {
     static func projects(devices: [PairedDevice], activeCore: String?) -> [SidebarProject] {
         if let activeCore {
             guard let view = Hub.shared.live(activeCore).view else { return [] }
-            let counts = openAgentCounts(view)
+            let calls = HostCalls.of(activeCore)
+            let artifacts = HostArtifacts.of(activeCore).items
             return view.workspace.projects.map { project in
-                let count = counts[project.id] ?? max(0, project.agents ?? 0)
+                let openAgents = view.inbox.agents.filter {
+                    $0.chief != true && $0.snoozedUntil == nil && $0.settledAt == nil && $0.project == project.id
+                }
+                let count = max(openAgents.count, max(0, project.agents ?? 0))
+                let asksCount =
+                    view.calls != nil ? calls.open(in: project).count : (project.calls ?? 0)
+                let artifactsCount = artifacts.filter { item in
+                    guard let itemProject = item.project else { return false }
+                    return itemProject == project.path || itemProject == project.id
+                }.count
+                let crew = distinctCrew(from: openAgents)
+                let standing = resolveStanding(
+                    projectStanding: project.standing,
+                    asksCount: asksCount,
+                    agents: openAgents
+                )
                 return SidebarProject(
                     key: project.id,
                     name: project.name,
                     shared: project.shared,
                     agentCount: count,
+                    asksCount: asksCount,
+                    artifactsCount: artifactsCount,
+                    crew: crew,
+                    standing: standing,
                     pathsByCore: [activeCore: [project.path]],
                     projectIdsByCore: [activeCore: [project.id]],
                     primaryProject: project
@@ -92,9 +156,8 @@ enum HomeSidebarBuilder {
             let allowed = selectedProject?.projectIdsByCore[device.core]
             for agent in view.inbox.agents {
                 guard agent.chief != true, agent.snoozedUntil == nil, agent.settledAt == nil else { continue }
-                if let selectedProject {
+                if selectedProject != nil {
                     guard let projectId = agent.project, allowed?.contains(projectId) == true else { continue }
-                    _ = selectedProject
                 }
                 seen.insert(agent.agentId)
             }
@@ -102,26 +165,48 @@ enum HomeSidebarBuilder {
         return seen.count
     }
 
+    static func asksDevices(_ devices: [PairedDevice]) -> [PairedDevice] {
+        guard devices.count > 1 else { return devices }
+        let reached = devices.filter { device in
+            if case .closed = Hub.shared.live(device.core).status { return false }
+            return true
+        }
+        return reached.isEmpty ? devices : reached
+    }
+
+    static func nextSnoozeExpiryMs(
+        devices: [PairedDevice], activeCore: String?, now: Date = Date()
+    ) -> Int? {
+        let targets = activeCore.map { core in devices.filter { $0.core == core } } ?? asksDevices(devices)
+        return
+            targets
+            .flatMap { HostCalls.of($0.core).snoozed(in: nil, now: now) }
+            .compactMap(\.snoozedUntil)
+            .min()
+    }
+
     static func pendingAsksCount(
-        devices: [PairedDevice], activeCore: String?, selectedProject: SidebarProject?
+        devices: [PairedDevice], activeCore: String?, selectedProject: SidebarProject?, now: Date = Date()
     ) -> Int {
         if let activeCore {
+            let view = Hub.shared.live(activeCore).view
             let calls = HostCalls.of(activeCore)
             if let project = selectedProject?.primaryProject {
-                return project.calls ?? calls.open(in: project).count
+                return view?.calls != nil ? calls.open(in: project, now: now).count : (project.calls ?? 0)
             }
-            return calls.open(in: nil).count
+            return calls.open(in: nil, now: now).count
         }
+        let targets = asksDevices(devices)
         if let selectedProject {
-            return devices.reduce(0) { sum, device in
+            return targets.reduce(0) { sum, device in
                 let paths = selectedProject.pathsByCore[device.core] ?? []
                 let ids = selectedProject.projectIdsByCore[device.core] ?? []
                 guard !paths.isEmpty || !ids.isEmpty else { return sum }
-                let open = HostCalls.of(device.core).open(in: nil)
+                let open = HostCalls.of(device.core).open(in: nil, now: now)
                 return sum + open.filter { paths.contains($0.project) || ids.contains($0.project) }.count
             }
         }
-        return devices.reduce(0) { $0 + HostCalls.of($1.core).open(in: nil).count }
+        return targets.reduce(0) { $0 + HostCalls.of($1.core).open(in: nil, now: now).count }
     }
 
     static func artifactsCount(devices: [PairedDevice], activeCore: String?) -> Int {
@@ -137,36 +222,156 @@ enum HomeSidebarBuilder {
         return keys.count
     }
 
-    static func hostsSummary(devices: [PairedDevice], unpairedCount: Int) -> String {
-        let total = devices.count + unpairedCount
-        if total <= 1 {
-            guard let only = devices.first else { return String(localized: "Offline") }
-            let live = Hub.shared.live(only.core)
-            let status = HostStatus(live, device: only)
-            let showOnline = status.online || (status.stale && live.quietReconnect)
-            let connecting = !showOnline && status.connecting && status.problem == nil
-            if showOnline { return String(localized: "Online") }
-            if connecting { return String(localized: "Connecting…") }
-            return String(localized: "Offline")
-        }
-        let online = devices.filter { device in
+    static func hosts(
+        devices: [PairedDevice],
+        accountHosts: [WireDevice],
+        unpaired: [WireDevice],
+        selectedCore: String?
+    ) -> [SidebarHost] {
+        var rows: [(host: SidebarHost, order: Int)] = []
+        rows.reserveCapacity(devices.count + unpaired.count)
+        for device in devices {
             let live = Hub.shared.live(device.core)
             let status = HostStatus(live, device: device)
-            return status.online || (status.stale && live.quietReconnect)
+            let showOnline = status.online || (status.stale && live.quietReconnect)
+            let connecting = !showOnline && status.connecting && status.problem == nil
+            let dotState: SidebarHostDotState = showOnline ? .online : connecting ? .connecting : .offline
+            let onAccount = accountHosts.first { $0.key == device.core }
+            let name = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
+            let hostKind = resolveHostKind(
+                viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind)
+            let agentCount =
+                live.view?.inbox.agents.filter {
+                    $0.chief != true && $0.snoozedUntil == nil && $0.settledAt == nil
+                }.count ?? 0
+            rows.append(
+                (
+                    SidebarHost(
+                        core: device.core,
+                        name: name,
+                        hostKind: hostKind,
+                        dotState: dotState,
+                        agentCount: agentCount,
+                        selected: selectedCore == device.core
+                    ),
+                    rows.count
+                ))
         }
-        .count
-        return String(localized: "\(online) of \(total) online")
+        for host in unpaired {
+            let isJoining: Bool =
+                if case .joining = HostJoins.shared.states[host.key] { true } else { false }
+            rows.append(
+                (
+                    SidebarHost(
+                        core: host.key,
+                        name: host.name,
+                        hostKind: host.hostKind,
+                        dotState: isJoining ? .connecting : .offline,
+                        agentCount: 0,
+                        selected: selectedCore == host.key
+                    ),
+                    rows.count
+                ))
+        }
+        return rows.sorted { ($0.host.dotState.rawValue, $0.order) < ($1.host.dotState.rawValue, $1.order) }
+            .map(\.host)
     }
 
-    private static func openAgentCounts(_ view: DeviceView) -> [String: Int] {
-        var counts: [String: Int] = [:]
-        for agent in view.inbox.agents {
-            guard agent.chief != true, agent.snoozedUntil == nil, agent.settledAt == nil,
-                let projectId = agent.project
-            else { continue }
-            counts[projectId, default: 0] += 1
+    static func searchAgents(devices: [PairedDevice], activeCore: String?) -> [SidebarSearchAgent] {
+        let targets = activeCore.map { core in devices.filter { $0.core == core } } ?? devices
+        var seen = Set<String>()
+        var results: [SidebarSearchAgent] = []
+        for device in targets {
+            guard let view = Hub.shared.live(device.core).view else { continue }
+            let projectNames = Dictionary(
+                view.workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+            for agent in view.inbox.agents {
+                guard agent.snoozedUntil == nil, agent.settledAt == nil, agent.session == nil else { continue }
+                let dedupeKey = "\(device.core):\(agent.agentId)"
+                guard seen.insert(dedupeKey).inserted else { continue }
+                let isChief = agent.chief == true
+                let title = isChief ? CallWords.chiefRole : agent.title
+                let rawName = isChief ? (agent.name ?? "Chief") : (agent.name ?? "")
+                results.append(
+                    SidebarSearchAgent(
+                        core: device.core,
+                        agentId: agent.agentId,
+                        title: title,
+                        name: rawName,
+                        provider: agent.cli,
+                        chief: isChief,
+                        projectName: agent.project.flatMap { projectNames[$0] },
+                        turn: agent.turn
+                    ))
+            }
         }
-        return counts
+        return results
+    }
+
+    static func searchRecents(
+        devices: [PairedDevice], accountHosts: [WireDevice], activeCore: String?
+    ) -> [SidebarSearchRecent] {
+        let targets = activeCore.map { core in devices.filter { $0.core == core } } ?? devices
+        var results: [SidebarSearchRecent] = []
+        for device in targets {
+            guard let view = Hub.shared.live(device.core).view else { continue }
+            let projectNames = Dictionary(
+                view.workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+            let onAccount = accountHosts.first { $0.key == device.core }
+            let hostName = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
+            for chat in view.recent where chat.agentId == nil {
+                results.append(
+                    SidebarSearchRecent(
+                        core: device.core,
+                        hostName: hostName,
+                        fullAccess: device.access == .full,
+                        chatId: chat.id,
+                        title: chat.title,
+                        provider: chat.provider,
+                        projectName: projectNames[chat.project],
+                        activeAt: chat.activeAt
+                    ))
+            }
+        }
+        return results.sorted { $0.activeAt > $1.activeAt }
+    }
+
+    private static func distinctCrew(from agents: [AgentShown]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for agent in agents {
+            let key = agent.cli.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, Icons.mark(key) != nil, seen.insert(key).inserted else { continue }
+            result.append(agent.cli)
+            if result.count == 3 { break }
+        }
+        return result
+    }
+
+    private static func resolveStanding(
+        projectStanding: ProjectStanding?,
+        asksCount: Int,
+        agents: [AgentShown]
+    ) -> ProjectSidebarStanding {
+        let hasBlocked =
+            asksCount > 0 || projectStanding == .needsYou
+            || agents.contains { $0.group == .blocked || $0.turn?.state == .needsYou }
+        if hasBlocked {
+            return .needsYou(max(asksCount, 1))
+        }
+        let isWorking =
+            projectStanding == .atWork
+            || agents.contains { $0.group == .working || $0.turn?.state == .working || $0.turn?.state == .waiting }
+        if isWorking {
+            return .working
+        }
+        let hasDone = agents.contains {
+            $0.group == .done || ($0.turn?.state == .done && $0.turn?.seen != true) || $0.unread
+        }
+        if hasDone {
+            return .done
+        }
+        return .quiet
     }
 
     private static func standingRank(_ project: ProjectInfo) -> Int {
@@ -191,7 +396,10 @@ enum HomeSidebarBuilder {
             var pathsByCore: [String: Set<String>]
             var projectIdsByCore: [String: Set<String>]
             var openAgentIds: Set<String>
+            var openAgents: [AgentShown]
             var fallbackCount: Int
+            var hasNeedsYou: Bool
+            var hasWorking: Bool
         }
 
         var groups: [Group] = []
@@ -199,19 +407,22 @@ enum HomeSidebarBuilder {
 
         for (hostIndex, device) in devices.enumerated() {
             guard let view = Hub.shared.live(device.core).view else { continue }
-            var openIdsByProject: [String: Set<String>] = [:]
+            var openAgentsByProject: [String: [AgentShown]] = [:]
             for agent in view.inbox.agents {
                 guard agent.chief != true, agent.snoozedUntil == nil, agent.settledAt == nil,
                     let projectId = agent.project
                 else { continue }
-                openIdsByProject[projectId, default: []].insert(agent.agentId)
+                openAgentsByProject[projectId, default: []].append(agent)
             }
             for (projectIndex, project) in view.workspace.projects.enumerated() {
                 let identity = project.identity.flatMap { $0.isEmpty ? nil : $0 }
                 let rank = standingRank(project)
-                let openIds = openIdsByProject[project.id] ?? []
+                let projectAgents = openAgentsByProject[project.id] ?? []
+                let openIds = Set(projectAgents.map(\.agentId))
                 let isOwner = project.chief != nil && project.chiefHome == nil
                 let chiefCount = project.chiefCount ?? 0
+                let needsYou = project.standing == .needsYou
+                let working = project.standing == .atWork
 
                 if let identity, let existingIdx = byIdentity[identity] {
                     if rank < groups[existingIdx].rank { groups[existingIdx].rank = rank }
@@ -227,7 +438,10 @@ enum HomeSidebarBuilder {
                     groups[existingIdx].pathsByCore[device.core, default: []].insert(project.path)
                     groups[existingIdx].projectIdsByCore[device.core, default: []].insert(project.id)
                     groups[existingIdx].openAgentIds.formUnion(openIds)
+                    groups[existingIdx].openAgents.append(contentsOf: projectAgents)
                     groups[existingIdx].fallbackCount = max(groups[existingIdx].fallbackCount, project.agents ?? 0)
+                    groups[existingIdx].hasNeedsYou = groups[existingIdx].hasNeedsYou || needsYou
+                    groups[existingIdx].hasWorking = groups[existingIdx].hasWorking || working
                 } else {
                     let key = identity.map { "id:\($0)" } ?? "\(device.core):\(project.id)"
                     let group = Group(
@@ -243,7 +457,10 @@ enum HomeSidebarBuilder {
                         pathsByCore: [device.core: [project.path]],
                         projectIdsByCore: [device.core: [project.id]],
                         openAgentIds: openIds,
-                        fallbackCount: project.agents ?? 0
+                        openAgents: projectAgents,
+                        fallbackCount: project.agents ?? 0,
+                        hasNeedsYou: needsYou,
+                        hasWorking: working
                     )
                     if let identity { byIdentity[identity] = groups.count }
                     groups.append(group)
@@ -254,12 +471,42 @@ enum HomeSidebarBuilder {
         groups.sort {
             ($0.rank, $0.firstHostIndex, $0.firstProjectIndex) < ($1.rank, $1.firstHostIndex, $1.firstProjectIndex)
         }
+        let asksTargets = asksDevices(devices)
         return groups.map { group in
-            SidebarProject(
+            let asksCount = asksTargets.reduce(0) { sum, device in
+                let paths = group.pathsByCore[device.core] ?? []
+                let ids = group.projectIdsByCore[device.core] ?? []
+                guard !paths.isEmpty || !ids.isEmpty else { return sum }
+                let open = HostCalls.of(device.core).open(in: nil)
+                return sum + open.filter { paths.contains($0.project) || ids.contains($0.project) }.count
+            }
+            var artifactKeys = Set<String>()
+            for device in devices {
+                let paths = group.pathsByCore[device.core] ?? []
+                let ids = group.projectIdsByCore[device.core] ?? []
+                guard !paths.isEmpty || !ids.isEmpty else { continue }
+                for item in HostArtifacts.of(device.core).items {
+                    guard let itemProject = item.project,
+                        paths.contains(itemProject) || ids.contains(itemProject)
+                    else { continue }
+                    artifactKeys.insert("\(device.core):\(item.id)")
+                }
+            }
+            let combinedStanding: ProjectStanding? =
+                group.hasNeedsYou ? .needsYou : group.hasWorking ? .atWork : nil
+            return SidebarProject(
                 key: group.key,
                 name: group.name,
                 shared: group.shared,
                 agentCount: max(0, max(group.openAgentIds.count, group.fallbackCount)),
+                asksCount: asksCount,
+                artifactsCount: artifactKeys.count,
+                crew: distinctCrew(from: group.openAgents),
+                standing: resolveStanding(
+                    projectStanding: combinedStanding,
+                    asksCount: asksCount,
+                    agents: group.openAgents
+                ),
                 pathsByCore: group.pathsByCore,
                 projectIdsByCore: group.projectIdsByCore,
                 primaryProject: group.primaryProject
@@ -277,14 +524,25 @@ struct ProjectGlyph: View {
         if let shared, !shared.name.isEmpty {
             let hue = Self.orgHue(shared.org)
             let letter = String(shared.name.prefix(1)).uppercased()
-            Text(letter)
-                .font(Theme.ui(size * 0.54, .semibold))
-                .foregroundStyle(Self.hslColor(hue: hue, saturation: 0.6, lightness: 0.68, alpha: 1))
-                .frame(width: size, height: size)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2))
-                )
+            let logo = shared.logo.flatMap { OrgLogos.shared.logos[$0] }
+            Group {
+                if let logo {
+                    Image(uiImage: logo)
+                        .resizable()
+                        .scaledToFill()
+                        .accessibilityLabel(shared.name)
+                } else {
+                    Text(letter)
+                        .font(Theme.ui(size * 0.54, .semibold))
+                        .foregroundStyle(Self.hslColor(hue: hue, saturation: 0.6, lightness: 0.68, alpha: 1))
+                }
+            }
+            .frame(width: size, height: size)
+            .background(logo == nil ? Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2) : .clear)
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .task(id: shared.logo) {
+                if let wanted = shared.logo, !wanted.isEmpty { OrgLogos.shared.want(wanted) }
+            }
         } else {
             IconView(icon: Icons.folder, size: size)
                 .foregroundStyle(palette.live)
@@ -313,32 +571,6 @@ struct ProjectGlyph: View {
             default: (c, 0, x)
             }
         return Color(red: r + m, green: g + m, blue: b + m, opacity: alpha)
-    }
-}
-
-struct SettingsOrb: View {
-    @Environment(\.palette) private var palette
-    let size: CGFloat
-
-    var body: some View {
-        let highlight = blendColor(palette.accent, .white, fraction: 0.34)
-        let mid = blendColor(palette.accent, .black, fraction: 0.14)
-        let shadow = blendColor(palette.accent, palette.ground, fraction: 0.62)
-        Circle()
-            .fill(
-                RadialGradient(
-                    stops: [
-                        .init(color: highlight, location: 0),
-                        .init(color: mid, location: 0.45),
-                        .init(color: shadow, location: 1),
-                    ],
-                    center: UnitPoint(x: 0.30, y: 0.28),
-                    startRadius: 0,
-                    endRadius: size * 0.85
-                )
-            )
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
     }
 }
 
@@ -391,6 +623,75 @@ struct ActiveProjectScopeBar: View {
     }
 }
 
+struct SidebarSectionLabel: View {
+    @Environment(\.palette) private var palette
+    let title: String
+    var topPadding: CGFloat = 6
+
+    init(_ title: String, topPadding: CGFloat = 6) {
+        self.title = title
+        self.topPadding = topPadding
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(Theme.ui(11, .medium))
+                .tracking(1.76)
+                .foregroundStyle(palette.tertiary)
+            Hairline(color: palette.border)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, topPadding)
+        .padding(.bottom, 4)
+        .frame(height: 24 + topPadding, alignment: .center)
+    }
+}
+
+struct SidebarProjectTrailing: View {
+    @Environment(\.palette) private var palette
+    let project: SidebarProject
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if !project.crew.isEmpty {
+                HStack(spacing: 5) {
+                    ForEach(Array(project.crew.enumerated()), id: \.offset) { _, provider in
+                        AgentMark(provider: provider, size: 16)
+                    }
+                }
+            }
+            if project.standing != .quiet || !project.crew.isEmpty {
+                standingMark
+                    .frame(minWidth: 22, alignment: .trailing)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var standingMark: some View {
+        switch project.standing {
+        case .needsYou(let count):
+            HStack(spacing: 2) {
+                if count > 1 {
+                    Text("\(count)")
+                        .font(Theme.ui(12.5, .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.warn)
+                }
+                NeedsYou()
+            }
+        case .working:
+            Working()
+        case .done:
+            Dot(color: palette.accent, size: 7)
+                .frame(width: 16, height: 16)
+        case .quiet:
+            EmptyView()
+        }
+    }
+}
+
 private enum HomeSidebarMetrics {
     static let glide: Animation = .timingCurve(0.22, 0.9, 0.24, 1, duration: 0.34)
     static let maxDrawerWidth: CGFloat = 340
@@ -406,12 +707,17 @@ struct HomeSidebarOverlay<Content: View>: View {
     let gestureEnabled: Bool
     let onSelectSection: (HomeSection) -> Void
     let onSelectProject: (String?) -> Void
+    let onSelectHost: (String?) -> Void
+    let onNewChat: (() -> Void)?
     let onOpenHosts: () -> Void
     let onOpenSettings: () -> Void
     @ViewBuilder var content: Content
 
     @State private var dragDelta: CGFloat = 0
     @State private var dragging = false
+    @State private var searchOpen = false
+    @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         GeometryReader { geo in
@@ -447,6 +753,13 @@ struct HomeSidebarOverlay<Content: View>: View {
                 }
             }
             .animation(dragging || still ? nil : HomeSidebarMetrics.glide, value: open)
+        }
+        .onChange(of: open) { _, isOpen in
+            if !isOpen {
+                searchFocused = false
+                searchOpen = false
+                searchQuery = ""
+            }
         }
     }
 
@@ -489,6 +802,7 @@ struct HomeSidebarOverlay<Content: View>: View {
     private func settle(shouldOpen: Bool) {
         let changed = shouldOpen != open
         if changed { Haptics.tap() }
+        if !shouldOpen { searchFocused = false }
         if still {
             dragging = false
             dragDelta = 0
@@ -505,63 +819,35 @@ struct HomeSidebarOverlay<Content: View>: View {
     private func drawerPanel(width: CGFloat) -> some View {
         let surface = blendColor(palette.ground, palette.raised, fraction: 0.35)
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                IconView(icon: Icons.brand, size: 22)
-                    .foregroundStyle(palette.accent)
-                Text("Sikemux")
-                    .font(Theme.ui(17, .semibold))
-                    .tracking(-0.3)
-                    .foregroundStyle(palette.ink)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 2)
-            .padding(.bottom, 6)
-            .frame(height: 54, alignment: .leading)
+            drawerHeader(surface: surface)
 
-            VStack(spacing: 0) {
-                navRow(
-                    section: .agents,
-                    trailing: {
-                        if data.agentsCount > 0 { countText(data.agentsCount) }
+            if searchOpen {
+                HomeSidebarSearchView(
+                    query: searchQuery,
+                    projects: data.projects,
+                    agents: data.searchAgents,
+                    recents: data.searchRecents,
+                    onSelectProject: { key in
+                        onSelectProject(key)
+                        searchFocused = false
+                        searchOpen = false
+                        searchQuery = ""
+                    },
+                    onOpenAgent: { core, agentId in
+                        settle(shouldOpen: false)
+                        Router.shared.push(.chat(core: core, agent: agentId))
+                    },
+                    onDismissDrawer: {
+                        settle(shouldOpen: false)
                     }
                 )
-                navRow(
-                    section: .asks,
-                    trailing: {
-                        if data.asksCount > 0 { asksBadge(data.asksCount) }
-                    }
-                )
-                navRow(
-                    section: .artifacts,
-                    trailing: {
-                        if data.artifactsCount > 0 { countText(data.artifactsCount) }
-                    }
-                )
+                .frame(maxHeight: .infinity)
+            } else {
+                drawerNormalBody
+                    .frame(maxHeight: .infinity)
             }
 
-            HStack(spacing: 10) {
-                Text("PROJECTS")
-                    .font(Theme.ui(11, .medium))
-                    .tracking(1.76)
-                    .foregroundStyle(palette.tertiary)
-                Hairline(color: palette.border)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 20)
-            .padding(.bottom, 8)
-
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 0) {
-                    allProjectsRow
-                    ForEach(data.projects) { project in
-                        projectRow(project)
-                    }
-                }
-                .padding(.bottom, 12)
-            }
-            .frame(maxHeight: .infinity)
-
-            footer
+            drawerFooter(surface: surface)
         }
         .frame(width: width, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -575,167 +861,404 @@ struct HomeSidebarOverlay<Content: View>: View {
         .shadow(color: .black.opacity(0.55), radius: 28, x: 10, y: 0)
     }
 
-    private func navRow<Trailing: View>(
-        section item: HomeSection, @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        let active = section == item
-        return Button {
-            Haptics.select()
-            onSelectSection(item)
-            settle(shouldOpen: false)
-        } label: {
-            HStack(spacing: 12) {
-                IconView(icon: item.icon, size: 19)
-                    .foregroundStyle(active ? palette.ink : palette.tertiary)
-                Text(item.title)
-                    .font(Theme.ui(15, .medium))
-                    .tracking(-0.15)
-                    .foregroundStyle(active ? palette.ink : palette.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                trailing()
+    @ViewBuilder
+    private func drawerHeader(surface: Color) -> some View {
+        if searchOpen {
+            HStack(spacing: 8) {
+                IconView(icon: Icons.search, size: 17)
+                    .foregroundStyle(palette.tertiary)
+                TextField(
+                    "",
+                    text: $searchQuery,
+                    prompt: Text("Projects, agents, chats").foregroundStyle(palette.inkFaint)
+                )
+                .font(Theme.ui(15))
+                .foregroundStyle(palette.ink)
+                .tint(palette.accent)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                .focused($searchFocused)
+                Button {
+                    Haptics.tap()
+                    searchQuery = ""
+                    searchFocused = false
+                    searchOpen = false
+                } label: {
+                    IconView(icon: Icons.close, size: 17)
+                        .foregroundStyle(palette.tertiary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Close search")
             }
-            .padding(.horizontal, 10)
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
             .frame(height: 44)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(active ? palette.active : .clear)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(blendColor(surface, palette.raised, fraction: 0.72))
             )
-            .contentShape(Rectangle())
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        searchFocused ? palette.borderSelected : palette.borderStrong.opacity(0.6),
+                        lineWidth: 1)
+            )
+            .padding(.horizontal, 12)
+            .frame(height: 54, alignment: .center)
+        } else {
+            HStack(spacing: 10) {
+                IconView(icon: Icons.brand, size: 22)
+                    .foregroundStyle(palette.accent)
+                Text("Sikemux")
+                    .font(Theme.ui(17, .semibold))
+                    .tracking(-0.3)
+                    .foregroundStyle(palette.ink)
+                Spacer()
+                Button {
+                    Haptics.tap()
+                    searchOpen = true
+                    searchFocused = true
+                } label: {
+                    IconView(icon: Icons.search, size: 19)
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Search projects, agents, and chats")
+            }
+            .padding(.leading, 18)
+            .padding(.trailing, 6)
+            .frame(height: 54, alignment: .center)
         }
-        .buttonStyle(PressFade())
-        .padding(.horizontal, 8)
-        .accessibilityAddTraits(active ? [.isSelected, .isButton] : .isButton)
+    }
+
+    private var drawerNormalBody: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                SidebarSectionLabel("PROJECTS", topPadding: 6)
+
+                allProjectsRow
+                if data.selectedProjectKey == nil {
+                    treeChildren(
+                        agentsCount: data.allAgentsCount,
+                        asksCount: data.allAsksCount,
+                        artifactsCount: data.allArtifactsCount
+                    )
+                }
+
+                ForEach(data.projects) { project in
+                    let selected = data.selectedProjectKey == project.key
+                    projectRow(project, selected: selected)
+                    if selected {
+                        treeChildren(
+                            agentsCount: project.agentCount,
+                            asksCount: project.asksCount,
+                            artifactsCount: project.artifactsCount
+                        )
+                    }
+                }
+
+                if !data.hosts.isEmpty {
+                    hostsHeader
+                    ForEach(data.hosts) { host in
+                        hostRow(host)
+                    }
+                }
+            }
+            .padding(.bottom, 16)
+        }
     }
 
     private var allProjectsRow: some View {
         let selected = data.selectedProjectKey == nil
         return Button {
             Haptics.select()
-            onSelectProject(nil)
-            settle(shouldOpen: false)
+            if selected {
+                settle(shouldOpen: false)
+            } else {
+                onSelectProject(nil)
+            }
         } label: {
             HStack(spacing: 12) {
                 IconView(icon: Icons.stack, size: 17)
-                    .foregroundStyle(selected ? palette.ink : palette.tertiary)
+                    .foregroundStyle(selected ? palette.ink : palette.secondary)
                 Text("All projects")
                     .font(Theme.ui(14.5, .medium))
                     .tracking(-0.15)
-                    .foregroundStyle(selected ? palette.ink : palette.secondary)
+                    .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if selected {
-                    IconView(icon: Icons.check, size: 16).foregroundStyle(palette.ink)
-                } else if data.agentsCount > 0 {
-                    countText(data.agentsCount)
+                if data.allAgentsCount > 0 {
+                    countText(data.allAgentsCount)
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 40)
+            .frame(height: 44)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? palette.active : .clear)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
+        .modifier(TreeLines(depth: 0, lines: [], open: selected))
         .padding(.horizontal, 8)
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
-    private func projectRow(_ project: SidebarProject) -> some View {
-        let selected = data.selectedProjectKey == project.key
-        return Button {
+    private func projectRow(_ project: SidebarProject, selected: Bool) -> some View {
+        Button {
             Haptics.select()
-            onSelectProject(project.key)
-            settle(shouldOpen: false)
+            if selected {
+                settle(shouldOpen: false)
+            } else {
+                onSelectProject(project.key)
+            }
         } label: {
             HStack(spacing: 12) {
                 ProjectGlyph(shared: project.shared, size: 17)
                 Text(project.name)
                     .font(Theme.ui(14.5, .medium))
                     .tracking(-0.15)
-                    .foregroundStyle(selected ? palette.ink : palette.secondary)
+                    .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if selected {
-                    IconView(icon: Icons.check, size: 16).foregroundStyle(palette.ink)
-                } else if project.agentCount > 0 {
-                    countText(project.agentCount)
-                }
+                SidebarProjectTrailing(project: project)
             }
             .padding(.horizontal, 10)
-            .frame(height: 40)
+            .frame(height: 44)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? palette.active : .clear)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
+        .modifier(TreeLines(depth: 0, lines: [], open: selected))
         .padding(.horizontal, 8)
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
-    private var footer: some View {
-        VStack(spacing: 0) {
+    @ViewBuilder
+    private func treeChildren(agentsCount: Int, asksCount: Int, artifactsCount: Int) -> some View {
+        treeChildRow(section: .agents, count: agentsCount, isAsks: false, isLast: false)
+        treeChildRow(section: .asks, count: asksCount, isAsks: true, isLast: false)
+        treeChildRow(section: .artifacts, count: artifactsCount, isAsks: false, isLast: true)
+    }
+
+    private func treeChildRow(
+        section item: HomeSection, count: Int, isAsks: Bool, isLast: Bool
+    ) -> some View {
+        let active = section == item
+        let tint = active ? palette.accent : palette.secondary
+        return Button {
+            Haptics.select()
+            onSelectSection(item)
+            settle(shouldOpen: false)
+        } label: {
+            HStack(spacing: 10) {
+                IconView(icon: item.icon, size: 16)
+                    .foregroundStyle(tint)
+                Text(item.title)
+                    .font(Theme.ui(14, .medium))
+                    .tracking(-0.1)
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if isAsks && count > 0 {
+                    HStack(spacing: 2) {
+                        Text("\(count)")
+                            .font(Theme.ui(12.5, .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.warn)
+                        NeedsYou()
+                    }
+                } else if count > 0 {
+                    countText(count)
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 10)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowPressStyle())
+        .modifier(TreeLines(depth: 1, lines: [isLast ? .corner : .tick]))
+        .padding(.horizontal, 8)
+        .accessibilityAddTraits(active ? [.isSelected, .isButton] : .isButton)
+    }
+
+    private var hostsHeader: some View {
+        HStack(spacing: 10) {
+            Text("HOSTS")
+                .font(Theme.ui(11, .medium))
+                .tracking(1.76)
+                .foregroundStyle(palette.tertiary)
             Hairline(color: palette.border)
-            Spacer().frame(height: 8)
             Button {
                 Haptics.tap()
                 settle(shouldOpen: false)
                 onOpenHosts()
             } label: {
-                HStack(spacing: 12) {
-                    IconView(icon: Icons.laptop, size: 19).foregroundStyle(palette.tertiary)
-                    Text("Hosts")
-                        .font(Theme.ui(15, .medium))
-                        .tracking(-0.15)
-                        .foregroundStyle(palette.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if !data.hostsSummary.isEmpty {
-                        Text(data.hostsSummary)
-                            .font(Theme.ui(12.5, .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.tertiary)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 44)
-                .contentShape(Rectangle())
+                IconView(icon: Icons.more, size: 16)
+                    .foregroundStyle(palette.tertiary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
-            .buttonStyle(RowPressStyle())
-            .padding(.horizontal, 8)
-
-            Button {
-                Haptics.tap()
-                settle(shouldOpen: false)
-                onOpenSettings()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsOrb(size: 20)
-                    Text("Settings")
-                        .font(Theme.ui(15, .medium))
-                        .tracking(-0.15)
-                        .foregroundStyle(palette.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(RowPressStyle())
-            .padding(.horizontal, 8)
+            .buttonStyle(PressFade())
+            .accessibilityLabel("Manage hosts")
         }
-        .padding(.bottom, 6)
+        .padding(.leading, 18)
+        .padding(.trailing, 12)
+        .padding(.top, 16)
+        .padding(.bottom, 4)
+    }
+
+    private func hostRow(_ host: SidebarHost) -> some View {
+        let highlighted = !data.singleHost && host.selected
+        return Button {
+            Haptics.select()
+            if data.singleHost {
+                settle(shouldOpen: false)
+                onOpenHosts()
+            } else {
+                onSelectHost(host.selected ? nil : host.core)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                IconView(icon: host.hostKind.icon, size: 17)
+                    .foregroundStyle(palette.host)
+                Text(host.name)
+                    .font(Theme.ui(14.5, .medium))
+                    .tracking(-0.15)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(host.metaText)
+                    .font(Theme.ui(13))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.tertiary)
+                Dot(color: hostDotColor(host.dotState), size: 7)
+                    .frame(width: 16, height: 16)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 44)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(highlighted ? palette.active : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowPressStyle())
+        .padding(.horizontal, 8)
+        .accessibilityAddTraits(highlighted ? [.isSelected, .isButton] : .isButton)
+    }
+
+    private func hostDotColor(_ state: SidebarHostDotState) -> Color {
+        switch state {
+        case .online: palette.live
+        case .connecting: palette.warn
+        case .offline: palette.rest
+        }
+    }
+
+    private func drawerFooter(surface: Color) -> some View {
+        VStack(spacing: 0) {
+            Hairline(color: palette.border)
+            HStack(spacing: 4) {
+                Button {
+                    guard let onNewChat else { return }
+                    Haptics.tap()
+                    settle(shouldOpen: false)
+                    onNewChat()
+                } label: {
+                    HStack(spacing: 8) {
+                        IconView(icon: Icons.plus, size: 18)
+                            .foregroundStyle(palette.accent)
+                        Text("New chat")
+                            .font(Theme.ui(15, .semibold))
+                            .tracking(-0.15)
+                            .foregroundStyle(palette.ink)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(palette.raised)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(palette.borderStrong.opacity(0.65), lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressFade())
+                .disabled(onNewChat == nil)
+                .opacity(onNewChat == nil ? 0.45 : 1)
+                .padding(.trailing, 4)
+
+                Button {
+                    Haptics.select()
+                    onSelectProject(nil)
+                    onSelectSection(.asks)
+                    settle(shouldOpen: false)
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        IconView(icon: Icons.bell, size: 20)
+                            .foregroundStyle(data.totalAsksCount > 0 ? palette.warn : palette.secondary)
+                            .frame(width: 48, height: 48)
+                        if data.totalAsksCount > 0 {
+                            Text(data.totalAsksCount > 99 ? "99+" : "\(data.totalAsksCount)")
+                                .font(Theme.ui(10.5, .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.ground)
+                                .padding(.horizontal, 4.5)
+                                .frame(minWidth: 17, minHeight: 17)
+                                .background(Capsule().fill(palette.warn))
+                                .overlay(Capsule().stroke(surface, lineWidth: 2.5))
+                                .offset(x: -4, y: 5)
+                        }
+                    }
+                    .frame(width: 48, height: 48)
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel(
+                    data.totalAsksCount > 0
+                        ? String(localized: "Asks, \(data.totalAsksCount) waiting")
+                        : String(localized: "Asks")
+                )
+
+                Button {
+                    Haptics.tap()
+                    settle(shouldOpen: false)
+                    onOpenSettings()
+                } label: {
+                    IconView(icon: Icons.settings, size: 20)
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 48, height: 48)
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Settings")
+            }
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+        }
+        .background(surface)
     }
 
     private func countText(_ count: Int) -> some View {
         Text("\(count)")
-            .font(Theme.ui(12.5, .medium))
+            .font(Theme.ui(13))
             .monospacedDigit()
             .foregroundStyle(palette.tertiary)
-    }
-
-    private func asksBadge(_ count: Int) -> some View {
-        Text(count > 99 ? "99+" : "\(count)")
-            .font(Theme.ui(12, .semibold))
-            .monospacedDigit()
-            .foregroundStyle(palette.ground)
-            .padding(.horizontal, 6)
-            .frame(minWidth: 20, minHeight: 20)
-            .background(Capsule().fill(palette.warn))
     }
 }
 

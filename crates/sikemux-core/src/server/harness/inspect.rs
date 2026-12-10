@@ -29,6 +29,15 @@ pub(super) async fn inspect(core: &Arc<Core>, request: HarnessRequest) -> Result
     if let Some(object) = value.as_object_mut() {
         object.insert("project".into(), project.clone().into());
         object.insert("agentId".into(), agent_id.into());
+        if let Some(shared) = super::super::shares::effective_shared_org(core, &project) {
+            let mut org = json!({ "id": shared.org, "name": shared.name });
+            if super::super::shares::paused(core, &project) {
+                if let Some(fields) = org.as_object_mut() {
+                    fields.insert("paused".into(), true.into());
+                }
+            }
+            object.insert("org".into(), org);
+        }
         if let Some(Value::Object(mut layout)) = layout {
             for key in LAYOUT_FIELDS {
                 if let Some(value) = layout.remove(key) {

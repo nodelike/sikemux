@@ -190,6 +190,7 @@ named_fields!(head_field, ChatHead {
     "mail" => mail,
     "guests" => guests,
     "triggers" => triggers,
+    "askedBy" => asked_by,
     "earlierLost" => earlier_lost,
     "ended" => ended,
     "activeTool" => active_tool,

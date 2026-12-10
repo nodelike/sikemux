@@ -32,6 +32,7 @@ import com.nodelike.sikemux.core.KeptView
 import com.nodelike.sikemux.core.LimitsStore
 import com.nodelike.sikemux.core.NetworkChangeKind
 import com.nodelike.sikemux.core.NetworkMonitor
+import com.nodelike.sikemux.core.OrgLogos
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.PairedStore
 import com.nodelike.sikemux.core.RelayDirectory
@@ -146,6 +147,7 @@ internal class AppContainer(
         )
 
     val hostFiles = HostFiles(File(context.cacheDir, "host-files"), hub, appScope)
+    val orgLogos = OrgLogos(hub, appScope)
     val artifactChunkCache = ArtifactChunkCache(File(context.cacheDir, "artifact-chunks"))
     val artifactStore = ArtifactStore(HubArtifactSource(hub), keptView, appScope, artifactChunkCache)
     val callStore =
@@ -253,6 +255,7 @@ internal class AppContainer(
     }
 
     fun start() {
+        notifySwitch.adoptSystemPermissionIfUnset()
         identityStore.warmUpNativeCore()
         hub.startObservingPlatform()
         stashStore.follow(accountStore.stashChanges)
@@ -262,7 +265,12 @@ internal class AppContainer(
             runCatching { deviceSigner.prime() }
             accountStore.load()
             hub.reloadDevices()
+            notifySwitch.syncWithSystem()
         }
+    }
+
+    fun syncNotifications() {
+        appScope.launch { notifySwitch.syncWithSystem() }
     }
 
     fun startUpdatesIfNeeded() {

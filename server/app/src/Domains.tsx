@@ -19,7 +19,7 @@ import { useClient } from "./client.ts";
 import { useCheer } from "./Field.tsx";
 import { iconMark } from "./marks.ts";
 import "./members.css";
-import { changeable, frozen, possessive, renewable, useLoad } from "./orgs.ts";
+import { changeable, frozen, renewable, useLoad } from "./orgs.ts";
 import { orgScene } from "./scenes.ts";
 import { copyText } from "./Seats.tsx";
 import {
@@ -33,7 +33,6 @@ import {
   Seal,
   Section,
   Seg,
-  Switch,
   useAction,
   useToast,
 } from "./ui.tsx";
@@ -281,19 +280,6 @@ function VerifiedDomain({
       (error) => `${problemText(error)} It is unchanged.`,
     );
 
-  const setOurs = (ours: boolean) =>
-    void action.run(
-      async () => {
-        await (
-          await client("change whether the domain's addresses are yours")
-        ).setOrgDomainOurs(org.id, domain.id, { ours });
-        onChanged(
-          `Addresses at ${domain.domain} ${ours ? "are" : "aren't"} ${possessive(org.name)} own`,
-        );
-      },
-      (error) => `${problemText(error)} It is unchanged.`,
-    );
-
   return (
     <section className="m-dom">
       <div className="m-dh">
@@ -347,27 +333,6 @@ function VerifiedDomain({
           />
         ) : (
           <span className="m-dim">{JOINING_WORDS[domain.joining]}</span>
-        )}
-      </div>
-
-      <div className="m-opt">
-        <span>
-          <b>These addresses are ours</b>
-          <small>
-            {domain.oursSince
-              ? `Since ${formatDay(domain.oursSince, "short")}, an address at ${domain.domain} can't sign up for its own Sikemux account or be added as a sign-in. People verify it under Work addresses instead. Accounts and sign-ins from before then stay.`
-              : `Turn this on to stop new Sikemux accounts and sign-ins at ${domain.domain}. People then sign in with their own account and verify their ${domain.domain} address under Work addresses. Accounts and sign-ins that already exist stay.`}
-          </small>
-        </span>
-        {open && org.role === "owner" ? (
-          <Switch
-            label="These addresses are ours"
-            on={domain.oursSince !== null}
-            disabled={action.busy}
-            onChange={setOurs}
-          />
-        ) : (
-          <span className="m-dim">{domain.oursSince ? "On" : "Off"}</span>
         )}
       </div>
 

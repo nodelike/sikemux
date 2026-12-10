@@ -18,13 +18,14 @@ const STATE = {
   tabs: [],
 };
 const EXPECTED_TOOLS = [
-  "browser_navigate",
-  "browser_state",
-  "browser_click",
-  "browser_screenshot",
+  "browser",
+  "process",
+  "agent",
+  "space",
   "workspace_inspect",
   "guide",
 ];
+const EXPECTED_BROWSER_ACTIONS = ["navigate", "state", "click", "screenshot"];
 
 const TOKEN = "smoke-token";
 
@@ -105,12 +106,18 @@ async function exercise(core, environment, received) {
       throw new Error(`unexpected server: ${JSON.stringify(start.serverInfo)}`);
     mcp.notify("notifications/initialized");
 
-    const names = new Set(
-      (await mcp.request("tools/list", {})).tools.map((tool) => tool.name),
-    );
+    const listed = (await mcp.request("tools/list", {})).tools;
+    const byName = new Map(listed.map((tool) => [tool.name, tool]));
     for (const expected of EXPECTED_TOOLS) {
-      if (!names.has(expected))
+      if (!byName.has(expected))
         throw new Error(`the core does not expose ${expected}`);
+    }
+    const browserActions = new Set(
+      byName.get("browser")?.inputSchema?.properties?.action?.enum ?? [],
+    );
+    for (const action of EXPECTED_BROWSER_ACTIONS) {
+      if (!browserActions.has(action))
+        throw new Error(`browser does not expose action ${action}`);
     }
 
     const guide = await mcp.request("tools/call", {
@@ -124,8 +131,8 @@ async function exercise(core, environment, received) {
       throw new Error("the core does not carry its guide");
 
     const navigated = await mcp.request("tools/call", {
-      name: "browser_navigate",
-      arguments: { url: "https://example.com" },
+      name: "browser",
+      arguments: { action: "navigate", url: "https://example.com" },
     });
     if (
       navigated.isError ||

@@ -18,6 +18,7 @@ agent-client-protocol = { version = "2.0.0", features = ["unstable_session_notic
 base64.workspace = true
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -29,7 +30,7 @@ zstd = { version = "0.14.3", default-features = false }
 libc = "0.2"
 
 [dev-dependencies]
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "aws-lc-rs"] }
 
 [lints]
 workspace = true

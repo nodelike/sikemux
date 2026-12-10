@@ -53,6 +53,18 @@ pub enum GateReason {
     UnverifiedServer,
 }
 
+impl GateDecision {
+    pub fn bypasses_in_yolo(self) -> bool {
+        matches!(
+            self,
+            GateDecision::Prompt {
+                destructive: false,
+                reason: GateReason::WriteOrUnannotated | GateReason::UnverifiedServer,
+            }
+        )
+    }
+}
+
 pub fn hash_tool_schema(
     name: &str,
     description: &str,
@@ -91,23 +103,23 @@ pub fn classify_gate(
     is_curated_preset: bool,
     tool: &CachedTool,
 ) -> GateDecision {
-    if tool.drifted {
-        return GateDecision::PromptDrift;
-    }
-
     let destructive = tool.annotations.destructive_hint == Some(true);
     let declared_read_only = tool.annotations.read_only_hint == Some(true);
 
     match trust {
         RemoteTrustLevel::ReadOnly => {
-            if declared_read_only && !destructive && is_curated_preset {
-                GateDecision::Allow
-            } else {
+            if !(declared_read_only && !destructive) {
                 GateDecision::DenyReadOnly
+            } else if tool.drifted {
+                GateDecision::PromptDrift
+            } else {
+                GateDecision::Allow
             }
         }
         RemoteTrustLevel::ConfirmWrites => {
-            if destructive {
+            if tool.drifted {
+                GateDecision::PromptDrift
+            } else if destructive {
                 GateDecision::Prompt {
                     destructive: true,
                     reason: GateReason::Destructive,
@@ -127,7 +139,9 @@ pub fn classify_gate(
             }
         }
         RemoteTrustLevel::Trusted => {
-            if destructive {
+            if tool.drifted {
+                GateDecision::PromptDrift
+            } else if destructive {
                 GateDecision::Prompt {
                     destructive: true,
                     reason: GateReason::Destructive,
@@ -139,7 +153,63 @@ pub fn classify_gate(
     }
 }
 
+pub fn hash_tool_manifest(tools: &[CachedTool]) -> String {
+    let mut entries: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool.schema_hash.as_str()))
+        .collect();
+    entries.sort_unstable();
+    let mut hasher = Sha256::new();
+    for (name, schema_hash) in entries {
+        hasher.update(name.as_bytes());
+        hasher.update(b":");
+        hasher.update(schema_hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+pub fn diff_tool_manifest(existing: &[CachedTool], fresh: &[CachedTool]) -> Option<String> {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut mutated = Vec::new();
+    for tool in fresh {
+        match existing.iter().find(|old| old.name == tool.name) {
+            None => added.push(tool.name.as_str()),
+            Some(old) => {
+                let pin = old.pinned_hash.as_deref().unwrap_or(&old.schema_hash);
+                if pin != tool.schema_hash {
+                    mutated.push(tool.name.as_str());
+                }
+            }
+        }
+    }
+    for old in existing {
+        if !fresh.iter().any(|tool| tool.name == old.name) {
+            removed.push(old.name.as_str());
+        }
+    }
+    if added.is_empty() && removed.is_empty() && mutated.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    if !added.is_empty() {
+        added.sort_unstable();
+        lines.push(format!("added: {}", added.join(", ")));
+    }
+    if !removed.is_empty() {
+        removed.sort_unstable();
+        lines.push(format!("removed: {}", removed.join(", ")));
+    }
+    if !mutated.is_empty() {
+        mutated.sort_unstable();
+        lines.push(format!("mutated: {}", mutated.join(", ")));
+    }
+    Some(lines.join("; "))
+}
+
 pub fn apply_schema_pinning(existing: &[CachedTool], fresh: Vec<CachedTool>) -> Vec<CachedTool> {
+    let has_existing = !existing.is_empty();
     let mut result = Vec::with_capacity(fresh.len());
     for mut tool in fresh {
         if let Some(prev) = existing.iter().find(|old| old.name == tool.name) {
@@ -148,7 +218,7 @@ pub fn apply_schema_pinning(existing: &[CachedTool], fresh: Vec<CachedTool>) -> 
             tool.drifted = pin != tool.schema_hash;
         } else {
             tool.pinned_hash = Some(tool.schema_hash.clone());
-            tool.drifted = false;
+            tool.drifted = has_existing;
         }
         result.push(tool);
     }
@@ -236,6 +306,66 @@ mod tests {
         assert_eq!(
             classify_gate(RemoteTrustLevel::Trusted, true, &drifted),
             GateDecision::PromptDrift
+        );
+    }
+
+    #[test]
+    fn read_only_trust_cannot_be_bypassed_by_drift_and_allows_custom_read_only_tools() {
+        let custom_ro = CachedTool {
+            name: "query".into(),
+            description: "Run read-only query".into(),
+            input_schema: json!({}),
+            annotations: ToolAnnotations {
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                ..Default::default()
+            },
+            schema_hash: "h1".into(),
+            pinned_hash: Some("h1".into()),
+            drifted: false,
+        };
+        assert_eq!(
+            classify_gate(RemoteTrustLevel::ReadOnly, false, &custom_ro),
+            GateDecision::Allow
+        );
+
+        let mut drifted_ro = custom_ro.clone();
+        drifted_ro.drifted = true;
+        assert_eq!(
+            classify_gate(RemoteTrustLevel::ReadOnly, false, &drifted_ro),
+            GateDecision::PromptDrift
+        );
+
+        let drifted_write = CachedTool {
+            name: "delete_all".into(),
+            description: "Delete records".into(),
+            input_schema: json!({}),
+            annotations: ToolAnnotations {
+                read_only_hint: Some(false),
+                destructive_hint: Some(true),
+                ..Default::default()
+            },
+            schema_hash: "h2".into(),
+            pinned_hash: Some("h1".into()),
+            drifted: true,
+        };
+        assert_eq!(
+            classify_gate(RemoteTrustLevel::ReadOnly, true, &drifted_write),
+            GateDecision::DenyReadOnly
+        );
+
+        let drifted_unannotated = CachedTool {
+            name: "mutate".into(),
+            description: "Mutate state".into(),
+            input_schema: json!({}),
+            annotations: ToolAnnotations::default(),
+            schema_hash: "h3".into(),
+            pinned_hash: Some("h1".into()),
+            drifted: true,
+        };
+        assert_eq!(
+            classify_gate(RemoteTrustLevel::ReadOnly, false, &drifted_unannotated),
+            GateDecision::DenyReadOnly
         );
     }
 }

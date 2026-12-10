@@ -34,6 +34,7 @@ struct Composer: View {
     @State private var prompt = PromptStash()
     /// The send button was held to stash the prompt, so the lift that ends the hold sends nothing.
     @State private var heldSend = false
+    @State private var snoozeTick = 0
 
     /// How far up an empty composer is pulled before it opens the recent prompts.
     private static let pullUp: CGFloat = 18
@@ -64,6 +65,13 @@ struct Composer: View {
         .padding(.top, 8)
         .padding(.bottom, 6)
         .task(id: session.agentId) { mentions = MentionSearch(core: core, session: session) }
+        .task(id: HostCalls.of(core).nextSnoozeExpiryMs(for: session.agentId)) {
+            guard let expiry = HostCalls.of(core).nextSnoozeExpiryMs(for: session.agentId) else { return }
+            let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+            let waitMs = max(0, expiry - nowMs) + 1
+            try? await Task.sleep(for: .milliseconds(waitMs))
+            if !Task.isCancelled { snoozeTick += 1 }
+        }
     }
 
     private var composerShape: RoundedRectangle { RoundedRectangle(cornerRadius: 10, style: .continuous) }
@@ -77,6 +85,7 @@ struct Composer: View {
     }
 
     private var callsDock: AnyView? {
+        let _ = snoozeTick
         let calls = HostCalls.of(core)
         let queue = calls.queue(for: session.agentId)
         guard !queue.isEmpty else { return nil }

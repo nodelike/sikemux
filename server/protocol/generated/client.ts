@@ -48,6 +48,11 @@ import type {
   ModsPush,
   ModsPushed,
   Network,
+  OauthBrokerConfig,
+  OauthBrokerExchangeRequest,
+  OauthBrokerRefreshRequest,
+  OauthBrokerRevokeRequest,
+  OauthBrokerTokens,
   Org,
   OrgAuditCursor,
   OrgAuditPage,
@@ -71,6 +76,12 @@ import type {
   OrgOfferList,
   OrgPolicy,
   OrgRename,
+  OrgRepoRequest,
+  OrgRepoRequestCreate,
+  OrgRepoRequestList,
+  OrgRepoRule,
+  OrgRepoRuleAdd,
+  OrgRepoRuleList,
   OrgRoleChange,
   OrgTeam,
   OrgTeamCreate,
@@ -120,6 +131,7 @@ import type {
   VaultEntryId,
   VaultEntryPut,
   VaultKeysAdd,
+  VaultPqKeyPut,
   VaultRevisionParam,
   VaultRotate,
   VaultState,
@@ -457,6 +469,50 @@ export function apiClient(send: Send) {
         "DELETE",
         `/v1/orgs/${encodeURIComponent(orgId)}/domains/${encodeURIComponent(domainId)}`,
       ),
+    /** An org's allowed Git orgs and repositories, as any member. */
+    listOrgRepoRules: (orgId: string) =>
+      send<OrgRepoRuleList>(
+        "GET",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repos`,
+      ),
+    /** Add an allowed Git org prefix or repository, as an owner or an admin. */
+    addOrgRepoRule: (orgId: string, body: OrgRepoRuleAdd) =>
+      send<OrgRepoRule>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repos`,
+        body,
+      ),
+    /** Remove an allowed Git org prefix or repository, as an owner or an admin. */
+    removeOrgRepoRule: (orgId: string, ruleId: string) =>
+      send<void>(
+        "DELETE",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repos/${encodeURIComponent(ruleId)}`,
+      ),
+    /** Pending repository approval requests for an org (all pending for owners and admins, own pending for regular members). */
+    listOrgRepoRequests: (orgId: string) =>
+      send<OrgRepoRequestList>(
+        "GET",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repo-requests`,
+      ),
+    /** Submit a repository for admin approval on the org's allowed list. */
+    createOrgRepoRequest: (orgId: string, body: OrgRepoRequestCreate) =>
+      send<OrgRepoRequest>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repo-requests`,
+        body,
+      ),
+    /** Approve a pending repository request and add it to the org's allowed list, as an owner or an admin. */
+    approveOrgRepoRequest: (orgId: string, requestId: string) =>
+      send<OrgRepoRequest>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repo-requests/${encodeURIComponent(requestId)}/approve`,
+      ),
+    /** Deny a pending repository request, as an owner or an admin. */
+    denyOrgRepoRequest: (orgId: string, requestId: string) =>
+      send<OrgRepoRequest>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repo-requests/${encodeURIComponent(requestId)}/deny`,
+      ),
     /** What happened in an org, as an owner or an admin. */
     listOrgAudit: (orgId: string, query: { cursor?: OrgAuditCursor } = {}) =>
       send<OrgAuditPage>(
@@ -525,6 +581,9 @@ export function apiClient(send: Send) {
     /** Make the account's vault, with its key sealed for this host and for the recovery key. */
     createVault: (body: VaultCreate) =>
       send<VaultState>("POST", `/v1/vault`, body),
+    /** Publish this host's ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps. */
+    setVaultPqKey: (body: VaultPqKeyPut) =>
+      send<void>("PUT", `/v1/vault/pq-key`, body),
     /** Seal the vault key for hosts on the account: a holder for any of them, a host restoring the vault from its recovery key only for itself. */
     addVaultKeys: (body: VaultKeysAdd) =>
       send<VaultState>("PUT", `/v1/vault/keys`, body),
@@ -635,6 +694,37 @@ export function apiClient(send: Send) {
         "DELETE",
         `/v1/mods/${encodeURIComponent(mod)}/documents`,
       ),
+    /** Store encrypted org Shared Space or mod LWW-CRDT documents under the org vault key. */
+    pushOrgModDocuments: (orgId: string, body: ModsPush) =>
+      send<ModsPushed>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/documents`,
+        body,
+      ),
+    /** Pull encrypted org Shared Space or mod LWW-CRDT documents and purges after a seq. */
+    pullOrgModDocuments: (orgId: string, query: { since?: ModSeqParam } = {}) =>
+      send<ModsPulled>(
+        "GET",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/documents${search(query)}`,
+      ),
+    /** List encrypted 64-hex blob ids held for an org space or mod. */
+    listOrgModFiles: (orgId: string, mod: string) =>
+      send<ModFiles>(
+        "GET",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/${encodeURIComponent(mod)}/files`,
+      ),
+    /** Remove an encrypted 64-hex blob from an org space or mod. */
+    removeOrgModFile: (orgId: string, mod: string, file: string) =>
+      send<void>(
+        "DELETE",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/${encodeURIComponent(mod)}/files/${encodeURIComponent(file)}`,
+      ),
+    /** Purge every document and blob of an org space or mod namespace. */
+    purgeOrgModDocuments: (orgId: string, mod: string) =>
+      send<ModsPurged>(
+        "DELETE",
+        `/v1/orgs/${encodeURIComponent(orgId)}/mods/${encodeURIComponent(mod)}/documents`,
+      ),
     /** Every plan and product on sale, with prices. */
     getBillingCatalog: () => send<BillingCatalog>("GET", `/v1/billing/catalog`),
     /** Your plan, or an org's, and what it pays for. */
@@ -704,6 +794,48 @@ export function apiClient(send: Send) {
       send<BillingLink>("GET", `/v1/billing/portal${search(query)}`),
     /** What the checkout page opens Paddle's checkout with. */
     getPaddleCheckout: () => send<PaddleCheckout>("GET", `/v1/billing/paddle`),
+    /** Public OAuth client details for signing in to a brokered Remote MCP provider. */
+    getOauthBrokerConfig: (provider: string) =>
+      send<OauthBrokerConfig>(
+        "GET",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/config`,
+      ),
+    /** Stateless OAuth redirect relay back to the desktop's local loopback listener. */
+    oauthBrokerCallback: (provider: string) =>
+      send<void>(
+        "GET",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/callback`,
+      ),
+    /** Statelessly exchange an OAuth authorization code and PKCE verifier for tokens using server-held client credentials. */
+    exchangeOauthBrokerCode: (
+      provider: string,
+      body: OauthBrokerExchangeRequest,
+    ) =>
+      send<OauthBrokerTokens>(
+        "POST",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/exchange`,
+        body,
+      ),
+    /** Statelessly refresh an OAuth access token using server-held client credentials. */
+    refreshOauthBrokerToken: (
+      provider: string,
+      body: OauthBrokerRefreshRequest,
+    ) =>
+      send<OauthBrokerTokens>(
+        "POST",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/refresh`,
+        body,
+      ),
+    /** Statelessly revoke an OAuth token at the upstream provider on sign-out. */
+    revokeOauthBrokerToken: (
+      provider: string,
+      body: OauthBrokerRevokeRequest,
+    ) =>
+      send<void>(
+        "POST",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/revoke`,
+        body,
+      ),
   };
 }
 

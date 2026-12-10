@@ -336,18 +336,31 @@ fn parse_agent(value: &str) -> Option<(Agent, Option<String>)> {
 }
 
 /// `message` with `footer` at its end, in its own trailer block if it has
-/// one, in place of any footer it had.
+/// one, in place of any footer it had. Any `Signed-off-by:` lines stay at the
+/// end so DCO trailer ordering is preserved.
 pub fn append(message: &str, footer: &[String]) -> String {
     let message = without_footer(message.trim_end());
     if footer.is_empty() {
         return message;
     }
-    let joined = if message.contains("\n\n") && last_paragraph(&message).lines().all(is_trailer) {
-        "\n"
-    } else {
-        "\n\n"
-    };
-    format!("{message}{joined}{}\n", footer.join("\n"))
+    if let Some((before, last)) = message.rsplit_once("\n\n") {
+        let lines: Vec<&str> = last.lines().collect();
+        if !lines.is_empty() && lines.iter().all(|line| is_trailer(line)) {
+            let insert_at = lines
+                .iter()
+                .position(|line| is_signed_off_by(line))
+                .unwrap_or(lines.len());
+            let merged: Vec<&str> = lines
+                .iter()
+                .copied()
+                .take(insert_at)
+                .chain(footer.iter().map(String::as_str))
+                .chain(lines.iter().copied().skip(insert_at))
+                .collect();
+            return format!("{before}\n\n{}\n", merged.join("\n"));
+        }
+    }
+    format!("{message}\n\n{}\n", footer.join("\n"))
 }
 
 /// The commit message file git is about to commit, with `footer` in place of
@@ -431,4 +444,71 @@ fn is_trailer(line: &str) -> bool {
     line.split_once(": ").is_some_and(|(key, _)| {
         !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
+}
+
+fn is_signed_off_by(line: &str) -> bool {
+    line.split_once(": ")
+        .is_some_and(|(key, _)| key.eq_ignore_ascii_case("signed-off-by"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_agent() -> Agent {
+        Agent {
+            name: "Otter".to_owned(),
+            cli: "claude".to_owned(),
+            cli_version: Some("2.1.0".to_owned()),
+            model: Some("opus".to_owned()),
+            sikemux: Some("0.6.2".to_owned()),
+            session: Some("sess-1".to_owned()),
+            chat: "agent-1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn append_inserts_agent_trailers_before_signed_off_by() {
+        let key = SecretKey::generate();
+        let parents = vec!["1".repeat(40)];
+        let commit = Commit {
+            tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            parents: &parents,
+        };
+        let lines = footer(&[sample_agent()], &commit, Some(&key));
+
+        let with_dco = "Fix crash\n\nFixes: #42\nSigned-off-by: Kishore <k@example.com>";
+        let result = append(with_dco, &lines);
+        let trailer_lines: Vec<&str> = last_paragraph(&result).lines().collect();
+        assert_eq!(trailer_lines.first().copied(), Some("Fixes: #42"));
+        assert!(trailer_lines
+            .get(1)
+            .is_some_and(|line| line.starts_with(AGENT)));
+        assert!(trailer_lines
+            .get(2)
+            .is_some_and(|line| line.starts_with(SIGNATURE)));
+        assert_eq!(
+            trailer_lines.last().copied(),
+            Some("Signed-off-by: Kishore <k@example.com>")
+        );
+
+        let verified = verify(&result, &commit, &[key.public()]).unwrap();
+        assert_eq!(verified.0, key.public());
+        assert_eq!(verified.1.len(), 1);
+        assert_eq!(verified.1[0].name, "Otter");
+
+        // Re-applying (e.g. on amend/rebase) replaces old trailers and keeps Signed-off-by last.
+        let reapplied = append(&result, &lines);
+        assert_eq!(reapplied, result);
+
+        // Multiple Signed-off-by lines stay together at the end in original order.
+        let multi_dco = "Fix crash\n\nSigned-off-by: Alice <a@example.com>\nSigned-Off-By: Kishore <k@example.com>";
+        let multi = append(multi_dco, &lines);
+        let multi_lines: Vec<&str> = last_paragraph(&multi).lines().collect();
+        assert!(multi_lines[0].starts_with(AGENT));
+        assert!(multi_lines[1].starts_with(SIGNATURE));
+        assert_eq!(multi_lines[2], "Signed-off-by: Alice <a@example.com>");
+        assert_eq!(multi_lines[3], "Signed-Off-By: Kishore <k@example.com>");
+        assert!(is_signed(&multi));
+    }
 }

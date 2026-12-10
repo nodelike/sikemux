@@ -149,7 +149,6 @@ private fun HostBodyLoaded(
             HomeTab.Agents ->
                 AgentFeedList(
                     treeResult = treeResult,
-                    hostCount = 1,
                     mixedProjects = projectScope == null,
                     recentItems = recentItems,
                     emptyText = emptyAgents,

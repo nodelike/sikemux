@@ -1,11 +1,11 @@
 //! Sealing a share's frames with the key its link holds, so the accounts
 //! server that carries them cannot read them.
 
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::{digest, hkdf, hmac};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::{digest, hkdf, hmac};
 
 pub const KEY_LEN: usize = 32;
 pub const CHUNK_PLAIN_BYTES: usize = 1024 * 1024;

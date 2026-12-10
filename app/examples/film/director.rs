@@ -219,14 +219,17 @@ impl Director {
         }
     }
 
-    /// Shows the world's account as signed in, over the core's view as each one arrives.
+    /// Shows the world's account as signed in, with the core's orgs, over the core's view as each one arrives.
     pub(super) fn sign_in(&mut self) {
-        let (Some(account), Some(bench)) = (self.signed_in.clone(), self.bench.clone()) else {
+        let (Some(mut account), Some(bench)) = (self.signed_in.clone(), self.bench.clone()) else {
             return;
         };
         self.cx.update(|cx| {
             bench.update(cx, |bench, cx| {
                 if let Some(view) = bench.feeds.this.view.as_mut() {
+                    if let Some(core) = view.account.as_deref() {
+                        account.orgs.clone_from(&core.orgs);
+                    }
                     if view.account.as_deref() != Some(&account) {
                         view.account = Some(Box::new(account));
                         cx.notify();
@@ -873,7 +876,8 @@ impl Director {
         let seconds = |at: usize| step.number(at).map(f64::from);
         let background = step.background;
         match step.verb.as_str() {
-            "stage" | "window" | "replies" | "team" | "origin" | "signed-in" => {}
+            "stage" | "window" | "replies" | "team" | "origin" | "signed-in" | "claude-version" => {
+            }
             "settle" => self.settle(seconds(0).unwrap_or(3.))?,
             "hold" => {
                 let started = Instant::now();

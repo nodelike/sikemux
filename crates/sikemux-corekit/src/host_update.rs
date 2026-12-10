@@ -129,7 +129,7 @@ pub fn is_overlay_app_under(versions_dir: &Path, path: &Path) -> bool {
         return false;
     };
     if single_normal_component(after_version)
-        .is_some_and(|file| file == sikemux_process::names::APP_EXECUTABLE)
+        .is_some_and(|file| file == sikemux_process::names::APP_PROGRAM)
     {
         return true;
     }

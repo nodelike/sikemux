@@ -312,6 +312,7 @@ fn failure_of(message: &Value) -> Option<Failure> {
             title: title("The Claude account has no available quota."),
             details: None,
             resets_at: limit_resets_at(message, &said),
+            verify_at: None,
         });
     }
     let error = text(message, "error")?;
@@ -329,6 +330,7 @@ fn failure_of(message: &Value) -> Option<Failure> {
         resets_at: (kind == FailureKind::Limit)
             .then(|| limit_resets_at(message, &said))
             .flatten(),
+        verify_at: None,
     })
 }
 
@@ -579,7 +581,21 @@ impl Reader {
     }
 
     pub fn launched_with(&mut self, model: Option<&str>) {
-        self.data.window = cap::claude_window(model);
+        let learned = model.and_then(|model| {
+            if claude_model::names_long_window(model) {
+                Some(claude_model::LONG_WINDOW)
+            } else {
+                self.data
+                    .account
+                    .as_deref()
+                    .and_then(|account| claude_windows::of(account, model))
+            }
+        });
+        if let Some(size) = learned {
+            self.data.size = self.data.size.max(size);
+            self.sink.context_window(self.data.size);
+        }
+        self.data.window = cap::claude_compact_window(model, learned);
     }
 
     pub fn note_model(&mut self, model: &str) {
@@ -593,6 +609,8 @@ impl Reader {
         {
             self.data.size = self.data.size.max(size);
         }
+        self.data.window = cap::claude_compact_window(Some(model), Some(self.data.size));
+        self.sink.context_window(self.data.size);
     }
 
     fn turn_running(&self) -> bool {
@@ -1324,6 +1342,9 @@ impl Reader {
             self.learn_windows(usage);
             if let Some(size) = self.window_of(usage) {
                 self.data.size = size;
+                self.data.window =
+                    cap::claude_compact_window(self.data.model.as_deref(), Some(size));
+                self.sink.context_window(size);
             }
         }
         self.data.cost = result.total_cost_usd.or(self.data.cost);
@@ -1400,6 +1421,7 @@ impl Reader {
                     title: said,
                     details: None,
                     resets_at: None,
+                    verify_at: None,
                 }),
                 response: Some(turn_answer(StopReason::EndTurn)),
             }

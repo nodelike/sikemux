@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +25,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nodelike.sikemux.core.NotifyPrefs
 import com.nodelike.sikemux.core.NotifyWhen
 import com.nodelike.sikemux.design.ActionButton
@@ -65,7 +69,14 @@ fun NotifySettingsSheet(
     val choice by prefs.choice.collectAsState()
     val current by prefs.prefs.collectAsState()
     var allowed by remember { mutableStateOf(Notifier.allowed(context)) }
+    var promoted by remember { mutableStateOf(Notifier.canPostPromoted(context)) }
     var busy by remember { mutableStateOf(false) }
+
+    RefreshOnResume {
+        allowed = Notifier.allowed(context)
+        promoted = Notifier.canPostPromoted(context)
+        scope.launch { switch.syncWithSystem() }
+    }
 
     fun turnOn() {
         busy = true
@@ -149,6 +160,16 @@ fun NotifySettingsSheet(
                 },
             )
 
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && !promoted) {
+                LiveUpdatesHint {
+                    runCatching {
+                        context.startActivity(Notifier.promotedSettingsIntent(context.packageName))
+                    }.onFailure {
+                        context.startActivity(systemSettings(context.packageName))
+                    }
+                }
+            }
+
             val mutes = current.mutes
             if (mutes.isNotEmpty()) {
                 SheetLabel("Muted agents")
@@ -183,6 +204,27 @@ private fun systemSettings(packageName: String) =
 private fun Blocked(openSettings: () -> Unit) {
     Detail("Android has notifications for Sikemux turned off.")
     ActionButton(title = "Open settings", onClick = openSettings, kind = ButtonKind.Neutral)
+}
+
+@Composable
+private fun RefreshOnResume(onResume: () -> Unit) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer =
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) onResume()
+            }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+}
+
+@Composable
+private fun LiveUpdatesHint(openSettings: () -> Unit) {
+    SheetLabel("Live updates")
+    Detail("Allow live updates in Android settings to keep running agents in your status bar and HyperIsland.")
+    Spacer(Modifier.height(SikemuxSpace.s2))
+    ActionButton(title = "Enable live updates", onClick = openSettings, kind = ButtonKind.Neutral)
 }
 
 @Composable

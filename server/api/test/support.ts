@@ -18,6 +18,7 @@ import type { JoinSigner } from "../src/join/signer.ts";
 import { RateLimiter } from "../src/limits.ts";
 import { createLogger } from "../src/log.ts";
 import { readNetwork } from "../src/network/network.ts";
+import { createOauthBroker } from "../src/oauth-broker/providers.ts";
 import { NO_PLACES } from "../src/places.ts";
 import { APP_ORIGIN, verifier } from "./tokens.ts";
 
@@ -102,7 +103,6 @@ export function testApp(
     appOrigin: APP_ORIGIN,
     apiOrigin: "https://api.sikemux.com",
     verifier,
-    signInVerifier: verifier,
     addressProofKey: null,
     workGoogle: null,
     limiter,
@@ -124,6 +124,7 @@ export function testApp(
     presence: new Presence(),
     txtRecords: async () => [],
     inviteMail: null,
+    oauthBroker: createOauthBroker({}, "https://api.sikemux.com"),
     billing: {
       provider: new StandInProvider("https://api.sikemux.com"),
       live: false,

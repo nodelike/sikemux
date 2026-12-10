@@ -1,8 +1,8 @@
 //! Drawing a chat's rows: a message and its parts, the work folded under a turn, letters and
 //! fired triggers, and subagents. Runs of messages between agents are in `team`.
 
-use gpui_kit::Pixels;
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::{ClickEvent, ElementId, Pixels};
 
 use super::*;
 use crate::ui::Clicks;
@@ -84,14 +84,9 @@ pub(super) fn row(
     } else if team.is_some() {
         0.
     } else {
-        motion::follow(
+        motion::fold_share(
             SharedString::from(format!("work-shown:{}", message.id)),
-            if folded { 0. } else { 1. },
-            if folded {
-                motion::FOLD_AWAY
-            } else {
-                motion::UNFOLD
-            },
+            !folded,
             window,
             cx,
         )
@@ -116,10 +111,9 @@ pub(super) fn row(
     let summed = if user {
         0.
     } else {
-        motion::follow(
+        motion::fold_share(
             SharedString::from(format!("work-line:{}", message.id)),
-            if opens.is_some() { 1. } else { 0. },
-            motion::UNFOLD,
+            opens.is_some(),
             window,
             cx,
         )
@@ -142,6 +136,22 @@ pub(super) fn row(
         let live = live && at_segment == last_segment;
         let mut drawn = Vec::with_capacity(count);
         for (at, group) in groups.into_iter().enumerate() {
+            if let Shown::Part(part @ ChatPart::Text { .. }) = &group {
+                if !user {
+                    let restored = looks
+                        .reading
+                        .opened
+                        .contains(&left_out_key(row))
+                        .then(|| row.restored(part.id()))
+                        .flatten();
+                    if restored
+                        .or_else(|| row.doc(part.id()))
+                        .is_none_or(|doc| doc.markdown.blocks().is_empty())
+                    {
+                        continue;
+                    }
+                }
+            }
             drawn.push(match group {
                 Shown::Part(ChatPart::Notice { notice, .. })
                     if let Some(card) = notice
@@ -151,7 +161,7 @@ pub(super) fn row(
                 {
                     self::subagent(card, pen, looks, window, cx)
                 }
-                Shown::Part(part @ ChatPart::Text { .. }) if at > 0 && !user => div()
+                Shown::Part(part @ ChatPart::Text { .. }) if !drawn.is_empty() && !user => div()
                     .pt(SPACE_2H)
                     .child(self::part(row, part, user, pen, looks, window, cx))
                     .into_any_element(),
@@ -442,13 +452,15 @@ fn trigger_letter(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let t = Tokens::get(cx).clone();
+    if let Some(request) = &trigger.request {
+        return event_card(row, ix, trigger, request, pen, looks, window, cx);
+    }
     let id = SharedString::from(format!("{}:{}", row.message.id, letter_doc(ix)));
     let key = format!("fired:{id}");
     let open = looks.reading.opened.contains(&key);
     let says = vec![
         ui::icon(Icon::Timer, 13.)
-            .text_color(t.cmd)
+            .text_color(Tokens::get(cx).cmd)
             .into_any_element(),
         div()
             .min_w_0()
@@ -462,14 +474,6 @@ fn trigger_letter(
             let look = looks.styles.borrow().user.clone();
             pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
         });
-        let request = trigger.request.as_ref().map(|request| {
-            let body = row.doc(&request_doc(ix)).map(|doc| {
-                let look = looks.styles.borrow().text.clone();
-                let body_id = SharedString::from(format!("{id}:request"));
-                pen.markdown_with(&look, body_id, &doc.markdown, window, cx)
-            });
-            fired_request(&format!("request:{id}"), request, body, looks, &t)
-        });
         div().w_full().min_w_0().pt(SPACE_1).child(letter_frame(
             looks,
             div()
@@ -478,8 +482,7 @@ fn trigger_letter(
                 .flex()
                 .flex_col()
                 .gap(SPACE_1H)
-                .children(prompt)
-                .children(request),
+                .children(prompt),
         ))
     });
     div()
@@ -500,17 +503,7 @@ fn unfolding(
     cx: &mut App,
     body: impl FnOnce(&mut Window, &mut App) -> Div,
 ) -> Option<AnyElement> {
-    let shown = motion::follow(
-        SharedString::from(format!("{key}:shown")),
-        if open { 1. } else { 0. },
-        if open {
-            motion::UNFOLD
-        } else {
-            motion::FOLD_AWAY
-        },
-        window,
-        cx,
-    );
+    let shown = motion::fold_share(SharedString::from(format!("{key}:shown")), open, window, cx);
     (shown > 0.).then(|| {
         let body = body(window, cx);
         let key = SharedString::from(key.to_owned());
@@ -638,48 +631,158 @@ fn from(
     letter_frame(looks, entry)
 }
 
-/// The webhook request that fired a trigger: one line saying what it was, which opens onto
-/// its headers and body.
-pub(super) fn fired_request(
-    key: &str,
+/// A trigger a webhook request fired: the sender's mark, the trigger's name and when, what
+/// happened, and folds that open onto the prompt and the request.
+#[allow(clippy::too_many_arguments)]
+fn event_card(
+    row: &ChatRow,
+    ix: usize,
+    trigger: &TriggerFired,
     request: &FiredRequest,
-    body: Option<AnyElement>,
+    pen: &Pen,
     looks: &Drawn,
-    t: &Tokens,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    let open = looks.reading.opened.contains(key);
-    let kind = request
-        .headers
-        .iter()
-        .find(|header| header.name == "content-type")
-        .and_then(|header| header.value.split(';').next())
-        .map(str::trim);
+    let t = Tokens::get(cx).clone();
+    let id = SharedString::from(format!("{}:{}", row.message.id, letter_doc(ix)));
+    let mark = match request.sender.as_deref() {
+        Some("github") => Icon::Github,
+        _ => Icon::Bolt,
+    };
+    let when = row.message.sent_at.and_then(meta::clock).map(|when| {
+        div()
+            .flex_none()
+            .text_size(crate::theme::ui_text(TEXT_2XS_H))
+            .text_color(looks.faint)
+            .child(when)
+    });
+    let head = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(ui::icon(mark, 16.).flex_none().text_color(looks.ink))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::theme::ui_text(TEXT_XS_H))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(looks.ink)
+                .child(trigger.title.clone()),
+        )
+        .children(when);
+    let summary = request.summary.as_ref().map(|summary| {
+        let (subject, happened) = match summary.split_once(" · ") {
+            Some((subject, happened)) => (subject.to_owned(), format!(" · {happened}")),
+            None => (summary.clone(), String::new()),
+        };
+        div()
+            .min_w_0()
+            .pl(CARD_INDENT)
+            .flex()
+            .font_family(theme::mono_font())
+            .text_size(crate::theme::ui_text(TEXT_3XS_H))
+            .child(div().flex_none().text_color(looks.quiet).child(subject))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(looks.faint)
+                    .child(happened),
+            )
+    });
+    let prompt_key = format!("fired:{id}:prompt");
+    let payload_key = format!("request:{id}");
+    let has_prompt =
+        !trigger.prompt.trim().is_empty() && trigger.prompt.trim() != trigger.title.trim();
     let size = match request.body.len() {
         bytes @ 0..1024 => format!("{bytes} B"),
         bytes => format!("{:.1} KB", bytes as f64 / 1024.),
     };
-    let summary = [Some(request.method.as_str()), kind, Some(size.as_str())]
-        .into_iter()
-        .flatten()
-        .map(str::to_owned)
-        .chain((!request.query.is_empty()).then(|| format!("?{}", request.query)))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let (reader, toggled, hover) = (
-        looks.reader.clone(),
-        key.to_owned(),
-        crate::see_through::mix_on_tier(t.text_primary, t.surface_raised, 0.05),
-    );
-    let line = div()
-        .id(SharedString::from(key.to_owned()))
+    let folds = div()
+        .pl(CARD_INDENT)
+        .flex()
+        .gap(px(18.))
+        .when(has_prompt, |folds| {
+            folds.child(card_fold(&prompt_key, t!("Prompt").to_string(), looks))
+        })
+        .child(card_fold(
+            &payload_key,
+            t!("Payload · {size}", size = size).to_string(),
+            looks,
+        ));
+    let prompt_open = has_prompt && looks.reading.opened.contains(&prompt_key);
+    let prompt = unfolding(&prompt_key, prompt_open, window, cx, |window, cx| {
+        let doc = row.doc(&letter_doc(ix)).map(|doc| {
+            let look = looks.styles.borrow().user.clone();
+            pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
+        });
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(CARD_INDENT)
+            .pt(SPACE_1)
+            .children(doc)
+    });
+    let payload_open = looks.reading.opened.contains(&payload_key);
+    let payload = unfolding(&payload_key, payload_open, window, cx, |window, cx| {
+        let body = row.doc(&request_doc(ix)).map(|doc| {
+            let look = looks.styles.borrow().text.clone();
+            let body_id = SharedString::from(format!("{id}:request"));
+            pen.markdown_with(&look, body_id, &doc.markdown, window, cx)
+        });
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(CARD_INDENT)
+            .pt(SPACE_1)
+            .child(request_payload(request, body, looks, &t))
+    });
+    div()
+        .w_full()
         .min_w_0()
-        .py(px(3.))
-        .px(px(9.))
+        .pt(px(11.))
+        .pb(SPACE_2)
+        .px(px(13.))
+        .flex()
+        .flex_col()
+        .gap(SPACE_1)
+        .bg(t.surface_raised)
+        .border(crate::theme::border())
+        .border_color(looks.line)
+        .rounded(theme::radius_3())
+        .child(head)
+        .children(summary)
+        .child(folds)
+        .children(prompt)
+        .children(payload)
+        .into_any_element()
+}
+
+/// How far a card's lines sit in from its edge, past the sender's mark.
+const CARD_INDENT: Pixels = px(24.);
+
+/// A quiet fold at the foot of an event card, opened and closed by `key`.
+fn card_fold(key: &str, label: String, looks: &Drawn) -> AnyElement {
+    let open = looks.reading.opened.contains(key);
+    let (reader, toggled, ink) = (looks.reader.clone(), key.to_owned(), looks.ink);
+    div()
+        .id(SharedString::from(format!("fold:{key}")))
+        .h(px(22.))
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .rounded(theme::radius_2())
-        .hover(move |line| line.bg(hover))
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .text_color(looks.quiet)
+        .cursor_pointer()
+        .hover(move |fold| fold.text_color(ink))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .test_support()
         .clicks(move |_, _, cx| {
             reader.update(cx, |reading, cx| {
                 reading.toggle(&toggled);
@@ -690,65 +793,56 @@ pub(super) fn fired_request(
             format!("{key}:chevron"),
             motion::fold_angle(open),
             motion::DETAIL_FOLD,
-            ui::icon(Icon::Chevron, 9.).text_color(looks.quiet),
+            ui::icon(Icon::Chevron, 10.).text_color(looks.quiet),
         ))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(theme::mono_font())
-                .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                .text_color(looks.faint)
-                .child(summary),
-        );
-    let details = open.then(|| {
-        let headers = request.headers.iter().map(|header| {
-            div()
-                .flex()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(looks.faint)
-                        .child(header.name.clone()),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_color(looks.ink)
-                        .child(header.value.clone()),
-                )
-        });
+        .child(label)
+        .into_any_element()
+}
+
+/// The request that fired a trigger: its headers over its body.
+fn request_payload(
+    request: &FiredRequest,
+    body: Option<AnyElement>,
+    looks: &Drawn,
+    t: &Tokens,
+) -> Div {
+    let headers = request.headers.iter().map(|header| {
         div()
-            .w_full()
-            .p(SPACE_2H)
             .flex()
-            .flex_col()
             .gap(SPACE_2)
-            .border(crate::theme::border())
-            .border_color(looks.line)
-            .rounded(theme::radius_2())
-            .bg(t.surface_raised)
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(SPACE_0)
-                    .font_family(theme::mono_font())
-                    .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                    .children(headers),
+                    .flex_none()
+                    .text_color(looks.faint)
+                    .child(header.name.clone()),
             )
-            .children(body)
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(looks.ink)
+                    .child(header.value.clone()),
+            )
     });
     div()
-        .max_w_full()
+        .w_full()
+        .p(SPACE_2H)
         .flex()
         .flex_col()
-        .items_start()
-        .gap(SPACE_1)
-        .child(line)
-        .children(details)
-        .into_any_element()
+        .gap(SPACE_2)
+        .border(crate::theme::border())
+        .border_color(looks.line)
+        .rounded(theme::radius_2())
+        .bg(t.surface_sunken)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(SPACE_0)
+                .font_family(theme::mono_font())
+                .text_size(crate::theme::ui_text(TEXT_3XS_H))
+                .children(headers),
+        )
+        .children(body)
 }
 
 /// Messages other agents sent and the person's answers to questions, which the core hands
@@ -894,7 +988,6 @@ fn answer_thread(
             Answered {
                 question,
                 answer: &letter.text,
-                secret: letter.secret,
                 files,
             }
         })
@@ -1264,6 +1357,12 @@ fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
         (false, None, sikemux_view::memory::Store::Personal, false, _) => {
             t!("Kept for all projects").to_owned()
         }
+        (false, None, sikemux_view::memory::Store::Space, true, _) => {
+            t!("Kept privately for this space").to_owned()
+        }
+        (false, None, sikemux_view::memory::Store::Space, false, _) => {
+            t!("Kept for this space").to_owned()
+        }
         (false, None, _, true, _) => t!("Kept privately for {project}", project = project),
         (false, None, _, false, _) => t!("Kept for {project}", project = project),
     };
@@ -1277,39 +1376,44 @@ fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
     } else {
         Icon::Book
     };
-    let flip_bench = looks.bench.clone();
-    let flip_rule = rule.clone();
-    let undo_bench = looks.bench.clone();
+    let quote = (!rule.sensitive)
+        .then(|| notice_quote(&rule.words, looks))
+        .flatten();
+    let mut actions = Vec::new();
+    if can_flip {
+        let flip_bench = looks.bench.clone();
+        let flip_rule = rule.clone();
+        actions.push(notice_action(
+            SharedString::from(format!("kept-rule-scope-{}", rule.id)),
+            flip_label,
+            looks,
+            move |_, _, cx| {
+                let rule = flip_rule.clone();
+                let _ = flip_bench.update(cx, |bench, cx| {
+                    crate::playbook::flip_rule_scope(bench, &rule, cx)
+                });
+            },
+        ));
+    }
+    if !rule.undone {
+        let undo_bench = looks.bench.clone();
+        let undo_rule = rule.clone();
+        actions.push(notice_action(
+            SharedString::from(format!("kept-rule-{}", rule.id)),
+            t!("Undo"),
+            looks,
+            move |_, _, cx| {
+                let rule = undo_rule.clone();
+                let _ =
+                    undo_bench.update(cx, |bench, cx| crate::playbook::undo_rule(bench, &rule, cx));
+            },
+        ));
+    }
     notice_box(looks)
         .child(ui::icon(icon, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(head))
-        .when(can_flip, |line| {
-            line.child("·").child(
-                div()
-                    .id(SharedString::from(format!("kept-rule-scope-{}", rule.id)))
-                    .text_color(looks.ink)
-                    .child(flip_label)
-                    .clicks(move |_, _, cx| {
-                        let rule = flip_rule.clone();
-                        let _ = flip_bench.update(cx, |bench, cx| {
-                            crate::playbook::flip_rule_scope(bench, &rule, cx)
-                        });
-                    }),
-            )
-        })
-        .when(!rule.undone, |line| {
-            line.child("·").child(
-                div()
-                    .id(SharedString::from(format!("kept-rule-{}", rule.id)))
-                    .text_color(looks.ink)
-                    .child(t!("Undo"))
-                    .clicks(move |_, _, cx| {
-                        let rule = rule.clone();
-                        let _ = undo_bench
-                            .update(cx, |bench, cx| crate::playbook::undo_rule(bench, &rule, cx));
-                    }),
-            )
-        })
+        .child(notice_head(head))
+        .children(quote)
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1319,46 +1423,43 @@ fn decided(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
     let Some(decided) = notice.decided.clone() else {
         return div().into_any_element();
     };
-    let quoted = t!("“{text}”", text = decided.text.clone());
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
     let id = format!(
         "decided-{}-{}",
         decided.goal.unwrap_or_default(),
         decided.decision
     );
+    let quote = notice_quote(&decided.text, looks);
+    let why = decided
+        .why
+        .as_deref()
+        .map(sikemux_base::text::one_line)
+        .filter(|why| !why.is_empty());
+    let actions = vec![notice_action(
+        SharedString::from(id),
+        t!("Overrule"),
+        looks,
+        move |_, _, cx| {
+            let decided = decided.clone();
+            let _ = bench.update(cx, |bench, cx| {
+                let target = bench.chat_target(&agent);
+                let decision = (decided.project, decided.goal, decided.decision);
+                crate::playbook::overrule(bench, &target, decision, cx)
+            });
+        },
+    )];
     notice_box(looks)
         .child(ui::icon(Icon::Check, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(t!("Decided")))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(looks.ink)
-                .child(format!("· {quoted}")),
-        )
-        .children(decided.why.clone().map(|why| {
+        .child(notice_head(t!("Decided")))
+        .children(quote)
+        .children(why.map(|why| {
             div()
                 .min_w_0()
                 .flex_shrink(1000.)
                 .truncate()
                 .child(format!("· {why}"))
         }))
-        .child(div().flex_none().child("·"))
-        .child(
-            div()
-                .id(SharedString::from(id))
-                .flex_none()
-                .text_color(looks.ink)
-                .child(t!("Overrule"))
-                .clicks(move |_, _, cx| {
-                    let decided = decided.clone();
-                    let _ = bench.update(cx, |bench, cx| {
-                        let target = bench.chat_target(&agent);
-                        let decision = (decided.project, decided.goal, decided.decision);
-                        crate::playbook::overrule(bench, &target, decision, cx)
-                    });
-                }),
-        )
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1399,8 +1500,6 @@ fn overruled(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
         ),
         (false, false, _) => (t!("Overruled"), None),
     };
-    let quoted =
-        (!overruled.text.is_empty()).then(|| t!("“{text}”", text = overruled.text.clone()));
     let offers_undo = !overruled.undone && !overruled.stopped_auto;
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
     let id = format!(
@@ -1408,33 +1507,35 @@ fn overruled(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
         overruled.goal.unwrap_or_default(),
         overruled.decision
     );
+    let quote = notice_quote(&overruled.text, looks);
+    let actions = if offers_undo {
+        vec![notice_action(
+            SharedString::from(id),
+            t!("Undo"),
+            looks,
+            move |_, _, cx| {
+                let overruled = overruled.clone();
+                let _ = bench.update(cx, |bench, cx| {
+                    let target = bench.chat_target(&agent);
+                    crate::playbook::undo_overrule(bench, &target, overruled, cx)
+                });
+            },
+        )]
+    } else {
+        Vec::new()
+    };
     notice_box(looks)
         .child(ui::icon(Icon::Reply, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(head))
-        .children(quoted.map(|quoted| {
+        .child(notice_head(head))
+        .children(quote)
+        .children(tail.map(|tail| {
             div()
                 .min_w_0()
+                .flex_shrink(1000.)
                 .truncate()
-                .text_color(looks.ink)
-                .child(format!("· {quoted}"))
+                .child(format!("· {tail}"))
         }))
-        .children(tail.map(|tail| div().flex_none().child(format!("· {tail}"))))
-        .when(offers_undo, |line| {
-            line.child("·").child(
-                div()
-                    .id(SharedString::from(id))
-                    .flex_none()
-                    .text_color(looks.ink)
-                    .child(t!("Undo"))
-                    .clicks(move |_, _, cx| {
-                        let overruled = overruled.clone();
-                        let _ = bench.update(cx, |bench, cx| {
-                            let target = bench.chat_target(&agent);
-                            crate::playbook::undo_overrule(bench, &target, overruled, cx)
-                        });
-                    }),
-            )
-        })
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1448,42 +1549,39 @@ fn closed_card(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
         true => t!("Closed by itself, then reopened"),
         false => t!("Closed by itself"),
     };
-    let quoted = t!(
-        "“{text}”",
-        text = format!("#{} {}", closed.card, closed.title)
-    );
     let passed = t!(
         "the check passed on {commit}",
         commit = closed.commit.chars().take(7).collect::<String>()
     );
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
+    let quote = notice_quote(&format!("#{} {}", closed.card, closed.title), looks);
+    let actions = if !closed.reopened {
+        vec![notice_action(
+            SharedString::from(format!("closed-card-{}", closed.card)),
+            t!("Undo"),
+            looks,
+            move |_, _, cx| {
+                let closed = closed.clone();
+                let _ = bench.update(cx, |bench, cx| {
+                    let target = bench.chat_target(&agent);
+                    crate::playbook::reopen_card(bench, &target, closed, cx)
+                });
+            },
+        )]
+    } else {
+        Vec::new()
+    };
     notice_box(looks)
         .child(ui::icon(Icon::Check, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(head))
+        .child(notice_head(head))
+        .children(quote)
         .child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_color(looks.ink)
-                .child(format!("· {quoted}")),
+                .flex_none()
+                .whitespace_nowrap()
+                .child(format!("· {passed}")),
         )
-        .child(div().flex_none().child(format!("· {passed}")))
-        .when(!closed.reopened, |line| {
-            line.child("·").child(
-                div()
-                    .id(SharedString::from(format!("closed-card-{}", closed.card)))
-                    .flex_none()
-                    .text_color(looks.ink)
-                    .child(t!("Undo"))
-                    .clicks(move |_, _, cx| {
-                        let closed = closed.clone();
-                        let _ = bench.update(cx, |bench, cx| {
-                            let target = bench.chat_target(&agent);
-                            crate::playbook::reopen_card(bench, &target, closed, cx)
-                        });
-                    }),
-            )
-        })
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1520,35 +1618,35 @@ fn rule_change(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
             Some(t!("by @{name}", name = line.by.clone())),
         ),
     };
-    let quoted = t!("“{text}”", text = line.text);
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
+    let quote = notice_quote(&line.text, looks);
+    let actions = if !line.restored {
+        vec![notice_action(
+            SharedString::from(format!("rule-change-{}", line.rule)),
+            t!("Undo"),
+            looks,
+            move |_, _, cx| {
+                let line = line.clone();
+                let _ = bench.update(cx, |bench, cx| {
+                    let target = bench.chat_target(&agent);
+                    crate::playbook::restore_rule(bench, &target, &line, cx)
+                });
+            },
+        )]
+    } else {
+        Vec::new()
+    };
     notice_box(looks)
         .child(ui::icon(Icon::Check, 12.).text_color(looks.quiet))
-        .child(div().flex_none().child(head))
-        .child(
+        .child(notice_head(head))
+        .children(quote)
+        .children(tail.map(|tail| {
             div()
-                .min_w_0()
-                .truncate()
-                .text_color(looks.ink)
-                .child(format!("· {quoted}")),
-        )
-        .children(tail.map(|tail| div().flex_none().child(format!("· {tail}"))))
-        .when(!line.restored, |row| {
-            row.child("·").child(
-                div()
-                    .id(SharedString::from(format!("rule-change-{}", line.rule)))
-                    .flex_none()
-                    .text_color(looks.ink)
-                    .child(t!("Undo"))
-                    .clicks(move |_, _, cx| {
-                        let line = line.clone();
-                        let _ = bench.update(cx, |bench, cx| {
-                            let target = bench.chat_target(&agent);
-                            crate::playbook::restore_rule(bench, &target, &line, cx)
-                        });
-                    }),
-            )
-        })
+                .flex_none()
+                .whitespace_nowrap()
+                .child(format!("· {tail}"))
+        }))
+        .children(notice_actions(actions))
         .into_any_element()
 }
 
@@ -1628,6 +1726,7 @@ fn week_count(week: &ChiefWeek, looks: &Drawn) -> AnyElement {
 
 pub(super) fn notice_box(looks: &Drawn) -> Div {
     div()
+        .w_full()
         .min_h(px(26.))
         .flex()
         .items_center()
@@ -1635,6 +1734,61 @@ pub(super) fn notice_box(looks: &Drawn) -> Div {
         .min_w_0()
         .text_size(crate::theme::ui_text(TEXT_XS_H))
         .text_color(looks.quiet)
+}
+
+fn notice_head(label: impl Into<SharedString>) -> Div {
+    div().flex_none().whitespace_nowrap().child(label.into())
+}
+
+fn notice_quote(text: &str, looks: &Drawn) -> Option<Div> {
+    let text = sikemux_base::text::one_line(text);
+    if text.is_empty() {
+        return None;
+    }
+    let quoted = t!("“{text}”", text = text);
+    Some(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_color(looks.ink)
+            .child(format!("· {quoted}")),
+    )
+}
+
+fn notice_action(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    looks: &Drawn,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_none()
+        .whitespace_nowrap()
+        .text_color(looks.ink)
+        .child(label.into())
+        .clicks(on_click)
+        .into_any_element()
+}
+
+fn notice_actions(actions: Vec<AnyElement>) -> Option<Div> {
+    if actions.is_empty() {
+        return None;
+    }
+    let mut group = div()
+        .ml_auto()
+        .pl(SPACE_2)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(SPACE_2);
+    for (ix, action) in actions.into_iter().enumerate() {
+        if ix > 0 {
+            group = group.child(div().flex_none().child("·"));
+        }
+        group = group.child(action);
+    }
+    Some(group)
 }
 
 /// What the notice is about, giving way before its state does.
@@ -1872,6 +2026,16 @@ fn with_reply(
             on_hover,
             on_point,
             button,
+            copy: Rc::new(|id, copied, _, _| {
+                let (icon, label) = match copied {
+                    true => (Icon::Check, t!("Copied")),
+                    false => (Icon::Copy, t!("Copy")),
+                };
+                IconButton::new(id, icon, label)
+                    .glyph(13.)
+                    .width(REPLY_BUTTON)
+                    .into_any_element()
+            }),
         }),
         ..(*look).clone()
     })

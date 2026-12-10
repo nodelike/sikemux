@@ -26,7 +26,6 @@ const UPLOAD_BACKOFF: Backoff = Backoff {
     cap: Duration::from_secs(5 * 60),
 };
 const PAGE_ON_SHUT_DESK: &str = "The person did not start this turn, so your reply shows a card for the page without opening a desk tab. To have them look, raise a call with ask and this page's id in page.";
-const PAGE_GUARDED: &str = "The person is reading another page on your desk, so their view was left where it is and your reply shows a card for this page. Do not describe or restate it; write only what it does not already say.";
 pub(super) const PAGE_NO_WINDOW: &str = "No Sikemux window is open to show it on your desk.";
 
 /// Coordinates background retries and direct share/stop calls so two versions never cross and a
@@ -179,12 +178,11 @@ pub(super) async fn show_page(
     let (_, kept) = pages_dir(core)?;
     let in_chat = (asker.as_deref()).is_none_or(|agent_id| core.chats().get(agent_id).is_some());
     let quiet = in_chat
-        && (asker.as_deref())
-            .and_then(|agent_id| core.chats().get(agent_id))
-            .is_some_and(|chat| chat.feed.person_said().is_empty());
+        && asker
+            .as_deref()
+            .is_some_and(|agent_id| super::is_quiet_page_agent(core, agent_id));
     let mut on_desk = false;
     let mut shut = false;
-    let mut guarded = false;
     if core.window().is_open() {
         request.params = json!({
             "id": page.id,
@@ -196,7 +194,6 @@ pub(super) async fn show_page(
         let shown = forward(core, request).await;
         on_desk = shown.is_ok();
         shut = (shown.as_ref().ok()).is_some_and(|shown| shown["shut"] == true);
-        guarded = (shown.as_ref().ok()).is_some_and(|shown| shown["guarded"] == true);
         if let Some(picture) = shown
             .as_ref()
             .ok()
@@ -209,7 +206,6 @@ pub(super) async fn show_page(
         shown_by(core, agent_id, &page);
     }
     let note = match (on_desk, in_chat) {
-        (true, true) if guarded => PAGE_GUARDED,
         (true, true) if shut => PAGE_ON_SHUT_DESK,
         (true, true) => PAGE_IN_TAB,
         (true, false) => PAGE_ON_DESK,
@@ -840,12 +836,21 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     let index = core.harness().page_index.clone();
     let open_calls = core.harness().questions.open_ids();
     let id = params.id.clone();
-    let (shown, page) = blocking(move || {
+    let (shown, page, marked_read) = blocking(move || {
         let shown = index.shown_by(&id);
+        let marked_read = index.mark_received_read(&id).unwrap_or(false);
         let page = index.get(&id, &open_calls).ok().flatten();
-        Ok((shown, page))
+        Ok((shown, page, marked_read))
     })
     .await?;
+    if marked_read {
+        core.changed(What::Read(Topic::Pages));
+    }
+    crate::server::person_calls::settle_teammate_share(
+        core,
+        &params.id,
+        sikemux_view::calls::CallResult::Heard,
+    );
     let desk = desk_for(core, params.agent, shown);
     blocking(move || {
         use base64::Engine as _;
@@ -1431,5 +1436,251 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_show_quiet_allows_chief_and_person_chats_on_worker_turns_but_keeps_workers_and_headless_quiet(
+    ) {
+        use crate::server::access::Peer;
+        use crate::server::connection::ClientConn;
+        use crate::server::names::{Starting, Worker};
+        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+        use crate::server::workspace_state::WorkspaceParts;
+        use sikemux_chat::server::chat::{Origin as ChatOrigin, Whose};
+        use sikemux_wire::protocol::{
+            ChatLaunch, ChatStart, FrameKind, PermissionMode, ServerMessage, WindowAnswer,
+            WindowCall,
+        };
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(project_dir.clone()))
+                .await
+                .unwrap();
+        let project_path = project.path.to_string_lossy().into_owned();
+        let src = project_dir.join("review.md");
+        std::fs::write(&src, "# Review\n\nFindings.\n").unwrap();
+
+        let (window, mut frames) = ClientConn::inside(&core, Peer::App);
+        let window_id = window.id;
+        core.window().register(window);
+
+        let spawn_chat = |agent_id: &str| {
+            let launch = ChatLaunch {
+                agent_id: agent_id.into(),
+                provider: "claude".into(),
+                cwd: project_dir.clone(),
+                program: "/bin/false".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                mcp_servers: Vec::new(),
+                resume_id: None,
+                permission_mode: PermissionMode::Auto,
+                model: None,
+                model_provider: None,
+                effort: None,
+                account: None,
+                fallbacks: Vec::new(),
+            };
+            let running = core
+                .chats()
+                .insert(&core, launch, ChatOrigin::default(), None)
+                .unwrap();
+            running.chat.mark_ready(ChatStart {
+                session_id: format!("ses-{agent_id}"),
+                capabilities: json!({}),
+                setup: json!({}),
+            });
+            running
+        };
+
+        let chief = spawn_chat("agent-chief");
+        core.workspaces()
+            .set_chief(&project.id, "agent-chief", 1)
+            .unwrap();
+        core.names().name_chief("agent-chief", &project_path);
+        chief
+            .chat
+            .record_prompt(None, "Review the strategy", &[], &[], Whose::PERSON);
+        chief.chat.start_prompted();
+        chief
+            .chat
+            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+        chief
+            .chat
+            .emit(sikemux_fold::ChatEventKind::TurnCompleted, json!({}));
+        chief.chat.record_prompt(
+            None,
+            "How turns of agents you started ended: @Yagami finished.",
+            &[],
+            &[],
+            Whose::NOT_PERSON,
+        );
+        chief.chat.start_prompted();
+        chief
+            .chat
+            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+        assert!(chief.chat.feed.person_said().is_empty());
+
+        let top_level = spawn_chat("agent-top");
+        core.names().give(
+            Starting {
+                agent_id: "agent-top",
+                project: project_path.clone(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            HashSet::new(),
+        );
+        top_level
+            .chat
+            .record_prompt(None, "Analyze competitors", &[], &[], Whose::PERSON);
+        top_level.chat.start_prompted();
+        top_level
+            .chat
+            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+        top_level
+            .chat
+            .emit(sikemux_fold::ChatEventKind::TurnCompleted, json!({}));
+        top_level.chat.record_prompt(
+            None,
+            "How turns of agents you started ended: @Worker finished.",
+            &[],
+            &[],
+            Whose::NOT_PERSON,
+        );
+        top_level.chat.start_prompted();
+        top_level
+            .chat
+            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+        assert!(top_level.chat.feed.person_said().is_empty());
+
+        let worker = spawn_chat("agent-worker");
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: "agent-worker",
+                    lead: "agent-chief",
+                    project: Some(project_path.clone()),
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                HashSet::new(),
+            )
+            .unwrap();
+        worker.chat.record_prompt(
+            None,
+            "<agent-message from=\"@Chief\">Draft review</agent-message>",
+            &[],
+            &[],
+            Whose::NOT_PERSON,
+        );
+        worker.chat.start_prompted();
+        worker
+            .chat
+            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+
+        let headless = spawn_chat("agent-trigger");
+        core.names().give(
+            Starting {
+                agent_id: "agent-trigger",
+                project: project_path.clone(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            HashSet::new(),
+        );
+        headless
+            .chat
+            .record_prompt(None, "Scheduled nightly check", &[], &[], Whose::NOT_PERSON);
+        headless.chat.start_prompted();
+        headless
+            .chat
+            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+
+        let responder = {
+            let core = core.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some(frame) = frames.recv().await {
+                    if frame.get(4) != Some(&(FrameKind::Control as u8)) {
+                        continue;
+                    }
+                    let Ok(ServerMessage::WindowCall { call_id, call }) =
+                        serde_json::from_slice(&frame[5..])
+                    else {
+                        continue;
+                    };
+                    if let WindowCall::Harness { request } = call {
+                        let agent = request["agentId"].as_str().unwrap_or_default().to_owned();
+                        let quiet = request["params"]["quiet"].as_bool().unwrap();
+                        seen.push((agent, quiet));
+                        core.window().answer(
+                            window_id,
+                            call_id,
+                            WindowAnswer::Value {
+                                value: json!({ "shut": quiet }),
+                            },
+                        );
+                        if seen.len() == 4 {
+                            break;
+                        }
+                    }
+                }
+                seen
+            })
+        };
+
+        let chief_res = show_page(
+            &core,
+            show_request(&project_path, "agent-chief", &src, "Chief Review"),
+        )
+        .await
+        .unwrap();
+        let top_res = show_page(
+            &core,
+            show_request(&project_path, "agent-top", &src, "Top Review"),
+        )
+        .await
+        .unwrap();
+        let worker_res = show_page(
+            &core,
+            show_request(&project_path, "agent-worker", &src, "Worker Draft"),
+        )
+        .await
+        .unwrap();
+        let trigger_res = show_page(
+            &core,
+            show_request(&project_path, "agent-trigger", &src, "Nightly Check"),
+        )
+        .await
+        .unwrap();
+
+        let forwarded = responder.await.unwrap();
+        assert_eq!(
+            forwarded,
+            vec![
+                ("agent-chief".to_owned(), false),
+                ("agent-top".to_owned(), false),
+                ("agent-worker".to_owned(), true),
+                ("agent-trigger".to_owned(), true),
+            ]
+        );
+        assert!(chief_res["note"].as_str().unwrap().contains(PAGE_IN_TAB));
+        assert!(top_res["note"].as_str().unwrap().contains(PAGE_IN_TAB));
+        assert!(worker_res["note"]
+            .as_str()
+            .unwrap()
+            .contains(PAGE_ON_SHUT_DESK));
+        assert!(trigger_res["note"]
+            .as_str()
+            .unwrap()
+            .contains(PAGE_ON_SHUT_DESK));
     }
 }

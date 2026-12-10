@@ -3,6 +3,7 @@
 //! of an org they share, over its own ALPN that carries nothing but these reads.
 
 use serde::{Deserialize, Serialize};
+use sikemux_view::calls::PersonCall;
 use sikemux_view::task_list::TaskRow;
 
 use crate::accounts::protocol::PeerTicket;
@@ -47,7 +48,7 @@ pub fn check(
     }
     let key = keys.get(&ticket.key_id).ok_or(Refusal::UnknownKey)?;
     let signature = hex::decode(&ticket.signature).map_err(|_| Refusal::BadSignature)?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, key)
         .verify(ticket_message(ticket).as_bytes(), &signature)
         .map_err(|_| Refusal::BadSignature)?;
     let life = ticket.expires_at - ticket.issued_at;
@@ -83,11 +84,14 @@ pub enum PeerSay {
     /// Asks for the board of the project known by `project`, the hash of its repository, and
     /// for it again each time it changes.
     Read { project: String },
-    /// One question from the asking person's agent about a task on the board being read. The
-    /// answer comes back under the same `id`.
+    /// One question from the asking person's agent about a task or active work on the board being
+    /// read. The answer comes back under the same `id`.
     Ask {
         id: u64,
-        task: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
         question: String,
         /// The asking agent's name.
         agent: String,
@@ -95,6 +99,22 @@ pub enum PeerSay {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cli: Option<String>,
     },
+    /// Forwards an open ask from the sender's Story Deck to this teammate's host.
+    ForwardAsk {
+        id: u64,
+        ask: Box<ForwardedAskPayload>,
+    },
+    /// Withdraws a previously forwarded ask because the sender reclaimed or settled it.
+    CancelForwardedAsk { id: u64, forward_id: String },
+    /// Sends a teammate's answer or Send-back action for a forwarded ask back to the sender's host.
+    ForwardedAskReply {
+        id: u64,
+        reply: ForwardedAskReplyPayload,
+    },
+    /// Delivers an artifact, read-only chat snapshot, or screenshot directly to a teammate's host.
+    GiveItem { id: u64, item: Box<GiveItemPayload> },
+    /// Withdraws a just-sent item (3s Undo) if still present on the teammate's host.
+    CancelGivenItem { id: u64, item_id: String },
 }
 
 /// What the answering host says back.
@@ -117,6 +137,102 @@ pub enum PeerHear {
         id: u64,
         reason: String,
     },
+    Ack {
+        id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPageBlob {
+    pub id: String,
+    pub title: String,
+    pub html: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPictureBlob {
+    pub name: String,
+    pub bytes_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedAskPayload {
+    pub forward_id: String,
+    pub sender_host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_name: String,
+    pub call: PersonCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<ForwardedPageBlob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<ForwardedPictureBlob>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ForwardedAskAction {
+    Answer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        words: Option<String>,
+    },
+    SendBack {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedAskReplyPayload {
+    pub forward_id: String,
+    pub action: ForwardedAskAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GiveItemKind {
+    Artifact,
+    Chat,
+    Screenshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GiveItemPayload {
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_name: String,
+    pub kind: GiveItemKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_baton: Option<SharedBaton>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_transcript_tail: Option<String>,
 }
 
 /// A shared project's board as a teammate reads it: no calls, task bodies, chat or rules.
@@ -125,6 +241,68 @@ pub enum PeerHear {
 pub struct SharedBoard {
     pub tasks: Vec<TaskRow>,
     pub decisions: Vec<SharedDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active: Vec<SharedAgentIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batons: Vec<SharedBaton>,
+}
+
+/// A verification proof summary carried inside a shared baton packet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedBatonVerification {
+    pub kind: String,
+    pub summary: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub at: u64,
+}
+
+/// A secret-scrubbed baton packet shared with trusted teammates on a connected project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedBaton {
+    pub id: String,
+    pub title: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_agent_name: Option<String>,
+    pub source_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifications: Vec<SharedBatonVerification>,
+}
+
+/// One active agent's current intent and touched relative paths on a shared project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedAgentIntent {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// A decision that stands on a shared project.

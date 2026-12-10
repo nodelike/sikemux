@@ -128,6 +128,10 @@
         "hidden": {
           "description": "Only true: the host keeps what it holds of the org and shows nothing of it.",
           "type": "boolean"
+        },
+        "logo": {
+          "description": "Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.",
+          "$ref": "#/$defs/OrgLogoId"
         }
       },
       "required": ["id", "name", "role", "plan", "policy"],
@@ -181,6 +185,12 @@
         "name": {
           "type": ["string", "null"],
           "maxLength": 256
+        },
+        "seatEmail": {
+          "description": "The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.",
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 320
         },
         "imageUrl": {
           "type": ["string", "null"],
@@ -467,6 +477,11 @@
         "domain": {
           "$ref": "#/$defs/OrgDomainName"
         },
+        "repoRule": {
+          "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          "type": "string",
+          "maxLength": 512
+        },
         "joining": {
           "$ref": "#/$defs/OrgDomainJoining"
         },
@@ -519,6 +534,11 @@
         "domain": {
           "$ref": "#/$defs/OrgDomainName"
         },
+        "repoRule": {
+          "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          "type": "string",
+          "maxLength": 512
+        },
         "joining": {
           "$ref": "#/$defs/OrgDomainJoining"
         }
@@ -559,6 +579,11 @@
         },
         "domain": {
           "$ref": "#/$defs/OrgDomainName"
+        },
+        "repoRule": {
+          "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          "type": "string",
+          "maxLength": 512
         },
         "joining": {
           "$ref": "#/$defs/OrgDomainJoining"
@@ -630,6 +655,158 @@
       "required": ["ruleAdding", "asking", "dailyQuestions"],
       "additionalProperties": false
     },
+    "OrgRepoRuleId": {
+      "description": "An allowed repository rule's id.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "OrgRepoRuleKind": {
+      "description": "Whether an allowlist rule covers an entire Git org prefix or a single repository.",
+      "type": "string",
+      "enum": ["git_org", "repo"]
+    },
+    "OrgRepoRuleTarget": {
+      "description": "A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "OrgRepoRule": {
+      "description": "An admin-approved Git org prefix or single repository for member auto-discovery.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/OrgRepoRuleId"
+        },
+        "kind": {
+          "$ref": "#/$defs/OrgRepoRuleKind"
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "repo": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "kind", "host", "owner", "repo", "createdAt"],
+      "additionalProperties": false
+    },
+    "OrgRepoRuleList": {
+      "description": "The org's allowed Git orgs and repositories, oldest first.",
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OrgRepoRule"
+          }
+        }
+      },
+      "required": ["rules"],
+      "additionalProperties": false
+    },
+    "OrgRepoRuleAdd": {
+      "description": "A Git org prefix or repository address to allowlist for member discovery.",
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/OrgRepoRuleTarget"
+        }
+      },
+      "required": ["target"],
+      "additionalProperties": false
+    },
+    "OrgRepoRequestId": {
+      "description": "A repository approval request's id.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "OrgRepoRequestStatus": {
+      "description": "Whether a member's repository approval request is waiting, approved, or denied.",
+      "type": "string",
+      "enum": ["pending", "approved", "denied"]
+    },
+    "OrgRepoRequest": {
+      "description": "A member's request to add a repository to an org's allowed repositories list.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/OrgRepoRequestId"
+        },
+        "target": {
+          "$ref": "#/$defs/OrgRepoRuleTarget"
+        },
+        "status": {
+          "$ref": "#/$defs/OrgRepoRequestStatus"
+        },
+        "requestedBy": {
+          "description": "The name of the member who requested it, or null when unavailable.",
+          "type": ["string", "null"],
+          "maxLength": 256
+        },
+        "decidedBy": {
+          "description": "The name of the owner or admin who decided it, or null while pending.",
+          "type": ["string", "null"],
+          "maxLength": 256
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "decidedAt": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "status",
+        "requestedBy",
+        "decidedBy",
+        "createdAt",
+        "decidedAt"
+      ],
+      "additionalProperties": false
+    },
+    "OrgRepoRequestList": {
+      "description": "Pending repository approval requests for an org, oldest first.",
+      "type": "object",
+      "properties": {
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OrgRepoRequest"
+          }
+        }
+      },
+      "required": ["requests"],
+      "additionalProperties": false
+    },
+    "OrgRepoRequestCreate": {
+      "description": "A repository address submitted by a member for admin approval.",
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/OrgRepoRuleTarget"
+        }
+      },
+      "required": ["target"],
+      "additionalProperties": false
+    },
     "OrgAuditAction": {
       "description": "What happened. ownership is handed over when role_changed has to: owner.",
       "type": "string",
@@ -657,6 +834,11 @@
         "domain_joining_changed",
         "domain_ours_changed",
         "domain_removed",
+        "repo_rule_added",
+        "repo_rule_removed",
+        "repo_request_created",
+        "repo_request_approved",
+        "repo_request_denied",
         "policy_changed",
         "seat_moved",
         "vault_created",
@@ -719,6 +901,11 @@
         },
         "domain": {
           "$ref": "#/$defs/OrgDomainName"
+        },
+        "repoRule": {
+          "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          "type": "string",
+          "maxLength": 512
         },
         "joining": {
           "$ref": "#/$defs/OrgDomainJoining"

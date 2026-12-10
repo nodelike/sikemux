@@ -2,6 +2,7 @@
 //! one, wait for it, and with full access start one, send it a message or stop its turn.
 
 use crate::server::device_view::DeviceViewCore;
+use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,6 +114,15 @@ pub(crate) async fn call(
             caller.name
         ));
     }
+    let caller_id = caller_key(core, caller);
+    let counts_concurrent = name != "chat_wait";
+    let _permit = crate::server::teammate_asks::enter_outside(
+        core,
+        &caller_id,
+        &caller.name,
+        tool.writes,
+        counts_concurrent,
+    )?;
     match name {
         "chat_list" => list(core, args).await,
         "chat_read" => read(core, args).await,
@@ -122,6 +132,17 @@ pub(crate) async fn call(
         "chat_stop" => stop(core, args).await,
         _ => Err(format!("Sikemux has no tool named {name}")),
     }
+}
+
+fn caller_key(core: &Core, caller: &Caller) -> String {
+    core.outside()
+        .view()
+        .clients
+        .into_iter()
+        .filter(|client| client.name == caller.name && client.access == caller.access)
+        .max_by_key(|client| (client.last_used.unwrap_or(0), client.approved_at))
+        .map(|client| client.id)
+        .unwrap_or_else(|| caller.name.clone())
 }
 
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {

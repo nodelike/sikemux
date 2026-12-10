@@ -1,8 +1,8 @@
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use sikemux_calls::vault::VaultFieldKind;
 use url::Url;
@@ -194,23 +194,96 @@ pub(crate) fn normalize_domain(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Ok(parsed) = Url::parse(&trimmed) {
-        if let Some(host) = parsed.host_str() {
-            return host.trim_end_matches('.').to_owned();
-        }
+    let host = if let Ok(parsed) = Url::parse(&trimmed) {
+        parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_owned())
+            .unwrap_or_default()
+    } else {
+        let without_scheme = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(&trimmed);
+        let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+        host_port
+            .split(':')
+            .next()
+            .unwrap_or(host_port)
+            .trim()
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    strip_www(&host).to_owned()
+}
+
+fn strip_www(host: &str) -> &str {
+    host.strip_prefix("www.")
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(host)
+}
+
+pub(crate) fn registrable_domain(raw: &str) -> Option<String> {
+    let normalized = normalize_domain(raw);
+    let host = normalized.strip_prefix("*.").unwrap_or(&normalized);
+    if host.is_empty() {
+        return None;
     }
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(&trimmed);
-    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or(host_port)
-        .trim()
-        .trim_end_matches('.');
-    host.to_owned()
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Some(host.to_owned());
+    }
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    let Some([penultimate, last]) = labels.last_chunk::<2>() else {
+        return Some(labels.join("."));
+    };
+    let tail2 = format!("{penultimate}.{last}");
+    if labels.len() == 2 {
+        return Some(tail2);
+    }
+    const THREE_LABEL_SUFFIXES: &[&str] = &[
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "gov.uk",
+        "com.au",
+        "net.au",
+        "org.au",
+        "co.in",
+        "net.in",
+        "org.in",
+        "com.br",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "com.sg",
+        "com.hk",
+        "com.tw",
+        "co.kr",
+        "co.nz",
+        "co.za",
+        "com.mx",
+        "com.ar",
+        "com.tr",
+        "com.cn",
+        "github.io",
+        "gitlab.io",
+        "vercel.app",
+        "netlify.app",
+        "pages.dev",
+        "workers.dev",
+        "fly.dev",
+        "onrender.com",
+        "herokuapp.com",
+        "appspot.com",
+        "firebaseapp.com",
+        "web.app",
+        "azurewebsites.net",
+        "cloudfront.net",
+    ];
+    if THREE_LABEL_SUFFIXES.contains(&tail2.as_str()) {
+        labels.last_chunk::<3>().map(|chunk| chunk.join("."))
+    } else {
+        Some(tail2)
+    }
 }
 
 pub(crate) fn domain_matches(pattern: &str, domain: &str) -> bool {
@@ -223,6 +296,16 @@ pub(crate) fn domain_matches(pattern: &str, domain: &str) -> bool {
         domain == suffix || domain.ends_with(&format!(".{suffix}"))
     } else {
         domain == pattern
+    }
+}
+
+pub(crate) fn candidate_domain_matches(pattern: &str, domain: &str) -> bool {
+    if domain_matches(pattern, domain) {
+        return true;
+    }
+    match (registrable_domain(pattern), registrable_domain(domain)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 

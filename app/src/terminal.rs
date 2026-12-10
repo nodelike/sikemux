@@ -2158,15 +2158,18 @@ impl Workbench {
         match (self.strip(), self.project()) {
             (Some(Strip::Terminals), _) => self.new_loose_terminal(cx),
             (Some(Strip::Host(alias)), _) => self.open_ssh_terminal(&alias, cx),
-            (_, Some(project)) => {
-                self.take_keys_when_shown(TakesKeys::Terminal, cx);
-                self.target().call_typed::<call::NewTerminal>(NewTerminal {
-                    project: project.id.clone(),
-                    terminals: false,
-                })
-            }
+            (_, Some(project)) => self.new_terminal_in(self.place(), project.id.clone(), cx),
             _ => {}
         }
+    }
+
+    /// Opens a terminal in the project `project` of the host at `place`.
+    pub fn new_terminal_in(&self, place: Place, project: String, cx: &mut App) {
+        self.take_keys_when_shown(TakesKeys::Terminal, cx);
+        Target::new(&self.asks, place).call_typed::<call::NewTerminal>(NewTerminal {
+            project,
+            terminals: false,
+        })
     }
 
     /// Opens a terminal among those of no project running `sikemux triage`, which hands

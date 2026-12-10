@@ -5,6 +5,7 @@
 
 use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 include!(concat!(env!("OUT_DIR"), "/strings.rs"));
 
@@ -14,10 +15,30 @@ pub struct Language {
     pub code: &'static str,
     /// Its name in itself.
     pub name: &'static str,
-    /// Every word it says, run together in the order of `ENGLISH`.
-    said: &'static str,
-    /// Where in `said` the word for each of `ENGLISH` ends.
-    ends: &'static [u32],
+}
+
+struct Catalog {
+    english: Vec<&'static str>,
+    translations: Vec<Vec<&'static str>>,
+}
+
+static CATALOG: OnceLock<Catalog> = OnceLock::new();
+
+fn catalog() -> &'static Catalog {
+    CATALOG.get_or_init(|| {
+        let mut parts = STRINGS
+            .split(|&byte| byte == 0)
+            .map(|bytes| std::str::from_utf8(bytes).unwrap_or_default());
+        let english: Vec<&'static str> = parts.by_ref().take(ENGLISH_COUNT).collect();
+        let mut translations = Vec::with_capacity(LANGUAGES.len());
+        for _ in LANGUAGES {
+            translations.push(parts.by_ref().take(ENGLISH_COUNT).collect());
+        }
+        Catalog {
+            english,
+            translations,
+        }
+    })
 }
 
 /// The language spoken, as a place in `LANGUAGES`; past its end is English.
@@ -25,19 +46,20 @@ static SPOKEN: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// `english` in the language spoken.
 pub fn tr(english: &str) -> &str {
-    let Some(language) = LANGUAGES.get(SPOKEN.load(Ordering::Relaxed)) else {
+    let spoken = SPOKEN.load(Ordering::Relaxed);
+    if spoken >= LANGUAGES.len() {
+        return english;
+    }
+    let catalog = catalog();
+    let Ok(at) = catalog.english.binary_search(&english) else {
         return english;
     };
-    let Ok(at) = ENGLISH.binary_search(&english) else {
-        return english;
-    };
-    let start = at
-        .checked_sub(1)
-        .map_or(Some(0), |before| language.ends.get(before).copied());
-    let word = start
-        .zip(language.ends.get(at).copied())
-        .and_then(|(start, end)| language.said.get(start as usize..end as usize));
-    match word {
+    match catalog
+        .translations
+        .get(spoken)
+        .and_then(|words| words.get(at))
+        .copied()
+    {
         Some(word) if !word.is_empty() => word,
         _ => english,
     }

@@ -34,7 +34,7 @@ pub(crate) use tools::{tool_fill, tool_list, tool_request};
 pub(crate) struct FlowState {
     pub(crate) requests: BTreeMap<String, flow::OpenRequest>,
     pub(crate) approvals: BTreeMap<String, flow::OpenApproval>,
-    pub(crate) one_time_grants: Vec<flow::OneTimeGrant>,
+    pub(crate) payment_leases: Vec<flow::PaymentLease>,
 }
 
 pub(crate) struct AgentVault {

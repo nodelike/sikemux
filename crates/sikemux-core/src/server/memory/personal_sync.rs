@@ -660,18 +660,14 @@ pub(crate) fn sync_personal(
         .filter_map(|(sid, doc)| Some((sid, SyncDoc::from_value(&doc)?)))
         .collect();
     let now = epoch_ms();
-    let (outcome, saved_file) = {
+    let outcome = {
         let mut state = core.memory().state.locked();
         let outcome = merge_personal_state(&mut state, remote, now);
-        let file = outcome
-            .local_changed
-            .then(|| core.memory().save_synced(&mut state, PERSONAL))
-            .flatten();
-        (outcome, file)
+        if outcome.local_changed {
+            core.memory().save_synced(&mut state, PERSONAL);
+        }
+        outcome
     };
-    if let Some(file) = saved_file {
-        file.flush();
-    }
     for line in &outcome.deltas {
         core.memory().record_change(None, line.clone());
     }

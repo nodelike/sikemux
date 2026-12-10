@@ -286,10 +286,10 @@ export const CHATS: DemoChat[] = [
       say(
         [
           '## Release 2.4',
-          '### What is new',
+          '### 1. What is new *(two headline fixes)*',
           '- **Faster checkout** on slow connections ([#212](https://github.com/edon/acme-shop/pull/212))',
           '- **Dark mode** in settings, from [SHOP-88](https://edon.atlassian.net/browse/SHOP-88)',
-          '### Shipping it',
+          '### 2. Shipping `v2.4.0` *(tags CI)*',
           '1. Merge the notes branch',
           '2. Tag `v2.4.0` and let CI publish',
           '```ts:src/lib/release.ts\nexport const version = "2.4.0";\nexport const notes = "notes/2.4.md";\n```',
@@ -342,6 +342,42 @@ export const CHATS: DemoChat[] = [
         text: 'Read the failed run, fix it on a branch and open a pull request.',
         trigger: { title: 'CI on main', prompt: 'Read the failed run, fix it on a branch and open a pull request.' },
       }),
+      letters({
+        kind: 'trigger',
+        name: 'Trigger',
+        agentId: 'trigger',
+        cli: 'sikemux',
+        text: 'Follow the pr-fan playbook for this pull request: review it, fix what the review finds, wait for CI, then rebase and merge.\n\nOnly pull requests the person approved or labelled triage. Post nothing in their name.',
+        trigger: {
+          title: 'pr-fan: GitHub pull request event',
+          prompt:
+            'Follow the pr-fan playbook for this pull request: review it, fix what the review finds, wait for CI, then rebase and merge.\n\nOnly pull requests the person approved or labelled triage. Post nothing in their name.',
+          request: {
+            method: 'POST',
+            received: 'at 15:29',
+            query: '',
+            sender: 'github',
+            summary: 'nodelike/sikemux#256 · pull_request.opened',
+            headers: [
+              { name: 'content-type', value: 'application/json' },
+              { name: 'user-agent', value: 'GitHub-Hookshot/7f3c1a9' },
+              { name: 'x-github-event', value: 'pull_request' },
+              { name: 'x-github-delivery', value: '4c1b6f0e-d3f1-11f0-9a52-6e0d2c7a8b14' },
+            ],
+            body: JSON.stringify({
+              action: 'opened',
+              number: 256,
+              pull_request: {
+                title: "Keep the tab rail's drag handle from sticking on Windows",
+                state: 'open',
+                head: { ref: 'fix/rail-drag-windows' },
+                base: { ref: 'main' },
+              },
+              repository: { full_name: 'nodelike/sikemux' },
+            }),
+          },
+        },
+      }),
       notice({ week: { from: WEEK_START - 7 * DAY, to: WEEK_START, decided: 212, overruled: 3, answered: 14, asPicked: 12 } }),
       notice({
         overruled: { project: `${HOME}/payments-api`, decision: 7, text: 'Refunds post to the ledger as negative amounts', rule: 3 },
@@ -369,11 +405,9 @@ export const QUESTIONS = [
     ],
     blocked: true,
     assumption: null,
-    secret: false,
     at: Date.now() - 120_000,
     state: 'open',
     viaNote: null,
-    secretNote: null,
     answer: null,
     ticket: 'SITE-41',
   },
@@ -388,11 +422,9 @@ export const QUESTIONS = [
     choices: [],
     blocked: false,
     assumption: '320, 375 and 430 points cover the phones we support',
-    secret: false,
     at: Date.now() - 60_000,
     state: 'assumed',
     viaNote: null,
-    secretNote: null,
     answer: null,
   },
 ];
@@ -456,8 +488,14 @@ export const CALLS: PersonCall[] = [
   {
     id: 'call-release',
     project: `${HOME}/marketing-site`,
-    kind: 'taste',
     asker: { agentId: 'chat-release', name: 'Birch', cli: 'hermes' },
+    front: {
+      kind: 'tab',
+      agentId: 'chat-release',
+      tabId: 'tab-release',
+      title: 'Release 2.4 Pull Requests',
+      url: 'https://github.com/edon/acme-shop/pulls',
+    },
     question: 'Should the notes call out the new prices?',
     context: 'The blog post on Thursday covers them in full.',
     options: [
@@ -473,8 +511,13 @@ export const CALLS: PersonCall[] = [
   {
     id: 'call-ledger',
     project: `${HOME}/payments-api`,
-    kind: 'production',
     asker: { agentId: 'chat-team', name: 'Chief', cli: 'claude', chief: true },
+    front: {
+      kind: 'simulator',
+      agentId: 'chat-team',
+      device: 'iPhone 17 Pro',
+      named: true,
+    },
     question: 'Ship the ledger import to production?',
     options: [
       { id: 'all', label: 'Ship it to everyone' },
@@ -495,7 +538,6 @@ export const CALLS: PersonCall[] = [
   {
     id: 'call-cache',
     project: `${HOME}/acme-shop`,
-    kind: 'taste',
     asker: { agentId: 'term-cache', name: 'Wren', cli: 'codex' },
     question: 'Keep product pages cached for an hour?',
     options: [
@@ -511,7 +553,6 @@ export const CALLS: PersonCall[] = [
   {
     id: 'call-font',
     project: `${HOME}/acme-shop`,
-    kind: 'money',
     asker: { agentId: 'chat-dark-mode', name: 'Otter', cli: 'claude' },
     question: 'Buy the display font, $40?',
     options: [

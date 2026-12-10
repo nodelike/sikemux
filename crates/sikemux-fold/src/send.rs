@@ -20,7 +20,7 @@ const ANSWER: MarkdownOptions = MarkdownOptions {
     gfm: true,
     html_as_text: false,
     file_links: true,
-    html_images: false,
+    html_images: true,
     html_layout: false,
     references: true,
     file_paths: true,
@@ -31,6 +31,7 @@ const ANSWER: MarkdownOptions = MarkdownOptions {
 /// typed it.
 const TYPED: MarkdownOptions = MarkdownOptions {
     html_as_text: true,
+    html_images: false,
     math: false,
     ..ANSWER
 };
@@ -338,6 +339,7 @@ fn head_field(head: &ChatHead, name: &str) -> Value {
         mail,
         guests,
         triggers,
+        asked_by,
         earlier_lost,
         ended,
         active_tool,
@@ -384,6 +386,7 @@ fn head_field(head: &ChatHead, name: &str) -> Value {
         "mail" => serde_json::to_value(mail),
         "guests" => serde_json::to_value(guests),
         "triggers" => serde_json::to_value(triggers),
+        "askedBy" => serde_json::to_value(asked_by),
         "earlierLost" => serde_json::to_value(earlier_lost),
         "ended" => serde_json::to_value(ended),
         "activeTool" => serde_json::to_value(active_tool),
@@ -1125,11 +1128,51 @@ impl Fold {
 /// Where a turn starts: a prompt, or a message the agent began a turn with
 /// by itself.
 fn starts_turn(rows: &[Row], at: usize) -> bool {
-    let Some(message) = rows.get(at).map(|row| &row.msg) else {
+    let Some(row) = rows.get(at) else {
         return false;
     };
     let before = at.checked_sub(1).and_then(|before| rows.get(before));
-    message.role == ChatRole::User
-        || message.opens_turn.is_some()
+    (row.msg.role == ChatRole::User
+        && before
+            .is_none_or(|before| before.msg.role != ChatRole::User || before.index != row.index))
+        || row.msg.opens_turn.is_some()
             && before.is_none_or(|before| before.msg.role != ChatRole::User)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn assistant_markdown_renders_safe_html_images_and_strips_unsafe_urls() {
+        let safe = concat!(
+            "<picture>",
+            "<source media=\"(prefers-color-scheme: dark)\" srcset=\"/tmp/dark.png\">",
+            "<img alt=\"Chart\" src=\"/tmp/light.png\" width=\"320\">",
+            "</picture>"
+        );
+        assert_eq!(
+            read(safe).blocks,
+            json!([{
+                "t": "p",
+                "c": [{
+                    "t": "img",
+                    "src": "/tmp/light.png",
+                    "alt": "Chart",
+                    "dark": "/tmp/dark.png",
+                    "width": 320
+                }]
+            }])
+        );
+
+        let unsafe_img = "<img src=\"javascript:alert(1)\" alt=\"xss\">";
+        assert_eq!(read(unsafe_img).blocks, json!([]));
+
+        let user_typed = read_as("<img src=\"/tmp/a.png\" alt=\"a\">", TYPED);
+        assert_eq!(
+            user_typed.blocks,
+            json!([{"t": "p", "c": ["<img src=\"/tmp/a.png\" alt=\"a\">"]}])
+        );
+    }
 }

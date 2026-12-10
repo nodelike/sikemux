@@ -59,6 +59,8 @@
 //! or for an `initialize` with the models it lists and for a usage request with its
 //! `fake-usage.json`, as Claude Code does.
 //!
+//! `--version` prints `~/.claude/fake-version`, so a film can show Claude with an update out.
+//!
 //! An account is its `CLAUDE_CONFIG_DIR`: `auth status --json` prints its
 //! `fake-account.json`, or a signed-out status when there is none, and a usage
 //! request answers with its `fake-usage.json`, or no limits.
@@ -422,8 +424,7 @@ impl Claude {
                     ] },
                     { "question": "Which checks should run before landing?", "header": "Checks", "multiSelect": true, "options": [
                         { "label": "Unit tests" }, { "label": "Clippy" }, { "label": "Format" }
-                    ] },
-                    { "question": "What is the database password?", "header": "Password", "isSecret": true }
+                    ] }
                 ] }));
                 self.ask(json!({ "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input, "tool_use_id": format!("toolu-{uuid}"), "permission_suggestions": [] }));
                 self.say(&message_id, "asked");
@@ -864,6 +865,13 @@ fn models() -> Value {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1..).is_some_and(|rest| *rest == ["--version"]) {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        if let Ok(version) = std::fs::read_to_string(home.join(".claude/fake-version")) {
+            println!("{}", version.trim());
+        }
+        return;
+    }
     if args
         .get(1..)
         .is_some_and(|rest| *rest == ["auth", "status", "--json"])

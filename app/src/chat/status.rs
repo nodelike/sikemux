@@ -687,11 +687,13 @@ pub(super) fn trouble(
     let failure = head.failure.as_ref();
     let network = failure.is_some_and(|failure| failure.kind == FailureKind::Network);
     let maker = turn_line::maker(&agent.provider, cx);
+    let verify_at = failure.and_then(|failure| failure.verify_at.clone());
     let parts = match head
         .turn
         .as_ref()
         .filter(|turn| turn.state == TurnPhase::Failed)
     {
+        _ if verify_at.is_some() => error.lines().take(1).map(str::to_owned).collect(),
         Some(turn) => turn_line::said(turn, &maker, now_ms())
             .map(|said| said.parts.into_iter().map(String::from).collect())
             .unwrap_or_else(|| vec![error.clone()]),
@@ -739,6 +741,7 @@ pub(super) fn trouble(
                 });
             buttons.push(button.into_any_element());
         }
+        buttons.push(crate::batons::quota_banner_button(&agent.id, &this));
         buttons.push(match chat.resumes_at() {
             Some(at) => quiet(
                 &this,
@@ -755,6 +758,18 @@ pub(super) fn trouble(
             })
             .into_any_element(),
         });
+    }
+    if let Some(url) = verify_at {
+        let verify = Button::new(
+            "chat-verify-account",
+            t!("Verify account"),
+            Variant::Outline,
+        )
+        .on_click(move |_, _, cx| cx.open_url(&url));
+        buttons.push(verify.into_any_element());
+        buttons.push(act(t!("Retry"), "chat-retry", |bench, agent| {
+            bench.account_call::<call::RetryFailed>(agent)
+        }));
     }
     if kind == Some(FailureKind::SignIn) {
         buttons.extend(
@@ -872,7 +887,7 @@ fn chat_account<'a>(
     agent: &AgentRow,
     failure: Option<&sikemux_view::chat::ChatFailure>,
 ) -> Option<&'a Profile> {
-    let saved = bench.shown().and_then(|view| {
+    let saved = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
             .agents
             .iter()

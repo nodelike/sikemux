@@ -14,7 +14,7 @@ pub const ACCOUNT_KEY: &str = "service-account";
 
 /// A Keychain account name allows no slashes, so a keystore is kept under its path's digest.
 pub fn keystore_entry(path: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, path.as_bytes());
     let hex: String = digest
         .as_ref()
         .iter()

@@ -9,8 +9,48 @@
   },
   "families": [
     {
+      "name": "browser",
+      "description": "Signed-in WebKit desk tabs; browser_drive for parallel JS, browser_handoff for tab transfer."
+    },
+    {
       "name": "sim",
       "description": "The simulator or Android device you attach, live on your desk."
+    },
+    {
+      "name": "process",
+      "description": "Managed dev servers, builds, and tests with ports, readyWhen, and exit wake."
+    },
+    {
+      "name": "agent",
+      "description": "Teammate chats, role/host spawn, read-only queries (agent_read), and session resume."
+    },
+    {
+      "name": "page",
+      "description": "Rich .md/HTML artifacts via preview (desktop+mobile) then show; inline markdown for single images/diagrams."
+    },
+    {
+      "name": "task",
+      "description": "Shared project task board (add, claim, update, close asked items)."
+    },
+    {
+      "name": "memory",
+      "description": "Persistent rules, knowledge, and decisions (memory_list first)."
+    },
+    {
+      "name": "trigger",
+      "description": "Wake this chat later on timer, schedule+check, CI, process, agent, or webhook."
+    },
+    {
+      "name": "vault",
+      "description": "Encrypted secrets, TOTP, details, payments, docs (vault_list + blind vault_fill/upload)."
+    },
+    {
+      "name": "mod",
+      "description": "Read or atomically edit project Mod collections with undo."
+    },
+    {
+      "name": "theme",
+      "description": "Inspect or restyle Sikemux's own UI when asked."
     }
   ],
   "tools": [
@@ -139,7 +179,7 @@
       "name": "browser_find",
       "row": {"verb": "find", "kind": "search", "icon": "search", "target": ["“{query}”"], "detail": ["{role}"]},
       "method": "browser.find",
-      "description": "Find elements by visible text or accessible name.",
+      "description": "Find elements by text or name.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -164,7 +204,7 @@
       "name": "browser_click",
       "row": {"verb": "click", "kind": "edit", "icon": "click", "target": ["“{text}”", "{selector}", "element {index}", "{x}, {y}"], "detail": ["{role}"]},
       "method": "browser.click",
-      "description": "Click by number, text, selector or point.",
+      "description": "Click element, text, or point.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -223,7 +263,7 @@
       "name": "browser_type",
       "row": {"verb": "type", "kind": "edit", "icon": "text", "target": ["into {field}", "into {selector}", "into element {index}", "into the focused field"]},
       "method": "browser.type",
-      "description": "Type into a field or pick a <select> option.",
+      "description": "Type into a field or pick an option.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -270,7 +310,7 @@
       "name": "browser_press",
       "row": {"verb": "press", "kind": "edit", "icon": "keyboard", "target": ["{key}"]},
       "method": "browser.press",
-      "description": "Press a key or chord, such as Meta+a.",
+      "description": "Press a key or chord.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -326,7 +366,7 @@
       "name": "browser_drag",
       "row": {"verb": "drag", "kind": "edit", "icon": "pointer", "target": ["element {fromIndex} → element {toIndex}", "{fromX}, {fromY} → {toX}, {toY}"]},
       "method": "browser.drag",
-      "description": "Drag from one element or point to another.",
+      "description": "Drag between elements or points.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -530,7 +570,7 @@
       "name": "browser_evaluate",
       "row": {"verb": "eval", "kind": "execute", "icon": "code", "target": ["{script}"]},
       "method": "browser.evaluate",
-      "description": "Eval one tab's DOM; browser_drive for flows.",
+      "description": "Eval DOM (browser_drive for flows).",
       "properties": {
         "tabId": {
           "type": "string",
@@ -621,7 +661,7 @@
     },
     {
       "name": "browser_screenshot",
-      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["{selector}", "“{text}”", "element {index}"]},
+      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["{selector}", "“{text}”", "element {index}", "{path}"]},
       "method": "browser.screenshot",
       "answer": "screenshot",
       "description": "Capture the tab or the whole page.",
@@ -657,6 +697,12 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 512
+        },
+        "path": {
+          "description": "Save full-res PNG to file",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
         }
       },
       "required": []
@@ -724,7 +770,7 @@
       "name": "browser_wait",
       "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for “{text}”", "for “{textGone}” to go", "for {selector}", "for {selectorGone} to go", "for {url}", "for {urlGone} to go", "for {stable} to settle", "{ms}"]},
       "method": "browser.wait",
-      "description": "Wait for text, a selector, a URL or quiet network.",
+      "description": "Wait for DOM, URL, or network.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -807,6 +853,42 @@
         "tabId": {
           "type": "string",
           "maxLength": 128
+        }
+      },
+      "required": []
+    },
+    {
+      "name": "browser_handoff",
+      "row": {"verb": "hand off", "kind": "move", "icon": "tabs", "target": ["tab {tabId} to {to}", "tab from {from}", "tab {tabId}"]},
+      "method": "browser.handoff",
+      "description": "Hand off or claim a live tab.",
+      "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "to": {
+          "description": "Target @Name or agent id.",
+          "type": "string",
+          "maxLength": 128
+        },
+        "from": {
+          "description": "Source @Name or agent id.",
+          "type": "string",
+          "maxLength": 128
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "focus": {
+          "type": "boolean"
+        },
+        "notify": {
+          "type": "boolean"
+        },
+        "releasePersonLock": {
+          "type": "boolean"
         }
       },
       "required": []
@@ -1010,12 +1092,15 @@
       "method": "sim.screenshot",
       "answer": "screenshot",
       "offered": "simulator",
-      "description": "Capture the attached simulator's screen at its size in points, optionally saving to path.",
+      "description": "Capture the attached simulator's screen at 1x points (or native pixels with fullResolution), optionally saving to path.",
       "properties": {
         "path": {
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "fullResolution": {
+          "type": "boolean"
         }
       },
       "required": []
@@ -1089,7 +1174,7 @@
       "row": {"verb": "install", "kind": "execute", "icon": "download", "target": ["{path}"]},
       "method": "sim.install",
       "offered": "simulator",
-      "description": "Install a built .app from inside the project on the attached simulator.",
+      "description": "Install a built iOS .app or Android .apk from inside the project on the attached device.",
       "properties": {
         "path": {
           "type": "string",
@@ -1106,7 +1191,7 @@
       "row": {"verb": "remove", "kind": "execute", "icon": "close", "target": ["{bundleId}"]},
       "method": "sim.uninstall",
       "offered": "simulator",
-      "description": "Uninstall an app on the attached simulator by bundle id.",
+      "description": "Uninstall an app on the attached device by bundle id or package name.",
       "properties": {
         "bundleId": {
           "type": "string",
@@ -1311,7 +1396,7 @@
       "name": "workspace_inspect",
       "row": {"verb": "inspect", "kind": "read", "icon": "server", "target": ["the workspace"]},
       "method": "workspace.inspect",
-      "description": "The open project: processes, runs and ports.",
+      "description": "Processes, runs, ports, checkout map, and failing testResults.",
       "properties": {},
       "required": []
     },
@@ -1320,7 +1405,7 @@
       "offered": "setup",
       "row": {"verb": "check", "kind": "execute", "icon": "check", "target": ["the setup on fresh checkouts"]},
       "method": "setup.check",
-      "description": "Prove sikemux.json setup on two fresh checkouts.",
+      "description": "Verify sikemux.json on fresh checkouts.",
       "properties": {},
       "required": []
     },
@@ -1396,7 +1481,7 @@
       "name": "process_read",
       "row": {"verb": "tail", "kind": "read", "icon": "log-lines", "target": ["{processId}", "{executionId}"], "detail": ["“{search}”", "last {tail} lines"]},
       "method": "process.read",
-      "description": "Read process output by cursor, tail or search.",
+      "description": "Read output by cursor, tail, or search.",
       "properties": {
         "executionId": {
           "description": "A run; else processId's latest",
@@ -1457,7 +1542,7 @@
       "row": {"verb": "hold", "kind": "move", "icon": "link", "target": ["{name}"]},
       "method": "line.hold",
       "offered": "resources",
-      "description": "Hold a resource from sikemux.json for your turn.",
+      "description": "Hold a sikemux.json resource.",
       "properties": {
         "name": {
           "description": "A resources name from sikemux.json",
@@ -1474,7 +1559,7 @@
       "name": "ui_open",
       "row": {"verb": "show", "kind": "read", "icon": "window", "target": ["{path}:{line}", "{path}", "{mod}", "{kind}"]},
       "method": "ui.open",
-      "description": "Open a file, diff, terminal, preview or mod.",
+      "description": "Open a file (:line), diff, terminal, preview, or mod on the desk.",
       "properties": {
         "kind": {
           "enum": [
@@ -1511,7 +1596,7 @@
       "name": "mod_read",
       "row": {"verb": "read", "kind": "read", "icon": "dashboard", "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"]},
       "method": "mod.read",
-      "description": "Read a mod's collections, or their documents.",
+      "description": "Read mod collections or documents.",
       "properties": {
         "mod": {
           "type": "string"
@@ -1577,7 +1662,7 @@
       "row": {"verb": "preview", "kind": "read", "icon": "eye", "target": ["{path}"]},
       "method": "browser.page",
       "answer": "image",
-      "description": "Check a page before you show it.",
+      "description": "Check a .md/HTML artifact off-screen (desktop + 390px mobile).",
       "properties": {
         "path": {
           "description": "Absolute HTML or .md path",
@@ -1615,7 +1700,7 @@
       "name": "page_show",
       "row": {"verb": "show", "kind": "read", "icon": "image", "target": ["{title}"]},
       "method": "page.show",
-      "description": "Open a page in a desk tab.",
+      "description": "Open a rich .md/HTML artifact tab (not single images/diagrams).",
       "properties": {
         "path": {
           "description": "Absolute HTML/.md path; with title",
@@ -1641,7 +1726,7 @@
       "name": "page_list",
       "row": {"verb": "list", "kind": "read", "icon": "image", "target": ["pages with {words}", "pages"]},
       "method": "page.list",
-      "description": "Find pages shown before, by title words.",
+      "description": "Search previously shown artifacts.",
       "properties": {
         "words": {
           "description": "Words the title holds",
@@ -1659,7 +1744,7 @@
       "name": "page_share",
       "row": {"verb": "share", "kind": "edit", "icon": "share", "target": ["page {id}"]},
       "method": "page.share",
-      "description": "Share or unshare a page.",
+      "description": "Share or unshare a sealed /p/<id>#<key> artifact link.",
       "properties": {
         "id": {
           "type": "string",
@@ -1677,7 +1762,7 @@
       "name": "events_wait",
       "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for {executionId}", "for {file}", "for pid {pid}", "for process or page events"], "detail": ["until {until}"]},
       "method": "events.wait",
-      "description": "Wait for process or UI events, a file or a pid.",
+      "description": "Wait for process, UI, file, pid.",
       "properties": {
         "cursor": {
           "description": "Event cursor from the last wait; else from now",
@@ -1722,7 +1807,7 @@
       "name": "agent_list",
       "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{models} models", "agents"]},
       "method": "agent.list",
-      "description": "List agents and hosts.",
+      "description": "List agents, hosts, and teammates.",
       "properties": {
         "allProjects": {
           "type": "boolean"
@@ -1809,6 +1894,12 @@
           "minLength": 1,
           "maxLength": 64
         },
+        "role": {
+          "description": "engineering, design, review, research, writing, triage",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
         "title": {
           "description": "Few words, e.g. Fix cart total",
           "type": "string",
@@ -1867,6 +1958,12 @@
           "minLength": 1,
           "maxLength": 4096
         },
+        "project": {
+          "description": "Target project inside this Space (Space @Chief only)",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "resume": {
           "description": "sessionId, or a closed linked-host worker",
           "type": "string",
@@ -1893,7 +1990,7 @@
       "name": "who_wrote",
       "row": {"verb": "who wrote", "kind": "search", "icon": "user", "target": ["{target}"]},
       "method": "agent.wrote",
-      "description": "Who broke CI, a test or a commit; how to reach them.",
+      "description": "Who wrote or broke CI, a test, commit, or line (before git log/gh).",
       "properties": {
         "target": {
           "description": "Commit, path[:line], test, CI URL/id, or ci",
@@ -1910,7 +2007,7 @@
       "name": "why",
       "row": {"verb": "asked why", "kind": "search", "icon": "search", "target": ["{about}", "“{words}”"]},
       "method": "agent.why",
-      "description": "Why something here is as it is.",
+      "description": "Why code, a commit, or rule exists from decisions/chat (before asking).",
       "properties": {
         "about": {
           "description": "Path, path:line, commit, call id or rule N",
@@ -1961,10 +2058,10 @@
       "alwaysLoad": true,
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
       "method": "agent.read",
-      "description": "Read what an agent said.",
+      "description": "Read an agent or ask a teammate read-only.",
       "properties": {
         "agent": {
-          "description": "Or teammate's task from task_list, with a question",
+          "description": "Agent name/id, or teammate (\"Vikas\", \"Vikas#42\") with question",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -2128,7 +2225,7 @@
       "name": "sign_in",
       "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
       "method": "plugins.signin",
-      "description": "Show sign-in card for connectors or harnesses.",
+      "description": "Sign-in card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses.",
       "properties": {
         "connectors": {
           "type": "array",
@@ -2161,7 +2258,7 @@
       "method": "agent.ask",
       "description": "Ask lead/person; no prose.",
       "properties": {
-        "question": {"type": "string", "minLength": 1, "maxLength": 8192},
+        "question": {"description": "Short card (<=80 visible words / 520 chars; 3 lines, detail in page)", "type": "string", "minLength": 1, "maxLength": 8192},
         "choices": {
           "type": "array",
           "maxItems": 9,
@@ -2176,11 +2273,9 @@
           }
         },
         "blocked": {"description": "Default true: wait for answer", "type": "boolean"},
-        "secret": {"description": "Password or token", "type": "boolean"},
-        "kind": {"description": "Why: do=task for person; look=work to see (leads)", "type": "string", "enum": ["money", "taste", "access", "do", "look"]},
         "title": {"description": "2-4 words naming it", "type": "string", "minLength": 1, "maxLength": 30},
         "link": {"type": "object", "additionalProperties": false, "properties": {"label": {"type": "string", "maxLength": 80}, "url": {"type": "string", "minLength": 1, "maxLength": 2048}}, "required": ["url"]},
-        "tabId": {"description": "Browser tab to hand over (do)", "type": "string", "minLength": 1, "maxLength": 128},
+        "tabId": {"description": "Browser tab to hand over to the person, or \"simulator\"", "type": "string", "minLength": 1, "maxLength": 128},
         "pick": {"description": "The choice you recommend", "type": "string", "minLength": 1, "maxLength": 200},
         "about": {"description": "Agent whose work it is, when not yours", "type": "string", "minLength": 1, "maxLength": 200},
         "page": {"description": "Page id picturing it", "type": "string", "minLength": 32, "maxLength": 32},
@@ -2431,6 +2526,7 @@
           "type": "string",
           "enum": [
             "project",
+            "space",
             "personal"
           ]
         },
@@ -2547,7 +2643,7 @@
         },
         "scope": {
           "type": "string",
-          "enum": ["all", "project", "personal", "org"]
+          "enum": ["all", "project", "space", "personal", "org"]
         },
         "pinned": {
           "type": "boolean"
@@ -2773,51 +2869,85 @@
       "required": ["action"]
     },
     {
-      "name": "room",
-      "row": {"verb": "room", "kind": "edit", "icon": "board", "target": ["{action} {topic}", "{action} {query}", "{action}"]},
-      "method": "room.call",
-      "description": "Project rooms.",
+      "name": "space",
+      "row": {"verb": "space", "kind": "edit", "icon": "board", "target": ["{action} {collection}", "{action} {resource}", "{action}"]},
+      "method": "space.call",
+      "description": "Shared Space KV, blobs, and fencing leases across agents/projects/orgs.",
       "properties": {
         "action": {
           "type": "string",
-          "enum": ["list", "post", "read", "search", "subscribe", "artifact"]
+          "enum": ["read", "list", "write", "delete", "blob_put", "blob_get", "lease_acquire", "lease_renew", "lease_release"]
         },
-        "topic": {
+        "scope": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 96
+          "enum": ["personal", "space", "project", "org"]
         },
-        "text": {
+        "spaceId": {
+          "description": "Space id or name (defaults to caller's Space; read-only for opt-in overlap)",
           "type": "string",
-          "maxLength": 65536
+          "maxLength": 128
         },
-        "kind": {
+        "orgId": {
+          "description": "Org id (defaults to shared org)",
           "type": "string",
-          "enum": ["note", "finding", "question", "claim", "handoff", "hold", "result"]
+          "maxLength": 128
         },
-        "mentions": {
-          "type": "array",
-          "items": { "type": "string" }
-        },
-        "files": {
-          "type": "array",
-          "items": { "type": "string" }
-        },
-        "reply_to": {
-          "type": "string"
-        },
-        "since": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "query": {
-          "type": "string"
-        },
-        "wake": {
+        "projectScoped": {
           "type": "boolean"
         },
-        "artifact_id": {
+        "collection": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "value": {},
+        "patch": {
+          "type": "boolean"
+        },
+        "leaseToken": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "after": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "content": {
           "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "inline": {
+          "type": "boolean"
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ttlMs": {
+          "type": "integer",
+          "minimum": 1000
+        },
+        "fencingToken": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": ["action"]
@@ -2826,7 +2956,7 @@
       "name": "app_console",
       "row": {"verb": "console", "kind": "read", "icon": "terminal", "target": ["the app"]},
       "method": "app.console",
-      "description": "Read Sikemux's console and errors.",
+      "description": "Read Sikemux's console/errors (previous: true for crash logs).",
       "properties": {
         "limit": {
           "type": "integer",
@@ -2882,7 +3012,7 @@
       "name": "vault_list",
       "row": {"verb": "list", "kind": "read", "icon": "search", "target": ["{category} in vault", "vault"]},
       "method": "vault.list",
-      "description": "List Vault entries.",
+      "description": "List Vault refs (details, secrets, payments, docs; no raw values).",
       "properties": {
         "category": {
           "type": "string",
@@ -2903,7 +3033,7 @@
       "name": "vault_request",
       "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["for {title}", "for {category}"]},
       "method": "vault.request",
-      "description": "Request Vault card (no prose).",
+      "description": "Request Vault card (supports prefilled value/filePath; no prose).",
       "properties": {
         "category": {
           "type": "string",
@@ -2956,7 +3086,7 @@
       "name": "vault_fill",
       "row": {"verb": "fill", "kind": "edit", "icon": "text", "target": ["into {field}", "into {selector}", "into element {index}", "{ref}"]},
       "method": "vault.fill",
-      "description": "Blind-fill Vault ref.",
+      "description": "Blind-fill Vault text/TOTP, HTTP auth, or doc upload (vault:<id>).",
       "properties": {
         "ref": {
           "type": "string",
@@ -2995,7 +3125,7 @@
       "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
       "method": "desktop.drive",
       "answer": "image",
-      "description": "Drive desktop apps (JS).",
+      "description": "Drive native desktop apps (QuickJS AX tree, som screenshots, Vault fill).",
       "properties": {
         "script": {
           "type": "string",
@@ -3006,6 +3136,25 @@
           "type": "integer",
           "minimum": 100,
           "maximum": 60000
+        }
+      },
+      "required": ["script"]
+    },
+    {
+      "name": "sikemux_drive",
+      "row": {"verb": "script", "kind": "execute", "icon": "steps", "target": ["{script}"]},
+      "method": "sikemux.drive",
+      "description": "Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all.",
+      "properties": {
+        "script": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40000
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 115000
         }
       },
       "required": ["script"]

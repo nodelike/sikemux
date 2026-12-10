@@ -61,6 +61,9 @@ const CLOSED_MEMORY: usize = 20;
 const GONE_MEMORY: usize = 200;
 
 const ACTING_LINGER: Duration = Duration::from_secs(3);
+/// Keeps a parked tab rendering across normal think time between tool calls
+/// without keeping idle tabs awake indefinitely if the agent moves on mid-turn.
+const RENDER_LINGER: Duration = Duration::from_secs(30);
 /// A hidden page runs no animation frames, and React reveals streamed content
 /// on one, so a parked tab stays shown this long after it finishes loading.
 const LOAD_SETTLE: Duration = Duration::from_secs(2);
@@ -105,14 +108,12 @@ pub struct ArtifactOpen<'a> {
     pub group: Option<(String, String)>,
     pub front: bool,
     pub pin: bool,
-    pub respect_read_guard: bool,
     pub update_existing_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtifactOutcome {
     Shown { tab_id: String, replaced: bool },
-    Guarded { active_tab_id: String },
     Skipped,
 }
 
@@ -128,6 +129,7 @@ impl AgentBrowser {
                     && self.bounds.is_some()
                     && self.strip.active.as_deref() == Some(id.as_str()))
                     || self.strip.acting.contains_key(id.as_str())
+                    || self.strip.streaming.contains_key(id.as_str())
             })
             .cloned()
             .collect()
@@ -203,12 +205,18 @@ pub(crate) struct RetainedStagedUpload {
     _files: StagedFilesGuard,
 }
 
+pub(crate) struct UploadOffer {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) taken: bool,
+    pub(crate) cross_origin_frame: bool,
+}
+
 /// What the engine has told about one tab, which goes when the tab closes.
 #[derive(Default)]
 pub(crate) struct TabFacts {
     pub(crate) dialog: Option<PageDialog>,
     /// Files offered to the tab's file choosers, and whether one took them yet.
-    pub(crate) upload: Option<(Vec<PathBuf>, bool)>,
+    pub(crate) upload: Option<UploadOffer>,
     pub(crate) documents: documents::DocumentLog,
     pub(crate) stall: Option<TabStall>,
     /// Incremented whenever a top-level provisional navigation starts in this tab.
@@ -237,6 +245,7 @@ pub struct BrowserManager {
     pub(crate) tabs: Mutex<HashMap<String, TabFacts>>,
     pub(crate) local_files: local_files::LocalFiles,
     pub(crate) recordings: Mutex<HashMap<String, recording::Session>>,
+    pub(crate) streams: crate::stream::StreamRegistry,
     /// The addresses of each agent's closed tabs, latest last.
     pub(crate) closed: Mutex<HashMap<String, Vec<String>>>,
     /// Why each recently closed tab went, latest last, for an agent that names one again.
@@ -275,6 +284,7 @@ impl BrowserManager {
             tabs: Mutex::default(),
             local_files: local_files::LocalFiles::default(),
             recordings: Mutex::default(),
+            streams: crate::stream::StreamRegistry::default(),
             closed: Mutex::default(),
             gone: Mutex::default(),
             relieving: AtomicBool::default(),
@@ -389,6 +399,15 @@ impl BrowserManager {
             .is_some_and(|path| sikemux_base::pages::page_id_of(&path).is_some())
     }
 
+    pub fn is_artifact_page(&self, page: &crate::TabPage) -> bool {
+        page.preview || page.artifact_group.is_some() || self.shows_page(&page.url)
+    }
+
+    pub fn is_artifact_tab(&self, agent_id: &str, tab_id: &str) -> bool {
+        self.page(agent_id, tab_id)
+            .is_some_and(|page| self.is_artifact_page(&page))
+    }
+
     fn release_unused_files(&self) {
         let urls: Vec<String> = self
             .agents
@@ -439,6 +458,9 @@ impl BrowserManager {
         let tabs = self.tabs.locked();
         for tab in &mut snapshot.tabs {
             tab.local_file = self.local_files.path_of(&tab.url);
+            if tab.is_artifact() {
+                tab.acting = false;
+            }
             tab.dialog = tabs.get(&tab.id).and_then(|facts| facts.dialog.clone());
         }
         Ok(snapshot)
@@ -925,6 +947,7 @@ impl BrowserManager {
 
     pub fn unpin_takeover(&self, tab_id: &str) {
         self.takeover_pins.locked().remove(tab_id);
+        self.streams.drop_tab(tab_id);
     }
 
     pub fn is_takeover_pinned(&self, tab_id: &str) -> bool {
@@ -938,6 +961,152 @@ impl BrowserManager {
         for agent in agents.values_mut() {
             agent.strip.kept.remove(tab_id);
         }
+        drop(agents);
+        self.announce();
+    }
+
+    /// Moves live tab `tab_id` from its current owner to `target_agent_id` without reloading.
+    pub fn transfer_tab(
+        &self,
+        tab_id: &str,
+        target_agent_id: &str,
+        activate: bool,
+        handoff: Option<crate::TabHandoff>,
+    ) -> BrowserResult<crate::BrowserTab> {
+        validate_agent_id(target_agent_id)?;
+        let owner = self
+            .owner_of(tab_id)
+            .ok_or(Error::BadArg("unknown browser tab"))?;
+        if owner == target_agent_id {
+            let mut agents = self.agents.locked();
+            let agent = agents
+                .get_mut(&owner)
+                .ok_or(Error::BadArg("unknown browser tab"))?;
+            if let Some(page) = agent.strip.pages.get_mut(tab_id) {
+                if handoff.is_some() {
+                    page.handoff = handoff;
+                }
+            }
+            if activate {
+                agent.strip.activate(tab_id);
+            }
+            drop(agents);
+            self.relayout(&owner);
+            self.announce();
+            return self
+                .snapshot(&owner)?
+                .tabs
+                .into_iter()
+                .find(|tab| tab.id == tab_id)
+                .ok_or(Error::BadArg("unknown browser tab"));
+        }
+
+        let projected_desk = self.projected_to(tab_id);
+        if projected_desk.is_some() {
+            self.unproject_tab(tab_id);
+        }
+
+        {
+            let mut agents = self.agents.locked();
+            let Some(source) = agents.get_mut(&owner) else {
+                return Err(Error::BadArg("unknown browser tab"));
+            };
+            let Some(mut page) = source.strip.pages.remove(tab_id) else {
+                return Err(Error::BadArg("unknown browser tab"));
+            };
+            if let Some(index) = source.strip.order.iter().position(|entry| entry == tab_id) {
+                source.strip.order.remove(index);
+                if source.strip.active.as_deref() == Some(tab_id) {
+                    source.strip.active = source
+                        .strip
+                        .order
+                        .get(index)
+                        .or_else(|| source.strip.order.get(index.wrapping_sub(1)))
+                        .cloned();
+                }
+            }
+            let acting = source.strip.acting.remove(tab_id);
+            let rendering = source.strip.rendering.remove(tab_id);
+            let settling = source.strip.settling.remove(tab_id);
+            let unloaded = source.strip.unloaded.remove(tab_id);
+            let revealing = source.strip.revealing.remove(tab_id);
+            let hidden_since = source.strip.hidden_since.remove(tab_id);
+            source.strip.kept.remove(tab_id);
+            let driven = source.strip.driven.remove(tab_id);
+            source.strip.background.remove(tab_id);
+
+            let view = source.views.remove(tab_id);
+            let viewport = source.viewports.remove(tab_id);
+            let zoom = source.zooms.remove(tab_id);
+            let all_widths = source.all_widths.remove(tab_id);
+            source.applied.remove(tab_id);
+            let focus_lent = source.focus_lent.remove(tab_id);
+            let scroll_y = source.scroll_y.remove(tab_id);
+            source.cleared.take_if(|(id, _)| id == tab_id);
+
+            if source.strip.order.is_empty()
+                && source.active_projected.is_none()
+                && source.bounds.is_none()
+            {
+                agents.remove(&owner);
+            }
+
+            if handoff.is_some() {
+                page.handoff = handoff;
+            }
+            let target = agents.entry(target_agent_id.to_owned()).or_default();
+            target
+                .strip
+                .insert_tab(tab_id.to_owned(), page, activate, !activate);
+            if let Some(mark) = acting {
+                target.strip.acting.insert(tab_id.to_owned(), mark);
+            }
+            if let Some(mark) = rendering {
+                target.strip.rendering.insert(tab_id.to_owned(), mark);
+            }
+            if let Some(mark) = settling {
+                target.strip.settling.insert(tab_id.to_owned(), mark);
+            }
+            if unloaded {
+                target.strip.unloaded.insert(tab_id.to_owned());
+            }
+            if let Some(mark) = revealing {
+                target.strip.revealing.insert(tab_id.to_owned(), mark);
+            }
+            if let Some(since) = hidden_since {
+                target.strip.hidden_since.insert(tab_id.to_owned(), since);
+            }
+            if driven {
+                target.strip.driven.insert(tab_id.to_owned());
+            }
+            if let Some(view) = view {
+                target.views.insert(tab_id.to_owned(), view);
+            }
+            if let Some(viewport) = viewport {
+                target.viewports.insert(tab_id.to_owned(), viewport);
+            }
+            if let Some(zoom) = zoom {
+                target.zooms.insert(tab_id.to_owned(), zoom);
+            }
+            if all_widths {
+                target.all_widths.insert(tab_id.to_owned());
+            }
+            if focus_lent {
+                target.focus_lent.insert(tab_id.to_owned());
+            }
+            if let Some(scroll_y) = scroll_y {
+                target.scroll_y.insert(tab_id.to_owned(), scroll_y);
+            }
+        }
+
+        self.relayout(&owner);
+        self.relayout(target_agent_id);
+        self.announce();
+        self.snapshot(target_agent_id)?
+            .tabs
+            .into_iter()
+            .find(|tab| tab.id == tab_id)
+            .ok_or(Error::BadArg("unknown browser tab"))
     }
 
     /// Completes a human takeover: unpins, unprojects back to the owner, clears person locks,
@@ -1159,7 +1328,11 @@ impl BrowserManager {
             .locked()
             .entry(tab_id.to_owned())
             .or_default()
-            .upload = Some((paths, false));
+            .upload = Some(UploadOffer {
+            paths,
+            taken: false,
+            cross_origin_frame: false,
+        });
     }
 
     /// Whether no chooser has taken the offered files yet.
@@ -1168,15 +1341,25 @@ impl BrowserManager {
             .locked()
             .get(tab_id)
             .and_then(|facts| facts.upload.as_ref())
-            .is_some_and(|(_, taken)| !taken)
+            .is_some_and(|offer| !offer.taken)
+    }
+
+    /// Whether a chooser opened inside a cross-origin frame took the offered files.
+    pub fn upload_cross_origin(&self, tab_id: &str) -> bool {
+        self.tabs
+            .locked()
+            .get(tab_id)
+            .and_then(|facts| facts.upload.as_ref())
+            .is_some_and(|offer| offer.taken && offer.cross_origin_frame)
     }
 
     /// `None` when nothing is offered.
-    pub fn take_upload(&self, tab_id: &str) -> Option<Vec<PathBuf>> {
+    pub fn take_upload(&self, tab_id: &str, cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
         let mut tabs = self.tabs.locked();
-        let (paths, taken) = tabs.get_mut(tab_id)?.upload.as_mut()?;
-        *taken = true;
-        Some(paths.clone())
+        let offer = tabs.get_mut(tab_id)?.upload.as_mut()?;
+        offer.taken = true;
+        offer.cross_origin_frame |= cross_origin_frame;
+        Some(offer.paths.clone())
     }
 
     pub fn withdraw_upload(&self, tab_id: &str) {
@@ -1459,7 +1642,8 @@ impl BrowserManager {
             (former, next)
         };
         self.takeover_pins.locked().remove(tab_id);
-        let (view, removed_facts) = {
+        self.streams.drop_tab(tab_id);
+        let (view, removed_facts, no_tabs_left) = {
             let mut agents = self.agents.locked();
             let agent = agents
                 .get_mut(agent_id)
@@ -1489,7 +1673,8 @@ impl BrowserManager {
             agent.all_widths.remove(tab_id);
             agent.scroll_y.remove(tab_id);
             let removed_facts = self.tabs.locked().remove(tab_id);
-            if agent.strip.order.is_empty() && agent.active_projected.is_none() {
+            let no_tabs_left = agent.strip.order.is_empty();
+            if no_tabs_left && agent.active_projected.is_none() {
                 agents.remove(agent_id);
             }
             if let Some(display_desk) = former_display_desk.as_deref() {
@@ -1505,8 +1690,9 @@ impl BrowserManager {
                     }
                 }
             }
-            (view, removed_facts)
+            (view, removed_facts, no_tabs_left)
         };
+        crate::recording::cancel_for_tab(self, agent_id, tab_id, no_tabs_left);
         drop(removed_facts);
         if let Some(view) = view {
             view.close();
@@ -1526,7 +1712,7 @@ impl BrowserManager {
 
     pub fn close_agent(&self, agent_id: &str) -> BrowserResult<()> {
         validate_agent_id(agent_id)?;
-        self.recordings.locked().remove(agent_id);
+        crate::recording::cancel_agent(self, agent_id);
         self.closed.locked().remove(agent_id);
         let projected_here: Vec<String> = self
             .tab_display_desk
@@ -1558,6 +1744,7 @@ impl BrowserManager {
             let mut pins = self.takeover_pins.locked();
             for tab_id in &tab_ids {
                 pins.remove(tab_id);
+                self.streams.drop_tab(tab_id);
                 if let Some(desk) = map.remove(tab_id) {
                     affected_desks.insert(desk);
                 }
@@ -1628,8 +1815,26 @@ impl BrowserManager {
     /// pinned, kept, or takeover-pinned tabs and addresses in `called`, which open asks send the
     /// person to.
     pub fn end_turn(&self, agent_id: &str, called: &[String]) {
-        if let Some(agent) = self.agents.locked().get_mut(agent_id) {
-            agent.strip.driven.clear();
+        let sleep_tabs: Vec<String> = {
+            let mut agents = self.agents.locked();
+            if let Some(agent) = agents.get_mut(agent_id) {
+                agent.strip.driven.clear();
+                agent.strip.rendering.drain().map(|(id, _)| id).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !sleep_tabs.is_empty() {
+            let mut desks = HashSet::new();
+            for tab_id in &sleep_tabs {
+                desks.insert(
+                    self.display_desk(tab_id)
+                        .unwrap_or_else(|| agent_id.to_owned()),
+                );
+            }
+            for desk in desks {
+                self.relayout(&desk);
+            }
         }
         self.steer_page_focus(agent_id);
         let spare: Vec<String> = {
@@ -1965,12 +2170,11 @@ impl BrowserManager {
                     .order
                     .iter()
                     .filter(|id| {
-                        agent.strip.pages.get(*id).is_some_and(|page| {
-                            !page.pinned
-                                && (page.preview
-                                    || page.artifact_group.is_some()
-                                    || self.shows_page(&page.url))
-                        })
+                        agent
+                            .strip
+                            .pages
+                            .get(*id)
+                            .is_some_and(|page| !page.pinned && self.is_artifact_page(page))
                     })
                     .cloned()
                     .collect()
@@ -1983,14 +2187,6 @@ impl BrowserManager {
             }
         }
         Ok(closed)
-    }
-
-    pub fn note_tab_interacted(&self, tab_id: &str) {
-        crate::person::interacted(tab_id);
-    }
-
-    pub fn is_reading(&self, agent_id: &str, tab_id: &str) -> bool {
-        self.shown(agent_id, tab_id) && crate::person::interacted_lately(tab_id).is_some()
     }
 
     pub async fn open_artifact(
@@ -2009,7 +2205,6 @@ impl BrowserManager {
                 same_doc: bool,
             },
             CreateNew,
-            Guarded(String),
             Skipped,
         }
 
@@ -2025,21 +2220,6 @@ impl BrowserManager {
                     }
                 }
                 Some(agent) => {
-                    let visible = agent
-                        .bounds
-                        .as_ref()
-                        .is_some_and(|area| area.clip_left + area.clip_right < area.width);
-                    let reading_active = if req.respect_read_guard && visible {
-                        agent
-                            .strip
-                            .active
-                            .as_ref()
-                            .filter(|id| crate::person::interacted_lately(id).is_some())
-                            .cloned()
-                    } else {
-                        None
-                    };
-
                     let exact_tab = agent.strip.order.iter().find(|id| {
                         agent.strip.pages.get(*id).is_some_and(|page| {
                             page.url == req.url
@@ -2058,11 +2238,6 @@ impl BrowserManager {
                     } else if req.update_existing_only {
                         None
                     } else if !req.pin {
-                        if let Some(active) = reading_active.clone() {
-                            return Ok(ArtifactOutcome::Guarded {
-                                active_tab_id: active,
-                            });
-                        }
                         agent.strip.preview_tab().map(|id| (id, false))
                     } else {
                         None
@@ -2070,56 +2245,39 @@ impl BrowserManager {
 
                     match target {
                         None if req.update_existing_only => Action::Skipped,
-                        None => {
-                            if !req.pin {
-                                if let Some(active) = reading_active {
-                                    return Ok(ArtifactOutcome::Guarded {
-                                        active_tab_id: active,
-                                    });
+                        None => Action::CreateNew,
+                        Some((tab_id, same_doc)) => {
+                            if let Some(page) = agent.strip.pages.get_mut(&tab_id) {
+                                page.url = req.url.to_owned();
+                                if !req.title.is_empty() {
+                                    page.title = req.title.to_owned();
+                                }
+                                if req.group.is_some() {
+                                    page.artifact_group = req.group.clone();
+                                }
+                                if req.pin {
+                                    page.pinned = true;
+                                    page.preview = false;
+                                    agent.strip.kept.insert(tab_id.clone());
+                                }
+                                if !same_doc {
+                                    page.favicon = None;
+                                    page.can_go_back = false;
+                                    page.can_go_forward = false;
+                                    if agent.views.contains_key(&tab_id) {
+                                        page.loading = true;
+                                    }
+                                    agent.scroll_y.remove(&tab_id);
                                 }
                             }
-                            Action::CreateNew
-                        }
-                        Some((tab_id, same_doc)) => {
-                            if reading_active.as_deref() == Some(tab_id.as_str()) && !same_doc {
-                                Action::Guarded(tab_id)
-                            } else {
-                                if let Some(page) = agent.strip.pages.get_mut(&tab_id) {
-                                    page.url = req.url.to_owned();
-                                    if !req.title.is_empty() {
-                                        page.title = req.title.to_owned();
-                                    }
-                                    if req.group.is_some() {
-                                        page.artifact_group = req.group.clone();
-                                    }
-                                    if req.pin {
-                                        page.pinned = true;
-                                        page.preview = false;
-                                        agent.strip.kept.insert(tab_id.clone());
-                                    }
-                                    if !same_doc {
-                                        page.favicon = None;
-                                        page.can_go_back = false;
-                                        page.can_go_forward = false;
-                                        if agent.views.contains_key(&tab_id) {
-                                            page.loading = true;
-                                        }
-                                        agent.scroll_y.remove(&tab_id);
-                                        crate::person::clear_interacted(&tab_id);
-                                    }
-                                }
-                                let activate = req.front
-                                    && !req.update_existing_only
-                                    && reading_active.is_none();
-                                if activate {
-                                    agent.strip.activate(&tab_id);
-                                }
-                                let view = agent.views.get(&tab_id).cloned();
-                                Action::UpdateInPlace {
-                                    tab_id,
-                                    view,
-                                    same_doc,
-                                }
+                            if req.front && !req.update_existing_only {
+                                agent.strip.activate(&tab_id);
+                            }
+                            let view = agent.views.get(&tab_id).cloned();
+                            Action::UpdateInPlace {
+                                tab_id,
+                                view,
+                                same_doc,
                             }
                         }
                     }
@@ -2129,7 +2287,6 @@ impl BrowserManager {
 
         match action {
             Action::Skipped => Ok(ArtifactOutcome::Skipped),
-            Action::Guarded(active_tab_id) => Ok(ArtifactOutcome::Guarded { active_tab_id }),
             Action::UpdateInPlace {
                 tab_id,
                 view,
@@ -2399,6 +2556,33 @@ impl BrowserManager {
     pub fn history(&self, agent_id: &str, delta: i32) -> BrowserResult<()> {
         let (tab_id, _) = self.active_view(agent_id)?;
         self.history_tab(agent_id, &tab_id, delta)
+    }
+
+    /// Finds `query` on the tab's page, marking every place and moving by `step`.
+    /// Returns `Ok(None)` when `token` is older than a search or clear already applied.
+    pub async fn find_in_tab(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        query: &crate::find::Query<'_>,
+        step: crate::find::Step,
+        token: u64,
+    ) -> BrowserResult<Option<crate::find::Found>> {
+        let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
+        let body = crate::find::helper_script(query, step, token);
+        let answer = crate::native::run_helper(&view, &body)
+            .await
+            .map_err(Error::Other)?;
+        serde_json::from_str(&answer).map_err(|_| Error::Other("the page did not answer".into()))
+    }
+
+    pub async fn end_find(&self, agent_id: &str, tab_id: &str, token: u64) -> BrowserResult<()> {
+        let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
+        let body = crate::find::helper_end_script(token);
+        crate::native::run_helper(&view, &body)
+            .await
+            .map_err(Error::Other)?;
+        Ok(())
     }
 
     pub fn history_tab(&self, agent_id: &str, tab_id: &str, delta: i32) -> BrowserResult<()> {
@@ -2763,14 +2947,24 @@ impl BrowserManager {
         let (tab, woke) = {
             let mut agents = self.agents.locked();
             let strip = &mut agents.get_mut(agent_id)?.strip;
-            let target = tab_id.or(strip.active.as_deref());
-            let was_awake = target.is_some_and(|id| strip.awake(id));
-            (strip.mark_acting(tab_id, mark)?, !was_awake)
+            let target = tab_id.map(str::to_owned).or_else(|| strip.active.clone())?;
+            if strip
+                .pages
+                .get(&target)
+                .is_some_and(|page| self.is_artifact_page(page))
+            {
+                return None;
+            }
+            let was_awake = strip.awake(&target);
+            (strip.mark_acting(Some(&target), mark)?, !was_awake)
         };
         self.sync_activity_assertion();
         self.announce();
         if woke {
-            self.relayout(agent_id);
+            let layout_desk = self
+                .display_desk(&tab)
+                .unwrap_or_else(|| agent_id.to_owned());
+            self.relayout(&layout_desk);
         } else {
             self.steer_page_focus(agent_id);
         }
@@ -2778,7 +2972,9 @@ impl BrowserManager {
     }
 
     /// The highlight lingers a moment after the last action, so a run of quick
-    /// tool calls reads as one stretch of work rather than a flicker.
+    /// tool calls reads as one stretch of work rather than a flicker. Parked tabs
+    /// stay rendering slightly longer so rAF and CSS transitions do not freeze
+    /// while the agent thinks between browser calls.
     pub fn release_acting(&self, agent_id: &str, marks: Vec<(String, u64)>) {
         if marks.is_empty() {
             return;
@@ -2789,28 +2985,100 @@ impl BrowserManager {
         let agent_id = agent_id.to_owned();
         crate::spawn(async move {
             tokio::time::sleep(ACTING_LINGER).await;
-            let mut released = false;
+            let mut released_acting = false;
+            let mut asleep_after_acting = Vec::new();
             if let Some(agent) = manager.agents.locked().get_mut(&agent_id) {
                 for (tab, mark) in &marks {
-                    released |= agent.strip.release_acting(tab, *mark);
+                    if agent.strip.release_acting(tab, *mark) {
+                        released_acting = true;
+                        if !agent.strip.awake(tab) {
+                            asleep_after_acting.push(tab.clone());
+                        }
+                    }
                 }
             }
-            if released {
+            if released_acting {
                 manager.sync_activity_assertion();
                 manager.announce();
-                manager.relayout(&agent_id);
+                if !asleep_after_acting.is_empty() {
+                    let mut desks = HashSet::new();
+                    for tab_id in &asleep_after_acting {
+                        desks.insert(
+                            manager
+                                .display_desk(tab_id)
+                                .unwrap_or_else(|| agent_id.clone()),
+                        );
+                    }
+                    for desk in desks {
+                        manager.relayout(&desk);
+                    }
+                }
+            }
+            tokio::time::sleep(RENDER_LINGER.saturating_sub(ACTING_LINGER)).await;
+            let mut slept_tabs = Vec::new();
+            if let Some(agent) = manager.agents.locked().get_mut(&agent_id) {
+                for (tab, mark) in &marks {
+                    if agent.strip.release_rendering(tab, *mark) {
+                        slept_tabs.push(tab.clone());
+                    }
+                }
+            }
+            if !slept_tabs.is_empty() {
+                let mut desks = HashSet::new();
+                for tab_id in &slept_tabs {
+                    desks.insert(
+                        manager
+                            .display_desk(tab_id)
+                            .unwrap_or_else(|| agent_id.clone()),
+                    );
+                }
+                for desk in desks {
+                    manager.relayout(&desk);
+                }
             }
         });
+    }
+
+    pub(crate) fn retain_stream_tab(&self, agent_id: &str, tab_id: &str) -> Option<bool> {
+        let woke = {
+            let mut agents = self.agents.locked();
+            let strip = &mut agents.get_mut(agent_id)?.strip;
+            let was_awake = strip.awake(tab_id);
+            if !strip.retain_stream(tab_id) {
+                return None;
+            }
+            !was_awake
+        };
+        self.sync_activity_assertion();
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
+        self.relayout(&layout_desk);
+        Some(woke)
+    }
+
+    pub(crate) fn release_stream_tab(&self, agent_id: &str, tab_id: &str) {
+        let released = self
+            .agents
+            .locked()
+            .get_mut(agent_id)
+            .is_some_and(|agent| agent.strip.release_stream(tab_id));
+        if released {
+            self.sync_activity_assertion();
+            let layout_desk = self
+                .display_desk(tab_id)
+                .unwrap_or_else(|| agent_id.to_owned());
+            self.relayout(&layout_desk);
+        }
     }
 
     fn sync_activity_assertion(&self) {
         #[cfg(target_os = "macos")]
         {
-            let active = self
-                .agents
-                .locked()
-                .values()
-                .any(|agent| !agent.strip.acting.is_empty());
+            let active =
+                self.agents.locked().values().any(|agent| {
+                    !agent.strip.acting.is_empty() || !agent.strip.streaming.is_empty()
+                });
             macos::set_background_activity(active);
         }
     }
@@ -3084,10 +3352,14 @@ mod tests {
 
         strip.mark_acting(None, 3);
         assert!(strip.awake("a"));
-        strip.release_acting("a", 3);
+        assert!(strip.release_acting("a", 3));
+        assert!(strip.awake("a"));
+        assert!(strip.release_rendering("a", 3));
+        assert!(!strip.awake("a"));
         strip.settle("a", 4);
         strip.remove("a");
         assert!(strip.settling.is_empty());
+        assert!(strip.rendering.is_empty());
     }
 
     #[test]
@@ -3475,5 +3747,137 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert!(!file_ttl.exists() && !dir_ttl.exists());
+    }
+
+    #[tokio::test]
+    async fn acting_highlight_is_scoped_per_browser_tab_and_never_marks_artifacts() {
+        struct TestHost;
+        impl Host for TestHost {
+            fn window(&self) -> Result<ParentView, String> {
+                Err("headless".into())
+            }
+            fn state_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn cache_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn videos_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn tabs_changed(&self) {}
+            fn downloaded(&self, _: &BrowserDownload) {}
+            fn acting(&self, _: &str) {}
+            fn shortcut(&self, _: BrowserShortcut) {}
+        }
+
+        let manager = BrowserManager::new(Arc::new(TestHost));
+        let agent = "agent-chief";
+
+        let pages_dir = tempfile::tempdir().unwrap();
+        let preview_file = pages_dir
+            .path()
+            .join("3b6b3e1234567890abcdef1234567890.html");
+        std::fs::write(&preview_file, "<!doctype html><title>Evidence</title>").unwrap();
+        let preview_url = manager.local_page_url(&preview_file, None, None).unwrap();
+
+        let pinned_file = pages_dir
+            .path()
+            .join("abcdef1234567890abcdef1234567890.html");
+        std::fs::write(&pinned_file, "<!doctype html><title>Pinned</title>").unwrap();
+        let pinned_url = manager.local_page_url(&pinned_file, None, None).unwrap();
+
+        {
+            let mut agents = manager.agents.locked();
+            let entry = agents.entry(agent.to_owned()).or_default();
+            entry.strip.insert(
+                "tab-colab".into(),
+                page("https://colab.research.google.com/notebooks/pro.ipynb"),
+            );
+            entry
+                .strip
+                .insert("tab-sibling".into(), page("https://github.com/nodelike"));
+            entry.strip.insert(
+                "tab-artifact-pinned".into(),
+                TabPage {
+                    title: "Pinned Artifact".into(),
+                    url: pinned_url,
+                    pinned: true,
+                    ..TabPage::default()
+                },
+            );
+            entry.strip.insert(
+                "tab-artifact-preview".into(),
+                TabPage {
+                    title: "Evidence-Backed GPU Plan".into(),
+                    url: preview_url,
+                    preview: true,
+                    artifact_group: Some((agent.to_owned(), "Evidence-Backed GPU Plan".into())),
+                    ..TabPage::default()
+                },
+            );
+        }
+
+        let acting_ids = || -> Vec<String> {
+            manager
+                .snapshot(agent)
+                .unwrap()
+                .tabs
+                .into_iter()
+                .filter(|t| t.acting)
+                .map(|t| t.id)
+                .collect()
+        };
+
+        // Active tab is the preview artifact: implicit and explicit marking must refuse artifacts.
+        assert_eq!(
+            manager.active_tab_id(agent).as_deref(),
+            Some("tab-artifact-preview")
+        );
+        assert_eq!(manager.mark_acting_tab(agent, None), None);
+        assert_eq!(
+            manager.mark_acting_tab(agent, Some("tab-artifact-preview")),
+            None
+        );
+        assert_eq!(
+            manager.mark_acting_tab(agent, Some("tab-artifact-pinned")),
+            None
+        );
+        assert!(acting_ids().is_empty());
+
+        // Driving tab-colab marks ONLY tab-colab, never sibling browser tab or artifacts.
+        let (colab_tab, colab_mark) = manager.mark_acting_tab(agent, Some("tab-colab")).unwrap();
+        assert_eq!(colab_tab, "tab-colab");
+        assert_eq!(acting_ids(), vec!["tab-colab"]);
+
+        // Parallel per-tab driving marks both driven browser tabs while leaving artifacts clean.
+        let (sibling_tab, sibling_mark) =
+            manager.mark_acting_tab(agent, Some("tab-sibling")).unwrap();
+        assert_eq!(sibling_tab, "tab-sibling");
+        assert_eq!(acting_ids(), vec!["tab-colab", "tab-sibling"]);
+
+        // Even if an artifact tab somehow entered strip.acting, snapshot suppresses acting on it.
+        {
+            let mut agents = manager.agents.locked();
+            let strip = &mut agents.get_mut(agent).unwrap().strip;
+            strip.acting.insert("tab-artifact-preview".into(), 999);
+            strip.acting.insert("tab-artifact-pinned".into(), 1000);
+        }
+        assert_eq!(acting_ids(), vec!["tab-colab", "tab-sibling"]);
+
+        // Releasing one tab leaves the other driven tab highlighted.
+        {
+            let mut agents = manager.agents.locked();
+            let strip = &mut agents.get_mut(agent).unwrap().strip;
+            assert!(strip.release_acting("tab-sibling", sibling_mark));
+        }
+        assert_eq!(acting_ids(), vec!["tab-colab"]);
+
+        {
+            let mut agents = manager.agents.locked();
+            let strip = &mut agents.get_mut(agent).unwrap().strip;
+            assert!(strip.release_acting("tab-colab", colab_mark));
+        }
+        assert!(acting_ids().is_empty());
     }
 }

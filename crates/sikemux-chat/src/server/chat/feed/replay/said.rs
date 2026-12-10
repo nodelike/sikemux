@@ -105,7 +105,21 @@ impl Replay {
         count: usize,
         longest: usize,
     ) -> Vec<(String, String)> {
-        self.answered(count, longest, false)
+        self.answered(count, longest, false, false)
+            .into_iter()
+            .map(|exchange| (exchange.asked, exchange.answered))
+            .collect()
+    }
+
+    /// The newest `count` exchanges with anyone (the person, triggers, board cards, or other
+    /// agents), oldest first. Each side past `longest` characters keeps its start for the prompt
+    /// and its end for the agent's reply, marked `[cut]`.
+    pub(in super::super) fn all_exchanges(
+        &self,
+        count: usize,
+        longest: usize,
+    ) -> Vec<super::super::Exchange> {
+        self.answered(count, longest, true, false)
     }
 
     /// What the agent wrote back to its newest `count` messages, oldest first, whoever sent
@@ -113,24 +127,31 @@ impl Replay {
     /// messages, so its words are found here and not in [`Self::exchanges`]. Each past
     /// `longest` characters keeps its end, marked `[cut]`.
     pub(in super::super) fn answers(&self, count: usize, longest: usize) -> Vec<String> {
-        (self.answered(count, longest, true).into_iter())
-            .map(|(_, answered)| answered)
+        (self.answered(count, longest, true, true).into_iter())
+            .map(|exchange| exchange.answered)
             .collect()
     }
 
-    /// Each message and what the agent wrote back to it: the person's alone, or with
-    /// `anyone` every message it wrote something back to.
-    fn answered(&self, count: usize, longest: usize, anyone: bool) -> Vec<(String, String)> {
-        let mut exchanges: Vec<(String, String)> = Vec::new();
+    fn collect_exchanges(&self, anyone: bool) -> Vec<super::super::Exchange> {
+        let mut exchanges: Vec<super::super::Exchange> = Vec::new();
         let mut open = false;
         for entry in &self.entries {
             let payload = &entry.event.payload;
             match entry.event.kind {
                 ChatEventKind::Prompt => {
-                    open = anyone || payload.get("person") == Some(&Value::Bool(true));
+                    let person = payload.get("person") == Some(&Value::Bool(true));
+                    let text = payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    open = person || (anyone && !text.is_empty());
                     if open {
-                        let text = payload.get("text").and_then(Value::as_str);
-                        exchanges.push((text.unwrap_or_default().trim().to_owned(), String::new()));
+                        exchanges.push(super::super::Exchange {
+                            asked: text.to_owned(),
+                            answered: String::new(),
+                            person,
+                        });
                     }
                 }
                 ChatEventKind::SessionUpdate if open && !self.work.in_subagent(payload) => {
@@ -140,15 +161,30 @@ impl Replay {
                     let said = payload
                         .pointer("/update/content/text")
                         .and_then(Value::as_str);
-                    if let (Some(said), Some((_, answer))) = (said, exchanges.last_mut()) {
-                        answer.push_str(said);
+                    if let (Some(said), Some(exchange)) = (said, exchanges.last_mut()) {
+                        exchange.answered.push_str(said);
                     }
                 }
                 _ => {}
             }
         }
-        if anyone {
-            exchanges.retain(|(_, answered)| !answered.trim().is_empty());
+        exchanges
+    }
+
+    fn answered(
+        &self,
+        count: usize,
+        longest: usize,
+        anyone: bool,
+        only_answered: bool,
+    ) -> Vec<super::super::Exchange> {
+        let mut exchanges = self.collect_exchanges(anyone);
+        if only_answered {
+            exchanges.retain(|exchange| !exchange.answered.trim().is_empty());
+        } else if anyone {
+            exchanges.retain(|exchange| {
+                !exchange.asked.is_empty() || !exchange.answered.trim().is_empty()
+            });
         }
         let first = exchanges.len().saturating_sub(count);
         let start = |text: &str| {
@@ -173,65 +209,55 @@ impl Replay {
         exchanges
             .iter()
             .skip(first)
-            .map(|(asked, answered)| (start(asked), end(answered)))
+            .map(|exchange| super::super::Exchange {
+                asked: start(&exchange.asked),
+                answered: end(&exchange.answered),
+                person: exchange.person,
+            })
             .collect()
     }
 
-    /// Every exchange with the person it holds, oldest first and whole, and the shell commands
-    /// the agent ran, each with whether it failed, once it has ended.
+    /// Every exchange it holds (from the person, triggers, board cards, or other agents), oldest
+    /// first and whole, and the shell commands the agent ran, each with whether it failed, once it
+    /// has ended.
     pub(in super::super) fn handed_over(&self) -> super::super::HandedOver {
-        let mut exchanges: Vec<(String, String)> = Vec::new();
+        let mut exchanges = self.collect_exchanges(true);
+        exchanges
+            .retain(|exchange| !exchange.asked.is_empty() || !exchange.answered.trim().is_empty());
         let mut commands: Vec<(String, String, Option<bool>)> = Vec::new();
-        let mut open = false;
         for entry in &self.entries {
             let payload = &entry.event.payload;
-            match entry.event.kind {
-                ChatEventKind::Prompt => {
-                    open = payload.get("person") == Some(&Value::Bool(true));
-                    if open {
-                        let text = payload.get("text").and_then(Value::as_str);
-                        exchanges.push((text.unwrap_or_default().trim().to_owned(), String::new()));
+            if entry.event.kind != ChatEventKind::SessionUpdate || self.work.in_subagent(payload) {
+                continue;
+            }
+            let Some(update) = payload.get("update") else {
+                continue;
+            };
+            let text = |key: &str| update.get(key).and_then(Value::as_str);
+            match UpdateKind::within(payload) {
+                Some(UpdateKind::ToolCall) if text("kind") == Some("execute") => {
+                    if let (Some(id), Some(title)) = (text("toolCallId"), text("title")) {
+                        commands.push((id.to_owned(), title.trim().to_owned(), None));
                     }
                 }
-                ChatEventKind::SessionUpdate if !self.work.in_subagent(payload) => {
-                    let Some(update) = payload.get("update") else {
-                        continue;
+                Some(UpdateKind::ToolCallUpdate) => {
+                    let ended = match text("status") {
+                        Some("completed") => Some(false),
+                        Some("failed") => Some(true),
+                        _ => None,
                     };
-                    let text = |key: &str| update.get(key).and_then(Value::as_str);
-                    match UpdateKind::within(payload) {
-                        Some(UpdateKind::AgentMessageChunk) if open => {
-                            let said = update.pointer("/content/text").and_then(Value::as_str);
-                            if let (Some(said), Some((_, answer))) = (said, exchanges.last_mut()) {
-                                answer.push_str(said);
-                            }
-                        }
-                        Some(UpdateKind::ToolCall) if text("kind") == Some("execute") => {
-                            if let (Some(id), Some(title)) = (text("toolCallId"), text("title")) {
-                                commands.push((id.to_owned(), title.trim().to_owned(), None));
-                            }
-                        }
-                        Some(UpdateKind::ToolCallUpdate) => {
-                            let ended = match text("status") {
-                                Some("completed") => Some(false),
-                                Some("failed") => Some(true),
-                                _ => None,
-                            };
-                            let id = text("toolCallId");
-                            let ran = commands
-                                .iter_mut()
-                                .rev()
-                                .find(|(each, ..)| Some(each.as_str()) == id);
-                            if let (Some(ended), Some((.., failed))) = (ended, ran) {
-                                *failed = Some(ended);
-                            }
-                        }
-                        _ => {}
+                    let id = text("toolCallId");
+                    let ran = commands
+                        .iter_mut()
+                        .rev()
+                        .find(|(each, ..)| Some(each.as_str()) == id);
+                    if let (Some(ended), Some((.., failed))) = (ended, ran) {
+                        *failed = Some(ended);
                     }
                 }
                 _ => {}
             }
         }
-        exchanges.retain(|(asked, answered)| !asked.is_empty() || !answered.trim().is_empty());
         let commands = commands
             .into_iter()
             .map(|(_, title, failed)| (title, failed));

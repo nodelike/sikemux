@@ -149,10 +149,7 @@ pub(super) fn waiting_answers(
     }
     .draw(agent, cx);
     let rows = answered.iter().map(|question| {
-        let answer = match question.secret {
-            true => t!("Kept private").to_owned(),
-            false => question.answer.clone().unwrap_or_default(),
-        };
+        let answer = question.answer.clone().unwrap_or_default();
         div()
             .px(px(11.))
             .pt(px(3.))
@@ -525,7 +522,7 @@ pub(super) fn asking(
     if let Some(Pick {
         answer: Answer::Text { .. },
         shown,
-    }) = picked.filter(|_| !current.secret)
+    }) = picked
     {
         let key = ui::icon(Icon::Pencil, 11.).mt(SPACE_1).into_any_element();
         let typed = ui::text(shown.clone(), TEXT_SM, FontWeight::MEDIUM)
@@ -543,11 +540,6 @@ pub(super) fn asking(
             .into_any_element(),
         );
     }
-    let secret = match (current.secret, picked) {
-        (false, _) => None,
-        (true, Some(_)) => Some(kept(t).into_any_element()),
-        (true, None) => secret(agent, current, chat, t, cx).map(IntoElement::into_any_element),
-    };
     div()
         .flex()
         .flex_col()
@@ -565,7 +557,6 @@ pub(super) fn asking(
                     .children(choices),
             )
         })
-        .children(secret)
 }
 
 pub(super) fn answer_row(
@@ -634,12 +625,10 @@ pub(crate) fn radio(on: bool, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-/// One answer in a thread of answered questions: what was typed, or that it was kept private,
-/// and the files sent with it.
+/// One answer in a thread of answered questions: what was typed and the files sent with it.
 pub(super) struct Answered<'a> {
     pub question: AnyElement,
     pub answer: &'a str,
-    pub secret: bool,
     pub files: Vec<AnyElement>,
 }
 
@@ -676,15 +665,11 @@ pub(super) fn answered_questions(
             .bg(looks.asked)
             .text_color(looks.ink)
             .child(answered.question);
-        let said = if answered.secret {
-            Some(div().text_color(looks.quiet).child(t!("Kept private")))
-        } else {
-            (!answered.answer.is_empty()).then(|| {
-                div()
-                    .text_color(looks.ink)
-                    .child(answered.answer.to_owned())
-            })
-        };
+        let said = (!answered.answer.is_empty()).then(|| {
+            div()
+                .text_color(looks.ink)
+                .child(answered.answer.to_owned())
+        });
         let files = (!answered.files.is_empty()).then(|| {
             div()
                 .flex()
@@ -938,7 +923,7 @@ impl Workbench {
         };
         let now = chat
             .current(&open)
-            .filter(|question| !question.secret && !chat.is_folded(&open))
+            .filter(|_| !chat.is_folded(&open))
             .map(|question| question.id.clone());
         if now == chat.drafted_for {
             return;

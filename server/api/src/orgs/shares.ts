@@ -14,6 +14,11 @@ import { appendEvents } from "../events/log.ts";
 import { conflict, forbidden, notFound, readBody } from "../http.ts";
 import { signPeerTicket } from "../join/signer.ts";
 import { perUser } from "../limits.ts";
+import {
+  normalizeRepoAddress,
+  repoMatchesRules,
+  repoRuleBody,
+} from "./repos.ts";
 
 const MEMBER_SHARE_LIMIT = 200;
 const NOT_IN_ACTIVE_ORG =
@@ -32,7 +37,11 @@ async function activeMemberships(
   let query = db
     .selectFrom("orgs")
     .innerJoin("org_users", "org_users.org_id", "orgs.id")
-    .select(["orgs.id as org", "org_users.id as member"])
+    .select([
+      "orgs.id as org",
+      "orgs.name as orgName",
+      "org_users.id as member",
+    ])
     .where("org_users.user_id", "=", userId)
     .where(teamActive);
   if (orgId) query = query.where("orgs.id", "=", orgId);
@@ -94,7 +103,11 @@ export function shareRoutes({
   limiter,
   clerk,
   join: signer,
-}: Pick<Services, "database" | "verifier" | "limiter" | "clerk" | "join">) {
+  presence,
+}: Pick<
+  Services,
+  "database" | "verifier" | "limiter" | "clerk" | "join" | "presence"
+>) {
   const names = async (c: Context<AuthEnv>, members: MemberRow[]) => {
     const people = new Map<
       string,
@@ -164,6 +177,28 @@ export function shareRoutes({
               .where("org_users.org_id", "in", orgIds)
               .orderBy("org_shares.created_at")
               .execute();
+      const repoRules =
+        orgIds.length === 0
+          ? []
+          : await db
+              .selectFrom("org_repo_rules")
+              .selectAll()
+              .where("org_id", "in", orgIds)
+              .orderBy("created_at")
+              .orderBy("id")
+              .execute();
+      const repoRequests =
+        orgIds.length === 0
+          ? []
+          : await db
+              .selectFrom("org_repo_requests")
+              .select(["org_id", "target"])
+              .where("org_id", "in", orgIds)
+              .where("requested_by", "=", userId)
+              .where("status", "=", "pending")
+              .orderBy("created_at")
+              .orderBy("id")
+              .execute();
       const nameOf = await names(c, members);
       const mine = new Set(memberships.map(({ member }) => member));
       const body: ShareRegistry = {
@@ -175,6 +210,12 @@ export function shareRoutes({
               member: share.member_id,
               host: share.host,
             }));
+          const allowedRepos = repoRules
+            .filter((rule) => rule.org_id === org)
+            .map(repoRuleBody);
+          const pendingRepoRequests = repoRequests
+            .filter((req) => req.org_id === org)
+            .map((req) => req.target);
           return {
             org,
             members: members
@@ -183,9 +224,12 @@ export function shareRoutes({
                 id: member.id,
                 ...nameOf(member),
                 you: mine.has(member.id),
+                online: presence.hasHost(member.user_id),
               })),
             shares: here.filter((share) => !mine.has(share.member)),
             mine: here.filter((share) => mine.has(share.member)),
+            allowedRepos,
+            pendingRepoRequests,
           };
         }),
       };
@@ -193,10 +237,33 @@ export function shareRoutes({
     })
     .put("/", perUser(limiter, "share-register", 30), async (c) => {
       const { userId } = c.get("identity");
-      const { org, project, host } = await readBody(c, "ShareRegistration");
+      const { org, project, host, repo } = await readBody(
+        c,
+        "ShareRegistration",
+      );
       const [membership] = await activeMemberships(db, userId, org);
       if (!membership) throw notFound(NOT_IN_ACTIVE_ORG);
       await ownedDevice(db, userId, host, { role: "host" });
+      const rules = await db
+        .selectFrom("org_repo_rules")
+        .select(["kind", "host", "owner", "repo"])
+        .where("org_id", "=", org)
+        .execute();
+      if (rules.length > 0) {
+        let allowed = false;
+        if (repo) {
+          try {
+            allowed = repoMatchesRules(normalizeRepoAddress(repo), rules);
+          } catch {
+            allowed = false;
+          }
+        }
+        if (!allowed) {
+          throw forbidden(
+            `This repository is not on ${membership.orgName}'s allowed list. Request approval from an org admin.`,
+          );
+        }
+      }
       const before = await db
         .selectFrom("org_shares")
         .select("host")

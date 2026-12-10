@@ -28,11 +28,10 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
 use crate::cli::protocol::HarnessRequest;
-use crate::sessions::asked::may_hold_secret;
 use crate::text::{clipped, clipped_line};
 use sikemux_view::calls::{
-    CallAsker, CallKind, CallLink, CallOpened, CallOption, CallPage, CallState, CallTab,
-    PersonCall, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
+    CallAsker, CallFront, CallLink, CallOpened, CallOption, CallPage, CallState, CallTab,
+    PersonCall,
 };
 use sikemux_view::questions::{AgentQuestion, QuestionChoice, QuestionState};
 use sikemux_wire::protocol::WindowCall;
@@ -51,14 +50,14 @@ use super::Core;
 
 mod answers;
 mod escalation;
+mod pictures;
 mod relay;
 mod reply;
-mod secrets;
 mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use answers::{answer, answer_all, lead_answered, views};
+pub(crate) use answers::{answer, answer_all, answer_from_client, lead_answered, views};
 pub(crate) use escalation::{
     asks_in, offer_in, open_calls, prune_agents, reply_read, sent_back_unwoken, settle, turn_ended,
     waits_unwoken,
@@ -71,24 +70,19 @@ pub(crate) use store::Questions;
 use answers::*;
 #[cfg(test)]
 use escalation::waits_in;
+use pictures::*;
 use relay::*;
 use reply::*;
-use secrets::*;
 use store::*;
 
 const FILE: &str = "agent-questions.json";
-/// Where the person's answers to secret questions wait for their agents.
-const SECRETS: &str = "agent-secrets";
 /// Where copies of the pictures choices show are kept, so they outlive the files agents made.
 const PICTURES: &str = "question-pictures";
 const PICTURE_TYPES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 const MAX_PICTURE_BYTES: u64 = 20 * 1024 * 1024;
-/// The answers to secret questions kept for one agent, newest first.
-const MAX_SECRETS_PER_AGENT: usize = 8;
-/// A shorter answer is hidden only where it was answered, since it would match ordinary words.
-const MIN_HIDDEN_SECRET_CHARS: usize = 4;
-const HIDDEN: &str = "••••••••";
 const MAX_QUESTION_BYTES: usize = 8 * 1024;
+const MAX_QUESTION_VISIBLE_WORDS: usize = 80;
+const MAX_QUESTION_VISIBLE_CHARS: usize = 520;
 const MAX_CHOICES: usize = 9;
 const MAX_PAGES: usize = 6;
 const MAX_LABEL_CHARS: usize = 200;
@@ -111,6 +105,107 @@ fn text_param(params: &Value, key: &str, max: usize) -> Result<Option<String>, S
     Ok(super::caller::text_param(params, key, max)?.map(|text| text.trim().to_owned()))
 }
 
+fn check_question_budget(text: &str) -> Result<(), String> {
+    let visible = visible_question_text(text);
+    let words = visible.split_whitespace().count();
+    let chars = visible.trim().chars().count();
+    if words <= MAX_QUESTION_VISIBLE_WORDS && chars <= MAX_QUESTION_VISIBLE_CHARS {
+        return Ok(());
+    }
+    Err(format!(
+        "question is too long for an ask card ({words} visible words / {chars} visible chars; max {MAX_QUESTION_VISIBLE_WORDS} words and {MAX_QUESTION_VISIBLE_CHARS} chars). Keep question to 3 short lines (~60 words: question, pick + why, strongest point against) and put background details in an artifact via page_show, linked with page."
+    ))
+}
+
+fn visible_question_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(rest) = text.get(i..) {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let open_bracket = match (ch, bytes.get(i + 1)) {
+            ('!', Some(b'[')) => Some(i + 1),
+            ('[', _) => Some(i),
+            _ => None,
+        };
+        if let Some(open_bracket) = open_bracket {
+            if let Some((label, after_link)) = parse_markdown_link(text, open_bracket) {
+                out.push_str(label);
+                i = after_link;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_markdown_link(text: &str, open_bracket: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    let mut j = open_bracket + 1;
+    let mut bracket_depth = 1usize;
+    while let Some(&byte) = bytes.get(j) {
+        match byte {
+            b'\\' if bytes.get(j + 1).is_some_and(u8::is_ascii) => j += 2,
+            b'[' => {
+                bracket_depth += 1;
+                j += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            b'\n' if bytes.get(j + 1) == Some(&b'\n') => return None,
+            _ => j += 1,
+        }
+    }
+    if bracket_depth != 0 || bytes.get(j + 1) != Some(&b'(') {
+        return None;
+    }
+    let label = text.get(open_bracket + 1..j)?;
+    let mut k = j + 2;
+    if bytes.get(k) == Some(&b'<') {
+        k += 1;
+        while let Some(&byte) = bytes.get(k) {
+            match byte {
+                b'\\' if bytes.get(k + 1).is_some_and(u8::is_ascii) => k += 2,
+                b'>' => {
+                    k += 1;
+                    break;
+                }
+                b'\n' | b'\r' => return None,
+                _ => k += 1,
+            }
+        }
+    }
+    let mut paren_depth = 1usize;
+    while let Some(&byte) = bytes.get(k) {
+        match byte {
+            b'\\' if bytes.get(k + 1).is_some_and(u8::is_ascii) => k += 2,
+            b'(' => {
+                paren_depth += 1;
+                k += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                k += 1;
+                if paren_depth == 0 {
+                    return Some((label, k));
+                }
+            }
+            b'\n' | b'\r' => return None,
+            _ => k += 1,
+        }
+    }
+    None
+}
+
 fn choices(value: Option<&Value>) -> Result<Vec<QuestionChoice>, String> {
     let list = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -121,7 +216,8 @@ fn choices(value: Option<&Value>) -> Result<Vec<QuestionChoice>, String> {
         return Err(format!("choices holds at most {MAX_CHOICES}"));
     }
     list.iter()
-        .map(|choice| {
+        .enumerate()
+        .map(|(index, choice)| {
             let (label, detail, picture) = match choice {
                 Value::String(label) => (label.as_str(), None, None),
                 Value::Object(choice) => (
@@ -138,6 +234,7 @@ fn choices(value: Option<&Value>) -> Result<Vec<QuestionChoice>, String> {
                 _ => ("", None, None),
             };
             let (label, recommended) = recommended(label);
+            let label = sikemux_view::calls::strip_option_prefix(index, label);
             if label.is_empty() {
                 return Err("each choice needs a label".to_owned());
             }
@@ -157,8 +254,11 @@ fn choices(value: Option<&Value>) -> Result<Vec<QuestionChoice>, String> {
 
 /// Marks the choice labelled `pick` as the one the asker recommends, when there is one.
 fn mark_pick(pick: &str, choices: &mut [QuestionChoice]) {
-    let pick = pick.trim();
-    if let Some(at) = (choices.iter()).position(|choice| choice.label.eq_ignore_ascii_case(pick)) {
+    let (pick, _) = recommended(pick);
+    if let Some(at) = choices.iter().enumerate().position(|(index, choice)| {
+        let stripped = sikemux_view::calls::strip_option_prefix(index, pick);
+        choice.label.eq_ignore_ascii_case(pick) || choice.label.eq_ignore_ascii_case(stripped)
+    }) {
         for (index, choice) in choices.iter_mut().enumerate() {
             choice.recommended = index == at;
         }
@@ -255,18 +355,15 @@ fn open(
     let questions: Vec<Question> = asked
         .into_iter()
         .map(|asked| Question {
-            stage: if asked.secret
-                || asked.approval.is_some()
+            stage: if asked.approval.is_some()
                 || asked.dialog.is_some()
-                || asked.kind == Some(CallKind::Look)
-                || (asked.kind == Some(CallKind::Do) && asked.tab.is_some())
+                || asked.tab.is_some()
+                || matches!(asked.front, Some(CallFront::Simulator { named: true, .. }))
             {
                 Stage::Person { lead: None }
             } else {
                 stage.clone()
             },
-            secret: asked.secret,
-            kind: asked.kind,
             opened: super::chief::opened_lately(
                 core,
                 asked
@@ -280,6 +377,7 @@ fn open(
             more_pages: asked.pages.iter().skip(1).cloned().collect(),
             link: asked.link,
             tab: asked.tab,
+            front: asked.front,
             id: format!("question-{}", uuid::Uuid::new_v4().simple()),
             agent_id: agent_id.to_owned(),
             name: name.clone(),
@@ -302,19 +400,29 @@ fn open(
         })
         .collect();
     let mut state = core.harness().questions.state.locked();
-    let open = state
-        .open
+    let added = questions
         .iter()
-        .filter(|open| open.agent_id == agent_id)
+        .filter(|question| counts_toward_open_cap(question))
         .count();
-    if open + questions.len() > MAX_OPEN_PER_AGENT {
-        return Err(format!(
-            "You would have more than {MAX_OPEN_PER_AGENT} questions waiting for answers; wait for those you asked first"
-        ));
+    if added > 0 {
+        let open = state
+            .open
+            .iter()
+            .filter(|open| open.agent_id == agent_id && counts_toward_open_cap(open))
+            .count();
+        if open + added > MAX_OPEN_PER_AGENT {
+            return Err(format!(
+                "You would have more than {MAX_OPEN_PER_AGENT} questions waiting for answers; wait for those you asked first"
+            ));
+        }
     }
     state.open.extend(questions.iter().cloned());
     core.harness().questions.changed(&mut state);
     Ok(questions)
+}
+
+fn counts_toward_open_cap(question: &Question) -> bool {
+    question.approval.is_none() && question.dialog.is_none() && question.about.is_none()
 }
 
 fn moves_on(question: &Question) -> &'static str {
@@ -338,14 +446,15 @@ fn sent_note(question: &Question) -> String {
 /// The question as the lead reads it.
 fn for_lead(question: &Question) -> (String, String) {
     let name = &question.name;
-    let mut text = match (question.kind, &question.header) {
-        (Some(CallKind::Do), Some(title)) => {
-            format!("A task for the person, {title}: {}", question.text)
-        }
-        _ => question.text.clone(),
-    };
+    let mut text = question.text.clone();
     if let Some(link) = &question.link {
         text.push_str(&format!("\n\n{}: {}", link.label, link.url));
+    }
+    if let Some(tab) = &question.tab {
+        text.push_str(&format!(
+            "\n\nLive browser tab: {} ({})",
+            tab.tab_id, tab.url
+        ));
     }
     if !question.choices.is_empty() {
         text.push_str("\n\nChoices:");
@@ -365,8 +474,15 @@ fn for_lead(question: &Question) -> (String, String) {
         ));
     }
     let id = &question.agent_id;
+    let tab_hint = match &question.tab {
+        Some(tab) => format!(
+            " If you pass tabId \"{}\" to ask, the person takes over @{name}'s live tab directly.",
+            tab.tab_id
+        ),
+        None => String::new(),
+    };
     let note = format!(
-        "@{name} ({id}), an agent on your team, asks you this. Answer with agent_send to {id}, setting answers to {}. If only the person can answer it, ask them yourself with ask, setting about to {}, and their answer reaches @{name} too. If your turn ends with neither, it goes to the person.",
+        "@{name} ({id}), an agent on your team, asks you this. Answer with agent_send to {id}, setting answers to {}. If only the person can answer it, ask them yourself with ask, setting about to {}, and their answer reaches @{name} too.{tab_hint} If your turn ends with neither, it goes to the person.",
         question.id, question.id
     );
     (text, note)
@@ -414,6 +530,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     }
     let text = text_param(params, "question", MAX_QUESTION_BYTES)?
         .ok_or("question must be what you want to know, as nonempty text")?;
+    check_question_budget(&text)?;
     let mut choices = choices(params.get("choices"))?;
     let header = (text_param(params, "title", MAX_QUESTION_BYTES)?)
         .or(text_param(params, "header", MAX_QUESTION_BYTES)?)
@@ -423,36 +540,16 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(Value::Bool(on)) => Ok(Some(*on)),
         Some(_) => Err(format!("{key} must be a boolean")),
     };
-    let kind = (params.get("kind"))
-        .and_then(|kind| CallKind::deserialize(kind).ok())
-        .filter(|kind| *kind != CallKind::Production);
-    let secret = flag("secret")?.unwrap_or(false);
-    let look = kind == Some(CallKind::Look);
-    let blocked = secret || (!look && flag("blocked")?.unwrap_or(true));
+    let blocked = flag("blocked")?.unwrap_or(true);
     let link = link_param(params.get("link"))?;
     let tab_id_param = text_param(params, "tabId", 128)?;
-    if tab_id_param.is_some() && kind != Some(CallKind::Do) {
-        return Err("tabId is only supported on a do call (pass kind: \"do\")".into());
-    }
+    let simulator_named = tab_id_param.as_deref() == Some(sikemux_view::goals::SIMULATOR_TAB);
+    let tab_id_param = tab_id_param.filter(|_| !simulator_named);
     let pages_wanted = pages_param(params)?;
-    if let Some(form) = kind.and_then(form_choices) {
-        formed(
-            core,
-            &agent_id,
-            look,
-            header.is_some(),
-            (!pages_wanted.is_empty(), &link),
-        )?;
-        choices = form;
-    } else if let Some(pick) = params.get("pick").and_then(Value::as_str) {
+    if let Some(pick) = params.get("pick").and_then(Value::as_str) {
         mark_pick(pick, &mut choices);
     }
     (core.harness().questions).keep_pictures(&request.project, &mut choices)?;
-    let tab = if kind == Some(CallKind::Do) {
-        resolve_and_pin_tab(core, &agent_id, tab_id_param.as_deref()).await?
-    } else {
-        None
-    };
     let about_wanted = text_param(params, "about", 200)?;
     let (about, held_question) = match &about_wanted {
         Some(wanted) => match handed_question(core, &agent_id, wanted) {
@@ -460,6 +557,26 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             None => (about_of(core, &agent_id, wanted).await, None),
         },
         None => (None, None),
+    };
+    let inherited_tab_id = if tab_id_param.is_none() {
+        held_question.as_deref().and_then(|id| {
+            core.harness()
+                .questions
+                .state
+                .locked()
+                .open
+                .iter()
+                .find(|open| open.id == id)
+                .and_then(|open| open.tab.as_ref().map(|tab| tab.tab_id.clone()))
+        })
+    } else {
+        None
+    };
+    let effective_tab_id = tab_id_param.as_deref().or(inherited_tab_id.as_deref());
+    let tab = if effective_tab_id.is_some() {
+        resolve_and_pin_tab(core, &agent_id, effective_tab_id).await?
+    } else {
+        None
     };
     let (pages, unknown_pages): (Vec<_>, Vec<_>) = (pages_wanted.iter())
         .map(|id| page_of(core, id).ok_or(id.clone()))
@@ -469,6 +586,19 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
     let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
+    let has_pages = !pages_wanted.is_empty() || !pages.is_empty();
+    let front = if tab.is_some() || (!simulator_named && has_pages) {
+        None
+    } else {
+        let front = std::iter::once(about.as_ref().map(|about| about.agent_id.as_str()))
+            .chain([Some(agent_id.as_str())])
+            .flatten()
+            .find_map(|agent| super::goals::desk_front_of(core, agent, simulator_named));
+        if simulator_named && front.is_none() {
+            return Err("no simulator is attached on your desk or the desk of the agent this is about; attach one with sim attach first".into());
+        }
+        front
+    };
     let opened = open(
         core,
         &agent_id,
@@ -478,12 +608,11 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             header,
             choices,
             blocked,
-            secret,
-            kind,
             about,
             pages,
             link,
             tab: tab.clone(),
+            front,
             approval: None,
             dialog: None,
         }],
@@ -543,6 +672,11 @@ async fn edit(
     let params = &request.params;
     let withdraw = matches!(params.get("withdraw"), Some(Value::Bool(true)));
     let text = text_param(params, "question", MAX_QUESTION_BYTES)?;
+    if !withdraw {
+        if let Some(text) = text.as_deref() {
+            check_question_budget(text)?;
+        }
+    }
     let header = (text_param(params, "title", MAX_QUESTION_BYTES)?)
         .map(|header| clipped_line(&header, MAX_HEADER_CHARS));
     let mut choices = match params.get("choices") {
@@ -579,14 +713,6 @@ async fn edit(
             Err((question, held_withdrawn))
         } else {
             let question = state.open.get_mut(at).ok_or("that call just closed")?;
-            if question.kind.and_then(form_choices).is_some()
-                && (choices.is_some() || pick.is_some())
-            {
-                return Err(
-                    "a do or look call's choices are fixed: edit its title, question, pages or link"
-                        .into(),
-                );
-            }
             if let Some(text) = text {
                 question.asked = text.clone();
                 question.text = text;
@@ -603,6 +729,12 @@ async fn edit(
             if !pages.is_empty() {
                 question.page = pages.first().cloned();
                 question.more_pages = pages.into_iter().skip(1).collect();
+                if !matches!(
+                    question.front,
+                    Some(CallFront::Simulator { named: true, .. })
+                ) {
+                    question.front = None;
+                }
             }
             if link.is_some() {
                 question.link = link;
@@ -673,33 +805,7 @@ fn own_call(open: &[Question], agent_id: &str, wanted: &str) -> Result<usize, St
     }
 }
 
-/// Refuses a do or look call that lacks what it is drawn with, and a look from an agent that leads
-/// no one: a look shows the person finished work, which only a lead knows is finished.
-fn formed(
-    core: &Core,
-    agent_id: &str,
-    look: bool,
-    titled: bool,
-    (paged, link): (bool, &Option<CallLink>),
-) -> Result<(), String> {
-    if !titled {
-        return Err("a do or look call needs a title naming it in a few words".into());
-    }
-    if !look {
-        return Ok(());
-    }
-    if !paged && link.is_none() {
-        return Err("a look call needs the page or the link it shows".into());
-    }
-    let leads =
-        !core.names().workers(agent_id).is_empty() || super::chief::all(core).contains(agent_id);
-    match leads {
-        true => Ok(()),
-        false => Err("only a lead raises a look call: tell your lead the work is finished".into()),
-    }
-}
-
-/// The `link` of an ask: where a do call's task is done, or what a look call shows.
+/// The `link` of an ask.
 fn link_param(value: Option<&Value>) -> Result<Option<CallLink>, String> {
     let link = match value {
         None | Some(Value::Null) => return Ok(None),
@@ -724,7 +830,7 @@ fn link_param(value: Option<&Value>) -> Result<Option<CallLink>, String> {
 /// person about its worker's question raises one call, whose answer goes to both. Unless the
 /// asker named the question, only a lone one no other call holds is held: the answer fits no other.
 fn hold_for(core: &Core, call: &Question, named: Option<&str>) {
-    let Some(about) = call.about.as_ref().filter(|_| !call.secret) else {
+    let Some(about) = call.about.as_ref() else {
         return;
     };
     let questions = &core.harness().questions;
@@ -877,12 +983,11 @@ pub(crate) fn put_to_person(
             header: Some(clipped_line(&header, MAX_HEADER_CHARS)),
             choices,
             blocked: true,
-            secret: false,
-            kind: None,
             about: None,
             pages: Vec::new(),
             link: None,
             tab: None,
+            front: None,
             approval: Some(approval),
             dialog: None,
         }],
@@ -913,12 +1018,11 @@ pub(crate) fn ask_for_dialog(
             header: Some(clipped_line(header, MAX_HEADER_CHARS)),
             choices,
             blocked: true,
-            secret: false,
-            kind: None,
             about: None,
             pages: Vec::new(),
             link: None,
             tab: None,
+            front: None,
             approval: None,
             dialog: Some(dialog),
         }],
@@ -947,6 +1051,15 @@ pub(crate) fn withdraw_dialogs(core: &Core, agent_id: &str, only: Option<&str>) 
 /// AskUserQuestion or Codex's request_user_input, into the same questions,
 /// and says what the agent is told in place of an answer.
 pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> String {
+    if input
+        .get("questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|question| question["isSecret"].as_bool() == Some(true))
+    {
+        return "Sikemux does not accept secrets in chat asks. Use vault_request instead.".into();
+    }
     let asked: Vec<Asked> = input
         .get("questions")
         .and_then(Value::as_array)
@@ -971,12 +1084,11 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
                 header,
                 choices: choices(options.map(Value::Array).as_ref()).unwrap_or_default(),
                 blocked: true,
-                secret: question["isSecret"].as_bool().unwrap_or(false),
-                kind: None,
                 about: None,
                 pages: Vec::new(),
                 link: None,
                 tab: None,
+                front: None,
                 approval: None,
                 dialog: None,
             })
@@ -1012,19 +1124,36 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
 }
 
 /// Resolves and pins `requested_tab_id` (or the calling agent's active open browser tab when
-/// omitted) in the host window's `BrowserManager`.
+/// omitted) in the host window's `BrowserManager`. Leads may pass a teammate's live `tabId`
+/// from the same project so the person takes over that worker's tab without reload.
 async fn resolve_and_pin_tab(
     core: &Arc<Core>,
     agent_id: &str,
     requested_tab_id: Option<&str>,
 ) -> Result<Option<CallTab>, String> {
+    let mut allowed_agents = vec![agent_id.to_owned()];
+    if requested_tab_id.is_some() {
+        let project = core.workspaces().agent(agent_id).map(|a| a.project);
+        let roster = super::roster::listed(core);
+        for agent in roster {
+            if agent.reach != super::roster::Reach::Remote
+                && agent.agent_id != agent_id
+                && project.as_deref().is_some_and(|p| p == agent.project)
+            {
+                allowed_agents.push(agent.agent_id);
+            }
+        }
+    }
     if core.window().is_open() {
         let request = json!({
             "id": format!("takeover-pin-{}", uuid::Uuid::new_v4().simple()),
             "project": "/",
             "agentId": agent_id,
             "method": "browser.takeover.pin",
-            "params": { "tabId": requested_tab_id },
+            "params": {
+                "tabId": requested_tab_id,
+                "allowedAgents": allowed_agents,
+            },
         });
         if let Ok(call) = core.window().call(
             WindowCall::Harness { request },
@@ -1048,17 +1177,27 @@ async fn resolve_and_pin_tab(
             }
         }
     }
-    match super::goals::desk_page_of(core, agent_id, requested_tab_id) {
-        Some(page) if page.url != "about:blank" => Ok(Some(CallTab {
-            agent_id: agent_id.to_owned(),
-            tab_id: page.id,
-            profile_id: None,
-            url: page.url,
-        })),
-        _ if requested_tab_id.is_some() => {
-            Err("that tabId is not one of your open browser tabs".into())
+    for candidate in &allowed_agents {
+        if let Some(page) = super::goals::desk_page_of(core, candidate, requested_tab_id) {
+            let valid = if requested_tab_id.is_some() {
+                page.url != "about:blank"
+            } else {
+                super::goals::is_attachable_browser_tab(&page)
+            };
+            if valid {
+                return Ok(Some(CallTab {
+                    agent_id: candidate.clone(),
+                    tab_id: page.id,
+                    profile_id: None,
+                    url: page.url,
+                }));
+            }
         }
-        _ => Ok(None),
+    }
+    if requested_tab_id.is_some() {
+        Err("that tabId is not one of your open browser tabs".into())
+    } else {
+        Ok(None)
     }
 }
 

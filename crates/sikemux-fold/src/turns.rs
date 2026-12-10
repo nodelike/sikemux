@@ -15,10 +15,12 @@ const CHARS_PER_TOKEN: f64 = 4.0;
 const MIN_SAMPLE_MS: u64 = 400;
 
 fn is_reply(part: &ChatPart) -> bool {
-    matches!(
-        part,
-        ChatPart::Text { .. } | ChatPart::Content { .. } | ChatPart::Tool { gif: Some(_), .. }
-    ) || matches!(part, ChatPart::AgentNotice { notice, .. } if notice.goal.is_some() || notice.decided.is_some())
+    matches!(part, ChatPart::Text { text, .. } if !super::says_nothing(text))
+        || matches!(
+            part,
+            ChatPart::Content { .. } | ChatPart::Tool { gif: Some(_), .. }
+        )
+        || matches!(part, ChatPart::AgentNotice { notice, .. } if notice.goal.is_some() || notice.decided.is_some())
 }
 
 /// A message that went to another agent, which is what a turn that wrote nothing at its end came to.
@@ -178,7 +180,9 @@ impl TurnFold {
 
 fn closes_with_writing(parts: &[(usize, usize, &ChatPart)]) -> bool {
     let closing = run_start(parts, parts.len(), is_reply);
-    (parts.iter().skip(closing)).any(|(_, _, part)| matches!(part, ChatPart::Text { .. }))
+    (parts.iter().skip(closing)).any(
+        |(_, _, part)| matches!(part, ChatPart::Text { text, .. } if !super::says_nothing(text)),
+    )
 }
 
 /// A finished turn folds behind the writing it closed with, or the messages it sent when it

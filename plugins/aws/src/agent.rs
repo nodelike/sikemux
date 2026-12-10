@@ -1,4 +1,4 @@
-// The read-only aws tool agents call. Each picks its profile and region
+// The aws tool agents call. Each picks its profile and region
 // the way `auth::resolve` says, and answers with a trimmed shape rather than
 // the CLI's raw JSON.
 
@@ -11,7 +11,7 @@ use sikemux_plugin_api::{params, reply, PluginContext, PluginResult};
 use crate::auth;
 use crate::common::{aws_json, Target};
 use crate::error::AwsError;
-use crate::{cost, ec2, ecs, elb, logs, metrics};
+use crate::{cost, ec2, ecs, elb, logs, metrics, route53};
 
 const MAX_LISTED: usize = 100;
 
@@ -97,6 +97,36 @@ struct Metrics {
     period: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct Route53Zones {
+    #[serde(flatten)]
+    target: Target,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Route53Records {
+    #[serde(flatten)]
+    target: Target,
+    zone: String,
+    name: Option<String>,
+    #[serde(rename = "type")]
+    record_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Route53Upsert {
+    #[serde(flatten)]
+    target: Target,
+    zone: String,
+    #[serde(rename = "type")]
+    record_type: String,
+    name: String,
+    values: Vec<String>,
+    ttl: Option<u64>,
+    comment: Option<String>,
+}
+
 /// Answers an agent tool's method, or `None` when `method` is not one.
 pub(crate) async fn call(
     ctx: &PluginContext,
@@ -113,6 +143,10 @@ pub(crate) async fn call(
         "agentMetrics" => metric_series(ctx, input).await,
         "agentEc2" => instances(ctx, input).await,
         "agentCost" => spending(ctx, input).await,
+        "agentRoute53Zones" => route53_zones(ctx, input).await,
+        "agentRoute53Records" => route53_records(ctx, input).await,
+        "agentRoute53UpsertCheck" => route53_upsert_check(ctx, input).await,
+        "agentRoute53Upsert" => route53_upsert(ctx, input).await,
         _ => return None,
     })
 }
@@ -291,4 +325,50 @@ async fn spending(ctx: &PluginContext, input: Value) -> PluginResult<Value> {
         )
         .await?,
     )
+}
+
+async fn route53_zones(ctx: &PluginContext, input: Value) -> PluginResult<Value> {
+    let ask: Route53Zones = params(input)?;
+    let target = auth::resolve(ctx, ask.target).await?;
+    reply(route53::zones(&target, ask.name.as_deref()).await?)
+}
+
+async fn route53_records(ctx: &PluginContext, input: Value) -> PluginResult<Value> {
+    let ask: Route53Records = params(input)?;
+    let target = auth::resolve(ctx, ask.target).await?;
+    reply(
+        route53::records(
+            &target,
+            &ask.zone,
+            ask.name.as_deref(),
+            ask.record_type.as_deref(),
+        )
+        .await?,
+    )
+}
+
+fn into_upsert_request(ask: Route53Upsert) -> (Target, route53::UpsertRequest) {
+    (
+        ask.target,
+        route53::UpsertRequest {
+            zone: ask.zone,
+            record_type: ask.record_type,
+            name: ask.name,
+            values: ask.values,
+            ttl: ask.ttl,
+            comment: ask.comment,
+        },
+    )
+}
+
+async fn route53_upsert_check(ctx: &PluginContext, input: Value) -> PluginResult<Value> {
+    let (asked_target, request) = into_upsert_request(params(input)?);
+    let target = auth::resolve(ctx, asked_target).await?;
+    reply(route53::upsert_check(&target, request).await?)
+}
+
+async fn route53_upsert(ctx: &PluginContext, input: Value) -> PluginResult<Value> {
+    let (asked_target, request) = into_upsert_request(params(input)?);
+    let target = auth::resolve(ctx, asked_target).await?;
+    reply(route53::upsert(&target, request).await?)
 }

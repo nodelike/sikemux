@@ -54,7 +54,7 @@ const DRIVE: &str = if cfg!(windows) {
 static LOCAL_FILE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(clippy::expect_used, reason = "the pattern is a constant")]
     Regex::new(&format!(
-        r#"(["'(])\s*({DRIVE}[^"'()<>\s:]+?\.(?i:png|jpe?g|gif|webp|avif|svg|bmp|ico|woff2?|ttf|otf|mp4|m4v|webm|mov|mp3|m4a|wav|ogg|oga|opus|flac|aac))\s*(["')])"#,
+        r#"(["'(])\s*((?:(?i:file://(?:localhost)?)(?:/[A-Za-z]:[\\/])?|{DRIVE})[^"'()<>\s:]+?\.(?i:png|jpe?g|gif|webp|avif|svg|bmp|ico|woff2?|ttf|otf|mp4|m4v|webm|mov|mp3|m4a|wav|ogg|oga|opus|flac|aac))\s*(["')])"#,
     ))
     .expect("local file pattern")
 });
@@ -116,6 +116,28 @@ pub struct PageRef {
 
 pub fn is_page_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn is_internal_page_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() == "file" {
+        return parsed
+            .to_file_path()
+            .ok()
+            .is_some_and(|path| page_id_of(&path).is_some());
+    }
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
+        return false;
+    }
+    parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next())
+        .is_some_and(is_page_id)
 }
 
 /// The id of the page kept in `file`, whose name is that id (with `.html` or `.html.zst`).
@@ -573,6 +595,16 @@ pub fn build(
 }
 
 fn resolve(folder: &Path, reference: &str) -> PathBuf {
+    if reference
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        if let Ok(parsed) = url::Url::parse(reference) {
+            if let Ok(path) = parsed.to_file_path() {
+                return path;
+            }
+        }
+    }
     folder.join(sikemux_process::paths::expand_home(reference))
 }
 
@@ -1848,6 +1880,51 @@ mod tests {
     }
 
     #[test]
+    fn file_url_fonts_and_images_are_inlined_and_respect_allowed_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let font_dir = dir.path().join("My Fonts");
+        std::fs::create_dir_all(&font_dir).unwrap();
+        let font = font_dir.join("Figtree_400Regular.ttf");
+        std::fs::write(&font, [1u8, 2, 3, 4]).unwrap();
+        let img = dir.path().join("shot.png");
+        std::fs::write(&img, [5u8, 6, 7]).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_font = outside.path().join("Secret.ttf");
+        std::fs::write(&outside_font, [9u8]).unwrap();
+
+        let font_url = url::Url::from_file_path(&font).unwrap().to_string();
+        let img_url = url::Url::from_file_path(&img).unwrap().to_string();
+        let source = dir.path().join("mockup.html");
+        std::fs::write(
+            &source,
+            format!(
+                "<style>@font-face{{font-family:'Figtree';src:url('{font_url}') format('truetype')}}</style><img src=\"{img_url}\">"
+            ),
+        )
+        .unwrap();
+        let page = build(&source, None, Some(&[dir.path()])).unwrap();
+        assert!(
+            page.contains("url('data:font/ttf;base64,AQIDBA==') format('truetype')"),
+            "{page}"
+        );
+        assert!(
+            page.contains("src=\"data:image/png;base64,BQYH\""),
+            "{page}"
+        );
+
+        let outside_url = url::Url::from_file_path(&outside_font).unwrap().to_string();
+        let blocked = dir.path().join("blocked.html");
+        std::fs::write(
+            &blocked,
+            format!("<style>@font-face{{src:url('{outside_url}')}}</style>"),
+        )
+        .unwrap();
+        let err = build(&blocked, None, Some(&[dir.path()])).unwrap_err();
+        assert!(err.contains("outside the allowed folder"), "{err}");
+    }
+
+    #[test]
     fn a_kept_page_keeps_its_video_beside_it() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ademark.mp4"), [9u8; 4]).unwrap();
@@ -2194,5 +2271,33 @@ mod tests {
             "<!doctype html><html><head><meta name=viewport content=\"width=device-width, initial-scale=1\"></head><body><p>Hi</p></body></html>",
         );
         assert!(!custom_vp.contains("data-sikemux-auto"));
+    }
+
+    #[test]
+    fn internal_page_url_matches_loopback_shares_and_excludes_dev_servers_and_external_sites() {
+        for internal in [
+            "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/caa94d955d1b41af97d9ce4ccf0daba9.html",
+            "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/caa94d955d1b41af97d9ce4ccf0daba9.html.zst",
+            "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/preview-chief.html",
+            "http://127.0.0.1/72f8d15b37dc49a18e05e89abcdef012/index.html",
+            "http://localhost:54321/72f8d15b37dc49a18e05e89abcdef012/index.html",
+            "file:///tmp/pages/caa94d955d1b41af97d9ce4ccf0daba9.html",
+        ] {
+            assert!(is_internal_page_url(internal), "expected internal: {internal}");
+        }
+        for external in [
+            "https://example.com/dashboard",
+            "https://127.0.0.1:8443/72f8d15b37dc49a18e05e89abcdef012/index.html",
+            "http://localhost:5173/cart.html",
+            "http://127.0.0.1:3000/",
+            "http://127.0.0.1:8080/items/72f8d15b37dc49a18e05e89abcdef012",
+            "about:blank",
+            "",
+        ] {
+            assert!(
+                !is_internal_page_url(external),
+                "expected external: {external}"
+            );
+        }
     }
 }

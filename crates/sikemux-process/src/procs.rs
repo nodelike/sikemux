@@ -30,16 +30,67 @@ mod system {
         (written == size).then(|| unsafe { info.assume_init() })
     }
 
+    struct KInfo {
+        stat: u8,
+        ppid: u32,
+        started: u64,
+    }
+
+    // XNU 64-bit `struct kinfo_proc` ABI (arm64 & x86_64): 648 bytes,
+    // `kp_proc.p_starttime` (timeval: i64 sec + i32 usec) at 0,
+    // `kp_proc.p_stat` at 36, `kp_eproc.e_ppid` (i32) at 560.
+    fn kinfo(pid: u32) -> Option<KInfo> {
+        const SIZE: usize = 648;
+        const OFF_STAT: usize = 36;
+        const OFF_PPID: usize = 560;
+        let pid = libc::c_int::try_from(pid).ok()?;
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut buf = [0u8; SIZE];
+        let mut size = SIZE;
+        // SAFETY: `mib` has 4 elements and `buf` is a writable buffer of `SIZE` bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size != SIZE {
+            return None;
+        }
+        let sec = i64::from_ne_bytes(buf.get(0..8)?.try_into().ok()?);
+        let usec = i32::from_ne_bytes(buf.get(8..12)?.try_into().ok()?);
+        let ppid = i32::from_ne_bytes(buf.get(OFF_PPID..OFF_PPID + 4)?.try_into().ok()?);
+        let started = u64::try_from(sec).ok()? * 1_000_000 + u64::try_from(usec).ok()?;
+        Some(KInfo {
+            stat: *buf.get(OFF_STAT)?,
+            ppid: u32::try_from(ppid).ok()?,
+            started,
+        })
+    }
+
     fn start_of(info: &libc::proc_bsdinfo) -> u64 {
         info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
     }
 
     pub(super) fn started(pid: u32) -> Option<u64> {
-        bsd_info(pid).map(|info| start_of(&info))
+        bsd_info(pid)
+            .map(|info| start_of(&info))
+            .or_else(|| kinfo(pid).map(|info| info.started))
+    }
+
+    pub(super) fn is_zombie(pid: u32) -> bool {
+        const SZOMB: u8 = 5;
+        kinfo(pid).is_some_and(|info| info.stat == SZOMB)
     }
 
     pub(super) fn parent(pid: u32) -> Option<(u32, u64)> {
-        bsd_info(pid).map(|info| (info.pbi_ppid, start_of(&info)))
+        bsd_info(pid)
+            .map(|info| (info.pbi_ppid, start_of(&info)))
+            .or_else(|| kinfo(pid).map(|info| (info.ppid, info.started)))
     }
 
     pub(super) fn name(pid: u32) -> Option<String> {
@@ -109,13 +160,110 @@ mod system {
             let arguments = procargs_into(pid, &mut buffer)
                 .and_then(|size| arguments_from_procargs(buffer.get(..size)?))
                 .unwrap_or_default();
-            let paths = [program(pid), folder(pid)]
-                .into_iter()
-                .flatten()
-                .chain(super::argument_paths(&arguments));
-            found.extend(paths.map(|path| super::Place { pid, path }));
+            if let Some(path) = program(pid) {
+                found.push(super::Place {
+                    pid,
+                    kind: super::PlaceKind::Program,
+                    path,
+                });
+            }
+            if let Some(path) = folder(pid) {
+                found.push(super::Place {
+                    pid,
+                    kind: super::PlaceKind::WorkingDir,
+                    path,
+                });
+            }
+            found.extend(super::argument_paths(&arguments).map(|path| super::Place {
+                pid,
+                kind: super::PlaceKind::Argument,
+                path,
+            }));
         }
         Some(found)
+    }
+
+    pub(super) fn open_files(pid: u32) -> Vec<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(pid) = libc::c_int::try_from(pid) else {
+            return Vec::new();
+        };
+        // SAFETY: a null buffer asks only for the byte size of the fd table.
+        let bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return Vec::new();
+        }
+        let entry_size = size_of::<libc::proc_fdinfo>();
+        let count = (bytes as usize) / entry_size + 16;
+        let mut fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            count
+        ];
+        let buf_bytes = (fds.len() * entry_size) as libc::c_int;
+        // SAFETY: `fds` is a writable buffer of `buf_bytes` bytes.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast::<c_void>(),
+                buf_bytes,
+            )
+        };
+        if written <= 0 {
+            return Vec::new();
+        }
+        const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+        #[repr(C)]
+        struct ProcFileInfo {
+            fi_openflags: u32,
+            fi_status: u32,
+            fi_offset: libc::off_t,
+            fi_type: i32,
+            fi_guardflags: u32,
+        }
+        #[repr(C)]
+        struct VnodeFdInfoWithPath {
+            pfi: ProcFileInfo,
+            pvip: libc::vnode_info_path,
+        }
+
+        let filled = ((written as usize) / entry_size).min(fds.len());
+        let mut paths = Vec::new();
+        let vnode_size = size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+        for fd in fds.iter().take(filled) {
+            if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            let mut info = MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
+            // SAFETY: `info` is a writable `vnode_fdinfowithpath` of `vnode_size` bytes.
+            let got = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    fd.proc_fd,
+                    PROC_PIDFDVNODEPATHINFO,
+                    info.as_mut_ptr().cast::<c_void>(),
+                    vnode_size,
+                )
+            };
+            if got != vnode_size {
+                continue;
+            }
+            // SAFETY: the kernel filled the whole struct when it wrote `vnode_size` bytes.
+            let info = unsafe { info.assume_init() };
+            let path: Vec<u8> = (info.pvip.vip_path.iter().flatten())
+                .take_while(|char| **char != 0)
+                .map(|char| *char as u8)
+                .collect();
+            if !path.is_empty() {
+                paths.push(std::ffi::OsStr::from_bytes(&path).into());
+            }
+        }
+        paths
     }
 
     fn all_pids() -> Vec<u32> {
@@ -147,8 +295,8 @@ mod system {
         all_pids()
             .into_iter()
             .filter_map(|pid| {
-                let info = bsd_info(pid)?;
-                Some((pid, info.pbi_ppid, start_of(&info)))
+                let (ppid, started) = parent(pid)?;
+                Some((pid, ppid, started))
             })
             .collect()
     }
@@ -423,13 +571,38 @@ mod system {
                     .collect(),
                 Err(_) => Vec::new(),
             };
-            let paths = ["exe", "cwd"]
-                .into_iter()
-                .filter_map(|link| fs::read_link(folder.join(link)).ok())
-                .chain(super::argument_paths(&arguments));
-            found.extend(paths.map(|path| super::Place { pid, path }));
+            if let Ok(path) = fs::read_link(folder.join("exe")) {
+                found.push(super::Place {
+                    pid,
+                    kind: super::PlaceKind::Program,
+                    path,
+                });
+            }
+            if let Ok(path) = fs::read_link(folder.join("cwd")) {
+                found.push(super::Place {
+                    pid,
+                    kind: super::PlaceKind::WorkingDir,
+                    path,
+                });
+            }
+            found.extend(super::argument_paths(&arguments).map(|path| super::Place {
+                pid,
+                kind: super::PlaceKind::Argument,
+                path,
+            }));
         }
         Some(found)
+    }
+
+    pub(super) fn open_files(pid: u32) -> Vec<std::path::PathBuf> {
+        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .filter(|path| path.is_absolute())
+            .collect()
     }
 
     /// Every process's usage, from `/proc/<pid>/stat`: CPU time in clock ticks, resident
@@ -498,6 +671,14 @@ mod system {
                 .map(|value| String::from_utf8_lossy(value).into_owned())
         })
     }
+
+    pub(super) fn is_zombie(pid: u32) -> bool {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z'))
+    }
 }
 
 #[cfg(windows)]
@@ -542,12 +723,25 @@ mod system {
     pub(super) fn places() -> Option<Vec<super::Place>> {
         None
     }
+
+    pub(super) fn open_files(_pid: u32) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
+    pub(super) fn is_zombie(_pid: u32) -> bool {
+        false
+    }
 }
 
 /// When `pid` started, in the system's own terms, which tells it apart from a later process
 /// given the same pid.
 pub fn started(pid: u32) -> Option<u64> {
     system::started(pid)
+}
+
+/// Whether `pid` has exited and waits for its parent to reap it.
+pub fn is_zombie(pid: u32) -> bool {
+    system::is_zombie(pid)
 }
 
 /// `pid`'s parent, with `pid`'s start time.
@@ -565,17 +759,30 @@ pub fn program(pid: u32) -> Option<std::path::PathBuf> {
     system::program(pid)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceKind {
+    Program,
+    WorkingDir,
+    Argument,
+}
+
 /// A file or folder a process runs from: its program, its working folder, or a path among its
 /// arguments.
 #[derive(Clone, Debug)]
 pub struct Place {
     pub pid: u32,
+    pub kind: PlaceKind,
     pub path: std::path::PathBuf,
 }
 
 /// Where every process this user may look at runs from, or `None` where the system cannot say.
 pub fn places() -> Option<Vec<Place>> {
     system::places()
+}
+
+/// The regular/directory file paths `pid` currently has open, when the system can report them.
+pub fn open_files(pid: u32) -> Vec<std::path::PathBuf> {
+    system::open_files(pid)
 }
 
 /// The absolute paths among `arguments`, alone or after an `=`, as in `--manifest-path=/a/b`.
@@ -703,6 +910,32 @@ mod tests {
         let _ = child.wait();
         assert_eq!(parents.get(&child.id()), Some(&std::process::id()));
         assert_eq!(name.as_deref(), Some("sleep"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detects_unreaped_zombie_child_until_waited() {
+        let mut child = crate::user_environment::command("/usr/bin/true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !is_zombie(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(is_zombie(pid), "exited child {pid} should report as zombie");
+        let zombie_started = started(pid).expect("zombie should still report start time");
+        assert!(
+            processes().iter().any(|(p, ppid, st)| *p == pid
+                && *ppid == std::process::id()
+                && *st == zombie_started),
+            "processes() should include unreaped zombie child {pid}"
+        );
+        let _ = child.wait();
+        assert!(
+            !is_zombie(pid),
+            "reaped child {pid} should no longer report as zombie"
+        );
     }
 
     #[cfg(windows)]

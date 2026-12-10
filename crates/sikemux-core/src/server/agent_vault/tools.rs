@@ -85,7 +85,6 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
                 "scope": entry.scope,
                 "source": entry.source.kind_str(),
                 "domains": entry.domains,
-                "requireApproval": entry.require_approval,
                 "deliveryMode": entry.delivery_mode,
                 "deliveryNote": entry.delivery_note,
                 "fields": fields,
@@ -223,7 +222,7 @@ pub(crate) async fn tool_request(
     core.changed(What::Read(Topic::Vault));
     super::flow::notify_wait_changed(core);
 
-    let Some(rx) = rx else {
+    let Some(mut rx) = rx else {
         return Ok(json!({
             "status": "pending",
             "requestId": id,
@@ -231,8 +230,27 @@ pub(crate) async fn tool_request(
         }));
     };
 
-    match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
-        Ok(Ok(RequestResolution::Submitted {
+    let resolved = match tokio::time::timeout(Duration::from_millis(wait_ms), &mut rx).await {
+        Ok(res) => Some(res),
+        Err(_) => {
+            let still_open = {
+                let mut flows = core.agent_vault().flows.locked();
+                if let Some(open) = flows.requests.get_mut(&id) {
+                    open.waiter = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_open {
+                None
+            } else {
+                Some(rx.await)
+            }
+        }
+    };
+    match resolved {
+        Some(Ok(RequestResolution::Submitted {
             entry_id,
             title,
             category,
@@ -248,27 +266,21 @@ pub(crate) async fn tool_request(
             "fields": fields,
             "note": "Saved directly to Vault by the host. Use vault:<id>.<field> with vault_fill or browser_type; entered values are never exposed."
         })),
-        Ok(Ok(RequestResolution::Cancelled { reason })) => Ok(json!({
+        Some(Ok(RequestResolution::Cancelled { reason })) => Ok(json!({
             "status": "declined",
             "requestId": id,
             "reason": reason,
             "note": "The person declined to save this item to Vault."
         })),
-        Ok(Err(_)) => Ok(json!({
+        Some(Err(_)) => Ok(json!({
             "status": "declined",
             "requestId": id,
         })),
-        Err(_) => {
-            let mut flows = core.agent_vault().flows.locked();
-            if let Some(open) = flows.requests.get_mut(&id) {
-                open.waiter = None;
-            }
-            Ok(json!({
-                "status": "pending",
-                "requestId": id,
-                "note": "Native Vault card is still open for the person. Stop here and end your turn: Sikemux keeps you open and will message you with the vault:<id> reference once saved."
-            }))
-        }
+        None => Ok(json!({
+            "status": "pending",
+            "requestId": id,
+            "note": "Native Vault card is still open for the person. Stop here and end your turn: Sikemux keeps you open and will message you with the vault:<id> reference once saved."
+        })),
     }
 }
 
@@ -683,7 +695,11 @@ fn infer_field_kind(category: VaultCategory, key: &str) -> VaultFieldKind {
         VaultFieldKind::Totp
     } else if has("cvc") || has("cvv") {
         VaultFieldKind::Cvc
-    } else if has("card") || lower.contains("card_number") {
+    } else if lower == "card"
+        || lower.contains("card_number")
+        || lower.contains("card_num")
+        || (has("card") && (has("number") || has("num") || has("no") || has("pan")))
+    {
         VaultFieldKind::CardNumber
     } else if has("exp") || has("expiry") || has("expiration") {
         VaultFieldKind::Expiry
@@ -693,14 +709,19 @@ fn infer_field_kind(category: VaultCategory, key: &str) -> VaultFieldKind {
         VaultFieldKind::Phone
     } else if has("address") || has("street") {
         VaultFieldKind::Address
-    } else if has("account") || has("routing") || has("iban") || has("ifsc") {
+    } else if has("routing")
+        || has("iban")
+        || has("ifsc")
+        || lower == "account"
+        || (has("account") && (has("number") || has("num") || has("no") || has("id")))
+    {
         VaultFieldKind::AccountNumber
-    } else if has("key")
+    } else if (has("key") && !has("public") && !has("pub"))
         || has("token")
         || has("secret")
         || has("bearer")
         || has("credential")
-        || has("pin")
+        || (has("pin") && !has("postal") && !has("zip") && !has("area") && !has("code"))
         || has("recovery")
         || has("seed")
         || has("mnemonic")
@@ -733,5 +754,27 @@ fn humanize_key(key: &str) -> String {
         key.to_owned()
     } else {
         words.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn non_secret_keys_are_not_inferred_as_inherently_sensitive() {
+        for key in ["account_name", "card_brand", "public_key", "postal_pin"] {
+            let kind = infer_field_kind(VaultCategory::Details, key);
+            assert!(
+                !kind.is_inherently_sensitive(),
+                "{key} was inferred as sensitive kind {kind:?}"
+            );
+        }
+        assert!(infer_field_kind(VaultCategory::Payments, "card_number").is_inherently_sensitive());
+        assert!(infer_field_kind(VaultCategory::Secrets, "api_key").is_inherently_sensitive());
+        assert!(
+            infer_field_kind(VaultCategory::Details, "account_number").is_inherently_sensitive()
+        );
+        assert!(infer_field_kind(VaultCategory::Payments, "card_pin").is_inherently_sensitive());
     }
 }

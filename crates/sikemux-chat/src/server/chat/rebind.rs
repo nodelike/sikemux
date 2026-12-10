@@ -60,6 +60,9 @@ pub struct Rebind {
     pub exhausted: Vec<String>,
     /// Set after a sign-in failure, so a second one is shown rather than retried.
     pub signed_in_again: bool,
+    /// Set after starting a fresh session to recover from a poisoned vendor trajectory,
+    /// so a second failure on the same turn surfaces rather than looping.
+    pub poisoned_recovered: bool,
     /// Said in the transcript once the agent is back.
     pub notice: Option<Value>,
 }
@@ -69,6 +72,7 @@ pub struct Carried {
     pub replay: Option<Replay>,
     pub exhausted: Vec<String>,
     pub signed_in_again: bool,
+    pub poisoned_recovered: bool,
     pub notice: Option<Value>,
     /// A session loaded again under a running chat replays history the chat
     /// already shows.
@@ -82,6 +86,7 @@ impl Carried {
                 replay: rebind.replay,
                 exhausted: rebind.exhausted,
                 signed_in_again: rebind.signed_in_again,
+                poisoned_recovered: rebind.poisoned_recovered,
                 notice: rebind.notice,
                 quiet_load: true,
             },
@@ -89,6 +94,7 @@ impl Carried {
                 replay: None,
                 exhausted: Vec::new(),
                 signed_in_again: false,
+                poisoned_recovered: false,
                 notice: None,
                 quiet_load: false,
             },

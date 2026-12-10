@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::Anchor;
 use gpui_kit::{
@@ -48,12 +47,6 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         Vault,
         "Passwords & keys",
         "vault secrets api key token env login password 2fa totp 1password op:// blind fill encrypted",
-    ),
-    row(
-        Vault,
-        "Passwords & keys",
-        "Ask before filling",
-        "ask before blind-filling blind fill approval",
     ),
     row(
         Vault,
@@ -208,7 +201,6 @@ struct EditorState {
     category: VaultCategory,
     scope: VaultScope,
     source_onepassword: bool,
-    require_approval: bool,
     title: Entity<InputState>,
     domains: Entity<InputState>,
     op_ref: Entity<InputState>,
@@ -611,10 +603,6 @@ fn open_add_editor(
         category,
         scope,
         source_onepassword: false,
-        require_approval: matches!(
-            category,
-            VaultCategory::Secrets | VaultCategory::Payments | VaultCategory::Documents
-        ),
         title,
         domains,
         op_ref,
@@ -694,7 +682,6 @@ fn open_edit_editor(
                     category: summary.category,
                     scope: summary.scope,
                     source_onepassword,
-                    require_approval: summary.require_approval,
                     title,
                     domains,
                     op_ref,
@@ -913,7 +900,6 @@ fn save_editor(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             source,
             delivery_mode: None,
             domains,
-            require_approval: editor.require_approval,
             fields: field_inputs,
             document,
             subtitle: None,
@@ -1629,12 +1615,7 @@ fn render_entry_detail(
         })
     });
 
-    let mut sites: Vec<&str> = entry.domains.iter().map(String::as_str).collect();
-    for d in &entry.approved_domains {
-        if !sites.contains(&d.as_str()) {
-            sites.push(d.as_str());
-        }
-    }
+    let sites: Vec<&str> = entry.domains.iter().map(String::as_str).collect();
     let sites_row = detail_row(
         t!("Only on these sites"),
         if sites.is_empty() {
@@ -1647,24 +1628,6 @@ fn render_entry_detail(
         },
         cx,
     );
-
-    let ask_row = (entry.category != VaultCategory::Payments).then(|| {
-        let ask_this = this.clone();
-        let asked_entry = entry.clone();
-        detail_row(
-            t!("Ask before filling"),
-            div().flex_1().flex().justify_end().child(
-                Switch::new(SharedString::from(format!("vault-ask-{}", entry.id)))
-                    .checked(entry.require_approval)
-                    .on_change(move |on: &bool, _, cx| {
-                        let on = *on;
-                        let entry = asked_entry.clone();
-                        ask_this.update(cx, |bench, cx| set_ask_first(bench, entry, on, cx));
-                    }),
-            ),
-            cx,
-        )
-    });
 
     let touch_row = (entry.category == VaultCategory::Payments).then(|| {
         detail_row(
@@ -1743,7 +1706,6 @@ fn render_entry_detail(
                 .flex_col()
                 .children(field_rows)
                 .child(sites_row)
-                .children(ask_row)
                 .children(touch_row)
                 .children(kept_row)
                 .children(used_row)
@@ -1782,55 +1744,6 @@ fn detail_row(label: impl Into<SharedString>, value: impl IntoElement, cx: &App)
                 .child(value),
         )
         .into_any_element()
-}
-
-fn set_ask_first(
-    bench: &mut Workbench,
-    entry: VaultEntrySummary,
-    on: bool,
-    cx: &mut Context<Workbench>,
-) {
-    let id = entry.id.clone();
-    change_fields(bench, cx, |fields, _| {
-        if let Some(kept) = fields.entries.iter_mut().find(|e| e.id == id) {
-            kept.require_approval = on;
-        }
-    });
-    let params = VaultUpsertParams {
-        id: Some(entry.id),
-        title: entry.title,
-        category: entry.category,
-        scope: entry.scope,
-        source: entry.source,
-        delivery_mode: Some(entry.delivery_mode),
-        domains: entry.domains,
-        require_approval: on,
-        fields: entry
-            .fields
-            .into_iter()
-            .map(|f| VaultFieldInput {
-                key: f.key,
-                label: f.label,
-                kind: f.kind,
-                sensitive: f.sensitive,
-                value: None,
-                op_ref: f.op_ref,
-            })
-            .collect(),
-        document: None,
-        subtitle: None,
-    };
-    let asked = Target::here(&bench.asks).request_typed::<call::VaultUpsert>(params);
-    cx.spawn(async move |bench, cx| {
-        let answer = asked.await;
-        let _ = bench.update(cx, |bench, cx| {
-            if let Err(error) = answer {
-                bench.notify(toast::error(error), cx);
-            }
-            change_fields(bench, cx, |fields, _| fields.stale = true);
-        });
-    })
-    .detach();
 }
 
 fn render_activity(fields: &Fields, query: &str, cx: &App) -> AnyElement {
@@ -2251,49 +2164,6 @@ pub(super) fn dialog(
         )
     });
 
-    let approval_row = (editor.category != VaultCategory::Payments).then(|| {
-        let sw_this = this.clone();
-        div()
-            .pt(SPACE_1)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(SPACE_2)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(SPACE_0)
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(TEXT_XS))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_primary)
-                            .child(t!("Ask before filling")),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(TEXT_3XS))
-                            .text_color(t.text_tertiary)
-                            .child(t!("Agents ask you each time before filling it in.")),
-                    ),
-            )
-            .child(
-                Switch::new("vault-editor-approval")
-                    .checked(editor.require_approval)
-                    .on_change(move |on: &bool, _, cx| {
-                        let on = *on;
-                        sw_this.update(cx, |bench, cx| {
-                            change_fields(bench, cx, |fields, _| {
-                                if let Some(editor) = fields.editor.as_mut() {
-                                    editor.require_approval = on;
-                                }
-                            });
-                        });
-                    }),
-            )
-    });
-
     let body = div()
         .id("vault-editor-scroll")
         .max_h(px(520.))
@@ -2329,7 +2199,6 @@ pub(super) fn dialog(
                 ))
                 .child(ui::Field::new(&editor.domains).mono().small()),
         )
-        .children(approval_row)
         .children(editor.error.clone().map(|err| {
             div()
                 .text_size(theme::ui_text(TEXT_XS))

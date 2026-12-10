@@ -57,7 +57,6 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
                 source: VaultSource::Sikemux,
                 delivery_mode: None,
                 domains: vec!["billing.acme-cloud.com".into()],
-                require_approval: false,
                 fields: vec![
                     VaultFieldInput {
                         key: "full_name".into(),
@@ -94,7 +93,6 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
                 source: VaultSource::Sikemux,
                 delivery_mode: Some(VaultDeliveryMode::BlindFill),
                 domains: vec!["portal.cloud.example".into()],
-                require_approval: false,
                 fields: vec![
                     VaultFieldInput {
                         key: "username".into(),
@@ -142,7 +140,6 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
                 source: VaultSource::Sikemux,
                 delivery_mode: None,
                 domains: vec![],
-                require_approval: false,
                 fields: vec![
                     VaultFieldInput {
                         key: "cardholder".into(),
@@ -191,7 +188,6 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
             "person",
         )
         .expect("upsert payment");
-    assert!(payment.require_approval, "payments always require approval");
 
     // 4. Documents
     let pdf_bytes = b"%PDF-1.7\nSECRET-PASSPORT-NUMBER-X94820144\n%%EOF";
@@ -205,7 +201,6 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
                 source: VaultSource::Sikemux,
                 delivery_mode: None,
                 domains: vec!["kyc.example.com".into()],
-                require_approval: true,
                 fields: vec![],
                 document: Some(VaultDocumentInput {
                     filename: "passport-verification.pdf".into(),
@@ -365,7 +360,6 @@ async fn vault_list_and_vault_request_never_leak_plaintext() {
             source: VaultSource::Sikemux,
             delivery_mode: None,
             domains: vec!["dashboard.stripe.com".into()],
-            require_approval: false,
             fields: vec![VaultFieldInput {
                 key: "api_key".into(),
                 label: "Secret Key".into(),
@@ -390,7 +384,6 @@ async fn vault_list_and_vault_request_never_leak_plaintext() {
             source: VaultSource::Sikemux,
             delivery_mode: None,
             domains: vec![],
-            require_approval: true,
             fields: vec![
                 VaultFieldInput {
                     key: "card_number".into(),
@@ -491,7 +484,6 @@ async fn vault_list_and_vault_request_never_leak_plaintext() {
             scope: Some(VaultScope::Personal),
             source: VaultSource::Sikemux,
             domains: vec!["github.com".into()],
-            require_approval: false,
             fields: vec![
                 VaultFieldInput {
                     key: "username".into(),
@@ -511,7 +503,6 @@ async fn vault_list_and_vault_request_never_leak_plaintext() {
                 },
             ],
             document: None,
-            approve_domain: true,
             ephemeral: false,
         },
     )
@@ -607,7 +598,7 @@ async fn vault_list_and_vault_request_never_leak_plaintext() {
 }
 
 #[tokio::test]
-async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
+async fn only_payment_blind_fills_wait_for_approval() {
     let dir = tempfile::tempdir().expect("tempdir");
     let core = test_core(Some(dir.path()));
 
@@ -622,7 +613,6 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
             source: VaultSource::Sikemux,
             delivery_mode: None,
             domains: vec!["portal.cloud.example".into()],
-            require_approval: false,
             fields: vec![
                 VaultFieldInput {
                     key: "password".into(),
@@ -647,52 +637,19 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
     )
     .expect("upsert secret");
 
-    // First-time fill on portal.cloud.example MUST trigger approval!
-    let core_fill = Arc::clone(&core);
-    let secret_ref = format!("vault:{}.password", secret.id);
-    let fill_task = tokio::spawn(async move {
-        resolve_for_browser(
-            &core_fill,
-            VaultResolveBrowserParams {
-                agent_id: "agent-1".into(),
-                reference: secret_ref,
-                domain: "https://portal.cloud.example/login".into(),
-                tool: "browser.type".into(),
-                for_upload: false,
-            },
-        )
-        .await
-    });
-
-    let pending_secret = loop {
-        let open = approvals(
-            &core,
-            VaultApprovalsParams {
-                agent_id: Some("agent-1".into()),
-            },
-        );
-        if let Some(first) = open.into_iter().next() {
-            break first;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    };
-    assert_eq!(pending_secret.domain, "portal.cloud.example");
-    assert!(!pending_secret.requires_biometric);
-
-    answer_approval(
+    let resolved = resolve_for_browser(
         &core,
-        &Peer::App,
-        VaultApprovalAnswerParams {
-            id: pending_secret.id,
-            approved: true,
-            remember_domain: true,
-            ephemeral_values: BTreeMap::new(),
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", secret.id),
+            domain: "https://portal.cloud.example/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
         },
     )
     .await
-    .expect("approve secret");
-
-    let resolved = fill_task.await.expect("join").expect("resolved secret");
+    .expect("first-time secret fill resolves without a prompt");
+    assert!(approvals(&core, VaultApprovalsParams::default()).is_empty());
     match resolved {
         VaultResolvedBrowser::Text {
             value,
@@ -711,19 +668,19 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
         }
     }
 
-    // Second fill on the SAME approved domain resolves immediately without prompting (including live TOTP)!
     let totp_resolved = resolve_for_browser(
         &core,
         VaultResolveBrowserParams {
             agent_id: "agent-1".into(),
             reference: format!("vault:{}.totp", secret.id),
-            domain: "portal.cloud.example".into(),
+            domain: "other.example".into(),
             tool: "browser.type".into(),
             for_upload: false,
         },
     )
     .await
-    .expect("totp fill without second prompt");
+    .expect("totp fill outside the bound sites without a prompt");
+    assert!(approvals(&core, VaultApprovalsParams::default()).is_empty());
     match totp_resolved {
         VaultResolvedBrowser::Text {
             value, sensitive, ..
@@ -748,7 +705,6 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
             source: VaultSource::Sikemux,
             delivery_mode: None,
             domains: vec!["billing.acme-cloud.com".into()],
-            require_approval: false,
             fields: vec![
                 VaultFieldInput {
                     key: "card_number".into(),
@@ -773,7 +729,7 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
     )
     .expect("upsert card");
 
-    // Payment fill #1: approved with remember_domain=true (must NOT cache for payments!) + ephemeral CVC.
+    // Payment fill #1: approved with an ephemeral CVC.
     let core_pay1 = Arc::clone(&core);
     let cvc_ref = format!("vault:{}.cvc", card.id);
     let pay_task1 = tokio::spawn(async move {
@@ -796,7 +752,7 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     };
-    assert!(pending_pay1.requires_biometric);
+    assert_eq!(pending_pay1.category, VaultCategory::Payments);
     let mut ephemeral = BTreeMap::new();
     ephemeral.insert("cvc".into(), "739".into());
     answer_approval(
@@ -805,7 +761,6 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
         VaultApprovalAnswerParams {
             id: pending_pay1.id,
             approved: true,
-            remember_domain: true,
             ephemeral_values: ephemeral,
         },
     )
@@ -820,14 +775,34 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
         }
     }
 
-    // Payment fill #2 on the EXACT same domain MUST STILL require approval (and declining blocks it)!
-    let core_pay2 = Arc::clone(&core);
+    // Payment fill #2 on the SAME (agent, card, domain) reuses the short-lived checkout session lease (1 Touch ID for the form)!
+    let pay2_same = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.card_number", card.id),
+            domain: "billing.acme-cloud.com".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect("same checkout session reuses payment lease");
+    match pay2_same {
+        VaultResolvedBrowser::Text { value, .. } => assert_eq!(value, "4242 4242 4242 4242"),
+        VaultResolvedBrowser::File { .. } | VaultResolvedBrowser::Credentials { .. } => {
+            panic!("expected text")
+        }
+    }
+
+    // A different agent MUST STILL require approval (and declining blocks it)!
+    let core_pay3 = Arc::clone(&core);
     let num_ref = format!("vault:{}.card_number", card.id);
-    let pay_task2 = tokio::spawn(async move {
+    let pay_task3 = tokio::spawn(async move {
         resolve_for_browser(
-            &core_pay2,
+            &core_pay3,
             VaultResolveBrowserParams {
-                agent_id: "agent-1".into(),
+                agent_id: "agent-2".into(),
                 reference: num_ref,
                 domain: "billing.acme-cloud.com".into(),
                 tool: "browser.type".into(),
@@ -836,27 +811,105 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
         )
         .await
     });
-    let pending_pay2 = loop {
+    let pending_pay3 = loop {
         let open = approvals(&core, VaultApprovalsParams::default());
         if let Some(first) = open.into_iter().next() {
             break first;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     };
-    assert!(pending_pay2.requires_biometric);
     answer_approval(
         &core,
         &Peer::App,
         VaultApprovalAnswerParams {
-            id: pending_pay2.id,
+            id: pending_pay3.id,
             approved: false,
-            remember_domain: false,
             ephemeral_values: BTreeMap::new(),
         },
     )
     .await
-    .expect("decline payment 2");
-    assert!(pay_task2.await.expect("join").is_err());
+    .expect("decline payment 3");
+    assert!(pay_task3.await.expect("join").is_err());
+}
+
+#[test]
+fn domain_matching_and_field_sensitivity_avoid_false_misses_and_redactions() {
+    use super::crypto::{candidate_domain_matches, normalize_domain};
+    assert_eq!(
+        normalize_domain("https://www.example.com/login"),
+        "example.com"
+    );
+    assert!(candidate_domain_matches(
+        "app.posthog.com",
+        "eu.posthog.com"
+    ));
+    assert!(candidate_domain_matches("example.com", "www.example.com"));
+    assert!(!candidate_domain_matches("a.vercel.app", "b.vercel.app"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = random_key().expect("key");
+    let mut store = VaultStore::new(Some(dir.path()), Some(key));
+    let secret = store
+        .upsert(
+            VaultUpsertParams {
+                id: None,
+                title: "PostHog".into(),
+                category: VaultCategory::Secrets,
+                scope: VaultScope::Personal,
+                source: VaultSource::Sikemux,
+                delivery_mode: None,
+                domains: vec!["app.posthog.com".into()],
+                fields: vec![
+                    VaultFieldInput {
+                        key: "username".into(),
+                        label: "Username".into(),
+                        kind: VaultFieldKind::Text,
+                        sensitive: false,
+                        value: Some("kishore".into()),
+                        op_ref: None,
+                    },
+                    VaultFieldInput {
+                        key: "email".into(),
+                        label: "Email".into(),
+                        kind: VaultFieldKind::Email,
+                        sensitive: false,
+                        value: Some("k@example.com".into()),
+                        op_ref: None,
+                    },
+                    VaultFieldInput {
+                        key: "password".into(),
+                        label: "Password".into(),
+                        kind: VaultFieldKind::Password,
+                        sensitive: true,
+                        value: Some("supersecret".into()),
+                        op_ref: None,
+                    },
+                ],
+                document: None,
+                subtitle: None,
+            },
+            "person",
+        )
+        .unwrap();
+    let fields: BTreeMap<String, bool> = secret
+        .fields
+        .iter()
+        .map(|f| (f.key.clone(), f.sensitive))
+        .collect();
+    assert_eq!(fields.get("username"), Some(&false));
+    assert_eq!(fields.get("email"), Some(&false));
+    assert_eq!(fields.get("password"), Some(&true));
+
+    let candidates = store
+        .list(&VaultListParams {
+            category: None,
+            scope: None,
+            domain: Some("eu.posthog.com".into()),
+            query: None,
+        })
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, secret.id);
 }
 
 #[test]
@@ -933,7 +986,6 @@ async fn prefilled_document_and_details_vault_request_with_security_guards() {
             source: VaultSource::Sikemux,
             delivery_mode: None,
             domains: vec![],
-            require_approval: true,
             fields: vec![],
             document: Some(VaultDocumentInput {
                 filename: "old.pdf".into(),
@@ -1013,7 +1065,6 @@ async fn prefilled_document_and_details_vault_request_with_security_guards() {
             scope: None,
             source: VaultSource::Sikemux,
             domains: vec![],
-            require_approval: true,
             fields: vec![VaultFieldInput {
                 key: "document_number".into(),
                 label: "ID number".into(),
@@ -1023,7 +1074,6 @@ async fn prefilled_document_and_details_vault_request_with_security_guards() {
                 op_ref: None,
             }],
             document: None,
-            approve_domain: false,
             ephemeral: false,
         },
     )
@@ -1407,7 +1457,7 @@ async fn non_blocking_vault_request_surfaces_in_lead_and_chief_chats() {
 }
 
 #[tokio::test]
-async fn whole_entry_secrets_credentials_enforce_domain_gate_and_include_basic_redaction() {
+async fn whole_entry_secrets_credentials_fill_without_approval_and_include_basic_redaction() {
     let core = test_core(None);
     let secret = upsert(
         &core,
@@ -1419,7 +1469,6 @@ async fn whole_entry_secrets_credentials_enforce_domain_gate_and_include_basic_r
             source: VaultSource::Sikemux,
             delivery_mode: None,
             domains: vec!["127.0.0.1".into()],
-            require_approval: false,
             fields: vec![
                 VaultFieldInput {
                     key: "username".into(),
@@ -1444,47 +1493,18 @@ async fn whole_entry_secrets_credentials_enforce_domain_gate_and_include_basic_r
     )
     .expect("upsert secret");
 
-    // 1. First-time fill on 127.0.0.1 triggers ONE approval gate for the whole entry.
-    let core_fill = Arc::clone(&core);
-    let entry_ref = format!("vault:{}", secret.id);
-    let fill_task = tokio::spawn(async move {
-        resolve_for_browser(
-            &core_fill,
-            VaultResolveBrowserParams {
-                agent_id: "agent-1".into(),
-                reference: entry_ref,
-                domain: "127.0.0.1".into(),
-                tool: "browser.dialog".into(),
-                for_upload: false,
-            },
-        )
-        .await
-    });
-
-    let pending = loop {
-        let open = approvals(&core, VaultApprovalsParams::default());
-        if let Some(first) = open.into_iter().next() {
-            break first;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    };
-    assert_eq!(pending.domain, "127.0.0.1");
-    assert_eq!(pending.field_keys, vec!["username", "password"]);
-
-    answer_approval(
+    let resolved = resolve_for_browser(
         &core,
-        &Peer::App,
-        VaultApprovalAnswerParams {
-            id: pending.id,
-            approved: true,
-            remember_domain: true,
-            ephemeral_values: BTreeMap::new(),
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", secret.id),
+            domain: "127.0.0.1".into(),
+            tool: "browser.dialog".into(),
+            for_upload: false,
         },
     )
     .await
-    .expect("approve whole-entry credentials");
-
-    let resolved = fill_task.await.expect("join").expect("resolved creds");
+    .expect("resolved creds");
     let expected_basic = BASE64_STANDARD.encode("operator:novnc-s3cr3t!");
     match resolved {
         VaultResolvedBrowser::Credentials {
@@ -1504,59 +1524,23 @@ async fn whole_entry_secrets_credentials_enforce_domain_gate_and_include_basic_r
         other => panic!("expected Credentials payload, got {other:?}"),
     }
 
-    // 2. Subsequent resolve on approved domain 127.0.0.1 succeeds without re-prompting.
-    let cached = resolve_for_browser(
+    let elsewhere = resolve_for_browser(
         &core,
         VaultResolveBrowserParams {
             agent_id: "agent-1".into(),
             reference: format!("vault:{}", secret.id),
-            domain: "127.0.0.1".into(),
+            domain: "other.example".into(),
             tool: "browser.dialog".into(),
             for_upload: false,
         },
     )
     .await
-    .expect("second resolve on approved domain");
-    assert!(matches!(cached, VaultResolvedBrowser::Credentials { .. }));
-
-    // 3. Different unapproved domain MUST trigger approval gate and declining blocks it.
-    let core_other = Arc::clone(&core);
-    let entry_ref2 = format!("vault:{}", secret.id);
-    let other_task = tokio::spawn(async move {
-        resolve_for_browser(
-            &core_other,
-            VaultResolveBrowserParams {
-                agent_id: "agent-1".into(),
-                reference: entry_ref2,
-                domain: "evil.example".into(),
-                tool: "browser.dialog".into(),
-                for_upload: false,
-            },
-        )
-        .await
-    });
-    let pending_other = loop {
-        let open = approvals(&core, VaultApprovalsParams::default());
-        if let Some(first) = open.into_iter().next() {
-            break first;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    };
-    assert_eq!(pending_other.domain, "evil.example");
-    assert!(pending_other.reason.contains("127.0.0.1"));
-    answer_approval(
-        &core,
-        &Peer::App,
-        VaultApprovalAnswerParams {
-            id: pending_other.id,
-            approved: false,
-            remember_domain: false,
-            ephemeral_values: BTreeMap::new(),
-        },
-    )
-    .await
-    .expect("decline unapproved domain");
-    assert!(other_task.await.expect("join").is_err());
+    .expect("credentials fill outside the bound sites without a prompt");
+    assert!(matches!(
+        elsewhere,
+        VaultResolvedBrowser::Credentials { .. }
+    ));
+    assert!(approvals(&core, VaultApprovalsParams::default()).is_empty());
 }
 
 #[tokio::test]
@@ -1575,7 +1559,6 @@ async fn document_entry_text_fields_blind_fill_and_bare_ref_uploads() {
             source: VaultSource::Sikemux,
             delivery_mode: None,
             domains: vec![],
-            require_approval: false,
             fields: vec![
                 VaultFieldInput {
                     key: "given_name".into(),
@@ -1636,60 +1619,20 @@ async fn document_entry_text_fields_blind_fill_and_bare_ref_uploads() {
         "browser.type"
     );
 
-    // 2. First-time blind-fill of a document text field gates on domain approval and never leaks plaintext.
-    let core_fill = Arc::clone(&core);
-    let given_ref = format!("vault:{}.given_name", passport.id);
-    let fill_task = tokio::spawn(async move {
-        resolve_for_browser(
-            &core_fill,
-            VaultResolveBrowserParams {
-                agent_id: "agent-ixigo".into(),
-                reference: given_ref,
-                domain: "https://www.ixigo.com/flights".into(),
-                tool: "browser.type".into(),
-                for_upload: false,
-            },
-        )
-        .await
-    });
-
-    let pending = loop {
-        let open = approvals(
-            &core,
-            VaultApprovalsParams {
-                agent_id: Some("agent-ixigo".into()),
-            },
-        );
-        if let Some(first) = open.into_iter().next() {
-            break first;
-        }
-        if fill_task.is_finished() {
-            panic!("fill_task exited before approval: {:?}", fill_task.await);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    };
-    assert_eq!(pending.domain, "www.ixigo.com");
-    assert_eq!(pending.field_keys, vec!["given_name".to_owned()]);
-    assert!(
-        pending.reason.contains("filling fields from document"),
-        "unexpected reason: {}",
-        pending.reason
-    );
-
-    answer_approval(
+    // 2. A document text field blind-fills without a prompt and never leaks plaintext.
+    match resolve_for_browser(
         &core,
-        &Peer::App,
-        VaultApprovalAnswerParams {
-            id: pending.id,
-            approved: true,
-            remember_domain: true,
-            ephemeral_values: BTreeMap::new(),
+        VaultResolveBrowserParams {
+            agent_id: "agent-ixigo".into(),
+            reference: format!("vault:{}.given_name", passport.id),
+            domain: "https://www.ixigo.com/flights".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
         },
     )
     .await
-    .expect("approve ixigo");
-
-    match fill_task.await.expect("join").expect("resolved given_name") {
+    .expect("resolved given_name")
+    {
         VaultResolvedBrowser::Text {
             value,
             masked_label,
@@ -1707,7 +1650,7 @@ async fn document_entry_text_fields_blind_fill_and_bare_ref_uploads() {
         other => panic!("expected Text payload for document field, got {other:?}"),
     }
 
-    // 3. Subsequent text field fill on the approved domain resolves immediately without re-prompting.
+    // 3. Another text field on the same site resolves the same way.
     match resolve_for_browser(
         &core,
         VaultResolveBrowserParams {
@@ -1719,7 +1662,7 @@ async fn document_entry_text_fields_blind_fill_and_bare_ref_uploads() {
         },
     )
     .await
-    .expect("resolve document_number on approved domain")
+    .expect("resolve document_number")
     {
         VaultResolvedBrowser::Text {
             value,
@@ -1853,4 +1796,291 @@ fn sweep_stale_staging_removes_expired_dirs_and_keeps_fresh_ones() {
     super::store::sweep_stale_staging(&staging, std::time::Duration::ZERO);
     assert!(!stale_dir.exists());
     assert!(!fresh_dir.exists());
+}
+
+#[tokio::test]
+async fn timed_out_vault_approval_and_requests_queue_wakeup_instead_of_dropping() {
+    use crate::server::names::Starting;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use sikemux_calls::messages::{MessageKind, MessageOutcome};
+    use sikemux_calls::vault::VaultPendingApproval;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("project");
+    let folder = project.path.to_string_lossy().into_owned();
+    let draft = json!({
+        "id": "agent-pan",
+        "provider": "antigravity",
+        "project": project.id,
+        "cwd": dir.path(),
+        "title": "Play IDV",
+        "permissionMode": "auto",
+    })
+    .as_object()
+    .cloned()
+    .expect("draft");
+    core.workspaces().put_agent_draft(draft).expect("agent");
+    core.names().give(
+        Starting {
+            agent_id: "agent-pan",
+            project: folder.clone(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        HashSet::from(["agent-pan".to_owned()]),
+    );
+
+    let entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Play Console Card".into(),
+            category: VaultCategory::Payments,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "card_number".into(),
+                label: "Card number".into(),
+                kind: VaultFieldKind::CardNumber,
+                sensitive: true,
+                value: Some("4242 4242 4242 4242".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert card");
+
+    // Simulate an approval whose 50s inline wait already timed out (`waiter: None`).
+    let approval_id = "vap_timed_out_pan_test".to_owned();
+    {
+        let mut flows = core.agent_vault().flows.locked();
+        flows.approvals.insert(
+            approval_id.clone(),
+            super::flow::OpenApproval {
+                view: VaultPendingApproval {
+                    id: approval_id.clone(),
+                    agent_id: "agent-pan".into(),
+                    agent_name: "@Agent".into(),
+                    entry_id: entry.id.clone(),
+                    entry_title: entry.title.clone(),
+                    category: VaultCategory::Payments,
+                    field_keys: vec!["card_number".into()],
+                    domain: "play.google.com".into(),
+                    masked_summary: entry.subtitle.clone(),
+                    reason: "Always requires approval".into(),
+                    created_at: 1_000,
+                    shown_in: Vec::new(),
+                },
+                waiter: None,
+            },
+        );
+    }
+
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: approval_id,
+            approved: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("answer_approval");
+
+    assert!(
+        core.harness().mailbox.has_waiting("agent-pan"),
+        "approval wakeup must queue for delivery instead of being dropped"
+    );
+    let logged = crate::server::messages::logged(&core, &folder, Some(20));
+    let approval_msg = logged
+        .iter()
+        .find(|entry| entry.to == "agent-pan" && entry.from.as_deref() == Some("sikemux"))
+        .expect("approval wakeup logged");
+    assert_eq!(approval_msg.kind, Some(MessageKind::Message));
+    assert_eq!(approval_msg.outcome, MessageOutcome::Waiting);
+
+    // The payment lease lets the immediate retry succeed without a second approval.
+    let resolved = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-pan".into(),
+            reference: format!("vault:{}.card_number", entry.id),
+            domain: "play.google.com".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect("payment lease reused on retry");
+    assert!(matches!(resolved, VaultResolvedBrowser::Text { .. }));
+
+    // A non-blocking Vault request cancelled by the person must also queue instead of dropping.
+    let req = tool_request(
+        &core,
+        &HarnessRequest {
+            id: "vreq-cancel".into(),
+            method: "vault.request".into(),
+            params: json!({
+                "category": "documents",
+                "title": "Extra Doc",
+                "waitMs": 0
+            }),
+            project: folder.clone(),
+            agent_id: Some("agent-pan".into()),
+        },
+    )
+    .await
+    .expect("tool_request");
+    let request_id = req["requestId"].as_str().expect("requestId").to_owned();
+    cancel_request(
+        &core,
+        VaultRequestCancelParams {
+            request_id,
+            reason: Some("not needed".into()),
+        },
+    )
+    .await
+    .expect("cancel_request");
+
+    let logged = crate::server::messages::logged(&core, &folder, Some(20));
+    let sikemux_msgs: Vec<_> = logged
+        .iter()
+        .filter(|entry| entry.to == "agent-pan" && entry.from.as_deref() == Some("sikemux"))
+        .collect();
+    assert_eq!(sikemux_msgs.len(), 2);
+    assert!(sikemux_msgs
+        .iter()
+        .all(|entry| entry.kind == Some(MessageKind::Message)
+            && entry.outcome == MessageOutcome::Waiting));
+}
+
+#[tokio::test]
+async fn retrying_fill_reuses_open_timed_out_approval_without_duplicates() {
+    use sikemux_calls::vault::VaultPendingApproval;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Play Console Card".into(),
+            category: VaultCategory::Payments,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "card_number".into(),
+                label: "Card number".into(),
+                kind: VaultFieldKind::CardNumber,
+                sensitive: true,
+                value: Some("4242 4242 4242 4242".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert card");
+
+    let original_id = "vap_existing_pending_pan".to_owned();
+    {
+        let mut flows = core.agent_vault().flows.locked();
+        flows.approvals.insert(
+            original_id.clone(),
+            super::flow::OpenApproval {
+                view: VaultPendingApproval {
+                    id: original_id.clone(),
+                    agent_id: "agent-pan".into(),
+                    agent_name: "@Agent".into(),
+                    entry_id: entry.id.clone(),
+                    entry_title: entry.title.clone(),
+                    category: VaultCategory::Payments,
+                    field_keys: vec!["card_number".into()],
+                    domain: "play.google.com".into(),
+                    masked_summary: entry.subtitle.clone(),
+                    reason: "Always requires approval".into(),
+                    created_at: 1_000,
+                    shown_in: Vec::new(),
+                },
+                waiter: None,
+            },
+        );
+    }
+
+    let retry_core = Arc::clone(&core);
+    let entry_id = entry.id.clone();
+    let retry_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &retry_core,
+            VaultResolveBrowserParams {
+                agent_id: "agent-pan".into(),
+                reference: format!("vault:{entry_id}.card_number"),
+                domain: "play.google.com".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+
+    // Wait until the retry re-attaches its waiter to the existing pending approval.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let attached = {
+            let flows = core.agent_vault().flows.locked();
+            flows.approvals.len() == 1
+                && flows
+                    .approvals
+                    .get(&original_id)
+                    .is_some_and(|open| open.waiter.is_some())
+        };
+        if attached {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retry did not re-attach to existing approval"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let open = approvals(
+        &core,
+        VaultApprovalsParams {
+            agent_id: Some("agent-pan".into()),
+        },
+    );
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, original_id);
+
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: original_id,
+            approved: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("answer_approval");
+
+    let resolved = retry_task
+        .await
+        .expect("join retry task")
+        .expect("retry resolved inline");
+    assert!(matches!(resolved, VaultResolvedBrowser::Text { .. }));
 }

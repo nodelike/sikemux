@@ -314,9 +314,11 @@ pub(crate) fn moving_to(core: &Core, folder: &str, params: &Value) -> Option<Sto
     let to = store_asked(params)?;
     let id = id_now(core, params);
     let state = core.memory().state.locked();
-    let in_org = (state.org_key(folder))
-        .and_then(|key| state.held.get(&key))
-        .is_some_and(|held| id.is_some_and(|id| held.holds(id)));
+    let in_org = state
+        .org_keys(folder)
+        .iter()
+        .filter_map(|key| state.held.get(key))
+        .any(|held| id.is_some_and(|id| held.holds(id)));
     let taking_back = to == Store::Project
         && (state.own(folder)).is_some_and(|held| id.is_some_and(|id| held.holds(id)));
     (to != Store::Org && !in_org && !taking_back).then_some(to)

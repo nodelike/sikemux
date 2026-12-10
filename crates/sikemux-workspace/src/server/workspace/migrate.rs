@@ -144,6 +144,9 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 name: text(space, "name").unwrap_or_default(),
                 icon: text(space, "icon").unwrap_or_default(),
                 browser_profile: text(space, "browserProfile"),
+                org_id: text(space, "orgId"),
+                chief: None,
+                overlap_spaces: Vec::new(),
             })
         })
         .collect();
@@ -179,6 +182,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 space: space_of(&cwd),
                 space_parent: None,
                 space_followed: false,
+                space_unassigned: false,
                 code_hosts: code_hosts_of(&cwd),
                 path: cwd.into(),
                 pinned: session["pinned"].as_bool().unwrap_or(false),
@@ -199,6 +203,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 cloning: None,
                 shared: None,
                 browser_profile: None,
+                space_home: false,
             })
         })
         .filter(|project| project.path.is_absolute())

@@ -20,6 +20,13 @@ pub fn live_activity(core: &Core, peer: &Peer, params: ActivityParams) -> CoreRe
     let id = peer
         .device_id()
         .ok_or("only a phone shows a Live Activity")?;
+    if let Some(enabled) = params.enabled {
+        if core.remote().set_activity_enabled(&id, enabled)? {
+            core.notify().state.locked().activities.remove(&id);
+            core.notify().inbox_moved();
+        }
+        return Ok(());
+    }
     core.remote().set_activity(&id, params.token)?;
     core.notify().state.locked().activities.remove(&id);
     core.notify().inbox_moved();
@@ -30,7 +37,7 @@ pub fn live_activity(core: &Core, peer: &Peer, params: ActivityParams) -> CoreRe
 #[derive(Clone)]
 pub struct Sent {
     glance: ActivityGlance,
-    token: String,
+    token: Option<String>,
     at: u64,
 }
 
@@ -52,7 +59,7 @@ pub fn tell(core: &Core, now: u64) {
     }
     let glance = (core.remote_above().activity_glance)(core);
     let outbox = core.remote().outbox();
-    for (target, token) in targets {
+    for crate::server::remote::push::ActivityTarget { target, token } in targets {
         let last = core
             .notify()
             .state
@@ -81,7 +88,7 @@ pub fn tell(core: &Core, now: u64) {
             to: target.device_id.clone(),
             kind,
             collapse_id: target.key.collapse_id(CARD),
-            activity_token: Some(token.clone()),
+            activity_token: token.clone(),
             blob,
             expires_at: now + LIFE_MS,
         });
@@ -89,7 +96,9 @@ pub fn tell(core: &Core, now: u64) {
         if kind == PushKind::ActivityEnd {
             state.activities.remove(&target.device_id);
             drop(state);
-            core.remote().activity_gone(&target.device_id, &token);
+            if let Some(token) = token {
+                core.remote().activity_gone(&target.device_id, &token);
+            }
         } else {
             let sent = Sent {
                 glance: glance.clone(),

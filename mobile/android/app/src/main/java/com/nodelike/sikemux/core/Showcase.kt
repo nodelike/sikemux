@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -153,6 +154,7 @@ class ShowcaseConnection(
             val toolCallId = params?.get("toolCallId")?.jsonPrimitive?.contentOrNull.orEmpty()
             return world.toolDetails[agentId]?.get(toolCallId) ?: "{}"
         }
+        if (method == PhoneCall.BrowserStreamNext.method) delay(1_000L)
         return world.calls[method] ?: throw unknown(method)
     }
 

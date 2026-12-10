@@ -67,9 +67,28 @@ pub fn cut_for(
     ))
 }
 
+/// Like [`cut_for`], falling back to a versioned folder snapshot when `checkout` is not a Git
+/// repository so non-Git projects can still use isolated `checkout: "own"` workspaces.
+pub fn cut_or_snapshot(
+    checkout: &Path,
+    cwd: &Path,
+    branch: &str,
+) -> Result<(AgentWorktree, PathBuf), String> {
+    match cut_for(checkout, cwd, branch) {
+        Ok(cut) => Ok(cut),
+        Err(error) if error.ends_with(NOT_IN_GIT) => {
+            super::snapshot::cut_snapshot(checkout, cwd, branch)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Starts filling `tree` with the build output and packages cloned from its repository. Done once
 /// the agent owns the tree: a cut that is removed again would otherwise race the cloning.
 pub fn warm_up(tree: &AgentWorktree) {
+    if super::snapshot::is_snapshot(&tree.path) {
+        return;
+    }
     warm::seed_in_background(&tree.repo, &tree.path);
 }
 
@@ -142,7 +161,9 @@ pub async fn restore(core: &Arc<Core>, agent_id: &str) -> CoreResult<()> {
     let agent = core.workspaces().agent_or_gone(agent_id)?;
     if agent.cwd.is_dir() {
         if let Some(tree) = agent.worktree {
-            warm::seed_in_background(&tree.repo, &tree.path);
+            if !super::snapshot::is_snapshot(&tree.path) {
+                warm::seed_in_background(&tree.repo, &tree.path);
+            }
         }
         return Ok(());
     }
@@ -244,6 +265,9 @@ pub(super) fn branch_for_folder(repo: &Path, folder: &str) -> Option<String> {
 }
 
 fn read_back(cwd: &Path) -> Option<AgentWorktree> {
+    if let Some(snap) = super::snapshot::read_back(cwd) {
+        return Some(snap);
+    }
     linked_at(cwd).filter(|tree| tree.path.starts_with(worktrees_folder(&tree.repo)))
 }
 

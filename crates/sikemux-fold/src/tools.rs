@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use sikemux_view::chat::{
     DiffLine, DiffSummary, McpAppRef, OutputImage, OutputPage, OutputSummary, PageRef, PartTree,
-    ToolCall, ToolDetail, ToolDiff, ToolOutput,
+    TeammateAskDetail, TeammateAskStatus, ToolCall, ToolDetail, ToolDiff, ToolOutput,
 };
 
 use super::tool_rows::FAMILIES;
@@ -732,6 +732,7 @@ impl WithRow for ToolCall {
 pub(super) struct Settled {
     pub diff: Option<ToolDiff>,
     pub output: Option<ToolOutput>,
+    pub teammate_ask: Option<TeammateAskDetail>,
     pub page: Option<PageRef>,
     pub app: Option<McpAppRef>,
     pub sent: Option<PartTree>,
@@ -748,6 +749,7 @@ pub(super) fn settle(raw: &Map<String, Value>) -> Settled {
         raw.get("rawOutput"),
     );
     let output = tool_output(title, kind, raw_output, content);
+    let teammate_ask = tool_teammate_ask(title, raw_input, raw_output, content);
     let page = tool_page(title, status, raw_output, content);
     Settled {
         diff: tool_diff(content, raw_input),
@@ -756,12 +758,90 @@ pub(super) fn settle(raw: &Map<String, Value>) -> Settled {
             .then(|| tool_failure(status, raw_output))
             .flatten(),
         output: page.is_none().then_some(output).flatten(),
+        teammate_ask,
         page,
         app: tool_app(raw),
         sent: (!matches!(status, Some("failed")))
             .then(|| sent(title, raw_input))
             .flatten(),
     }
+}
+
+fn tool_teammate_ask(
+    title: &str,
+    raw_input: Option<&Value>,
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+) -> Option<TeammateAskDetail> {
+    let args = super::row::arguments(raw_input);
+    if sikemux_tool_of(title, raw_input, &args) != "agent_read" {
+        return None;
+    }
+    let answer_json = printed(raw_output, content)?;
+    let meta = answer_json.get("teammateAsk")?;
+    let person: sikemux_view::teammates::Teammate =
+        serde_json::from_value(meta.get("person")?.clone()).ok()?;
+    let agent = meta
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@').to_owned())
+        .filter(|s| !s.is_empty());
+    let agent_cli = meta
+        .get("agentCli")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let target = meta
+        .get("target")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status = meta
+        .get("status")
+        .and_then(|v| serde_json::from_value::<TeammateAskStatus>(v.clone()).ok())
+        .unwrap_or(TeammateAskStatus::Answered);
+    let paths: Vec<String> = meta
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let answer = answer_json
+        .get("answer")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let note = answer_json
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(TeammateAskDetail {
+        person,
+        agent,
+        agent_cli,
+        target,
+        question,
+        answer,
+        note,
+        status,
+        paths,
+    })
 }
 
 fn sent(title: &str, input: Option<&Value>) -> Option<PartTree> {
@@ -801,5 +881,6 @@ pub(super) fn detail(settled: &Settled) -> ToolDetail {
     ToolDetail {
         diff: settled.diff.clone(),
         output: settled.output.clone(),
+        teammate_ask: settled.teammate_ask.clone().map(Box::new),
     }
 }

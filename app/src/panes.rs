@@ -9,12 +9,13 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, px, relative, AnyElement, App, AppContext, Bounds, Context, CursorStyle, Div,
     DragMoveEvent, EmptyView, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    Pixels, Point, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::layout::{Pane, PaneKind, SplitDir, Tab};
 
 use crate::core::Target;
 use crate::drag::DraggedTab;
+use crate::hosts::Place;
 use crate::pane_kind::Separable;
 use crate::text_size::Surface;
 use crate::theme::SPACE_1;
@@ -57,6 +58,8 @@ pub struct Panes {
     pub widening: Option<String>,
     /// Where each view of the tab in front was last drawn, by id.
     drawn: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// How big each split, and each tab in front, was last laid, by id.
+    laid_sizes: Rc<RefCell<HashMap<String, Size<Pixels>>>>,
     /// Views sliding open or shut, by id: a desk, or the agent beside a desk filling its tab.
     slides: RefCell<HashMap<String, DeskSlide>>,
     /// The desks each tab held when last drawn, so a desk new to its tab slides open.
@@ -68,31 +71,23 @@ pub struct Panes {
 /// A desk coming out from the window's edge or going back, as a docked rail does.
 #[derive(Clone, Copy)]
 struct DeskSlide {
-    from: f32,
     open: bool,
-    since: Instant,
-    over: Duration,
+    share: motion::Sprung,
 }
 
-impl DeskSlide {
-    fn target(self) -> f32 {
-        if self.open {
-            1.
-        } else {
-            0.
-        }
-    }
+/// How near open or shut a desk comes before it rests.
+const SLIDE_RESTS_WITHIN: f32 = 0.001;
 
+impl DeskSlide {
     fn done(self, now: Instant) -> bool {
-        now - self.since >= self.over
+        self.share.settled(now, SLIDE_RESTS_WITHIN)
     }
 
     fn at(self, now: Instant) -> f32 {
-        if self.done(now) {
-            return self.target();
+        match self.done(now) {
+            true => self.share.target,
+            false => self.share.at(now).0.clamp(0., 1.),
         }
-        let t = (now - self.since).as_secs_f32() / self.over.as_secs_f32();
-        self.from + (self.target() - self.from) * motion::RAIL_DRAWER.at(t)
     }
 }
 
@@ -163,28 +158,19 @@ struct Divider {
 impl Panes {
     /// Slides `view` open or shut from wherever it shows now, answering how long that takes.
     pub(crate) fn slide_view(&self, view: &str, open: bool) -> Duration {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let mut slides = self.slides.borrow_mut();
-        let from = match slides.get(view) {
-            Some(slide) => slide.at(now),
-            None if open => 0.,
-            None => 1.,
+        let mut share = match slides.get(view) {
+            Some(slide) => slide.share,
+            None => motion::Sprung::rest(if open { 0. } else { 1. }),
         };
-        let ease = motion::RAIL_DRAWER;
-        let over = ease
-            .duration
-            .mul_f32((f32::from(open) - from).abs())
-            .max(motion::RAIL_DRAWER_SHORTEST);
-        slides.insert(
-            view.to_owned(),
-            DeskSlide {
-                from,
-                open,
-                since: now,
-                over,
-            },
+        share.aim(
+            f32::from(u8::from(open)),
+            motion::RAIL_DRAWER.toward(open),
+            now,
         );
-        over
+        slides.insert(view.to_owned(), DeskSlide { open, share });
+        share.settles_in(SLIDE_RESTS_WITHIN)
     }
 
     pub(crate) fn shutting(&self, view: &str) -> bool {
@@ -196,7 +182,7 @@ impl Panes {
 
     /// How far out the view `id` is drawn: below 1 only for a desk sliding open or shut.
     fn shown(&self, id: &str, window: &Window) -> f32 {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let mut slides = self.slides.borrow_mut();
         let Some(slide) = slides.get(id).copied() else {
             return 1.;
@@ -227,7 +213,7 @@ impl Panes {
                 self.slide_view(desk, true);
             }
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         let held: Vec<&str> = views(&tab.pane).map(|view| view.id.as_str()).collect();
         self.slides
             .borrow_mut()
@@ -256,20 +242,58 @@ impl Panes {
     }
 }
 
+/// A tab being drawn on the stage, with the host and strip it belongs to.
+#[derive(Clone, Copy)]
+pub struct DrawnTab<'a> {
+    pub place: &'a Place,
+    pub strip: &'a Strip,
+    pub tab: &'a Tab,
+    pub in_front: bool,
+    /// How much farther this view will reach before its start and past its end once what
+    /// slides beside it lands, so its text wraps once.
+    pub lands_wider: [f32; 2],
+}
+
 pub fn tab(
     bench: &Workbench,
-    tab: &Tab,
+    drawn: DrawnTab<'_>,
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    bench.panes.drawn.borrow_mut().clear();
-    bench.panes.note_desks(tab, cx.reduce_motion());
+    if drawn.in_front {
+        bench.panes.drawn.borrow_mut().clear();
+        bench.panes.note_desks(drawn.tab, cx.reduce_motion());
+    }
     let zoomed = bench
         .panes
         .zoomed
         .as_deref()
-        .and_then(|id| view_in(&tab.pane, id));
-    pane(bench, &tab.id, zoomed.unwrap_or(&tab.pane), window, cx)
+        .and_then(|id| view_in(&drawn.tab.pane, id));
+    div()
+        .relative()
+        .flex()
+        .size_full()
+        .child(pane(
+            bench,
+            drawn,
+            zoomed.unwrap_or(&drawn.tab.pane),
+            window,
+            cx,
+        ))
+        .child(keep_laid_size(bench, &drawn.tab.id))
+        .into_any_element()
+}
+
+fn keep_laid_size(bench: &Workbench, id: &str) -> impl IntoElement {
+    let (sizes, id) = (Rc::clone(&bench.panes.laid_sizes), id.to_owned());
+    canvas(
+        move |bounds, _, _| {
+            sizes.borrow_mut().insert(id, bounds.size);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
 }
 
 /// A view in a tab's pane tree: its id, its kind and what it shows.
@@ -375,7 +399,7 @@ fn neighbour(
 
 fn pane(
     bench: &Workbench,
-    tab: &str,
+    drawn: DrawnTab<'_>,
     pane: &Pane,
     window: &Window,
     cx: &mut Context<Workbench>,
@@ -383,7 +407,7 @@ fn pane(
     match pane {
         Pane::View { id, kind, target } => {
             let focused = id.clone();
-            let (aiming, dropping) = ((tab.to_owned(), id.clone()), id.clone());
+            let (aiming, dropping) = ((drawn.tab.id.clone(), id.clone()), id.clone());
             let aimed = bench
                 .panes
                 .aimed
@@ -411,18 +435,20 @@ fn pane(
                     bench.drop_split(&dropping, dropped, cx);
                 }))
                 .child(crate::pane_kind::draw(
-                    *kind, bench, tab, id, target, window, cx,
+                    *kind, bench, drawn, id, target, window, cx,
                 ))
-                .child({
-                    let (drawn, view) = (Rc::clone(&bench.panes.drawn), id.clone());
-                    canvas(
-                        move |bounds, _, _| {
-                            drawn.borrow_mut().insert(view, bounds);
-                        },
-                        |_, _, _, _| {},
+                .when(drawn.in_front, |el| {
+                    let (bounds_map, view) = (Rc::clone(&bench.panes.drawn), id.clone());
+                    el.child(
+                        canvas(
+                            move |bounds, _, _| {
+                                bounds_map.borrow_mut().insert(view, bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
                     )
-                    .absolute()
-                    .size_full()
                 })
                 .children(aimed.map(|side| gpui_kit::deferred(preview(side, cx))))
                 .into_any_element()
@@ -431,13 +457,13 @@ fn pane(
             dir: SplitDir::Stack,
             panes,
             ..
-        } => stack(bench, tab, panes, window, cx),
+        } => stack(bench, drawn, panes, window, cx),
         Pane::Split {
             id,
             dir,
             panes,
             sizes,
-        } => split(bench, tab, id, *dir, panes, sizes, window, cx),
+        } => split(bench, drawn, id, *dir, panes, sizes, window, cx),
     }
 }
 
@@ -445,7 +471,7 @@ fn pane(
 /// else the first. The views behind are not drawn, so a terminal keeps the size it last had.
 fn stack(
     bench: &Workbench,
-    tab: &str,
+    drawn: DrawnTab<'_>,
     panes: &[Pane],
     window: &Window,
     cx: &mut Context<Workbench>,
@@ -502,7 +528,7 @@ fn stack(
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .child(pane(bench, tab, child, window, cx))
+                .child(pane(bench, drawn, child, window, cx))
         }))
         .into_any_element()
 }
@@ -534,7 +560,7 @@ fn preview(side: Side, cx: &App) -> impl IntoElement {
 #[allow(clippy::too_many_arguments)]
 fn split(
     bench: &Workbench,
-    tab: &str,
+    drawn: DrawnTab<'_>,
     id: &str,
     dir: SplitDir,
     panes: &[Pane],
@@ -546,6 +572,8 @@ fn split(
     let sizes = bench.panes.sizes(id, kept).to_vec();
     let mut row = div()
         .id(SharedString::from(id.to_owned()))
+        .relative()
+        .child(keep_laid_size(bench, id))
         .flex()
         .when(!across, |row| row.flex_col())
         .size_full()
@@ -587,40 +615,92 @@ fn split(
         .iter()
         .map(|share| f32::from((*share).max(1)))
         .collect();
+    let mut lands = grows.clone();
     let mut reach = vec![(0., true); panes.len()];
+    let mut lands_reaching = vec![0.; panes.len()];
     for (at, out) in shown
         .iter()
         .copied()
         .enumerate()
         .filter(|(_, out)| *out < 1.)
     {
+        let landing = match panes.get(at) {
+            Some(Pane::View { id, .. }) if bench.panes.shutting(id) => 0.,
+            _ => 1.,
+        };
         let beside = if at > 0 { at - 1 } else { at + 1 };
-        let Some(grow) = grows.get(at).copied() else {
+        let (Some(grow), Some(lands_at)) = (grows.get(at).copied(), lands.get(at).copied()) else {
             continue;
         };
-        if beside < panes.len() {
-            if let Some(grown) = grows.get_mut(beside) {
-                *grown += grow * (1. - out);
-            }
-            if let Some(reached) = reach.get_mut(beside) {
-                *reached = (theme::gap() * (1. - out), beside < at);
-            }
+        if let (Some(grows), Some(lands), Some(reach), Some(reaching)) = (
+            grows.get_mut(beside),
+            lands.get_mut(beside),
+            reach.get_mut(beside),
+            lands_reaching.get_mut(beside),
+        ) {
+            *grows += grow * (1. - out);
+            *lands += lands_at * (1. - landing);
+            *reach = (theme::gap() * (1. - out), beside < at);
+            *reaching = theme::gap() * (1. - landing);
         }
-        if let Some(grow) = grows.get_mut(at) {
+        if let (Some(grow), Some(lands)) = (grows.get_mut(at), lands.get_mut(at)) {
             *grow *= out;
+            *lands *= landing;
         }
     }
-    let laid = (panes.iter().zip(&grows)).zip(reach.iter().zip(&shown));
-    for (at, ((child, &grow), (&(reach, toward_end), &shown))) in laid.enumerate() {
+    let grown: f32 = grows.iter().sum::<f32>().max(f32::EPSILON);
+    let scale = window.scale_factor();
+    let snap = |length: f32| theme::on_pixels(length, scale);
+    // While a desk slides, the views that stay are laid on whole pixels, so the one beside it
+    // can be held at exactly the width it lands at.
+    let room = shown.iter().any(|out| *out < 1.).then(|| {
+        let laid = bench.panes.laid_sizes.borrow();
+        let root = matches!(&drawn.tab.pane, Pane::Split { id: root, .. } if root == id);
+        let size = (laid.get(id))
+            .or_else(|| root.then(|| laid.get(&drawn.tab.id)).flatten())
+            .copied()?;
+        let length = f32::from(if across { size.width } else { size.height });
+        Some(length - theme::gap() * panes.len().saturating_sub(1) as f32)
+    });
+    let room = room.flatten().filter(|_| across);
+    let laid = (panes.iter().zip(grows.iter().zip(&lands)))
+        .zip(reach.iter().zip(shown.iter().zip(&lands_reaching)));
+    for (at, ((child, (&grow, &lands)), (&(reach, toward_end), (&shown, &lands_reaching)))) in
+        laid.enumerate()
+    {
         if at > 0 {
-            row = row.child(divider(tab, id, at - 1, across));
+            row = row.child(divider(&drawn.tab.id, id, at - 1, across));
         }
+        let reach = snap(reach);
         let mut cell = div().flex().min_w_0().min_h_0().flex_basis(px(0.));
         cell.style().flex_grow = Some(grow);
-        let drawn = pane(bench, tab, child, window, cx);
+        let mut lands_wider = drawn.lands_wider;
+        if across {
+            lands_wider = lands_wider.map(|wider| snap(wider * lands / grown));
+        }
+        if let Some(room) = room.filter(|_| shown >= 1.) {
+            let width = snap(room * grow / grown);
+            cell = cell.flex_none().w(px(width));
+            // The view beside a sliding desk is held at the width it lands at, from the edge
+            // away from the desk.
+            let beside_desk = snap(room * lands / grown) - width + lands_reaching - reach;
+            if let Some(wider) = lands_wider.get_mut(usize::from(toward_end)) {
+                *wider += beside_desk;
+            }
+        }
+        let child_drawn = pane(
+            bench,
+            DrawnTab {
+                lands_wider,
+                ..drawn
+            },
+            child,
+            window,
+            cx,
+        );
         // A sliding desk keeps its full width and shows only what its cell has room for, and
         // the view beside it covers the gap the desk will close, so neither lays out again.
-        let drawn = if shown < 1. {
+        let child_drawn = if shown < 1. {
             let full = relative(1. / shown.max(0.001));
             div()
                 .absolute()
@@ -629,7 +709,7 @@ fn split(
                 .when(across, |slid| slid.bottom_0().w(full))
                 .when(!across, |slid| slid.right_0().h(full))
                 .flex()
-                .child(drawn)
+                .child(child_drawn)
                 .into_any_element()
         } else if reach > 0. {
             let reach = px(-reach);
@@ -641,10 +721,10 @@ fn split(
                 .when(!across && toward_end, |over| over.bottom(reach))
                 .when(!across && !toward_end, |over| over.top(reach))
                 .flex()
-                .child(drawn)
+                .child(child_drawn)
                 .into_any_element()
         } else {
-            drawn
+            child_drawn
         };
         let sliding = shown < 1. || reach > 0.;
         row = row.child(
@@ -652,7 +732,7 @@ fn split(
                 .when(!across, |cell| cell.w_full())
                 .when(sliding, |cell| cell.relative())
                 .when(shown < 1., |cell| cell.overflow_hidden())
-                .child(drawn),
+                .child(child_drawn),
         );
     }
     row.into_any_element()

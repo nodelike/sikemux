@@ -14,8 +14,8 @@ use sikemux_calls::vault::{
 use sikemux_process::clock::epoch_ms;
 
 use super::crypto::{
-    domain_matches, mask_value, normalize_domain, open, parse_op_ref, seal, sha256_prefix,
-    valid_entry_id, Key,
+    candidate_domain_matches, mask_value, normalize_domain, open, parse_op_ref, seal,
+    sha256_prefix, valid_entry_id, Key,
 };
 
 const VAULT_DIR: &str = "agent-vault";
@@ -52,10 +52,6 @@ pub(crate) struct StoredEntry {
     pub(crate) delivery_mode: VaultDeliveryMode,
     #[serde(default)]
     pub(crate) domains: Vec<String>,
-    #[serde(default)]
-    pub(crate) approved_domains: Vec<String>,
-    #[serde(default)]
-    pub(crate) require_approval: bool,
     #[serde(default)]
     pub(crate) fields: Vec<StoredField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,7 +309,7 @@ impl VaultStore {
                     || entry
                         .domains
                         .iter()
-                        .any(|pattern| domain_matches(pattern, target))
+                        .any(|pattern| candidate_domain_matches(pattern, target))
             })
             .filter(|entry| {
                 let Some(ref q) = query else {
@@ -352,7 +348,6 @@ impl VaultStore {
     pub(crate) fn upsert_ephemeral(
         &mut self,
         params: VaultUpsertParams,
-        approved_domain: Option<&str>,
         ttl_ms: u64,
     ) -> Result<VaultEntrySummary, String> {
         self.ensure_loaded()?;
@@ -379,11 +374,6 @@ impl VaultStore {
             return Err("a Documents vault entry requires a document attachment".to_owned());
         }
         let domains = normalize_domains(params.domains);
-        let approved_domains = approved_domain
-            .map(normalize_domain)
-            .filter(|d| !d.is_empty())
-            .into_iter()
-            .collect();
         let delivery_mode = params.delivery_mode.unwrap_or(match params.category {
             VaultCategory::Documents => VaultDeliveryMode::PrivateTempFile,
             _ => VaultDeliveryMode::BlindFill,
@@ -403,8 +393,6 @@ impl VaultStore {
             source: params.source,
             delivery_mode,
             domains,
-            approved_domains,
-            require_approval: params.category == VaultCategory::Payments,
             fields,
             document,
             subtitle,
@@ -503,14 +491,8 @@ impl VaultStore {
             VaultCategory::Documents => VaultDeliveryMode::PrivateTempFile,
             _ => VaultDeliveryMode::BlindFill,
         });
-        let approved_domains = existing
-            .as_ref()
-            .map(|e| e.approved_domains.clone())
-            .unwrap_or_default();
         let created_at = existing.as_ref().map_or(now, |e| e.created_at);
         let last_used_at = existing.as_ref().and_then(|e| e.last_used_at);
-        let require_approval =
-            params.require_approval || params.category == VaultCategory::Payments;
         let subtitle = params
             .subtitle
             .map(|s| s.trim().to_owned())
@@ -527,8 +509,6 @@ impl VaultStore {
             source: params.source,
             delivery_mode,
             domains,
-            approved_domains,
-            require_approval,
             fields,
             document,
             subtitle,
@@ -581,33 +561,6 @@ impl VaultStore {
             VaultAuditStatus::Deleted,
         );
         Ok(())
-    }
-
-    pub(crate) fn approve_domain(&mut self, id: &str, domain: &str) -> Result<(), String> {
-        self.ensure_loaded()?;
-        let normalized = normalize_domain(domain);
-        if normalized.is_empty() {
-            return Ok(());
-        }
-        let Some(entry) = self.entries.get_mut(id) else {
-            return Ok(());
-        };
-        if entry.category == VaultCategory::Payments {
-            return Ok(());
-        }
-        if !entry.approved_domains.contains(&normalized) {
-            entry.approved_domains.push(normalized.clone());
-        }
-        if !entry.domains.is_empty()
-            && !entry
-                .domains
-                .iter()
-                .any(|pattern| domain_matches(pattern, &normalized))
-        {
-            entry.domains.push(normalized);
-        }
-        entry.updated_at = epoch_ms();
-        self.persist_entries()
     }
 
     pub(crate) fn mark_used(&mut self, id: &str) {
@@ -715,8 +668,6 @@ impl StoredEntry {
             delivery_mode: self.delivery_mode,
             delivery_note: self.delivery_mode.badge().to_owned(),
             domains: self.domains.clone(),
-            approved_domains: self.approved_domains.clone(),
-            require_approval: self.require_approval,
             fields: self
                 .fields
                 .iter()
@@ -763,9 +714,29 @@ fn build_fields(
         if let Some(ref reference) = op_ref {
             parse_op_ref(reference)?;
         }
+        let is_identity_field = matches!(
+            input.kind,
+            VaultFieldKind::Email
+                | VaultFieldKind::Url
+                | VaultFieldKind::Address
+                | VaultFieldKind::Phone
+        ) || matches!(
+            key.to_ascii_lowercase().as_str(),
+            "username"
+                | "user"
+                | "login"
+                | "email"
+                | "cardholder"
+                | "cardholder_name"
+                | "card_brand"
+                | "account_name"
+                | "public_key"
+                | "postal_pin"
+        );
         let sensitive = input.sensitive
             || input.kind.is_inherently_sensitive()
-            || matches!(category, VaultCategory::Secrets | VaultCategory::Payments);
+            || (matches!(category, VaultCategory::Secrets | VaultCategory::Payments)
+                && !is_identity_field);
         let value = match input.value {
             Some(val) if !val.is_empty() => Some(val),
             Some(_) => None,

@@ -25,6 +25,7 @@
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
 //!   slow S                      has Antigravity take S seconds to start from here on
+//!   claude-version V            has the stand-in Claude say it is release V, as an old one
 //!   pick CONFIG VALUE           picks VALUE for the last chat's CONFIG, such as its model
 //!   host NAME                   signs in another host on the same account, a throwaway core
 //!                               of its own holding a copy of the last project
@@ -33,6 +34,8 @@
 //!   saved HOST "TITLE"          saves a Claude chat titled TITLE in the last project, on HOST
 //!                               or `here`
 //!   asleep HOST                 stops HOST answering, as a computer gone to sleep
+//!   project-on HOST NAME REMOTE gives HOST a project NAME of its own, with REMOTE as its origin
+//!   chat-on HOST "TITLE"        starts a chat titled TITLE on HOST, in its last project
 //!   orgrole ROLE "ORG"          has the owner of ORG, an org the person is a member of, give
 //!                               them ROLE there: admin or user
 //!   orgplan active|lapsed "ORG" sets ORG's plan; hosts see it at the next orgrole
@@ -206,6 +209,11 @@ fn main() -> anyhow::Result<()> {
         })
         .transpose()?;
     std::fs::create_dir_all(&args.work)?;
+    if let Some(step) = header("claude-version") {
+        let claude = args.work.join("home/.claude");
+        std::fs::create_dir_all(&claude)?;
+        std::fs::write(claude.join("fake-version"), step.text(0)?)?;
+    }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;
     let asks = steps.iter().any(|step| step.verb == "ask");
@@ -390,6 +398,7 @@ fn main() -> anyhow::Result<()> {
                 flags: Vec::new(),
                 features: None,
                 orgs: Vec::new(),
+                last_fold_id: None,
             }),
         compositor,
         output: (output_width, output_height),

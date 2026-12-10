@@ -5,7 +5,7 @@
 
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -36,8 +36,8 @@ use crate::accounts::vault::VaultEntryReseal;
 use super::super::account::api::{host_request, host_send_any};
 use super::super::{connection::blocking, Core, CoreError, CoreResult};
 use super::floor;
-use super::seal::{self, Key};
-use super::trust::{self, wrap_context, Me, Pins};
+use super::seal::{self, Key, PqPublicKey};
+use super::trust::{self, wrap_context, wrap_context_v3, Me, Pins};
 
 const TICK: Duration = Duration::from_secs(60);
 /// How often a vault this host waits on is read while computers that could let it in are listed,
@@ -461,7 +461,8 @@ async fn round(core: &Arc<Core>) -> CoreResult<()> {
     let Some(orgs) = account_orgs(core) else {
         return Ok(());
     };
-    let me = Me::of(&host);
+    let pq = super::ensure_host_pq_key(core, &host).await;
+    let me = Me::with_pq(&host, pq);
     leave_unlisted(core, &orgs).await;
     for org in &orgs {
         if let Err(error) = sync_org(core, org, &me).await {
@@ -813,7 +814,12 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
     let after = before.changes.filter(|_| held.key.is_some());
     let mut read = fetch(core, &org.id, after).await?;
     if let Fetched::Vault(Some(vault)) = &read {
-        if vault.since.is_some() && replaces(org, vault, held.vetted) {
+        let needs_pq_upgrade = me.pq.is_some()
+            && vault
+                .key
+                .as_deref()
+                .is_some_and(|w| !seal::is_v3_envelope(w));
+        if vault.since.is_some() && replaces(org, vault, held.vetted, needs_pq_upgrade) {
             read = fetch(core, &org.id, None).await?;
         }
     }
@@ -849,6 +855,17 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
         held.pins.introduced(&org.id, me, &vault, secret, now());
         held.pins.refresh(&org.id, &me.key, &vault, now());
     }
+    let mut pq_keys = trust::pq_keys(&vault);
+    let pq_ready = if let Some(pq) = me.pq.as_ref() {
+        let advertised = trust::advertised_pq(&vault, &me.key);
+        let ok = super::publish_pq_key(core, &me.host, pq, advertised).await;
+        if ok {
+            pq_keys.insert(me.key.clone(), pq.public().clone());
+        }
+        ok
+    } else {
+        false
+    };
     let key = match (held.key, &vault.key) {
         (Some(key), _) if held.generation == vault.generation => {
             Some((key, held.vetted, held.proved))
@@ -911,7 +928,12 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
     // A rotation reseals every entry, so an answer at a new generation lists them all.
     let partial = vault.since.is_some() && held.generation == vault.generation;
     let mut ended = held.ended_after(&vault, partial);
-    let wants = replaces(org, &vault, vetted);
+    let needs_pq_upgrade = pq_ready
+        && vault
+            .key
+            .as_deref()
+            .is_some_and(|w| !seal::is_v3_envelope(w));
+    let wants = replaces(org, &vault, vetted, needs_pq_upgrade);
     let replaces = hands_on && wants;
     let mut failed = full.clone().filter(|_| wants);
     if replaces {
@@ -922,7 +944,16 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
             key: &key,
             held: &held,
         };
-        match rotate(core, &change, &sealable, ended.clone(), Vec::new()).await {
+        match rotate(
+            core,
+            &change,
+            &sealable,
+            &pq_keys,
+            ended.clone(),
+            Vec::new(),
+        )
+        .await
+        {
             Ok(next) => {
                 set(
                     core,
@@ -948,7 +979,12 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
             }
         }
     } else if vetted && hands_on {
-        if let Err(error) = add_keys(core, org, me, &vault, &key, &sealable).await {
+        if needs_pq_upgrade {
+            if let Err(error) = upgrade_own_wrap(core, org, me, &vault, &key, &pq_keys).await {
+                eprintln!("sikemux core: an org vault's key wrap was not upgraded: {error}");
+            }
+        }
+        if let Err(error) = add_keys(core, org, me, &vault, &key, &sealable, &pq_keys).await {
             eprintln!("sikemux core: an org vault's key was not handed on: {error}");
         }
     }
@@ -1026,10 +1062,10 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
     Ok(())
 }
 
-/// Whether this host replaces the key: a host that held it left, or it is not known to have gone
-/// only to hosts let in.
-fn replaces(org: &AccountOrg, vault: &Remote, vetted: bool) -> bool {
-    manages(org) && (vault.rotate || (org.active && !vetted))
+/// Whether this host replaces the key: a host that held it left, it is not known to have gone
+/// only to hosts let in, or this host upgraded to hybrid PQ envelopes.
+fn replaces(org: &AccountOrg, vault: &Remote, vetted: bool, needs_pq_upgrade: bool) -> bool {
+    manages(org) && (vault.rotate || (org.active && (!vetted || needs_pq_upgrade)))
 }
 
 fn held(core: &Core, org: &str) -> Held {
@@ -1129,9 +1165,14 @@ async fn store_pins(core: &Core, org: &str, pins: &Pins) -> CoreResult<()> {
 /// Opens the key wrapped for this host, taking it only from itself or a holder it trusts, so no
 /// server can hand over a key of its own making.
 fn open_wrap(wrapped: &str, org: &str, me: &Me, vault: &Remote, pins: &Pins) -> Option<Key> {
-    let context = wrap_context(org, vault.generation, &me.key);
     let trusted = (vault.holders.iter().map(String::as_str)).filter(|host| pins.hold(host));
     let holders = std::iter::once(me.key.as_str()).chain(trusted);
+    if seal::is_v3_envelope(wrapped) {
+        let pq = me.pq.as_ref()?;
+        let context = wrap_context_v3(org, vault.generation, &me.key);
+        return seal::unwrap_from_holder_v3(wrapped, &me.secret, pq, &context, holders);
+    }
+    let context = wrap_context(org, vault.generation, &me.key);
     seal::unwrap_from_holder(wrapped, &me.secret, &context, holders)
 }
 
@@ -1212,12 +1253,59 @@ pub(super) fn seal_entry(
         .ok_or_else(|| CoreError::from("an org vault entry could not be sealed"))
 }
 
-fn wrap_for(key: &Key, from: &Me, host: &str, context: &str) -> Option<OrgWrappedKey> {
+fn wrap_for(
+    key: &Key,
+    from: &Me,
+    org: &str,
+    generation: i64,
+    host: &str,
+    recipient_pq: Option<&PqPublicKey>,
+) -> Option<OrgWrappedKey> {
     let public = seal::host_public(host)?;
+    let wrapped = match recipient_pq {
+        Some(pq) => seal::wrap_from_v3(
+            key,
+            &from.secret,
+            &public,
+            pq,
+            &wrap_context_v3(org, generation, host),
+        )?,
+        None => seal::wrap_from(
+            key,
+            &from.secret,
+            &public,
+            &wrap_context(org, generation, host),
+        )?,
+    };
     Some(OrgWrappedKey {
         host_key: host.to_owned(),
-        wrapped: seal::wrap_from(key, &from.secret, &public, context)?,
+        wrapped,
     })
+}
+
+async fn upgrade_own_wrap(
+    core: &Core,
+    org: &AccountOrg,
+    me: &Me,
+    vault: &Remote,
+    key: &Key,
+    pq_keys: &HashMap<String, PqPublicKey>,
+) -> CoreResult<()> {
+    let Some(my_pq) = pq_keys.get(me.key.as_str()) else {
+        return Ok(());
+    };
+    let Some(wrap) = wrap_for(key, me, &org.id, vault.generation, &me.key, Some(my_pq)) else {
+        return Ok(());
+    };
+    let add = OrgVaultKeysAdd {
+        generation: vault.generation,
+        keys: vec![wrap],
+        vouches: None,
+        approved_only: Some(true),
+    };
+    let path = format!("{}/keys", vault_path(&org.id));
+    host_request(core, Method::PUT, &path, Some(json!(add))).await?;
+    Ok(())
 }
 
 /// The hosts this host may seal the key for besides itself: those it trusts that are listed.
@@ -1256,6 +1344,7 @@ async fn add_keys(
     vault: &Remote,
     key: &Key,
     sealable: &BTreeSet<String>,
+    pq_keys: &HashMap<String, PqPublicKey>,
 ) -> CoreResult<()> {
     let Some(listed) = trust::listed(vault) else {
         return Ok(());
@@ -1265,8 +1354,14 @@ async fn add_keys(
         .filter(|host| sealable.contains(*host))
         .filter(|host| manages(org) || listed.get(host.as_str()) == mine)
         .filter_map(|host| {
-            let context = wrap_context(&org.id, vault.generation, host);
-            wrap_for(key, me, host, &context)
+            wrap_for(
+                key,
+                me,
+                &org.id,
+                vault.generation,
+                host,
+                pq_keys.get(host.as_str()),
+            )
         })
         .collect();
     let path = format!("{}/keys", vault_path(&org.id));
@@ -1301,6 +1396,7 @@ async fn rotate(
     core: &Core,
     change: &Change<'_>,
     sealable: &BTreeSet<String>,
+    pq_keys: &HashMap<String, PqPublicKey>,
     mut ended: BTreeMap<String, i64>,
     let_in: Vec<OrgVaultVouchPut>,
 ) -> CoreResult<Held> {
@@ -1324,7 +1420,7 @@ async fn rotate(
     let mut given = BTreeSet::new();
     let keys = (own.chain(first).chain(holders).chain(sealable))
         .filter(|host| given.insert(*host))
-        .filter_map(|host| wrap_for(&next, me, host, &wrap_context(org, generation, host)))
+        .filter_map(|host| wrap_for(&next, me, org, generation, host, pq_keys.get(host.as_str())))
         .take(WRAPS)
         .collect();
     let mut entries = Vec::new();
@@ -1408,7 +1504,7 @@ async fn rotate(
 }
 
 /// The org and this host.
-fn member_of(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
+async fn member_of(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
     let org = account_orgs(core)
         .unwrap_or_default()
         .into_iter()
@@ -1418,12 +1514,13 @@ fn member_of(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
         .remote()
         .host_key()
         .ok_or_else(|| CoreError::from("this host is not signed in"))?;
-    Ok((org, Me::of(&host)))
+    let pq = super::ensure_host_pq_key(core, &host).await;
+    Ok((org, Me::with_pq(&host, pq)))
 }
 
 /// The same, while the org's plan is paid.
-fn joined(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
-    let (org, me) = member_of(core, org_id)?;
+async fn joined(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
+    let (org, me) = member_of(core, org_id).await?;
     match org.active {
         true => Ok((org, me)),
         false => Err(format!(
@@ -1435,8 +1532,8 @@ fn joined(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
 }
 
 /// The same, when this host's account is an owner or admin there.
-fn managed(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
-    let (org, me) = joined(core, org_id)?;
+async fn managed(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
+    let (org, me) = joined(core, org_id).await?;
     require_manager(&org)?;
     Ok((org, me))
 }
@@ -1451,7 +1548,7 @@ fn require_manager(org: &AccountOrg) -> CoreResult<()> {
 /// Lets in the host that shows `code`: seals the key for it, and vouches for it to every other.
 pub async fn let_in(core: &Arc<Core>, params: OrgLetIn) -> CoreResult<OrgLetInAnswer> {
     let _busy = core.vault().orgs().busy.lock().await;
-    let (org, me) = joined(core, &params.org)?;
+    let (org, me) = joined(core, &params.org).await?;
     let answer = let_in_to(core, &org, &me, &params.code).await?;
     if let Err(error) = settle(core).await {
         eprintln!("sikemux core: an org's vault was not read again: {error}");
@@ -1573,6 +1670,13 @@ async fn send_let_in(
     introduction: OrgVaultVouchPut,
     waits: bool,
 ) -> CoreResult<()> {
+    let mut pq_keys = trust::pq_keys(vault);
+    if let Some(pq) = me.pq.as_ref() {
+        let advertised = trust::advertised_pq(vault, &me.key);
+        if super::publish_pq_key(core, &me.host, pq, advertised).await {
+            pq_keys.insert(me.key.clone(), pq.public().clone());
+        }
+    }
     if !waits && manages(org) {
         let sealable = sealable(vault, &held.pins);
         let change = Change {
@@ -1583,7 +1687,15 @@ async fn send_let_in(
             held,
         };
         let ended = held.ended_after(vault, false);
-        let next = rotate(core, &change, &sealable, ended, vec![introduction]).await?;
+        let next = rotate(
+            core,
+            &change,
+            &sealable,
+            &pq_keys,
+            ended,
+            vec![introduction],
+        )
+        .await?;
         set(
             core,
             &org.id,
@@ -1606,8 +1718,7 @@ async fn send_let_in(
         return Ok(());
     }
     let host = introduction.host_key.as_str();
-    let context = wrap_context(&org.id, vault.generation, host);
-    let wrap = wrap_for(key, me, host, &context)
+    let wrap = wrap_for(key, me, &org.id, vault.generation, host, pq_keys.get(host))
         .ok_or_else(|| CoreError::from("the org's key could not be sealed for that computer"))?;
     let add = OrgVaultKeysAdd {
         generation: vault.generation,
@@ -1623,7 +1734,7 @@ async fn send_let_in(
 /// The org's vault open on this host, made first when it has none, for an owner or admin to
 /// write to.
 async fn writable(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Held)> {
-    let (org, me) = managed(core, org_id)?;
+    let (org, me) = managed(core, org_id).await?;
     sync_org(core, &org, &me).await?;
     if org_status(core, org_id) == OrgVaultStatus::Unmade {
         make_vault(core, org_id, &me).await?;
@@ -1651,9 +1762,13 @@ pub(super) fn open_to_writes(core: &Core, org: &AccountOrg) -> CoreResult<Held> 
 
 /// Makes the org's vault, its first key sealed for this host alone.
 pub(super) async fn make_vault(core: &Core, org: &str, me: &Me) -> CoreResult<()> {
+    let my_pq = match me.pq.as_ref() {
+        Some(pq) if super::publish_pq_key(core, &me.host, pq, None).await => Some(pq.public()),
+        _ => None,
+    };
     let key = seal::random_key().ok_or_else(|| CoreError::from("no randomness for the key"))?;
     let create = OrgVaultCreate {
-        key: wrap_for(&key, me, &me.key, &wrap_context(org, 1, &me.key))
+        key: wrap_for(&key, me, org, 1, &me.key, my_pq)
             .map(|wrap| wrap.wrapped)
             .ok_or_else(|| CoreError::from("the org's key could not be wrapped"))?,
         approved_only: Some(true),
@@ -1754,7 +1869,7 @@ pub async fn add_model_key(core: &Arc<Core>, params: OrgModelKeyAdd) -> CoreResu
 
 pub async fn remove_entry(core: &Arc<Core>, params: OrgEntryParams) -> CoreResult<()> {
     let _busy = core.vault().orgs().busy.lock().await;
-    let (org, _) = member_of(core, &params.org)?;
+    let (org, _) = member_of(core, &params.org).await?;
     require_manager(&org)?;
     let vault = fetch_whole(core, &org).await?;
     let entry = (vault.iter().flat_map(|vault| &vault.entries))
@@ -1774,7 +1889,7 @@ pub async fn remove_entry(core: &Arc<Core>, params: OrgEntryParams) -> CoreResul
 /// can open it: none holds the key, or none that would let this one in is online.
 pub async fn remake(core: &Arc<Core>, params: OrgParams) -> CoreResult<()> {
     let _busy = core.vault().orgs().busy.lock().await;
-    let (org, me) = managed(core, &params.org)?;
+    let (org, me) = managed(core, &params.org).await?;
     sync_org(core, &org, &me).await?;
     let held = core
         .vault()
@@ -1809,18 +1924,17 @@ pub async fn remake(core: &Arc<Core>, params: OrgParams) -> CoreResult<()> {
         )
         .into());
     }
+    let my_pq = match me.pq.as_ref() {
+        Some(pq) if super::publish_pq_key(core, &me.host, pq, None).await => Some(pq.public()),
+        _ => None,
+    };
     let key = seal::random_key().ok_or_else(|| CoreError::from("no randomness for the key"))?;
     let generation = held.held.generation + 1;
     let remake = OrgVaultRemake {
         from: held.held.generation,
-        key: wrap_for(
-            &key,
-            &me,
-            &me.key,
-            &wrap_context(&org.id, generation, &me.key),
-        )
-        .map(|wrap| wrap.wrapped)
-        .ok_or_else(|| CoreError::from("the org's key could not be wrapped"))?,
+        key: wrap_for(&key, &me, &org.id, generation, &me.key, my_pq)
+            .map(|wrap| wrap.wrapped)
+            .ok_or_else(|| CoreError::from("the org's key could not be wrapped"))?,
         approved_only: Some(true),
     };
     let path = format!("{}/remake", vault_path(&org.id));
@@ -1990,6 +2104,12 @@ pub fn holds_key(core: &Core, org: &str) -> Option<bool> {
     }
 }
 
+pub fn held_key(core: &Core, org: &str) -> Option<(i64, Key)> {
+    let state = core.vault().orgs().state.locked();
+    let org = state.orgs.get(org).filter(|org| !org.left)?;
+    Some((org.held.generation, org.held.key?))
+}
+
 /// Makes `org`'s vault when nobody has yet, from an owner's or admin's host.
 pub async fn make(core: &Arc<Core>, org: &str) -> CoreResult<()> {
     if org_status(core, org) != OrgVaultStatus::Unmade {
@@ -2121,7 +2241,8 @@ pub async fn put_project(
         .find(|known| known.id == org)
     {
         if let Some(host) = core.remote().host_key() {
-            sync_org(core, &known, &Me::of(&host)).await?;
+            let pq = super::ensure_host_pq_key(core, &host).await;
+            sync_org(core, &known, &Me::with_pq(&host, pq)).await?;
         }
     }
     Ok(outcome)

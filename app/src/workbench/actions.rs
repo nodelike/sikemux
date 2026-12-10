@@ -211,6 +211,15 @@ commands! {
     GoToTab8 = "tab.goto8" acts |bench, _, _| bench.go_to_tab(Some(8));
     /// The last tab, wherever it is.
     GoToLastTab = "tab.goto9" acts |bench, _, _| bench.go_to_tab(None);
+    GoToSpace1 = "space.goto1" acts |bench, _, cx| bench.go_to_space(0, cx);
+    GoToSpace2 = "space.goto2" acts |bench, _, cx| bench.go_to_space(1, cx);
+    GoToSpace3 = "space.goto3" acts |bench, _, cx| bench.go_to_space(2, cx);
+    GoToSpace4 = "space.goto4" acts |bench, _, cx| bench.go_to_space(3, cx);
+    GoToSpace5 = "space.goto5" acts |bench, _, cx| bench.go_to_space(4, cx);
+    GoToSpace6 = "space.goto6" acts |bench, _, cx| bench.go_to_space(5, cx);
+    GoToSpace7 = "space.goto7" acts |bench, _, cx| bench.go_to_space(6, cx);
+    GoToSpace8 = "space.goto8" acts |bench, _, cx| bench.go_to_space(7, cx);
+    GoToSpace9 = "space.goto9" acts |bench, _, cx| bench.go_to_space(8, cx);
     CloseTab = "pane.close" (ClosesSettings) acts |bench, window, cx| bench.close_front(window, cx);
     /// Hides both rails.
     FocusMode = "view.focusMode" acts |bench, _, cx| bench.toggle_focus_mode(cx);
@@ -282,5 +291,6 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);
     crate::chat::model_picker::install(cx);
+    crate::send_to::install(cx);
     crate::git::pane::install(cx);
 }

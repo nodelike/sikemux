@@ -20,6 +20,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
+import com.nodelike.sikemux.browser.BrowserTakeoverSheet
+import com.nodelike.sikemux.browser.rememberBrowserTabs
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatRole
@@ -32,6 +34,7 @@ import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
+import kotlinx.coroutines.launch
 
 @Immutable
 data class ChatOutboxOverlay(
@@ -111,6 +114,9 @@ fun ChatScreen(
 
     ChatSessionEffects(hub, session, live, hostSnap.isOpen, info, state.rows.running)
 
+    val browserTabs = rememberBrowserTabs(hub, session.core, session.agentId, following = !header.watchOnly)
+    val browserState by browserTabs.state.collectAsState()
+    var browserOpen by remember { mutableStateOf(false) }
     val liveWork = remember(state.rows) { LiveWork.from(state.rows) }
     val showOffline = !hostSnap.isOpen && !hostSnap.quietReconnect
     val isClosed = hostSnap.phase is HostPhase.Offline
@@ -142,6 +148,8 @@ fun ChatScreen(
             face = header.face,
             turn = header.turn,
             faceMotion = header.faceMotion,
+            browserTabCount = browserState.tabs.size.takeUnless { header.watchOnly },
+            onOpenBrowser = { browserOpen = true },
         )
         Hairline(color = palette.border.copy(alpha = 0.7f))
 
@@ -204,6 +212,12 @@ fun ChatScreen(
         onDismissLive = { liveSheetOpen = false },
         onDismissRecent = { recentSheetOpen = false },
     )
+    if (browserOpen) {
+        BrowserTakeoverSheet(hub = hub, core = session.core, agentId = session.agentId, onClose = {
+            browserOpen = false
+            scope.launch { browserTabs.refresh() }
+        })
+    }
 }
 
 @Composable
@@ -215,21 +229,21 @@ private fun ChatSessionEffects(
     info: com.nodelike.sikemux.core.ChatInfo?,
     running: Boolean,
 ) {
-    DisposableEffect(hub, session.core, session.agentId) {
+    DisposableEffect(hub, session) {
         val watch = hub.watch(session.core)
         onDispose {
             watch.close()
             session.keep()
         }
     }
-    DisposableEffect(live, isHostOpen) {
+    DisposableEffect(session, live, isHostOpen, live.connection) {
         val hold = session.hold(live.connection)
         onDispose { hold.close() }
     }
-    LaunchedEffect(info) { session.hostSaw(info) }
+    LaunchedEffect(session, info) { session.hostSaw(info) }
     val active = LocalAnimationsActive.current
-    var wasRunning by remember { mutableStateOf(running) }
-    LaunchedEffect(running) {
+    var wasRunning by remember(session) { mutableStateOf(running) }
+    LaunchedEffect(session, running) {
         if (wasRunning && !running && active) Haptics.streamDone()
         wasRunning = running
     }

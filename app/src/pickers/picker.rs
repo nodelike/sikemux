@@ -360,6 +360,7 @@ impl Workbench {
             path: path.into(),
             name: None,
             id: None,
+            space: self.shown_space(),
         });
         cx.spawn(async move |bench, cx| match added.await {
             Ok(project) => Some(project.id),
@@ -598,6 +599,7 @@ impl Workbench {
         if let Some(project) = key.strip_prefix(PROJECT) {
             let opens_on_chat = self.opens_on_chat(project);
             self.activate_project(project);
+            self.follow_space_of(project, cx);
             if then == ThenPicked::StartChat && !opens_on_chat {
                 self.start_chat_in(project, window, cx);
             }
@@ -619,17 +621,25 @@ impl Workbench {
         } else if let Some(path) = key.strip_prefix(CREATE) {
             self.make_folder(path.to_owned(), then, window, cx);
         } else if let Some(name) = key.strip_prefix(NEW) {
+            let space = (self.place() == crate::hosts::Place::This)
+                .then(|| self.shown_space())
+                .flatten();
             let made = self
                 .target()
                 .request_typed::<call::NewProject>(NewProjectParams {
                     name: name.to_owned(),
+                    space,
                 });
             self.made_project(made, then, window, cx);
         } else if let Some(url) = key.strip_prefix(CLONE) {
+            let space = (self.place() == crate::hosts::Place::This)
+                .then(|| self.shown_space())
+                .flatten();
             let made = self
                 .target()
                 .request_typed::<call::CloneProject>(CloneProjectParams {
                     url: url.to_owned(),
+                    space,
                 });
             self.made_project(made, ThenPicked::Open, window, cx);
         } else if let Some(alias) = key.strip_prefix(HOST) {

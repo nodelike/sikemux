@@ -125,14 +125,25 @@ impl ActivityLog {
     /// One use of something the core does by itself, such as a `why` an agent asked, or a
     /// sentence it dropped.
     pub fn core_used(self: &Arc<Self>, feature: &str) {
-        self.used(feature.to_owned(), "core");
+        self.core_used_count(feature, 1);
+    }
+
+    pub fn core_used_count(self: &Arc<Self>, feature: &str, count: i64) {
+        if count <= 0 {
+            return;
+        }
+        self.used_count(feature.to_owned(), "core", count);
     }
 
     fn used(self: &Arc<Self>, feature: String, via: &'static str) {
+        self.used_count(feature, via, 1);
+    }
+
+    fn used_count(self: &Arc<Self>, feature: String, via: &'static str, count: i64) {
         let day = (epoch_ms() as i64).div_euclid(DAY_MS);
         let due = {
             let mut uses = self.uses.locked();
-            *uses.counts.entry((day, feature, via)).or_default() += 1;
+            *uses.counts.entry((day, feature, via)).or_default() += count;
             uses.written.is_none_or(|at| at.elapsed() >= WRITE_EVERY)
         };
         if due {

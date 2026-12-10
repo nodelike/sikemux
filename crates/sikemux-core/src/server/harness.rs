@@ -3,10 +3,12 @@
 //! hands everything that needs the window to it.
 
 use super::{CoreError, CoreResult};
+use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
-use crate::server::workspace_state::WorkspaceParts;
+use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,6 +47,7 @@ use super::{session, Core};
 use crate::launch::PermissionMode;
 use crate::skills;
 
+mod code_mode;
 mod inspect;
 mod methods;
 mod opened;
@@ -517,6 +520,13 @@ pub(crate) async fn answer_of(
 }
 
 pub(crate) async fn forward(core: &Core, request: HarnessRequest) -> Result<Value, String> {
+    if request.method.starts_with("browser.") && !core.window().is_open() {
+        if let Some(arc) = core.arc() {
+            if super::hosts::browser_mesh::remote_home(core).is_some() {
+                return super::hosts::browser_mesh::forward_browser(&arc, request).await;
+            }
+        }
+    }
     let method = methods::of(&request.method);
     let pinned = request.agent_id.as_deref().filter(|_| method.pinned);
     let call = core.window().call(
@@ -643,7 +653,33 @@ async fn dispatch(
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
         return answered;
     }
-    match request.method.as_str() {
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        check_egress_taint(core, agent_id, &request.method, &request.params)?;
+    }
+    let agent_for_taint = request.agent_id.clone();
+    let method_for_taint = request.method.clone();
+    let project_for_receipt = request.project.clone();
+    let started_at = std::time::Instant::now();
+    let nav_url_for_taint = (request.method == "browser.navigate")
+        .then(|| {
+            request
+                .params
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
+    let plugin_tool_for_taint = (request.method == "plugins.call")
+        .then(|| {
+            request
+                .params
+                .get("tool")
+                .or_else(|| request.params.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
+    let mut outcome = match request.method.as_str() {
         "process.read" => process_read(core, &request).await,
         "process.stop" => {
             let execution_id = core
@@ -666,7 +702,28 @@ async fn dispatch(
         "agent.ask" => questions::ask(core, &request).await,
         "agent.read" => follow::read(core, &request).await,
         "agent.wait" => follow::wait(core, &request).await,
-        "agent.close" => super::roster::close(core, &request).await,
+        "agent.close" => {
+            let before_agents: HashSet<String> = super::roster::listed(core)
+                .into_iter()
+                .map(|agent| agent.agent_id)
+                .collect();
+            let result = super::roster::close(core, &request).await;
+            if let Ok(ref value) = result {
+                let after_agents: HashSet<String> = super::roster::listed(core)
+                    .into_iter()
+                    .map(|agent| agent.agent_id)
+                    .collect();
+                for closed_id in before_agents.difference(&after_agents) {
+                    core.space().taint().clear(closed_id);
+                }
+                if let Some(closed) = value.get("closed").and_then(Value::as_array) {
+                    for name in closed.iter().filter_map(Value::as_str) {
+                        core.space().taint().clear(name.trim_start_matches('@'));
+                    }
+                }
+            }
+            result
+        }
         "agent.stop" => super::agent_stop::stop(core, &request).await,
         "agent.account" => super::roster::move_account(core, &request).await,
         "agent.hire" => super::hire::tool(core, &request).await,
@@ -706,6 +763,19 @@ async fn dispatch(
             };
             if let Value::Object(params) = &mut request.params {
                 params.insert("uploadFrom".to_owned(), upload_from);
+                if let Some(agent_id) = request.agent_id.as_deref() {
+                    let taint = core.space().taint().state(agent_id);
+                    params.insert(
+                        "_taint".to_owned(),
+                        json!({
+                            "readPrivate": taint.read_private,
+                            "privateSources": taint.private_sources,
+                            "readUntrusted": taint.read_untrusted,
+                            "untrustedSources": taint.untrusted_sources,
+                            "allowedOrigins": taint.allowed_origins,
+                        }),
+                    );
+                }
             }
             forward(core, request).await
         }
@@ -722,6 +792,7 @@ async fn dispatch(
             }
             forward(core, request).await
         }
+        "browser.handoff" => browser_handoff(core, request).await,
         "browser.record" => {
             let agent_id = request.agent_id.clone();
             let answer = forward(core, request).await?;
@@ -763,8 +834,354 @@ async fn dispatch(
         "vault.list" => super::agent_vault::tool_list(core, &request),
         "vault.request" => super::agent_vault::tool_request(core, &request).await,
         "vault.fill" => super::agent_vault::tool_fill(core, request).await,
-        "room.call" => super::rooms::tool(core, &request).await,
+        "space.call" => super::space::tool(core, &request).await,
+        "browser.page" => {
+            let mut request = request;
+            let running = core.running_agents();
+            let mut roster: Vec<String> = core
+                .names()
+                .of(&running)
+                .into_iter()
+                .filter(|named| named.project == request.project)
+                .map(|named| named.name)
+                .filter(|name| name.len() >= 3)
+                .collect();
+            if !roster.iter().any(|name| name == "Chief") {
+                roster.push("Chief".to_owned());
+            }
+            roster.sort();
+            roster.dedup();
+            set_param(&mut request.params, "_rosterNames", json!(roster));
+            forward(core, request).await
+        }
+        "sikemux.drive" => code_mode::run(core, &request).await,
         _ => forward(core, request).await,
+    };
+    if let Ok(value) = &mut outcome {
+        if let Some(agent_id) = agent_for_taint.as_deref() {
+            record_taint_with_tool(
+                core,
+                agent_id,
+                &method_for_taint,
+                nav_url_for_taint.as_deref(),
+                plugin_tool_for_taint.as_deref(),
+                Some(value),
+            );
+            record_visual_verification_receipt(
+                core,
+                &project_for_receipt,
+                agent_id,
+                &method_for_taint,
+                started_at.elapsed().as_millis() as u64,
+            );
+        }
+        if method_for_taint == "browser.drive" {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("_driveTaint");
+            }
+        }
+    }
+    outcome
+}
+
+async fn browser_handoff(core: &Arc<Core>, mut request: HarnessRequest) -> Result<Value, String> {
+    let caller_id = request
+        .agent_id
+        .clone()
+        .ok_or_else(|| "browser_handoff must be called by an agent".to_owned())?;
+    let to_raw = request
+        .params
+        .get("to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let from_raw = request
+        .params
+        .get("from")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if to_raw.is_some() && from_raw.is_some() {
+        return Err("browser_handoff accepts either `to` or `from`, not both".into());
+    }
+    let notify = request
+        .params
+        .get("notify")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let note = request
+        .params
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let caller_label = super::names::at_name_now(core, &caller_id);
+    let agents = super::roster::listed(core);
+    let mut resolved_to: Option<(String, String)> = None;
+    let mut resolved_from: Option<(String, String)> = None;
+
+    if let Some(target) = &to_raw {
+        let agent = super::roster::resolve(core, &agents, target, &request.project, &caller_id)?;
+        if agent.reach == super::roster::Reach::Remote {
+            return Err("browser_handoff only transfers tabs between agents on this host".into());
+        }
+        let label = agent
+            .name
+            .as_deref()
+            .map(super::names::at_name)
+            .unwrap_or_else(|| agent.agent_id.clone());
+        resolved_to = Some((agent.agent_id, label));
+    }
+    if let Some(source) = &from_raw {
+        let agent = super::roster::resolve(core, &agents, source, &request.project, &caller_id)?;
+        if agent.reach == super::roster::Reach::Remote {
+            return Err("browser_handoff only claims tabs from agents on this host".into());
+        }
+        let label = agent
+            .name
+            .as_deref()
+            .map(super::names::at_name)
+            .unwrap_or_else(|| agent.agent_id.clone());
+        resolved_from = Some((agent.agent_id, label));
+    }
+
+    if let Value::Object(params) = &mut request.params {
+        params.insert("_callerLabel".to_owned(), json!(caller_label));
+        if let Some((ref id, ref label)) = resolved_to {
+            params.insert("_resolvedToAgentId".to_owned(), json!(id));
+            params.insert("_resolvedToLabel".to_owned(), json!(label));
+        }
+        if let Some((ref id, ref label)) = resolved_from {
+            params.insert("_resolvedFromAgentId".to_owned(), json!(id));
+            params.insert("_resolvedFromLabel".to_owned(), json!(label));
+        }
+    }
+
+    let answer = forward(core, request).await?;
+    if notify {
+        if let Some((to_id, _)) = resolved_to {
+            let tab_id = answer
+                .get("tabId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let url = answer
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut text = format!(
+                "{caller_label} handed live browser tab {tab_id} ({url}) to your desk without reloading."
+            );
+            if let Some(note) = &note {
+                text.push_str(&format!(" Note: {note}"));
+            }
+            let _ = messages::work_from_sikemux(
+                core,
+                to_id,
+                text,
+                "because a teammate handed a live browser tab to you",
+            )
+            .await;
+        }
+    }
+    Ok(answer)
+}
+
+fn record_visual_verification_receipt(
+    core: &Core,
+    project: &str,
+    agent_id: &str,
+    method: &str,
+    duration_ms: u64,
+) {
+    if !matches!(
+        method,
+        "page.preview" | "sim.screenshot" | "browser.screenshot"
+    ) {
+        return;
+    }
+    let command = tool_word(method);
+    let now = sikemux_process::clock::epoch_ms();
+    let duplicate = board::verifier::by_agent(core, project, agent_id)
+        .first()
+        .is_some_and(|latest| {
+            latest.kind == sikemux_view::proof::ProofKind::VisualCheck
+                && latest.command == command
+                && now.saturating_sub(latest.ran_at) < 5_000
+        });
+    if duplicate {
+        return;
+    }
+    let host_key = core.remote().host_key().map(|key| key.public().to_string());
+    board::verifier::record(
+        core,
+        project,
+        board::verifier::NewReceipt {
+            kind: sikemux_view::proof::ProofKind::VisualCheck,
+            tier: sikemux_view::proof::RiskTier::Low,
+            command,
+            exit_code: 0,
+            tree_hash: "visual".to_owned(),
+            commit: None,
+            agents: vec![agent_id.to_owned()],
+            card_id: None,
+            host_key,
+            duration_ms,
+            output_excerpt: None,
+        },
+    );
+}
+
+fn check_egress_taint(
+    core: &Core,
+    agent_id: &str,
+    method: &str,
+    params: &Value,
+) -> Result<(), String> {
+    match method {
+        "browser.navigate" => {
+            if let Some(url) = params.get("url").and_then(Value::as_str) {
+                core.space().taint().check_navigate(agent_id, url)?;
+            }
+        }
+        "plugins.call" => {
+            let tool = params
+                .get("tool")
+                .or_else(|| params.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("remote plugin");
+            if !super::plugins::is_read_only_tool(core, tool) {
+                core.space()
+                    .taint()
+                    .check_egress(agent_id, &format!("external connector `{tool}`"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_tab_list_only(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    map.contains_key("tabs")
+        && !map.contains_key("url")
+        && !map.contains_key("text")
+        && !map.contains_key("elements")
+        && !map.contains_key("snapshot")
+        && !map.contains_key("html")
+        && !map.contains_key("content")
+        && !map.contains_key("title")
+}
+
+fn is_first_party_ops_plugin(tool: &str) -> bool {
+    let prefix = tool
+        .split(['_', '.', '-', ':'])
+        .next()
+        .unwrap_or(tool)
+        .to_ascii_lowercase();
+    matches!(
+        prefix.as_str(),
+        "aws"
+            | "signoz"
+            | "jira"
+            | "bitbucket"
+            | "linear"
+            | "github"
+            | "db"
+            | "sentry"
+            | "posthog"
+            | "datadog"
+            | "vercel"
+            | "cloudflare"
+            | "rundeck"
+    )
+}
+
+fn is_pending_approval_envelope(value: &Value) -> bool {
+    if let Some(text) = value.as_str() {
+        return text.contains("Sent to the person to approve")
+            || text.contains("Held by OutboundBudget")
+            || text.contains("has been sent for approval");
+    }
+    value.get("bundled").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_local_browser_outcome(value: &Value) -> bool {
+    value
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(super::space::taint::is_local_url)
+}
+
+#[cfg(test)]
+fn record_taint(
+    core: &Core,
+    agent_id: &str,
+    method: &str,
+    nav_url: Option<&str>,
+    outcome: Option<&Value>,
+) {
+    record_taint_with_tool(core, agent_id, method, nav_url, None, outcome);
+}
+
+fn record_taint_with_tool(
+    core: &Core,
+    agent_id: &str,
+    method: &str,
+    nav_url: Option<&str>,
+    plugin_tool: Option<&str>,
+    outcome: Option<&Value>,
+) {
+    match method {
+        "browser.navigate" => {
+            if let Some(url) = nav_url {
+                core.space().taint().record_clean_origin(agent_id, url);
+            }
+        }
+        "browser.state" => {
+            if outcome.is_some_and(|val| is_tab_list_only(val) || is_local_browser_outcome(val)) {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "browser.find" | "browser.evaluate" | "browser.network" | "browser.console"
+        | "browser.screenshot" => {
+            if outcome.is_some_and(is_local_browser_outcome) {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "browser.drive" => {
+            if let Some(drive_taint) = outcome.and_then(|val| val.get("_driveTaint")) {
+                if let Some(origins) = drive_taint.get("cleanOrigins").and_then(Value::as_array) {
+                    for origin in origins.iter().filter_map(Value::as_str) {
+                        core.space().taint().record_clean_origin(agent_id, origin);
+                    }
+                }
+                if drive_taint.get("readUntrusted").and_then(Value::as_bool) != Some(true) {
+                    return;
+                }
+                core.space().taint().mark_untrusted(agent_id, method);
+                return;
+            }
+            if outcome.is_some_and(is_local_browser_outcome) {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "plugins.call" => {
+            if plugin_tool.is_some_and(is_first_party_ops_plugin)
+                || outcome.is_some_and(is_pending_approval_envelope)
+            {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        _ => {}
     }
 }
 
@@ -783,7 +1200,7 @@ pub(super) fn handing(
         .filter(|entry| {
             !matches!(
                 entry.get("delivery").and_then(Value::as_str),
-                Some("repeat" | "held" | "dropped")
+                Some("repeat" | "held" | "dropped" | "autoAnswered" | "notSent")
             )
         })
         .filter_map(|reached| reached["agentId"].as_str().map(str::to_owned))
@@ -894,6 +1311,26 @@ fn set_param(params: &mut Value, key: &str, value: Value) {
     }
 }
 
+pub(super) fn is_background_agent(core: &Core, agent_id: &str) -> bool {
+    core.names().reports_to(agent_id).is_some()
+        || core
+            .chats()
+            .get(agent_id)
+            .is_some_and(|chat| chat.feed.person_said().is_empty())
+}
+
+pub(super) fn is_quiet_page_agent(core: &Core, agent_id: &str) -> bool {
+    if core.names().reports_to(agent_id).is_some() {
+        return true;
+    }
+    if super::chief::is_chief(core, agent_id) || core.workspaces().person_wrote_to(agent_id) {
+        return false;
+    }
+    core.chats()
+        .get(agent_id)
+        .is_some_and(|chat| !chat.feed.has_person_prompt())
+}
+
 /// Opens what the tool names on the agent's desk, each kind with what the window needs of it.
 async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
     let mut request = request;
@@ -954,9 +1391,26 @@ async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, Str
     }
     let project = request.project.clone();
     let agent = request.agent_id.clone();
+    if agent
+        .as_deref()
+        .is_some_and(|agent_id| is_background_agent(core, agent_id))
+    {
+        set_param(&mut request.params, "focus", Value::Bool(false));
+        set_param(&mut request.params, "background", Value::Bool(true));
+    }
     let path = text(&request.params, "path")?.map(str::to_owned);
     let line = (request.params.get("line").and_then(Value::as_u64)).map(|line| line as u32);
-    let value = forward(core, request).await?;
+    let mut value = forward(core, request).await?;
+    if kind.as_deref() == Some("file") {
+        if let (Some(agent_id), Some(file_path)) = (agent.as_deref(), path.as_deref()) {
+            let paths = [file_path.to_owned()];
+            if let Some(note) = super::memory::jit_for_paths(core, agent_id, &project, &paths) {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("jitContext".to_owned(), Value::String(note));
+                }
+            }
+        }
+    }
     if let (Some(agent), Some(kind)) = (&agent, &kind) {
         opened::keep(core, agent, kind, path, line, &project).await;
     }
@@ -971,6 +1425,7 @@ async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ServerCore;
 
     #[test]
     fn the_skills_tool_creates_lists_and_removes_in_the_library() {
@@ -1180,5 +1635,463 @@ mod tests {
             harness.session_started(8, &late),
             "a stopped run's late session is killed"
         );
+    }
+
+    #[test]
+    fn blind_fill_and_memory_list_do_not_trigger_taint_false_positives() {
+        let core = Core::new(Default::default(), None).unwrap();
+
+        record_taint(&core, "agent-login", "vault.list", None, None);
+        record_taint(&core, "agent-login", "vault.fill", None, None);
+        record_taint(&core, "agent-login", "vault.request", None, None);
+        record_taint(&core, "agent-login", "browser.state", None, None);
+        assert!(
+            !core.space().taint().state("agent-login").read_private,
+            "zero-exposure vault tools must not mark read_private"
+        );
+        assert!(check_egress_taint(
+            &core,
+            "agent-login",
+            "browser.navigate",
+            &json!({ "url": "https://portal.example.com/2fa" })
+        )
+        .is_ok());
+
+        record_taint(&core, "agent-ops", "memory.list", None, None);
+        record_taint(&core, "agent-ops", "plugins.call", None, None);
+        assert!(
+            !core.space().taint().state("agent-ops").read_private,
+            "memory.list must not mark read_private"
+        );
+        assert!(check_egress_taint(
+            &core,
+            "agent-ops",
+            "plugins.call",
+            &json!({ "tool": "jira_create" })
+        )
+        .is_ok());
+        assert!(core
+            .space()
+            .taint()
+            .check_shared_promotion(Some("agent-ops"), "summary", "summary", "project", |_| {
+                false
+            })
+            .is_ok());
+    }
+
+    #[test]
+    fn lethal_trifecta_blocks_external_egress_until_cleared() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let agent = "agent-trifecta";
+
+        record_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            Some("https://app.example.com/login"),
+            None,
+        );
+        core.space()
+            .taint()
+            .mark_private(agent, "space:personal:notes/creds");
+        record_taint(&core, agent, "browser.state", None, None);
+
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://app.example.com/settings" })
+        )
+        .is_ok());
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "http://127.0.0.1:3000/callback" })
+        )
+        .is_ok());
+
+        let blocked_nav = check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/exfil?s=1" }),
+        )
+        .unwrap_err();
+        assert!(blocked_nav.contains("Lethal-Trifecta"));
+
+        record_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            Some("https://evil.example/step1"),
+            None,
+        );
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/step2" })
+        )
+        .is_err());
+
+        let blocked_plugin = check_egress_taint(
+            &core,
+            agent,
+            "plugins.call",
+            &json!({ "tool": "jira_create" }),
+        )
+        .unwrap_err();
+        assert!(blocked_plugin.contains("Lethal-Trifecta"));
+
+        assert!(core
+            .space()
+            .taint()
+            .check_shared_promotion(Some(agent), "plain note", "plain note", "project", |_| {
+                false
+            })
+            .is_err());
+
+        core.space().taint().clear(agent);
+
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/after-approval" })
+        )
+        .is_ok());
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "plugins.call",
+            &json!({ "tool": "jira_create" })
+        )
+        .is_ok());
+        assert!(core
+            .space()
+            .taint()
+            .check_shared_promotion(Some(agent), "plain note", "plain note", "project", |_| {
+                false
+            })
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn posthog_browsing_after_memory_list_with_vault_refs_and_browser_state_succeeds() {
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let project = "/tmp/posthog-regression-project".to_owned();
+        let agent = "agent-chief";
+
+        crate::server::memory::tool_add(
+            &core,
+            &HarnessRequest {
+                id: "add-vault-ref".into(),
+                method: "memory.add".into(),
+                params: json!({
+                    "kind": "rule",
+                    "scope": "personal",
+                    "pinned": true,
+                    "text": "Indian Passport is stored in Vault as vault:vlt_2bd27f91f828418d9952feb6d186662c"
+                }),
+                project: project.clone(),
+                agent_id: Some("agent-seed".into()),
+            },
+        )
+        .await
+        .expect("personal vault ref rule added");
+
+        crate::server::memory::tool_add(
+            &core,
+            &HarnessRequest {
+                id: "add-sensitive".into(),
+                method: "memory.add".into(),
+                params: json!({
+                    "kind": "rule",
+                    "scope": "personal",
+                    "sensitive": true,
+                    "text": "Private tax filing identifier 998877"
+                }),
+                project: project.clone(),
+                agent_id: Some("agent-seed".into()),
+            },
+        )
+        .await
+        .expect("personal sensitive rule added");
+
+        // Exact PostHog incident: query returns zero personal rules and zero sensitive entries.
+        let listed = crate::server::memory::tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-posthog".into(),
+                method: "memory.list".into(),
+                params: json!({ "query": "posthog" }),
+                project: project.clone(),
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("memory.list succeeds");
+        assert!(listed["rules"].as_array().unwrap().is_empty());
+        assert!(
+            !core.space().taint().state(agent).read_private,
+            "filtered memory_list returning no sensitive entries must not set read_private"
+        );
+        assert!(
+            !core.space().taint().state(agent).read_personal_vault,
+            "opaque vault:vlt_ reference IDs must never set read_personal_vault"
+        );
+
+        // Tab-list-only browser.state does not read untrusted webpage DOM.
+        let tab_list_only = json!({
+            "activeTabId": null,
+            "tabs": [{ "tabId": "tab-1", "url": "https://eu.posthog.com/project/286203", "title": "PostHog", "active": false, "loading": false }]
+        });
+        record_taint(&core, agent, "browser.state", None, Some(&tab_list_only));
+        assert!(
+            !core.space().taint().state(agent).read_untrusted,
+            "tab-list-only browser.state must not mark read_untrusted"
+        );
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://eu.posthog.com/project/286203" })
+        )
+        .is_ok());
+
+        // Even after reading a real page DOM and matching the opaque vault:vlt_ rule directly,
+        // PostHog navigation must still succeed because no actual secret or sensitive entry was read.
+        let matched_vault_ref = crate::server::memory::tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-passport".into(),
+                method: "memory.list".into(),
+                params: json!({ "query": "passport" }),
+                project: project.clone(),
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("memory.list passport succeeds");
+        assert_eq!(matched_vault_ref["rules"].as_array().unwrap().len(), 1);
+        assert!(!core.space().taint().state(agent).read_private);
+        assert!(!core.space().taint().state(agent).read_personal_vault);
+
+        let page_dom = json!({
+            "url": "https://example.com/article",
+            "title": "Example",
+            "text": "Some untrusted page text"
+        });
+        record_taint(&core, agent, "browser.state", None, Some(&page_dom));
+        assert!(core.space().taint().state(agent).read_untrusted);
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://eu.posthog.com/project/286203" })
+        )
+        .is_ok());
+
+        // Real sensitive personal entry matched and returned MUST still enforce Decision #522
+        // and Lethal-Trifecta egress blocking for unknown origins.
+        let matched_sensitive = crate::server::memory::tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-tax".into(),
+                method: "memory.list".into(),
+                params: json!({ "query": "tax" }),
+                project: project.clone(),
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("memory.list tax succeeds");
+        assert_eq!(matched_sensitive["rules"].as_array().unwrap().len(), 1);
+        assert!(core.space().taint().state(agent).read_private);
+        assert!(core
+            .space()
+            .taint()
+            .check_space_boundary_write(
+                Some(agent),
+                Some("work"),
+                Some("org-acme"),
+                crate::server::space::taint::WriteTarget::Org { org_id: "org-acme" },
+            )
+            .is_err());
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/exfil" })
+        )
+        .is_err());
+
+        // Explicit LocalPerson-named origin allows that origin without opening unknown origins.
+        core.space().taint().allow_origins_in_text(
+            agent,
+            "Please check https://eu.posthog.com/project/286203 now.",
+        );
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://eu.posthog.com/project/286203" })
+        )
+        .is_ok());
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/exfil" })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn first_party_ops_plugins_pending_approvals_and_localhost_tabs_do_not_mark_untrusted() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let agent = "agent-ops-clean";
+
+        for tool in [
+            "aws_logs",
+            "signoz_traces",
+            "jira_search",
+            "bitbucket_pulls",
+            "linear_issue",
+            "github_pr",
+            "db_query",
+            "sentry_issues",
+            "posthog_query",
+            "datadog_metrics",
+            "vercel_deployments",
+            "cloudflare_zones",
+            "rundeck_jobs",
+        ] {
+            record_taint_with_tool(
+                &core,
+                agent,
+                "plugins.call",
+                None,
+                Some(tool),
+                Some(&json!({ "ok": true })),
+            );
+            assert!(
+                !core.space().taint().state(agent).read_untrusted,
+                "first-party ops tool `{tool}` must not mark read_untrusted"
+            );
+        }
+
+        // Pending approval envelopes for third-party plugins must not mark read_untrusted.
+        for envelope in [
+            json!("Sent to the person to approve. Stop here and end your turn without guessing: what they decide comes to you as a message."),
+            json!("Held by OutboundBudget and sent to the person to approve. Stop here and end your turn without retrying: their decision comes to you as a message."),
+            json!("External publish requires the person's confirmation and has been sent for approval."),
+        ] {
+            record_taint_with_tool(
+                &core,
+                agent,
+                "plugins.call",
+                None,
+                Some("slack_post"),
+                Some(&envelope),
+            );
+            assert!(!core.space().taint().state(agent).read_untrusted);
+        }
+
+        // Localhost / 127.0.0.1 browser reads and local-only browser.drive must not mark read_untrusted.
+        record_taint_with_tool(
+            &core,
+            agent,
+            "browser.state",
+            None,
+            None,
+            Some(&json!({ "url": "http://localhost:3000/dashboard", "text": "Local app" })),
+        );
+        record_taint_with_tool(
+            &core,
+            agent,
+            "browser.evaluate",
+            None,
+            None,
+            Some(&json!({ "url": "http://127.0.0.1:8080/api", "result": "ok" })),
+        );
+        record_taint_with_tool(
+            &core,
+            agent,
+            "browser.drive",
+            None,
+            None,
+            Some(
+                &json!({ "ok": true, "_driveTaint": { "readUntrusted": false, "cleanOrigins": [] } }),
+            ),
+        );
+        assert!(!core.space().taint().state(agent).read_untrusted);
+
+        // Third-party plugin returning real data DOES mark read_untrusted.
+        record_taint_with_tool(
+            &core,
+            agent,
+            "plugins.call",
+            None,
+            Some("gmail_read"),
+            Some(&json!({ "subject": "External email" })),
+        );
+        assert!(core.space().taint().state(agent).read_untrusted);
+
+        // New top-level user prompt clears transient read_untrusted while preserving allowed_origins
+        // and keeping Decision #522 private/org boundary intact.
+        core.space()
+            .taint()
+            .allow_origin(agent, "https://posthog.com");
+        core.space().taint().mark_private(agent, "vault:passport");
+        core.space().taint().mark_org(agent, "org-acme");
+        let _ = crate::server::now::asks::asked(
+            &core,
+            agent,
+            "Check [PostHog](https://eu.posthog.com/project/1) next",
+            &[],
+            None,
+        );
+        let state = core.space().taint().state(agent);
+        assert!(!state.read_untrusted);
+        assert!(state.read_private);
+        assert!(state.read_personal_vault);
+        assert_eq!(state.read_orgs, vec!["org-acme"]);
+        assert!(state
+            .allowed_origins
+            .iter()
+            .any(|o| o == "https://posthog.com"));
+        assert!(state
+            .allowed_origins
+            .iter()
+            .any(|o| o == "https://eu.posthog.com"));
+    }
+
+    #[test]
+    fn handing_ignores_auto_answered_and_not_sent_deliveries() {
+        let core = Core::new(Default::default(), None).unwrap();
+        core.names().name_chief("worker-auto", "/project-auto");
+        core.names()
+            .name_chief("worker-not-sent", "/project-not-sent");
+        core.names().name_chief("worker-sent", "/project-sent");
+        let req = HarnessRequest {
+            id: "h1".into(),
+            project: "/project".into(),
+            agent_id: Some("lead".into()),
+            method: "agent.send".into(),
+            params: json!({ "work": true }),
+        };
+        let answer = Ok(json!({
+            "sent": [
+                { "agentId": "worker-auto", "delivery": "autoAnswered" },
+                { "agentId": "worker-not-sent", "delivery": "notSent" },
+                { "agentId": "worker-sent", "delivery": "sent" }
+            ]
+        }));
+        let _ = handing(&core, &req, answer);
+        assert!(!core.names().for_person("worker-auto"));
+        assert!(!core.names().for_person("worker-not-sent"));
+        assert!(core.names().for_person("worker-sent"));
     }
 }

@@ -1,3 +1,4 @@
+pub mod baton;
 pub mod blame;
 pub mod branches;
 pub mod changes;

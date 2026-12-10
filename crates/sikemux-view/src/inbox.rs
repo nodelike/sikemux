@@ -237,6 +237,10 @@ pub struct InboxItem {
     /// What a HostAlert item is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_alert: Option<crate::host_stats::HostAlert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::proof::ProofBadge>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded_verified: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -250,8 +254,6 @@ pub struct Inbox {
     /// When each project last logged a message between its agents, so a client
     /// showing that log reads it again.
     pub agent_messages: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub rooms: BTreeMap<String, u64>,
     /// Agents on linked hosts working with agents here, each shown under its
     /// lead.
     pub remote_agents: Vec<RemoteAgent>,
@@ -377,6 +379,8 @@ pub struct AgentShown {
     /// The person's labels for it, lower case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::proof::ProofBadge>,
 }
 
 /// Where an agent's heavy command stands in the host's line.
@@ -442,6 +446,8 @@ pub struct InboxDigest {
     pub until: Option<u64>,
     pub away: bool,
     pub finished: Vec<InboxItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_folded: Vec<InboxItem>,
     pub failed: Vec<InboxItem>,
     pub waiting: Vec<InboxItem>,
     /// What agents decided and nobody has overruled, oldest first: on a goal in that time, and on

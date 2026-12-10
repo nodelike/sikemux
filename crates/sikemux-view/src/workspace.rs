@@ -22,7 +22,7 @@ pub struct ProjectInfo {
     #[serde(default)]
     pub added_at: u64,
     /// The space it is in, by id: as the core keeps it, the one the person put it in; as
-    /// clients see it, its parent's where it has none of its own.
+    /// clients see it, its nearest ancestor's where it has none of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
     /// The project above it, by id, whose space it takes while it has none of its own. The
@@ -32,6 +32,9 @@ pub struct ProjectInfo {
     /// Its space is its parent's. The core fills it in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub space_followed: bool,
+    /// The person explicitly put this project in No Workspace, overriding any ancestor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub space_unassigned: bool,
     /// What the person picked by hand for it on each code host, by the
     /// host's plugin id, over what its remote and the host's accounts say.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -98,6 +101,33 @@ pub struct ProjectInfo {
     /// The core fills it in; clients only read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_profile: Option<crate::browser_profiles::ResolvedBrowserProfile>,
+    /// True for a core-managed Space entourage home (`data_dir/spaces/<space_id>`), which backs
+    /// a Space's top-level @Chief and Playbook without appearing as a user project folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub space_home: bool,
+}
+
+pub const WORKSPACE_IDENTITY_PREFIX: &str = "ws:";
+pub const SPACE_HOME_PROJECT_PREFIX: &str = "space-home:";
+
+pub fn is_workspace_identity(identity: &str) -> bool {
+    identity.starts_with(WORKSPACE_IDENTITY_PREFIX)
+}
+
+pub fn new_workspace_identity(uuid: &str) -> String {
+    format!("{WORKSPACE_IDENTITY_PREFIX}{uuid}")
+}
+
+pub fn space_home_identity(space_id: &str) -> String {
+    format!("{WORKSPACE_IDENTITY_PREFIX}space:{space_id}")
+}
+
+pub fn space_home_project_id(space_id: &str) -> String {
+    format!("{SPACE_HOME_PROJECT_PREFIX}{space_id}")
+}
+
+pub fn space_id_of_home_project(project_id: &str) -> Option<&str> {
+    project_id.strip_prefix(SPACE_HOME_PROJECT_PREFIX)
 }
 
 /// A clone the core is making of a project's repository, as git last said.
@@ -306,7 +336,7 @@ pub struct CodeHostChoice {
     pub account: Option<String>,
 }
 
-/// A set of projects the person shows on their own.
+/// A set of projects the person shows on their own, promoted into an entourage tier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpaceInfo {
@@ -318,6 +348,15 @@ pub struct SpaceInfo {
     /// Optional default browser profile id for projects in this space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_profile: Option<String>,
+    /// Optional org id bound to this space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    /// This space's top-level entourage @Chief, by agent id. The core keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chief: Option<String>,
+    /// Other non-org space ids this space may read context from (opt-in read-only overlap).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlap_spaces: Vec<String>,
 }
 
 /// A saved chat kept at the top of the list, open or closed.

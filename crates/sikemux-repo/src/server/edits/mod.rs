@@ -223,6 +223,13 @@ enum Job {
     Saved(PathBuf),
     /// A file changed in a watched checkout.
     Changed,
+    /// Flushes queued edits and settles shell-command changes attributable to `agent_id`.
+    Flush {
+        top: PathBuf,
+        agent_id: String,
+        paths: Vec<PathBuf>,
+        reply: mpsc::Sender<()>,
+    },
 }
 
 pub struct Edits {
@@ -302,6 +309,22 @@ impl Edits {
         let _ = self.jobs.send(Job::Changed);
     }
 
+    pub fn flush_for(&self, top: &Path, agent_id: &str, paths: Vec<PathBuf>) {
+        let (reply, done) = mpsc::channel();
+        if self
+            .jobs
+            .send(Job::Flush {
+                top: top.to_owned(),
+                agent_id: agent_id.to_owned(),
+                paths,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = done.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
     pub fn record(&self, chat: &Chat, tool_call_id: String, changes: Changes) {
         let done = Done {
             at: epoch_ms(),
@@ -326,6 +349,20 @@ impl Edits {
         before: &str,
         after: &str,
     ) {
+        self.record_formatted_at(core, top, agent_id, path, before, after, epoch_ms());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_formatted_at(
+        &self,
+        core: &Core,
+        top: &Path,
+        agent_id: &str,
+        path: &Path,
+        before: &str,
+        after: &str,
+        at: u64,
+    ) {
         let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
         let path = sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
         let abs = path.to_string_lossy().into_owned();
@@ -343,7 +380,7 @@ impl Edits {
                 None => (String::new(), None, String::new(), None),
             };
             let edit = Edit {
-                at: epoch_ms(),
+                at,
                 agent_id: agent_id.to_owned(),
                 shared: Vec::new(),
                 name: named.map(|named| named.name),
@@ -518,6 +555,7 @@ impl Store {
             };
             let Some(core) = core.upgrade() else { return };
             let mut done = Vec::new();
+            let mut flushes = Vec::new();
             for job in first.into_iter().chain(queue.try_iter()) {
                 match job {
                     Job::Done(finished) => done.push(finished),
@@ -528,10 +566,20 @@ impl Store {
                     } => self.outside.working(&core, self, &agent_id, at, command),
                     Job::Saved(path) => self.outside.saved(&core, self, &path),
                     Job::Changed => {}
+                    Job::Flush {
+                        top,
+                        agent_id,
+                        paths,
+                        reply,
+                    } => flushes.push((top, agent_id, paths, reply)),
                 }
             }
             if !done.is_empty() {
                 self.finished(&core, done);
+            }
+            for (top, agent_id, paths, reply) in flushes {
+                self.outside.flush_for(&core, self, &top, &agent_id, &paths);
+                let _ = reply.send(());
             }
             due = self.outside.settle(&core, self);
         }
@@ -560,7 +608,13 @@ impl Store {
                 let top = match self.outside.checkout_of(path) {
                     Some((top, _)) => Some(top),
                     None => (self.outside.top_of(core, &edit.agent_id))
-                        .filter(|top| path.starts_with(top)),
+                        .filter(|top| path.starts_with(top))
+                        .or_else(|| {
+                            sikemux_process::files::repo_root(path).map(|root| {
+                                sikemux_process::files::real_path(root)
+                                    .unwrap_or_else(|_| root.to_owned())
+                            })
+                        }),
                 };
                 if let Some(top) = top {
                     let text = prior::text_of(path);
@@ -648,6 +702,29 @@ pub fn read_text(path: &Path) -> Option<String> {
         .ok()
         .filter(|meta| meta.len() <= MAX_READ_BYTES)
         .and_then(|_| std::fs::read_to_string(path).ok())
+}
+
+fn git_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
+    }
+}
+
+fn join_git_path(top: &Path, path: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        top.join(path.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        top.join(path)
+    }
 }
 
 pub fn line_count(text: &str) -> u64 {

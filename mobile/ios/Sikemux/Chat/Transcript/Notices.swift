@@ -99,6 +99,8 @@ struct AgentNoticeLine: View {
             WeekLine(week: week)
         } else if let rule = notice.ruleChange {
             RuleLine(line: rule)
+        } else if let rule = notice.rule {
+            KeptRuleLine(rule: rule)
         } else if let card = notice.signIn {
             SignInNotice(card: card)
         } else if let closed = notice.closedCard {
@@ -559,19 +561,27 @@ private struct SubagentEnd: View {
     }
 }
 
-/// A trigger that came due, folded to a line with its name, which opens onto its prompt in a bubble at the left and the
-/// webhook request that fired it.
+/// A trigger that came due: a webhook trigger renders as an event card with the sender's mark,
+/// its summary, and Prompt/Payload folds; a scheduled trigger folds to a line with its name.
 struct FiredTrigger: View {
     @Environment(\.palette) private var palette
-    @Environment(\.displayScale) private var scale
     @Environment(TranscriptContext.self) private var context
     let id: String
     let fired: TriggerFired
+    var tree: PartTree?
     var at: Int?
 
     var body: some View {
+        if let request = fired.request {
+            WebhookEventCard(id: id, fired: fired, request: request, tree: tree, at: at)
+        } else {
+            scheduledBody
+        }
+    }
+
+    @ViewBuilder
+    private var scheduledBody: some View {
         let shown = context.folds.isOpen("\(id)/fired", false)
-        let open = context.folds.isOpen("\(id)/request", false)
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 Haptics.select()
@@ -598,64 +608,181 @@ struct FiredTrigger: View {
             .accessibilityValue(shown ? "expanded" : "collapsed")
             if shown {
                 LetterFrame {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(fired.prompt).sentWords(palette).textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let request = fired.request {
-                            Button {
-                                context.folds.set("\(id)/request", !open)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint)
-                                        .rotationEffect(.degrees(open ? 90 : 0))
-                                    Text(Self.summary(request)).font(Theme.mono(11)).foregroundStyle(palette.inkFaint)
-                                        .lineLimit(1)
-                                }
-                                .padding(.vertical, 4)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("The request that fired it: \(Self.summary(request))")
-                            if open {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 0) {
-                                        ForEach(request.headers, id: \.name) { header in
-                                            Text(
-                                                "\(Text(header.name).foregroundStyle(palette.inkFaint)) \(header.value)"
-                                            )
-                                            .font(Theme.mono(11)).foregroundStyle(palette.ink)
-                                            .textSelection(.enabled)
-                                        }
-                                    }
-                                    if let tree = request.bodyTree {
-                                        LongText(
-                                            id: "\(id)/request/body", text: request.body, md: tree, live: false,
-                                            style: .prose(palette))
-                                    }
-                                }
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.raised))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8).strokeBorder(
-                                        palette.border, lineWidth: 1 / scale)
-                                )
-                            }
-                        }
-                    }
+                    LongText(
+                        id: "\(id)/prompt", text: fired.prompt, md: tree, live: false,
+                        style: ProseStyle(size: 14, lineHeight: 22, color: palette.ink))
                 }
                 .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    static func summary(_ request: FiredRequest) -> String {
-        let kind = request.headers.first { $0.name == "content-type" }?.value.split(separator: ";").first?
-            .trimmingCharacters(in: .whitespaces)
-        let bytes = request.body.utf16.count
-        let size = Format.bytes(bytes)
-        return [request.method, kind, size, request.query.isEmpty ? nil : "?\(request.query)"].compactMap { $0 }.filter
-        { !$0.isEmpty }.joined(separator: " · ")
+private struct WebhookEventCard: View {
+    @Environment(\.palette) private var palette
+    @Environment(\.displayScale) private var scale
+    @Environment(TranscriptContext.self) private var context
+    let id: String
+    let fired: TriggerFired
+    let request: FiredRequest
+    var tree: PartTree?
+    var at: Int?
+
+    private static let cardIndent: CGFloat = 24
+
+    private var mark: IconDef {
+        request.sender == "github" ? Icons.github : Icons.bolt
+    }
+
+    private var hasPrompt: Bool {
+        let prompt = fired.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !prompt.isEmpty && prompt != fired.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        let promptOpen = hasPrompt && context.folds.isOpen("\(id)/prompt", false)
+        let payloadOpen = context.folds.isOpen("\(id)/request", false)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                IconView(icon: mark, size: 16).foregroundStyle(palette.ink)
+                Text(fired.title)
+                    .font(Theme.ui(13, .semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if let at {
+                    Text(ChatWords.clock(at))
+                        .font(Theme.ui(11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkFaint)
+                }
+            }
+            if let summary = request.summary, !summary.isEmpty {
+                summaryRow(summary)
+            }
+            HStack(spacing: 18) {
+                if hasPrompt {
+                    cardFold(label: "Prompt", open: promptOpen) {
+                        Haptics.select()
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            context.folds.set("\(id)/prompt", !promptOpen)
+                        }
+                    }
+                }
+                cardFold(label: "Payload · \(Self.payloadSize(request.body))", open: payloadOpen) {
+                    Haptics.select()
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        context.folds.set("\(id)/request", !payloadOpen)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, Self.cardIndent)
+            if promptOpen {
+                LongText(
+                    id: "\(id)/prompt", text: fired.prompt, md: tree, live: false,
+                    style: ProseStyle(size: 14, lineHeight: 22, color: palette.ink)
+                )
+                .padding(.leading, Self.cardIndent)
+                .padding(.top, 4)
+            }
+            if payloadOpen {
+                payloadBox
+                    .padding(.leading, Self.cardIndent)
+                    .padding(.top, 4)
+            }
+        }
+        .padding(.top, 11)
+        .padding(.bottom, 8)
+        .padding(.horizontal, 13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(palette.raised))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous).strokeBorder(
+                palette.border, lineWidth: 1 / scale)
+        )
+    }
+
+    private func summaryRow(_ summary: String) -> some View {
+        let split = Self.splitSummary(summary)
+        return HStack(spacing: 0) {
+            Text(split.subject)
+                .foregroundStyle(palette.secondary)
+                .lineLimit(1)
+                .layoutPriority(1)
+            if !split.happened.isEmpty {
+                Text(split.happened)
+                    .foregroundStyle(palette.inkFaint)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .font(Theme.mono(11.5))
+        .padding(.leading, Self.cardIndent)
+    }
+
+    private func cardFold(label: String, open: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                IconView(icon: Icons.chevron, size: 10)
+                    .foregroundStyle(palette.secondary)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                Text(label)
+                    .font(Theme.ui(12.5))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
+            }
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityValue(open ? "expanded" : "collapsed")
+    }
+
+    private var payloadBox: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !request.headers.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(request.headers.enumerated()), id: \.offset) { _, header in
+                        Text("\(Text(header.name).foregroundStyle(palette.inkFaint)) \(header.value)")
+                            .font(Theme.mono(11))
+                            .foregroundStyle(palette.ink)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            if let bodyTree = request.bodyTree {
+                LongText(
+                    id: "\(id)/request/body", text: request.body, md: bodyTree, live: false,
+                    style: .prose(palette))
+            } else if !request.body.isEmpty {
+                Text(request.body)
+                    .font(Theme.mono(11.5))
+                    .foregroundStyle(palette.ink)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.sunken))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(
+                palette.border, lineWidth: 1 / scale)
+        )
+    }
+
+    static func splitSummary(_ summary: String) -> (subject: String, happened: String) {
+        guard let range = summary.range(of: " · ") else { return (summary, "") }
+        return (String(summary[..<range.lowerBound]), String(summary[range.lowerBound...]))
+    }
+
+    static func payloadSize(_ body: String) -> String {
+        let bytes = body.utf8.count
+        if bytes < 1024 { return "\(bytes) B" }
+        return String(format: "%.1f KB", Double(bytes) / 1024.0)
     }
 }
 

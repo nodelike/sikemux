@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::hmac;
 use reqwest::Method;
-use ring::hmac;
 use serde_json::{json, Map};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;

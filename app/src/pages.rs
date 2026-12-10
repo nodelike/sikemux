@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
 use sikemux_calls::harness::{
-    ListedPage, PageLife, PageParams, PageShare, PagesParams, PinPageParams,
+    ListedPage, PageLife, PageParams, PageShare, PagesParams, PinPageParams, ReceivedKind,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -35,6 +35,9 @@ pub(crate) struct Pages {
     /// Whether the pointer is over the list, which keeps every row where it is.
     pointed: bool,
     arranged: RefCell<list::Arranged>,
+    /// Received teammate item ids already seen this session so only newly arriving items toast once.
+    known_received: HashSet<String>,
+    seeded_received: bool,
 }
 
 /// An artifact belonging to a chat session (own or spawned worker), enriched with desk tab state.
@@ -67,6 +70,8 @@ impl Pages {
             on_desks: BTreeSet::new(),
             pointed: false,
             arranged: RefCell::default(),
+            known_received: HashSet::new(),
+            seeded_received: false,
         }
     }
 
@@ -247,7 +252,6 @@ impl Workbench {
                                 return None;
                             }
                         }
-                        bench.saw_page(&id, cx);
                         let agent = page
                             .desk
                             .clone()
@@ -581,6 +585,81 @@ impl Workbench {
         items
     }
 
+    /// Opens an artifact, chat snapshot, or screenshot received from a teammate.
+    pub(crate) fn open_received_item(
+        &mut self,
+        page: ListedPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sender) = page.from_teammate.clone() {
+            if sender.kind == ReceivedKind::Screenshot {
+                if let Some(image_path) = sender.image_path.clone() {
+                    // Mark read in core quietly so the unread dot clears.
+                    let params = PageParams::new(&page.id).without_html().without_picture();
+                    self.target().call_quietly::<call::ReadPage>(params);
+                    self.show_received_picture(
+                        crate::picture::Picture::File(std::path::PathBuf::from(image_path)),
+                        page.title.into(),
+                        sender,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+        let at = self.target();
+        let agent = self.front_agent().map(|(.., agent)| agent);
+        self.open_page_with(&page.id, agent.as_deref(), at, false, cx);
+    }
+
+    fn notify_new_received_pages(&mut self, pages: &[ListedPage], cx: &mut Context<Self>) {
+        if !self.pages.seeded_received {
+            self.pages.seeded_received = true;
+            for page in pages.iter().filter(|p| p.from_teammate.is_some()) {
+                self.pages.known_received.insert(page.id.clone());
+            }
+            return;
+        }
+        let mut newest: Option<ListedPage> = None;
+        for page in pages {
+            let Some(sender) = &page.from_teammate else {
+                continue;
+            };
+            if self.pages.known_received.insert(page.id.clone())
+                && sender.unread
+                && newest.is_none()
+            {
+                newest = Some(page.clone());
+            }
+        }
+        if let Some(arrived) = newest {
+            if let Some(sender) = &arrived.from_teammate {
+                let noun = match sender.kind {
+                    ReceivedKind::Artifact => t!("an artifact"),
+                    ReceivedKind::Chat => t!("a chat"),
+                    ReceivedKind::Screenshot => t!("a screenshot"),
+                };
+                let text = t!(
+                    "{who} sent you {what}",
+                    who = sender.person.name,
+                    what = noun
+                );
+                let bench_open = cx.weak_entity();
+                let open_page = arrived.clone();
+                self.notify(
+                    toast::acting(text, t!("Open"), move |window, cx| {
+                        let _ = bench_open.update(cx, |bench, cx| {
+                            bench.open_received_item(open_page.clone(), window, cx);
+                        });
+                    }),
+                    cx,
+                );
+            }
+        }
+    }
+
     fn reload_pages(&mut self, folder: &str, target: Target, cx: &mut Context<Self>) {
         let key = (target.place().clone(), folder.to_owned());
         let rev = self.pages.next_generation();
@@ -598,6 +677,7 @@ impl Workbench {
                 }
                 match reply {
                     Ok(pages) => {
+                        bench.notify_new_received_pages(&pages, cx);
                         bench
                             .pages
                             .missing_refresh
@@ -778,6 +858,7 @@ mod tests {
             pinned,
             life,
             shared: None,
+            from_teammate: None,
         }
     }
 

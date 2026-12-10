@@ -149,7 +149,8 @@ macro_rules! setters {
         ///
         /// As for std's `CommandExt::pre_exec`: the hook may call only async-signal-safe
         /// functions.
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
+        #[allow(clippy::disallowed_methods)]
         pub unsafe fn pre_exec(
             &mut self,
             hook: impl FnMut() -> io::Result<()> + Send + Sync + 'static,

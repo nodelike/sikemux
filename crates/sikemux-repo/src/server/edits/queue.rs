@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_view::proof::{ProofKind, RiskTier};
 
 use super::land::{self, NotPut};
 use super::owners::git;
@@ -32,6 +33,7 @@ use super::push::{line, Signing};
 use crate::server::checks;
 use crate::server::connection::blocking;
 use crate::server::merge_queue::{self, Lane};
+use crate::server::repo_above::ReceiptInput;
 use crate::server::worktree::published;
 use crate::server::Core;
 use crate::tasks::config::LandCheck;
@@ -119,6 +121,10 @@ pub struct Queued {
 impl Queued {
     pub fn note(&self) -> &str {
         &self.note
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commits.is_empty()
     }
 }
 
@@ -211,6 +217,9 @@ fn put_in_line(
             Some(at)
                 if (line.waiting.get(at)).is_some_and(|earlier| earlier.head == waiting.head) =>
             {
+                if let Some(earlier) = line.waiting.get_mut(at) {
+                    earlier.push |= waiting.push;
+                }
                 (at, None)
             }
             Some(at) => {
@@ -277,6 +286,24 @@ fn local_only(repo: &Path, branch: &str) -> String {
 fn on_remote(repo: &Path, branch: &str) -> bool {
     let remote = format!("refs/remotes/origin/{branch}");
     git(repo, &["rev-parse", "--verify", "-q", &remote]).is_ok()
+}
+
+pub fn ahead_of_origin(repo: &Path, branch: &str) -> bool {
+    let current = git(repo, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .map(line);
+    if current.as_deref() != Some(branch) {
+        return false;
+    }
+    let local = format!("refs/heads/{branch}");
+    let remote = format!("refs/remotes/origin/{branch}");
+    git(
+        repo,
+        &["rev-list", "--count", &format!("{remote}..{local}")],
+    )
+    .ok()
+    .and_then(|count| count.trim().parse::<usize>().ok())
+    .is_some_and(|count| count > 0)
 }
 
 /// Where the agent's commits wait to land.
@@ -844,10 +871,22 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
         .collect();
     if let Some((laid, why)) = failing_land_check(core, key, &stacked, &ranges, &mut checkout).await
     {
+        core.activity_log().core_used("check.blocked_pre_land");
         send_back(core, key, &laid.waiting, &why);
         return None;
     }
     let to = stacked.top().to_owned();
+    let batch_agents: Vec<String> = stacked
+        .laid
+        .iter()
+        .map(|laid| laid.waiting.agent.clone())
+        .collect();
+    let batch_risk = {
+        let (repo, from, to) = (key.0.clone(), stacked.tip.clone(), to.clone());
+        blocking(move || Ok(changed_risk(&repo, &from, &to)))
+            .await
+            .unwrap_or(RiskTier::Standard)
+    };
     let from = {
         let (repo, base, tip) = (key.0.clone(), key.1.clone(), stacked.tip.clone());
         match blocking(move || Ok(checked_below(&repo, &base, &tip))).await {
@@ -872,6 +911,20 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
         }
     };
     let Some((label, command)) = command else {
+        if batch_risk == RiskTier::Low {
+            record_land_receipt(
+                core,
+                &key.0,
+                ProofKind::FastPath,
+                RiskTier::Low,
+                "fast-path (docs/assets)".to_owned(),
+                0,
+                &to,
+                batch_agents,
+                0,
+                None,
+            );
+        }
         mark_checked(key, stacked.top());
         return Some(stacked);
     };
@@ -893,10 +946,37 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
     let ran = checks::run_in_queue(core, &key.0, path, &command, &front).await;
     let ran = match ran {
         Ok(ran) if ran.passed => {
+            record_land_receipt(
+                core,
+                &key.0,
+                ProofKind::RustCheck,
+                batch_risk,
+                command.clone(),
+                0,
+                &to,
+                batch_agents,
+                ran.took_ms,
+                None,
+            );
             mark_checked(key, stacked.top());
             return Some(stacked);
         }
-        Ok(ran) => ran,
+        Ok(ran) => {
+            core.activity_log().core_used("check.blocked_pre_land");
+            record_land_receipt(
+                core,
+                &key.0,
+                ProofKind::RustCheck,
+                batch_risk,
+                command.clone(),
+                1,
+                &to,
+                batch_agents,
+                ran.took_ms,
+                Some(crate::git::tail(&ran.output)),
+            );
+            ran
+        }
         Err(checks::NotRun::OutOfTime(why))
             if stacked
                 .laid
@@ -1240,6 +1320,19 @@ fn landed(
         onto = laid.tip.clone();
         landed.push((waiting.clone(), laid.commits.clone(), stays));
     }
+    if let Ok(raw_diff) = git(
+        repo,
+        &["diff", "-z", "--name-only", &stacked.tip, &final_tip],
+    ) {
+        let changed: Vec<String> = raw_diff
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !changed.is_empty() {
+            (core.repo_above().memory_land_diff)(core, &project, &changed, &final_tip);
+        }
+    }
     (landed, rebased)
 }
 
@@ -1285,11 +1378,28 @@ async fn check_from(
             .await
             .unwrap_or_default()
     };
-    if let Some((check, files, why)) = land_checks_at(core, key, head, due, &mut checkout).await {
-        if land_checks_at(core, key, from, vec![(check, files)], &mut checkout)
+    let risk = {
+        let (repo, from, head) = (repo.to_owned(), from.to_owned(), head.to_owned());
+        blocking(move || Ok(changed_risk(&repo, &from, &head)))
+            .await
+            .unwrap_or(RiskTier::Standard)
+    };
+    let push_agents = vec![agent.to_owned()];
+    if let Some((check, files, why)) = land_checks_at(
+        core,
+        key,
+        head,
+        due,
+        &mut checkout,
+        Some((&push_agents, risk)),
+    )
+    .await
+    {
+        if land_checks_at(core, key, from, vec![(check, files)], &mut checkout, None)
             .await
             .is_none()
         {
+            core.activity_log().core_used("check.blocked_pre_land");
             return Err(why);
         }
     }
@@ -1298,12 +1408,50 @@ async fn check_from(
         let path = checkout.at(core, repo, head).await?;
         let ran = checks::run_in_queue(core, repo, path, &command, agent).await?;
         if !ran.passed {
+            core.activity_log().core_used("check.blocked_pre_land");
+            record_land_receipt(
+                core,
+                repo,
+                ProofKind::RustCheck,
+                risk,
+                command,
+                1,
+                head,
+                push_agents,
+                ran.took_ms,
+                Some(crate::git::tail(&ran.output)),
+            );
             return Err(format!(
                 "{label} failed on the commits it would push, so they stay unpushed until a fix passes it:\n\n{}{}",
                 crate::git::tail(&ran.output),
                 keep_log(core, agent, &ran.output)
             ));
         }
+        record_land_receipt(
+            core,
+            repo,
+            ProofKind::RustCheck,
+            risk,
+            command,
+            0,
+            head,
+            push_agents,
+            ran.took_ms,
+            None,
+        );
+    } else if risk == RiskTier::Low {
+        record_land_receipt(
+            core,
+            repo,
+            ProofKind::FastPath,
+            RiskTier::Low,
+            "fast-path (docs/assets)".to_owned(),
+            0,
+            head,
+            push_agents,
+            0,
+            None,
+        );
     }
     mark_checked(key, head);
     Ok(())
@@ -1359,13 +1507,20 @@ async fn failing_land_check<'a>(
 ) -> Option<(&'a Laid, String)> {
     for (laid, (from, to)) in stacked.laid.iter().zip(ranges) {
         let (repo, range) = (key.0.clone(), (from.clone(), to.clone()));
-        let due = blocking(move || Ok(land_checks_due(&repo, &range.0, &range.1)))
-            .await
-            .unwrap_or_default();
+        let (due, risk) = blocking(move || {
+            let due = land_checks_due(&repo, &range.0, &range.1);
+            let risk = changed_risk(&repo, &range.0, &range.1);
+            Ok((due, risk))
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), RiskTier::Standard));
         if due.is_empty() {
             continue;
         }
-        let Some((check, files, why)) = land_checks_at(core, key, to, due, checkout).await else {
+        let agents = vec![laid.waiting.agent.clone()];
+        let Some((check, files, why)) =
+            land_checks_at(core, key, to, due, checkout, Some((&agents, risk))).await
+        else {
             continue;
         };
         let (repo, at) = (key.0.clone(), from.clone());
@@ -1379,7 +1534,7 @@ async fn failing_land_check<'a>(
         if older.is_empty() {
             return Some((laid, why));
         }
-        if land_checks_at(core, key, from, vec![(check, older)], checkout)
+        if land_checks_at(core, key, from, vec![(check, older)], checkout, None)
             .await
             .is_none()
         {
@@ -1396,9 +1551,11 @@ async fn land_checks_at(
     commit: &str,
     due: Vec<(LandCheck, Vec<String>)>,
     queue_checkout: &mut QueueCheckout,
+    receipt_for: Option<(&[String], RiskTier)>,
 ) -> Option<(LandCheck, Vec<String>, String)> {
     let checkout = queue_checkout.at(core, &key.0, commit).await.ok()?;
-    let (owner, project) = (core.clone(), key.0.clone());
+    let (owner, project, commit_owned) = (core.clone(), key.0.clone(), commit.to_owned());
+    let record_ctx = receipt_for.map(|(agents, tier)| (agents.to_vec(), tier));
     blocking(move || {
         let untrusted = super::generate::trust_needed_for(&owner, &project, &checkout, |config| {
             !config.land_checks.is_empty()
@@ -1406,7 +1563,28 @@ async fn land_checks_at(
         Ok(match untrusted {
             Some(_) => None,
             None => due.into_iter().find_map(|(check, files)| {
-                let why = run_land_check(&checkout, &check, &files)?;
+                let started = std::time::Instant::now();
+                let outcome = run_land_check(&checkout, &check, &files);
+                let took_ms = started.elapsed().as_millis() as u64;
+                if let Some((agents, tier)) = &record_ctx {
+                    let (exit_code, excerpt) = match &outcome {
+                        None => (0, None),
+                        Some(why) => (1, Some(why.clone())),
+                    };
+                    record_land_receipt(
+                        &owner,
+                        &project,
+                        ProofKind::LandCheck,
+                        *tier,
+                        check.label.clone(),
+                        exit_code,
+                        &commit_owned,
+                        agents.clone(),
+                        took_ms,
+                        excerpt,
+                    );
+                }
+                let why = outcome?;
                 Some((check, files, why))
             }),
         })
@@ -1414,6 +1592,47 @@ async fn land_checks_at(
     .await
     .ok()
     .flatten()
+}
+
+fn changed_risk(repo: &Path, from: &str, to: &str) -> RiskTier {
+    let Ok(changed) = git(repo, &["diff", "-z", "--name-only", from, to]) else {
+        return RiskTier::Standard;
+    };
+    RiskTier::classify_paths(changed.split('\0'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_land_receipt(
+    core: &Core,
+    repo: &Path,
+    kind: ProofKind,
+    tier: RiskTier,
+    command: String,
+    exit_code: i32,
+    commit: &str,
+    agents: Vec<String>,
+    duration_ms: u64,
+    output_excerpt: Option<String>,
+) {
+    let project = core.workspaces().project_of(repo);
+    let tree_hash = git(repo, &["rev-parse", &format!("{commit}^{{tree}}")])
+        .map(line)
+        .unwrap_or_else(|_| commit.to_owned());
+    (core.repo_above().board_record_receipt)(
+        core,
+        &project,
+        ReceiptInput {
+            kind,
+            tier,
+            command,
+            exit_code,
+            tree_hash,
+            commit: Some(commit.to_owned()),
+            agents,
+            duration_ms,
+            output_excerpt,
+        },
+    );
 }
 
 /// The `landChecks` of `sikemux.json` at `to` whose paths the change from `from` touches, each

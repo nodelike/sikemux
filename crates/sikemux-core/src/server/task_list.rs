@@ -55,7 +55,6 @@ fn call_row(call: &PersonCall) -> TaskRow {
         section: TaskSection::ForYou,
         title: call.name().to_owned(),
         fact: Some(TaskFact::Call {
-            call: call.kind,
             choices: count(call.options.len()),
             page: call.page.is_some(),
             pictures: count(
@@ -74,6 +73,7 @@ fn call_row(call: &PersonCall) -> TaskRow {
         since: call.raised_at,
         dropped: None,
         asked: false,
+        proof: call.proof.clone(),
     }
 }
 
@@ -96,13 +96,11 @@ pub(crate) fn words(tasks: &ProjectTasks, ago: impl Fn(u64) -> String) -> Vec<St
     }
     let sections = [
         (TaskSection::ForYou, "for the person"),
-        (
-            TaskSection::Finished,
-            "finished, not yet opened by the person",
-        ),
+        (TaskSection::Finished, "finished, needs verification"),
         (TaskSection::Moving, "moving"),
         (TaskSection::Queued, "queued"),
         (TaskSection::Dropped, "dropped"),
+        (TaskSection::Verified, "verified and folded"),
     ];
     let counts: Vec<String> = (sections.into_iter())
         .filter_map(|(section, words)| {

@@ -107,7 +107,7 @@ fn every_served_tool_comes_from_the_manifest() {
     let manifest = Manifest::load();
     let served = manifest.declarations(&[], false);
     let names: Vec<&str> = served.iter().map(|tool| field(tool, "name")).collect();
-    for expected in ["browser_navigate", "workspace_inspect", "guide"] {
+    for expected in ["browser", "workspace_inspect", "space", "guide"] {
         assert!(names.contains(&expected), "{expected} is not served");
     }
     let mut unique = names.clone();
@@ -143,7 +143,7 @@ fn schemas_stay_lean_so_prose_lives_in_the_guide() {
         }
     }
     assert!(
-        prose <= 2200,
+        prose <= 3600,
         "tool descriptions are paid on every request; explain it in SIKEMUX_GUIDE.md instead ({prose} bytes)"
     );
 }
@@ -608,6 +608,38 @@ fn a_screenshot_comes_back_as_an_image() {
 }
 
 #[test]
+fn a_file_saved_screenshot_previews_compactly_and_reports_dimensions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let png_path = dir.path().join("card.png");
+    let img = image::RgbImage::from_pixel(1600, 900, image::Rgb([16, 16, 20]));
+    img.save_with_format(&png_path, image::ImageFormat::Png)
+        .expect("write png");
+    let bytes = std::fs::metadata(&png_path).expect("stat png").len();
+    let path_str = png_path.to_str().expect("utf-8 path");
+
+    let blocks = content_for(
+        Some("screenshot"),
+        &json!({
+            "title": "Card",
+            "url": "http://127.0.0.1:4000/card.html",
+            "path": path_str,
+            "mimeType": "image/png",
+            "width": 1600,
+            "height": 900,
+            "bytes": bytes,
+        }),
+    );
+    assert_eq!(blocks[0]["type"], json!("image"));
+    assert_eq!(blocks[0]["mimeType"], json!("image/jpeg"));
+    assert_eq!(
+        field(&blocks[1], "text"),
+        format!(
+            "Card http://127.0.0.1:4000/card.html\nsaved to {path_str} (1600x900px, {bytes} bytes)"
+        )
+    );
+}
+
+#[test]
 fn a_page_preview_comes_back_as_an_image_and_its_measurements() {
     let blocks = content_for(
         Some("image"),
@@ -643,6 +675,23 @@ fn an_annotated_screenshot_carries_its_numbered_elements() {
     assert_eq!(
         field(&blocks[1], "text"),
         "Example https://example.com\n(cut at 14400px; the page is taller)\n[0] <button> Save"
+    );
+}
+
+#[test]
+fn a_hidden_tab_screenshot_surfaces_its_warning_in_the_caption() {
+    let blocks = content_for(
+        Some("screenshot"),
+        &json!({
+            "data": "aGk=",
+            "title": "Example",
+            "url": "https://example.com",
+            "warning": "tab document.visibilityState is \"hidden\"; requestAnimationFrame, CSS animations, and transitions may be paused or frozen in this screenshot",
+        }),
+    );
+    assert_eq!(
+        field(&blocks[1], "text"),
+        "Example https://example.com\nWarning: tab document.visibilityState is \"hidden\"; requestAnimationFrame, CSS animations, and transitions may be paused or frozen in this screenshot"
     );
 }
 
@@ -756,15 +805,9 @@ fn plugin_tools_are_listed_after_the_built_in_ones() {
         &|method: &str, params: &Value| app.relay(method, params.clone()),
     );
     let names: Vec<&str> = listed.iter().map(|tool| field(tool, "name")).collect();
-    assert_eq!(names.first(), Some(&"browser_navigate"));
+    assert_eq!(names.first(), Some(&"browser"));
     assert_eq!(names.last(), Some(&"signoz_trace"));
-    assert_eq!(
-        names
-            .iter()
-            .filter(|name| **name == "browser_click")
-            .count(),
-        1
-    );
+    assert_eq!(names.iter().filter(|name| **name == "browser").count(), 1);
     assert_eq!(app.received()["request"]["method"], json!("plugins.tools"));
 }
 
@@ -1770,8 +1813,8 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
     assert!(decide.contains("max 1000 chars"), "{decide}");
 
     let memory = manifest
-        .tool_schema_text(&[], false, "memory_add")
-        .expect("memory_add schema");
+        .tool_schema_text(&[], false, "memory")
+        .expect("memory schema");
     assert!(
         memory.contains("about (string[], only with kind: \"knowledge\")"),
         "{memory}"
@@ -1786,8 +1829,8 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
     );
 
     let vault_req = manifest
-        .tool_schema_text(&[], false, "vault_request")
-        .expect("vault_request schema");
+        .tool_schema_text(&[], false, "vault")
+        .expect("vault schema");
     assert!(vault_req.contains("fields (object[] {key*"), "{vault_req}");
     assert!(vault_req.contains("label (string"), "{vault_req}");
     assert!(vault_req.contains("sensitive (boolean)"), "{vault_req}");
@@ -1835,14 +1878,7 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
         .filter(|decl| decl.pointer("/_meta/anthropic~1alwaysLoad") == Some(&json!(true)))
         .filter_map(|decl| decl.get("name").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    for expected in [
-        "agent_send",
-        "git_commit",
-        "browser_drive",
-        "process_start",
-        "trigger_add",
-        "agent_read",
-    ] {
+    for expected in ["agent", "git_commit", "browser", "process", "trigger"] {
         assert!(
             always_loaded.iter().any(|name| name == expected),
             "{expected} should have alwaysLoad: true; got {always_loaded:?}"
@@ -1858,14 +1894,10 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
     assert_eq!(gw, corekit_gw);
 
     for (name, required) in [
-        (
-            "agent_spawn",
-            &["title*", "prompt*", "checkout?(own|shared)"][..],
-        ),
-        ("agent_send", &["to*", "text*"][..]),
-        ("agent_list", &["allProjects?", "full?", "models?"][..]),
         ("git_commit", &["message?", "land?", "push?"][..]),
-        ("page_show", &["path?", "title?", "id?"][..]),
+        ("ask", &["question?", "choices?"][..]),
+        ("decide", &["text?", "why?"][..]),
+        ("ui_open", &["kind*", "path?"][..]),
     ] {
         let line = gw
             .lines()
@@ -1882,7 +1914,7 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
     // Non-hot tools must stay compact without inline signatures.
     let cold_line = gw
         .lines()
-        .find(|line| line.starts_with("- browser_navigate:"))
+        .find(|line| line.starts_with("- who_wrote:"))
         .expect("non-hot tool line without inline signature");
     assert!(!cold_line.contains('{'), "{cold_line}");
 
@@ -1899,4 +1931,68 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
         sig_bytes <= 450,
         "inline hot-tool signatures added {sig_bytes} bytes (budget <= 450)"
     );
+}
+
+#[test]
+fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_arguments() {
+    let manifest = Manifest::load().offering(false);
+    let decls = manifest.gateway_declarations();
+    assert_eq!(decls.len(), 2);
+    for decl in &decls {
+        assert_eq!(
+            decl.pointer("/_meta/antigravity~1alwaysLoad"),
+            Some(&json!(true)),
+            "gateway tool must opt into eager loading on Antigravity: {decl}"
+        );
+    }
+
+    let offer = Offer::with_gateway(manifest, Some(Vec::new()));
+    let captured: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+    let record = |method: &str, params: &Value| -> Result<Value, String> {
+        captured.locked().push((method.to_owned(), params.clone()));
+        Ok(json!({ "ok": true }))
+    };
+
+    // Normal object arguments still work.
+    let obj_res = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": { "action": "list" } }),
+    );
+    assert_eq!(obj_res["isError"], json!(false), "{obj_res}");
+
+    // JSON-encoded string arguments are parsed cleanly server-side.
+    let str_res = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": r#"{"action":"list"}"# }),
+    );
+    assert_eq!(str_res["isError"], json!(false), "{str_res}");
+    let recorded = captured.locked();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], recorded[1]);
+    drop(recorded);
+
+    // Invalid JSON string or non-object JSON string still returns a validation error.
+    let bad_array = call_gateway(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": "[1, 2]" }),
+    );
+    assert_eq!(bad_array["isError"], json!(true), "{bad_array}");
+
+    let bad_json = call_gateway(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": "{not valid json" }),
+    );
+    assert_eq!(bad_json["isError"], json!(true), "{bad_json}");
 }

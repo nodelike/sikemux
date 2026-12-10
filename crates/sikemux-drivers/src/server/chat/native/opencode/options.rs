@@ -290,7 +290,7 @@ mod tests {
 
     #[tokio::test]
     async fn cold_start_waits_for_models_even_when_plugins_are_already_ready() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let model_calls = Arc::new(AtomicUsize::new(0));
@@ -370,7 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn cold_start_retries_transient_transport_error_on_model_probe() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));

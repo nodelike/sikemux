@@ -193,6 +193,8 @@ pub(crate) fn asked(
         };
         return said_under(core, filed, asker, said);
     }
+    core.space().taint().clear_turn_taint(agent);
+    core.space().taint().allow_origins_in_text(agent, text);
     if filed.is_some() {
         let said = AskSaid {
             at,

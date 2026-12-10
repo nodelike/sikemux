@@ -50,10 +50,8 @@ const PACKAGE_SIZES_TIMEOUT: Duration = Duration::from_secs(10);
 const LOW_WARNING_PACKAGES_TIMEOUT: Duration = Duration::from_secs(4);
 const PACKAGE_SIZES_CMD: &str = r#"pm list packages -3 -f | while IFS= read -r line; do p=${line#package:}; [ "$p" = "$line" ] && continue; pkg=${p##*=}; apk=${p%=*}; dir=${apk%/*}; set -- $(du -sk "$dir" 2>/dev/null); kb=$1; if [ -z "$kb" ]; then set -- $(du -sk "$apk" 2>/dev/null); kb=$1; fi; printf '%s %s\n' "${kb:-0}" "$pkg"; done"#;
 const DISPLAY_PROBE_CMD: &str = "wm size; echo '---'; wm density";
-const ATTACH_PROBE_CMD: &str =
-    "wm size; echo '---'; wm density; echo '---'; settings get system font_scale; echo '---'; getprop sys.boot_completed; echo '---'; pidof system_server";
-const RUNTIME_PROBE_CMD: &str =
-    "pidof system_server; echo '---'; service check window; echo '---'; service check activity; echo '---'; df -k /data; echo '---'; service check accessibility";
+const ATTACH_PROBE_CMD: &str = "wm size; echo '---'; wm density; echo '---'; settings get system font_scale; echo '---'; getprop sys.boot_completed; echo '---'; pidof system_server";
+const RUNTIME_PROBE_CMD: &str = "pidof system_server; echo '---'; service check window; echo '---'; service check activity; echo '---'; df -k /data; echo '---'; service check accessibility";
 const SWIPE_STEP: f64 = 1.0 / 60.0;
 
 /// Whether `udid` names an Android device rather than an iOS simulator.
@@ -99,6 +97,7 @@ struct Target {
     serial: Option<String>,
     avd: Option<String>,
     grpc: Option<(u16, String)>,
+    pid: Option<u32>,
 }
 
 impl Android {
@@ -351,6 +350,7 @@ impl Android {
                 serial: Some(serial.to_owned()),
                 avd: None,
                 grpc: None,
+                pid: None,
             };
         }
         let avd = udid.strip_prefix(VIRTUAL).unwrap_or(udid).to_owned();
@@ -360,6 +360,7 @@ impl Android {
             .find(|running| running.avd == avd);
         Target {
             serial: running.as_ref().map(|running| running.serial.clone()),
+            pid: running.as_ref().and_then(|running| running.pid),
             grpc: running.and_then(|running| running.grpc),
             avd: Some(avd),
         }
@@ -888,14 +889,38 @@ impl Android {
         match kind {
             "boot" => self.boot(&udid, limit).await,
             "shutdown" => {
-                let serial = self.serial(&udid).await?;
-                self.forget(&serial);
-                if serial.starts_with("emulator-") {
-                    self.flush_emulator_disk(&serial).await;
-                    self.adb(&["-s", &serial, "emu", "kill"], Duration::from_secs(30))
-                        .await?;
+                let target = self.target(&udid);
+                let serial = self.serial(&udid).await;
+                match serial {
+                    Ok(serial) => {
+                        self.forget(&serial);
+                        if serial.starts_with("emulator-") {
+                            self.flush_emulator_disk(&serial).await;
+                            if let Err(error) = self
+                                .adb(&["-s", &serial, "emu", "kill"], Duration::from_secs(30))
+                                .await
+                            {
+                                if let Some(pid) =
+                                    target.pid.filter(|pid| crate::claims::alive(*pid))
+                                {
+                                    terminate_emulator_pid(pid).await;
+                                } else {
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        Ok(json!({}))
+                    }
+                    Err(error) => {
+                        if udid.starts_with(VIRTUAL) {
+                            if let Some(pid) = target.pid.filter(|pid| crate::claims::alive(*pid)) {
+                                terminate_emulator_pid(pid).await;
+                                return Ok(json!({}));
+                            }
+                        }
+                        Err(error)
+                    }
                 }
-                Ok(json!({}))
             }
             "chrome" => Ok(json!({ "chrome": null })),
             "mask" => Ok(json!({ "mask": null, "corner": self.corner(&udid).await })),
@@ -1776,23 +1801,36 @@ impl Android {
 
     /// Shuts down the emulators named, as Sikemux quits; phones stay as they are.
     pub fn shut_down(&self, udids: &[String]) {
-        let Ok(adb) = self.adb_path() else {
-            return;
-        };
+        let adb = self.adb_path().ok();
         for udid in udids {
-            if let Some(serial) = self
-                .target(udid)
-                .serial
-                .filter(|_| udid.starts_with(VIRTUAL))
-            {
-                let _ = sikemux_process::user_environment::command(&adb)
+            if !udid.starts_with(VIRTUAL) {
+                continue;
+            }
+            let target = self.target(udid);
+            if let (Some(adb), Some(serial)) = (&adb, target.serial) {
+                let _ = sikemux_process::user_environment::command(adb)
                     .args(["-s", &serial, "emu", "kill"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn();
+            } else if let Some(pid) = target.pid.filter(|pid| crate::claims::alive(*pid)) {
+                sikemux_process::terminate_tree(pid, false);
             }
         }
+    }
+}
+
+async fn terminate_emulator_pid(pid: u32) {
+    sikemux_process::terminate_tree(pid, false);
+    for _ in 0..10 {
+        if !crate::claims::alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if crate::claims::alive(pid) {
+        sikemux_process::terminate_tree(pid, true);
     }
 }
 
@@ -3832,6 +3870,20 @@ esac
         let shot_req: Value =
             serde_json::from_str(&std::fs::read_to_string(&last_shot_req).unwrap()).unwrap();
         assert_eq!(shot_req["pointSize"], json!(true));
+
+        android
+            .request(
+                "screenshot",
+                fields(json!({ "udid": "adb:pixel", "format": "png", "pointSize": false })),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("full resolution screenshot");
+        let full_req: Value =
+            serde_json::from_str(&std::fs::read_to_string(&last_shot_req).unwrap()).unwrap();
+        assert_eq!(full_req["pointSize"], json!(false));
+        assert_eq!(full_req["scale"], json!(1.0));
+        assert_eq!(full_req["format"], json!("png"));
         android.drain();
     }
 

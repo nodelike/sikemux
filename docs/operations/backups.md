@@ -48,21 +48,24 @@ abort incomplete multipart uploads after 1 day.
 
 ## The key
 
-The owner generates the key on their own computer, never on citadel:
+The owner generates a post-quantum `MLKEM768-X25519` key (`age` v1.4.0+, or `age-keygen -pq` on
+v1.3.x) on their own computer, never on citadel:
 
 ```sh
-age-keygen -o sikemux-backup.key        # prints the public key, age1...
+age-keygen -o sikemux-backup.key        # prints the public key, age1pq1...
 security add-generic-password -a sikemux -s "Sikemux backup key" \
   -w "$(grep AGE-SECRET-KEY sikemux-backup.key)"
 ```
 
-Keep a second copy of the `AGE-SECRET-KEY-1...` line in the private records repository, then
+Keep a second copy of the `AGE-SECRET-KEY-PQ-1...` line in the private records repository, then
 delete `sikemux-backup.key`. Losing every copy makes every backup unreadable. Put the public
 key on its own line in `/etc/sikemux/backup-recipients.txt`; the file can list more than one
-key, and each listed key can open new backups.
+`age1pq1...` key, and each listed key can open new backups.
 
-To change keys, add the new public key, wait 30 days for every backup to be encrypted to it,
-then remove the old one.
+To rotate keys, add the new `age1pq1...` public key, wait 30 days for every backup to be
+encrypted to it, then remove the old one. When migrating off a legacy X25519 key, replace the
+old recipient immediately (never mix legacy and PQ recipients) and keep the old secret key
+offline for 30 days until older backups expire.
 
 ## Monthly restore drill
 

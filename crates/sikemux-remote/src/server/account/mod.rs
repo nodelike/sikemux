@@ -26,7 +26,7 @@ pub use allowance::refresh as refresh_allowance;
 pub use code::sign_in_by_code;
 pub use orgs::{policy as org_policy, refresh as refresh_orgs, OrgPolicy};
 pub use sikemux_calls::account::AccountPictureParams;
-pub use sikemux_calls::account::{SeatFoldLink, SignInCode, SignInPage};
+pub use sikemux_calls::account::{JoinedOrg, SeatFoldLink, SignInCode, SignInPage};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +43,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::accounts::protocol::{
     AccountProfile, Device, FoldIntent, FoldStart, FoldWhy, MacSignIn, MacSignInFinish,
-    MacSignInState,
+    MacSignInState, Org, OrgJoin,
 };
 use sikemux_view::device::{AccountInfo, AccountOrg};
 use sikemux_wire::protocol::HostRegistration;
@@ -113,6 +113,7 @@ pub struct Account {
     /// The orgs in what clients are sent are what the account answered, not empty because this
     /// host has not heard.
     orgs_heard: AtomicBool,
+    last_fold_id: Mutex<Option<String>>,
     flight: Mutex<Option<Flight>>,
     profile_tried: Mutex<Option<Instant>>,
 }
@@ -127,6 +128,12 @@ impl Account {
         let shown = self.shown.locked();
         let heard = self.orgs_heard.load(Ordering::Acquire);
         (shown.as_ref().filter(|_| heard)).map(|shown| shown.orgs.clone())
+    }
+
+    /// Sets the account view directly for in-process tests without contacting the accounts server.
+    pub fn stand_in(&self, info: AccountInfo) {
+        *self.shown.locked() = Some(info);
+        self.orgs_heard.store(true, Ordering::Release);
     }
 }
 
@@ -206,6 +213,10 @@ pub async fn show(core: &Core) {
         }
         saved = None;
     }
+    if owner.is_none() {
+        *core.account().last_fold_id.locked() = None;
+    }
+    let last_fold_id = core.account().last_fold_id.locked().clone();
     let mut orgs_heard = false;
     let shown = match (owner, folder(core)) {
         (None, _) => None,
@@ -237,6 +248,7 @@ pub async fn show(core: &Core) {
                 features: allowance
                     .map(|allowance| allowance.features.into_iter().map(feature_name).collect()),
                 orgs: orgs.unwrap_or_default(),
+                last_fold_id,
             })
         }
         (Some(_), None) => Some(AccountInfo {
@@ -247,6 +259,7 @@ pub async fn show(core: &Core) {
             flags: Vec::new(),
             features: None,
             orgs: Vec::new(),
+            last_fold_id,
         }),
     };
     let changed = {
@@ -258,6 +271,7 @@ pub async fn show(core: &Core) {
     };
     if changed {
         core.changed(What::Read(Topic::Account));
+        (core.remote_above().account_changed)(core);
         (core.remote_above().check_updates_soon)(core);
     }
 }
@@ -328,6 +342,14 @@ async fn refresh_profile(core: &Core) {
 /// The account's picture, while `hash` names the one cached.
 pub async fn picture(core: &Core, hash: &str) -> Option<PictureData> {
     let (mime, bytes) = profile::picture(&folder(core)?, hash).await?;
+    Some(PictureData {
+        mime: mime.to_string(),
+        data: STANDARD.encode(bytes),
+    })
+}
+
+pub async fn org_logo(core: &Core, id: &str) -> Option<PictureData> {
+    let (mime, bytes) = orgs::logo(&folder(core)?, id).await?;
     Some(PictureData {
         mime: mime.to_string(),
         data: STANDARD.encode(bytes),
@@ -428,10 +450,16 @@ pub fn cancel_sign_in(core: &Core) {
 /// online. Paired devices stay: they are the host's own list, approved one by
 /// one.
 pub async fn sign_out(core: &Arc<Core>, peer: &Peer) -> CoreResult<()> {
+    *core.account().last_fold_id.locked() = None;
     remote::set_owner(core, None, peer).await?;
     forget(core).await?;
     show(core).await;
     Ok(())
+}
+
+pub async fn note_fold_done(core: &Core, fold_id: String) {
+    *core.account().last_fold_id.locked() = Some(fold_id);
+    show(core).await;
 }
 
 pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
@@ -448,8 +476,20 @@ pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
         intent.secret
     );
     Ok(SeatFoldLink {
+        id: intent.id,
         url,
         expires_at: intent.expires_at,
+    })
+}
+
+pub async fn join_org(core: &Core, token: String) -> CoreResult<JoinedOrg> {
+    let body = serde_json::to_value(OrgJoin { token })?;
+    let org: Org = as_host(core, Method::POST, "/v1/orgs/join", Some(body)).await?;
+    orgs::refresh(core).await;
+    allowance::refresh(core).await;
+    Ok(JoinedOrg {
+        id: org.id,
+        name: org.name,
     })
 }
 

@@ -100,38 +100,6 @@ fn scope_of(core: &Core, projects: Vec<String>) -> Scope {
     })
 }
 
-/// The file of `session`, a session of `agent` that `agent_id` ran, and the account it runs on.
-/// Accounts can share one sessions folder, so where the file lies names the account only when
-/// nothing recorded it, and then the one the person chose comes first among those sharing it.
-pub(crate) fn session_file(
-    core: &Core,
-    agent_id: &str,
-    agent: AgentKind,
-    session: &str,
-    project: &str,
-) -> Option<(PathBuf, Option<String>)> {
-    let (file, kept_on) = providers(core)
-        .into_iter()
-        .filter(|provider| provider.agent == agent)
-        .find_map(|provider| {
-            let root = crate::agent_accounts::folders::root(
-                agent.as_str(),
-                provider.config_path.as_deref(),
-            )?;
-            crate::sessions::transcript::find(agent, &root, Some(project), session)
-                .map(|file| (file, provider.config_path))
-        })?;
-    let account = recorded_account(core, agent_id, agent).unwrap_or_else(|| {
-        let chosen = chosen_account(core, agent);
-        if sessions_shared(agent.as_str(), chosen.as_deref(), kept_on.as_deref()) {
-            chosen
-        } else {
-            kept_on
-        }
-    });
-    Some((file, account))
-}
-
 /// The account folder to ask `agent_id`'s CLI on: the one it runs on, else the one the person
 /// chose.
 pub(crate) fn account_of(core: &Core, agent_id: &str, agent: AgentKind) -> Option<String> {

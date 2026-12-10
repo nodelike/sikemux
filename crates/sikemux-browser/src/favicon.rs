@@ -337,7 +337,7 @@ mod tests {
     async fn answer_once(head: String, body: Vec<u8>) -> Url {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}/icon", listener.local_addr().unwrap())).unwrap();
         tokio::spawn(async move {

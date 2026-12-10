@@ -1,14 +1,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::Arc;
 
-use flate2::read::GzDecoder;
 use gpui_kit::{App, Global, Image, ImageFormat};
 use sikemux_view::workspace::AgentFace;
 use sikemux_wire::protocol::AgentGroup;
 
-include!(concat!(env!("OUT_DIR"), "/faces.rs"));
+static FACES_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/faces.bin.zst"));
 
 /// Every colour of a shape, each drawn in every state.
 type Drawings = Vec<HashMap<String, String>>;
@@ -103,8 +102,24 @@ pub fn image(face: &AgentFace, group: AgentGroup, cx: &App) -> Option<Arc<Image>
 }
 
 fn unpack(shape: &str) -> Option<Drawings> {
-    let (_, packed) = DRAWINGS.iter().find(|(name, _)| *name == shape)?;
-    let mut json = String::new();
-    GzDecoder::new(*packed).read_to_string(&mut json).ok()?;
-    serde_json::from_str(&json).ok()
+    let mut reader = zstd::stream::read::Decoder::new(FACES_PACK).ok()?;
+    let mut len_buf = [0u8; 4];
+    loop {
+        match reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return None,
+            Err(_) => return None,
+        }
+        let name_len = u32::from_le_bytes(len_buf) as usize;
+        let mut name_buf = vec![0u8; name_len];
+        reader.read_exact(&mut name_buf).ok()?;
+        reader.read_exact(&mut len_buf).ok()?;
+        let json_len = u32::from_le_bytes(len_buf) as u64;
+        if name_buf.as_slice() == shape.as_bytes() {
+            let mut json = Vec::with_capacity(usize::try_from(json_len).ok()?);
+            reader.take(json_len).read_to_end(&mut json).ok()?;
+            return serde_json::from_slice(&json).ok();
+        }
+        io::copy(&mut reader.by_ref().take(json_len), &mut io::sink()).ok()?;
+    }
 }

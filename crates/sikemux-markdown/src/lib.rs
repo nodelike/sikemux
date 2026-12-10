@@ -6,6 +6,7 @@ mod autolink;
 mod delimiters;
 mod doc;
 mod fences;
+mod lists;
 mod mend;
 mod mentions;
 pub mod paths;
@@ -251,14 +252,19 @@ fn read(text: &str, options: MarkdownOptions, skip: usize) -> (Vec<MdElement>, V
         footnotes: Vec::new(),
         picture: None,
     };
-    let indented = fences::indent_item_fences(text);
+    let separated = lists::separate_continued_lists(text);
+    let (text_lists, list_moves) = match &separated {
+        Some((separated, moved)) => (separated.as_str(), Some(moved)),
+        None => (text, None),
+    };
+    let indented = fences::indent_item_fences(text_lists);
     let (text_read, indents) = match &indented {
         Some((indented, moved)) => (indented.as_str(), Some(moved)),
-        None => (text, None),
+        None => (text_lists, None),
     };
     let rewritten = options
         .math
-        .then(|| delimiters::as_dollars(text_read))
+        .then(|| delimiters::prepare_math(text_read))
         .flatten();
     let (read, moved) = match &rewritten {
         Some((dollars, moved)) => (dollars.as_str(), Some(moved)),
@@ -268,6 +274,7 @@ fn read(text: &str, options: MarkdownOptions, skip: usize) -> (Vec<MdElement>, V
         if builder.stack.is_empty() {
             let start = moved.map_or(range.start, |moved| moved.original(range.start));
             let start = indents.map_or(start, |moved| moved.original(start));
+            let start = list_moves.map_or(start, |moved| moved.original(start));
             builder.opening.get_or_insert(start);
         }
         builder.event(event);
@@ -938,17 +945,30 @@ impl Builder {
             Kind::Quote => MdElement::Quote {
                 c: self.children(frame.children),
             },
-            Kind::List(Some(start)) => MdElement::Ol {
-                start: (start != 1).then_some(start),
-                c: self.children(frame.children),
-            },
-            Kind::List(None) => MdElement::Ul {
-                c: self.children(frame.children),
-            },
-            Kind::Item(checked) => MdElement::Li {
-                checked,
-                c: self.children(frame.children),
-            },
+            Kind::List(Some(start)) => {
+                let c = self.children(frame.children);
+                if c.is_empty() {
+                    return;
+                }
+                MdElement::Ol {
+                    start: (start != 1).then_some(start),
+                    c,
+                }
+            }
+            Kind::List(None) => {
+                let c = self.children(frame.children);
+                if c.is_empty() {
+                    return;
+                }
+                MdElement::Ul { c }
+            }
+            Kind::Item(checked) => {
+                let c = self.children(frame.children);
+                if !has_visible_content(&c) {
+                    return;
+                }
+                MdElement::Li { checked, c }
+            }
             Kind::FootnoteDefinition(n) => MdElement::Fndef {
                 n,
                 c: self.children(frame.children),
@@ -1042,6 +1062,46 @@ impl Builder {
             }
         };
         self.push_element(element);
+    }
+}
+
+fn is_zero_width(c: char) -> bool {
+    matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+}
+
+fn has_visible_content(nodes: &[MdNode]) -> bool {
+    nodes.iter().any(node_has_visible_content)
+}
+
+fn node_has_visible_content(node: &MdNode) -> bool {
+    match node {
+        MdNode::Text(text) => text
+            .chars()
+            .any(|c| !c.is_whitespace() && !is_zero_width(c)),
+        MdNode::Element(element) => match element {
+            MdElement::P { c }
+            | MdElement::H { c, .. }
+            | MdElement::Quote { c }
+            | MdElement::Ul { c }
+            | MdElement::Ol { c, .. }
+            | MdElement::Li { c, .. }
+            | MdElement::Fndef { c, .. }
+            | MdElement::Em { c }
+            | MdElement::Strong { c }
+            | MdElement::Del { c }
+            | MdElement::Faint { c }
+            | MdElement::A { c, .. }
+            | MdElement::Path { c, .. }
+            | MdElement::Div { c, .. } => has_visible_content(c),
+            MdElement::Code { v, .. } => !v.trim().is_empty(),
+            MdElement::Br => false,
+            MdElement::Pre { .. }
+            | MdElement::Hr
+            | MdElement::Table { .. }
+            | MdElement::Img { .. }
+            | MdElement::Fnref { .. }
+            | MdElement::Details { .. } => true,
+        },
     }
 }
 

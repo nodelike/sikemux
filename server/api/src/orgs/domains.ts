@@ -17,11 +17,13 @@ import { seatLimitsByOrg, seatsHeldByOrg } from "../billing/seats.ts";
 import type { Tables } from "../db.ts";
 import { badRequest, conflict, notFound, readBody } from "../http.ts";
 import { perUser, type RateLimiter } from "../limits.ts";
+import { domainOf } from "../account/proofs.ts";
 import {
   admit,
   idParam,
   isUuid,
   membership,
+  normalizeSeatEmail,
   orgBody,
   orgIdOf,
   requireRole,
@@ -114,19 +116,19 @@ export async function offersFor(
 }
 
 /**
- * The domain of the work address proven in `sitting`, used up by this join. Only a proof made in
+ * The domain and verified address proven in `sitting`, used up by this join. Only a proof made in
  * that sitting on this account, under half an hour ago, labelled for this org, counts.
  */
-async function sittingDomains(
+async function sittingProof(
   trx: Kysely<Tables>,
   userId: string,
   orgId: string,
   sitting: string,
-): Promise<string[]> {
+): Promise<{ domain: string; email: string | null } | null> {
   const row = await trx
     .selectFrom("work_address_sittings as s")
     .innerJoin("address_proofs as p", "p.address_hash", "s.address_hash")
-    .select(["s.id", "p.domain"])
+    .select(["s.id", "s.email", "p.domain"])
     .where("s.id", "=", sitting)
     .where("s.user_id", "=", userId)
     .where("s.joined_at", "is", null)
@@ -135,13 +137,40 @@ async function sittingDomains(
     .where("p.org_id", "=", orgId)
     .forUpdate("s")
     .executeTakeFirst();
-  if (!row) return [];
+  if (!row) return null;
   await trx
     .updateTable("work_address_sittings")
-    .set({ joined_at: new Date() })
+    .set({ joined_at: new Date(), email: null })
     .where("id", "=", row.id)
     .execute();
-  return [row.domain];
+  return { domain: row.domain, email: normalizeSeatEmail(row.email) };
+}
+
+async function verifiedEmailsByDomain(
+  clerk: ClerkBackend | null,
+  userId: string,
+): Promise<Map<string, string>> {
+  const byDomain = new Map<string, string>();
+  if (!clerk) return byDomain;
+  try {
+    const signUp = await clerk.signUp(userId);
+    if (signUp) {
+      for (const address of signUp.addresses) {
+        if (!address.verified) continue;
+        const normalized = normalizeSeatEmail(address.email);
+        const domain = normalized ? domainOf(normalized) : null;
+        if (normalized && domain && !byDomain.has(domain))
+          byDomain.set(domain, normalized);
+      }
+      if (byDomain.size > 0) return byDomain;
+    }
+    for (const domain of await clerk.verifiedDomains(userId)) {
+      if (!byDomain.has(domain)) byDomain.set(domain, "");
+    }
+  } catch {
+    return byDomain;
+  }
+  return byDomain;
 }
 
 /** Email domains an org proves it owns, and joining an org through one. */
@@ -201,15 +230,20 @@ export function domainRoutes(
         : "None of your verified email addresses is at a domain that org proved it owns.";
       if (!isUuid(orgId) || (sitting && !isUuid(sitting)))
         throw notFound(NOT_YOURS);
-      const verifiedDomains = sitting
+      const verifiedByDomain = sitting
         ? null
-        : await emailDomains(clerk, userId);
-      if (verifiedDomains !== null && !verifiedDomains.length)
+        : await verifiedEmailsByDomain(clerk, userId);
+      if (verifiedByDomain !== null && verifiedByDomain.size === 0)
         throw notFound(NOT_YOURS);
       const org = await db.transaction().execute(async (trx) => {
+        const proof = sitting
+          ? await sittingProof(trx, userId, orgId, sitting)
+          : null;
         const domains = sitting
-          ? await sittingDomains(trx, userId, orgId, sitting)
-          : (verifiedDomains ?? []);
+          ? proof
+            ? [proof.domain]
+            : []
+          : [...(verifiedByDomain?.keys() ?? [])];
         if (!domains.length) throw notFound(NOT_YOURS);
         const claim = await trx
           .selectFrom("org_domains")
@@ -220,11 +254,15 @@ export function domainRoutes(
           .orderBy("domain")
           .executeTakeFirst();
         if (!claim) throw notFound(NOT_YOURS);
+        const seatEmail = sitting
+          ? (proof?.email ?? null)
+          : normalizeSeatEmail(verifiedByDomain?.get(claim.domain));
         return admit(trx, {
           orgId,
           userId,
           role: "user",
           invitedBy: null,
+          seatEmail,
           detail: { via: "domain", domain: claim.domain },
         });
       });

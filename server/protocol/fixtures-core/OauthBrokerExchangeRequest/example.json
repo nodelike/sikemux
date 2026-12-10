@@ -1,0 +1,6 @@
+{
+  "code": "auth-code-example",
+  "codeVerifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+  "redirectUri": "https://api.sikemux.com/v1/oauth/broker/figma/callback",
+  "resource": "https://mcp.figma.com/mcp"
+}

@@ -1,0 +1,13 @@
+# Settings → Workspaces: each workspace a single line, then one opened in place.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+signed-in
+project storefront shop
+settle 4
+settings Workspaces
+settle 3
+snap settings-workspaces
+click "Personal"
+settle 2
+snap settings-workspaces-open

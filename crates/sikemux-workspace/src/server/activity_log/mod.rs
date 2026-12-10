@@ -3,12 +3,14 @@
 //! transcripts or answers report, kept in one database in the core's data folder and
 //! priced from the model feed and the person's own prices.
 
+mod attention;
 mod context;
 mod features;
 mod pricing;
 mod report;
 mod waits;
 
+pub use attention::{AskOutcome, AttentionMetric};
 pub use context::{Compaction, ModelCall};
 pub use features::Counted;
 
@@ -42,7 +44,10 @@ use crate::agent_catalog::AgentKind;
 use crate::launch::model_feed::Feed;
 use crate::launch::named_account;
 pub use pricing::{PriceOverride, Prices, PricingInfo};
-pub use report::{ReportedAgent, ReportedAnswers, ReportedDay, ReportedTokens};
+pub use report::{
+    ReportedAgent, ReportedAnswers, ReportedAskOutcomes, ReportedAttention, ReportedDay,
+    ReportedTokens,
+};
 
 use super::Core;
 use crate::sessions::tokens::{ReadState, TokenCount};
@@ -538,6 +543,19 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX IF NOT EXISTS commits_by_time ON commits (at_ms);
      CREATE INDEX IF NOT EXISTS commits_by_project ON commits (project, at_ms);
      CREATE INDEX IF NOT EXISTS tokens_by_time ON tokens (at_ms);",
+    "CREATE TABLE IF NOT EXISTS ask_outcomes (
+         day INTEGER NOT NULL,
+         kind TEXT NOT NULL,
+         outcome TEXT NOT NULL,
+         count INTEGER NOT NULL,
+         PRIMARY KEY (day, kind, outcome)
+     );
+     CREATE TABLE IF NOT EXISTS attention_events (
+         day INTEGER NOT NULL,
+         metric TEXT NOT NULL,
+         count INTEGER NOT NULL,
+         PRIMARY KEY (day, metric)
+     );",
 ];
 
 fn migrate(connection: &Connection) -> rusqlite::Result<()> {

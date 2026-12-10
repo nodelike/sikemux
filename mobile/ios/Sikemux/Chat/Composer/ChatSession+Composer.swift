@@ -21,7 +21,7 @@ extension ChatSession {
     }
 
     /// Puts newly picked files on the host at once, so the draft the Mac and other phones read holds them too.
-    private func putPicked() {
+    func putPicked() {
         let waiting = draft.attachments.filter { $0.path == nil && $0.upload == nil }
         guard let connection, !waiting.isEmpty else { return }
         Task {

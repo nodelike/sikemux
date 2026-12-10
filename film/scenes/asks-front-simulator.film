@@ -1,0 +1,21 @@
+# An ask that names the simulator goes straight to the person, with a row that opens it.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies asks-front-simulator.json
+project storefront shop-site
+chat Kai
+title "Storefront"
+say "Try the sign in on the phone."
+front Kai
+settle 90
+snap chat
+click "Asks"
+settle 2
+snap bell
+key escape
+settle 1
+click 500,664
+settle 4
+snap detail

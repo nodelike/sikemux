@@ -1339,7 +1339,7 @@ pub fn search_path_only_for_own_core() {
 pub fn start(home: Home) -> Link {
     // Downloads made in this process, such as dictation's model, need TLS to have a
     // crypto provider chosen before the first one, as the host chooses its own.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (updates_tx, updates) = mpsc::unbounded_channel();
     let (asks, asks_rx) = mpsc::unbounded_channel();
     #[expect(
@@ -1595,6 +1595,11 @@ async fn run(
                                     let again: Vec<Read> = failed.locked().drain().collect();
                                     for (&key, watch) in watches.here.iter().filter(|(key, _)| again.contains(key)) {
                                         read(&client, key, watch, (&current, &failed), &updates);
+                                    }
+                                    if let Some(linked) = linked.clone() {
+                                        tokio::spawn(async move {
+                                            linked.network_changed().await;
+                                        });
                                     }
                                 }
                                 let _ = updates.send(Update::Network(change));

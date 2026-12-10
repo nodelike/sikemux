@@ -25,7 +25,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 jpeg-decoder = { version = "0.3", default-features = false }
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-flate2 = "1"
 libc = "0.2"
 # The same GPUI as GPUI Kit's, named `gpui` for the macros that expand to it.
 gpui = { package = "gpui-pre", version = "=0.3.10" }
@@ -37,12 +36,13 @@ gpui-transcript = { path = "../crates/gpui-transcript" }
 lsp-types = "0.97"
 mermaid-svg = "0.7"
 latex-rust = { version = "3.0.3", default-features = false, features = ["std"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 percent-encoding = "2"
 # Already in the build through GPUI's SVG drawing.
 resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+similar = "2"
 sys-locale = "0.3"
 smallvec = "1"
 sikemux-browser = { path = "../../crates/sikemux-browser" }
@@ -68,6 +68,7 @@ textmate-highlight = { path = "../crates/textmate-highlight" }
 tokio = { version = "1", features = ["io-util", "rt-multi-thread", "sync"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.14.3", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -92,7 +93,9 @@ zbus = "5"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Power", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
+flate2 = "1"
 serde_json = "1"
+zstd = { version = "0.14.3", default-features = false }
 # The same naga as GPUI's wgpu, only to translate the shaders while building.
 naga = { git = "https://github.com/gfx-rs/wgpu", rev = "3b3506ea31154edc04de64debda0e780cba2639c", features = ["wgsl-in", "msl-out"] }
 

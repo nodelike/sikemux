@@ -350,6 +350,124 @@
           "description": "Only this SERVICE."
         }
       }
+    },
+    {
+      "name": "aws_route53_zones",
+      "row": {
+        "verb": "list",
+        "kind": "read",
+        "icon": "globe",
+        "target": [
+          "{name}",
+          "Route 53 zones"
+        ]
+      },
+      "method": "agentRoute53Zones",
+      "description": "List Route 53 hosted zones with ID, domain, visibility, record count and comment.",
+      "properties": {
+        "profile": {
+          "type": "string",
+          "description": "Default: the agents' profile."
+        },
+        "name": {
+          "type": "string",
+          "description": "Optional domain name filter."
+        }
+      }
+    },
+    {
+      "name": "aws_route53_records",
+      "row": {
+        "verb": "list",
+        "kind": "read",
+        "icon": "network",
+        "target": [
+          "{zone} DNS"
+        ],
+        "detail": [
+          "{type}",
+          "{name}"
+        ]
+      },
+      "method": "agentRoute53Records",
+      "description": "List Route 53 resource record sets for a hosted zone by domain name or zone ID.",
+      "properties": {
+        "profile": {
+          "type": "string",
+          "description": "Default: the agents' profile."
+        },
+        "zone": {
+          "type": "string",
+          "description": "Domain name (e.g. example.com) or hosted zone ID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Filter by record name, or @ for zone apex."
+        },
+        "type": {
+          "type": "string",
+          "description": "Filter by record type, e.g. TXT, CNAME, A, AAAA, MX."
+        }
+      },
+      "required": [
+        "zone"
+      ]
+    },
+    {
+      "name": "aws_route53_upsert",
+      "row": {
+        "verb": "upsert",
+        "kind": "edit",
+        "icon": "network",
+        "target": [
+          "{type} {name} in {zone}",
+          "{zone} DNS"
+        ]
+      },
+      "method": "agentRoute53Upsert",
+      "approve": {
+        "check": "agentRoute53UpsertCheck"
+      },
+      "description": "Propose a Route 53 DNS record set UPSERT. Runs only after the person approves it; TXT values are quoted and chunked automatically.",
+      "properties": {
+        "profile": {
+          "type": "string",
+          "description": "Default: the agents' profile."
+        },
+        "zone": {
+          "type": "string",
+          "description": "Domain name (e.g. example.com) or hosted zone ID."
+        },
+        "type": {
+          "type": "string",
+          "description": "Record type: TXT, CNAME, A, AAAA, MX, NS, SRV, CAA, PTR, SPF."
+        },
+        "name": {
+          "type": "string",
+          "description": "Record name, relative to the zone, or @ for zone apex."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Full set of record values for this name and type. Replaces existing values on UPSERT."
+        },
+        "ttl": {
+          "type": "integer",
+          "description": "TTL in seconds (default 300)."
+        },
+        "comment": {
+          "type": "string",
+          "description": "Optional change-batch comment."
+        }
+      },
+      "required": [
+        "zone",
+        "type",
+        "name",
+        "values"
+      ]
     }
   ]
 }

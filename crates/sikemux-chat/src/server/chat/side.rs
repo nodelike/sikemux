@@ -65,8 +65,24 @@ pub fn tell(core: &Core, agent_id: &str, context: &mut Vec<ChatContext>) {
     }
     let name = core.names().name(&main).unwrap_or_else(|| main.clone());
     let title = (core.workspaces().agent(&main)).map(|agent| agent.title);
+    let main_is_chief = core.workspaces().is_chief(&main);
     let exchanges = (core.chats().running(&main))
-        .map(|chat| chat.feed.exchanges(EXCHANGES, LONGEST_SAID))
+        .map(|chat| {
+            if main_is_chief {
+                let person = chat.feed.exchanges(EXCHANGES, LONGEST_SAID);
+                if !person.is_empty() {
+                    return person
+                        .into_iter()
+                        .map(|(asked, answered)| super::feed::Exchange {
+                            asked,
+                            answered,
+                            person: true,
+                        })
+                        .collect();
+                }
+            }
+            chat.feed.all_exchanges(EXCHANGES, LONGEST_SAID)
+        })
         .unwrap_or_default();
     context.push(ChatContext {
         uri: format!("{SIDE_URI}{main}"),
@@ -75,7 +91,12 @@ pub fn tell(core: &Core, agent_id: &str, context: &mut Vec<ChatContext>) {
     });
 }
 
-fn digest(name: &str, id: &str, title: Option<&str>, exchanges: &[(String, String)]) -> String {
+fn digest(
+    name: &str,
+    id: &str,
+    title: Option<&str>,
+    exchanges: &[super::feed::Exchange],
+) -> String {
     let mut lines = vec![
         format!(
             "This is a side chat the person opened beside @{name}'s chat to ask something aside. \
@@ -90,18 +111,31 @@ fn digest(name: &str, id: &str, title: Option<&str>, exchanges: &[(String, Strin
     ));
     let mut kept = Vec::new();
     let mut room = DIGEST_CHARS;
-    for (asked, answered) in exchanges.iter().rev() {
-        let exchange = format!("The person: {asked}\n\n@{name}: {answered}");
-        let Some(left) = room.checked_sub(exchange.chars().count()) else {
+    for exchange in exchanges.iter().rev() {
+        let speaker = if exchange.person {
+            "The person"
+        } else {
+            "Prompt"
+        };
+        let block = format!(
+            "{speaker}: {}\n\n@{name}: {}",
+            exchange.asked, exchange.answered
+        );
+        let Some(left) = room.checked_sub(block.chars().count()) else {
             break;
         };
         room = left;
-        kept.push(exchange);
+        kept.push(block);
     }
     if !kept.is_empty() {
         kept.reverse();
         lines.push(String::new());
-        lines.push("Its newest exchanges with the person, oldest first:".to_owned());
+        let heading = if exchanges.iter().any(|exchange| exchange.person) {
+            "Its newest exchanges with the person, oldest first:"
+        } else {
+            "Its newest exchanges, oldest first:"
+        };
+        lines.push(heading.to_owned());
         lines.push(String::new());
         lines.push(kept.join("\n\n---\n\n"));
     }

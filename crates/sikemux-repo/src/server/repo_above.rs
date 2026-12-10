@@ -13,6 +13,7 @@ use sikemux_calls::board::{BoardSettingsParams, Landing, ProjectBoard};
 use sikemux_calls::questions::{AnswerParams, AnswersParams};
 use sikemux_plugin_api::vault::Caller;
 use sikemux_view::host_stats::HostEventKind;
+use sikemux_view::proof::{ProofKind, RiskTier};
 use sikemux_view::turn::Landed;
 use sikemux_wire::protocol::AgentStatus;
 
@@ -31,6 +32,19 @@ use sikemux_view::calls::PersonCall;
 pub struct NewHook {
     pub id: String,
     pub url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceiptInput {
+    pub kind: ProofKind,
+    pub tier: RiskTier,
+    pub command: String,
+    pub exit_code: i32,
+    pub tree_hash: String,
+    pub commit: Option<String>,
+    pub agents: Vec<String>,
+    pub duration_ms: u64,
+    pub output_excerpt: Option<String>,
 }
 
 type Doing<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -135,6 +149,8 @@ pub struct RepoAbove {
     pub board_ci_card: fn(&Core, &str) -> Option<CiCard>,
     /// The project's check passed on `commit`, on its branch, which holds these agents' commits.
     pub board_check_passed: fn(&Arc<Core>, &str, &[String], &str),
+    /// Records a typed verifier receipt on the project's board and any matching goal cards.
+    pub board_record_receipt: fn(&Core, &str, ReceiptInput),
     /// The agent made these commits, each a sha and subject, oldest first, and whether they are
     /// on the project's branch.
     pub board_committed: Committed,
@@ -152,4 +168,18 @@ pub struct RepoAbove {
     pub accounts_call_answered: for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str) -> Doing<'a, ()>,
     /// The person kept or dropped an entry waiting on an org's list, keyed `key`.
     pub memory_call_answered: fn(&Arc<Core>, &PersonCall, &str),
+    /// The person allowed or declined a teammate's first ask request, keyed `key`.
+    pub teammate_trust_call_answered: fn(&Arc<Core>, &PersonCall, &str),
+    /// Flags narrowly anchored memory entries whose files changed in a landed diff.
+    pub memory_land_diff: fn(&Core, &str, &[String], &str),
+    /// Delivers a teammate's answer or Send-back action for a forwarded ask back to the sender's host.
+    pub peer_reply_forwarded_ask: for<'a> fn(
+        &'a Arc<Core>,
+        String,
+        String,
+        String,
+        sikemux_corekit::peer::ForwardedAskAction,
+    ) -> Done<'a>,
+    /// Notifies a teammate's host that a forwarded ask was reclaimed or settled on the sender's host.
+    pub peer_cancel_forwarded_ask: fn(&Arc<Core>, String, String, String),
 }

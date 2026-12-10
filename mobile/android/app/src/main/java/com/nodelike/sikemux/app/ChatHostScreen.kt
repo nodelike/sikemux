@@ -13,7 +13,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import com.nodelike.sikemux.asks.waiting
+import com.nodelike.sikemux.asks.chatOpenCalls
+import com.nodelike.sikemux.asks.nextChatSnoozeExpiryMs
 import com.nodelike.sikemux.chat.composer.ComposerChat
 import com.nodelike.sikemux.chat.composer.ComposerChatState
 import com.nodelike.sikemux.chat.composer.ComposerDraft
@@ -70,11 +71,12 @@ internal fun ChatHostScreen(
     val chatState by chatSession.state.collectAsState()
 
     val draft =
-        remember(core, agentId) {
+        remember(core, agentId, chatSession) {
             ComposerDraft(core, agentId, scope, container.draftStore, { chatSession.state.value.rows.head.draft }) {
                 live.connection
             }
         }
+    DisposableEffect(draft) { onDispose { draft.keep() } }
     val outbox = rememberChatOutbox(core, agentId, scope, container, live, chatSession)
     val composerChatState =
         rememberUpdatedState<ComposerChatState?>(
@@ -100,9 +102,11 @@ internal fun ChatHostScreen(
     val awayToast = remember(scope) { AwayToastController(scope) }
 
     LaunchedEffect(core, agentId) { container.notifyHooks.dismissFor(core, agentId) }
-    LaunchedEffect(chatState.attached, hostSnap.isOpen) {
+    LaunchedEffect(chatSession, chatState.attached, hostSnap.isOpen, outbox, composerSession, draft) {
         if (chatState.attached == ChatAttached.Live && hostSnap.isOpen) {
             outbox.pushWaiting()
+            composerSession.uploadPending()
+            draft.saveNow()
             val pending = container.router.consumeFirstSend(core, agentId)
             if (pending != null) {
                 if (pending.text.isNotBlank() || pending.sent.isNotEmpty()) {
@@ -113,7 +117,7 @@ internal fun ChatHostScreen(
             }
         }
     }
-    LaunchedEffect(chatState.rows) {
+    LaunchedEffect(chatSession, chatState.rows, composerSession, outbox, draft) {
         val running = chatState.rows.running
         composerSession.syncRunning(running)
         outbox.settle(turnEnded = wasRunning && !running)
@@ -131,14 +135,17 @@ internal fun ChatHostScreen(
     val view = hostSnap.view
     val info = remember(view, agentId) { view?.chats?.firstOrNull { it.agentId == agentId } }
     val shownAgent = remember(view, agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == agentId } }
+    var snoozeTick by remember(core, agentId) { mutableIntStateOf(0) }
+    val nextSnoozeExpiryMs =
+        remember(view, agentId, snoozeTick) { nextChatSnoozeExpiryMs(view, agentId) }
+    LaunchedEffect(nextSnoozeExpiryMs) {
+        val expiry = nextSnoozeExpiryMs ?: return@LaunchedEffect
+        val waitMs = (expiry - System.currentTimeMillis()).coerceAtLeast(0L) + 1L
+        delay(waitMs)
+        snoozeTick += 1
+    }
     val openCalls =
-        remember(view, agentId) {
-            view?.calls.orEmpty()
-                .filter { call ->
-                    call.waiting && (call.shownIn?.contains(agentId) ?: (call.asker.agentId == agentId))
-                }
-                .sortedByDescending { it.raisedAt }
-        }
+        remember(view, agentId, snoozeTick) { chatOpenCalls(view, agentId) }
     val askerFaceOf: (String) -> AgentFace? =
         remember(view) {
             val workspaceFaces = view?.workspace?.agents.orEmpty().associate { it.id to it.face }
@@ -164,7 +171,7 @@ internal fun ChatHostScreen(
         }
     val outboxOverlay = rememberOutboxOverlay(outbox)
     val navigation =
-        remember(core, container, onBack, shownAgent != null) {
+        remember(core, agentId, container, onBack, shownAgent != null, draft) {
             ChatScreenNavigation(
                 onBack = onBack,
                 onOpenAgent = { nextId -> container.router.push(Route.Chat(core, nextId)) },
@@ -238,7 +245,7 @@ private fun rememberChatOutbox(
     live: HostLive,
     chatSession: ChatSession,
 ): Outbox =
-    remember(core, agentId) {
+    remember(core, agentId, chatSession) {
         Outbox(
             core = core,
             agentId = agentId,

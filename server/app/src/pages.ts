@@ -27,6 +27,7 @@ export const PeoplePage = lazy(() =>
 export const PolicyPage = lazy(() =>
   named(org().then((all) => all.PolicyPage)),
 );
+export const ReposPage = lazy(() => named(org().then((all) => all.ReposPage)));
 export const BillingPage = lazy(() =>
   named(moneyed().then((all) => all.BillingPage)),
 );

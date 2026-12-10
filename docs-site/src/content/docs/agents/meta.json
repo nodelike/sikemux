@@ -6,6 +6,8 @@
     "chats",
     "memory",
     "playbook",
+    "agent-kernel",
+    "worktrees-and-handoffs",
     "permissions",
     "accounts",
     "connectors",

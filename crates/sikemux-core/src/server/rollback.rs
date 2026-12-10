@@ -5,8 +5,8 @@
 //! started well, the watcher puts the kept app back and starts its core, which brings the chats
 //! back on their sessions. The new core says it started well by settling the update.
 
-use sikemux_process::command::Stdio;
 use std::ffi::OsString;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,27 +83,19 @@ pub(crate) fn watch_the_handover(core: &Core) {
             config.cli_endpoint.as_deref(),
             config.data_dir.as_deref(),
             config.idle_exit,
-        ))
-        .stdin(Stdio::null())
-        .stderr(log_times::log_file().map_or_else(Stdio::inherit, Stdio::from))
-        .process_group(0);
-    // SAFETY: runs in the forked child before exec and only closes descriptors, which is
-    // async-signal-safe. The watcher must not hold the core's lock or terminals open, or it
-    // would never see the core stop.
-    unsafe {
-        command.pre_exec(|| {
-            let last = libc::getdtablesize();
-            for fd in 3..last {
-                libc::close(fd);
-            }
-            Ok(())
-        });
-    }
-    match command.spawn() {
-        Ok(watcher) => eprintln!(
-            "sikemux core: watching the hand-over to the update from pid {}",
-            watcher.id()
-        ),
+        ));
+    let log = log_times::log_file();
+    let watcher = sikemux_process::detached::spawn(
+        &command,
+        sikemux_process::detached::Detached {
+            stdout: None,
+            stderr: log.as_ref().map(|log| log.as_fd()),
+            own_session: false,
+            responsible_for_itself: false,
+        },
+    );
+    match watcher {
+        Ok(pid) => eprintln!("sikemux core: watching the hand-over to the update from pid {pid}"),
         Err(error) => eprintln!("sikemux core: the hand-over goes unwatched: {error}"),
     }
 }

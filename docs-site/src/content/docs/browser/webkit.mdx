@@ -1,6 +1,6 @@
 ---
 title: WebKit
-description: "Desk tabs use the same engine as Safari, and what that means."
+description: "Why Sikemux desk tabs run on native WebKit (the same engine as Safari) for fast local memory use, signed-in profiles, and native OS input events."
 ---
 
 Desk tabs run **WebKit**, the engine Safari runs on: on a Mac, the system's own WebKit, and on Linux, WebKitGTK. Each page is drawn inside the Sikemux window, not in a separate browser. On Linux with an NVIDIA GPU, pages draw without DMA-BUF, so they show rather than staying black. A page that works on the desk works in Safari. When an agent checks a page, it checks it here rather than in a headless Chromium.

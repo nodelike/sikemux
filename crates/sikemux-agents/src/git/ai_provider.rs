@@ -183,17 +183,37 @@ fn command_candidates(name: &str) -> Vec<String> {
             .into_iter()
             .collect();
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut candidates = vec![
-        name.to_string(),
-        format!("{home}/.local/bin/{name}"),
-        format!("{home}/.cargo/bin/{name}"),
-        format!("{home}/.opencode/bin/{name}"),
-        format!("/opt/homebrew/bin/{name}"),
-        format!("/usr/local/bin/{name}"),
-    ];
+    if let Some(def) = crate::agent_catalog::agent(name) {
+        let mut candidates: Vec<String> = crate::launch::discovery::candidates(def, None)
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        if !candidates.iter().any(|candidate| candidate == name) {
+            candidates.push(name.to_string());
+        }
+        return candidates;
+    }
+    let mut candidates = Vec::new();
     if let Some(path) = sikemux_process::user_environment::find_executable(name) {
-        candidates.insert(0, path.to_string_lossy().into_owned());
+        candidates.push(path.to_string_lossy().into_owned());
+    }
+    candidates.push(name.to_string());
+    if let Some(home) = sikemux_process::paths::home() {
+        for dir in [
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join(".opencode/bin"),
+        ] {
+            candidates.push(dir.join(name).to_string_lossy().into_owned());
+        }
+    }
+    #[cfg(unix)]
+    for dir in [
+        "/opt/homebrew/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+        "/usr/local/bin",
+    ] {
+        candidates.push(format!("{dir}/{name}"));
     }
     candidates.dedup();
     candidates

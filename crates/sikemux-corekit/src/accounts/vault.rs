@@ -156,6 +156,9 @@ pub struct Vault {
     /// Entries removed from the vault, each at its last revision. A removed entry's id never comes back: the server refuses a write to it and a host takes no entry under it. Absent means none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<Vec<VaultEnded>>,
+    /// The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_pq_keys: Option<Vec<VaultHostPqKey>>,
 }
 
 /// A host makes the account's vault, holding its key at generation 1.
@@ -217,6 +220,15 @@ pub struct VaultEntryReseal {
 /// Which vault key is current. It starts at 1 and goes up by one each time a host replaces the key.
 pub type VaultGeneration = i64;
 
+/// One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultHostPqKey {
+    pub host_key: DeviceKey,
+    pub pq_key: VaultPqKey,
+    pub signature: VaultPqKeySignature,
+}
+
 /// A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -224,6 +236,20 @@ pub struct VaultKeysAdd {
     pub generation: VaultGeneration,
     pub keys: Vec<WrappedKey>,
 }
+
+/// A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url.
+pub type VaultPqKey = String;
+
+/// A host publishes its ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultPqKeyPut {
+    pub pq_key: VaultPqKey,
+    pub signature: VaultPqKeySignature,
+}
+
+/// The host's Ed25519 signature, in unpadded base64url, over `sikemux-vault-pq-key|v1|<hostKey>|<pqKey>`.
+pub type VaultPqKeySignature = String;
 
 /// How many times an entry was written. It starts at 1 and goes up by one each write.
 pub type VaultRevision = i64;
@@ -335,7 +361,11 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "VaultEntryPut" => through::<VaultEntryPut>(json),
         "VaultEntryReseal" => through::<VaultEntryReseal>(json),
         "VaultGeneration" => through::<VaultGeneration>(json),
+        "VaultHostPqKey" => through::<VaultHostPqKey>(json),
         "VaultKeysAdd" => through::<VaultKeysAdd>(json),
+        "VaultPqKey" => through::<VaultPqKey>(json),
+        "VaultPqKeyPut" => through::<VaultPqKeyPut>(json),
+        "VaultPqKeySignature" => through::<VaultPqKeySignature>(json),
         "VaultRevision" => through::<VaultRevision>(json),
         "VaultRevisionParam" => through::<VaultRevisionParam>(json),
         "VaultRotate" => through::<VaultRotate>(json),

@@ -1,5 +1,6 @@
 //! What a core sent: one path per update, whichever core it came from, and what follows it.
 
+use sikemux_calls::account::OrgLogoParams;
 use sikemux_calls::activity_log::ActivitySummaryParams;
 use sikemux_calls::call;
 use sikemux_calls::drafts::DraftsParams;
@@ -88,6 +89,9 @@ impl Workbench {
                 self.files.relist_shown(&self.target());
                 self.pages_moved(&Place::This, cx);
                 crate::editor::reconnected(self, cx);
+                if self.agent_setup.found.is_none() && self.agent_setup.load_error.is_some() {
+                    crate::agents::setup::read(self, cx);
+                }
                 self.redraw_all(cx);
             }
             Update::View(place, view) => self.view_arrived(place, *view, cx),
@@ -100,6 +104,9 @@ impl Workbench {
                     self.pages_moved(&place, cx);
                     crate::editor::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
+                    if self.agent_setup.found.is_some() {
+                        crate::agents::setup::read_host(self, host, cx);
+                    }
                 } else {
                     let feed = self.feeds.host_mut(&host);
                     if feed.reached {
@@ -312,7 +319,7 @@ impl Workbench {
         if prev.inbox != next.inbox {
             dirty |= PartSet::AGENTS;
             agents_dirty = true;
-            if prev.inbox.projects != next.inbox.projects || prev.inbox.rooms != next.inbox.rooms {
+            if prev.inbox.projects != next.inbox.projects {
                 dirty |= PartSet::SIDE;
             }
             if finder_open {
@@ -375,6 +382,14 @@ impl Workbench {
         let calls_moved = self
             .view_at(&place)
             .is_none_or(|shown| shown.calls != view.calls);
+        let team_moved = here
+            && self.view_at(&place).is_none_or(|shown| {
+                shown.calls != view.calls
+                    || shown.account != view.account
+                    || shown.inbox.projects != view.inbox.projects
+                    || shown.layout.active_project != view.layout.active_project
+                    || shown.workspace.spaces != view.workspace.spaces
+            });
         let (dirty, agents_dirty) = self.diff_view(&place, &view, cx);
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
@@ -383,6 +398,12 @@ impl Workbench {
             Place::This => {
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
                 self.feeds.this.view = Some(view);
+                if team_moved {
+                    crate::settings::team_changed(self, cx);
+                    crate::team_presence::moved(self, cx);
+                } else {
+                    crate::team_presence::front_moved(self, cx);
+                }
                 self.forget_departed(cx);
                 self.show_pins(cx);
             }
@@ -406,6 +427,8 @@ impl Workbench {
         self.keep_cards(cx);
         self.settle_closing();
         self.keep_terminals();
+        self.keep_git_panes();
+        self.close_chats(cx);
         crate::editor::keep(self, cx);
         if here {
             self.read_usage_at_start();
@@ -414,7 +437,7 @@ impl Workbench {
             crate::notifications::badge(self);
             crate::notifications::kept_running(self, cx);
             self.note_place();
-            self.watch_picture();
+            self.watch_picture(cx);
             self.settle_add_account(cx);
         }
         // This host's view says which host is in front, so it can move what the front shows.
@@ -422,7 +445,6 @@ impl Workbench {
             self.watch_project();
             self.chat_in_empty_project();
             self.watch_worktree();
-            self.close_chats(cx);
             self.open_chat(cx);
             self.rest_chats_later(cx);
             self.look_for_older(false, crate::pickers::recent::PAGE, cx);
@@ -489,9 +511,6 @@ impl Workbench {
         if topic == Topic::Pages {
             self.pages_moved(&place, cx);
         }
-        if topic == Topic::Rooms {
-            self.rooms_moved(&place, project.as_deref(), cx);
-        }
         if topic == Topic::AgentSignIn {
             crate::accounts::pages_moved_on(self, &place, cx);
         }
@@ -501,7 +520,12 @@ impl Workbench {
         if topic == Topic::AgentStatus {
             crate::accounts::statuses_moved_on(self, &place, cx);
             if self.agent_setup.found.is_some() {
-                crate::agents::setup::read(self, cx);
+                match &place {
+                    Place::This => crate::agents::setup::read(self, cx),
+                    Place::Account(host) => {
+                        crate::agents::setup::read_host(self, host.clone(), cx);
+                    }
+                }
             }
         }
         if place != Place::This {
@@ -515,6 +539,10 @@ impl Workbench {
         }
         if topic == Topic::Vault {
             crate::settings::agent_vault_changed(self, cx);
+        }
+        if matches!(topic, Topic::Boards | Topic::Account | Topic::Memory) {
+            crate::settings::team_changed(self, cx);
+            crate::team_presence::moved(self, cx);
         }
     }
 
@@ -585,8 +613,11 @@ impl Workbench {
         };
         let launcher = self.new_chat_launcher(launcher);
         self.watched.strip = front.clone();
-        if let Some((_, Strip::Project(project))) = front {
-            if self.tabs(&Strip::Project(project.clone())).is_empty() {
+        if let Some((place, Strip::Project(project))) = front {
+            let has_elsewhere = self
+                .folded_of(&place, &project)
+                .is_some_and(|folded| !self.agents_of_folded(&folded).is_empty());
+            if !has_elsewhere && self.tabs(&Strip::Project(project.clone())).is_empty() {
                 self.target().start_chat(launcher, project, None, None);
             }
         }
@@ -630,12 +661,7 @@ impl Workbench {
                 };
                 target.watch::<call::Tasks>(Read::Tasks, of_project());
                 crate::task_list::watch(&target, path);
-                target.watch::<call::RoomList>(
-                    Read::Rooms,
-                    sikemux_calls::rooms::RoomListParams {
-                        project: path.clone(),
-                    },
-                );
+                crate::batons::watch(&target, path);
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
                 target.watch::<call::Ports>(
@@ -657,7 +683,7 @@ impl Workbench {
                     Read::Tasks,
                     Read::TaskList,
                     Read::Sharing,
-                    Read::Rooms,
+                    Read::Batons,
                     Read::Runs,
                     Read::ProjectConfig,
                     Read::Ports,
@@ -669,7 +695,7 @@ impl Workbench {
                 feed.tasks = None;
                 feed.task_list = None;
                 feed.sharing = None;
-                feed.rooms.clear();
+                feed.batons.clear();
                 feed.runs.clear();
                 feed.ports.clear();
             }
@@ -716,7 +742,6 @@ impl Workbench {
                     chat.composer.is_some() && crate::chat::draft::is_elsewhere(chat) == elsewhere
                 })
                 .map(|(agent, _)| agent.as_str())
-                .chain(self.rooms.owner_ids_at(elsewhere))
                 .map(sikemux_view::chat::chat_draft_key)
                 .collect()
         };
@@ -733,11 +758,40 @@ impl Workbench {
         }
     }
 
-    /// Asks for the account's picture when it is one this window has not got.
-    pub(crate) fn watch_picture(&mut self) {
-        let hash = self
-            .this_view()
-            .and_then(|view| view.account.as_ref()?.picture_hash.clone());
+    /// Asks for the account's picture and org logos when this window does not hold them yet.
+    pub(crate) fn watch_picture(&mut self, cx: &mut Context<Self>) {
+        let account = self.this_view().and_then(|view| view.account.as_deref());
+        let hash = account.and_then(|account| account.picture_hash.clone());
+        let orgs = account.map_or(&[][..], |account| account.orgs.as_slice());
+        let fetch = cx.default_global::<crate::picture::OrgLogos>().follow(orgs);
         self.picture.follow(hash, &self.asks);
+        for logo in fetch {
+            let asked = Target::here(&self.asks)
+                .request_typed::<call::OrgLogo>(OrgLogoParams { logo: logo.clone() });
+            cx.spawn(async move |this, cx| {
+                let fetched = asked.await.ok().flatten();
+                let image = match fetched {
+                    Some(picture) => {
+                        cx.background_executor()
+                            .spawn(
+                                async move { crate::picture::decode(&picture.mime, &picture.data) },
+                            )
+                            .await
+                    }
+                    None => None,
+                };
+                let _ = this.update(cx, |bench, cx| {
+                    if cx
+                        .default_global::<crate::picture::OrgLogos>()
+                        .finish(&logo, image)
+                    {
+                        bench
+                            .parts
+                            .redraw_set(PartSet::SIDE | PartSet::STAGE | PartSet::OVER, cx);
+                    }
+                });
+            })
+            .detach();
+        }
     }
 }

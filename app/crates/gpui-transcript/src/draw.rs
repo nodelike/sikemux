@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use crate::markdown::{
-    superscript, CodeMetrics, Kind, Markdown, Marks, Node, Picture, Piece, Prefixes, Rich,
+    superscript, CodeMetrics, Kind, Markdown, Marks, Node, Picture, Piece, Prefixes, Rich, Stretch,
 };
 use crate::select::{edge_step, Key, Mark, Selecting, Shown};
 
@@ -75,6 +75,8 @@ pub struct Reply {
     pub on_hover: OnPartHover,
     pub on_point: OnButtonHover,
     pub button: PartButton,
+    /// Draws the Copy button a quote shows in the gutter while the pointer is over it.
+    pub copy: CopyButton,
 }
 
 /// Hears the pointer come onto a part, or leave it.
@@ -83,6 +85,8 @@ pub type OnPartHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 pub type OnButtonHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 /// Draws a part's button from its place, its words as markdown, and whether it is chosen.
 pub type PartButton = Rc<dyn Fn(usize, String, bool, &mut Window, &mut App) -> AnyElement>;
+/// Draws a Copy button from its id and whether it has just copied; a click on it copies.
+pub type CopyButton = Rc<dyn Fn(ElementId, bool, &mut Window, &mut App) -> AnyElement>;
 /// Styled runs over a code block's text, in bytes from its start.
 pub type CodeRuns = Rc<[(Range<usize>, HighlightStyle)]>;
 /// A fenced code block's colours from its language and text, once the host has them.
@@ -134,6 +138,9 @@ pub struct Chip {
     pub width: Pixels,
     pub draw: DrawChip,
 }
+
+/// The room a quote keeps right of its parts' reply gutter for its Copy button.
+const QUOTE_COPY: Pixels = px(28.);
 
 /// A file's icon beside its name, in ems of the text it sits in, and the space after it.
 const FILE_ICON_EMS: f32 = 0.95;
@@ -233,8 +240,9 @@ pub struct Style {
     pub numbered_sections: bool,
     /// Level-one and level-two headings are larger and sit on a rule, as GitHub draws a README.
     pub ruled_headings: bool,
-    /// Reads like an article: section headings larger with room above, level-three headings as
-    /// spaced capital labels, the lead paragraph larger, list markers and quotes in the accent.
+    /// Reads like an article: section headings larger with room above, a level-three heading's
+    /// number in the list markers' column and its closing italic aside quiet, the lead
+    /// paragraph larger, list markers and quotes in the accent.
     pub editorial: bool,
     pub italic: bool,
 }
@@ -498,8 +506,9 @@ impl Blocks {
             tasks,
             parts,
             underlined: false,
+            quoting: false,
             align: TextAlign::Left,
-            capitals: false,
+            aside: false,
             text_scale: 1.,
         };
         draw.block(block, ix, window, cx)
@@ -923,10 +932,13 @@ struct Draw<'a> {
     parts: usize,
     /// The text being drawn is underlined, as the part whose reply button the pointer is on.
     underlined: bool,
+    /// The text being drawn is inside a part a reply quotes, so nothing in it is a part of its own.
+    quoting: bool,
     /// The side the blocks being drawn line up to.
     align: TextAlign,
-    /// Draws the text's letters as capitals, for a heading set as a label.
-    capitals: bool,
+    /// The text is a heading whose code and closing italic words are drawn at regular weight,
+    /// the italic words as a quiet aside.
+    aside: bool,
     /// Current text size relative to `style.text_size`, so inline icons match heading and table text.
     text_scale: f32,
 }
@@ -943,10 +955,10 @@ impl Draw<'_> {
         match &node.kind {
             Kind::Heading(level) => {
                 let ruled = style.ruled_headings && *level <= 2;
-                let label = style.editorial && *level == 3;
+                let aside = style.editorial && *level == 3;
                 let scales = match (style.ruled_headings, style.editorial) {
                     (true, _) => [1.8, 1.4, 1.2, 1., 0.9, 0.85],
-                    (_, true) => [1.52, 1.24, 0.72, 1., 1., 1.],
+                    (_, true) => [1.52, 1.24, 1.1, 1., 1., 1.],
                     _ => [1.4, 1.2, 1.07, 1., 1., 1.],
                 };
                 let scale = scales
@@ -961,26 +973,29 @@ impl Draw<'_> {
                     let before = self.on.prefixes.h2_before.get(ix).copied().unwrap_or(0);
                     format!("{:02}", before + 1)
                 });
+                let section = node.section_number().map(|(number, _)| number);
+                let leading = if aside { 1.4 } else { 1.3 };
                 let room = match (style.editorial, *level) {
                     (true, 2) => style.text_size * 1.5,
-                    (true, 3) => style.text_size * 0.4,
+                    (true, 3) => style.text_size,
                     _ => style.text_size * (scale * 0.4),
                 };
-                let outer_capitals = std::mem::replace(&mut self.capitals, label);
+                let outer_aside = std::mem::replace(&mut self.aside, aside);
                 let outer_scale = std::mem::replace(&mut self.text_scale, scale);
                 let words = self.flow(node, window, cx);
                 self.text_scale = outer_scale;
-                self.capitals = outer_capitals;
+                self.aside = outer_aside;
                 div()
                     .when(ix > 0, |heading| heading.pt(room))
                     .text_size(style.text_size * scale)
-                    .line_height(relative(1.3))
+                    .line_height(relative(leading))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(style.editorial && *level <= 2, |heading| {
-                        heading.letter_spacing(if *level == 1 { -0.015 } else { -0.01 })
-                    })
-                    .when(label, |heading| {
-                        heading.letter_spacing(0.16).text_color(style.ink_dim)
+                    .when(style.editorial && *level <= 3, |heading| {
+                        heading.letter_spacing(match level {
+                            1 => -0.015,
+                            2 => -0.01,
+                            _ => -0.006,
+                        })
                     })
                     .when(*level >= 5, |heading| heading.text_color(style.ink_dim))
                     .when(ruled, |heading| {
@@ -997,18 +1012,51 @@ impl Draw<'_> {
                                 .child(number),
                         )
                     })
-                    .child(words)
+                    .map(|heading| match section {
+                        Some(section) => {
+                            let number = match style.editorial {
+                                true => div()
+                                    .w(px(22.))
+                                    .font(style.mono.clone())
+                                    .text_size(style.code_size)
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(style.accent)
+                                    .child(format!("{section:02}")),
+                                false => div().pr(px(6.)).child(format!("{section}.")),
+                            };
+                            heading
+                                .flex()
+                                .items_start()
+                                .child(
+                                    number
+                                        .flex_none()
+                                        .line_height(style.text_size * scale * leading),
+                                )
+                                .child(div().flex_1().min_w_0().child(words))
+                        }
+                        None => heading.child(words),
+                    })
                     .into_any_element()
             }
-            Kind::Quote => div()
-                .pl(px(if style.editorial { 16. } else { 12. }))
-                .border_l_2()
-                .map(|quote| match style.editorial {
-                    true => quote.border_color(style.accent).italic(),
-                    false => quote.border_color(style.line).text_color(style.ink_dim),
-                })
-                .child(self.flow(node, window, cx))
-                .into_any_element(),
+            Kind::Quote => {
+                let first_part = self.parts;
+                let quote = div()
+                    .pl(px(if style.editorial { 16. } else { 12. }))
+                    .border_l_2()
+                    .map(|quote| match style.editorial {
+                        true => quote.border_color(style.accent).italic(),
+                        false => quote.border_color(style.line).text_color(style.ink_dim),
+                    })
+                    .child(self.flow(node, window, cx));
+                match &style.reply {
+                    Some(reply) if !self.quoting => {
+                        let parts = first_part..self.parts;
+                        let held = reply.hovered.is_some_and(|place| parts.contains(&place));
+                        self.copyable_quote(node, quote, reply, held, window, cx)
+                    }
+                    _ => quote.into_any_element(),
+                }
+            }
             Kind::Bullets | Kind::Numbers(_) => self.list(node, window, cx),
             Kind::Code(lang, name) => self.fence(node, lang.clone(), name.clone(), window, cx),
             Kind::Rule => div().h(px(1.)).my(px(4.)).bg(style.line).into_any_element(),
@@ -1055,33 +1103,40 @@ impl Draw<'_> {
                 Some(pictures) => self.pictures(pictures, window, cx),
                 None if style.editorial && self.leads(node, ix) => {
                     let size = style.text_size * 1.07;
-                    self.quotable(node, 0, window, cx, move |draw, window, cx| {
-                        let outer_scale = std::mem::replace(&mut draw.text_scale, 1.07);
-                        let content = draw.flow(node, window, cx);
-                        draw.text_scale = outer_scale;
-                        div().text_size(size).child(content).into_any_element()
-                    })
+                    self.quotable(
+                        || node.quoted(),
+                        window,
+                        cx,
+                        move |draw, window, cx| {
+                            let outer_scale = std::mem::replace(&mut draw.text_scale, 1.07);
+                            let content = draw.flow(node, window, cx);
+                            draw.text_scale = outer_scale;
+                            div().text_size(size).child(content).into_any_element()
+                        },
+                    )
                 }
-                None => self.quotable(node, 0, window, cx, |draw, window, cx| {
-                    draw.flow(node, window, cx)
-                }),
+                None => self.quotable(
+                    || node.quoted(),
+                    window,
+                    cx,
+                    |draw, window, cx| draw.flow(node, window, cx),
+                ),
             },
             _ => self.flow(node, window, cx),
         }
     }
 
-    /// A paragraph or top-level list item, with a reply button in the gutter while the pointer
+    /// A paragraph or a list item's own words, with a reply button in the gutter while the pointer
     /// is over it or the reader chose it, and its words underlined while the pointer is on that button.
     fn quotable(
         &mut self,
-        node: &Node,
-        depth: usize,
+        quote: impl FnOnce() -> String,
         window: &mut Window,
         cx: &mut App,
         draw: impl FnOnce(&mut Self, &mut Window, &mut App) -> AnyElement,
     ) -> AnyElement {
         let reply = match &self.on.style.reply {
-            Some(reply) if self.depth == depth => reply.clone(),
+            Some(reply) if !self.quoting => reply.clone(),
             _ => return draw(self, window, cx),
         };
         let place = self.parts;
@@ -1089,10 +1144,12 @@ impl Draw<'_> {
         let hovered = reply.hovered == Some(place);
         let chosen = reply.chosen.contains(&place);
         let outer = std::mem::replace(&mut self.underlined, hovered && reply.pointed);
+        self.quoting = true;
         let drawn = draw(self, window, cx);
+        self.quoting = false;
         self.underlined = outer;
         let button =
-            (hovered || chosen).then(|| (reply.button)(place, node.quoted(), chosen, window, cx));
+            (hovered || chosen).then(|| (reply.button)(place, quote(), chosen, window, cx));
         let line = self.on.style.text_size * self.on.style.line_height;
         let on_hover = reply.on_hover.clone();
         let on_point = reply.on_point.clone();
@@ -1130,6 +1187,54 @@ impl Draw<'_> {
             .into_any_element()
     }
 
+    /// A quote with a Copy button at its first line's right, beside the gutter its parts' reply
+    /// buttons sit in, shown while the pointer is over the quote, or `held` over one of its parts.
+    fn copyable_quote(
+        &mut self,
+        node: &Node,
+        quote: Div,
+        reply: &Reply,
+        held: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let outset = reply.outset.clamp(px(0.), reply.gutter);
+        let line = self.on.style.text_size * self.on.style.line_height;
+        let look_id = self.id("quote-copy");
+        let draw = reply.copy.clone();
+        let copy = self.copy(
+            node.plain().into(),
+            window,
+            cx,
+            |_, id, copied, window, cx| {
+                div()
+                    .id(id)
+                    .block_mouse_except_scroll()
+                    .when(!copied && !held, |copy| copy.invisible())
+                    .group_hover("quote", |copy| copy.visible())
+                    .child(draw(look_id, copied, window, cx))
+            },
+        );
+        div()
+            .group("quote")
+            .relative()
+            .min_w_0()
+            .mr(-outset)
+            .pr(outset + QUOTE_COPY)
+            .child(quote)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .h(line)
+                    .flex()
+                    .items_center()
+                    .child(copy),
+            )
+            .into_any_element()
+    }
+
     /// An element's content: its inline runs as text, its blocks as blocks.
     /// Whether `node` is the paragraph straight under the text's title.
     fn leads(&self, node: &Node, ix: usize) -> bool {
@@ -1144,7 +1249,16 @@ impl Draw<'_> {
     }
 
     fn flow(&mut self, node: &Node, window: &mut Window, cx: &mut App) -> AnyElement {
-        let pieces = node.flow();
+        self.pieces(node, node.flow(), window, cx)
+    }
+
+    fn pieces(
+        &mut self,
+        node: &Node,
+        pieces: &[Piece],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         if let [Piece::Text(rich)] = pieces {
             return self.rich(rich, cx);
         }
@@ -1363,7 +1477,22 @@ impl Draw<'_> {
                 look.underline = None;
             }
         }
-        let own = hide_chip_words(own, &chips);
+        let mut own = hide_chip_words(own, &chips);
+        if self.aside {
+            let aside = trailing_aside(rich);
+            let inside = |outer: &Range<usize>, range: &Range<usize>| {
+                outer.start <= range.start && range.end <= outer.end
+            };
+            for (range, look) in &mut own {
+                if mono.iter().any(|code| inside(code, range)) {
+                    look.font_weight = Some(FontWeight::NORMAL);
+                }
+                if aside.as_ref().is_some_and(|aside| inside(aside, range)) {
+                    look.font_weight = Some(FontWeight::NORMAL);
+                    look.color.get_or_insert(style.ink_dim);
+                }
+            }
+        }
         let own = match self.underlined {
             true => {
                 let line = HighlightStyle {
@@ -1412,10 +1541,7 @@ impl Draw<'_> {
         #[cfg(feature = "counts")]
         crate::counts::add(&crate::counts::TEXTS, 1);
         let literal = literal_ranges(rich, &chips, &files);
-        let words = match self.capitals {
-            true => uppercase_outside(&rich.text, &literal),
-            false => rich.text.clone(),
-        };
+        let words = rich.text.clone();
         let links: Vec<&(Range<usize>, SharedString)> = rich
             .links
             .iter()
@@ -1614,6 +1740,7 @@ impl Draw<'_> {
         let items: Vec<_> = node
             .children
             .iter()
+            .filter(|item| item.has_visible_content())
             .enumerate()
             .map(|(ix, item)| {
                 let marker = match (&item.kind, &node.kind) {
@@ -1653,21 +1780,77 @@ impl Draw<'_> {
                         .into_any_element(),
                     _ => div().pl(px(6.)).child(bullet).into_any_element(),
                 };
-                self.quotable(item, 1, window, cx, move |draw, window, cx| {
-                    div()
-                        .flex()
-                        .child(div().w(px(22.)).flex_none().child(marker))
-                        .child(div().flex_1().min_w_0().child(draw.flow(item, window, cx)))
-                        .into_any_element()
-                })
+                match self.on.style.reply.is_some() && !self.quoting {
+                    true => self.item(item, marker, window, cx),
+                    false => {
+                        let content = self.flow(item, window, cx);
+                        marked(Some(marker), content)
+                    }
+                }
             })
             .collect();
         self.depth -= 1;
+        if items.is_empty() {
+            return div().into_any_element();
+        }
         div()
             .flex()
             .flex_col()
             .gap(px(if editorial { 5. } else { 2. }))
             .children(items)
+            .into_any_element()
+    }
+
+    /// A list item whose own words between nested lists are each one part a reply quotes, apart
+    /// from the nested items, which are parts of their own.
+    fn item(
+        &mut self,
+        item: &Node,
+        marker: AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let mut marker = Some(marker);
+        let mut drawn = Vec::new();
+        for stretch in item.stretches() {
+            let element = match stretch {
+                Stretch::Own {
+                    pieces,
+                    children,
+                    part,
+                } => {
+                    let pieces = item.flow().get(pieces).unwrap_or_default();
+                    let marker = marker.take();
+                    let draw = move |draw: &mut Self, window: &mut Window, cx: &mut App| {
+                        marked(marker, draw.pieces(item, pieces, window, cx))
+                    };
+                    match part {
+                        true => {
+                            let words = item.children.get(children).unwrap_or_default();
+                            self.quotable(|| Node::quoted_all(words), window, cx, draw)
+                        }
+                        false => draw(self, window, cx),
+                    }
+                }
+                Stretch::List(ix) => {
+                    let Some(list) = item.children.get(ix) else {
+                        continue;
+                    };
+                    let content = self.block(list, ix, window, cx);
+                    marked(marker.take(), content)
+                }
+            };
+            drawn.push(element);
+        }
+        if drawn.is_empty() {
+            return div().into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(self.on.style.gap)
+            .min_w_0()
+            .children(drawn)
             .into_any_element()
     }
 
@@ -1943,12 +2126,12 @@ impl Draw<'_> {
         text: SharedString,
         window: &mut Window,
         cx: &mut App,
-        button: impl FnOnce(&Self, ElementId, bool) -> Stateful<Div>,
+        button: impl FnOnce(&Self, ElementId, bool, &mut Window, &mut App) -> Stateful<Div>,
     ) -> Stateful<Div> {
         let id = self.id("copy");
         let copied = window.use_keyed_state(id.clone(), cx, |_, _| false);
         let shown = *copied.read(cx);
-        button(self, id, shown).clicks(move |_, _, cx| {
+        button(self, id, shown, window, cx).clicks(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
             copied.update(cx, |shown, cx| {
                 *shown = true;
@@ -1971,7 +2154,7 @@ impl Draw<'_> {
     }
 
     fn copy_button(&mut self, text: SharedString, window: &mut Window, cx: &mut App) -> AnyElement {
-        self.copy(text, window, cx, |draw, id, copied| {
+        self.copy(text, window, cx, |draw, id, copied, _, _| {
             let card = &draw.on.style.card;
             let icon = if copied { &card.copied } else { &card.copy };
             draw.button(id, icon.clone(), copied)
@@ -1981,7 +2164,7 @@ impl Draw<'_> {
 
     /// The Copy pill in a code block's head, its icon and word, ticking once it has copied.
     fn copy_pill(&mut self, text: SharedString, window: &mut Window, cx: &mut App) -> AnyElement {
-        self.copy(text, window, cx, |draw, id, copied| {
+        self.copy(text, window, cx, |draw, id, copied, _, _| {
             let style = &draw.on.style;
             let card = &style.card;
             let icon = if copied { &card.copied } else { &card.copy };
@@ -2079,7 +2262,7 @@ impl Draw<'_> {
         let source = node.table_source().unwrap_or_default().into();
         let ink = style.ink;
         let copy = self
-            .copy(source, window, cx, |_, id, copied| {
+            .copy(source, window, cx, |_, id, copied, _, _| {
                 div()
                     .id(id)
                     .cursor_pointer()
@@ -2495,34 +2678,24 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>, len: usize) -> Vec<Range<usize>> 
     merged
 }
 
-/// Uppercases ASCII prose outside `kept` while keeping byte offsets identical.
-fn uppercase_outside(text: &str, kept: &[Range<usize>]) -> SharedString {
-    if kept.is_empty() {
-        return SharedString::from(text.to_ascii_uppercase());
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for range in kept {
-        let start = text.floor_char_boundary(range.start.min(text.len()));
-        let end = text.floor_char_boundary(range.end.min(text.len()));
-        if at < start {
-            if let Some(prose) = text.get(at..start) {
-                out.push_str(&prose.to_ascii_uppercase());
-            }
+/// The italic words a heading closes on, as `Setup *(start here)*` does, unless the whole
+/// heading is italic.
+fn trailing_aside(rich: &Rich) -> Option<Range<usize>> {
+    let end = rich.text.trim_end().len();
+    let mut aside: Option<Range<usize>> = None;
+    for (range, marks) in rich.marks.iter().rev() {
+        let reaches = match &aside {
+            Some(aside) => range.end == aside.start,
+            None => range.end >= end,
+        };
+        if !reaches || !marks.has(Marks::EMPHASIS) {
+            break;
         }
-        if start < end {
-            if let Some(verbatim) = text.get(start..end) {
-                out.push_str(verbatim);
-            }
-        }
-        at = at.max(end);
+        aside = Some(range.start..end);
     }
-    if at < text.len() {
-        if let Some(tail) = text.get(at..) {
-            out.push_str(&tail.to_ascii_uppercase());
-        }
-    }
-    SharedString::from(out)
+    let aside = aside?;
+    let title = rich.text.get(..aside.start)?;
+    (!title.trim().is_empty()).then_some(aside)
 }
 
 fn build_runs(
@@ -2874,6 +3047,15 @@ impl Element for LazyImage {
     }
 }
 
+/// A list item's content beside its marker, or set in under the marker of the stretch above.
+fn marked(marker: Option<AnyElement>, content: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .child(div().w(px(22.)).flex_none().children(marker))
+        .child(div().flex_1().min_w_0().child(content))
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3107,7 +3289,7 @@ mod tests {
     }
 
     #[test]
-    fn editorial_h3_keeps_exact_case_and_zero_tracking_on_chips_paths_and_code() {
+    fn editorial_heading_keeps_exact_case_and_zero_tracking_on_chips_paths_and_code() {
         let doc = Markdown::new(
             &json!([{
                 "t": "h",
@@ -3145,11 +3327,10 @@ mod tests {
             FileKind::Folder,
         )];
         let literal = literal_ranges(&rich, &chips, &files);
-        let words = uppercase_outside(&rich.text, &literal);
-        assert_eq!(words.len(), rich.text.len());
+        let words = rich.text.clone();
         assert_eq!(
             words.as_ref(),
-            "1. OPENCODE MOBILE (@Chiaotzu CHECKED BOTH X POSTS + PULLED ~/proj/pers/harnesses/opencode AND src/MyFile.rs VIA camelCaseFn https://example.com/MyRepo SEE DOCS)"
+            "OpenCode Mobile (@Chiaotzu checked both X posts + pulled ~/proj/pers/harnesses/opencode and src/MyFile.rs via camelCaseFn https://example.com/MyRepo see docs)"
         );
 
         let style = Style {
@@ -3166,7 +3347,7 @@ mod tests {
             .map(|(range, _)| range.clone())
             .collect();
 
-        for tracking in [0.16, -0.015] {
+        for tracking in [-0.01, -0.015] {
             let base = TextStyle {
                 font_weight: FontWeight::SEMIBOLD,
                 letter_spacing: LetterSpacing(tracking),
@@ -3196,6 +3377,45 @@ mod tests {
             }
             assert_eq!(offset, words.len());
         }
+    }
+
+    #[test]
+    fn h3_section_number_and_trailing_aside() {
+        let heading = |c: serde_json::Value| {
+            let doc = Markdown::new(&json!([{ "t": "h", "l": 3, "c": c }]), 0);
+            let block = doc.blocks()[0].clone();
+            let rich = match block.flow() {
+                [Piece::Text(rich)] => rich.clone(),
+                other => panic!("expected one text, got {} pieces", other.len()),
+            };
+            (block.section_number().map(|(n, _)| n), rich)
+        };
+        let (number, rich) = heading(json!([
+            "3. Run ",
+            { "t": "code", "v": "oMLX" },
+            " locally ",
+            { "t": "em", "c": ["(Highest leverage, start first)"] }
+        ]));
+        assert_eq!(number, Some(3));
+        assert_eq!(
+            rich.text.as_ref(),
+            "Run oMLX locally (Highest leverage, start first)"
+        );
+        let aside = trailing_aside(&rich).expect("aside");
+        assert_eq!(
+            rich.text.get(aside),
+            Some("(Highest leverage, start first)")
+        );
+
+        assert_eq!(heading(json!(["12. Ship"])).0, Some(12));
+        assert_eq!(heading(json!(["2.0 release"])).0, None);
+        assert_eq!(heading(json!(["2026. A year"])).0, None);
+        assert_eq!(heading(json!(["1.5x faster"])).0, None);
+        let (number, rich) = heading(json!(["Plain title"]));
+        assert_eq!((number, rich.text.as_ref()), (None, "Plain title"));
+        assert!(trailing_aside(&rich).is_none());
+        let (_, rich) = heading(json!([{ "t": "em", "c": ["All italic"] }]));
+        assert!(trailing_aside(&rich).is_none());
     }
 
     #[gpui::test]

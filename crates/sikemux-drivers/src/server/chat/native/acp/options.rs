@@ -35,7 +35,13 @@ async fn read(launch: &ChatLaunch) -> Result<Value, String> {
     let rpc = Rpc::new(writer, true);
     let (_reading, _) = Reading::start(Answers(rpc.clone()), lines);
     let answer = async {
-        call(&rpc, AGENT_METHOD_NAMES.initialize, initialize(), None).await?;
+        call(
+            &rpc,
+            AGENT_METHOD_NAMES.initialize,
+            initialize(is_antigravity(launch)),
+            None,
+        )
+        .await?;
         let session = NewSessionRequest::new(&launch.cwd);
         call(&rpc, AGENT_METHOD_NAMES.session_new, session, None).await
     };

@@ -1,6 +1,6 @@
 ---
 title: Grok
-description: "xAI's Grok agent in Sikemux: install, sign-in, chats and skills."
+description: "Install and run xAI's Grok coding agent CLI in Sikemux with structured chats, effort levels, plan limits, parallel worktrees, and MCP connectors."
 ---
 
 Grok is xAI's coding agent.
@@ -36,3 +36,5 @@ Signing in from a Grok terminal in Sikemux signs its chats in too; if you signed
 A chat runs `grok agent --no-leader stdio`. Grok normally shares one background process between its windows. `--no-leader` gives each chat its own, so one chat's approvals never reach another.
 
 Like Hermes, Grok runs in a private home Sikemux prepares. That's how it gets the skills library and a plugin that checks its shell commands, since Grok's own login PATH puts the system `git` ahead of Sikemux's.
+
+See [Grok on sikemux.com](https://sikemux.com/agents/grok) for an overview of running Grok in Sikemux.

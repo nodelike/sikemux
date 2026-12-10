@@ -83,20 +83,50 @@ pub(crate) async fn spawn_on(
             "a worker on another host runs on that host's own sign-ins; leave out provider".into(),
         );
     }
-    let model = text(params, "model").map(str::to_owned);
-    let effort = text(params, "effort").map(str::to_owned);
+    let explicit_model = text(params, "model").map(str::to_owned);
+    let explicit_effort = text(params, "effort").map(str::to_owned);
+    let role_param = text(params, "role").map(str::to_owned);
     let reports = !matches!(params.get("report"), Some(Value::Bool(false)));
     let uncommitted = matches!(params.get("uncommitted"), Some(Value::Bool(true)));
     let agent_id = crate::server::names::new_agent_id();
     let task = text(params, "title").map(str::to_owned);
-    let (lead, cwd, named, provider) = {
+    let (lead, cwd, named, provider, model, effort, resolved_role) = {
         let (core, request, agent_id) = (core.clone(), request.clone(), agent_id.clone());
         let cli = text(params, "cli").map(str::to_lowercase);
+        let (explicit_model, explicit_effort, role_param) = (
+            explicit_model.clone(),
+            explicit_effort.clone(),
+            role_param.clone(),
+        );
         blocking(move || {
             let (lead, cwd) = local::lead_of(&core, &lead_id, &request.project)?;
+            let resolved_role = role_param
+                .as_deref()
+                .map(|role| {
+                    let project = super::super::caller::project_of(&core, &request);
+                    super::super::role_routing::primary_for_remote(
+                        &core,
+                        super::super::role_routing::RoleRequest {
+                            project: &project,
+                            cwd: &cwd,
+                            role,
+                            lead_cli: lead.cli(),
+                            explicit_cli: cli.as_deref(),
+                            explicit_model: explicit_model.as_deref(),
+                            explicit_effort: explicit_effort.as_deref(),
+                            explicit_provider: None,
+                        },
+                    )
+                })
+                .transpose()?;
             let provider = cli
+                .or_else(|| resolved_role.as_ref().map(|role| role.cli.clone()))
                 .or_else(|| lead.cli().map(str::to_owned))
                 .ok_or("cli must name the agent to start, such as claude or codex")?;
+            let model = explicit_model
+                .or_else(|| resolved_role.as_ref().and_then(|role| role.model.clone()));
+            let effort = explicit_effort
+                .or_else(|| resolved_role.as_ref().and_then(|role| role.effort.clone()));
             let named = local::hire(
                 &core,
                 Worker {
@@ -109,7 +139,7 @@ pub(crate) async fn spawn_on(
                     task: task.as_deref(),
                 },
             )?;
-            Ok((lead, cwd, named, provider))
+            Ok((lead, cwd, named, provider, model, effort, resolved_role))
         })
         .await
         .map_err(|error| error.to_string())?
@@ -184,8 +214,14 @@ pub(crate) async fn spawn_on(
             "started": "not known yet",
             "note": format!("{} did not answer in time, so whether {shown} started is not known yet. Do not start it again: Sikemux asks {} until it knows, and tells you whether it started. It starts from {started_from}.", link.name, link.name),
         });
-        if let (Some(reason), Some(fields)) = (placed_because, out.as_object_mut()) {
-            fields.insert("placedBecause".into(), reason.into());
+        if let Some(fields) = out.as_object_mut() {
+            if let Some(role) = &resolved_role {
+                fields.insert("role".into(), role.role.clone().into());
+                fields.insert("routedBecause".into(), role.routed_because.clone().into());
+            }
+            if let Some(reason) = placed_because {
+                fields.insert("placedBecause".into(), reason.into());
+            }
         }
         return Ok(out);
     }
@@ -207,8 +243,14 @@ pub(crate) async fn spawn_on(
             if reports { " and its final answer comes to you as a message, unless it ends on something set to wake it and asks nothing" } else { "" },
         ),
     });
-    if let (Some(reason), Some(fields)) = (placed_because, out.as_object_mut()) {
-        fields.insert("placedBecause".into(), reason.into());
+    if let Some(fields) = out.as_object_mut() {
+        if let Some(role) = &resolved_role {
+            fields.insert("role".into(), role.role.clone().into());
+            fields.insert("routedBecause".into(), role.routed_because.clone().into());
+        }
+        if let Some(reason) = placed_because {
+            fields.insert("placedBecause".into(), reason.into());
+        }
     }
     Ok(out)
 }
@@ -553,10 +595,11 @@ pub(super) async fn start_here(
     .map_err(|error| error.to_string())?
     .map_err(|why| format!("{why}; {}", can_start_here(core, &params.cli)))?;
     let checked = {
-        let branch = params
-            .branch
-            .clone()
-            .unwrap_or_else(|| worktree::branch_for(&params.prompt));
+        let branch = local::checkout_branch(
+            params.branch.as_deref(),
+            params.title.as_deref(),
+            &params.prompt,
+        );
         let (core, host, agent_id, code) = (
             core.clone(),
             host.to_owned(),

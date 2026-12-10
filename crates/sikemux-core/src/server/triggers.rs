@@ -52,6 +52,7 @@ pub(crate) use ci::{ci_moved, waiting_on_ci};
 pub(crate) use on_mod::{written as mod_written, Written as ModWritten};
 
 const FILE: &str = "triggers.json";
+const MIRRORED_FILE: &str = "mirrored-triggers.json";
 const MAX_PER_AGENT: usize = 20;
 const MAX_PER_BOARD: usize = 20;
 const MAX_TRIGGERS: usize = 512;
@@ -197,6 +198,15 @@ impl Trigger {
         }
     }
 
+    /// Whether this trigger is durable project automation that should replicate with project home.
+    fn is_replicable(&self) -> bool {
+        self.ci.is_none()
+            && self.park.is_none()
+            && self.rundeck.is_none()
+            && self.paused.is_none()
+            && self.hook_id.is_none()
+    }
+
     /// Whether the person set it up rather than an agent.
     fn by_person(&self) -> bool {
         self.set.as_ref().is_some_and(|set| set.agent.is_none())
@@ -267,9 +277,29 @@ impl Drop for FiringGuard {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplicatedTrigger {
+    for_board: bool,
+    title: String,
+    prompt: String,
+    when: TriggerWhen,
+    next_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<check::Check>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watch: Option<on_mod::Watch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set: Option<Learned>,
+}
+
 pub(crate) struct Triggers {
     kept: Kept,
     state: Mutex<Saved>,
+    mirrored_kept: Kept,
+    mirrored: Mutex<HashMap<String, Vec<ReplicatedTrigger>>>,
     pub(crate) wake: Wake,
     seen: Mutex<VecDeque<String>>,
     watched: Mutex<HashSet<String>>,
@@ -304,11 +334,15 @@ impl Triggers {
     pub(crate) fn new(data_dir: Option<&std::path::Path>) -> Self {
         let kept = Kept::new(data_dir, FILE);
         let saved: Saved = kept.load();
+        let mirrored_kept = Kept::new(data_dir, MIRRORED_FILE);
+        let mirrored: HashMap<String, Vec<ReplicatedTrigger>> = mirrored_kept.load();
         let watched = Mutex::new(on_mod::watched(&saved));
         let parked = Mutex::new(park::index(&saved));
         Self {
             kept,
             state: Mutex::new(saved),
+            mirrored_kept,
+            mirrored: Mutex::new(mirrored),
             wake: Wake::default(),
             seen: Mutex::default(),
             watched,
@@ -1036,6 +1070,26 @@ async fn look(core: Arc<Core>, id: u64) {
 fn show(core: &Core, trigger: &Trigger) {
     core.changed(What::Read(super::changed::Topic::Playbook));
     super::hosts::route::rows_moved(core);
+    if trigger.is_replicable() {
+        if let Some(arc) = core.arc() {
+            let identity = if let Some(board) = &trigger.board {
+                core.workspaces()
+                    .projects()
+                    .into_iter()
+                    .find(|project| project.path.as_os_str() == board.as_str())
+                    .and_then(|project| project.identity)
+            } else {
+                core.workspaces()
+                    .projects()
+                    .into_iter()
+                    .find(|project| project.chief.as_deref() == Some(trigger.agent_id.as_str()))
+                    .and_then(|project| project.identity)
+            };
+            if let Some(identity) = identity {
+                super::hosts::record::triggers_changed(&arc, vec![identity]);
+            }
+        }
+    }
     if let Some(project) = &trigger.board {
         super::board::triggers_changed(core, project);
         return;
@@ -1044,6 +1098,182 @@ fn show(core: &Core, trigger: &Trigger) {
         feed.set_triggers(core.triggers().shown(&trigger.agent_id));
     }
     core.changed(What::View);
+}
+
+/// Durable triggers for the project identified by `identity` (board triggers + chief triggers),
+/// serialized for replication to linked hosts holding the repository.
+pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
+    let project = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.identity.as_deref() == Some(identity))?;
+    let folder = project.path.to_string_lossy();
+    let chief = project.chief.as_deref();
+    let state = core.triggers().state.locked();
+    let list: Vec<ReplicatedTrigger> = state
+        .triggers
+        .iter()
+        .filter(|trigger| {
+            trigger.is_replicable()
+                && (trigger.board.as_deref() == Some(folder.as_ref())
+                    || (trigger.board.is_none() && chief.is_some_and(|id| trigger.agent_id == id)))
+        })
+        .map(|trigger| ReplicatedTrigger {
+            for_board: trigger.board.is_some(),
+            title: trigger.title.clone(),
+            prompt: trigger.prompt.clone(),
+            when: trigger.when.clone(),
+            next_at: trigger.next_at,
+            check: trigger.check.clone(),
+            watch: trigger.watch.clone(),
+            stopped: trigger.stopped,
+            set: trigger.set.clone(),
+        })
+        .collect();
+    serde_json::to_value(list).ok()
+}
+
+/// Stores dormant mirrored triggers received from the project's home host.
+pub(crate) fn mirror(core: &Core, identity: &str, value: Value) -> Result<(), String> {
+    let list: Vec<ReplicatedTrigger> = serde_json::from_value(value)
+        .map_err(|error| format!("unreadable triggers copy: {error}"))?;
+    let save = {
+        let mut mirrored = core.triggers().mirrored.locked();
+        if list.is_empty() {
+            mirrored.remove(identity);
+        } else {
+            mirrored.insert(identity.to_owned(), list);
+        }
+        core.triggers().mirrored_kept.prepare(&*mirrored)
+    };
+    if let Some(save) = save {
+        save.write_blocking();
+    }
+    Ok(())
+}
+
+/// Promotes dormant mirrored triggers for `identity` into active triggers when this host takes
+/// over as the project's home.
+pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief_id: &str) {
+    let taken = {
+        let mut mirrored = core.triggers().mirrored.locked();
+        let list = mirrored.remove(identity);
+        let save = list
+            .as_ref()
+            .and_then(|_| core.triggers().mirrored_kept.prepare(&*mirrored));
+        (list, save)
+    };
+    if let Some(save) = taken.1 {
+        save.write_blocking();
+    }
+    let Some(list) = taken.0.filter(|list| !list.is_empty()) else {
+        return;
+    };
+    let now = epoch_ms();
+    core.triggers().change(|state| {
+        for item in list {
+            let duplicate = state.triggers.iter().any(|existing| {
+                existing.board.is_some() == item.for_board
+                    && existing.title == item.title
+                    && existing.prompt == item.prompt
+                    && existing.when == item.when
+                    && if item.for_board {
+                        existing.board.as_deref() == Some(project_folder)
+                    } else {
+                        existing.agent_id == chief_id
+                    }
+            });
+            if duplicate {
+                continue;
+            }
+            state.next_id += 1;
+            let next_at = match item.next_at {
+                Some(at) if at > now => Some(at),
+                Some(at) => next_after(&item.when, at, now).or(Some(now)),
+                None => None,
+            };
+            state.triggers.push(Trigger {
+                id: state.next_id,
+                agent_id: chief_id.to_owned(),
+                board: item.for_board.then(|| project_folder.to_owned()),
+                title: item.title,
+                prompt: item.prompt,
+                when: item.when,
+                next_at,
+                hook_id: None,
+                paused: None,
+                ci: None,
+                park: None,
+                rundeck: None,
+                check: item.check,
+                watch: item.watch,
+                stopped: item.stopped,
+                set: item.set,
+                held: Vec::new(),
+                dropped: 0,
+                from_github: false,
+            });
+        }
+    });
+    core.triggers().wake.now();
+    super::board::triggers_changed(core, project_folder);
+    core.changed(What::Read(super::changed::Topic::Playbook));
+}
+
+/// Demotes active replicated triggers for a project whose chief stood down for another host,
+/// keeping them dormant in `mirrored` so the old home never double-fires them.
+pub(crate) fn stood_down(
+    core: &Core,
+    identity: Option<&str>,
+    project_folder: &str,
+    chief_id: &str,
+) {
+    let removed: Vec<Trigger> = core.triggers().change(|state| {
+        let mut demoted = Vec::new();
+        let mut kept = Vec::with_capacity(state.triggers.len());
+        for trigger in state.triggers.drain(..) {
+            let matches = trigger.is_replicable()
+                && (trigger.board.as_deref() == Some(project_folder)
+                    || (trigger.board.is_none() && trigger.agent_id == chief_id));
+            if matches {
+                demoted.push(trigger);
+            } else {
+                kept.push(trigger);
+            }
+        }
+        state.triggers = kept;
+        demoted
+    });
+    if removed.is_empty() {
+        return;
+    }
+    if let Some(identity) = identity {
+        let list: Vec<ReplicatedTrigger> = removed
+            .into_iter()
+            .map(|trigger| ReplicatedTrigger {
+                for_board: trigger.board.is_some(),
+                title: trigger.title,
+                prompt: trigger.prompt,
+                when: trigger.when,
+                next_at: trigger.next_at,
+                check: trigger.check,
+                watch: trigger.watch,
+                stopped: trigger.stopped,
+                set: trigger.set,
+            })
+            .collect();
+        let save = {
+            let mut mirrored = core.triggers().mirrored.locked();
+            mirrored.entry(identity.to_owned()).or_insert(list);
+            core.triggers().mirrored_kept.prepare(&*mirrored)
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+    }
+    super::board::triggers_changed(core, project_folder);
+    core.changed(What::Read(super::changed::Topic::Playbook));
 }
 
 pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
@@ -2056,6 +2286,7 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
 
 /// The request as its trigger carries it, with as much of its body as fits in a prompt.
 fn fired_request(delivery: HookDelivery) -> FiredRequest {
+    let (sender, summary) = github::named(&delivery.headers, &delivery.body);
     let mut body = String::from_utf8_lossy(&delivery.body).into_owned();
     if body.len() > MAX_REQUEST_BYTES {
         let mut cut = MAX_REQUEST_BYTES;
@@ -2076,6 +2307,8 @@ fn fired_request(delivery: HookDelivery) -> FiredRequest {
             .collect(),
         body,
         body_tree: None,
+        sender,
+        summary,
     }
 }
 

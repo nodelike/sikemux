@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,7 +82,13 @@ pub struct AccountStatus {
 
 /// Long enough for a CLI that starts slowly; a check that takes longer answers `Unknown`.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const STATUS_CONCURRENCY: usize = 4;
 const MAX_KEPT: usize = 64;
+
+async fn status_turn() -> Option<SemaphorePermit<'static>> {
+    static TURNS: Semaphore = Semaphore::const_new(STATUS_CONCURRENCY);
+    TURNS.acquire().await.ok()
+}
 
 /// What one look at an account found: whether it is signed in and, for
 /// Claude and Codex, who as.
@@ -180,7 +187,7 @@ pub async fn ask(
     config_path: Option<&str>,
     providers: BTreeMap<String, String>,
 ) -> Checked {
-    let _turn = discovery::probe_turn().await;
+    let _turn = status_turn().await;
     if agent_catalog::agent(provider).is_some_and(|agent| agent.accounts) {
         let account = account(provider, program, config_path, providers).await;
         return Checked {
@@ -307,6 +314,7 @@ async fn exit_code_and_output(
 async fn answered(mut command: AsyncCommand, args: &[&str]) -> Option<(Option<i32>, String)> {
     command
         .args(args)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -416,10 +424,17 @@ pub(crate) async fn antigravity_sign_in(
 
 pub(crate) async fn opencode_sign_in(providers: BTreeMap<String, String>) -> AgentStatus {
     let stored = crate::sessions::opencode::saved_credentials();
-    let shell = sikemux_pty::user_shell::login_shell_environment();
-    let environment = shell
+    let mut env_pairs: Vec<(String, String)> = OPENCODE_KEY_VARIABLES
         .iter()
-        .chain(providers.iter())
+        .chain(std::iter::once(&"OPENCODE_DISABLE_FREE_MODELS"))
+        .filter_map(|name| {
+            let value = sikemux_process::user_environment::shell_var(name)?;
+            Some(((*name).to_owned(), value))
+        })
+        .collect();
+    env_pairs.extend(providers);
+    let environment = env_pairs
+        .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()));
     opencode_status(stored, environment)
 }
@@ -503,6 +518,7 @@ pub(crate) async fn claude_account(
     let mut command = cli("claude", program, config_path, BTreeMap::new());
     command
         .args(["auth", "status", "--json"])
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -845,5 +861,19 @@ done
         let key = parse_codex_status(&json!({ "account": { "type": "apiKey" } }));
         assert_eq!(key.method.as_deref(), Some("apiKey"));
         assert!(!parse_codex_status(&json!({ "account": null })).signed_in);
+    }
+
+    #[tokio::test]
+    async fn status_checks_do_not_starve_binary_discovery_probes() {
+        let mut held = Vec::new();
+        for _ in 0..STATUS_CONCURRENCY {
+            held.push(status_turn().await.unwrap());
+        }
+        let discovery_turn =
+            tokio::time::timeout(Duration::from_millis(200), discovery::probe_turn()).await;
+        assert!(
+            discovery_turn.is_ok(),
+            "status permits must not block binary discovery probes"
+        );
     }
 }

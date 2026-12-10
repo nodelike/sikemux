@@ -14,8 +14,8 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use sikemux_corekit::cli::manifest::GATEWAY_CALL;
 use sikemux_fold::update::{
-    agent_text, mcp_title, subagent_model, subagent_usage, text_content, thought, tool_call,
-    tool_update,
+    agent_text, is_steps_tool, mcp_title, steps_plan, subagent_model, subagent_usage, text_content,
+    thought, tool_call, tool_update,
 };
 use sikemux_fold::UpdateKind;
 use sikemux_process::sync::Locked;
@@ -28,10 +28,167 @@ use super::session::Sink;
 use crate::acp::failure::{sounds_offline, Failure, FailureKind};
 use crate::launch::tools::TOOLS_SERVER;
 use crate::launch::PermissionMode;
-use crate::sessions::antigravity::{subagent_log, subagent_run, subagent_started, SubagentRun};
+use crate::sessions::antigravity::{
+    subagent_log, subagent_run, subagent_started, SubagentRun, TurnError,
+};
 
 const PRINTED: &str = "Command output:\n";
 const MAX_GATEWAY_CALLS: usize = 256;
+const MAX_ASKED_QUESTIONS: usize = 16;
+
+/// Appended to Antigravity's system prompt so Sikemux's tools win over colliding Antigravity
+/// built-ins (`ask_question`, `schedule`, `<artifacts>`/`brain/`, `file://` links, `swarm`).
+pub const COLLISIONS: &str = "Sikemux overrides these Antigravity built-ins:\n\
+- Questions: call Sikemux `ask` (not `ask_question`) so choices reach Story Deck, your lead, notch, and mobile.\n\
+- Waits and schedules: call Sikemux `trigger_add` (not `schedule`) for waits >1 min or recurring schedules so they survive close and show in the rail.\n\
+- Artifacts and links: ignore Antigravity's `<artifacts>`/`brain/` directory and `file://` link style; embed standalone images inline via `![caption](/abs/path.png)`, use bare file paths (auto-linked with icons), and use `page_preview` then `page_show` only for rich `.md`/HTML reports, interactive mockups, comparisons, or video.\n\
+- Teammates: reach Sikemux agents with `agent_*` tools (prefix `@`), never `send_message` or `swarm`.";
+
+/// Remembers recent live `ask_question` tool inputs so the matching `elicitation/create`
+/// request carries the full original choices and headers into Sikemux's question deck.
+#[derive(Default)]
+pub struct AskedQuestions(Mutex<VecDeque<Value>>);
+
+impl AskedQuestions {
+    pub fn record(&self, update: &Value) {
+        if UpdateKind::of(update) != Some(UpdateKind::ToolCall)
+            || update.get("name").and_then(Value::as_str) != Some("ask_question")
+        {
+            return;
+        }
+        let Some(input) = update.get("rawInput") else {
+            return;
+        };
+        if input
+            .get("questions")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            return;
+        }
+        let mut queue = self.0.locked();
+        if queue.len() >= MAX_ASKED_QUESTIONS {
+            queue.pop_front();
+        }
+        queue.push_back(input.clone());
+    }
+
+    pub fn take(&self) -> Option<Value> {
+        self.0.locked().pop_front()
+    }
+
+    pub fn clear(&self) {
+        self.0.locked().clear();
+    }
+}
+
+/// Converts an ACP `elicitation/create` form request into the `{ "questions": [...] }` input
+/// accepted by Sikemux's `ask_from_cli`, when no live `ask_question` `rawInput` was queued.
+pub fn elicitation_questions(params: &Value) -> Value {
+    let mut questions = Vec::new();
+    if let Some(properties) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(Value::as_object)
+    {
+        for (key, schema) in properties {
+            if key.ends_with("_other") {
+                continue;
+            }
+            let text = schema
+                .get("title")
+                .or_else(|| schema.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(key.as_str());
+            let mut item = Map::new();
+            item.insert("question".into(), json!(text));
+            let options = elicitation_options(schema);
+            if !options.is_empty() {
+                item.insert("options".into(), Value::Array(options));
+            }
+            questions.push(Value::Object(item));
+        }
+    }
+    if questions.is_empty() {
+        if let Some(message) = params
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            questions.push(json!({ "question": message }));
+        }
+    }
+    json!({ "questions": questions })
+}
+
+fn elicitation_options(schema: &Value) -> Vec<Value> {
+    let from_choices = |value: Option<&Value>| -> Vec<Value> {
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match entry {
+                Value::String(label) => Some(json!(label)),
+                Value::Object(map) => map
+                    .get("title")
+                    .or_else(|| map.get("const"))
+                    .and_then(Value::as_str)
+                    .map(|label| json!(label)),
+                _ => None,
+            })
+            .collect()
+    };
+    let direct = from_choices(schema.get("oneOf").or_else(|| schema.get("enum")));
+    if !direct.is_empty() {
+        return direct;
+    }
+    from_choices(
+        schema
+            .pointer("/items/oneOf")
+            .or_else(|| schema.pointer("/items/enum")),
+    )
+}
+
+/// Builds an `elicitation/create` `accept` response placing `told` into every write-in field
+/// so `agy` hands Sikemux's redirect back to the model without falling back to chat prose.
+pub fn elicitation_told(params: &Value, told: &str) -> Value {
+    let mut content = Map::new();
+    if let Some(properties) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(Value::as_object)
+    {
+        for key in properties.keys() {
+            if key.ends_with("_other") {
+                content.insert(key.clone(), json!(told));
+            }
+        }
+        for (key, schema) in properties {
+            if key.ends_with("_other") || properties.contains_key(&format!("{key}_other")) {
+                continue;
+            }
+            let is_free_string = schema.get("type").and_then(Value::as_str) == Some("string")
+                && schema.get("enum").is_none()
+                && schema.get("oneOf").is_none();
+            if is_free_string {
+                content.insert(key.clone(), json!(told));
+            }
+        }
+        if content.is_empty() {
+            if let Some((key, _)) = properties
+                .iter()
+                .find(|(_, schema)| schema.get("type").and_then(Value::as_str) == Some("string"))
+            {
+                content.insert(key.clone(), json!(told));
+            }
+        }
+    }
+    json!({
+        "action": "accept",
+        "content": Value::Object(content),
+    })
+}
 
 /// Remembers the unwrapped Sikemux tool name and arguments for in-flight gateway
 /// calls by `toolCallId`, so later updates or permission requests that omit
@@ -275,6 +432,16 @@ fn mcp_target(call: &Value, servers: &[String]) -> Option<(String, String, Optio
 fn extract_gateway_args(raw_source: Option<&Value>) -> Value {
     match raw_source.and_then(|input| input.get("arguments")) {
         Some(Value::Object(object)) => Value::Object(object.clone()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
+                Value::Object(object)
+            } else {
+                json!({ "arguments": text })
+            }
+        }
         None | Some(Value::Null) => json!({}),
         Some(other) => json!({ "arguments": other.clone() }),
     }
@@ -317,6 +484,18 @@ const START_WAIT: Duration = Duration::from_secs(60);
 
 /// The subagent conversations whose cards are already in the chat.
 pub(super) type Taken = Arc<Mutex<Vec<String>>>;
+
+/// Antigravity's `update_steps` checklist as a standard `plan` update. Its updates carry no
+/// extra steps and are dropped so the tool call never shows as a raw row.
+pub(super) fn plan_update(update: &Value) -> Option<Value> {
+    if !UpdateKind::of(update).is_some_and(UpdateKind::is_tool) || !is_steps_tool(update) {
+        return None;
+    }
+    if UpdateKind::of(update) != Some(UpdateKind::ToolCall) {
+        return Some(Value::Null);
+    }
+    Some(steps_plan(update).unwrap_or(Value::Null))
+}
 
 /// The subagent an `invoke_subagent` call starts: the card shown in place of the call, and,
 /// for the call's start, the prompt it was given. Its updates show nothing the card does not.
@@ -593,7 +772,20 @@ fn proxied(input: &Value) -> Option<(String, String, Value)> {
     if server.is_empty() || tool.is_empty() {
         return None;
     }
-    let arguments = input.get("Arguments").cloned().unwrap_or_else(|| json!({}));
+    let arguments = match input.get("Arguments") {
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
+                Value::Object(object)
+            } else {
+                Value::String(text.clone())
+            }
+        }
+        Some(value) => value.clone(),
+        None => json!({}),
+    };
     Some((server.to_owned(), tool.to_owned(), arguments))
 }
 
@@ -612,6 +804,81 @@ fn trim_head(text: &mut Value) {
         .split_once(PRINTED)
         .map_or(said, |(_, printed)| printed);
     *text = json!(printed.replace("\r\n", "\n"));
+}
+
+/// The failure an error step ends a turn with. Google sometimes stops an account's requests until
+/// the person confirms in a browser that it is theirs; the step then carries that page.
+pub(super) fn step_failure(error: TurnError) -> Failure {
+    match error.verify_at {
+        Some(url) => Failure {
+            details: Some(error.said),
+            verify_at: Some(url),
+            ..Failure::other("Google wants to confirm this account is yours")
+        },
+        None if error.after_answer => Failure {
+            details: Some(error.said),
+            ..Failure::other(DROPPED_ANSWER)
+        },
+        None => turn_failure(error.said),
+    }
+}
+
+/// What the person reads when Google's server cut off an answer it had already given in full.
+pub(super) const DROPPED_ANSWER: &str =
+    "Google's server dropped Antigravity's answer at the last moment, so nothing in it ran";
+
+/// What Antigravity is told when its answer was dropped that way, so it gives it once more.
+pub(super) const ANSWER_AGAIN: &str = "Google's server dropped your last answer at the end of its reply, so none of its tool calls ran. Give that answer again. If you tried to make many parallel tool calls at once, split them into smaller batches (2-3 at a time).";
+
+/// What Antigravity is told when Google stopped a request with a verification check, so it
+/// tries the interrupted step once more.
+pub(super) const VERIFY_AGAIN: &str = "Google paused your last request for an account verification check, so that step did not run. Continue from where you left off without repeating completed work.";
+
+/// What Antigravity is told when `daily-cloudcode-pa` returned a transient 404 NOT_FOUND on a
+/// mid-turn step after the model already answered earlier in the turn.
+pub(super) const NOT_FOUND_AGAIN: &str = "Google's server returned a transient 404 NOT_FOUND on that step, so nothing in it ran. Continue from where you left off without repeating completed work.";
+
+pub(super) fn retry_prompt(error: &TurnError) -> Option<&'static str> {
+    if is_validation_required(error) {
+        Some(VERIFY_AGAIN)
+    } else if error.after_answer {
+        Some(ANSWER_AGAIN)
+    } else if is_mid_turn_not_found(error) {
+        Some(NOT_FOUND_AGAIN)
+    } else {
+        None
+    }
+}
+
+pub(super) fn is_validation_required(error: &TurnError) -> bool {
+    if error.verify_at.is_some() {
+        return true;
+    }
+    let lower = error.said.to_lowercase();
+    (lower.contains("403")
+        || lower.contains("permission_denied")
+        || lower.contains("validation_required"))
+        && (lower.contains("validation_required") || lower.contains("verify your account"))
+}
+
+pub(super) fn is_mid_turn_not_found(error: &TurnError) -> bool {
+    if !error.had_response_id {
+        return false;
+    }
+    let lower = error.said.to_lowercase();
+    lower.contains("not_found")
+        || lower.contains("(code 404)")
+        || (lower.contains("404") && lower.contains("not found"))
+}
+
+pub(super) fn is_poisoned_session(error: &TurnError) -> bool {
+    if error.verify_at.is_some() || error.after_answer || error.had_response_id || error.ran_tools {
+        return false;
+    }
+    let lower = error.said.to_lowercase();
+    let is_400_invalid = lower.contains("invalid_argument")
+        && (lower.contains("400") || lower.contains("request contains an invalid argument"));
+    is_400_invalid && !lower.contains("api key")
 }
 
 /// The failure an error step names, such as `RESOURCE_EXHAUSTED (code 429): …` or
@@ -668,11 +935,14 @@ pub(super) fn launch_args(mode: PermissionMode) -> Vec<String> {
 
 pub(super) fn launch_env(
     existing: &std::collections::BTreeMap<String, String>,
+    model: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut env = Vec::new();
-    let (key, value) = crate::server::chat::cap::ANTIGRAVITY_COMPACT_ENV;
+    let key = crate::server::chat::cap::ANTIGRAVITY_COMPACT_ENV_KEY;
     if !existing.contains_key(key) {
-        env.push((key.to_owned(), value.to_owned()));
+        let window = crate::server::chat::cap::effective_window("antigravity", model);
+        let threshold_k = crate::server::chat::cap::antigravity_compact_at(window) / 1000;
+        env.push((key.to_owned(), format!("{threshold_k}K")));
     }
     if let Some((store_key, store_val)) = crate::agent_accounts::antigravity::file_store(None) {
         if !existing.contains_key(store_key) {
@@ -750,5 +1020,130 @@ mod tests {
         }));
         assert_eq!(log.last_step, Some(86));
         assert!(log.at_turn_end);
+    }
+
+    #[test]
+    fn update_steps_translates_to_plan_and_drops_follow_up_updates() {
+        let call = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_steps_1",
+            "name": "update_steps",
+            "title": "Run update_steps",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "steps": [
+                    { "title": "Inspect workspace", "status": "done" },
+                    { "title": "Patch adapter", "status": "in_progress" },
+                    { "title": "Run checks", "status": "pending" }
+                ]
+            }
+        });
+        assert_eq!(
+            plan_update(&call),
+            Some(json!({
+                "sessionUpdate": "plan",
+                "entries": [
+                    { "content": "Inspect workspace", "status": "completed", "priority": "medium" },
+                    { "content": "Patch adapter", "status": "in_progress", "priority": "medium" },
+                    { "content": "Run checks", "status": "pending", "priority": "medium" }
+                ]
+            }))
+        );
+
+        let done = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_steps_1",
+            "name": "update_steps",
+            "title": "Run update_steps",
+            "kind": "other",
+            "status": "completed",
+            "rawInput": {
+                "steps": [
+                    { "title": "Inspect workspace", "status": "done" }
+                ]
+            }
+        });
+        assert_eq!(plan_update(&done), Some(Value::Null));
+
+        let other = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_other",
+            "name": "schedule",
+            "title": "Run schedule",
+            "kind": "other",
+            "status": "in_progress"
+        });
+        assert_eq!(plan_update(&other), None);
+    }
+
+    #[test]
+    fn elicitation_extracts_questions_and_fills_write_in_fields() {
+        let params = json!({
+            "mode": "form",
+            "message": "Please answer",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q0": {
+                        "type": "string",
+                        "title": "Deploy target?",
+                        "enum": ["Staging", "Production"]
+                    },
+                    "q0_other": {
+                        "type": "string",
+                        "title": "Other"
+                    },
+                    "q1": {
+                        "type": "string",
+                        "title": "Release notes"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            elicitation_questions(&params),
+            json!({
+                "questions": [
+                    { "question": "Deploy target?", "options": ["Staging", "Production"] },
+                    { "question": "Release notes" }
+                ]
+            })
+        );
+        assert_eq!(
+            elicitation_told(&params, "Use Sikemux ask."),
+            json!({
+                "action": "accept",
+                "content": {
+                    "q0_other": "Use Sikemux ask.",
+                    "q1": "Use Sikemux ask."
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn gateway_call_unwraps_json_string_arguments_and_answer_again_nudges_smaller_batches() {
+        let mut update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_gw_str",
+            "name": "call_mcp_tool",
+            "title": "MCP Tool call",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "ServerName": "sikemux-tools",
+                "ToolName": "call",
+                "Arguments": r#"{"name":"task","arguments":"{\"action\":\"list\"}"}"#
+            }
+        });
+        as_common_call(&mut update, &["sikemux-tools".to_owned()], None);
+        assert_eq!(update["title"], "mcp__sikemux-tools__task");
+        assert_eq!(update["rawInput"], json!({ "action": "list" }));
+
+        assert!(
+            ANSWER_AGAIN.contains("smaller batches"),
+            "ANSWER_AGAIN must nudge splitting large parallel calls: {ANSWER_AGAIN}"
+        );
     }
 }

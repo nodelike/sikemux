@@ -777,6 +777,10 @@
         "204": {
           "description": "The org's other members' hosts find it, and hear shares.changed. The account's registration of the project in any other org of its own ends in the same step."
         },
+        "403": {
+          "description": "The org has allowed repositories configured and this repository is not on its allowed list.",
+          "body": "ApiError"
+        },
         "404": {
           "description": "You are not in an org with that id whose Team plan is paid, or none of your hosts has that key.",
           "body": "ApiError"
@@ -904,7 +908,7 @@
       "path": "/v1/orgs/join",
       "operationId": "joinOrg",
       "summary": "Accept an invite and join its org",
-      "auth": "session",
+      "auth": "sessionOrHost",
       "request": "OrgJoin",
       "responses": {
         "200": {
@@ -982,7 +986,7 @@
       "path": "/v1/orgs/{orgId}/logo",
       "operationId": "getOrgLogo",
       "summary": "An org's logo, as anyone in it",
-      "auth": "session",
+      "auth": "sessionOrHost",
       "bytes": "response",
       "responses": {
         "200": {
@@ -1639,6 +1643,166 @@
     },
     {
       "method": "get",
+      "path": "/v1/orgs/{orgId}/repos",
+      "operationId": "listOrgRepoRules",
+      "summary": "An org's allowed Git orgs and repositories, as any member",
+      "auth": "session",
+      "responses": {
+        "200": {
+          "description": "The org's allowed Git org prefixes and single repositories, oldest first.",
+          "body": "OrgRepoRuleList"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/orgs/{orgId}/repos",
+      "operationId": "addOrgRepoRule",
+      "summary": "Add an allowed Git org prefix or repository, as an owner or an admin",
+      "auth": "session",
+      "request": "OrgRepoRuleAdd",
+      "responses": {
+        "201": {
+          "description": "The normalized allowlist rule.",
+          "body": "OrgRepoRule"
+        },
+        "400": {
+          "description": "The body is not a valid OrgRepoRuleAdd, or the target is not a Git org prefix or repository address.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Only the org's owners and admins may do this.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The org allows that target already, reached the rule limit, or its Team plan lapsed.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/orgs/{orgId}/repos/{ruleId}",
+      "operationId": "removeOrgRepoRule",
+      "summary": "Remove an allowed Git org prefix or repository, as an owner or an admin",
+      "auth": "session",
+      "responses": {
+        "204": {
+          "description": "The rule is removed. Repositories already connected by members stay connected."
+        },
+        "403": {
+          "description": "Only the org's owners and admins may do this.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet. Or the org has no repository rule with that id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/orgs/{orgId}/repo-requests",
+      "operationId": "listOrgRepoRequests",
+      "summary": "Pending repository approval requests for an org (all pending for owners and admins, own pending for regular members)",
+      "auth": "sessionOrHost",
+      "responses": {
+        "200": {
+          "description": "The pending repository approval requests, oldest first.",
+          "body": "OrgRepoRequestList"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/orgs/{orgId}/repo-requests",
+      "operationId": "createOrgRepoRequest",
+      "summary": "Submit a repository for admin approval on the org's allowed list",
+      "auth": "sessionOrHost",
+      "request": "OrgRepoRequestCreate",
+      "responses": {
+        "201": {
+          "description": "The pending repository approval request.",
+          "body": "OrgRepoRequest"
+        },
+        "400": {
+          "description": "The body is not a valid OrgRepoRequestCreate, or the target is not a repository address.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The repository is already allowed by the org, already pending approval, or the org's Team plan lapsed.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/orgs/{orgId}/repo-requests/{requestId}/approve",
+      "operationId": "approveOrgRepoRequest",
+      "summary": "Approve a pending repository request and add it to the org's allowed list, as an owner or an admin",
+      "auth": "session",
+      "responses": {
+        "200": {
+          "description": "The approved repository request.",
+          "body": "OrgRepoRequest"
+        },
+        "403": {
+          "description": "Only the org's owners and admins may do this.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or the org has no repository request with that id.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The request was already decided, the org reached the rule limit, or its Team plan lapsed.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/orgs/{orgId}/repo-requests/{requestId}/deny",
+      "operationId": "denyOrgRepoRequest",
+      "summary": "Deny a pending repository request, as an owner or an admin",
+      "auth": "session",
+      "responses": {
+        "200": {
+          "description": "The denied repository request.",
+          "body": "OrgRepoRequest"
+        },
+        "403": {
+          "description": "Only the org's owners and admins may do this.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or the org has no repository request with that id.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The request was already decided.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
       "path": "/v1/orgs/{orgId}/audit",
       "operationId": "listOrgAudit",
       "summary": "What happened in an org, as an owner or an admin",
@@ -2234,6 +2398,19 @@
     },
     {
       "method": "put",
+      "path": "/v1/vault/pq-key",
+      "operationId": "setVaultPqKey",
+      "summary": "Publish this host's ML-KEM-768 encapsulation key for hybrid post-quantum vault key wraps",
+      "auth": "host",
+      "request": "VaultPqKeyPut",
+      "responses": {
+        "204": {
+          "description": "The host's ML-KEM-768 key is stored."
+        }
+      }
+    },
+    {
+      "method": "put",
       "path": "/v1/vault/keys",
       "operationId": "addVaultKeys",
       "summary": "Seal the vault key for hosts on the account: a holder for any of them, a host restoring the vault from its recovery key only for itself",
@@ -2749,6 +2926,181 @@
       }
     },
     {
+      "method": "post",
+      "path": "/v1/orgs/{orgId}/mods/documents",
+      "operationId": "pushOrgModDocuments",
+      "summary": "Store encrypted org Shared Space or mod LWW-CRDT documents under the org vault key",
+      "auth": "host",
+      "request": "ModsPush",
+      "responses": {
+        "200": {
+          "description": "What was stored and what conflicted.",
+          "body": "ModsPushed"
+        },
+        "400": {
+          "description": "Invalid push payload or X-Org-Vault-Generation mismatch.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Host does not hold the org vault key or Team plan is inactive.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Org or org vault not found.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Org vault key generation changed.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "Org sealed document limit exceeded.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Rate limit exceeded.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/orgs/{orgId}/mods/documents",
+      "operationId": "pullOrgModDocuments",
+      "summary": "Pull encrypted org Shared Space or mod LWW-CRDT documents and purges after a seq",
+      "auth": "host",
+      "query": {
+        "since": "ModSeqParam"
+      },
+      "responses": {
+        "200": {
+          "description": "Encrypted org documents and purges since the cursor.",
+          "body": "ModsPulled"
+        },
+        "400": {
+          "description": "since is missing or invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Account is not a member of that org.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/files",
+      "operationId": "listOrgModFiles",
+      "summary": "List encrypted 64-hex blob ids held for an org space or mod",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "Encrypted blob ids.",
+          "body": "ModFiles"
+        },
+        "400": {
+          "description": "Invalid namespace id.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Account is not a member of that org.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/files/{file}",
+      "operationId": "putOrgModFile",
+      "summary": "Store an encrypted 64-hex blob for an org space or mod under the org vault key",
+      "auth": "host",
+      "bytes": "request",
+      "responses": {
+        "200": {
+          "description": "Stored or already present.",
+          "body": "ModFileStored"
+        },
+        "400": {
+          "description": "Missing X-Org-Vault-Generation or invalid id.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Host does not hold the org vault key or Team plan is inactive.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Org vault key generation changed.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "File or org blob quota exceeded.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "Server keeps no files for org spaces.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/files/{file}",
+      "operationId": "getOrgModFile",
+      "summary": "Read an encrypted 64-hex blob for an org space or mod",
+      "auth": "host",
+      "bytes": "response",
+      "responses": {
+        "200": {
+          "description": "The sealed bytes."
+        },
+        "404": {
+          "description": "Org or file not found.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/files/{file}",
+      "operationId": "removeOrgModFile",
+      "summary": "Remove an encrypted 64-hex blob from an org space or mod",
+      "auth": "host",
+      "responses": {
+        "204": {
+          "description": "Removed."
+        },
+        "403": {
+          "description": "Host does not hold the org vault key or Team plan is inactive.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/orgs/{orgId}/mods/{mod}/documents",
+      "operationId": "purgeOrgModDocuments",
+      "summary": "Purge every document and blob of an org space or mod namespace",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "Purged.",
+          "body": "ModsPurged"
+        },
+        "400": {
+          "description": "Invalid namespace id.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Requires org owner/admin with active Team plan and org vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Org or org vault not found.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "get",
       "path": "/v1/billing/catalog",
       "operationId": "getBillingCatalog",
@@ -3146,6 +3498,152 @@
         },
         "503": {
           "description": "No payment provider is set up.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/oauth/broker/{provider}/config",
+      "operationId": "getOauthBrokerConfig",
+      "summary": "Public OAuth client details for signing in to a brokered Remote MCP provider",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "Public OAuth parameters for the provider.",
+          "body": "OauthBrokerConfig"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider's OAuth app credentials are not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/oauth/broker/{provider}/callback",
+      "operationId": "oauthBrokerCallback",
+      "summary": "Stateless OAuth redirect relay back to the desktop's local loopback listener",
+      "auth": "none",
+      "responses": {
+        "302": {
+          "description": "Redirects the browser to the desktop's 127.0.0.1 loopback callback with the authorization code and unwrapped CSRF state."
+        },
+        "400": {
+          "description": "The OAuth state envelope is missing or invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/exchange",
+      "operationId": "exchangeOauthBrokerCode",
+      "summary": "Statelessly exchange an OAuth authorization code and PKCE verifier for tokens using server-held client credentials",
+      "auth": "none",
+      "request": "OauthBrokerExchangeRequest",
+      "responses": {
+        "200": {
+          "description": "Tokens returned from the upstream provider without server-side persistence.",
+          "body": "OauthBrokerTokens"
+        },
+        "400": {
+          "description": "The request body or redirect URI is invalid.",
+          "body": "ApiError"
+        },
+        "401": {
+          "description": "The upstream provider refused the authorization code or PKCE verifier.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider is not configured on this server or could not be reached.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/refresh",
+      "operationId": "refreshOauthBrokerToken",
+      "summary": "Statelessly refresh an OAuth access token using server-held client credentials",
+      "auth": "none",
+      "request": "OauthBrokerRefreshRequest",
+      "responses": {
+        "200": {
+          "description": "Refreshed tokens returned from the upstream provider without server-side persistence.",
+          "body": "OauthBrokerTokens"
+        },
+        "400": {
+          "description": "The request body is invalid.",
+          "body": "ApiError"
+        },
+        "401": {
+          "description": "The upstream provider refused the refresh token.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider is not configured on this server or could not be reached.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/revoke",
+      "operationId": "revokeOauthBrokerToken",
+      "summary": "Statelessly revoke an OAuth token at the upstream provider on sign-out",
+      "auth": "none",
+      "request": "OauthBrokerRevokeRequest",
+      "responses": {
+        "204": {
+          "description": "Revocation sent, or the provider does not offer a revocation endpoint."
+        },
+        "400": {
+          "description": "The request body is invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider is not configured on this server.",
           "body": "ApiError"
         }
       }

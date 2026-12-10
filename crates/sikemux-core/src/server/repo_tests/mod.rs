@@ -6,3 +6,4 @@ mod generate;
 mod heard_late;
 mod own_file_outside_checkout;
 mod owners;
+mod parallel_edits;

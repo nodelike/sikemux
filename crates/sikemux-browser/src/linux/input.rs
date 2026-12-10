@@ -99,6 +99,39 @@ pub fn mouse(webview: &WebView, kind: Mouse, x: f64, y: f64, clicks: isize) -> R
     Ok(())
 }
 
+pub fn scroll(webview: &WebView, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<(), String> {
+    let window = webview.window().ok_or("the tab is not drawn yet")?;
+    let zoom = webview.zoom_level().max(0.01);
+    let (mut x, mut y) = (x * zoom, y * zoom);
+    if !webview.has_window() {
+        let held = webview.allocation();
+        x += f64::from(held.x());
+        y += f64::from(held.y());
+    }
+    let (_, left, top) = window.origin();
+    let (root_x, root_y) = (x + f64::from(left), y + f64::from(top));
+    let pointer = window
+        .display()
+        .default_seat()
+        .and_then(|seat| seat.pointer())
+        .ok_or("no pointer to send the scroll from")?;
+    // SAFETY: `gdk_event_new(Scroll)` returns a scroll event; freed after delivery.
+    unsafe {
+        let event = gdk::ffi::gdk_event_new(gdk::EventType::Scroll.into_glib());
+        let scroll = &mut (*event).scroll;
+        scroll.window = window.to_glib_full();
+        scroll.time = now();
+        (scroll.x, scroll.y, scroll.x_root, scroll.y_root) = (x, y, root_x, root_y);
+        scroll.direction = gdk::ScrollDirection::Smooth.into_glib();
+        scroll.delta_x = delta_x / 40.0;
+        scroll.delta_y = delta_y / 40.0;
+        gdk::ffi::gdk_event_set_device(event, pointer.to_glib_none().0);
+        deliver(webview, event);
+        gdk::ffi::gdk_event_free(event);
+    }
+    Ok(())
+}
+
 /// The agents name chords the Mac's way, with Meta for the command key; Linux's command
 /// key is Control.
 pub fn key(webview: &WebView, name: &str) -> Result<(), String> {

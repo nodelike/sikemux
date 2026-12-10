@@ -67,10 +67,7 @@ const MAX_STATUS_FILES: usize = 256;
 #[derive(Clone)]
 enum Case {
     Permission,
-    /// `secret` when the answer is something only the person has, such as a password.
-    Question {
-        secret: bool,
-    },
+    Question,
     Input,
     /// Its chat holds a card with the connectors the person signs in to.
     SignIn,
@@ -115,8 +112,7 @@ impl Case {
         use InboxNeed::{Decide, Fix, Unblock};
         match self {
             Case::Permission => (InboxKind::Permission, Wants::Person(Decide)),
-            Case::Question { secret: false } => (InboxKind::Question, Wants::Person(Decide)),
-            Case::Question { secret: true } => (InboxKind::Question, Wants::Person(Unblock)),
+            Case::Question => (InboxKind::Question, Wants::Person(Decide)),
             Case::Input => (InboxKind::Input, Wants::Person(Unblock)),
             Case::SignIn => (InboxKind::SignIn, Wants::Person(Unblock)),
             Case::Stopped | Case::NoProgress => (InboxKind::Held, Wants::Person(Unblock)),
@@ -139,25 +135,21 @@ impl Case {
 }
 
 /// Kinds whose own signal tells the person as they happen, with what answers them: a
-/// permission, a question, a terminal waiting for input, a turn's problem. A sign-in card shows
-/// in its chat alone. The inbox tells of every other item when it first needs the person.
+/// permission, a question, a terminal waiting for input, a turn's problem. The inbox tells
+/// of every other item (including sign-in cards) when it first needs the person.
 fn signalled(kind: InboxKind) -> bool {
     matches!(
         kind,
-        InboxKind::Permission
-            | InboxKind::Question
-            | InboxKind::Input
-            | InboxKind::SignIn
-            | InboxKind::Failed
+        InboxKind::Permission | InboxKind::Question | InboxKind::Input | InboxKind::Failed
     )
 }
 
 /// Stops an agent until the person acts, so it goes before the older items that need them.
-fn pressing(kind: InboxKind) -> bool {
+fn pressing(item: &InboxItem) -> bool {
     matches!(
-        kind,
+        item.kind,
         InboxKind::Permission | InboxKind::Question | InboxKind::Input | InboxKind::SignIn
-    )
+    ) || (item.kind == InboxKind::Vault && item.agent_id.is_some())
 }
 
 fn agent_shown(agent_id: String, cli: String, title: String, status: AgentStatus) -> AgentShown {
@@ -194,6 +186,7 @@ fn agent_shown(agent_id: String, cli: String, title: String, status: AgentStatus
         snoozed_until: None,
         settled_at: None,
         tags: Vec::new(),
+        proof: None,
     }
 }
 
@@ -1066,6 +1059,8 @@ fn item(id: String, case: Case, what: String, at: u64) -> InboxItem {
         recordings: Vec::new(),
         host: None,
         host_alert: None,
+        proof: None,
+        folded_verified: false,
     }
 }
 
@@ -1076,7 +1071,7 @@ fn rank(item: &InboxItem) -> (InboxTier, bool, i128, &str) {
     } else {
         -at
     };
-    (item.tier, !pressing(item.kind), at, &item.id)
+    (item.tier, !pressing(item), at, &item.id)
 }
 
 /// Fills in who an item is about.
@@ -1152,13 +1147,41 @@ fn agent_item(core: &Core, agent: &Agent, working: bool, turns: &Turned) -> Inbo
         let mut handoff = handoff(core, &agent.id);
         handoff.result = card.as_ref().and_then(|card| card.result.clone());
         let done = turns.get(&agent.id).and_then(|turn| turn.done.as_ref());
+        let proof = done.and_then(|done| done.proof.clone()).or_else(|| {
+            agent.project.as_deref().and_then(|project| {
+                board::verifier::badge_for_agent(core, project, &agent.id, None)
+            })
+        });
         let uncommitted = done.map_or(handoff.uncommitted, |done| {
             done.changes == WorkAt::Uncommitted
         });
-        let (case, what) = match &problem {
-            Some(problem) => (Case::Failed(problem.fault), "Ran into a problem".to_owned()),
-            _ if uncommitted => (Case::Changes, DONE_UNCOMMITTED.to_owned()),
-            _ if card.as_ref().is_some_and(|card| card.done) => (Case::Finished, "Done".to_owned()),
+        let proof_failed = proof
+            .as_ref()
+            .is_some_and(|badge| badge.state == sikemux_view::proof::ProofState::Failed)
+            || done.is_some_and(|done| done.checks == sikemux_view::turn::ChecksStand::Failed);
+        let proof_verified = proof
+            .as_ref()
+            .is_some_and(|badge| badge.state == sikemux_view::proof::ProofState::Verified);
+        let landed_green = done.is_some_and(|done| {
+            matches!(
+                done.changes,
+                WorkAt::Landed | WorkAt::Staged | WorkAt::Shipped
+            )
+        }) && (proof_verified
+            || done.is_some_and(|done| done.checks == sikemux_view::turn::ChecksStand::Pass));
+        let card_verified = card.as_ref().is_some_and(|card| card.done) && proof_verified;
+        let (case, what, folded_verified) = match &problem {
+            Some(problem) => (
+                Case::Failed(problem.fault),
+                "Ran into a problem".to_owned(),
+                false,
+            ),
+            _ if proof_failed => (Case::Failed(None), "Check failed".to_owned(), false),
+            _ if uncommitted => (Case::Changes, DONE_UNCOMMITTED.to_owned(), false),
+            _ if landed_green || card_verified => (Case::Finished, "Verified".to_owned(), true),
+            _ if card.as_ref().is_some_and(|card| card.done) => {
+                (Case::Finished, "Done".to_owned(), false)
+            }
             _ if handoff.edited > 0 => (
                 Case::Changes,
                 format!(
@@ -1166,8 +1189,9 @@ fn agent_item(core: &Core, agent: &Agent, working: bool, turns: &Turned) -> Inbo
                     handoff.edited,
                     if handoff.edited == 1 { "file" } else { "files" }
                 ),
+                false,
             ),
-            _ => (Case::Finished, "Finished".to_owned()),
+            _ => (Case::Finished, "Finished".to_owned(), false),
         };
         let mut item = item(
             format!("agent:{}", agent.id),
@@ -1176,8 +1200,15 @@ fn agent_item(core: &Core, agent: &Agent, working: bool, turns: &Turned) -> Inbo
             ended_at.unwrap_or(agent.at),
         );
         item.detail = (problem.map(|problem| clipped_line(&problem.said, MAX_LINE_CHARS)))
+            .or_else(|| {
+                proof_failed
+                    .then(|| proof.as_ref().map(|badge| badge.label.clone()))
+                    .flatten()
+            })
             .or_else(|| handoff.offer.clone());
         item.handoff = Some(handoff);
+        item.proof = proof;
+        item.folded_verified = folded_verified;
         item
     };
     if let Some(chat) = core.chats().get(&agent.id) {
@@ -1213,7 +1244,7 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
     let questions: Vec<_> = core
         .harness()
         .questions
-        .for_person()
+        .for_person_on(core)
         .into_iter()
         .filter(|question| {
             core.person_calls()
@@ -1222,9 +1253,7 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         })
         .collect();
     for question in &questions {
-        let case = Case::Question {
-            secret: question.secret,
-        };
+        let case = Case::Question;
         let what = "Asks you".to_owned();
         let asker = find(&question.agent_id)
             .cloned()
@@ -1444,6 +1473,11 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
             agent.titled = true;
         }
         agent.turn = turn_state::of(core, &gathered, &agent.agent_id, agent.status);
+        agent.proof = agent
+            .turn
+            .as_ref()
+            .and_then(|turn| turn.done.as_ref())
+            .and_then(|done| done.proof.clone());
     }
     for agent in shown.iter_mut().filter(|agent| !agent.chief) {
         if let Some((place, _)) = places.get(&agent.agent_id) {
@@ -1527,6 +1561,9 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
         .collect();
     let mut view = view_of(core, &agents(core, chats, sessions), sessions, &turns);
     view.items.retain(|item| {
+        if item.folded_verified && item.need.is_none() {
+            return false;
+        }
         let Some(agent) =
             (listed.iter()).find(|agent| item.agent_id.as_ref() == Some(&agent.agent_id))
         else {
@@ -2019,7 +2056,6 @@ fn view_of(core: &Core, agents: &[Agent], sessions: &[SessionInfo], turns: &Turn
         working,
         away: core.notify().absence().2,
         agent_messages: core.harness().mailbox.log.latest(),
-        rooms: core.rooms().latest(),
         remote_agents: remote_agents(core),
         agents: Vec::new(),
         projects: BTreeMap::new(),
@@ -2061,7 +2097,7 @@ pub(crate) fn digest(core: &Core, since: Option<u64>, project: Option<&str>) -> 
     let agents = agents(core, &chats, &sessions);
     let turns = turn_state::all_from(core, &chats, &sessions);
     let waiting = ranked(waiting(core, &agents, &sessions));
-    let (mut finished, mut failed) = (Vec::new(), Vec::new());
+    let (mut finished, mut verified_folded, mut failed) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(since) = since {
         let mut listed = HashSet::new();
         for agent_id in core.inbox().ended_between(since, until) {
@@ -2074,6 +2110,7 @@ pub(crate) fn digest(core: &Core, since: Option<u64>, project: Option<&str>) -> 
             listed.insert(agent_id);
             match item.kind {
                 InboxKind::Failed => failed.push(item),
+                _ if item.folded_verified => verified_folded.push(item),
                 _ => finished.push(item),
             }
         }
@@ -2085,17 +2122,34 @@ pub(crate) fn digest(core: &Core, since: Option<u64>, project: Option<&str>) -> 
             if owner_listed || !before_until(card.updated_at) {
                 continue;
             }
+            let proof = card.owner.as_deref().and_then(|owner| {
+                board::verifier::badge_for_agent(core, &card.project, owner, None)
+            });
+            let folded = proof
+                .as_ref()
+                .is_some_and(|badge| badge.state == sikemux_view::proof::ProofState::Verified);
             let mut item = item(
                 format!("card:{}:{}", card.project, card.id),
                 Case::Finished,
-                "Its card is done".into(),
+                if folded {
+                    "Verified".into()
+                } else {
+                    "Its card is done".into()
+                },
                 card.updated_at,
             );
             item.handoff = Some(InboxHandoff {
                 result: card.result.clone(),
                 ..InboxHandoff::default()
             });
-            finished.push(item.on_card(Some(&card)));
+            item.proof = proof;
+            item.folded_verified = folded;
+            let item = item.on_card(Some(&card));
+            if folded {
+                verified_folded.push(item);
+            } else {
+                finished.push(item);
+            }
         }
     }
     let here = |items: Vec<InboxItem>| -> Vec<InboxItem> {
@@ -2114,6 +2168,7 @@ pub(crate) fn digest(core: &Core, since: Option<u64>, project: Option<&str>) -> 
         until,
         away,
         finished: here(ranked(finished)),
+        verified_folded: here(ranked(verified_folded)),
         failed: here(ranked(failed)),
         waiting: here(waiting),
         decided,
@@ -2377,5 +2432,12 @@ mod tests {
             run(70_000, 60_000, AgentStatus::Working),
             vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
         );
+    }
+
+    #[test]
+    fn sign_in_cards_are_not_skipped_as_already_signalled() {
+        assert!(!signalled(InboxKind::SignIn));
+        assert!(signalled(InboxKind::Permission));
+        assert!(signalled(InboxKind::Question));
     }
 }

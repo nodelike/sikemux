@@ -52,6 +52,8 @@ pub struct RemoteAbove {
     pub turn_state_set_a_wake: fn(&Core, &str) -> bool,
     /// Linked hosts are dialled again at once.
     pub hosts_retry_now: fn(&Core),
+    /// A paired device connected to this core; wake any away linked host it came from.
+    pub hosts_device_connected: fn(&Core, &str),
     /// Shared pages waiting to upload try again at once.
     pub page_shares_retry_now: fn(&Core),
     /// The host signed in to an account, so shared pages waiting on sign-in try again.
@@ -72,6 +74,8 @@ pub struct RemoteAbove {
     pub host_rows: fn(&Core) -> Vec<HostRow>,
     /// The hosts linked with this one, as its devices are shown them.
     pub linked_hosts: fn(&Core) -> Vec<LinkedHost>,
+    /// What the account shows changed, its orgs among it.
+    pub account_changed: fn(&Core),
     /// A newer release is looked for soon.
     pub check_updates_soon: fn(&Core),
     /// Each plugin's sign-ins for the vault, with the folder the plugin keeps them in.
@@ -80,6 +84,8 @@ pub struct RemoteAbove {
     pub account_heard: fn(&Arc<Core>, &[AccountEvent]),
     /// The account's share registry or orgs were read again, with the registry if it answered.
     pub shares_heard: fn(&Arc<Core>, Option<ShareRegistry>),
+    /// An org teammate's live host presence changed on `/v1/live`.
+    pub presence_heard: fn(&Core, String, String, bool),
     /// The live connection is up again: the stash and the mods read what the account kept while
     /// this host was away.
     pub account_catch_up: fn(&Arc<Core>),
@@ -89,4 +95,8 @@ pub struct RemoteAbove {
     pub activity_glance: fn(&Core) -> ActivityGlance,
     /// Whether the agent waits on an answer to a question it asked.
     pub waits_on_answer: fn(&Core, &str) -> bool,
+    pub attention_allows_push: fn(&Core, &PersonCall, u64) -> bool,
+    pub attention_quiet_now: fn(&Core, u64) -> bool,
+    pub attention_mute_completion_pushes: fn(&Core) -> bool,
+    pub attention_note_quiet_held: fn(&Core),
 }

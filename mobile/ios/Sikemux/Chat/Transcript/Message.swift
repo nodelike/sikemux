@@ -329,12 +329,16 @@ private struct Letters: View {
                             Answered(
                                 id: "\(message.id)/letter/\(item.group.at + offset)/question",
                                 question: letter.question ?? "", questionTree: letter.questionTree,
-                                answer: letter.text, secret: letter.secret ?? false,
+                                answer: letter.text,
                                 files: letter.attachments ?? [])
                         })
                 case .letter(let letter):
                     if let trigger = letter.trigger {
-                        FiredTrigger(id: "\(message.id)/letter/\(item.group.at)", fired: trigger, at: message.sentAt)
+                        FiredTrigger(
+                            id: "\(message.id)/letter/\(item.group.at)",
+                            fired: trigger,
+                            tree: letter.tree,
+                            at: message.sentAt)
                     } else {
                         From(at: message.sentAt, separated: item.separated) {
                             SenderPill(agentId: letter.agentId, provider: letter.cli, name: letter.name, size: 12.5)
@@ -479,7 +483,11 @@ private struct PartView: View {
         case .rotation:
             EmptyView()
         case .tool(let tool):
-            if let sent = tool.sent { SentLine(id: tool.id, row: tool.tool.row, sent: sent) }
+            if let gif = tool.gif {
+                GifView(gif: gif)
+            } else if let sent = tool.sent {
+                SentLine(id: tool.id, row: tool.tool.row, sent: sent)
+            }
         case .unknown:
             EmptyView()
         }

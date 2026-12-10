@@ -57,6 +57,7 @@ use crate::{motion, syntax, theme, ui};
 
 mod announce;
 mod app;
+mod asked_by;
 mod attach;
 mod cards;
 pub mod changes;
@@ -110,7 +111,7 @@ mod worktree;
 pub use attach::lasting;
 pub(crate) use attach::{drop_hint, takes_drops};
 pub use composing::{dictate, ComposeStage, ComposerView, Composing, Sent};
-pub(crate) use composing::{drafting, mounted, snapshot, with_stash};
+pub(crate) use composing::{drafting, mounted};
 pub(crate) use mention::{AGENT, FILE, TRACKED};
 pub(crate) use meta::clock;
 pub use questions::{question_keys, Answering, Question};
@@ -1939,14 +1940,34 @@ const TOP_FADE: f32 = 16.;
 
 /// The chat in the stage: its rows, with a scrollbar over their right edge, or before its
 /// first message `welcome`; under them what waits on the person, then the composer.
+/// Lays `rows` out at the width they will have once what slides beside them lands, so their
+/// text wraps once as it starts to move rather than every frame.
+fn at_landing_width(rows: impl IntoElement, [before, after]: [f32; 2]) -> AnyElement {
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-before))
+                .right(px(-after))
+                .child(rows),
+        )
+        .into_any_element()
+}
+
 pub fn pane(
     bench: &Workbench,
     agent: &AgentRow,
     chat: &Chat,
     welcome: Option<AnyElement>,
+    lands_wider: [f32; 2],
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
-    if let Some(saved) = bench.shown().and_then(|view| {
+    if let Some(saved) = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
             .agents
             .iter()
@@ -1983,11 +2004,15 @@ pub fn pane(
         .min_h_0()
         .relative()
         .child(
-            div().size_full().fade_edges(px(TOP_FADE), px(0.)).child(
-                chat.transcript
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-            ),
+            div()
+                .size_full()
+                .fade_edges(px(TOP_FADE), px(0.))
+                .child(at_landing_width(
+                    chat.transcript
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                    lands_wider,
+                )),
         )
         .children(scrollbar)
         .children(chat.finding.as_ref().map(|finding| {
@@ -2144,9 +2169,7 @@ pub fn pane(
         .composer
         .as_ref()
         .is_some_and(|composing| composing.draft.read(cx).value().is_empty());
-    let asking = empty
-        && chat.current(&open).is_some_and(|question| !question.secret)
-        && !chat.is_folded(&open);
+    let asking = empty && chat.current(&open).is_some() && !chat.is_folded(&open);
     let id = &agent.id;
     let composing = chat.composer.is_some();
     let pane = div()
@@ -2350,9 +2373,6 @@ impl Workbench {
         if let Some(chat) = self.chats.open.get(agent) {
             return chat.target.clone();
         }
-        if let Some(key) = self.rooms.key_of(agent) {
-            return Target::new(&self.asks, key.place.clone());
-        }
         let place = match About::of(agent) {
             Some(About::Page { agent, .. }) => return self.chat_target(agent),
             Some(About::Call(call)) => self.call_at(call).map(|(place, _)| place),
@@ -2510,21 +2530,22 @@ impl Workbench {
     /// Lets go of the chats whose agents no longer have a tab. A draft let go of gives the
     /// keyboard back to the workbench, and the chat takes it again if it comes back.
     pub(crate) fn close_chats(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.shown() else {
-            return;
-        };
-        let tabs = view
-            .layout
-            .projects
-            .values()
-            .flat_map(|layout| &layout.tabs);
-        let shown: Vec<&String> = tabs.filter_map(|tab| shows(tab, PaneKind::Agent)).collect();
         let gone: Vec<String> = self
             .chats
             .open
-            .keys()
-            .filter(|agent| !shown.contains(agent))
-            .cloned()
+            .iter()
+            .filter(|(agent, chat)| {
+                let Some(view) = self.view_at(chat.target.place()) else {
+                    return false;
+                };
+                !view
+                    .layout
+                    .projects
+                    .values()
+                    .flat_map(|layout| &layout.tabs)
+                    .any(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == *agent))
+            })
+            .map(|(agent, _)| agent.clone())
             .collect();
         let closed = !gone.is_empty();
         for agent in gone {

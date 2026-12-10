@@ -1,15 +1,15 @@
 ---
 title: Devices
-description: "Every host on your account at a glance, how busy each one is and what needs you, and the phones paired with this host."
+description: "Manage every Mac, Linux host, and paired phone on your Sikemux account, check host load and waiting asks, and set Full access or Watch permissions."
 ---
 
 The **Devices** page shows every host on your account that runs Sikemux: this one and the [hosts you've linked](/agents/linked-hosts/). For each one it shows whether your agents can still run there, and what is using up the machine.
 
-Open it from the **Devices** button at the right of the top bar, which shows the chosen host at a glance and the hosts to switch to, then **Open Devices**. The gauge beside **+** on the side rail's **Hosts** header opens it too, as do **Devices** in the account menu, **Devices** in the command palette or under **New…**, and ⌘⇧H (Ctrl+Shift+H on Linux). To open it on one host, pick **Host details** at the top of the **⋯** beside that host, or beside **This host**. Clicking a host's row in the rail still switches the window to that host. Each host wears a laptop or a server icon, by what kind of computer it is, plain SSH hosts included, in the side rail, the host pickers, the switcher and on **Devices**; the row of an agent that runs on another host wears its host's.
+Open it from the **Devices** button at the right of the top bar, which shows the chosen host at a glance and the hosts to switch to, then **Open Devices**. The **+** at the end of the host pills at the top of the side rail opens it too, as do **Devices** in the footer's account menu, **Devices** in the command palette or under **New…**, and ⌘⇧H (Ctrl+Shift+H on Linux). To open it on one host, hover or right-click that host's pill in the side rail and pick **Host details**. Clicking a host pill filters the side rail to that host's projects and opens one there. Each host wears a laptop or a server icon, by what kind of computer it is, plain SSH hosts included, in the side rail's host pills, the host pickers, the switcher and on **Devices**; project and agent rows in the rails no longer show a host icon (hover a row to see its host).
 
 ## The hosts
 
-The top of the page counts how many hosts are online and how many agents are running across them. Search by a host's name or model, an agent's name, or a device's name. **Add host** finds another host to set up, the same as **+** in the rail's Hosts group. **Pair device** shows the code a phone scans to join, as [Your phone](/getting-started/phone/) describes.
+The top of the page counts how many hosts are online and how many agents are running across them. Search by a host's name or model, an agent's name, or a device's name. **Add host** finds another host to set up, the same as **+** at the end of the side rail's host pills. **Pair device** shows the code a phone scans to join, as [Your phone](/getting-started/phone/) describes.
 
 **All** shows every host and **Needs you** shows only those with an alert or out of reach. The hosts that need you come first.
 
@@ -30,7 +30,7 @@ Under the hosts, **Devices** lists each phone or browser paired with this host: 
 
 ## A host's detail
 
-Click a host to see its detail over the hosts; **✕** or a second click closes it. Its header has **Terminal** for a new terminal there, **+** for a new chat in the project in front there, and **⋯** for the same menu its row has in the rail. Below come its cores, memory, disk and system.
+Click a host to see its detail over the hosts; **✕** or a second click closes it. Its header has **Terminal** for a new terminal there, **+** for a new chat in the project in front there, and **⋯** for the same menu its pill has in the side rail. Below come its cores, memory, disk and system.
 
 ### Needs you
 
@@ -43,7 +43,7 @@ A host raises an alert when:
 
 When a linked host is out of reach, its card lists what Sikemux checked on the way to it, in order: remote access here, this computer online, your account, a path to the host (straight there or through a relay), its core answering, and the host letting this computer in. The first step that failed says why, the ones after it say they were not checked, and the card offers the fix it can make, such as **Turn on remote access** or **Start Sikemux** over SSH, with **Copy diagnosis** for the whole list. Once this computer is signed in, its own detail shows the same list when your devices cannot reach it.
 
-When the host out of reach is where a project's @Chief lives, the chief's row in the tab rail says since when and offers **Take over here**, which opens the chief on this host from what its home last sent. On a computer that never received the project's board, it names the computer that holds the latest copy instead, so you can take the chief over there. Work done on the old home while it was away is kept when it comes back. A host removed from your account hands its chiefs to another host that holds the project.
+When the host out of reach is where a project's @Chief lives, the chief's row in the tab rail says since when and offers **Take over here**, which opens the chief on this host from what its home last sent. While the chief's host is online, the row keeps a quieter **Take over here** that moves the project's home to this host, its triggers too. On a computer that never received the project's board, it names the computer that holds the latest copy instead, so you can take the chief over there. Work done on the old home while it was away is kept when it comes back. A host removed from your account hands its chiefs to another host that holds the project.
 
 When a host's last update failed or was undone, or its set-up over SSH stopped, a card says why, shows the last lines the tool printed, and offers **Try again** and **Copy output**.
 

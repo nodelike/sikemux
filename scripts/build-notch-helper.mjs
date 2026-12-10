@@ -130,7 +130,7 @@ if (!dev) {
   rmSync(symbols, { recursive: true, force: true });
   run("dsymutil", [destination, "-o", symbols]);
 }
-run("strip", ["-x", destination]);
+run("strip", [destination]);
 
 dropToolchainPaths(destination);
 

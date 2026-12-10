@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::hmac;
 use reqwest::Method;
-use ring::hmac;
 use serde::Deserialize;
 use serde_json::json;
 use sikemux_plugin_api::codehost::asks::{CiEvent, CiHookAdd, RepoRef, RunQuery};

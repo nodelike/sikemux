@@ -292,11 +292,44 @@ object HostFileRules {
         var path = raw.replace(locationRegex, "")
         if (path.startsWith("file://")) {
             path = runCatching { URI(path).path }.getOrNull() ?: return null
+        } else if (path.startsWith("/")) {
+            path = decodePercentPath(path)
         }
         if (!path.startsWith("/")) return null
         val ext = path.substringAfterLast('.', "").lowercase(Locale.US)
         return if (ext in imageExts) path else null
     }
+
+    private fun decodePercentPath(raw: String): String {
+        if ('%' !in raw) return raw
+        val bytes = raw.toByteArray(Charsets.UTF_8)
+        val out = ByteArray(bytes.size)
+        var outLen = 0
+        var i = 0
+        while (i < bytes.size) {
+            if (bytes[i] == '%'.code.toByte() && i + 2 < bytes.size) {
+                val hi = hexNibble(bytes[i + 1])
+                val lo = hexNibble(bytes[i + 2])
+                if (hi >= 0 && lo >= 0) {
+                    out[outLen++] = ((hi shl 4) or lo).toByte()
+                    i += 3
+                    continue
+                }
+            }
+            out[outLen++] = bytes[i++]
+        }
+        return runCatching {
+            Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(out, 0, outLen)).toString()
+        }.getOrDefault(raw)
+    }
+
+    private fun hexNibble(byte: Byte): Int =
+        when (val c = byte.toInt() and 0xFF) {
+            in '0'.code..'9'.code -> c - '0'.code
+            in 'a'.code..'f'.code -> c - 'a'.code + 10
+            in 'A'.code..'F'.code -> c - 'A'.code + 10
+            else -> -1
+        }
 
     fun namesFile(raw: String): Boolean {
         val body = raw.replace(locationRegex, "")

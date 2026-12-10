@@ -933,7 +933,26 @@
     };
     let placedInput = null;
     let uploadLanded = false;
-    let watchingUploads = false;
+    const watchedUploadWindows = new WeakSet();
+    const watchUploadsIn = (root) => {
+        const doc = root.ownerDocument || root;
+        const view = doc && doc.defaultView;
+        if (view && !watchedUploadWindows.has(view)) {
+            watchedUploadWindows.add(view);
+            const landed = (event) => {
+                if (event.target && event.target.type === "file") uploadLanded = true;
+            };
+            view.addEventListener("change", landed, true);
+            view.addEventListener("input", landed, true);
+        }
+        for (const extra of nestedRoots(root)) {
+            if (extra.shadowRoot) watchUploadsIn(extra.shadowRoot);
+            if (isFrame(extra)) {
+                const inner = frameDocument(extra);
+                if (inner) watchUploadsIn(inner);
+            }
+        }
+    };
     const layer = () => {
         if (overlay && overlay.host.isConnected) return overlay;
         const host = document.createElement("sikemux-overlay");
@@ -1707,6 +1726,51 @@
                 );
             });
         },
+        prepareScreenshot(waitMs = 250) {
+            const settleFrames = (count, maxMs) =>
+                new Promise((resolve) => {
+                    let done = false;
+                    const finish = () => {
+                        if (done) return;
+                        done = true;
+                        resolve(document.visibilityState);
+                    };
+                    const timer = setTimeout(finish, maxMs);
+                    const step = (remaining) => {
+                        requestAnimationFrame(() => {
+                            if (remaining <= 1) {
+                                clearTimeout(timer);
+                                finish();
+                            } else {
+                                step(remaining - 1);
+                            }
+                        });
+                    };
+                    step(count);
+                });
+            if (document.visibilityState === "visible") {
+                return settleFrames(1, 50);
+            }
+            return new Promise((resolve) => {
+                let done = false;
+                const finish = () => {
+                    if (done) return;
+                    done = true;
+                    document.removeEventListener("visibilitychange", onChange);
+                    clearTimeout(timer);
+                    if (document.visibilityState === "visible") {
+                        settleFrames(2, 100).then(resolve);
+                    } else {
+                        resolve(document.visibilityState);
+                    }
+                };
+                const onChange = () => {
+                    if (document.visibilityState === "visible") finish();
+                };
+                document.addEventListener("visibilitychange", onChange);
+                const timer = setTimeout(finish, waitMs);
+            });
+        },
         // Event-driven MutationObserver wait for text/selector/url/stable conditions.
         watch(condition, timeoutMs) {
             const started = performance.now();
@@ -1843,17 +1907,19 @@
                 hit = scrollClearOfCover(element, top && !sameControl(element, top) ? coverLayerRect(top) : null);
                 if (!hit) element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
             }
+            const crossOriginFrame = isFrame(element) && !frameDocument(element);
+            const frameMark = crossOriginFrame ? { crossOriginFrame: true } : {};
             if (hit) {
-                return { index, x: hit.x, y: hit.y, label: label(element), covered: null, mayNavigate };
+                return { index, x: hit.x, y: hit.y, label: label(element), covered: null, mayNavigate, ...frameMark };
             }
             const vis = visibleRect(element);
             const point = vis ? { x: vis.left + vis.width / 2, y: vis.top + vis.height / 2 } : centre(element);
             const top = elementAt(point.x, point.y);
             if (top && !sameControl(element, top)) {
                 const cover = coveringControl(top);
-                return { index, x: point.x, y: point.y, label: label(element), covered: describe(cover), coveredTag: cover.tagName.toLowerCase(), mayNavigate };
+                return { index, x: point.x, y: point.y, label: label(element), covered: describe(cover), coveredTag: cover.tagName.toLowerCase(), mayNavigate, ...frameMark };
             }
-            return { index, x: point.x, y: point.y, label: label(element), covered: "outside the visible area", mayNavigate };
+            return { index, x: point.x, y: point.y, label: label(element), covered: "outside the visible area", mayNavigate, ...frameMark };
         },
         // The part of an element a person can see, scrolled into view, for a
         // picture of just that element.
@@ -1884,7 +1950,13 @@
             }
             const numbers = window.__sikemuxNumbers;
             const index = numbers && numbers.ids.has(control) ? numbers.ids.get(control) : null;
-            const hit = { tag: control.tagName.toLowerCase(), label: describe(control), ...(index != null ? { index } : {}) };
+            const crossOriginFrame = isFrame(control) && !frameDocument(control);
+            const hit = {
+                tag: control.tagName.toLowerCase(),
+                label: describe(control),
+                ...(index != null ? { index } : {}),
+                ...(crossOriginFrame ? { crossOriginFrame: true } : {}),
+            };
             if (expectLabel != null) {
                 const wanted = compact(expectLabel).toLowerCase();
                 const named = [...names(control), ...names(top)].some((name) => name.includes(wanted));
@@ -2209,13 +2281,8 @@
         // Whether a file input on the page took files since the last call,
         // which says the page really got them.
         uploadLanded(reset) {
-            if (!watchingUploads) {
-                watchingUploads = true;
-                const landed = (event) => {
-                    if (event.target && event.target.type === "file") uploadLanded = true;
-                };
-                addEventListener("change", landed, true);
-                addEventListener("input", landed, true);
+            if (reset || !watchedUploadWindows.has(window)) {
+                watchUploadsIn(document);
             }
             const landed = uploadLanded;
             if (reset) uploadLanded = false;

@@ -322,7 +322,7 @@ pub(crate) struct Signed {
 }
 
 /// Whether AWS calls work as the profile picked to sign in with.
-pub(crate) async fn status(ctx: &PluginContext) -> SignInStatus<Signed> {
+pub(crate) async fn status(ctx: &PluginContext, fresh: bool) -> SignInStatus<Signed> {
     let Some(profile) = crate::agent_profile::account_profile(ctx) else {
         return SignInStatus {
             configured: false,
@@ -336,7 +336,7 @@ pub(crate) async fn status(ctx: &PluginContext) -> SignInStatus<Signed> {
             },
         };
     };
-    let id = identity(Target::named(&profile), false).await;
+    let id = identity(Target::named(&profile), fresh).await;
     SignInStatus {
         configured: true,
         ok: id.status == AwsStatus::Authed,
@@ -353,29 +353,119 @@ pub(crate) async fn status(ctx: &PluginContext) -> SignInStatus<Signed> {
     }
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct AwsLoginResult {
     success: bool,
     stdout: String,
     stderr: String,
 }
 
-pub(crate) async fn sso_login(profile: String) -> AwsLoginResult {
+pub(crate) async fn sso_login(ctx: &PluginContext, profile: String) -> AwsResult<AwsLoginResult> {
     let target = Target::named(&profile);
-    let r = run_aws_cli_async(&["sso", "login"], &target).await;
-    // Drop the cached "expired" identity so the next identity call doesn't
-    // lie about state.
-    id_cache().locked().remove(&profile);
-    match r {
-        Ok((ok, out, err)) => AwsLoginResult {
-            success: ok,
-            stdout: out,
-            stderr: err,
-        },
-        Err(e) => AwsLoginResult {
-            success: false,
-            stdout: String::new(),
-            stderr: e.to_string(),
-        },
+    let outcome = run_aws_cli_async(&["sso", "login"], &target).await?;
+    finish_sso_login(ctx, profile, outcome)
+}
+
+fn finish_sso_login(
+    ctx: &PluginContext,
+    profile: String,
+    (ok, out, err): (bool, String, String),
+) -> AwsResult<AwsLoginResult> {
+    id_cache().locked().clear();
+    if !ok {
+        let detail = if !err.trim().is_empty() {
+            err.trim().to_owned()
+        } else if !out.trim().is_empty() {
+            out.trim().to_owned()
+        } else {
+            format!("aws sso login failed for profile {profile}")
+        };
+        return Err(AwsError::SignInFailed(detail));
+    }
+    crate::agent_profile::pick_account(ctx, Some(profile))?;
+    Ok(AwsLoginResult {
+        success: true,
+        stdout: out,
+        stderr: err,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_plugin_api::{FailureCategory, PluginError};
+
+    fn scratch(name: &str) -> PluginContext {
+        let dir = std::env::temp_dir().join(format!(
+            "sikemux-aws-auth-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        PluginContext::new(dir)
+    }
+
+    #[test]
+    fn sso_login_sets_account_profile_and_clears_expired_cache() {
+        let ctx = scratch("sso-ok");
+        id_cache().locked().insert(
+            "DatabaseAdministrator-680864288876".to_owned(),
+            (
+                Instant::now(),
+                AwsIdentity {
+                    arn: None,
+                    account: None,
+                    user_id: None,
+                    status: AwsStatus::Expired,
+                    message: Some("expired".into()),
+                },
+            ),
+        );
+        assert_eq!(crate::agent_profile::account_profile(&ctx), None);
+
+        let res = finish_sso_login(
+            &ctx,
+            "DatabaseAdministrator-680864288876".into(),
+            (
+                true,
+                "Successfully logged into Start URL".into(),
+                String::new(),
+            ),
+        )
+        .unwrap();
+        assert!(res.success);
+        assert_eq!(
+            crate::agent_profile::account_profile(&ctx).as_deref(),
+            Some("DatabaseAdministrator-680864288876")
+        );
+        assert!(id_cache().locked().is_empty());
+
+        let _ = fs::remove_dir_all(ctx.data_dir());
+    }
+
+    #[test]
+    fn failed_sso_login_returns_auth_error_without_overwriting_account_profile() {
+        let ctx = scratch("sso-fail");
+        crate::agent_profile::pick_account(&ctx, Some("existing-profile".into())).unwrap();
+
+        let err = finish_sso_login(
+            &ctx,
+            "DatabaseAdministrator-680864288876".into(),
+            (false, String::new(), "SSO authorization denied".into()),
+        )
+        .unwrap_err();
+        let plugin_err: PluginError = err.into();
+        assert_eq!(plugin_err.category, FailureCategory::Auth);
+        assert!(plugin_err.message.contains("SSO authorization denied"));
+        assert_eq!(
+            crate::agent_profile::account_profile(&ctx).as_deref(),
+            Some("existing-profile")
+        );
+
+        let _ = fs::remove_dir_all(ctx.data_dir());
     }
 }

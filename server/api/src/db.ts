@@ -20,6 +20,8 @@ import type {
   HookHeader,
   HookMethod,
   OrgDomainJoining,
+  OrgRepoRequestStatus,
+  OrgRepoRuleKind,
   OrgRuleAdding,
   OrgRole,
   Platform,
@@ -108,6 +110,7 @@ export interface Tables {
     nonce: string;
     verifier: string;
     address_hash: Buffer | null;
+    email: ColumnType<string | null, string | null | undefined, string | null>;
     created_at: CreatedAt;
     proven_at: Date | null;
     joined_at: Date | null;
@@ -213,6 +216,16 @@ export interface Tables {
       Date | null,
       Date | null | undefined,
       Date | null
+    >;
+    vault_pq_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    vault_pq_key_signature: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
     >;
   };
   challenges: {
@@ -487,6 +500,42 @@ export interface Tables {
     purged_by: string;
     purged_at: CreatedAt;
   };
+  org_mod_counters: {
+    org_id: string;
+    seq: ColumnType<string, never, number>;
+    sealed_bytes: ColumnType<string, never, number>;
+    file_bytes: ColumnType<string, never, number>;
+    cleared_seq: ColumnType<string, never, number>;
+  };
+  org_mod_documents: {
+    org_id: string;
+    mod_id: string;
+    doc_id: string;
+    generation: number;
+    sealed: string;
+    removed: boolean;
+    revision: number;
+    seq: ColumnType<string, number, number>;
+    updated_by: string;
+    updated_at: ColumnType<Date, never, Date>;
+  };
+  org_mod_purges: {
+    org_id: string;
+    seq: ColumnType<string, number, never>;
+    mod_id: string;
+    purged_by: string;
+    purged_at: CreatedAt;
+  };
+  org_mod_files: {
+    org_id: string;
+    mod_id: string;
+    file_id: string;
+    generation: number;
+    stored_as: string;
+    size: ColumnType<string, number, never>;
+    stored_by: string;
+    stored_at: CreatedAt;
+  };
   orgs: {
     id: Generated<string>;
     name: string;
@@ -512,6 +561,11 @@ export interface Tables {
     user_id: string;
     role: OrgRole;
     invited_by: string | null;
+    seat_email: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     joined_at: CreatedAt;
   };
   org_shares: {
@@ -564,6 +618,30 @@ export interface Tables {
     created_at: CreatedAt;
     verified_at: Date | null;
     ours_since: Date | null;
+  };
+  org_repo_rules: {
+    id: Generated<string>;
+    org_id: string;
+    kind: OrgRepoRuleKind;
+    host: string;
+    owner: string;
+    repo: string | null;
+    added_by: string;
+    created_at: CreatedAt;
+  };
+  org_repo_requests: {
+    id: Generated<string>;
+    org_id: string;
+    requested_by: string;
+    target: string;
+    status: Generated<OrgRepoRequestStatus>;
+    decided_by: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    created_at: CreatedAt;
+    decided_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
   };
   billing_customers: {
     id: Generated<string>;
@@ -690,6 +768,12 @@ export function openDatabase(url: string, log: Logger): Database {
   });
   pool.on("error", (error) =>
     log.error({ err: error }, "an idle database connection failed"),
+  );
+  const onCheckedOutError = (error: Error) =>
+    log.error({ err: error }, "a database connection failed while in use");
+  pool.on("acquire", (client) => client.on("error", onCheckedOutError));
+  pool.on("release", (_error, client) =>
+    client.removeListener("error", onCheckedOutError),
   );
   const db = new Kysely<Tables>({ dialect: new PostgresDialect({ pool }) });
 

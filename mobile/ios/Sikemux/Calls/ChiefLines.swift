@@ -4,6 +4,7 @@ import SwiftUI
 /// line and the Overruled line it turns into share it.
 private struct DecisionLineLayout: View {
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var still
     let icon: IconDef
     let head: String
     let action: String?
@@ -12,31 +13,116 @@ private struct DecisionLineLayout: View {
     let quote: String?
     let why: String?
     let refused: String?
+    @State private var expanded = false
+
+    private var nonEmptyQuote: String? {
+        guard let quote, !quote.isEmpty else { return nil }
+        return quote
+    }
+
+    private var nonEmptyWhy: String? {
+        guard let why, !why.isEmpty else { return nil }
+        return why
+    }
+
+    private var canExpand: Bool {
+        nonEmptyQuote != nil || nonEmptyWhy != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                IconView(icon: icon, size: 12).foregroundStyle(palette.tertiary)
-                Text(head).foregroundStyle(palette.tertiary)
-                Spacer(minLength: 12)
-                if let action {
-                    Button(action, action: act)
-                        .buttonStyle(.plain)
-                        .font(Theme.ui(13, .medium))
-                        .foregroundStyle(palette.ink)
-                        .opacity(sending ? 0.5 : 1)
-                        .disabled(sending)
+            if expanded {
+                HStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        IconView(icon: icon, size: 12).foregroundStyle(palette.tertiary)
+                        Text(head)
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: toggle)
+                    Spacer(minLength: 12)
+                    if let action {
+                        actionButton(action)
+                    }
                 }
+                .font(Theme.ui(13))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    if let nonEmptyQuote {
+                        Text(CallWords.quoted(nonEmptyQuote))
+                            .font(Theme.ui(13.5))
+                            .foregroundStyle(palette.ink)
+                    }
+                    if let nonEmptyWhy {
+                        Text(nonEmptyWhy)
+                            .font(Theme.ui(12.5))
+                            .foregroundStyle(palette.tertiary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: toggle)
+            } else {
+                HStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        IconView(icon: icon, size: 12).foregroundStyle(palette.tertiary)
+                        Text(head)
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        if let nonEmptyQuote {
+                            Text("· \(CallWords.quoted(nonEmptyQuote))")
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } else if let nonEmptyWhy {
+                            Text("· \(nonEmptyWhy)")
+                                .foregroundStyle(palette.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: toggle)
+
+                    if let action {
+                        actionButton(action)
+                    }
+                }
+                .font(Theme.ui(13))
             }
-            .font(Theme.ui(13))
-            if let quote, !quote.isEmpty {
-                Text(CallWords.quoted(quote)).font(Theme.ui(14)).foregroundStyle(palette.ink)
+
+            if let refused {
+                Text(refused)
+                    .font(Theme.ui(12.5))
+                    .foregroundStyle(palette.danger)
             }
-            if let why { Text(why).font(Theme.ui(12.5)).foregroundStyle(palette.tertiary) }
-            if let refused { Text(refused).font(Theme.ui(12.5)).foregroundStyle(palette.danger) }
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func actionButton(_ title: String) -> some View {
+        Button(title, action: act)
+            .buttonStyle(.plain)
+            .font(Theme.ui(13, .medium))
+            .foregroundStyle(palette.ink)
+            .fixedSize()
+            .opacity(sending ? 0.5 : 1)
+            .disabled(sending)
+    }
+
+    private func toggle() {
+        guard canExpand else { return }
+        if still {
+            expanded.toggle()
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) {
+                expanded.toggle()
+            }
+        }
     }
 }
 
@@ -187,6 +273,29 @@ struct RuleLine: View {
         .accessibilityLabel([head, rule, tail].compactMap { $0 }.joined(separator: ", "))
         .font(Theme.ui(13))
         .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The quiet line an agent leaves when it keeps a rule or a note, as the Mac words it: where it went, then its words
+/// quoted unless they are private. The phone offers no Undo on it.
+struct KeptRuleLine: View {
+    @Environment(\.palette) private var palette
+    let rule: KeptRule
+
+    var body: some View {
+        let head = CallWords.keptRuleHead(rule)
+        let words = rule.sensitive == true ? nil : rule.words?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = words.flatMap { $0.isEmpty ? nil : CallWords.quoted($0) }
+        HStack(spacing: 8) {
+            IconView(icon: rule.sensitive == true ? Icons.lock : Icons.book, size: 12).foregroundStyle(palette.tertiary)
+            Text(head).foregroundStyle(palette.tertiary).fixedSize()
+            if let quote { Text("· \(quote)").foregroundStyle(palette.ink).lineLimit(1) }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([head, quote].compactMap { $0 }.joined(separator: ", "))
+        .font(Theme.ui(12.5))
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

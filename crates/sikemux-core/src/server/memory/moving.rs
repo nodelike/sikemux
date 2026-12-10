@@ -5,14 +5,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::RuleChange;
 use sikemux_view::memory::{Knowledge, Learned, MemoryCheck, MemoryRule, MoveOffer, Moved, Store};
 
-use super::{holding, tell_clients, Core, Held, Kept, State, MAX_ENTRIES};
+use super::{holding, tell_clients, Core, Held, State, MAX_ENTRIES};
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 
@@ -138,15 +137,12 @@ pub(super) fn back(state: &State, moved: &Option<Moved>, to: &str) -> bool {
     })
 }
 
-/// Waits for the stores' files, and says when one could not be written.
-fn written(files: Vec<Option<Arc<Kept>>>) -> Result<(), String> {
-    for file in files.into_iter().flatten() {
-        file.flush();
-        if let Some(error) = file.unsaved() {
-            return Err(format!("Sikemux could not save the move: {error}"));
-        }
-    }
-    Ok(())
+/// Says when one of the stores could not be written.
+fn written(saves: Vec<Result<(), String>>) -> Result<(), String> {
+    saves
+        .into_iter()
+        .collect::<Result<(), String>>()
+        .map_err(|error| format!("Sikemux could not save the move: {error}"))
 }
 
 /// The signed-in person's first name, as their account gives it.
@@ -223,7 +219,7 @@ impl<'a> Offers<'a> {
                     elsewhere: elsewhere.clone(),
                 })
             }
-            Store::Org => None,
+            Store::Space | Store::Org => None,
         }
     }
 }
@@ -308,6 +304,7 @@ pub(super) fn move_to(
     to: Store,
     by: Learned,
     from_chip: bool,
+    target_child: Option<&str>,
 ) -> Result<(), String> {
     let by = named(core, by);
     let mut state = core.memory().state.locked();
@@ -315,12 +312,20 @@ pub(super) fn move_to(
         return Err(format!("#{id} is being written into AGENTS.md"));
     }
     let from_key = state.key_holding(project, id)?;
-    let to_key = state.key_for(project, to);
+    let to_key = match to {
+        Store::Org => state.resolve_org_shared(project, target_child)?.key(),
+        _ => state.key_for(project, to),
+    };
     if to_key.is_empty() {
-        return Err(super::NOT_SHARED.into());
+        return Err(match to {
+            Store::Space => super::NOT_IN_SPACE.into(),
+            _ => super::NOT_SHARED.into(),
+        });
     }
     if by.agent.is_none() {
-        if let Some(listed) = super::waiting::listed(&mut state, project, &from_key, id, to) {
+        if let Some(listed) =
+            super::waiting::listed(&mut state, project, &from_key, id, to, target_child)
+        {
             core.memory().save(&mut state, &from_key);
             drop(state);
             super::tell_clients(core, false);
@@ -451,8 +456,8 @@ pub(super) fn move_to(
     }
     touched.sort();
     touched.dedup();
-    let files = (touched.iter())
-        .map(|key| core.memory().save(&mut state, key))
+    let saves = (touched.iter())
+        .map(|key| core.memory().saved(&mut state, key))
         .collect();
     let change_scope =
         (to != Store::Personal && from_store != Store::Personal).then(|| state.key_of(project));
@@ -460,6 +465,7 @@ pub(super) fn move_to(
     let kind_label = if is_knowledge { "Knowledge" } else { "Rule" };
     let scope_label = match to {
         Store::Personal => "personal (all projects)",
+        Store::Space => "space",
         Store::Project => "project",
         Store::Org => "org",
     };
@@ -471,7 +477,7 @@ pub(super) fn move_to(
         ),
     );
     tell_clients(core, false);
-    written(files)?;
+    written(saves)?;
     if let Some(agent) = kept_chat {
         let words = crate::text::one_line(&text);
         super::say_kept(
@@ -551,10 +557,10 @@ pub(crate) fn take_out(core: &Core, project: &str, id: u64, from: Store) -> Resu
         by,
         from: key.clone(),
     });
-    let file = core.memory().save(&mut state, &key);
+    let saved = core.memory().saved(&mut state, &key);
     drop(state);
     tell_clients(core, false);
-    written(vec![file])?;
+    written(vec![saved])?;
     Ok(Taken { was, going })
 }
 
@@ -619,10 +625,10 @@ pub(crate) fn put_in(
         target.tombstones.remove(&sid);
     }
     put(target, entry);
-    let file = core.memory().save(&mut state, &key);
+    let saved = core.memory().saved(&mut state, &key);
     drop(state);
     tell_clients(core, false);
-    written(vec![file])
+    written(vec![saved])
 }
 
 /// Says in the chief's chat that a move with its other half on another host is done.

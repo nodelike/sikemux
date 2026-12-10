@@ -10,6 +10,12 @@ pub struct NotifyTarget {
     pub prefs: NotifyPrefs,
 }
 
+#[derive(Clone, Debug)]
+pub struct ActivityTarget {
+    pub target: NotifyTarget,
+    pub token: Option<String>,
+}
+
 pub const MAX_MUTES: usize = 256;
 
 pub const MAX_AGENT_ID: usize = 200;
@@ -63,9 +69,12 @@ impl Remote {
             if !stored.devices.iter().any(|device| device.id == id) {
                 return Err(CoreError::from(crate::server::access::UNPAIRED));
             }
-            let since = match stored.notifications.get(id) {
-                Some(known) if known.key_id == key_id && known.key == key => known.since,
-                _ => epoch_ms(),
+            let (since, live_activity) = match stored.notifications.get(id) {
+                Some(known) if known.key_id == key_id && known.key == key => {
+                    (known.since, known.live_activity)
+                }
+                Some(known) => (epoch_ms(), known.live_activity),
+                None => (epoch_ms(), false),
             };
             stored.notifications.insert(
                 id.to_owned(),
@@ -74,6 +83,7 @@ impl Remote {
                     key: key.to_ascii_lowercase(),
                     prefs,
                     since,
+                    live_activity,
                 },
             );
             Ok(())
@@ -139,6 +149,31 @@ impl Remote {
         Ok(())
     }
 
+    pub fn set_activity_enabled(&self, id: &str, enabled: bool) -> CoreResult<bool> {
+        {
+            let inner = self.inner.locked();
+            if !inner.stored.devices.iter().any(|device| device.id == id) {
+                return Err(CoreError::from(crate::server::access::UNPAIRED));
+            }
+            if inner
+                .stored
+                .notifications
+                .get(id)
+                .is_none_or(|notify| notify.live_activity == enabled)
+            {
+                return Ok(false);
+            }
+        }
+        self.change(|stored| {
+            let Some(notify) = stored.notifications.get_mut(id) else {
+                return Ok(false);
+            };
+            let changed = notify.live_activity != enabled;
+            notify.live_activity = enabled;
+            Ok(changed)
+        })
+    }
+
     /// Forgets `token` once Apple says its Live Activity is gone, unless the phone sent a newer one.
     pub fn activity_gone(&self, id: &str, token: &str) {
         let mut inner = self.inner.locked();
@@ -147,14 +182,27 @@ impl Remote {
         }
     }
 
-    /// This host's key and the phones showing a Live Activity of it, each with its activity's token.
-    pub fn activity_targets(&self) -> Option<(String, Vec<(NotifyTarget, String)>)> {
+    /// This host's key and the phones showing a Live Activity of it, with any per-activity push token.
+    pub fn activity_targets(&self) -> Option<(String, Vec<ActivityTarget>)> {
         let (host, targets) = self.notify_targets()?;
         let inner = self.inner.locked();
         let showing = (targets.into_iter())
             .filter_map(|target| {
-                let token = inner.activities.get(&target.device_id)?.clone();
-                Some((target, token))
+                if let Some(token) = inner.activities.get(&target.device_id) {
+                    return Some(ActivityTarget {
+                        target,
+                        token: Some(token.clone()),
+                    });
+                }
+                let live = inner
+                    .stored
+                    .notifications
+                    .get(&target.device_id)
+                    .is_some_and(|notify| notify.live_activity);
+                (live && target.prefs.when != NotifyWhen::Off).then_some(ActivityTarget {
+                    target,
+                    token: None,
+                })
             })
             .collect();
         Some((host, showing))

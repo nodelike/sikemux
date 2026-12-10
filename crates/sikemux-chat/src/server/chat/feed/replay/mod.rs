@@ -757,6 +757,13 @@ impl Replay {
             .any(|text| !text.trim_start().starts_with("<question-answer "))
     }
 
+    pub fn has_person_prompt(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.event.kind == ChatEventKind::Prompt
+                && entry.event.payload.get("person") == Some(&Value::Bool(true))
+        })
+    }
+
     pub fn is_trimmed(&self) -> bool {
         self.trimmed
     }

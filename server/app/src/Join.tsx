@@ -16,7 +16,7 @@ import { brandMark, iconMark } from "./marks.ts";
 import { HOSTS, JOIN } from "./navigation.ts";
 import { ROLE_WORDS } from "./orgs.ts";
 import { orgScene } from "./scenes.ts";
-import { Btn, Problem, Txt, useAction } from "./ui.tsx";
+import { Btn, btnClass, Problem, Txt, useAction } from "./ui.tsx";
 
 type Follow = (to: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
 
@@ -150,7 +150,7 @@ export function JoinPage({
       mark={brandMark}
       scene={orgName ? "blue" : "sign"}
       tone={action.problem ? "failed" : action.busy ? "waiting" : undefined}
-      say="Nobody there sees your hosts or your email address. The invite works with any account."
+      say="Your org sees your seat email, never your personal hosts or unrelated personal addresses. The invite works with any account."
     >
       <GateWho
         lead={<Avatar size={36} />}
@@ -197,6 +197,12 @@ export function JoinPage({
               ? `Join ${orgName}`
               : "Join the org"}
         </Btn>
+        <a
+          className={btnClass({ quiet: true })}
+          href={`sikemux://join#${token}`}
+        >
+          Open in Sikemux
+        </a>
         <Btn quiet disabled={action.busy} onClick={onHome}>
           Not now
         </Btn>

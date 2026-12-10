@@ -79,7 +79,7 @@ pub fn picture_path(dir: &Path, url: &str) -> PathBuf {
 
 /// The picture's type, or nothing if it is too large or not an image made
 /// of pixels; a drawing could carry script.
-fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() > MAX_PICTURE_BYTES {
         return None;
     }

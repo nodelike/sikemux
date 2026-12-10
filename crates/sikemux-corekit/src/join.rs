@@ -151,8 +151,8 @@ fn dev_key() -> Option<[u8; 32]> {
 /// The public half of a PKCS #8 Ed25519 private key in PEM.
 #[cfg(any(debug_assertions, test))]
 fn public_key_from_pem(pem: &str) -> Option<[u8; 32]> {
+    use aws_lc_rs::signature::KeyPair;
     use base64::Engine;
-    use ring::signature::KeyPair;
     let body: String = pem
         .lines()
         .map(str::trim)
@@ -161,7 +161,7 @@ fn public_key_from_pem(pem: &str) -> Option<[u8; 32]> {
     let der = base64::engine::general_purpose::STANDARD
         .decode(body)
         .ok()?;
-    let pair = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).ok()?;
+    let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).ok()?;
     pair.public_key().as_ref().try_into().ok()
 }
 
@@ -188,7 +188,7 @@ pub fn check(
     }
     let key = keys.get(&ticket.key_id).ok_or(Refusal::UnknownKey)?;
     let signature = hex::decode(&ticket.signature).map_err(|_| Refusal::BadSignature)?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, key)
         .verify(ticket_message(ticket).as_bytes(), &signature)
         .map_err(|_| Refusal::BadSignature)?;
     let life = ticket.expires_at - ticket.issued_at;
@@ -226,7 +226,7 @@ pub fn check(
 /// The shared vector the server's tests check too, and a signer with its key.
 #[cfg(any(test, feature = "testing"))]
 pub mod vector {
-    use ring::signature::Ed25519KeyPair;
+    use aws_lc_rs::signature::Ed25519KeyPair;
 
     use super::*;
 

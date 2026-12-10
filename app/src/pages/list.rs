@@ -5,10 +5,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::{
-    canvas, div, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    canvas, div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled,
 };
-use sikemux_calls::harness::ListedPage;
+use sikemux_calls::harness::{ListedPage, ReceivedKind};
 
 use super::{folder_of, life_words};
 use crate::agents::searched;
@@ -20,7 +20,7 @@ use crate::theme::{Tokens, TEXT_2XS};
 use crate::ui::{self, Row};
 use crate::workbench::{actions, Workbench};
 
-const SECTIONS: usize = 4;
+const SECTIONS: usize = 5;
 
 /// The rows each section was last drawn with, in order, and what they were found by.
 #[derive(Default)]
@@ -69,7 +69,8 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     let in_front = bench.front_page_id(cx);
     let open = bench.open_pages(&project.id, cx);
     let sections = partition_sections(found, &open);
-    let [pinned, working, shared, going] = arranged(bench, (place, folder, words), sections);
+    let [from_teammates, pinned, working, shared, going] =
+        arranged(bench, (place, folder, words), sections);
     let mut rows = |pages: Vec<&ListedPage>| {
         (pages.into_iter())
             .map(|page| {
@@ -80,6 +81,7 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             .collect()
     };
     let sections = [
+        (t!("From teammates").into(), rows(from_teammates)),
         (t!("Pinned").into(), rows(pinned)),
         (t!("Working").into(), rows(working)),
         (t!("Shared").into(), rows(shared)),
@@ -132,13 +134,15 @@ fn partition_sections<'a>(
     found: Vec<&'a ListedPage>,
     open: &HashMap<String, String>,
 ) -> [Vec<&'a ListedPage>; SECTIONS] {
+    let (from_teammates, found): (Vec<&ListedPage>, Vec<&ListedPage>) =
+        (found.into_iter()).partition(|page| page.from_teammate.is_some() && !page.pinned);
     let (pinned, found): (Vec<&ListedPage>, Vec<&ListedPage>) =
         (found.into_iter()).partition(|page| page.pinned);
     let (working, found): (Vec<&ListedPage>, Vec<&ListedPage>) =
         (found.into_iter()).partition(|page| open.contains_key(&page.id));
     let (shared, going): (Vec<&ListedPage>, Vec<&ListedPage>) =
         (found.into_iter()).partition(|page| page.shared.is_some());
-    [pinned, working, shared, going]
+    [from_teammates, pinned, working, shared, going]
 }
 
 /// `sections` as they are drawn: as they were while the pointer is over them, so no row moves
@@ -189,21 +193,40 @@ fn row(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let stays = match &page.shared {
-        Some(_) => t!("shared").to_owned(),
-        None => life_words(page.life, page.shown_at),
+    let stays = match (&page.from_teammate, &page.shared) {
+        (Some(sender), _) => ui::time::age(sender.received_at),
+        (None, Some(_)) => t!("shared").to_owned(),
+        (None, None) => life_words(page.life, page.shown_at),
     };
     let ink = match (open_on.is_some(), page.pinned) {
         (true, _) => t.accent,
         (false, true) => t.text_secondary,
         (false, false) => t.text_tertiary,
     };
-    let mark = if page.pinned {
-        Icon::Pin
-    } else {
-        Icon::Presentation
+    let mark = match &page.from_teammate {
+        Some(sender) if !page.pinned => match sender.kind {
+            ReceivedKind::Artifact => Icon::Presentation,
+            ReceivedKind::Chat => Icon::Message,
+            ReceivedKind::Screenshot => Icon::Image,
+        },
+        _ if page.pinned => Icon::Pin,
+        _ => Icon::Presentation,
     };
+    let sender_avatar = page.from_teammate.as_ref().map(|sender| {
+        div()
+            .size(px(16.))
+            .rounded_full()
+            .overflow_hidden()
+            .flex_none()
+            .child(crate::task_list::face(&sender.person, 16., &bench.asks, cx))
+    });
+    let unread_dot = page
+        .from_teammate
+        .as_ref()
+        .filter(|sender| sender.unread)
+        .map(|_| div().size(px(6.)).rounded_full().bg(t.accent).flex_none());
     let (id, open_on) = (page.id.clone(), open_on.map(str::to_owned));
+    let page_for_click = page.clone();
     let (menu_id, pinned, bench_menu) = (page.id.clone(), page.pinned, cx.weak_entity());
     div()
         .child(
@@ -214,13 +237,19 @@ fn row(
             .mark(22., ui::icon(mark, 15.).text_color(ink))
             .compact(bench.rail_compact())
             .chosen(chosen)
+            .children(sender_avatar)
             .child(
                 ui::mono(stays, TEXT_2XS, cx)
                     .flex_none()
                     .whitespace_nowrap(),
             )
+            .children(unread_dot)
             .on_click(cx.listener(
-                move |bench, event: &gpui_kit::ClickEvent, _, cx| {
+                move |bench, event: &gpui_kit::ClickEvent, window, cx| {
+                    if page_for_click.from_teammate.is_some() {
+                        bench.open_received_item(page_for_click.clone(), window, cx);
+                        return;
+                    }
                     let (at, front) = (bench.target(), bench.front_agent());
                     let agent = open_on.clone().or(front.map(|(.., agent)| agent));
                     let pin = event.modifiers().platform || event.modifiers().control;
@@ -276,6 +305,7 @@ mod tests {
                 anyone: true,
                 problem: None,
             }),
+            from_teammate: None,
         }
     }
 
@@ -333,7 +363,8 @@ mod tests {
         open.insert(pinned_open.id.clone(), "agent-chief".to_owned());
         open.insert(open_working.id.clone(), "agent-chief".to_owned());
 
-        let [pinned_section, working, shared, expiring_section] = partition_sections(all, &open);
+        let [_from_teammates, pinned_section, working, shared, expiring_section] =
+            partition_sections(all, &open);
 
         assert_eq!(
             pinned_section

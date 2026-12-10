@@ -321,16 +321,29 @@ pub(crate) fn of(
     agent_id: &str,
     status: AgentStatus,
 ) -> Option<TurnState> {
+    let ended = core.inbox().ending(agent_id);
+    let ended_failure = || {
+        (ended.as_ref())
+            .filter(|ended| {
+                status != AgentStatus::Working
+                    && ended.stop_by.is_none()
+                    && ended.problem.is_some()
+                    && !core.agent_now(agent_id).mid_turn()
+            })
+            .and_then(|ended| failed(core, agent_id, ended))
+    };
     if let Some(call) = call_of(core, gathered, agent_id) {
         let mut state = standing(TurnPhase::NeedsYou, call.waiting_since);
         state.call = Some(call);
+        state.failed = ended_failure();
         return Some(state);
     }
     if status == AgentStatus::Blocked {
         let since = (core.seen().active_at(agent_id)).unwrap_or_else(epoch_ms);
-        return Some(standing(TurnPhase::NeedsYou, since));
+        let mut state = standing(TurnPhase::NeedsYou, since);
+        state.failed = ended_failure();
+        return Some(state);
     }
-    let ended = core.inbox().ending(agent_id);
     if status == AgentStatus::Working {
         let since = (core.seen().started_at(agent_id))
             .or_else(|| ended.as_ref().map(|ended| ended.started_at))
@@ -560,16 +573,26 @@ fn failed(core: &Core, agent_id: &str, ended: &Ended) -> Option<TurnFailed> {
 }
 
 /// Where the chat's work is, as git last said, and what can be done with it.
-fn done(core: &Core, _agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
+fn done(core: &Core, agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
     let changes = work.changes;
+    let proof = matches!(
+        work.changes,
+        WorkAt::Committed | WorkAt::Landed | WorkAt::Staged | WorkAt::Shipped
+    )
+    .then(|| {
+        super::board::verifier::badge_for_agent(core, &work.project, agent_id, work.head.as_deref())
+    })
+    .flatten();
     let verdict = (work.changes != WorkAt::Uncommitted)
         .then_some(work.head.as_deref())
         .flatten()
         .and_then(|head| core.checks().passed_on(&work.project, head));
-    let checks = match verdict {
-        Some(true) => ChecksStand::Pass,
-        Some(false) => ChecksStand::Failed,
-        None => ChecksStand::NotChecked,
+    let checks = match (verdict, proof.as_ref().map(|badge| badge.state)) {
+        (Some(false), _) | (_, Some(sikemux_view::proof::ProofState::Failed)) => {
+            ChecksStand::Failed
+        }
+        (Some(true), _) | (_, Some(sikemux_view::proof::ProofState::Verified)) => ChecksStand::Pass,
+        _ => ChecksStand::NotChecked,
     };
     let mut next = next_steps(changes);
     if work.can_try && changes != WorkAt::None {
@@ -590,6 +613,7 @@ fn done(core: &Core, _agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
         tests: None,
         healthy: None,
         next,
+        proof,
     }
 }
 
@@ -857,7 +881,7 @@ pub(crate) fn line(turn: &TurnState) -> Option<String> {
                     return Some(match wait.agents.len() {
                         0 | 1 => format!("waiting on @{}", wait.what),
                         count => format!("waiting on @{} and {} more", wait.what, count - 1),
-                    })
+                    });
                 }
                 TurnWaitKind::Timer => "a timer",
                 TurnWaitKind::Watch => "a repeating check",
@@ -925,9 +949,7 @@ pub(crate) fn told(turn: &TurnState) -> Option<ChatContext> {
 }
 
 /// The person takes a next step on an agent's work with one click, one its line offers now: it
-/// goes to the agent as a step, not as the person's own words, so it answers no call. Shipping
-/// to production goes that way too, so the gate at production holds it and asks the person on
-/// its call; this ships nothing itself.
+/// goes to the agent as a step, not as the person's own words, so it answers no call.
 pub(crate) async fn take_step(core: &Arc<Core>, params: TakeStepParams) -> CoreResult<()> {
     let turn = {
         let (core, agent_id) = (core.clone(), params.agent_id.clone());
@@ -1073,6 +1095,52 @@ mod tests {
         assert!(turn.seen);
     }
 
+    #[tokio::test]
+    async fn a_turn_refused_for_its_account_keeps_its_remedies_while_the_agent_asks_the_person() {
+        use crate::server::person_calls::{self, Raise};
+        use sikemux_view::calls::CallAsker;
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::server::workspace::AddProjectParams::at(dir.path().to_owned());
+        let project = crate::server::workspace::add_project(&core, folder)
+            .await
+            .expect("the project");
+        let raise = Raise {
+            project: project.path.to_string_lossy().into_owned(),
+            asker: CallAsker {
+                agent_id: "agent".into(),
+                name: "agent".into(),
+                cli: "claude".into(),
+                chief: false,
+            },
+            question: "Send the email?".into(),
+            context: None,
+            options: Vec::new(),
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            key: None,
+            yes: None,
+        };
+        person_calls::raise(&core, raise).expect("raised");
+        core.note_activity("agent", Activity::Started);
+        core.note_activity("agent", Activity::Finished { cancelled: false });
+        core.inbox().failed(
+            "agent",
+            "payment is past due",
+            Fault::Account,
+            Some(FailureKind::Payment),
+        );
+        let turn = now(&core, "agent").expect("the turn ended");
+        assert_eq!(turn.state, TurnPhase::NeedsYou);
+        let failed = turn.failed.expect("the refusal is kept");
+        assert_eq!(failed.why, FailureKind::Payment);
+        assert!(failed.can.contains(&Remedy::OtherAccount));
+    }
+
     async fn trigger(core: &Arc<Core>, dir: &std::path::Path, params: Value) {
         let request = crate::cli::protocol::HarnessRequest {
             id: "1".to_owned(),
@@ -1195,6 +1263,7 @@ mod tests {
                 tests: None,
                 healthy: None,
                 next: Vec::new(),
+                proof: None,
             }),
             wait: None,
             call: None,

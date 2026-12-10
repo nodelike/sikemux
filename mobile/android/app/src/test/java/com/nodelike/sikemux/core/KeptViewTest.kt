@@ -104,4 +104,34 @@ class KeptViewTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `swr cache honors custom maxBytes above default limit and serves pending writes immediately`(
+        @TempDir tempDir: File,
+    ) = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val cache =
+                KeptView(
+                    cacheRoot = tempDir,
+                    scope = scope,
+                    ioDispatcher = Dispatchers.Unconfined,
+                    swrSaveDelayMs = 60_000L,
+                    maxSwrEntryBytes = 400L,
+                    maxTotalBytes = 10_000L,
+                )
+
+            val largeChat = CachedArtifact(id = "chief", html = "z".repeat(700))
+            cache.saveCached("host1:chat:chief", largeChat, CachedArtifact.serializer(), maxBytes = 2_000L)
+
+            val beforeFlush = cache.loadCached("host1:chat:chief", CachedArtifact.serializer())
+            assertEquals(largeChat, beforeFlush)
+
+            cache.flush()
+            val afterFlush = cache.loadCached("host1:chat:chief", CachedArtifact.serializer())
+            assertEquals(largeChat, afterFlush)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

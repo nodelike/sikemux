@@ -65,6 +65,7 @@ pub struct Row {
     subtitle: Option<AnyElement>,
     detail: Option<SharedString>,
     detail_tip: Option<SharedString>,
+    tip: Option<SharedString>,
     status: Option<AnyElement>,
     right: f32,
     /// The trailing room the row keeps while the pointer is over the hover group named, for
@@ -92,6 +93,7 @@ impl Row {
             subtitle: None,
             detail: None,
             detail_tip: None,
+            tip: None,
             status: None,
             right: 8.,
             hover_right: None,
@@ -117,6 +119,12 @@ impl Row {
     /// The whole of what the detail says in short, shown when the pointer rests on it.
     pub fn detail_tip(mut self, tip: impl Into<SharedString>) -> Self {
         self.detail_tip = Some(tip.into());
+        self
+    }
+
+    /// What shows when the pointer rests on the row.
+    pub fn tip(mut self, tip: Option<impl Into<SharedString>>) -> Self {
+        self.tip = tip.map(Into::into);
         self
     }
 
@@ -268,6 +276,7 @@ impl RenderOnce for Row {
             .text_color(ink)
             .bg(tint)
             .on_hover(keep_over)
+            .when_some(self.tip, |row, tip| row.tooltip(super::tooltip(tip)))
             .when_some(on_click, |row, handler| {
                 row.on_click(move |event, window, cx| handler(event, window, cx))
             })
@@ -765,6 +774,9 @@ pub fn close_button(
                 a: 0.18,
                 ..t.danger
             })
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
         })
         .on_click(move |event, window, cx| {
             cx.stop_propagation();

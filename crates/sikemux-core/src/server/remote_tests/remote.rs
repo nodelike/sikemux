@@ -451,6 +451,38 @@ async fn a_deleted_account_signs_the_host_out() {
     assert!(saved.removed.is_some());
 }
 
+#[tokio::test]
+async fn orgs_changed_with_fold_id_updates_shown_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = signed_in(dir.path(), &[]);
+    let fold_id = "11111111-2222-3333-4444-555555555555";
+    let fold_event: AccountEvent = serde_json::from_value(serde_json::json!({
+        "id": 7,
+        "type": "orgs.changed",
+        "at": "2026-10-03T00:00:00Z",
+        "foldId": fold_id,
+    }))
+    .unwrap();
+
+    apply_events(&core, &[fold_event]);
+
+    let mut settled = false;
+    for _ in 0..40 {
+        if core
+            .account()
+            .shown()
+            .and_then(|account| account.last_fold_id)
+            .as_deref()
+            == Some(fold_id)
+        {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(settled);
+}
+
 /// Against a stand-in for the accounts server: a phone removed elsewhere
 /// is forgotten while connected, and signing out leaves the account.
 #[tokio::test]
@@ -637,6 +669,7 @@ fn network_allowing(version: &str) -> Network {
         "minimumVersions": {
             "macos": { "nightly": version, "stable": version },
             "linux": { "nightly": version, "stable": version },
+            "windows": { "nightly": version, "stable": version },
             "ios": any,
             "android": any,
         },

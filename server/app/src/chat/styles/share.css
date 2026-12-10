@@ -470,7 +470,6 @@
   flex: 1;
   min-height: 0;
   width: 100%;
-  min-height: 0;
   border: 0;
   background: #ffffff;
 }
@@ -702,5 +701,15 @@
     width: 100%;
     height: 48px;
     font-size: 15px;
+  }
+}
+
+@media print {
+  .sh-bar {
+    display: none;
+  }
+
+  .shared-page {
+    height: auto;
   }
 }

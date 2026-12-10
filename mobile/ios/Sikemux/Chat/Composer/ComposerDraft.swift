@@ -15,6 +15,7 @@ final class ComposerDraft {
     var chips: [ChatContext] = []
     /// The agents, files, chats and issues the draft names, over the words that name them.
     private(set) var tokens: [TextToken] = []
+    private(set) var editCount = 0
     /// The issues and pull requests the draft's chips name, by chip.
     @ObservationIgnored private var tracked: [String: ChatContext] = [:]
     /// The host's revision of this chat's draft that the composer last took in.
@@ -26,6 +27,7 @@ final class ComposerDraft {
     @ObservationIgnored private let agentId: String
     /// Where the unsaved draft is kept on this phone.
     @ObservationIgnored private let key: String
+    @ObservationIgnored private let persistent: Bool
     @ObservationIgnored private let held: () -> ChatDraft?
     @ObservationIgnored private let live: () -> Connection?
     @ObservationIgnored private let emit: () -> Void
@@ -35,14 +37,15 @@ final class ComposerDraft {
 
     init(
         core: String, agentId: String, held: @escaping () -> ChatDraft?, live: @escaping () -> Connection?,
-        emit: @escaping () -> Void
+        emit: @escaping () -> Void, persistent: Bool = true
     ) {
         self.agentId = agentId
         key = "\(core)-\(agentId)"
+        self.persistent = persistent
         self.held = held
         self.live = live
         self.emit = emit
-        guard let unsaved = DraftStore.load(key, as: DraftStore.Unsaved.self) else { return }
+        guard persistent, let unsaved = DraftStore.load(key, as: DraftStore.Unsaved.self) else { return }
         text = unsaved.text
         attachments = unsaved.attachments.filter {
             $0.path != nil || FileManager.default.fileExists(atPath: $0.uri.path)
@@ -208,6 +211,16 @@ final class ComposerDraft {
         attachments = files + attachments
     }
 
+    static func ephemeral() -> ComposerDraft {
+        ComposerDraft(core: "", agentId: "", held: { nil }, live: { nil }, emit: {}, persistent: false)
+    }
+
+    func restore(text: String, tokens: [TextToken], attachments: [Attachment]) {
+        self.text = text
+        self.tokens = tokens
+        self.attachments = attachments
+    }
+
     /// Empties the draft once the host holds it elsewhere, such as in the stash.
     func clear() {
         text = ""
@@ -227,6 +240,8 @@ final class ComposerDraft {
     /// The draft changed here: it is saved on the host once typing rests.
     func edited() {
         edits += 1
+        editCount += 1
+        guard persistent else { return }
         saving?.cancel()
         saving = Task { [weak self] in
             try? await Task.sleep(for: Self.rest)
@@ -238,11 +253,17 @@ final class ComposerDraft {
 
     /// Writes down what is not saved on the host yet, so it outlives the app quitting.
     func keep() {
-        guard edits > 0 else { return }
+        guard persistent, edits > 0 else { return }
+        let savedFiles = attachments.map { file -> Attachment in
+            var kept = file
+            kept.upload = nil
+            kept.problem = nil
+            return kept
+        }
         DraftStore.save(
             key,
             DraftStore.Unsaved(
-                text: text, attachments: attachments.filter { $0.upload == nil }, chips: chips,
+                text: text, attachments: savedFiles, chips: chips,
                 tokens: Mentions.kept(text, tokens), tracked: liveTracked, rev: rev
             ))
     }
@@ -250,7 +271,7 @@ final class ComposerDraft {
     /// Saves the draft as the chat's own on the host, naming the revision last taken in, so the host keeps whatever it
     /// put in the draft since. A save that fails waits for the next change or attach.
     func save() async {
-        guard edits > 0, !uploading, let connection = live() else { return }
+        guard persistent, edits > 0, !uploading, let connection = live() else { return }
         let edits = self.edits
         let paths = Uploads.paths(attachments)
         let extra = DraftExtra(

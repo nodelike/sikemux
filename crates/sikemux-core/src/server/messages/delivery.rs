@@ -815,9 +815,10 @@ pub(crate) fn drop_waiting(core: &Core, agent_id: &str) -> usize {
 /// Puts the messages waiting for the chat in its feed, as it starts or wakes.
 pub(crate) fn seed(core: &Core, feed: &crate::server::chat::feed::Feed, agent_id: &str) {
     feed.set_mail(waiting_texts(core, agent_id));
+    crate::server::teammate_asks::seed_chat(core, feed, agent_id);
 }
 
-pub(super) fn waiting_texts(core: &Core, agent_id: &str) -> Vec<String> {
+pub(crate) fn waiting_texts(core: &Core, agent_id: &str) -> Vec<String> {
     let state = core.harness().mailbox.state.locked();
     (state.waiting.get(agent_id).into_iter().flatten())
         .map(|queued| queued.text.clone())

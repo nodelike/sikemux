@@ -50,6 +50,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -261,7 +262,14 @@ fun ComposerInput(
                         if (ranges.isNotEmpty()) drawPills(result, ranges, palette.active, scroll.value.toFloat())
                     },
                 )
-                if (empty) Text(placeholder, style = style.copy(color = palette.inkFaint), maxLines = 1)
+                if (empty) {
+                    Text(
+                        text = placeholder,
+                        style = style.copy(color = palette.inkFaint),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 inner()
             }
         },

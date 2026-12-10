@@ -1,6 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
+use crate::agent_accounts::status::AgentStatus;
+use crate::agent_accounts::{Book, Profile};
+use crate::launch::PermissionMode;
+use crate::server::board::hand_off::{auto_trigger_role, resolve_auto_worker};
 use crate::server::board::*;
+use crate::server::workspace::{Launcher, LauncherId};
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 use crate::server::ServerCore;
@@ -116,4 +122,175 @@ async fn a_burst_of_one_pull_requests_events_starts_one_agent() {
         panic!("another pull request gets an agent of its own");
     };
     assert_ne!(other, card);
+}
+
+fn signed_in_antigravity_profile(root: &Path, id: &str) -> Profile {
+    let dir = root.join(id);
+    std::fs::create_dir_all(dir.join("antigravity-cli")).unwrap();
+    std::fs::write(dir.join(".sikemux-account"), "").unwrap();
+    std::fs::write(
+        dir.join("antigravity-cli").join("antigravity-oauth-token"),
+        "tok",
+    )
+    .unwrap();
+    Profile {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        provider: "antigravity".to_owned(),
+        accent: "#4285f4".to_owned(),
+        executable_path: None,
+        config_path: Some(dir.to_string_lossy().into_owned()),
+        environment_keys: Vec::new(),
+    }
+}
+
+fn signed_in_claude_profile(root: &Path, id: &str) -> Profile {
+    let dir = root.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"test-claude-account"}}"#,
+    )
+    .unwrap();
+    Profile {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        provider: "claude".to_owned(),
+        accent: "#d97757".to_owned(),
+        executable_path: None,
+        config_path: Some(dir.to_string_lossy().into_owned()),
+        environment_keys: Vec::new(),
+    }
+}
+
+fn ready_launcher(profile: &Profile, status: AgentStatus) -> Launcher {
+    Launcher {
+        id: LauncherId::on(&profile.provider, &profile.id).to_string(),
+        label: format!("{} · {}", profile.provider, profile.name),
+        agent: profile.spec(),
+        permission_mode: PermissionMode::Bypass,
+        status: Some(status),
+        program: Some(std::env::current_exe().unwrap()),
+    }
+}
+
+#[tokio::test]
+async fn auto_trigger_routes_pr_fan_to_neon_and_falls_back_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+
+    let claude = signed_in_claude_profile(temp.path(), "claude-work");
+    let agy_a = signed_in_antigravity_profile(temp.path(), "agy-a");
+    let agy_b = signed_in_antigravity_profile(temp.path(), "agy-b");
+
+    let core = Core::new(Default::default(), None).unwrap();
+
+    let mut book = Book {
+        profiles: vec![claude.clone(), agy_a.clone(), agy_b.clone()],
+        selected: BTreeMap::from([
+            ("claude".to_owned(), claude.id.clone()),
+            ("antigravity".to_owned(), agy_b.id.clone()),
+        ]),
+        smart: false,
+        projects: BTreeMap::from([(
+            project.clone(),
+            vec![claude.id.clone(), agy_a.id.clone(), agy_b.id.clone()],
+        )]),
+    };
+    core.workspaces().set_accounts(book.clone()).unwrap();
+    core.workspaces().set_launchers(vec![
+        ready_launcher(&claude, AgentStatus::Ready { account: None }),
+        ready_launcher(&agy_a, AgentStatus::Ready { account: None }),
+        ready_launcher(&agy_b, AgentStatus::Ready { account: None }),
+    ]);
+
+    assert_eq!(
+        auto_trigger_role("pr-fan: GitHub pull request event"),
+        "triage"
+    );
+    assert_eq!(auto_trigger_role("Sentry alert"), "triage");
+    assert_eq!(auto_trigger_role("Daily phone port"), "engineering");
+
+    let picked = resolve_auto_worker(
+        &core,
+        &project,
+        "pr-fan: GitHub pull request event\n\n{\"action\":\"opened\"}",
+    )
+    .await
+    .expect("pr-fan should route through role_routing");
+    assert_eq!(picked.launcher, "antigravity:agy-b");
+    assert_eq!(picked.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(picked.effort.as_deref(), Some("medium"));
+    assert_eq!(picked.provider, None);
+
+    let (launch, launcher_id) = core
+        .workspaces()
+        .board_launch(
+            Some(&picked.launcher),
+            &project_dir,
+            picked.provider.as_deref(),
+            picked.model.clone(),
+            "in the start box's agent menu",
+        )
+        .expect("board_launch should accept routed launcher id");
+    assert_eq!(launcher_id, "antigravity:agy-b");
+    assert_eq!(launch.provider, "antigravity");
+    assert_eq!(launch.model.as_deref(), Some("gemini-4-neon"));
+
+    book.smart = true;
+    book.projects
+        .insert(project.clone(), vec![claude.id.clone(), agy_a.id.clone()]);
+    core.workspaces().set_accounts(book.clone()).unwrap();
+    let smart_picked = resolve_auto_worker(
+        &core,
+        &project,
+        "Daily phone port\n\nPort Mac changes to mobile",
+    )
+    .await
+    .expect("engineering trigger should route to Neon high");
+    assert_eq!(smart_picked.launcher, "antigravity:agy-a");
+    assert_eq!(smart_picked.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(smart_picked.effort.as_deref(), Some("high"));
+
+    core.workspaces().set_launchers(vec![ready_launcher(
+        &claude,
+        AgentStatus::Ready { account: None },
+    )]);
+    let failed_over = resolve_auto_worker(
+        &core,
+        &project,
+        "pr-fan: GitHub pull request event\n\n{\"action\":\"opened\"}",
+    )
+    .await
+    .expect("triage should fail over to claude when antigravity is unavailable");
+    assert_eq!(failed_over.launcher, "claude:claude-work");
+    assert_eq!(failed_over.model.as_deref(), Some("sonnet"));
+    assert_eq!(failed_over.effort.as_deref(), Some("low"));
+
+    let mut unknown_claude = ready_launcher(&claude, AgentStatus::Ready { account: None });
+    unknown_claude.status = None;
+    core.workspaces().set_launchers(vec![unknown_claude]);
+    assert_eq!(
+        resolve_auto_worker(
+            &core,
+            &project,
+            "pr-fan: GitHub pull request event\n\n{\"action\":\"opened\"}",
+        )
+        .await,
+        None
+    );
+    let (fallback_launch, fallback_id) = core
+        .workspaces()
+        .board_launch(
+            None,
+            &project_dir,
+            None,
+            None,
+            "in the start box's agent menu",
+        )
+        .expect("board_launch fallback should still start usable launcher");
+    assert_eq!(fallback_id, "claude:claude-work");
+    assert_eq!(fallback_launch.provider, "claude");
 }

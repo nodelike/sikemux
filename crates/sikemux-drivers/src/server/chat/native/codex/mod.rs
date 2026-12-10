@@ -687,9 +687,15 @@ impl Backend for Codex {
             .map(config::configured_servers)
             .unwrap_or_default();
         let tools = servers::tool_servers(launch);
-        let personality =
-            servers::offers_sikemux_tools(&tools).then_some(crate::server::gestures::PERSONALITY);
-        let lines: Vec<&str> = personality.into_iter().chain(brief).collect();
+        let sikemux_lines: &[&str] = if servers::offers_sikemux_tools(&tools) {
+            &[
+                crate::server::gestures::PERSONALITY,
+                crate::server::gestures::CHAT_VISUALS,
+            ]
+        } else {
+            &[]
+        };
+        let lines: Vec<&str> = sikemux_lines.iter().copied().chain(brief).collect();
         let instructions = read
             .as_ref()
             .filter(|_| !lines.is_empty())

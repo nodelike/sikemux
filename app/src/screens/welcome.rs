@@ -180,6 +180,7 @@ pub struct Welcome {
     stage: Stage,
     at: Option<Stop>,
     git_missing: bool,
+    wsl_agents: Vec<String>,
     rows: Vec<Candidate>,
     looking: bool,
     partial: bool,
@@ -219,6 +220,7 @@ impl Welcome {
             stage: Stage::Agents,
             at: None,
             git_missing: false,
+            wsl_agents: Vec::new(),
             rows: Vec::new(),
             looking: true,
             partial: false,
@@ -301,6 +303,7 @@ pub fn opened(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         let _ = bench.update(cx, |bench, cx| {
             if let (Some(welcome), Ok(tools)) = (welcome_of(bench), tools) {
                 welcome.git_missing = !tools.git;
+                welcome.wsl_agents = tools.wsl_agents;
             }
             redraw(bench, cx);
         });
@@ -2248,6 +2251,20 @@ fn agents_say(
         _ if usable_agents(bench) > 0 => t!("Choose who does the work.").to_owned(),
         _ => match &keyed {
             Some(state) => state.sentence.clone(),
+            None if !welcome.wsl_agents.is_empty() => {
+                let detected = welcome.wsl_agents.join(", ");
+                match listed_agents(bench).iter().find(|agent| agent.free_models) {
+                    Some(free) => t!(
+                        "Found {agents} in WSL. Install a native Windows agent to continue ({free} is free with no account).",
+                        agents = detected,
+                        free = free.label
+                    ),
+                    None => t!(
+                        "Found {agents} in WSL. Install a native Windows agent to continue.",
+                        agents = detected
+                    ),
+                }
+            }
             None => match listed_agents(bench).iter().find(|agent| agent.free_models) {
                 Some(free) => t!(
                     "Install or sign in to one agent to continue. {agent} is free with no account.",

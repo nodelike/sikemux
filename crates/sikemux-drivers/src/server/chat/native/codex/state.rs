@@ -121,6 +121,7 @@ pub fn failure(error: &Value) -> Failure {
             title: "Codex's model proxy ended the reply without saying why. Its own log has the reason; most often the signed-in ChatGPT account cannot use this model, so try another.".to_owned(),
             details: Some(title.to_owned()),
             resets_at: None,
+            verify_at: None,
         };
     }
     Failure {
@@ -130,6 +131,7 @@ pub fn failure(error: &Value) -> Failure {
         resets_at: (kind == FailureKind::Limit)
             .then(|| resets_at(title))
             .flatten(),
+        verify_at: None,
     }
 }
 

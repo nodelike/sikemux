@@ -142,11 +142,10 @@ impl Saving {
     }
 }
 
-/// Takes the drafts the core keeps into every composer, of chats and rooms on this host or
-/// `elsewhere`, that has not moved on.
+/// Takes the drafts the core keeps into every chat composer on this host or `elsewhere`, that
+/// has not moved on.
 pub fn take(
     chats: &mut super::Chats,
-    rooms: &mut crate::rooms::Rooms,
     drafts: &Drafts,
     elsewhere: bool,
     cx: &mut Context<Workbench>,
@@ -156,9 +155,6 @@ pub fn take(
         .filter(|(_, chat)| is_elsewhere(chat) == elsewhere)
         .filter_map(|(agent, chat)| Some((agent.as_str(), chat.composer.as_mut()?)));
     for (owner, composing) in open {
-        arrived |= take_one(owner, composing, drafts, cx);
-    }
-    for (owner, composing) in rooms.composers_mut_at(elsewhere) {
         arrived |= take_one(owner, composing, drafts, cx);
     }
     arrived
@@ -202,9 +198,7 @@ impl Workbench {
     /// The person began writing, so a new chat's agent starts while they write. A host whose
     /// core predates this answers that it does not know the method, which nobody needs to hear.
     pub fn began_writing(&self, agent: &str) {
-        if crate::calls::reply::About::of(agent).is_some()
-            || sikemux_view::chat::is_room_composer(agent)
-        {
+        if crate::calls::reply::About::of(agent).is_some() {
             return;
         }
         drop(

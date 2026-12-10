@@ -2,7 +2,7 @@
 //! them. The core serves them to agents' tool servers, so a tool server that
 //! outlived an update still offers what the running Sikemux handles.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
@@ -14,11 +14,11 @@ pub const GATEWAY_CALL: &str = "call";
 /// Top hot tools whose compact parameter signatures are inlined in gateway instructions so
 /// models avoid extra `guide` round-trips and schema-mismatch retries.
 pub const HOT_GATEWAY_TOOLS: &[&str] = &[
-    "agent_spawn",
-    "agent_send",
-    "agent_list",
     "git_commit",
-    "page_show",
+    "ask",
+    "decide",
+    "ui_open",
+    "workspace_inspect",
 ];
 
 static PARSED: LazyLock<Result<Value, String>> =
@@ -30,31 +30,68 @@ static SERVED: LazyLock<Result<Value, String>> = LazyLock::new(|| {
         .map(|manifest| json!({ "manifest": manifest, "guide": GUIDE }))
 });
 
+static TOOL_METHODS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    let mut map = HashMap::new();
+    if let Ok(manifest) = PARSED.as_ref() {
+        if let Some(tools) = manifest.get("tools").and_then(Value::as_array) {
+            for tool in tools {
+                if let (Some(name), Some(method)) = (
+                    tool.get("name").and_then(Value::as_str),
+                    tool.get("method").and_then(Value::as_str),
+                ) {
+                    map.insert(name.to_owned(), method.to_owned());
+                }
+            }
+        }
+    }
+    map
+});
+
+static TOOL_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut names = Vec::new();
+    if let Ok(manifest) = PARSED.as_ref() {
+        if let Some(tools) = manifest.get("tools").and_then(Value::as_array) {
+            for tool in tools {
+                if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    names
+});
+
+static BUILT_IN_METHODS: LazyLock<HashSet<String>> =
+    LazyLock::new(|| TOOL_METHODS.values().cloned().collect());
+
 pub fn served() -> Result<Value, String> {
     SERVED.clone()
 }
 
+pub fn tool_method(name: &str) -> Option<&'static str> {
+    TOOL_METHODS.get(name).map(String::as_str)
+}
+
+pub fn is_built_in_method(method: &str) -> bool {
+    BUILT_IN_METHODS.contains(method)
+}
+
+pub fn built_in_tool_names() -> &'static [String] {
+    &TOOL_NAMES
+}
+
 pub fn instructions_for(guide: &str, simulator: bool) -> String {
     let mut instructions = format!(
-        "Sikemux runs the person's project and your desk's browser. Read {guide} before your first process or browser call.\n\
-         - process_start for dev servers, builds and anything watched, not your shell (project-only: never cd or pass paths outside it). To wait >1 min (build, CI, agent), set trigger_add process/ci/agent and end turn; never sleep or poll.\n\
-         - Pages: browser_navigate on your desk (WebKit), never headless Chromium or curl. Check there before claiming a change works; for page bugs, reproduce and read browser_console first. Load browser_navigate, _drive, _state, _find, _click, _type, _wait, _screenshot together.\n\
-         - Desk tabs are signed in as the person: read before asking. Leave tabs they type or pay in; use newTab: true.\n\
-         - Visuals: .md or HTML artifact → page_preview → page_show (pages topic of {guide}), never its path or browser_navigate. If the person didn't start the turn, the desk stays shut: link the page in an ask.\n\
-         - Plugin tools (jira, slack, signoz, aws, rundeck…) use the person's sign-in: never use another MCP, CLI or API. To sign them in, call sign_in, never ask in prose. Check CloudWatch with aws logs if SigNoz has nothing.\n\
-         - Skills: only through the skills tool.\n\
-         - Other agents (prefix with @, e.g. @Otter): agent_list, agent_sessions, agent_send, agent_spawn, agent_read, never CLI SendMessage; load together; read {guide}'s agents topic first. Uncommitted lines you didn't write: message the owner with agent_send instead of editing. Another agent's commit/build/test in your way: message or resume its owner.\n\
-         - A local page differs from the code: workspace_inspect shows which checkout serves it.\n\
-         - Small/sequential: inline or subagent. Reuse warm workers (agent_send); agent_spawn independent/parallel/long work with done criteria; don't recurse. Long commands are processes.\n\
-         - Request fits >1 place in code: ask which first.\n\
-         - who_wrote before git log/gh/CI API: who broke or wrote something.\n\
-         - Tool refuses: follow its error or tell the person; never bypass with raw git or cd.\n\
-         - User blockers (never prose): missing creds/secrets/details → vault_request (never Settings → Vault or pasting secrets); access, manual step, login/CAPTCHA or choice → ask (lead, else person; end turn after). Chat answers leave a call open: withdraw with ask edit + withdraw: true.\n\
-         - Commit only with git_commit, never git commit or hand staging."
+        "Sikemux runs the project and desk browser. Read {guide} before your first process or browser call; habits live in editable `sikemux-workflows`.\n\
+         - Processes & waits: use `process_start` for dev servers, builds, and watchers (project-only: never cd or pass outside paths). For waits >1 min, set `trigger_add` and end turn; never sleep or poll.\n\
+         - Browser, auth & visuals: use `browser_navigate`/`browser_drive` on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault_list`/`vault_fill` (passwords + TOTP) first; open CLI auth URLs in `browser_navigate` (`desktop_drive` only for external-only sessions). Embed standalone images/screenshots inline via `![caption](/abs/path.png)` (never raw paths or `page_show`), plus `mermaid`/`dbml`/`<details>` in chat; use `page_preview` -> `page_show` only for rich `.md`/HTML reports, comparisons, or interactive mockups.\n\
+         - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never prose, never substitute another MCP/CLI/API). Manage skills only via `skills`.\n\
+         - Agents & Git boundary: reach Sikemux agents via `agent_*` (`@` prefix), never CLI SendMessage. Commit only via `git_commit`, never raw `git commit` or hand staging. On refusal, follow its error or report to the person; never bypass with raw git or cd.\n\
+         - Human & secret gates (never prose): missing secrets/details -> `vault_request` (after `vault_list`; never Settings -> Vault or pasted secrets); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or human choice -> `ask` (<=80 words, detail in page; lead, else person; end turn). Pass `tabId` on `ask` for live browser takeover; for disruptive local actions (quitting apps, commands), offer a choice to run it yourself."
     );
     if simulator {
         instructions.push_str(
-            "\n- Mobile apps: sim attach a device, live on your desk, never Simulator.app. Read it with sim state; act with sim tap, sim type and sim swipe. Install with sim install and sim launch, never expo run, react-native run-* or flutter run.",
+            "\n- Mobile simulator: `sim attach` attaches iOS/Android live on your desk (never Simulator.app, `simctl`, or `adb install`). Read with `sim state`, act with `sim tap`/`type`/`swipe`, and install with `sim install`/`launch` (never `expo run`, `react-native run-*`, or `flutter run`).",
         );
     }
     instructions
@@ -368,4 +405,43 @@ pub fn gateway_tool_list(
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instructions_enforce_auth_ladder_and_human_only_gates() {
+        let text = instructions_for("guide", false);
+        assert!(text.contains("vault_list"), "{text}");
+        assert!(text.contains("vault_fill"), "{text}");
+        assert!(text.contains("TOTP"), "{text}");
+        assert!(
+            text.contains("CLI auth URLs in `browser_navigate`"),
+            "{text}"
+        );
+        assert!(text.contains("desktop_drive"), "{text}");
+        assert!(!text.contains("login/CAPTCHA"), "{text}");
+        assert!(text.contains("CAPTCHA (never bypass)"), "{text}");
+        assert!(text.contains("passkey/Touch ID"), "{text}");
+        assert!(text.contains("non-Vault 2FA"), "{text}");
+        assert!(text.contains("payment"), "{text}");
+        assert!(text.contains("unexpected OAuth scope"), "{text}");
+        assert!(text.contains("Pass `tabId` on `ask`"), "{text}");
+        assert!(text.contains("offer a choice to run it yourself"), "{text}");
+        assert!(text.contains("![caption](/abs/path.png)"), "{text}");
+        assert!(text.contains("never raw paths or `page_show`"), "{text}");
+        assert!(!text.contains('—'), "no em dashes in instructions: {text}");
+        assert!(
+            text.split_whitespace().count() <= 265,
+            "static instructions grew past lean budget: {} words",
+            text.split_whitespace().count()
+        );
+
+        let with_sim = instructions_for("guide", true);
+        assert!(!with_sim.contains('—'), "{with_sim}");
+        assert!(with_sim.contains("simctl"), "{with_sim}");
+        assert!(with_sim.contains("adb install"), "{with_sim}");
+    }
 }

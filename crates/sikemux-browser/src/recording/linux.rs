@@ -1,9 +1,9 @@
 //! A tab's recording on Linux: WebKitGTK's snapshots, encoded by GStreamer as H.264 MP4
 //! when the system has an H.264 encoder, otherwise as VP8 WebM.
 
-use std::path::Path;
-use std::sync::{mpsc, OnceLock};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -12,7 +12,7 @@ use gtk::prelude::WidgetExt;
 use gtk::{cairo, gdk, gdk_pixbuf, glib};
 use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebView, WebViewExt};
 
-use super::{Frame, Summary};
+use super::{FrameQueue, NextFrame, Summary, CANCELLED_ERROR, WRITER_FINISH_TIMEOUT};
 
 /// GStreamer's H.264 encoders, the first one installed is used; without any, VP8.
 const H264_ENCODERS: [&str; 2] = ["x264enc", "openh264enc"];
@@ -60,13 +60,21 @@ pub(super) fn size(webview: &WebView) -> (f64, f64) {
 pub(super) fn capture(
     webview: &WebView,
     _width: f64,
+    queue: Arc<FrameQueue<Picture>>,
     done: Box<dyn FnOnce(Option<Picture>) + Send>,
 ) {
+    if queue.is_stopped() {
+        done(None);
+        return;
+    }
     webview.snapshot(
         SnapshotRegion::Visible,
         SnapshotOptions::NONE,
         None::<&gtk::gio::Cancellable>,
         move |surface| {
+            if queue.is_stopped() {
+                return;
+            }
             let picture = surface
                 .ok()
                 .and_then(|surface| cairo::ImageSurface::try_from(surface).ok())
@@ -88,6 +96,7 @@ pub(super) fn capture(
 pub(super) struct Writer {
     pipeline: gst::Pipeline,
     source: AppSrc,
+    path: PathBuf,
     width: i32,
     height: i32,
 }
@@ -131,32 +140,50 @@ impl Writer {
         Ok(Self {
             pipeline,
             source,
+            path: path.to_owned(),
             width,
             height,
         })
     }
 
-    pub(super) fn write(self, incoming: mpsc::Receiver<Frame>) -> Result<Summary, String> {
+    pub(super) fn write(self, queue: Arc<FrameQueue<Picture>>) -> Result<Summary, String> {
         let mut frames = 0;
         let mut last: Option<Duration> = None;
-        for frame in incoming {
-            let at_ms = frame.at.as_millis();
-            if last.is_some_and(|last| at_ms <= last.as_millis()) {
-                continue;
-            }
-            let Some(pixels) = self.fit(&frame.image) else {
-                continue;
-            };
-            let mut buffer = gst::Buffer::from_mut_slice(pixels);
-            if let Some(buffer) = buffer.get_mut() {
-                buffer.set_pts(gst::ClockTime::from_mseconds(at_ms as u64));
-            }
-            if self.source.push_buffer(buffer).is_ok() {
-                frames += 1;
-                last = Some(frame.at);
+        loop {
+            match queue.next_frame() {
+                NextFrame::Frame(frame) => {
+                    let at_ms = frame.at.as_millis();
+                    if last.is_some_and(|last| at_ms <= last.as_millis()) {
+                        continue;
+                    }
+                    let Some(pixels) = self.fit(&frame.image) else {
+                        continue;
+                    };
+                    if queue.is_cancelled() {
+                        self.cancel();
+                        return Err(CANCELLED_ERROR.into());
+                    }
+                    let mut buffer = gst::Buffer::from_mut_slice(pixels);
+                    if let Some(buffer) = buffer.get_mut() {
+                        buffer.set_pts(gst::ClockTime::from_mseconds(at_ms as u64));
+                    }
+                    if self.source.push_buffer(buffer).is_ok() {
+                        frames += 1;
+                        last = Some(frame.at);
+                    }
+                }
+                NextFrame::Finish => return self.finish(frames, last.unwrap_or_default(), &queue),
+                NextFrame::Cancel => {
+                    self.cancel();
+                    return Err(CANCELLED_ERROR.into());
+                }
             }
         }
-        self.finish(frames, last.unwrap_or_default())
+    }
+
+    fn cancel(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+        let _ = std::fs::remove_file(&self.path);
     }
 
     /// The picture scaled to fit the frame, its top centred on white, as RGBA rows.
@@ -211,21 +238,56 @@ impl Writer {
         )
     }
 
-    fn finish(self, frames: u64, length: Duration) -> Result<Summary, String> {
+    fn finish(
+        self,
+        frames: u64,
+        length: Duration,
+        queue: &FrameQueue<Picture>,
+    ) -> Result<Summary, String> {
+        if queue.is_cancelled() {
+            self.cancel();
+            return Err(CANCELLED_ERROR.into());
+        }
         let _ = self.source.end_of_stream();
         let bus = self.pipeline.bus().ok_or("the video writer has no bus")?;
-        let ended = bus.timed_pop_filtered(
-            gst::ClockTime::from_seconds(30),
-            &[gst::MessageType::Eos, gst::MessageType::Error],
-        );
+        let deadline = Instant::now() + WRITER_FINISH_TIMEOUT;
+        let mut ended = None;
+        while Instant::now() < deadline {
+            if queue.is_cancelled() {
+                self.cancel();
+                return Err(CANCELLED_ERROR.into());
+            }
+            let slice = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100));
+            let timeout = gst::ClockTime::from_mseconds(slice.as_millis().max(1) as u64);
+            if let Some(message) =
+                bus.timed_pop_filtered(timeout, &[gst::MessageType::Eos, gst::MessageType::Error])
+            {
+                ended = Some(message);
+                break;
+            }
+        }
         let _ = self.pipeline.set_state(gst::State::Null);
         match ended.as_ref().map(|message| message.view()) {
             Some(gst::MessageView::Eos(_)) => Ok(Summary {
                 frames,
                 seconds: length.as_secs_f64(),
             }),
-            Some(gst::MessageView::Error(error)) => Err(error.error().to_string()),
-            _ => Err("the video could not be finished".into()),
+            Some(gst::MessageView::Error(error)) => {
+                let _ = std::fs::remove_file(&self.path);
+                Err(error.error().to_string())
+            }
+            _ => {
+                let _ = std::fs::remove_file(&self.path);
+                Err("the video could not be finished".into())
+            }
         }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }

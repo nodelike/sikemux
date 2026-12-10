@@ -11,26 +11,27 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `browser_navigate` | Go to a URL, back, forward or reload. |
-| `browser_state` | Read tab elements, text, tabs, downloads. |
-| `browser_find` | Find elements by visible text or accessible name. |
-| `browser_click` | Click by number, text, selector or point. |
-| `browser_type` | Type into a field or pick a \<select> option. |
-| `browser_press` | Press a key or chord, such as Meta+a. |
-| `browser_drive` | Drive tabs with async JS (parallel). |
-| `browser_drag` | Drag from one element or point to another. |
-| `browser_upload` | Give files to a file input. |
-| `browser_dialog` | Answer a dialog or HTTP auth. |
-| `browser_viewport` | Set this tab's viewport. |
-| `browser_scroll` | Scroll to an element, deltaY or end. |
-| `browser_evaluate` | Eval one tab's DOM; browser_drive for flows. |
-| `browser_network` | Page requests with status and body. |
-| `browser_console` | Page console messages and errors. |
-| `browser_screenshot` | Capture the tab or the whole page. |
-| `browser_annotate` | Box an element or caption the page. |
-| `browser_record` | Record this tab to MP4, or stop. |
-| `browser_wait` | Wait for text, a selector, a URL or quiet network. |
-| `browser_close_tab` | Close one of your tabs. |
+| `browser navigate` | Go to a URL, back, forward or reload. |
+| `browser state` | Read tab elements, text, tabs, downloads. |
+| `browser find` | Find elements by text or name. |
+| `browser click` | Click element, text, or point. |
+| `browser type` | Type into a field or pick an option. |
+| `browser press` | Press a key or chord. |
+| `browser drive` | Drive tabs with async JS (parallel). |
+| `browser drag` | Drag between elements or points. |
+| `browser upload` | Give files to a file input. |
+| `browser dialog` | Answer a dialog or HTTP auth. |
+| `browser viewport` | Set this tab's viewport. |
+| `browser scroll` | Scroll to an element, deltaY or end. |
+| `browser evaluate` | Eval DOM (browser_drive for flows). |
+| `browser network` | Page requests with status and body. |
+| `browser console` | Page console messages and errors. |
+| `browser screenshot` | Capture the tab or the whole page. |
+| `browser annotate` | Box an element or caption the page. |
+| `browser record` | Record this tab to MP4, or stop. |
+| `browser wait` | Wait for DOM, URL, or network. |
+| `browser close_tab` | Close one of your tabs. |
+| `browser handoff` | Hand off or claim a live tab. |
 
 ## sim
 
@@ -44,11 +45,11 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `sim type` | Type text into the focused field on the attached simulator. |
 | `sim button` | Press a hardware button on the attached simulator. |
 | `sim rotate` | Turn the attached simulator to an orientation and read its screen. |
-| `sim screenshot` | Capture the attached simulator's screen at its size in points, optionally saving to path. |
+| `sim screenshot` | Capture the attached simulator's screen at 1x points (or native pixels with fullResolution), optionally saving to path. |
 | `sim launch` | Launch an installed app by bundle id, relaunching it if it runs, and read the screen. |
 | `sim terminate` | Quit an app on the attached simulator by bundle id. |
-| `sim install` | Install a built .app from inside the project on the attached simulator. |
-| `sim uninstall` | Uninstall an app on the attached simulator by bundle id. |
+| `sim install` | Install a built iOS .app or Android .apk from inside the project on the attached device. |
+| `sim uninstall` | Uninstall an app on the attached device by bundle id or package name. |
 | `sim open_url` | Open a URL or deep link on the attached simulator. |
 | `sim touch_path` | Drag one finger through points over a duration, as a long-press drag or drawing. |
 | `sim touch2_path` | Move two fingers through points together, to pinch, spread or turn. |
@@ -59,89 +60,89 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `workspace_inspect` | The open project: processes, runs and ports. |
+| `workspace_inspect` | Processes, runs, ports, checkout map, and failing testResults. |
 
 ## setup
 
 | Tool | What it does |
 |---|---|
-| `setup_check` | Prove sikemux.json setup on two fresh checkouts. |
+| `setup_check` | Verify sikemux.json on fresh checkouts. |
 
 ## process
 
 | Tool | What it does |
 |---|---|
-| `process_start` | Start a sikemux.json process or a command. |
-| `process_restart` | Restart a process's latest run. |
-| `process_read` | Read process output by cursor, tail or search. |
-| `process_stop` | Stop a run and everything it started. |
+| `process start` | Start a sikemux.json process or a command. |
+| `process restart` | Restart a process's latest run. |
+| `process read` | Read output by cursor, tail, or search. |
+| `process stop` | Stop a run and everything it started. |
 
 ## hold
 
 | Tool | What it does |
 |---|---|
-| `hold` | Hold a resource from sikemux.json for your turn. |
+| `hold` | Hold a sikemux.json resource. |
 
 ## ui
 
 | Tool | What it does |
 |---|---|
-| `ui_open` | Open a file, diff, terminal, preview or mod. |
+| `ui_open` | Open a file (:line), diff, terminal, preview, or mod on the desk. |
 
 ## mod
 
 | Tool | What it does |
 |---|---|
-| `mod_read` | Read a mod's collections, or their documents. |
-| `mod_write` | Write a mod's data, all or none. |
+| `mod read` | Read mod collections or documents. |
+| `mod write` | Write a mod's data, all or none. |
 
 ## page
 
 | Tool | What it does |
 |---|---|
-| `page_preview` | Check a page before you show it. |
-| `page_show` | Open a page in a desk tab. |
-| `page_list` | Find pages shown before, by title words. |
-| `page_share` | Share or unshare a page. |
+| `page preview` | Check a .md/HTML artifact off-screen (desktop + 390px mobile). |
+| `page show` | Open a rich .md/HTML artifact tab (not single images/diagrams). |
+| `page list` | Search previously shown artifacts. |
+| `page share` | Share or unshare a sealed /p/\<id>#\<key> artifact link. |
 
 ## events
 
 | Tool | What it does |
 |---|---|
-| `events_wait` | Wait for process or UI events, a file or a pid. |
+| `events_wait` | Wait for process, UI, file, pid. |
 
 ## agent
 
 | Tool | What it does |
 |---|---|
-| `agent_list` | List agents and hosts. |
-| `agent_send` | Message a Sikemux agent. |
-| `agent_spawn` | Start a Sikemux agent. |
-| `agent_sessions` | Search past agent sessions. |
-| `agent_read` | Read what an agent said. |
-| `agent_wait` | Wait until agents stop. |
-| `agent_close` | Close agents. |
-| `agent_stop` | Stop your agents' turns now. |
-| `agent_account` | Move agents' chats to another account. |
-| `agent_hire` | @Chief only: hire for a standing role. |
+| `agent list` | List agents, hosts, and teammates. |
+| `agent send` | Message a Sikemux agent. |
+| `agent spawn` | Start a Sikemux agent. |
+| `agent sessions` | Search past agent sessions. |
+| `agent read` | Read an agent or ask a teammate read-only. |
+| `agent wait` | Wait until agents stop. |
+| `agent close` | Close agents. |
+| `agent stop` | Stop your agents' turns now. |
+| `agent account` | Move agents' chats to another account. |
+| `agent hire` | @Chief only: hire for a standing role. |
 
 ## who
 
 | Tool | What it does |
 |---|---|
-| `who_wrote` | Who broke CI, a test or a commit; how to reach them. |
+| `who_wrote` | Who wrote or broke CI, a test, commit, or line (before git log/gh). |
 
 ## why
 
 | Tool | What it does |
 |---|---|
-| `why` | Why something here is as it is. |
+| `why` | Why code, a commit, or rule exists from decisions/chat (before asking). |
 
 ## sign
 
 | Tool | What it does |
 |---|---|
-| `sign_in` | Show sign-in card for connectors or harnesses. |
+| `sign_in` | Sign-in card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses. |
 
 ## ask
 
@@ -153,10 +154,10 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `task_add` | Add a task. |
-| `task_list` | List tasks. |
-| `task_claim` | Claim a task. |
-| `task_update` | Change a task. |
+| `task add` | Add a task. |
+| `task list` | List tasks. |
+| `task claim` | Claim a task. |
+| `task update` | Change a task. |
 
 ## decide
 
@@ -168,17 +169,17 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `memory_add` | Keep a rule or knowledge. |
-| `memory_update` | Mend what is kept. |
-| `memory_list` | List what is kept. |
+| `memory add` | Keep a rule or knowledge. |
+| `memory update` | Mend what is kept. |
+| `memory list` | List what is kept. |
 
 ## trigger
 
 | Tool | What it does |
 |---|---|
-| `trigger_add` | Prompt this chat later. |
-| `trigger_list` | List your triggers. |
-| `trigger_remove` | Stop a trigger. |
+| `trigger add` | Prompt this chat later. |
+| `trigger list` | List your triggers. |
+| `trigger remove` | Stop a trigger. |
 
 ## git
 
@@ -192,35 +193,41 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 |---|---|
 | `skills` | Manage the skills every agent gets. |
 
-## room
+## space
 
 | Tool | What it does |
 |---|---|
-| `room` | Project rooms. |
+| `space` | Shared Space KV, blobs, and fencing leases across agents/projects/orgs. |
 
 ## app
 
 | Tool | What it does |
 |---|---|
-| `app_console` | Read Sikemux's console and errors. |
+| `app_console` | Read Sikemux's console/errors (previous: true for crash logs). |
 
 ## theme
 
 | Tool | What it does |
 |---|---|
-| `theme_read` | Sikemux's themes. |
-| `theme_set` | Restyle Sikemux when the person asks. |
+| `theme read` | Sikemux's themes. |
+| `theme set` | Restyle Sikemux when the person asks. |
 
 ## vault
 
 | Tool | What it does |
 |---|---|
-| `vault_list` | List Vault entries. |
-| `vault_request` | Request Vault card (no prose). |
-| `vault_fill` | Blind-fill Vault ref. |
+| `vault list` | List Vault refs (details, secrets, payments, docs; no raw values). |
+| `vault request` | Request Vault card (supports prefilled value/filePath; no prose). |
+| `vault fill` | Blind-fill Vault text/TOTP, HTTP auth, or doc upload (vault:\<id>). |
 
 ## desktop
 
 | Tool | What it does |
 |---|---|
-| `desktop_drive` | Drive desktop apps (JS). |
+| `desktop_drive` | Drive native desktop apps (QuickJS AX tree, som screenshots, Vault fill). |
+
+## sikemux
+
+| Tool | What it does |
+|---|---|
+| `sikemux_drive` | Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all. |

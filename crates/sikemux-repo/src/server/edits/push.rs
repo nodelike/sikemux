@@ -1149,16 +1149,12 @@ pub(super) fn is_main_checkout(dir: &Path) -> bool {
 
 const RELEASE_LINE: &str = "release/";
 
-/// The `release/*` branch `dir` stands on, or follows from a branch of its own.
+/// The `release/*` branch `dir`'s `HEAD` stands on.
 fn release_line(dir: &Path) -> Option<String> {
-    let named = |args: &[&str]| git(dir, args).map(line).ok();
-    let branch = named(&["symbolic-ref", "--short", "-q", "HEAD"])?;
-    let upstream = named(&["rev-parse", "--abbrev-ref", "-q", "@{upstream}"]);
-    let followed = upstream.and_then(|upstream| Some(upstream.split_once('/')?.1.to_owned()));
-    [Some(branch), followed]
-        .into_iter()
-        .flatten()
-        .find(|branch| branch.starts_with(RELEASE_LINE))
+    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .map(line)
+        .ok()?;
+    branch.starts_with(RELEASE_LINE).then_some(branch)
 }
 
 const MERGES_STAY_OFF: &str = "The unpushed commits include a merge, which git_commit pushes only as it is onto a feature branch nobody else moved; rebase them onto the remote's branch in this checkout so they form one line, then push again";
@@ -1534,5 +1530,13 @@ mod tests {
         assert_eq!(why, MERGES_STAY_OFF);
         assert!(protected(&work, "origin", "main"));
         assert!(default_branch(&work, "origin", "main"));
+
+        // A feature branch tracking origin/release/0.6 must NOT be treated as a release line.
+        git_in(
+            &work,
+            &["checkout", "-q", "-b", "feat/hotfix", "origin/release/0.6"],
+        );
+        assert_eq!(release_line(&work), None);
+        assert!(!protected(&work, "origin", "feat/hotfix"));
     }
 }

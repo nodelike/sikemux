@@ -1,11 +1,9 @@
 //! A project's one list of tasks: the calls waiting on the person and the work on its board, in
 //! the sections the core sorts them into.
 
-use serde::{Deserialize, Serialize};
-
-use crate::calls::CallKind;
 use crate::teammates::Teammate;
 use crate::workspace::PullChecks;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +57,8 @@ pub struct TeammateAsks {
     /// The people the person stopped one by one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stopped: Vec<Teammate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teammates: Vec<crate::teammates::TeammateTrust>,
     /// Newest first.
     pub asks: Vec<TeammateAsk>,
 }
@@ -78,6 +78,8 @@ pub enum AskingOff {
 pub struct TeammateAsk {
     pub at: u64,
     pub by: Teammate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
     /// Their agent's name.
     pub agent: String,
     /// The program their agent runs on, which picks its mark.
@@ -94,6 +96,10 @@ pub struct TeammateAsk {
     /// task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_work_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -101,12 +107,14 @@ pub struct TeammateAsk {
 pub enum TaskSection {
     /// The calls open for the person.
     ForYou,
-    /// Done, and not yet opened by the person.
+    /// Done, and unverified or failed, so it needs attention.
     Finished,
     Moving,
     /// Nobody is on it.
     Queued,
     Dropped,
+    /// Done, landed green with passing verification proof.
+    Verified,
     /// Done, and the person opened it.
     Opened,
 }
@@ -136,6 +144,8 @@ pub struct TaskRow {
     /// The person asked for it, so it opens what they asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::proof::ProofBadge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,7 +188,6 @@ pub enum TaskFact {
         at: u64,
     },
     Call {
-        call: CallKind,
         choices: u32,
         /// It comes with a page, and this many pictures among its choices.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

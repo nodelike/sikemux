@@ -16,6 +16,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.AgentFace
@@ -135,6 +136,8 @@ fun CallMarkdownText(
     onOpenUrl: (String) -> Unit = {},
     onOpenAgent: (String) -> Unit = {},
     modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
 ) {
     val palette = SikemuxTheme.palette
     val pillSizer = currentInlinePillSizer()
@@ -147,6 +150,8 @@ fun CallMarkdownText(
         inlineContent = built.second,
         style = style,
         color = color,
+        maxLines = maxLines,
+        overflow = overflow,
         modifier = modifier,
     )
 }

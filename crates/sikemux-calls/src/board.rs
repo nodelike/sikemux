@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub use sikemux_plugin_api::codehost::PullState;
 use sikemux_view::chat::TriggerWhen;
 use sikemux_view::inbox::InboxRecording;
+use sikemux_view::playbook::RoleRoute;
 use sikemux_view::slice::Collect;
 use sikemux_view::slice::Decision;
 use sikemux_view::slice::Gate;
@@ -311,6 +312,17 @@ pub struct TeammateAskingParams {
     pub stop: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetTeammateAskTrustParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    pub member: String,
+    pub allow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// What the person changes of a card; what it leaves out stays as it is.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -434,6 +446,9 @@ pub struct BoardSettings {
     /// The org whose members read the board, by its id; none while only its owner does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_with: Option<String>,
+    /// Project overrides for semantic worker role routing (`agent_spawn` `role`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_routes: Vec<RoleRoute>,
 }
 
 impl Default for BoardSettings {
@@ -450,6 +465,7 @@ impl Default for BoardSettings {
             spend_ceiling: None,
             hosts: Vec::new(),
             shared_with: None,
+            role_routes: Vec::new(),
         }
     }
 }
@@ -460,6 +476,33 @@ impl Default for BoardSettings {
 pub struct ShareProjectParams {
     pub project: String,
     pub org: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<String>>,
+}
+
+/// Pauses or resumes sharing on an already-shared project without losing its org or child repos.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSharePausedParams {
+    pub project: String,
+    pub paused: bool,
+}
+
+/// Persistently dismisses a local share suggestion for one repository in one org.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissShareSuggestionParams {
+    pub org: String,
+    pub project_key: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestOrgRepoApprovalParams {
+    pub org: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// What the person changes of how a project's board runs on its own; what it leaves out
@@ -512,6 +555,8 @@ pub struct BoardSettingsParams {
     pub spend_ceiling: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_routes: Option<Vec<RoleRoute>>,
 }
 
 #[derive(Serialize, Deserialize)]

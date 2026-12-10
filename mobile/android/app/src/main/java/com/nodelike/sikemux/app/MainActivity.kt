@@ -12,6 +12,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import com.nodelike.sikemux.core.LocalOrgLogos
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.haptics.LocalHaptics
@@ -41,7 +42,10 @@ class MainActivity : FragmentActivity() {
         observeWindowSecurity()
 
         setContent {
-            CompositionLocalProvider(LocalHaptics provides Haptics.current()) {
+            CompositionLocalProvider(
+                LocalHaptics provides Haptics.current(),
+                LocalOrgLogos provides container.orgLogos,
+            ) {
                 SikemuxTheme {
                     RootScreen(
                         container = container,
@@ -67,6 +71,7 @@ class MainActivity : FragmentActivity() {
             container.lockStore.onAppForeground()
             container.accountStore.foreground()
             container.updateController.onForegroundResume()
+            container.syncNotifications()
         }
         container.hub.onAppForeground()
     }

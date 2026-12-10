@@ -57,6 +57,11 @@
         "stashId": {
           "description": "The stash item the event is about. On stash events but stash.seen, which is about the whole stash.",
           "$ref": "stash.json#/$defs/StashItemId"
+        },
+        "foldId": {
+          "description": "The fold that finished, on orgs.changed.",
+          "type": "string",
+          "pattern": "^[0-9a-f-]{36}$"
         }
       },
       "required": ["id", "type", "at"],
@@ -274,6 +279,18 @@
       "required": ["type", "ref", "result"],
       "additionalProperties": false
     },
+    "LivePresence": {
+      "description": "Hosts only: an org teammate's live host presence changed.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "presence" },
+        "org": { "$ref": "orgs.json#/$defs/OrgId" },
+        "member": { "$ref": "orgs.json#/$defs/OrgMemberId" },
+        "online": { "type": "boolean" }
+      },
+      "required": ["type", "org", "member", "online"],
+      "additionalProperties": false
+    },
     "LiveCloseCode": {
       "description": "Why the server closed a live connection, as the WebSocket close code.",
       "type": "integer",
@@ -336,7 +353,8 @@
         { "$ref": "#/$defs/LiveRevoked" },
         { "$ref": "#/$defs/LivePing" },
         { "$ref": "#/$defs/LiveBye" },
-        { "$ref": "#/$defs/LivePushed" }
+        { "$ref": "#/$defs/LivePushed" },
+        { "$ref": "#/$defs/LivePresence" }
       ],
       "discriminator": { "propertyName": "type" }
     },

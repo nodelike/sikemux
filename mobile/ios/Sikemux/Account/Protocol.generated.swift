@@ -35,6 +35,8 @@ struct AccountEvent: Codable, Hashable, Sendable {
     var reason: RevokeReason?
     /// The stash item the event is about. On stash events but stash.seen, which is about the whole stash.
     var stashId: StashItemId?
+    /// The fold that finished, on orgs.changed.
+    var foldId: String?
 }
 
 enum AccountEventType: String, Codable, Hashable, Sendable {
@@ -245,6 +247,8 @@ struct FoldPreview: Codable, Hashable, Sendable {
     var doneTitle: String
     /// What the confirmation screen says once the fold is done.
     var doneWords: String
+    /// True when the fold was started from the Sikemux app rather than the web app.
+    var fromApp: Bool?
 }
 
 struct FoldSecret: Codable, Hashable, Sendable {
@@ -376,6 +380,14 @@ struct LivePong: Codable, Hashable, Sendable {
     var type = "pong"
 }
 
+/// Hosts only: an org teammate's live host presence changed.
+struct LivePresence: Codable, Hashable, Sendable {
+    var type = "presence"
+    var org: OrgId
+    var member: OrgMemberId
+    var online: Bool
+}
+
 /// The answer to a host's push, carrying the push's ref.
 struct LivePushed: Codable, Hashable, Sendable {
     var type = "pushed"
@@ -429,6 +441,7 @@ enum LiveServerMessage: Codable, Hashable, Sendable {
     case ping(LivePing)
     case bye(LiveBye)
     case pushed(LivePushed)
+    case presence(LivePresence)
     /// A message added after this build, which it cannot act on.
     case unknown
 
@@ -446,6 +459,7 @@ enum LiveServerMessage: Codable, Hashable, Sendable {
         case "ping": self = .ping(try LivePing(from: decoder))
         case "bye": self = .bye(try LiveBye(from: decoder))
         case "pushed": self = .pushed(try LivePushed(from: decoder))
+        case "presence": self = .presence(try LivePresence(from: decoder))
         default: self = .unknown
         }
     }
@@ -460,6 +474,7 @@ enum LiveServerMessage: Codable, Hashable, Sendable {
         case .ping(let message): try message.encode(to: encoder)
         case .bye(let message): try message.encode(to: encoder)
         case .pushed(let message): try message.encode(to: encoder)
+        case .presence(let message): try message.encode(to: encoder)
         case .unknown: break
         }
     }
@@ -469,6 +484,7 @@ enum LiveServerMessage: Codable, Hashable, Sendable {
 struct MinimumVersions: Codable, Hashable, Sendable {
     var macos: ChannelVersions
     var linux: ChannelVersions
+    var windows: ChannelVersions
     var ios: ChannelVersions
     var android: ChannelVersions
 }
@@ -480,6 +496,12 @@ struct WireNetwork: Codable, Hashable, Sendable {
     var minimumVersions: MinimumVersions
     var flags: Flags?
 }
+
+/// An org's id, a UUID in lowercase.
+typealias OrgId = String
+
+/// A membership's id, a UUID in lowercase: one person's place in one org.
+typealias OrgMemberId = String
 
 /// The host waiting behind a user code, for the person to check before approving it.
 struct PendingHost: Codable, Hashable, Sendable {
@@ -514,6 +536,7 @@ enum PlanId: String, Codable, Hashable, Sendable {
 enum Platform: String, Codable, Hashable, Sendable {
     case macos = "macos"
     case linux = "linux"
+    case windows = "windows"
     case ios = "ios"
     case android = "android"
     case web = "web"

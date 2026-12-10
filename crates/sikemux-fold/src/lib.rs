@@ -80,10 +80,13 @@ pub fn plan_in(kind: ChatEventKind, payload: &Value) -> Option<Vec<PlanEntry>> {
         return None;
     }
     let update = payload.get("update")?;
-    if update.get("sessionUpdate")?.as_str()? != "plan" {
-        return None;
+    match UpdateKind::of(update)? {
+        UpdateKind::Plan => plan_entries(update),
+        UpdateKind::ToolCall | UpdateKind::ToolCallUpdate if update::is_steps_tool(update) => {
+            plan_entries(&update::steps_plan(update)?)
+        }
+        _ => None,
     }
-    plan_entries(update)
 }
 
 /// The change a call made and what it printed, from everything said of it.
@@ -307,19 +310,22 @@ impl Row {
         self.set("parts");
     }
 
-    /// Antigravity says "-" between tool calls, and any agent whose answer goes to
-    /// its lead ends a quiet turn on one; markdown would draw it as an empty bullet.
-    fn drop_said_nothing(&mut self) {
-        let Some(ChatPart::Text { text, .. }) = self.msg.parts.last() else {
-            return;
+    fn drop_said_nothing(&mut self) -> bool {
+        let Some(at) = trailing_open_part(&self.msg.parts) else {
+            return false;
         };
-        if !matches!(text.trim(), "" | "-") {
-            return;
+        let Some(ChatPart::Text { text, .. }) = self.msg.parts.get(at) else {
+            return false;
+        };
+        if !says_nothing(text) {
+            return false;
         }
-        self.msg.parts.pop();
-        self.sides.pop();
+        self.msg.parts.remove(at);
+        self.sides.remove(at);
         self.parts.clear();
+        self.left += 1;
         self.fresh = true;
+        true
     }
 }
 
@@ -396,6 +402,67 @@ impl Transcript {
         self.touch(at);
         at
     }
+
+    fn split_mixed_letters(&mut self, position: usize) -> bool {
+        let Some(row) = self.rows.get_mut(position) else {
+            return false;
+        };
+        if !has_mixed_letters(&row.msg.letters) {
+            return false;
+        }
+        let mut runs = split_letter_runs(std::mem::take(&mut row.msg.letters)).into_iter();
+        let Some(first) = runs.next() else {
+            return false;
+        };
+        let row_index = row.index;
+        let sent_at = row.msg.sent_at;
+        let ask = row.msg.ask;
+        let attachments = std::mem::take(&mut row.msg.attachments);
+        row.local = true;
+        row.raw.clear();
+        row.sides.clear();
+        row.msg.parts.clear();
+        row.msg.spans.clear();
+        row.msg.context.clear();
+        if first
+            .first()
+            .is_some_and(|letter| letter.kind == LetterKind::Answer)
+        {
+            row.msg.attachments = attachments.clone();
+        }
+        row.msg.letters = first;
+        row.fresh = true;
+        let first_id = row.msg.id.clone();
+        self.by_message.retain(|_, id| id != &first_id);
+        self.touch(position);
+
+        for (offset, run) in runs.enumerate() {
+            let insert_at = position + 1 + offset;
+            let id = if insert_at == self.rows.len() {
+                self.next_id(row_index)
+            } else {
+                format!("{first_id}.{}", offset + 1)
+            };
+            let mut next = Row::new(id, ChatRole::User, row_index);
+            next.local = true;
+            next.msg.sent_at = sent_at;
+            next.msg.ask = ask;
+            if run
+                .first()
+                .is_some_and(|letter| letter.kind == LetterKind::Answer)
+            {
+                next.msg.attachments = attachments.clone();
+            }
+            next.msg.letters = run;
+            if insert_at == self.rows.len() {
+                self.push(next);
+            } else {
+                self.rows.insert(insert_at, next);
+                self.touch(insert_at);
+            }
+        }
+        true
+    }
 }
 
 /// Where a tool call's part is, and while it runs, everything said of it.
@@ -464,6 +531,7 @@ pub struct Fold {
     subs: HashMap<String, Transcript>,
     cards: HashMap<String, CardPlace>,
     tools: HashMap<(Option<String>, String), ToolPlace>,
+    plan_tools: HashSet<(Option<String>, String)>,
     /// The GIF the reply asked for that has not come yet, and what the reply said after it,
     /// which waits for it so the GIF shows where it was asked for.
     gif_waits: Option<GifWait>,
@@ -647,6 +715,7 @@ fn failure_of(payload: &Value) -> Option<ChatFailure> {
         account: text_of(failure.get("account")).map(str::to_owned),
         resumes_at: None,
         carry_on_with: None,
+        verify_at: text_of(failure.get("verifyAt")).map(str::to_owned),
     })
 }
 
@@ -814,6 +883,7 @@ impl Fold {
             subs: HashMap::new(),
             cards: HashMap::new(),
             tools: HashMap::new(),
+            plan_tools: HashSet::new(),
             gif_waits: None,
             late_gifs: HashMap::new(),
             details: Details::default(),
@@ -999,6 +1069,13 @@ impl Fold {
         }
     }
 
+    pub fn set_asked_by(&mut self, asked_by: Vec<sikemux_view::task_list::TeammateAsk>) {
+        if self.head.asked_by != asked_by {
+            self.head.asked_by = asked_by;
+            self.set_head("askedBy");
+        }
+    }
+
     pub fn set_draft(&mut self, draft: Option<ChatDraft>) {
         if self.head.draft != draft {
             self.head.draft = draft;
@@ -1074,6 +1151,7 @@ impl Fold {
                 continue;
             };
             let sent = row.msg.role == ChatRole::User
+                && row.msg.letters.is_empty()
                 && (row.raw.iter())
                     .any(|part| matches!(part, ChatPart::Text { text, .. } if text.contains('/')));
             if !sent {
@@ -1214,6 +1292,7 @@ impl Fold {
             }
             ChatEventKind::Prompt => self.prompted(index, payload, at),
             ChatEventKind::TurnStarted => {
+                self.close_open_assistant(&None, false);
                 let at = payload.get("at").and_then(Value::as_u64);
                 self.turn_tasks = None;
                 self.head.running = true;
@@ -1266,6 +1345,7 @@ impl Fold {
                 if self.head.connection != ChatConnection::Ready {
                     self.head.connection = ChatConnection::Error;
                 }
+                self.close_open_assistant(&None, false);
                 self.place_decided();
                 self.head.running = false;
                 self.head.retrying = None;
@@ -1378,7 +1458,9 @@ impl Fold {
             });
         }
         read_sent(&mut row, &self.head.commands);
+        self.close_open_assistant(&None, true);
         let at = self.main.push(row);
+        self.main.split_mixed_letters(at);
         self.note_main_change(&None, at);
         self.suppress_user_echo = true;
         self.head.running = true;
@@ -1562,8 +1644,7 @@ impl Fold {
             }
             UpdateKind::Notice => self.agent_notice(index, update),
             UpdateKind::Plan => {
-                self.head.plan = plan_entries(update);
-                self.set_head("plan");
+                self.set_plan(plan_entries(update));
                 self.suppress_user_echo = false;
             }
             UpdateKind::AvailableCommandsUpdate => {
@@ -1683,6 +1764,13 @@ impl Fold {
         }
     }
 
+    fn set_plan(&mut self, next: Option<Vec<PlanEntry>>) {
+        if self.head.plan != next {
+            self.head.plan = next;
+            self.set_head("plan");
+        }
+    }
+
     fn count_compaction(&mut self, id: &str, at: u64) {
         if !self.compacted.insert(id.to_owned()) {
             return;
@@ -1702,23 +1790,45 @@ impl Fold {
         if timed {
             return;
         }
-        let Some(last) = self.main.rows.last_mut() else {
+        let Some(last) = self.main.rows.last() else {
             return;
         };
         match last.msg.role {
-            ChatRole::User if last.msg.sent_at.is_some() => return,
+            ChatRole::User if last.msg.sent_at.is_some() => {}
             ChatRole::User => {
-                last.msg.sent_at = Some(at);
-                last.set("sentAt");
+                let index = last.index;
+                let mut first = self.main.rows.len() - 1;
+                while let Some(prev) = first.checked_sub(1) {
+                    let same = self.main.rows.get(prev).is_some_and(|row| {
+                        row.msg.role == ChatRole::User
+                            && row.index == index
+                            && row.msg.sent_at.is_none()
+                    });
+                    if same {
+                        first = prev;
+                    } else {
+                        break;
+                    }
+                }
+                for position in first..self.main.rows.len() {
+                    if let Some(row) = self.main.rows.get_mut(position) {
+                        row.msg.sent_at = Some(at);
+                        row.set("sentAt");
+                    }
+                    self.main.touch(position);
+                }
+                self.note_main_change(&None, first);
             }
             ChatRole::Assistant => {
-                last.msg.ended_at = Some(at);
-                last.set("endedAt");
+                let position = self.main.rows.len() - 1;
+                if let Some(last) = self.main.rows.get_mut(position) {
+                    last.msg.ended_at = Some(at);
+                    last.set("endedAt");
+                }
+                self.main.touch(position);
+                self.note_main_change(&None, position);
             }
         }
-        let position = self.main.rows.len() - 1;
-        self.main.touch(position);
-        self.note_main_change(&None, position);
     }
 
     /// Applies the updates a session streams regardless of whose session it
@@ -1774,6 +1884,18 @@ impl Fold {
                 let Some(raw) = update.as_object() else {
                     return false;
                 };
+                if update::is_steps_tool(update) {
+                    if let Some(id) = text_of(raw.get("toolCallId")) {
+                        self.plan_tools.insert((within.clone(), id.to_owned()));
+                    }
+                    if within.is_none() {
+                        if let Some(plan) = update::steps_plan(update) {
+                            self.set_plan(plan_entries(&plan));
+                        }
+                        self.suppress_user_echo = false;
+                    }
+                    return false;
+                }
                 if text_of(raw.get("toolCallId")).is_none() || text_of(raw.get("title")).is_none() {
                     return false;
                 }
@@ -1783,7 +1905,21 @@ impl Fold {
                 let Some(raw) = update.as_object() else {
                     return false;
                 };
-                if text_of(raw.get("toolCallId")).is_none() {
+                let Some(id) = text_of(raw.get("toolCallId")) else {
+                    return false;
+                };
+                if update::is_steps_tool(update)
+                    || self.plan_tools.contains(&(within.clone(), id.to_owned()))
+                {
+                    if within.is_none() {
+                        if let Some(plan) = update::steps_plan(update) {
+                            self.set_plan(plan_entries(&plan));
+                        }
+                        self.suppress_user_echo = false;
+                    }
+                    if !tools::running(text_of(raw.get("status"))) {
+                        self.plan_tools.remove(&(within.clone(), id.to_owned()));
+                    }
                     return false;
                 }
                 self.upsert_tool(index, within, raw, true, fresh, at)
@@ -1811,20 +1947,28 @@ impl Fold {
             ChatRole::User => self.head.commands.clone(),
             _ => Vec::new(),
         };
+        let existing = {
+            let Some(transcript) = self.transcript(within) else {
+                return;
+            };
+            let continues = transcript
+                .rows
+                .last()
+                .is_some_and(|last| last.msg.role == role && !last.local && !fresh);
+            match message {
+                Some(message) => transcript
+                    .by_message
+                    .get(message)
+                    .and_then(|id| transcript.position(id)),
+                None if continues => Some(transcript.rows.len() - 1),
+                None => None,
+            }
+        };
+        if existing.is_none() {
+            self.close_open_assistant(within, role == ChatRole::User);
+        }
         let Some(transcript) = self.transcript(within) else {
             return;
-        };
-        let continues = transcript
-            .rows
-            .last()
-            .is_some_and(|last| last.msg.role == role && !last.local && !fresh);
-        let existing = match message {
-            Some(message) => transcript
-                .by_message
-                .get(message)
-                .and_then(|id| transcript.position(id)),
-            None if continues => Some(transcript.rows.len() - 1),
-            None => None,
         };
         let stream = timed && role == ChatRole::Assistant && text.is_some();
         let position = match existing {
@@ -1864,6 +2008,7 @@ impl Fold {
             }
             read_sent(row, &commands);
             transcript.touch(position);
+            transcript.split_mixed_letters(position);
             self.note_main_change(within, position);
             return;
         }
@@ -1929,11 +2074,15 @@ impl Fold {
         part: impl FnOnce(String) -> ChatPart,
         fresh: bool,
     ) -> Option<(String, usize)> {
-        let transcript = self.transcript(within)?;
-        let continues = transcript
+        let continues = self
+            .transcript(within)?
             .rows
             .last()
             .is_some_and(|last| last.msg.role == ChatRole::Assistant && !last.local && !fresh);
+        if !continues {
+            self.close_open_assistant(within, false);
+        }
+        let transcript = self.transcript(within)?;
         let position = if continues {
             transcript.rows.len() - 1
         } else {
@@ -2282,7 +2431,7 @@ impl Fold {
         self.note_reached(&call, raw);
         let detail = tools::detail(&settled);
         let id = call.tool_call_id.clone();
-        if detail.diff.is_some() || detail.output.is_some() {
+        if detail.diff.is_some() || detail.output.is_some() || detail.teammate_ask.is_some() {
             self.details.insert(id.clone(), detail);
         }
         if let Some(place) = self.tools.get_mut(&(within.clone(), id)) {
@@ -2516,6 +2665,7 @@ impl Fold {
                 self.patch_card(&session, |card| card.state = SubagentState::Cancelled);
             }
         }
+        self.close_open_assistant(within, false);
     }
 
     fn patch_card(&mut self, session: &str, patch: impl FnOnce(&mut SubagentCard)) {
@@ -2805,6 +2955,7 @@ impl Fold {
         at: Option<u64>,
         part: impl FnOnce(String) -> ChatPart,
     ) -> Option<(String, usize)> {
+        self.close_open_assistant(&None, false);
         let id = self.row_id(index, &None);
         let mut row = Row::new(id, ChatRole::Assistant, index);
         row.msg.opens_turn = Some(TurnStart { at });
@@ -2989,6 +3140,7 @@ impl Fold {
     }
 
     fn push_letter(&mut self, index: u64, at: Option<u64>, mut letter: AgentLetter) {
+        self.close_open_assistant(&None, true);
         if letter.kind == LetterKind::Answer && !letter.question.is_empty() {
             letter.question_tree = Some(send::read(&letter.question));
         } else {
@@ -3187,6 +3339,11 @@ impl Fold {
                 rule.org = updated.org.clone();
                 rule.waiting = updated.waiting;
                 rule.sensitive = updated.sensitive;
+                if updated.sensitive {
+                    rule.words.clear();
+                } else if !updated.words.is_empty() {
+                    rule.words = updated.words.clone();
+                }
                 notice.title = title.to_owned();
             }
         }
@@ -3283,6 +3440,8 @@ impl Fold {
                 self.main.touch(position);
                 self.note_main_change(&None, position);
             }
+        } else {
+            self.close_open_assistant(&None, false);
         }
         self.head.running = false;
         self.head.turn_opening = None;
@@ -3300,6 +3459,32 @@ impl Fold {
             self.set_head(field);
         }
         self.settle_last_run();
+    }
+
+    /// Drops a trailing empty or bare-marker text part on the last assistant row
+    /// when something else closes it out.
+    fn close_open_assistant(&mut self, within: &Within, finish_silent: bool) {
+        let Some(transcript) = self.transcript(within) else {
+            return;
+        };
+        let Some(prev) = transcript.rows.len().checked_sub(1) else {
+            return;
+        };
+        let Some(last) = transcript
+            .rows
+            .get_mut(prev)
+            .filter(|row| row.msg.role == ChatRole::Assistant)
+        else {
+            return;
+        };
+        if !last.drop_said_nothing() {
+            return;
+        }
+        if finish_silent && last.msg.ended_at.is_none() {
+            last.finished = true;
+        }
+        transcript.touch(prev);
+        self.note_main_change(within, prev);
     }
 
     /// Works out the last run's fold again, as it depends on the turn having ended.
@@ -3669,6 +3854,28 @@ fn answer_in(row: &Row) -> Option<&AgentLetter> {
     (row.msg.letters.iter()).find(|letter| letter.kind == LetterKind::Answer)
 }
 
+fn has_mixed_letters(letters: &[AgentLetter]) -> bool {
+    let Some(first) = letters.first() else {
+        return false;
+    };
+    letters.iter().any(|letter| letter.kind != first.kind)
+}
+
+fn split_letter_runs(letters: Vec<AgentLetter>) -> Vec<Vec<AgentLetter>> {
+    let mut runs: Vec<Vec<AgentLetter>> = Vec::new();
+    for letter in letters {
+        if let Some(last) = runs
+            .last_mut()
+            .filter(|run| run.first().is_some_and(|first| first.kind == letter.kind))
+        {
+            last.push(letter);
+        } else {
+            runs.push(vec![letter]);
+        }
+    }
+    runs
+}
+
 /// What a person sent with a message is shown by name: their own text stays
 /// prose, an issue they handed over is a chip, and letters from other agents
 /// are read out. A row read again goes out whole.
@@ -3765,6 +3972,52 @@ fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
     row.msg.context = context;
     row.msg.letters = letters;
     row.fresh = true;
+}
+
+pub(crate) fn says_nothing(text: &str) -> bool {
+    text.lines().all(line_is_empty_list_marker)
+}
+
+fn line_is_empty_list_marker(line: &str) -> bool {
+    let mut rest = line.trim();
+    loop {
+        let next = if let Some(after) = rest.strip_prefix(['-', '*', '+']) {
+            if after.is_empty() || after.starts_with([' ', '\t']) {
+                after.trim_start()
+            } else {
+                break;
+            }
+        } else {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=9).contains(&digits) {
+                let after_digits = rest.get(digits..).unwrap_or_default();
+                if let Some(after) = after_digits.strip_prefix(['.', ')']) {
+                    if after.is_empty() || after.starts_with([' ', '\t']) {
+                        after.trim_start()
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        };
+        rest = next;
+    }
+    if let Some(after) = rest
+        .strip_prefix("[ ]")
+        .or_else(|| rest.strip_prefix("[x]"))
+        .or_else(|| rest.strip_prefix("[X]"))
+    {
+        if after.is_empty() || after.starts_with([' ', '\t']) {
+            rest = after.trim_start();
+        }
+    }
+    rest.chars().all(|c| {
+        c.is_whitespace() || matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+    })
 }
 
 pub(crate) fn trailing_open_part(parts: &[ChatPart]) -> Option<usize> {

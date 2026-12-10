@@ -469,6 +469,7 @@ final class ChatSession {
         feed.take(held)
         feed.applyPending()
         if synced { outbox.pushWaiting() }
+        putPicked()
         Task { await draft.save() }
         emit()
     }

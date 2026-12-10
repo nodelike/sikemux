@@ -16,6 +16,8 @@ export class FakeClerk implements ClerkBackend {
   async deleteUser(userId: string) {
     if (this.failing) throw new Error("Clerk answered 500");
     this.deleted.push(userId);
+    this.users.delete(userId);
+    this.signUps.delete(userId);
   }
 
   async profile() {

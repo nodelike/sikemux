@@ -265,6 +265,17 @@ pub enum Piece {
     Block(usize),
 }
 
+/// A stretch of a list item: its own words between nested lists, as ranges of its pieces and
+/// children, and whether they hold anything to reply to; or one of its nested lists.
+pub(crate) enum Stretch {
+    Own {
+        pieces: Range<usize>,
+        children: Range<usize>,
+        part: bool,
+    },
+    List(usize),
+}
+
 impl Node {
     /// The table written back as markdown, so it pastes into a doc or another agent as a
     /// table; none for a node that is not one.
@@ -304,25 +315,183 @@ impl Node {
                 .map(|item| format!("- {}", item.quoted()))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Kind::Paragraph | Kind::Item(_) | Kind::Quote => {
-                let mut lines: Vec<String> = Vec::new();
-                let mut inline = String::new();
-                for child in &self.children {
-                    if child.kind.is_inline() {
-                        inline.push_str(&child.written(false));
-                        continue;
-                    }
-                    if !inline.trim().is_empty() {
-                        lines.push(std::mem::take(&mut inline).trim().to_owned());
-                    }
-                    lines.push(child.quoted());
-                }
-                if !inline.trim().is_empty() {
-                    lines.push(inline.trim().to_owned());
-                }
-                lines.join("\n")
-            }
+            Kind::Paragraph | Kind::Item(_) | Kind::Quote => Self::quoted_all(&self.children),
             _ => self.written(false),
+        }
+    }
+
+    /// Nodes side by side written back as markdown, their inline runs joined into lines.
+    pub(crate) fn quoted_all(nodes: &[Node]) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let mut inline = String::new();
+        for child in nodes {
+            if child.kind.is_inline() {
+                inline.push_str(&child.written(false));
+                continue;
+            }
+            if !inline.trim().is_empty() {
+                lines.push(std::mem::take(&mut inline).trim().to_owned());
+            }
+            lines.push(child.quoted());
+        }
+        if !inline.trim().is_empty() {
+            lines.push(inline.trim().to_owned());
+        }
+        lines.join("\n")
+    }
+
+    /// The words as a reader pastes them elsewhere: no markdown marks, paragraphs a blank line
+    /// apart, list items on lines of their own, and every link's address written out.
+    pub fn plain(&self) -> String {
+        match &self.kind {
+            kind if kind.is_inline() => self.plain_inline(),
+            Kind::Bullets | Kind::Numbers(_) => (self.children.iter().enumerate())
+                .map(|(ix, item)| {
+                    let marker = match self.kind {
+                        Kind::Numbers(start) => format!("{}. ", start + ix as u64),
+                        _ => "- ".to_owned(),
+                    };
+                    let indent = " ".repeat(marker.len());
+                    let body = Self::plain_all(&item.children, "\n");
+                    let mut lines = body.lines();
+                    let first = format!("{marker}{}", lines.next().unwrap_or_default());
+                    std::iter::once(first)
+                        .chain(lines.map(|line| match line.is_empty() {
+                            true => String::new(),
+                            false => format!("{indent}{line}"),
+                        }))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Kind::Code(..) => self.text.trim_end_matches('\n').to_owned(),
+            Kind::Table(_) => self.table_source().unwrap_or_default(),
+            Kind::Rule => String::new(),
+            Kind::Image { alt, .. } => alt.to_string(),
+            _ => Self::plain_all(&self.children, "\n\n"),
+        }
+    }
+
+    fn plain_all(nodes: &[Node], between: &str) -> String {
+        let mut blocks: Vec<String> = Vec::new();
+        let mut inline = String::new();
+        let end_line = |inline: &mut String, blocks: &mut Vec<String>| {
+            let line = std::mem::take(inline);
+            if !line.trim().is_empty() {
+                blocks.push(line.trim().to_owned());
+            }
+        };
+        for child in nodes {
+            if child.kind.is_inline() {
+                inline.push_str(&child.plain_inline());
+                continue;
+            }
+            end_line(&mut inline, &mut blocks);
+            let block = child.plain();
+            if !block.is_empty() {
+                blocks.push(block);
+            }
+        }
+        end_line(&mut inline, &mut blocks);
+        blocks.join(between)
+    }
+
+    fn plain_inline(&self) -> String {
+        let inner = || {
+            (self.children.iter())
+                .map(Node::plain_inline)
+                .collect::<String>()
+        };
+        match &self.kind {
+            Kind::Text | Kind::InlineCode => self.text.to_string(),
+            Kind::Math => (crate::math_text::runs(&self.text).into_iter())
+                .map(|(text, _)| text)
+                .collect(),
+            Kind::Break => "\n".to_owned(),
+            Kind::FootnoteRef(n) => superscript(*n),
+            Kind::Image { alt, .. } => alt.to_string(),
+            Kind::Link(href) => {
+                let words = inner();
+                let bare = ["https://", "http://", "mailto:"]
+                    .iter()
+                    .fold(href.as_ref(), |href, scheme| {
+                        href.strip_prefix(scheme).unwrap_or(href)
+                    });
+                match words.trim() {
+                    "" => href.to_string(),
+                    shown if shown == href.as_ref() || shown == bare => href.to_string(),
+                    _ => format!("{words} ({href})"),
+                }
+            }
+            _ => inner(),
+        }
+    }
+
+    /// A list item cut where its nested lists stand, so each stretch of its own words is one
+    /// part a reply quotes and each nested item is another.
+    pub(crate) fn stretches(&self) -> Vec<Stretch> {
+        let flow = self.flow();
+        let mut stretches = Vec::new();
+        let own = |stretches: &mut Vec<Stretch>, pieces: Range<usize>, children: Range<usize>| {
+            if pieces.is_empty() {
+                return;
+            }
+            let part = (self
+                .children
+                .get(children.clone())
+                .unwrap_or_default()
+                .iter())
+            .any(|child| !child.is_blank());
+            stretches.push(Stretch::Own {
+                pieces,
+                children,
+                part,
+            });
+        };
+        let (mut piece_start, mut child_start) = (0, 0);
+        for (at, piece) in flow.iter().enumerate() {
+            let Piece::Block(ix) = *piece else {
+                continue;
+            };
+            let nested = (self.children.get(ix))
+                .is_some_and(|child| matches!(child.kind, Kind::Bullets | Kind::Numbers(_)));
+            if !nested {
+                continue;
+            }
+            own(&mut stretches, piece_start..at, child_start..ix);
+            stretches.push(Stretch::List(ix));
+            (piece_start, child_start) = (at + 1, ix + 1);
+        }
+        own(
+            &mut stretches,
+            piece_start..flow.len(),
+            child_start..self.children.len(),
+        );
+        stretches
+    }
+
+    fn is_blank(&self) -> bool {
+        match self.kind {
+            Kind::Text => self.text.chars().all(|c| {
+                c.is_whitespace() || matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+            }),
+            Kind::Break => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn has_visible_content(&self) -> bool {
+        match self.kind {
+            Kind::Text => !self.is_blank(),
+            Kind::Break => false,
+            Kind::InlineCode | Kind::Math | Kind::Code(_, _) => !self.text.trim().is_empty(),
+            Kind::Rule
+            | Kind::Table(_)
+            | Kind::Details { .. }
+            | Kind::Image { .. }
+            | Kind::FootnoteRef(_) => true,
+            _ => self.children.iter().any(Node::has_visible_content),
         }
     }
 
@@ -380,6 +549,9 @@ impl Node {
     }
 
     pub(crate) fn tasks_count(&self) -> usize {
+        if matches!(self.kind, Kind::Item(_)) && !self.has_visible_content() {
+            return 0;
+        }
         let own = usize::from(matches!(self.kind, Kind::Item(Some(_))));
         own + self.children.iter().map(Node::tasks_count).sum::<usize>()
     }
@@ -387,7 +559,14 @@ impl Node {
     pub(crate) fn parts_count(&self) -> usize {
         match self.kind {
             Kind::Paragraph => usize::from(!self.is_only_pictures()),
-            Kind::Bullets | Kind::Numbers(_) => self.children.len(),
+            Kind::Bullets | Kind::Numbers(_) => (self.children.iter())
+                .flat_map(|item| {
+                    item.stretches().into_iter().map(|stretch| match stretch {
+                        Stretch::Own { part, .. } => usize::from(part),
+                        Stretch::List(ix) => item.children.get(ix).map_or(0, Node::parts_count),
+                    })
+                })
+                .sum(),
             _ => self.children.iter().map(Node::parts_count).sum(),
         }
     }
@@ -455,6 +634,29 @@ impl Node {
         (!pictures.is_empty()).then_some(pictures)
     }
 
+    /// A level-three heading's section number and the bytes it takes, as `### 2. Setup` opens
+    /// with `2. `. A version such as `2.0` is not one. The number is drawn beside the heading,
+    /// so it is left out of the heading's text as a list's numbers are.
+    pub fn section_number(&self) -> Option<(u8, usize)> {
+        let Kind::Heading(3) = self.kind else {
+            return None;
+        };
+        let first = self.children.first()?;
+        let Kind::Text = first.kind else {
+            return None;
+        };
+        let text = first.text.as_str();
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=2).contains(&digits) {
+            return None;
+        }
+        let rest = text.get(digits..)?.strip_prefix(". ")?;
+        let title = rest.trim_start_matches(' ');
+        let titled = !title.is_empty() || self.children.len() > 1;
+        let number = text.get(..digits)?.parse().ok()?;
+        titled.then_some((number, text.len() - title.len()))
+    }
+
     /// The node's content as it is drawn, worked out once until a patch reaches inside it.
     pub fn flow(&self) -> &[Piece] {
         self.flow.get_or_init(|| {
@@ -466,7 +668,13 @@ impl Node {
             }
             let mut pieces = Vec::new();
             let mut rich: Option<Builder> = None;
+            let number_len = self.section_number().map_or(0, |(_, len)| len);
             for (ix, child) in self.children.iter().enumerate() {
+                if ix == 0 && number_len > 0 {
+                    let rest = child.text.get(number_len..).unwrap_or_default();
+                    rich.get_or_insert_default().push(rest, Marks::default());
+                    continue;
+                }
                 if child.kind.is_inline() {
                     rich.get_or_insert_default()
                         .flatten(child, Marks::default(), None);
@@ -1049,5 +1257,35 @@ impl Markdown {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod empty_list_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_list_items_have_no_visible_content() {
+        let md = Markdown::new(
+            &json!([{
+                "t": "ul",
+                "c": [
+                    { "t": "li", "c": [] },
+                    { "t": "li", "c": ["   \u{200b}"] },
+                    { "t": "li", "c": [{ "t": "ul", "c": [{ "t": "li", "c": [] }] }] },
+                    { "t": "li", "checked": false, "c": [] },
+                    { "t": "li", "c": ["real item"] },
+                ]
+            }]),
+            9,
+        );
+        let items = &md.blocks()[0].children;
+        assert!(!items[0].has_visible_content());
+        assert!(!items[1].has_visible_content());
+        assert!(!items[2].has_visible_content());
+        assert!(!items[3].has_visible_content());
+        assert!(items[4].has_visible_content());
+        assert_eq!(md.blocks()[0].tasks_count(), 0);
     }
 }

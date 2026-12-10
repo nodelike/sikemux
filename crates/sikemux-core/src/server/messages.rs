@@ -34,6 +34,8 @@ mod reports;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use delivery::waiting_texts;
 pub(crate) use delivery::{
     drop_waiting, from_person, person_wrote, prompt_settled, prompt_taken, seed, settle, used_tool,
     worked,
@@ -207,10 +209,10 @@ fn log<'a>(
     }
 }
 
-fn message_text(core: &Core, params: &Value) -> Result<String, String> {
+fn message_text(_core: &Core, params: &Value) -> Result<String, String> {
     match params.get("text") {
         Some(Value::String(text)) if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES => {
-            Ok(core.harness().questions.hide_secrets(text))
+            Ok(text.clone())
         }
         Some(Value::String(text)) if !text.trim().is_empty() => Err(format!(
             "text is {} bytes; a message holds at most {MAX_TEXT_BYTES}, so put long material in a file and send its path",
@@ -299,7 +301,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     let to = match request.params.get("to") {
         Some(Value::String(to)) if !to.trim().is_empty() && to.len() <= MAX_TO_BYTES => to.clone(),
         _ => {
-            return Err("to must be the agent's name or id, or several separated by commas".into())
+            return Err("to must be the agent's name or id, or several separated by commas".into());
         }
     };
     let text = message_text(core, &request.params)?;
@@ -419,6 +421,13 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         Found::ClosedElsewhere(name) => return reopen_elsewhere(core, request, &name).await,
     };
     let from = letter.from_id.clone();
+    if answers.is_none() && run_on.is_none() {
+        if let Some(auto) =
+            super::teammate_asks::intercept_worker_status_ping(core, &from, &target, &letter.text)
+        {
+            return Ok(auto);
+        }
+    }
     if target.reach == Reach::Remote {
         return carry(core, &target, letter, answers, run_on.map(str::to_owned)).await;
     }
@@ -460,14 +469,15 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
 /// correct it, so a message that changes course does not leave the old answer on record.
 fn decided_for(core: &Core, target: &Listed, author: &str) -> Option<String> {
     let since = epoch_ms().saturating_sub(24 * 60 * 60_000);
-    let decided: Vec<String> = super::board::goal::standing_since(core, &target.project, since, 20)
-        .into_iter()
-        .filter(|decision| {
-            decision.holder.as_deref() == Some(target.agent_id.as_str())
-                && decision.learned.agent.as_deref() == Some(author)
-        })
-        .map(|decision| format!("#{} \"{}\"", decision.id, decision.text))
-        .collect();
+    let decided: Vec<String> =
+        super::memory::spec::standing_since(core, &target.project, since, 20)
+            .into_iter()
+            .filter(|decision| {
+                decision.holder.as_deref() == Some(target.agent_id.as_str())
+                    && decision.learned.agent.as_deref() == Some(author)
+            })
+            .map(|decision| format!("#{} \"{}\"", decision.id, decision.text))
+            .collect();
     (!decided.is_empty()).then(|| {
         format!(
             "Your answers to it stand as decisions {}. If this message changes one, correct it with decide, decision: its number.",
@@ -606,7 +616,7 @@ async fn reopen(
 fn lead_answer_note(lead: &str, asked: &str) -> String {
     let lead = at_name(lead);
     format!(
-        "Sent by {lead}, your lead in Sikemux, not by the person, answering the question you asked: {asked}\nIt does not allow anything that stops for the person: a push, merge, deploy, publish or production write still waits for them."
+        "Sent by {lead}, your lead in Sikemux, not by the person, answering the question you asked: {asked}\nIt does not approve actions that require the person directly, such as Vault secrets, gated tool approvals, or external publishes."
     )
 }
 
@@ -970,6 +980,16 @@ pub(crate) async fn from_trigger(
     deliver(core, &target, letter).await
 }
 
+/// A trigger's text as the letter its agent reads, for work handed to it with a prompt.
+pub(crate) fn trigger_letter(text: String, note: String) -> String {
+    wrapped(&Letter::from_sender(
+        Sender::Trigger,
+        MessageKind::Message,
+        text,
+        Some(note),
+    ))
+}
+
 /// Hands an agent a note from Sikemux itself, about work it shares with
 /// other agents. Fails when the agent has stopped or is gone.
 pub(crate) async fn from_sikemux(
@@ -1005,19 +1025,6 @@ pub(crate) async fn work_from_sikemux(
             "Sent by Sikemux itself {why}, not by the person or another agent."
         )),
     );
-    deliver(core, &target, letter).await
-}
-
-pub(crate) async fn room_wake(
-    core: &Arc<Core>,
-    to: String,
-    text: String,
-    note: String,
-    from_person: bool,
-) -> Result<Value, String> {
-    let target = running(core, to).await?;
-    let mut letter = Letter::from_sender(Sender::Sikemux, MessageKind::Message, text, Some(note));
-    letter.awaited = from_person;
     deliver(core, &target, letter).await
 }
 

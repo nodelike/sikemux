@@ -104,6 +104,7 @@ class PushTokens(
 
     /** Forgets everything notifications kept here, as signing out does, and has the system drop its token. */
     fun forget() {
+        LiveAgents(context).forget()
         Notifier(context).cancelAll()
         stored.edit { remove(SENT) }
         FirebaseMessaging.getInstance().deleteToken()

@@ -124,7 +124,7 @@ class AnswerWorker : Service() {
                 call != null ->
                     connection.call(
                         PhoneCall.AnswerCall,
-                        AnswerCallParams(id = call, option = answer.option, words = answer.words),
+                        AnswerCallParams(id = call, option = answer.option, words = answer.words, fromPush = true),
                     )
                 request != null -> connection.answerPermission(answer.agent, request, answer.option)
             }

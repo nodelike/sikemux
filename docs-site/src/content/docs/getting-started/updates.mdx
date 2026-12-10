@@ -1,6 +1,6 @@
 ---
 title: Updates
-description: "Stable, nightly and staff channels, and when Sikemux installs an update."
+description: "Choose between stable, nightly, and staff update channels in Sikemux, keep running agents alive across core restarts, and update headless servers."
 ---
 
 On a Mac, on Windows and on Linux, Sikemux tells you when a new build is out. On stable it installs it when you ask; on nightly and staff it installs it by itself once you are idle. Choose how new under **Release channel**, and when to install, in **Settings → About → Updates**:
@@ -60,10 +60,10 @@ A server running just the core keeps itself up to date too, on the channel it wa
 
 `sikemux update` installs the newest release now. It waits up to two minutes for chats in the middle of a request; any still busy after that pick up again on their sessions. `sikemux status` shows the version, whether the server updates itself, and when it last looked.
 
-The server's row under **Hosts** says **updating** while an update is under way, or **update failed** when the last try did not work; its **⋯**, or the **⋯** on its detail on the **Devices** page, says why. Root writes how each update ended to `/usr/local/lib/sikemux/update-outcome.json`, so a failure is still there to read after the core restarts. A download only stops when it goes quiet for a minute, however slow it is.
+The server's host pill at the top of the side rail (and its card on the **Devices** page) shows when an update is under way or failed; its pill menu, or **⋯** on its detail on the **Devices** page, says why. Root writes how each update ended to `/usr/local/lib/sikemux/update-outcome.json`, so a failure is still there to read after the core restarts. A download only stops when it goes quiet for a minute, however slow it is.
 
-The server keeps the core it replaced until the new one has run for half a minute. If the new core stops three times before then, it puts the previous one back and the row says **update rolled back**; that release is not installed again, and the next one is.
+The server keeps the core it replaced until the new one has run for half a minute. If the new core stops three times before then, it puts the previous one back and reports **update rolled back**; that release is not installed again, and the next one is.
 
-To keep a server on the release it has, turn off **Update automatically** in either **⋯**, or run `sudo sikemux update --off` on it; `--on` turns updates back on. Only you can change this, so an agent on the server cannot pin it or unpin it: plain `sikemux update --on` or `--off` only says how. While updates are off, nothing installs, not even with `sikemux update`.
+To keep a server on the release it has, turn off **Update automatically** in either menu, or run `sudo sikemux update --off` on it; `--on` turns updates back on. Only you can change this, so an agent on the server cannot pin it or unpin it: plain `sikemux update --on` or `--off` only says how. While updates are off, nothing installs, not even with `sikemux update`.
 
-Once a server's release is too old for your account, the server stops reaching your devices and your account until it updates, and `sikemux status` says so. With updates on, it installs the newest release and restarts into it at once, without waiting for its chats: the chats in the middle of a request stop and pick up again on their sessions once it is back, and its **⋯** says how many while it restarts.
+Once a server's release is too old for your account, the server stops reaching your devices and your account until it updates, and `sikemux status` says so. With updates on, it installs the newest release and restarts into it at once, without waiting for its chats: the chats in the middle of a request stop and pick up again on their sessions once it is back, and its menu says how many while it restarts.

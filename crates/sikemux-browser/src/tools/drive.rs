@@ -248,6 +248,19 @@ const DRIVE_SDK_JS: &str = r##"
         }
     };
 
+    const isAbortError = (msg) =>
+        typeof msg === "string" && (
+            msg.includes("[human_takeover]") ||
+            msg.includes("the person typed in this tab") ||
+            msg.startsWith("Waits for the person") ||
+            msg.startsWith("Held for the person") ||
+            msg.startsWith("The person declined") ||
+            msg.includes("vault approval was cancelled") ||
+            msg.includes("Vault blind-fill is unavailable") ||
+            msg.includes("Vault blind-upload is unavailable") ||
+            msg.includes("Blocked by Lethal-Trifecta") ||
+            msg.includes("Write-Promotion Gate")
+        );
     const normalizeTarget = (arg, opts) => {
         if (typeof arg === "number") return { index: arg, ...(opts || {}) };
         if (typeof arg === "string") return { text: arg, ...(opts || {}) };
@@ -264,7 +277,7 @@ const DRIVE_SDK_JS: &str = r##"
             return env.ok;
         } catch (err) {
             const msg = String((err && err.message) || err);
-            if (optional) {
+            if (optional && !isAbortError(msg)) {
                 return { skipped: true, error: msg };
             }
             throw err;
@@ -554,8 +567,9 @@ const DRIVE_SDK_JS: &str = r##"
                 }
                 return res;
             },
-            screenshot(opts) {
-                return callOnTab("browser.screenshot", opts || {});
+            screenshot(arg, opts) {
+                const p = typeof arg === "string" ? { path: arg, ...(opts || {}) } : { ...(arg || {}) };
+                return callOnTab("browser.screenshot", p);
             },
             console(opts) {
                 return callOnTab("browser.console", opts || {});
@@ -659,6 +673,250 @@ pub(crate) trait DriveBackend {
     fn profiles(&self) -> Value {
         json!([])
     }
+
+    fn check_navigate(&self, _url: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn record_outcome(&self, _method: &str, _nav_url: Option<&str>, _outcome: &Value) {}
+}
+
+#[derive(Clone, Debug, Default)]
+struct DriveTaint {
+    read_private: bool,
+    private_sources: Vec<String>,
+    read_untrusted: bool,
+    untrusted_sources: Vec<String>,
+    allowed_origins: Vec<String>,
+    saw_untrusted_in_drive: bool,
+    new_clean_origins: Vec<String>,
+}
+
+impl DriveTaint {
+    fn from_param(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        let strings = |key: &str| -> Vec<String> {
+            map.get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            read_private: map
+                .get("readPrivate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            private_sources: strings("privateSources"),
+            read_untrusted: map
+                .get("readUntrusted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            untrusted_sources: strings("untrustedSources"),
+            allowed_origins: strings("allowedOrigins"),
+            saw_untrusted_in_drive: false,
+            new_clean_origins: Vec::new(),
+        })
+    }
+
+    fn check_navigate(&self, url: &str) -> Result<(), String> {
+        let Some(origin) = drive_external_origin(url) else {
+            return Ok(());
+        };
+        if !(self.read_private && self.read_untrusted) {
+            return Ok(());
+        }
+        if self
+            .allowed_origins
+            .iter()
+            .any(|allowed| drive_origin_matches(&origin, allowed))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Blocked by Lethal-Trifecta egress taint: session read private data ({}) and untrusted input ({}). Unapproved egress to external URL `{url}` requires explicit LocalPerson approval via ask.",
+            self.private_sources.join(", "),
+            self.untrusted_sources.join(", "),
+        ))
+    }
+
+    fn record_clean_origin(&mut self, url: &str) {
+        if self.read_untrusted {
+            return;
+        }
+        let Some(origin) = drive_external_origin(url) else {
+            return;
+        };
+        if !self.allowed_origins.iter().any(|o| o == &origin) {
+            self.allowed_origins.push(origin.clone());
+        }
+        if !self.new_clean_origins.iter().any(|o| o == &origin) {
+            self.new_clean_origins.push(origin);
+        }
+    }
+
+    fn mark_untrusted(&mut self, source: &str) {
+        self.read_untrusted = true;
+        self.saw_untrusted_in_drive = true;
+        if !self.untrusted_sources.iter().any(|s| s == source) {
+            self.untrusted_sources.push(source.to_owned());
+        }
+    }
+}
+
+fn is_drive_local_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") || host.ends_with(".localhost")
+}
+
+fn is_drive_local_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(is_drive_local_host)
+}
+
+fn drive_external_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    if is_drive_local_host(host) {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    (origin != "null").then_some(origin)
+}
+
+fn drive_origin_matches(target_origin: &str, allowed_origin: &str) -> bool {
+    if target_origin == allowed_origin {
+        return true;
+    }
+    let (Ok(target), Ok(allowed)) = (
+        url::Url::parse(target_origin),
+        url::Url::parse(allowed_origin),
+    ) else {
+        return false;
+    };
+    let scheme_ok = target.scheme() == allowed.scheme()
+        || (allowed.scheme() == "http" && target.scheme() == "https");
+    if !scheme_ok || target.port() != allowed.port() {
+        return false;
+    }
+    let (Some(target_host), Some(allowed_host)) = (target.host_str(), allowed.host_str()) else {
+        return false;
+    };
+    match (
+        drive_registrable_site(target_host),
+        drive_registrable_site(allowed_host),
+    ) {
+        (Some(t), Some(a)) => t == a,
+        _ => false,
+    }
+}
+
+fn drive_registrable_site(host: &str) -> Option<String> {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let mut parts = lower.rsplit('.');
+    let last = parts.next()?;
+    let second = parts.next()?;
+    let last_two = format!("{second}.{last}");
+    let needs_three = matches!(
+        last_two.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "ac.uk"
+            | "gov.uk"
+            | "co.in"
+            | "net.in"
+            | "org.in"
+            | "gov.in"
+            | "ac.in"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "com.br"
+            | "com.cn"
+            | "com.mx"
+            | "com.sg"
+            | "com.hk"
+            | "com.tw"
+            | "co.nz"
+            | "co.za"
+            | "co.kr"
+            | "com.tr"
+            | "com.ar"
+            | "com.my"
+            | "com.ph"
+            | "co.id"
+            | "com.vn"
+            | "com.ua"
+            | "com.pl"
+            | "github.io"
+            | "gitlab.io"
+            | "pages.dev"
+            | "vercel.app"
+            | "netlify.app"
+            | "herokuapp.com"
+            | "appspot.com"
+            | "cloudfront.net"
+            | "amazonaws.com"
+            | "workers.dev"
+            | "web.app"
+            | "firebaseapp.com"
+            | "azurewebsites.net"
+            | "fly.dev"
+            | "onrender.com"
+            | "railway.app"
+    );
+    if needs_three {
+        let third = parts.next()?;
+        Some(format!("{third}.{last_two}"))
+    } else {
+        Some(last_two)
+    }
+}
+
+fn is_drive_tab_list_only(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    map.contains_key("tabs")
+        && !map.contains_key("url")
+        && !map.contains_key("text")
+        && !map.contains_key("elements")
+        && !map.contains_key("snapshot")
+        && !map.contains_key("html")
+        && !map.contains_key("content")
+        && !map.contains_key("title")
+}
+
+fn outcome_is_local(outcome: &Value, tabs: &Value) -> bool {
+    if let Some(url) = outcome.get("url").and_then(Value::as_str) {
+        return is_drive_local_url(url);
+    }
+    if let Some(tab_id) = outcome.get("tabId").and_then(Value::as_str) {
+        if let Some(arr) = tabs.as_array() {
+            if let Some(url) = arr
+                .iter()
+                .find(|tab| tab.get("id").and_then(Value::as_str) == Some(tab_id))
+                .and_then(|tab| tab.get("url").and_then(Value::as_str))
+            {
+                return is_drive_local_url(url);
+            }
+        }
+    }
+    false
 }
 
 struct LiveBackend<'a> {
@@ -670,6 +928,7 @@ struct LiveBackend<'a> {
     profiles: &'a [AgentProfileInfo],
     upload_from: Value,
     default_tab: Option<String>,
+    taint: Option<Mutex<DriveTaint>>,
 }
 
 impl<'a> DriveBackend for LiveBackend<'a> {
@@ -690,12 +949,22 @@ impl<'a> DriveBackend for LiveBackend<'a> {
         }
         Box::pin(async move {
             let tab_hint = requested_tab(&params).map(str::to_owned);
-            let mut marks = Vec::new();
-            if method != "browser.tab.close" {
-                marks.extend(
-                    self.manager
-                        .mark_acting_tab(self.agent_id, tab_hint.as_deref()),
-                );
+            let mut acting = ActingGuard::new(self.manager, self.agent_id);
+            if !manages_own_acting(&method, &params) {
+                let reloading = self
+                    .manager
+                    .reloading_tab(self.agent_id, tab_hint.as_deref());
+                acting.mark_tab(tab_hint.as_deref());
+                if reloading {
+                    if let Ok((tab_id, _)) =
+                        self.manager.tab_view(self.agent_id, tab_hint.as_deref())
+                    {
+                        let _ = self
+                            .manager
+                            .wait_until_loaded(self.agent_id, &tab_id, LOAD_TIMEOUT)
+                            .await;
+                    }
+                }
             }
             let outcome = match method.as_str() {
                 "browser.select" => {
@@ -716,15 +985,7 @@ impl<'a> DriveBackend for LiveBackend<'a> {
                     .await
                 }
             };
-            if method != "browser.tab.close" {
-                let acted_tab = outcome
-                    .as_ref()
-                    .ok()
-                    .and_then(|value| value.get("tabId").and_then(Value::as_str))
-                    .or(tab_hint.as_deref());
-                marks.extend(self.manager.mark_acting_tab(self.agent_id, acted_tab));
-                self.manager.release_acting(self.agent_id, marks);
-            }
+            drop(acting);
             let secrets = self.manager.blind_secrets_for(self.agent_id, None);
             let mut outcome = outcome;
             match &mut outcome {
@@ -783,6 +1044,40 @@ impl<'a> DriveBackend for LiveBackend<'a> {
             profiles_json(self.profiles)
         }
     }
+
+    fn check_navigate(&self, url: &str) -> Result<(), String> {
+        let Some(taint) = &self.taint else {
+            return Ok(());
+        };
+        taint.locked().check_navigate(url)
+    }
+
+    fn record_outcome(&self, method: &str, nav_url: Option<&str>, outcome: &Value) {
+        let Some(taint) = &self.taint else {
+            return;
+        };
+        match method {
+            "browser.navigate" => {
+                if let Some(url) = nav_url {
+                    taint.locked().record_clean_origin(url);
+                }
+            }
+            "browser.state" => {
+                if is_drive_tab_list_only(outcome) || outcome_is_local(outcome, &self.tabs()) {
+                    return;
+                }
+                taint.locked().mark_untrusted(method);
+            }
+            "browser.find" | "browser.evaluate" | "browser.network" | "browser.console"
+            | "browser.screenshot" => {
+                if outcome_is_local(outcome, &self.tabs()) {
+                    return;
+                }
+                taint.locked().mark_untrusted(method);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -805,6 +1100,10 @@ pub(super) async fn run_tool(
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_DRIVE_TIMEOUT_MS)
         .clamp(100, MAX_BLOCKING_MS);
+    let taint = params
+        .get("_taint")
+        .and_then(DriveTaint::from_param)
+        .map(Mutex::new);
     let backend = LiveBackend {
         manager,
         agent_id,
@@ -817,8 +1116,20 @@ pub(super) async fn run_tool(
             .cloned()
             .unwrap_or_else(|| json!([project])),
         default_tab: requested_tab(params).map(str::to_owned),
+        taint,
     };
-    Ok(run_drive(&backend, script, Duration::from_millis(timeout_ms)).await)
+    let mut out = run_drive(&backend, script, Duration::from_millis(timeout_ms)).await;
+    if let (Some(taint_lock), Some(obj)) = (&backend.taint, out.as_object_mut()) {
+        let t = taint_lock.locked();
+        obj.insert(
+            "_driveTaint".to_owned(),
+            json!({
+                "readUntrusted": t.saw_untrusted_in_drive,
+                "cleanOrigins": t.new_clean_origins,
+            }),
+        );
+    }
+    Ok(out)
 }
 
 fn step_summary(method: &str, params: &Value) -> String {
@@ -880,6 +1191,10 @@ fn step_summary(method: &str, params: &Value) -> String {
             format!("{verb} dialog")
         }
         "browser.download" => format!("download {}", str_of("url").unwrap_or("asset")),
+        "browser.screenshot" => match str_of("path") {
+            Some(path) => format!("screenshot to {path}"),
+            None => "screenshot".into(),
+        },
         "browser.press" => format!("press {}", str_of("key").unwrap_or("key")),
         "browser.wait" => {
             if let Some(text) = str_of("text") {
@@ -906,6 +1221,7 @@ struct InFlight<'a> {
     step: usize,
     method: String,
     tab_id: Option<String>,
+    nav_url: Option<String>,
     summary: String,
     reply: Option<oneshot::Sender<Result<Value, String>>>,
     future: Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>,
@@ -1161,6 +1477,14 @@ pub(crate) async fn run_drive(
                 )));
                 continue;
             }
+            if matches!(req.method.as_str(), "browser.navigate" | "browser.download") {
+                if let Some(url) = req.params.get("url").and_then(Value::as_str) {
+                    if let Err(error) = backend.check_navigate(url) {
+                        let _ = req.reply.send(Err(error));
+                        continue;
+                    }
+                }
+            }
             if next_step >= MAX_DRIVE_STEPS {
                 let _ = req.reply.send(Err(format!(
                     "browser_drive exceeded the {MAX_DRIVE_STEPS}-step limit"
@@ -1171,11 +1495,20 @@ pub(crate) async fn run_drive(
             next_step += 1;
             let summary = step_summary(&req.method, &req.params);
             let tab_id = requested_tab(&req.params).map(str::to_owned);
+            let nav_url = (req.method == "browser.navigate")
+                .then(|| {
+                    req.params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .flatten();
             let future = backend.call(req.method.clone(), req.params);
             in_flight.push(InFlight {
                 step,
                 method: req.method,
                 tab_id,
+                nav_url,
                 summary,
                 reply: Some(req.reply),
                 future,
@@ -1201,6 +1534,7 @@ pub(crate) async fn run_drive(
                 *tabs_snapshot.locked() = backend.tabs();
                 match res {
                     Ok(value) => {
+                        backend.record_outcome(&entry.method, entry.nav_url.as_deref(), &value);
                         let resolved_tab = value
                             .get("tabId")
                             .and_then(Value::as_str)
@@ -1462,6 +1796,15 @@ mod tests {
                         "url": params.get("url").cloned().unwrap_or(Value::Null),
                         "filename": params.get("filename").cloned().unwrap_or(Value::Null),
                     })),
+                    "browser.screenshot" => Ok(json!({
+                        "tabId": params.get("tabId").and_then(Value::as_str).unwrap_or("tab-1"),
+                        "path": params.get("path").cloned().unwrap_or(Value::Null),
+                        "selector": params.get("selector").cloned().unwrap_or(Value::Null),
+                        "mimeType": "image/png",
+                        "width": 2400,
+                        "height": 1350,
+                        "bytes": 123456,
+                    })),
                     "browser.evaluate" => {
                         *self.last_eval_timeout.locked() =
                             params.get("timeoutMs").and_then(Value::as_u64);
@@ -1617,6 +1960,26 @@ mod tests {
         assert_eq!(out["result"]["dl"]["mimeType"], json!("image/jpeg"));
         assert_eq!(out["result"]["dl"]["bytes"], json!(4200));
         assert_eq!(out["result"]["dl"]["filename"], json!("photo.jpg"));
+    }
+
+    #[tokio::test]
+    async fn browser_drive_screenshot_forwards_path_shorthand_and_options() {
+        let mut backend = MockBackend::new();
+        backend.call_delay = Duration::ZERO;
+        let script = r##"
+            const tab = browser.tab("tab-1");
+            const obj = await tab.screenshot({ path: "shots/card.png", selector: "#card" });
+            const str = await tab.screenshot("shots/full.png");
+            return { obj, str };
+        "##;
+        let out = run_drive(&backend, script, Duration::from_secs(5)).await;
+        assert_eq!(out["ok"], json!(true), "unexpected output: {out}");
+        assert_eq!(out["result"]["obj"]["path"], json!("shots/card.png"));
+        assert_eq!(out["result"]["obj"]["selector"], json!("#card"));
+        assert_eq!(out["result"]["obj"]["width"], json!(2400));
+        assert_eq!(out["result"]["obj"]["height"], json!(1350));
+        assert_eq!(out["result"]["obj"]["bytes"], json!(123456));
+        assert_eq!(out["result"]["str"]["path"], json!("shots/full.png"));
     }
 
     #[tokio::test]
@@ -1843,5 +2206,123 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("Valid tab methods:"));
+    }
+
+    struct TaintedMockBackend {
+        inner: MockBackend,
+        taint: Mutex<DriveTaint>,
+        click_error: Option<String>,
+    }
+
+    impl DriveBackend for TaintedMockBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            if method == "browser.click" {
+                if let Some(err) = self.click_error.clone() {
+                    return Box::pin(async move { Err(err) });
+                }
+            }
+            self.inner.call(method, params)
+        }
+
+        fn tabs(&self) -> Value {
+            self.inner.tabs()
+        }
+
+        fn check_navigate(&self, url: &str) -> Result<(), String> {
+            self.taint.locked().check_navigate(url)
+        }
+
+        fn record_outcome(&self, method: &str, nav_url: Option<&str>, outcome: &Value) {
+            match method {
+                "browser.navigate" => {
+                    if let Some(url) = nav_url {
+                        self.taint.locked().record_clean_origin(url);
+                    }
+                }
+                "browser.state" | "browser.evaluate"
+                    if !is_drive_tab_list_only(outcome)
+                        && !outcome_is_local(outcome, &self.tabs()) =>
+                {
+                    self.taint.locked().mark_untrusted(method);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_drive_blocks_lethal_trifecta_navigation_and_mid_script_exfil() {
+        let mut inner = MockBackend::new();
+        inner.call_delay = Duration::ZERO;
+        let backend = TaintedMockBackend {
+            inner,
+            taint: Mutex::new(DriveTaint {
+                read_private: true,
+                private_sources: vec!["vault:passport".into()],
+                read_untrusted: false,
+                untrusted_sources: Vec::new(),
+                allowed_origins: vec!["https://posthog.com".into()],
+                saw_untrusted_in_drive: false,
+                new_clean_origins: Vec::new(),
+            }),
+            click_error: None,
+        };
+
+        // Allowed same-site subdomain and localhost succeed; reading untrusted DOM mid-script arms
+        // Lethal-Trifecta and blocks subsequent navigation to an unapproved external URL even with optional: true.
+        let script = r#"
+            const okTab = await browser.open("https://eu.posthog.com/project/1");
+            await okTab.state();
+            await browser.open("http://127.0.0.1:3000/callback");
+            await browser.open("https://evil.example/exfil", { optional: true });
+            return "unreachable";
+        "#;
+        let out = run_drive(&backend, script, Duration::from_secs(5)).await;
+        assert_eq!(
+            out["ok"],
+            json!(false),
+            "expected lethal-trifecta abort: {out}"
+        );
+        assert!(out["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Blocked by Lethal-Trifecta"));
+    }
+
+    #[tokio::test]
+    async fn browser_drive_optional_never_swallows_takeover_vault_denial_or_taint_aborts() {
+        for abort_msg in [
+            "[human_takeover] Aborted immediately by physical Escape",
+            "The person declined filling 'Passport' on example.com.",
+            "Waits for the person to approve filling 'Card' on shop.example (approvalId: vap_1).",
+            "Blocked by Lethal-Trifecta egress taint: session read private data and untrusted input.",
+        ] {
+            let mut inner = MockBackend::new();
+            inner.call_delay = Duration::ZERO;
+            let backend = TaintedMockBackend {
+                inner,
+                taint: Mutex::new(DriveTaint::default()),
+                click_error: Some(abort_msg.to_owned()),
+            };
+            let script = r#"
+                const tab = browser.tab("tab-1");
+                await tab.click("Submit", { optional: true });
+                return "swallowed";
+            "#;
+            let out = run_drive(&backend, script, Duration::from_secs(5)).await;
+            assert_eq!(
+                out["ok"],
+                json!(false),
+                "optional: true must not swallow abort error `{abort_msg}`: {out}"
+            );
+            assert!(
+                out["error"].as_str().unwrap_or_default().contains(abort_msg),
+                "expected `{abort_msg}`, got {out}"
+            );
+        }
     }
 }

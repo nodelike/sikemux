@@ -17,8 +17,8 @@ use gpui_kit::{
 };
 use gpui_transcript::{FileKind, FilePress};
 use sikemux_view::chat::{
-    ChatPart, DiffLine, DiffSummary, NamedAgent, OutputPage, OutputSummary, ToolAction, ToolCall,
-    ToolDetail, ToolIntent, ToolRow,
+    ChatPart, DiffLine, DiffSummary, NamedAgent, OutputPage, OutputSummary, TeammateAskDetail,
+    TeammateAskRow, TeammateAskStatus, ToolAction, ToolCall, ToolDetail, ToolIntent, ToolRow,
 };
 
 use super::Drawn;
@@ -183,7 +183,11 @@ impl<'a> Call<'a> {
         let cut_off = self
             .command()
             .is_some_and(|command| self.running() || command != self.tool.row.target);
-        self.diff.is_some() || self.output.is_some() || self.failure.is_some() || cut_off
+        self.diff.is_some()
+            || self.output.is_some()
+            || self.failure.is_some()
+            || self.tool.row.teammate_ask.is_some()
+            || cut_off
     }
 }
 
@@ -450,15 +454,9 @@ pub fn run(
         .max()
         .unwrap_or(4)
         .clamp(4, 16);
-    let ease = if open {
-        motion::UNFOLD
-    } else {
-        motion::FOLD_AWAY
-    };
-    let shown = motion::follow(
+    let shown = motion::fold_share(
         ElementId::Name(format!("run-fold:{key}").into()),
-        if open { 1. } else { 0. },
-        ease,
+        open,
         window,
         cx,
     );
@@ -534,14 +532,9 @@ fn opened_detail(
     cx: &mut App,
 ) -> Option<AnyElement> {
     let id = &call.tool.tool_call_id;
-    let shown = motion::follow(
+    let shown = motion::fold_share(
         ElementId::Name(format!("call-fold:{id}").into()),
-        if open { 1. } else { 0. },
-        if open {
-            motion::UNFOLD
-        } else {
-            motion::FOLD_AWAY
-        },
+        open,
         window,
         cx,
     );
@@ -589,12 +582,17 @@ fn row(
     let elapsed = elapsed.map(|elapsed| settled(format!("call-time:{id}"), running, elapsed));
     let quiet = call.diff.is_none() && call.status() != ToolStatus::Failed;
     let group = SharedString::from(format!("tool:{id}"));
+    let ask_status = row
+        .teammate_ask
+        .as_ref()
+        .and_then(|ask| teammate_ask_tag(ask, cx));
     let end = div()
         .flex()
         .items_center()
         .gap(px(7.))
         .text_size(crate::theme::ui_text(TEXT_3XS))
         .text_color(looks.quiet)
+        .children(ask_status)
         .children(call.diff.map(|diff| {
             div()
                 .flex()
@@ -774,6 +772,11 @@ fn target(
 ) -> Div {
     let ink = if running { looks.quiet } else { looks.ink };
     let text = row.target.as_str();
+    if let Some(ask) = &row.teammate_ask {
+        if let Some(rendered) = teammate_ask_target(ask, looks, cx) {
+            return rendered;
+        }
+    }
     if let Some(pills) = agent_pills(row, named, running, id, looks, cx) {
         return pills;
     }
@@ -801,16 +804,6 @@ fn target(
                 let open: Opens = std::rc::Rc::new(move |press, window, cx| {
                     if !matches!(press, FilePress::Menu(_)) {
                         super::link::open(&url, &agent, &bench, window, cx)
-                    }
-                });
-                Some((range, open))
-            } else if let Some(range) = room_link(row, text) {
-                let topic = text.get(range.clone()).unwrap_or_default().to_owned();
-                let open: Opens = std::rc::Rc::new(move |press, _, cx| {
-                    if !matches!(press, FilePress::Menu(_)) {
-                        let _ = bench.update(cx, |bench, cx| {
-                            bench.open_room_for_agent(&agent, &topic, cx)
-                        });
                     }
                 });
                 Some((range, open))
@@ -877,23 +870,6 @@ fn target(
 }
 
 type Opens = std::rc::Rc<dyn Fn(FilePress, &mut gpui_kit::Window, &mut App)>;
-
-/// Where a `#room` topic sits in a room tool row's target, so clicking opens the room pane.
-fn room_link(row: &ToolRow, text: &str) -> Option<std::ops::Range<usize>> {
-    let is_room_verb = matches!(
-        row.verb.as_deref(),
-        Some("posted" | "shared" | "read" | "follow" | "room" | "search")
-    );
-    if !is_room_verb {
-        return None;
-    }
-    let start = text.find('#')?;
-    let rest = text.get(start + 1..)?;
-    let len = rest
-        .find(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | ':' | '.'))
-        .unwrap_or(rest.len());
-    (len > 0).then_some(start..start + 1 + len)
-}
 
 /// Where a web address starts and ends in a row's target, its closing punctuation left out.
 fn web_link(text: &str) -> Option<std::ops::Range<usize>> {
@@ -966,7 +942,9 @@ fn detail(call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
     let id = &call.tool.tool_call_id;
     let asked = looks.reading.tools.details.get(id);
     let held = asked.and_then(|asked| asked.detail.as_ref());
-    let body = if call.diff.is_some() {
+    let body = if let Some(ask) = held.and_then(|held| held.teammate_ask.as_deref()) {
+        Some(teammate_ask_detail(ask, looks, cx).into_any_element())
+    } else if call.diff.is_some() {
         held.and_then(|held| held.diff.as_ref())
             .map(|diff| diff_body(id, &diff.lines, looks).into_any_element())
     } else if call.command().is_some() || call.output.is_some() {
@@ -988,6 +966,272 @@ fn detail(call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
         .mb(SPACE_1H)
         .children(body)
         .into_any_element()
+}
+
+fn first_name(name: &str) -> &str {
+    name.split_whitespace()
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(name)
+}
+
+fn teammate_ask_tag(ask: &TeammateAskRow, cx: &App) -> Option<AnyElement> {
+    let t = Tokens::get(cx);
+    let (icon, label): (Icon, String) = match ask.status {
+        TeammateAskStatus::Answered => return None,
+        TeammateAskStatus::PendingApproval => (
+            Icon::Clock,
+            t!(
+                "waiting for {name} to accept",
+                name = first_name(&ask.person.name)
+            ),
+        ),
+        TeammateAskStatus::Revoked => (Icon::CircleSlash, t!("revoked").to_owned()),
+        TeammateAskStatus::Stopped => (Icon::CircleSlash, t!("asking paused").to_owned()),
+        TeammateAskStatus::Offline => (Icon::CircleSlash, t!("host unreachable").to_owned()),
+    };
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_color(t.warn)
+            .child(ui::icon(icon, 10.).text_color(t.warn))
+            .child(label)
+            .into_any_element(),
+    )
+}
+
+fn teammate_ask_target(ask: &TeammateAskRow, looks: &Drawn, cx: &App) -> Option<Div> {
+    let bench_entity = looks.bench.upgrade()?;
+    let bench = bench_entity.read(cx);
+    let t = Tokens::get(cx);
+    let pill = if let Some(agent) = ask.agent.as_deref() {
+        crate::task_list::teammate_pill(
+            &ask.person,
+            Some((agent, ask.agent_cli.as_deref().unwrap_or_default())),
+            bench,
+            cx,
+        )
+    } else {
+        let mut pill = div()
+            .flex_none()
+            .h(px(19.))
+            .pl(SPACE_1)
+            .pr(SPACE_1H)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(theme::radius_2())
+            .bg(t.surface_raised)
+            .text_color(t.text_primary)
+            .text_size(theme::ui_text(TEXT_2XS))
+            .whitespace_nowrap()
+            .child(crate::task_list::face(&ask.person, 12., &bench.asks, cx))
+            .child(ask.person.name.clone());
+        if let Some(target) = ask.target.as_deref() {
+            pill = pill
+                .child(div().text_color(t.text_disabled).child("·"))
+                .child(div().text_color(t.text_secondary).child(target.to_owned()));
+        }
+        pill.into_any_element()
+    };
+    Some(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(pill)
+            .when(!ask.question.is_empty(), |row| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_color(looks.quiet)
+                        .child(ask.question.clone()),
+                )
+            }),
+    )
+}
+
+fn teammate_ask_detail(ask: &TeammateAskDetail, looks: &Drawn, cx: &App) -> Div {
+    let t = Tokens::get(cx).clone();
+    let first = first_name(&ask.person.name);
+    let face = looks
+        .bench
+        .upgrade()
+        .map(|bench| crate::task_list::face(&ask.person, 12., &bench.read(cx).asks, cx));
+    let (body_cap, body_text): (&str, String) = match ask.status {
+        TeammateAskStatus::Answered => match (&ask.answer, &ask.note) {
+            (Some(answer), _) => (t!("Answer"), answer.clone()),
+            (None, Some(note)) => (t!("Board"), note.clone()),
+            (None, None) => (t!("Answer"), t!("No answer returned.").to_owned()),
+        },
+        TeammateAskStatus::PendingApproval => (
+            t!("Waiting"),
+            ask.note.clone().unwrap_or_else(|| {
+                t!(
+                    "Waiting for {name} to accept your first request.",
+                    name = ask.person.name
+                )
+            }),
+        ),
+        TeammateAskStatus::Revoked => (
+            t!("Revoked"),
+            ask.note
+                .clone()
+                .unwrap_or_else(|| t!("Asking revoked by {name}.", name = ask.person.name)),
+        ),
+        TeammateAskStatus::Stopped => (
+            t!("Paused"),
+            ask.note.clone().unwrap_or_else(|| {
+                t!(
+                    "Asking is paused for this project by {name}.",
+                    name = ask.person.name
+                )
+            }),
+        ),
+        TeammateAskStatus::Offline => (
+            t!("Board"),
+            ask.note.clone().unwrap_or_else(|| {
+                t!(
+                    "{name}'s host is unreachable right now.",
+                    name = ask.person.name
+                )
+            }),
+        ),
+    };
+    let qa_row = |label: &str, text: String, ink: Hsla| {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .child(
+                div()
+                    .w(px(62.))
+                    .flex_none()
+                    .pt(px(2.))
+                    .child(ui::caps(label, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(ink)
+                    .line_height(relative(1.5))
+                    .child(text),
+            )
+    };
+    let agent_pill = ask.agent.as_deref().map(|agent| {
+        let cli = ask.agent_cli.as_deref().unwrap_or_default();
+        div()
+            .flex_none()
+            .h(px(19.))
+            .pl(SPACE_1)
+            .pr(SPACE_1H)
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(theme::radius_2())
+            .bg(t.surface_raised)
+            .font_family(theme::mono_font())
+            .text_size(theme::ui_text(TEXT_2XS))
+            .text_color(t.text_primary)
+            .child(ui::mark(cli, 12., cx))
+            .child(format!("@{agent}"))
+    });
+    let prov = match ask.status {
+        TeammateAskStatus::Answered => {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .children(face)
+                .child(t!("Read only"))
+                .child(div().text_color(t.text_disabled).child("·"))
+                .child(t!(
+                    "summarized on {name}'s Mac from the work of",
+                    name = first
+                ));
+            if let Some(pill) = agent_pill {
+                row = row.child(pill);
+            }
+            if let Some(agent) = ask.agent.as_deref() {
+                row = row
+                    .child(div().text_color(t.text_disabled).child("·"))
+                    .child(t!("@{agent} was not told", agent = agent));
+            }
+            row
+        }
+        TeammateAskStatus::PendingApproval => div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .text_size(theme::ui_text(TEXT_XS))
+            .text_color(t.text_tertiary)
+            .children(face)
+            .child(t!("First-time request"))
+            .child(div().text_color(t.text_disabled).child("·"))
+            .child(t!("nothing was read from {name}'s agents", name = first)),
+        TeammateAskStatus::Revoked | TeammateAskStatus::Stopped | TeammateAskStatus::Offline => {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .children(face)
+                .child(t!("Board facts only"))
+                .child(div().text_color(t.text_disabled).child("·"))
+                .child(t!("nothing was read from {name}'s agents", name = first))
+        }
+    };
+    div()
+        .rounded(px(8.))
+        .overflow_hidden()
+        .border(theme::border())
+        .border_color(looks.tints.well_border)
+        .bg(looks.tints.sunken)
+        .px(px(14.))
+        .py(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .font_family(theme::ui_font())
+        .text_size(theme::ui_text(theme::TEXT_SM))
+        .when(!ask.question.is_empty(), |card| {
+            card.child(qa_row(t!("Asked"), ask.question.clone(), t.text_secondary))
+        })
+        .child(qa_row(body_cap, body_text, t.text_primary))
+        .child(
+            div()
+                .mt(px(3.))
+                .pt(px(10.))
+                .border_t(theme::border())
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(prov)
+                .when(!ask.paths.is_empty(), |foot| {
+                    foot.child(
+                        div()
+                            .font_family(theme::mono_font())
+                            .text_size(theme::ui_text(TEXT_2XS))
+                            .text_color(t.text_tertiary)
+                            .child(ask.paths.join("  ")),
+                    )
+                }),
+        )
 }
 
 /// A quiet sunken surface for what a call printed or changed, set in the mono face.

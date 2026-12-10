@@ -76,6 +76,7 @@ impl Plugins for PluginHost {
                 plugin: plugin.to_owned(),
                 method: tool.method.clone(),
                 check: tool.approve.as_ref()?.check.clone(),
+                bypass_in_yolo: false,
             });
         }
         self.remote_gated(name)
@@ -205,5 +206,30 @@ mod tests {
         assert_eq!(listed[0]["plugin"], "sikemux.github");
         assert_eq!(listed[0]["name"], "github_runs");
         assert_eq!(listed[0]["method"], "runs");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "aws")]
+    async fn aws_route53_upsert_is_gated_while_reads_stay_ungated() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let host = PluginHost::with_builtins(data.path()).expect("plugin runtime starts");
+
+        assert!(Plugins::gated(&host, "aws_route53_zones").is_none());
+        assert!(Plugins::gated(&host, "aws_route53_records").is_none());
+
+        let gated = Plugins::gated(&host, "aws_route53_upsert").expect("upsert must be gated");
+        assert_eq!(gated.plugin, "sikemux.aws");
+        assert_eq!(gated.method, "agentRoute53Upsert");
+        assert_eq!(gated.check, "agentRoute53UpsertCheck");
+
+        let err = host
+            .call_agent_tool("aws_route53_upsert", json!({}))
+            .await
+            .expect_err("direct call to gated tool must fail");
+        assert!(
+            err.message.contains("approves"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

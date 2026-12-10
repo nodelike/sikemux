@@ -175,10 +175,11 @@ pub(super) fn tell_rows_soon(core: &Arc<Core>) {
 /// What an inbox holds about an agent that only the host it runs on can tell: what it waits
 /// on the person for there and how its turn went. Its questions and held actions reach its
 /// lead's host as calls of their own.
-const TOLD: [InboxKind; 7] = [
+const TOLD: [InboxKind; 8] = [
     InboxKind::Permission,
     InboxKind::Input,
     InboxKind::SignIn,
+    InboxKind::Vault,
     InboxKind::Changes,
     InboxKind::Failed,
     InboxKind::Finished,
@@ -1397,6 +1398,17 @@ mod tests {
             snoozed_until: Some(15),
             settled_at: Some(16),
             tags: vec!["urgent".into()],
+            proof: Some(sikemux_view::proof::ProofBadge {
+                state: sikemux_view::proof::ProofState::Verified,
+                tier: sikemux_view::proof::RiskTier::Standard,
+                kind: sikemux_view::proof::ProofKind::RustCheck,
+                label: "cargo check".into(),
+                passed: 1,
+                failed: 0,
+                ran_at: 18,
+                commit: Some("abc1234".into()),
+                receipt_id: Some(1),
+            }),
         }
     }
 

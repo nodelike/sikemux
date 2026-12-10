@@ -1,0 +1,28 @@
+# Stepping between open asks: arrows beside the ask, hidden at either end, on a narrow desk
+# pane beside the chat and on the desk alone.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies calls-arrows.json
+project storefront shop
+chat Wren
+title "Take card payments"
+say "Wire card payments into checkout"
+settle 16
+front Wren
+settle 2
+click 673,662
+settle 1
+click 673,662
+settle 2
+snap calls-arrows-last
+click 740,430
+settle 2
+snap calls-arrows-middle
+click 740,430
+settle 2
+snap calls-arrows-first
+key cmd-k
+settle 2
+snap calls-arrows-alone

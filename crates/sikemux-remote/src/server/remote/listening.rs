@@ -447,6 +447,7 @@ pub async fn serve_device(core: Arc<Core>, incoming: Incoming) {
     let connected_at = std::time::Instant::now();
     eprintln!("sikemux core: device {short_id} connected");
     core.remote().note_connected(&id, true);
+    (core.remote_above().hosts_device_connected)(&core, &id);
     announce(&core);
     serve_client(
         core.clone(),

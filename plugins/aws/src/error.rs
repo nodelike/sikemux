@@ -6,6 +6,7 @@ use sikemux_plugin_api::{FailureCategory, PluginError};
 #[derive(Debug)]
 pub enum AwsError {
     Aws(String),
+    SignInFailed(String),
     CliMissing(String),
     TokenExpired(String),
     NoCredentials(String),
@@ -14,6 +15,7 @@ pub enum AwsError {
     UnknownProfile(String, Vec<String>),
     NotFound(String),
     BadArg(&'static str),
+    BadInput(String),
     Io(io::Error),
     Json(serde_json::Error),
 }
@@ -22,6 +24,7 @@ impl fmt::Display for AwsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Aws(message) => write!(formatter, "aws: {message}"),
+            Self::SignInFailed(message) => formatter.write_str(message),
             Self::CliMissing(bin) => write!(
                 formatter,
                 "The AWS CLI is not installed ({bin} is not on PATH). Ask the person to install it."
@@ -47,6 +50,7 @@ impl fmt::Display for AwsError {
             ),
             Self::NotFound(message) => formatter.write_str(message),
             Self::BadArg(message) => write!(formatter, "invalid argument: {message}"),
+            Self::BadInput(message) => write!(formatter, "invalid argument: {message}"),
             Self::Io(error) => write!(formatter, "io: {error}"),
             Self::Json(error) => write!(formatter, "json: {error}"),
         }
@@ -88,11 +92,14 @@ impl From<AwsError> for PluginError {
             | AwsError::Json(_)
             | AwsError::CliMissing(_)
             | AwsError::NoProfiles => FailureCategory::own("aws"),
-            AwsError::TokenExpired(_) | AwsError::NoCredentials(_) => FailureCategory::Auth,
-            AwsError::NotFound(_) => FailureCategory::NotFound,
-            AwsError::ChooseProfile(_) | AwsError::UnknownProfile(..) | AwsError::BadArg(_) => {
-                FailureCategory::BadParams
+            AwsError::TokenExpired(_) | AwsError::NoCredentials(_) | AwsError::SignInFailed(_) => {
+                FailureCategory::Auth
             }
+            AwsError::NotFound(_) => FailureCategory::NotFound,
+            AwsError::ChooseProfile(_)
+            | AwsError::UnknownProfile(..)
+            | AwsError::BadArg(_)
+            | AwsError::BadInput(_) => FailureCategory::BadParams,
         };
         PluginError::new(category, error.to_string())
     }

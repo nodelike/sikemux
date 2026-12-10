@@ -5,7 +5,6 @@ import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.chat.composer.Attachment
 import com.nodelike.sikemux.chat.composer.uploadAttachments
 import com.nodelike.sikemux.core.AnswerCallParams
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallParams
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.DeviceAccess
@@ -26,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +46,7 @@ import java.util.Collections
 @Immutable
 data class CallDraft(
     val chosen: List<String>? = null,
+    val explicitChosen: List<String> = emptyList(),
     val typed: String = "",
     val attachments: List<Attachment> = emptyList(),
     val runsOpen: Boolean = false,
@@ -65,8 +66,23 @@ data class CallDraft(
                 now == listOf(option) -> emptyList()
                 else -> listOf(option)
             }
-        return copy(chosen = next, problem = null)
+        return copy(chosen = next, explicitChosen = next, problem = null)
     }
+
+    fun chooseExplicit(
+        option: String,
+        call: PersonCall,
+    ): CallDraft {
+        val next =
+            when {
+                call.multi == true -> if (option in explicitChosen) explicitChosen - option else explicitChosen + option
+                explicitChosen == listOf(option) -> emptyList()
+                else -> listOf(option)
+            }
+        return copy(chosen = next, explicitChosen = next, problem = null)
+    }
+
+    fun clearExplicit(): CallDraft = copy(chosen = emptyList(), explicitChosen = emptyList(), problem = null)
 
     fun answer(
         call: PersonCall,
@@ -74,9 +90,6 @@ data class CallDraft(
     ): AnswerCallParams? {
         val words = typed.trim().takeIf { it.isNotEmpty() }
         val attached = paths.ifEmpty { null }
-        if (call.kind == CallKind.LOOK) {
-            return AnswerCallParams(id = call.id, option = CallWords.SEEN_ID, note = words, paths = attached)
-        }
         val now = chosen(call)
         return when {
             now.isEmpty() -> words?.let { AnswerCallParams(id = call.id, words = it, paths = attached) }
@@ -91,10 +104,8 @@ data class CallDraft(
         seen: Boolean,
     ): Boolean {
         if (sending || !canAnswer) return false
-        if (call.kind == CallKind.LOOK) return true
         val now = chosen(call)
-        if (call.kind == CallKind.DO && now.isEmpty()) return false
-        val answered = typed.isNotBlank() || (now.isNotEmpty() && CallWords.NOT_DOING_ID !in now)
+        val answered = typed.isNotBlank() || now.isNotEmpty()
         return answered && seen
     }
 }
@@ -114,14 +125,20 @@ class CallStore(
     private val _seen = MutableStateFlow<Set<String>>(emptySet())
     val seen: StateFlow<Set<String>> = _seen.asStateFlow()
     private val seeing = Collections.synchronizedSet(HashSet<String>())
+    private val snoozeTick = MutableStateFlow(0L)
+    private var snoozeWakeJob: Job? = null
 
     val note = AwayToastController(scope)
+    val deck = StoryDeckController(hub = hub, store = this, scope = scope)
 
     val asks: StateFlow<PendingAsks> =
-        combine(hub.paired, hub.selection, hub.snapshots) { paired, selection, snapshots ->
+        combine(hub.paired, hub.selection, hub.snapshots, snoozeTick) { paired, selection, snapshots, _ ->
             pendingAsks(snapshots, paired.devices, selection).copy(loaded = paired.loaded)
         }.flowOn(defaultDispatcher)
-            .onEach { pending -> pruneDrafts((pending.asks + pending.snoozed).mapTo(HashSet()) { it.call.id }) }
+            .onEach { pending ->
+                pruneDrafts((pending.asks + pending.snoozed).mapTo(HashSet()) { it.call.id })
+                scheduleSnoozeWake(pending.nextSnoozeExpiryMs())
+            }
             .stateIn(scope, SharingStarted.Eagerly, currentAsks())
 
     fun watchHosts(): Closeable {
@@ -197,7 +214,7 @@ class CallStore(
             Haptics.errorReject()
             return
         }
-        val files = if (call.secret == true) emptyList() else attachments
+        val files = attachments
         val attachAgentId = uploadAgentId(core, call)
         edit(call.id) { it.copy(sending = true, problem = null) }
         scope.launch {
@@ -221,7 +238,7 @@ class CallStore(
                 connection.call(PhoneCall.AnswerCall, finalParams)
                 overlay.settle()
                 clearAnswerFailure(core, call.id)
-                if (finalParams.option == CallWords.NOT_DOING_ID) Haptics.askDeny() else Haptics.askApprove()
+                Haptics.askApprove()
                 _drafts.update { it - call.id }
             } catch (cancelled: CancellationException) {
                 overlay.rollback()
@@ -286,6 +303,18 @@ class CallStore(
         pendingAsks(hub.snapshots.value, hub.paired.value.devices, hub.selection.value)
             .copy(loaded = hub.paired.value.loaded)
 
+    private fun scheduleSnoozeWake(nextExpiryMs: Long?) {
+        snoozeWakeJob?.cancel()
+        snoozeWakeJob = null
+        if (nextExpiryMs == null) return
+        val waitMs = (nextExpiryMs - System.currentTimeMillis()).coerceAtLeast(0L) + 1L
+        snoozeWakeJob =
+            scope.launch {
+                delay(waitMs)
+                snoozeTick.update { it + 1L }
+            }
+    }
+
     private fun pruneDrafts(openIds: Set<String>) {
         _drafts.update {
                 drafts ->
@@ -299,13 +328,20 @@ class CallStore(
 
 private fun DeviceView.answered(call: PersonCall): DeviceView =
     copy(
-        calls = calls?.map { if (it.id == call.id) it.copy(state = CallState.ANSWERED) else it },
+        calls =
+            calls?.map {
+                if (it.id == call.id) it.copy(state = CallState.ANSWERED, snoozedUntil = null) else it
+            },
         workspace =
             workspace.copy(
                 projects =
                     workspace.projects.map { project ->
                         val waiting = project.calls ?: 0L
-                        if (project.path == call.project && waiting > 0) project.copy(calls = waiting - 1) else project
+                        if (call.waiting && project.path == call.project && waiting > 0) {
+                            project.copy(calls = waiting - 1)
+                        } else {
+                            project
+                        }
                     },
             ),
     )

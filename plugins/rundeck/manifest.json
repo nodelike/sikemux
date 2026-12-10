@@ -142,6 +142,17 @@
       "required": ["project", "definition"]
     },
     {
+      "name": "rundeck_delete",
+      "row": {"verb": "delete", "kind": "delete", "icon": "close", "target": ["{job}"], "detail": ["{project}"]},
+      "method": "agentDelete",
+      "description": "Permanently delete a job and its definition.",
+      "properties": {
+        "job": { "type": "string", "description": "Its id or group/name path." },
+        "project": { "type": "string", "description": "Where to find job. Default: every project." }
+      },
+      "required": ["job"]
+    },
+    {
       "name": "rundeck_executions",
       "row": {"verb": "list", "kind": "read", "icon": "activity", "target": ["runs of {job}", "{project} runs", "running jobs"]},
       "method": "agentExecutions",

@@ -24,8 +24,6 @@ use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
 use super::{cap, Chat};
 use crate::server::{Core, CoreResult};
 
-/// Past this much context a turn's end readies a fresh session.
-const FULL_TOKENS: u64 = 120_000;
 /// Away this long, the prompt cache is gone and a fresh session costs less than the old one.
 const AWAY_MS: u64 = 60 * 60_000;
 /// A rotation that failed is not tried again for this long.
@@ -33,16 +31,10 @@ const RETRY_MS: u64 = 10 * 60_000;
 /// A handoff note older than this no longer says where the chat stands.
 const NOTE_KEPT_MS: u64 = 2 * AWAY_MS;
 const EXCHANGES: usize = 20;
-/// Each side of an exchange past this is cut.
-const LONGEST_SAID: usize = 2_000;
 const DECISION_DAYS: u64 = 14;
 const MOST_DECISIONS: usize = 40;
-/// What each part of the brief holds at most, in characters, so the brief stays near 10K to
-/// 20K tokens in all.
-const DECISIONS_CHARS: usize = 8_000;
-const WORK_CHARS: usize = 6_000;
+/// Minimum handoff note cap kept when recording the session's handoff note.
 const NOTE_CHARS: usize = 2_000;
-const EXCHANGES_CHARS: usize = 40_000;
 /// One decision or line of work past this is cut, so it cannot take its part's whole room.
 const LONGEST_LINE: usize = 600;
 /// The newest briefs kept to read again, per chat.
@@ -54,6 +46,47 @@ const FRESH_START_TOKENS: u64 = 50_000;
 /// the brief leaves out.
 const HISTORY_PER_BRIEF: u64 = 3;
 const LEAST_HISTORY: u64 = 30_000;
+
+/// Window-relative context threshold past which a turn's end readies a fresh session (65% of window).
+fn full_tokens(chat: &Chat) -> u64 {
+    let model = chat.current_launch().model;
+    let window = sikemux_drivers::server::chat::cap::effective_window_with(
+        chat.provider(),
+        model.as_deref(),
+        chat.meter.window(),
+    );
+    sikemux_drivers::server::chat::cap::window_pct(window, 65, 120_000, 650_000)
+}
+
+struct BriefBudget {
+    decisions_chars: usize,
+    work_chars: usize,
+    exchanges_chars: usize,
+    longest_said: usize,
+}
+
+impl BriefBudget {
+    fn for_chat(chat: &Chat) -> Self {
+        let model = chat.current_launch().model;
+        let window = sikemux_drivers::server::chat::cap::effective_window_with(
+            chat.provider(),
+            model.as_deref(),
+            chat.meter.window(),
+        );
+        Self {
+            decisions_chars: sikemux_drivers::server::chat::cap::window_chars(
+                window, 110, 8_000, 24_000,
+            ),
+            work_chars: sikemux_drivers::server::chat::cap::window_chars(window, 80, 6_000, 18_000),
+            exchanges_chars: sikemux_drivers::server::chat::cap::window_chars(
+                window, 550, 40_000, 120_000,
+            ),
+            longest_said: sikemux_drivers::server::chat::cap::window_chars(
+                window, 30, 2_000, 6_000,
+            ),
+        }
+    }
+}
 
 /// What the chat's session started on, to tell when it moved to another model or account.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,7 +365,7 @@ pub fn full_at_rest(core: &Core, chat: &Chat, session: &str) -> bool {
     may(core, chat)
         && chat.rotation.inner.locked().full_session.as_deref() != Some(session)
         && chat.meter.last_call_ms() > 0
-        && chat.meter.context() >= FULL_TOKENS
+        && chat.meter.context() >= full_tokens(chat)
 }
 
 /// `session` was found full and its note is taken, or could not be.
@@ -361,7 +394,7 @@ pub fn due(core: &Core, chat: &Chat, now: &Footing) -> Option<RotationReason> {
         return None;
     }
     let last_call = chat.meter.last_call_ms();
-    let full = chat.meter.context() >= FULL_TOKENS;
+    let full = chat.meter.context() >= full_tokens(chat);
     if rotating && full && inner.full_session.as_ref() == Some(&now.session) {
         return Some(RotationReason::Full);
     }
@@ -488,6 +521,7 @@ pub fn with_hired_seat(core: &Core, agent_id: &str, brief: Option<String>) -> Op
 }
 
 pub fn brief(core: &Core, chat: &Chat) -> Brief {
+    let budget = BriefBudget::for_chat(chat);
     let mut sections = Vec::new();
     let agent_id = chat.agent_id();
     let chief = core.workspaces().is_chief(agent_id);
@@ -526,7 +560,7 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
             Some(why) => format!("- {} ({why})", decision.text),
             None => format!("- {}", decision.text),
         }),
-        DECISIONS_CHARS,
+        budget.decisions_chars,
     );
     if !decisions.is_empty() {
         sections.push(section(
@@ -541,7 +575,7 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
     }
 
     let open = (core.chat_above().open_work)(core, agent_id);
-    let work = within(open.iter().cloned(), WORK_CHARS);
+    let work = within(open.iter().cloned(), budget.work_chars);
     if !work.is_empty() {
         let count = |opening: &str| {
             work.lines()
@@ -573,17 +607,43 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
         }
     }
 
+    let raw_exchanges = if chief {
+        let person = chat.feed.exchanges(EXCHANGES, budget.longest_said);
+        if person.is_empty() {
+            chat.feed.all_exchanges(EXCHANGES, budget.longest_said)
+        } else {
+            person
+                .into_iter()
+                .map(|(asked, answered)| super::feed::Exchange {
+                    asked,
+                    answered,
+                    person: true,
+                })
+                .collect()
+        }
+    } else {
+        chat.feed.all_exchanges(EXCHANGES, budget.longest_said)
+    };
     let mut exchanges: Vec<String> = Vec::new();
-    let mut room = EXCHANGES_CHARS;
-    for (asked, answered) in chat.feed.exchanges(EXCHANGES, LONGEST_SAID).iter().rev() {
-        let exchange = format!("The person: {asked}\n\nYou: {answered}");
-        let Some(left) = room.checked_sub(exchange.chars().count() + 7) else {
+    let mut room = budget.exchanges_chars;
+    for exchange in raw_exchanges.iter().rev() {
+        let speaker = if exchange.person {
+            "The person"
+        } else {
+            "Prompt"
+        };
+        let formatted = format!(
+            "{speaker}: {}\n\nYou: {}",
+            exchange.asked, exchange.answered
+        );
+        let Some(left) = room.checked_sub(formatted.chars().count() + 7) else {
             break;
         };
         room = left;
-        exchanges.push(exchange);
+        exchanges.push(formatted);
     }
     exchanges.reverse();
+    let any_person = raw_exchanges.iter().any(|exchange| exchange.person);
     if !exchanges.is_empty() {
         sections.push(section(
             BriefSectionKind::Exchanges,
@@ -597,7 +657,13 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
 
     let headed: Vec<String> = (sections.iter())
         .filter(|section| section.kind != BriefSectionKind::Seat)
-        .map(|section| format!("## {}\n\n{}", heading(section.kind), section.text))
+        .map(|section| {
+            format!(
+                "## {}\n\n{}",
+                heading(section.kind, any_person),
+                section.text
+            )
+        })
         .collect();
     let message = format!(
         "Sikemux carries this chat on in a fresh session. The person sees one conversation; what \
@@ -620,12 +686,15 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
     }
 }
 
-fn heading(kind: BriefSectionKind) -> &'static str {
+fn heading(kind: BriefSectionKind, any_person: bool) -> &'static str {
     match kind {
         BriefSectionKind::Decisions => "Decided in the last two weeks",
         BriefSectionKind::Work => "Work in hand",
         BriefSectionKind::Handoff => "Your previous session's handoff note",
-        BriefSectionKind::Exchanges => "Your latest exchanges with the person, word for word",
+        BriefSectionKind::Exchanges if any_person => {
+            "Your latest exchanges with the person, word for word"
+        }
+        BriefSectionKind::Exchanges => "Your latest exchanges, word for word",
         BriefSectionKind::Seat | BriefSectionKind::Unknown => "",
     }
 }

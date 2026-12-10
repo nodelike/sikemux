@@ -279,16 +279,21 @@ class HostLive internal constructor(
         )
     }
 
-    private fun deliver(
+    internal fun deliver(
         listener: CoreListener,
         chats: List<ChatDelivery>,
         view: DeviceView?,
         rawJson: String?,
+        viewDecodeFailed: Boolean = false,
     ) {
         if (currentListener !== listener) return
         val now = clockMs()
         lastActivityAtMs = now
         if (chats.isNotEmpty()) chatListeners.values.toList().forEach { it(chats) }
+        if (viewDecodeFailed) {
+            drop("Update this app to connect.", MobileException.Outdated(macIsOlder = false))
+            return
+        }
         if (view == null) {
             emit { it.copy(lastActivityMs = now) }
             return
@@ -316,12 +321,7 @@ class HostLive internal constructor(
                     HostBlocked.Outdated(if (error.macIsOlder) OutdatedSide.Host else OutdatedSide.Phone)
                 else -> null
             }
-        if (blocked is HostBlocked.Unpaired) {
-            rawView = null
-            overlays.clear()
-            emit { it.copy(view = null) }
-            coordinator?.onHostUnpaired(core)
-        }
+        if (blocked != null) clearView(unpaired = blocked is HostBlocked.Unpaired)
         failure = reason
         val coord = coordinator
         val holding = blocked == null && watchers > 0 && coord != null && !coord.isAwayOrBackgrounded && inReachGrace()
@@ -333,6 +333,13 @@ class HostLive internal constructor(
             }
         setPhase(nextPhase)
         if (!settled) scheduleRetry()
+    }
+
+    private fun clearView(unpaired: Boolean) {
+        rawView = null
+        overlays.clear()
+        emit { it.copy(view = null) }
+        if (unpaired) coordinator?.onHostUnpaired(core)
     }
 
     private fun scheduleRetry() {

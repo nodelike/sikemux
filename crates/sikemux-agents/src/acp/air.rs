@@ -6,8 +6,8 @@
 //! the chat the same updates.
 
 use agent_client_protocol::schema::v1::{
-    AuthCapabilities, ClientCapabilities, ClientSessionCapabilities, ContentBlock, Meta,
-    NoticeCapabilities,
+    AuthCapabilities, ClientCapabilities, ClientSessionCapabilities, ContentBlock,
+    ElicitationCapabilities, ElicitationFormCapabilities, Meta, NoticeCapabilities,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -39,6 +39,14 @@ pub fn client_capabilities() -> ClientCapabilities {
         .session(ClientSessionCapabilities::new().notices(NoticeCapabilities::new()))
         .auth(AuthCapabilities::new().terminal(true))
         .meta(meta)
+}
+
+/// Capabilities for Antigravity ACP, adding form elicitation so built-in `ask_question`
+/// calls arrive over `elicitation/create` and route into Sikemux's question deck instead of
+/// falling back to plain chat text.
+pub fn antigravity_client_capabilities() -> ClientCapabilities {
+    client_capabilities()
+        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))
 }
 
 /// Whether the agent takes a message aimed at the turn already running.
@@ -134,6 +142,7 @@ pub fn failure(meta: &Value) -> Option<Failure> {
         title,
         details,
         resets_at: failure.get("resetsAt").and_then(Value::as_u64),
+        verify_at: None,
     })
 }
 
@@ -150,6 +159,10 @@ mod tests {
             capabilities.pointer("/_meta/terminal-auth"),
             Some(&json!(true))
         );
+        assert!(capabilities.get("elicitation").is_none());
+
+        let agy = serde_json::to_value(antigravity_client_capabilities()).unwrap();
+        assert_eq!(agy.pointer("/elicitation/form"), Some(&json!({})));
     }
 
     #[test]

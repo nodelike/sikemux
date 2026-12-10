@@ -256,16 +256,33 @@ export async function addOrgKeys(
   if (member.role === "user") await requireOwnHosts(trx, asker, keys);
   await letIn(trx, asker, member, vouches ?? []);
   const holders = await holdersAt(trx, asker.orgId, generation);
+  const ownUpgrade = keys.filter(
+    (key) => key.hostKey === asker.hostKey && holders.has(key.hostKey),
+  );
   const fresh = (await vouchedKeys(trx, asker.orgId, keys)).filter(
     (key) => !holders.has(key.hostKey),
   );
   const added = await withinAllowance(trx, asker.orgId, fresh);
+  if (ownUpgrade.length)
+    await trx
+      .insertInto("org_vault_keys")
+      .values(wrapRows(asker, generation, ownUpgrade))
+      .onConflict((oc) =>
+        oc.columns(["org_id", "host_key"]).doUpdateSet((eb) => ({
+          generation: eb.ref("excluded.generation"),
+          wrapped: eb.ref("excluded.wrapped"),
+          wrapped_by: eb.ref("excluded.wrapped_by"),
+          created_at: sql<Date>`now()`,
+        })),
+      )
+      .execute();
   if (added.length)
     await trx
       .insertInto("org_vault_keys")
       .values(wrapRows(asker, generation, added))
       .execute();
-  if (added.length || vouches?.length) await vaultChanged(trx, asker.orgId);
+  if (added.length || ownUpgrade.length || vouches?.length)
+    await vaultChanged(trx, asker.orgId);
   await auditAdded(trx, asker, generation, added);
 }
 

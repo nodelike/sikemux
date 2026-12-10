@@ -58,8 +58,13 @@ struct AccountSheet: View {
     @State private var staff = false
     @State private var copied = false
     @State private var copyReset: Task<Void, Never>?
+    @State private var playbookCore: String?
     private let account = Account.shared
     private let session = AccountSession.shared
+
+    private var attentionCore: String? {
+        Hub.shared.devices.first { Hub.shared.live($0.core).view?.attention != nil }?.core
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -67,6 +72,15 @@ struct AccountSheet: View {
             InsetSectionLabel("Preferences", first: true)
             InsetCard {
                 NotificationsRow()
+                if let core = attentionCore {
+                    InsetDivider()
+                    InsetActionRow(icon: Icons.settings, title: "Attention and Playbook") {
+                        Haptics.select()
+                        playbookCore = core
+                    } end: {
+                        IconView(icon: Icons.chevron, size: 14).foregroundStyle(palette.tertiary)
+                    }
+                }
                 InsetDivider()
                 LockRow()
             }
@@ -113,6 +127,14 @@ struct AccountSheet: View {
                 unconfirmed = nil
                 copyReset?.cancel()
                 copied = false
+            }
+        }
+        .sheet(
+            shown: Binding(get: { playbookCore != nil }, set: { if !$0 { playbookCore = nil } }),
+            tall: true
+        ) {
+            if let core = playbookCore {
+                PlaybookSheet(core: core, projectPath: nil) { playbookCore = nil }
             }
         }
     }

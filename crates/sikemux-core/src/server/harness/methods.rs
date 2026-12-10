@@ -64,6 +64,7 @@ const METHODS: &[Method] = &[
     acting("memory."),
     acting("mod."),
     acting("page.share"),
+    acting("sikemux."),
     on_desk("vault.fill", "fill from Vault"),
     acting("vault."),
     plumbing(acting(COMMIT_FOOTER_METHOD)),

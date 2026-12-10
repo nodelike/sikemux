@@ -41,6 +41,14 @@ struct HarnessUsageGroup: Identifiable, Hashable, Sendable {
     let accounts: [HostAccountUsage]
 }
 
+struct CompactLimitEntry: Identifiable, Hashable, Sendable {
+    let id: String
+    let provider: String
+    let indexInProvider: Int
+    let totalInProvider: Int
+    let item: HostAccountUsage
+}
+
 enum LimitsFormat {
     static let warnPercent = 70.0
     static let dangerPercent = 90.0
@@ -209,6 +217,39 @@ enum LimitsFormat {
 
     static func harnessOrder(_ provider: String) -> Int {
         harnessPriority.firstIndex(of: provider.lowercased()) ?? harnessPriority.count
+    }
+
+    static func flatten(_ groups: [HarnessUsageGroup]) -> [CompactLimitEntry] {
+        groups.flatMap { group in
+            let total = group.accounts.count
+            return group.accounts.enumerated().map { index, item in
+                CompactLimitEntry(
+                    id: "\(item.core)|\(group.provider)|\(item.account.launcher)|\(item.account.label)",
+                    provider: group.provider,
+                    indexInProvider: index,
+                    totalInProvider: total,
+                    item: item
+                )
+            }
+        }
+    }
+
+    static func railWindows(from windows: [LimitWindowDisplay]) -> [LimitWindowDisplay] {
+        guard !windows.isEmpty else { return [] }
+        let unscoped = windows.filter { $0.scope?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true }
+        let session = unscoped.first { $0.windowMinutes == 300 }
+        let week = unscoped.first { $0.windowMinutes == 10_080 }
+        let primary = [session, week].compactMap { $0 }
+        if !primary.isEmpty { return primary }
+        if !unscoped.isEmpty { return Array(unscoped.prefix(2)) }
+        if let tightest = windows.max(by: { $0.usedPercent < $1.usedPercent }) { return [tightest] }
+        return []
+    }
+
+    static func totalResetsLeft(_ entries: [CompactLimitEntry]) -> Int {
+        entries.reduce(0) { sum, entry in
+            sum + (entry.item.account.usage?.resets?.kinds ?? []).reduce(0) { $0 + max(0, $1.left) }
+        }
     }
 
     static func group(

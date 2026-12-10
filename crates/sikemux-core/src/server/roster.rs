@@ -271,11 +271,27 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         let rows = rows(&core, (!all).then_some(project.as_str()), &caller);
         let now = super::now::text_of_path(&core, &project, full);
         let hosts = hosts_summary(&core, full);
+        let org = shared_org_summary(&core, &project);
+        let space_summary = space_chief_summary(&core, &caller);
+        let teammates =
+            super::peer::teammates_summary(&core, (!all).then_some(project.as_str()), full);
         if !full {
             let lines: Vec<String> = rows.iter().map(line).collect();
             let mut out = json!({ "project": project, "now": now, "agents": lines });
-            if let (Some(hosts), Some(fields)) = (hosts, out.as_object_mut()) {
-                fields.insert("hosts".into(), hosts);
+            if let Some(fields) = out.as_object_mut() {
+                if let Some(space) = space_summary {
+                    fields.insert("space".into(), space);
+                }
+                if let Some(org) = org {
+                    fields.insert("org".into(), org);
+                }
+                if let Some((teammates, hint)) = teammates {
+                    fields.insert("teammates".into(), teammates);
+                    fields.insert("teammatesHint".into(), hint.into());
+                }
+                if let Some(hosts) = hosts {
+                    fields.insert("hosts".into(), hosts);
+                }
             }
             return Ok(out);
         }
@@ -303,8 +319,20 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             },
             "agents": rows,
         });
-        if let (Some(hosts), Some(fields)) = (hosts, out.as_object_mut()) {
-            fields.insert("hosts".into(), hosts);
+        if let Some(fields) = out.as_object_mut() {
+            if let Some(space) = space_summary {
+                fields.insert("space".into(), space);
+            }
+            if let Some(org) = org {
+                fields.insert("org".into(), org);
+            }
+            if let Some((teammates, hint)) = teammates {
+                fields.insert("teammates".into(), teammates);
+                fields.insert("teammatesHint".into(), hint.into());
+            }
+            if let Some(hosts) = hosts {
+                fields.insert("hosts".into(), hosts);
+            }
         }
         Ok(out)
     })
@@ -366,6 +394,17 @@ fn line(row: &Value) -> String {
     line
 }
 
+fn shared_org_summary(core: &Core, project: &str) -> Option<Value> {
+    let shared = super::shares::effective_shared_org(core, project)?;
+    let mut out = json!({ "id": shared.org, "name": shared.name });
+    if super::shares::paused(core, project) {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("paused".into(), true.into());
+        }
+    }
+    Some(out)
+}
+
 fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
     use super::hosts::machine::{status_here, HostStatus, PROTOCOL_GEN};
     const GIB: u64 = 1 << 30;
@@ -376,7 +415,8 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
     }
     let now = epoch_ms();
     let local = status_here(core);
-    let compact_line = |name: &str, status: &HostStatus| -> String {
+    let active_browser_home = super::hosts::browser_mesh::active(core);
+    let compact_line = |name: &str, status: &HostStatus, is_browser_home: bool| -> String {
         let total_gb = (status.memory_total + GIB / 2) / GIB;
         let free_gb = (status.memory_free() + GIB / 2) / GIB;
         let mut parts = vec![
@@ -400,6 +440,9 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
             } else {
                 parts.push(format!("pressure {axes}"));
             }
+        }
+        if is_browser_home {
+            parts.push("browser-home".into());
         }
         if !status.capabilities.is_empty() {
             parts.push(format!("caps {}", status.capabilities.join("/")));
@@ -425,13 +468,22 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
         format!("{name} ({})", parts.join(", "))
     };
     if !full {
-        let mut lines = vec![compact_line("this", &local)];
+        let local_is_browser_home = matches!(
+            active_browser_home,
+            Some(super::hosts::browser_mesh::BrowserHome::Local)
+        );
+        let mut lines = vec![compact_line("this", &local, local_is_browser_home)];
         for link in links {
             let connected = core.hosts().is_connected(&link.id);
             let peer = core.hosts().machines.peer(&link.id);
+            let peer_is_browser_home = matches!(
+                &active_browser_home,
+                Some(super::hosts::browser_mesh::BrowserHome::Remote { host_id, .. })
+                    if host_id == &link.id
+            );
             if connected {
                 if let Some(peer) = peer {
-                    lines.push(compact_line(&link.name, &peer.status));
+                    lines.push(compact_line(&link.name, &peer.status, peer_is_browser_home));
                 } else if let Some(gen) = core.hosts().machines.incompatible_gen(&link.id) {
                     lines.push(format!(
                         "{} (connected; update peer: gen {gen} != {PROTOCOL_GEN})",
@@ -454,15 +506,25 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
         }
         return Some(Value::Array(lines.into_iter().map(Value::String).collect()));
     }
+    let local_is_browser_home = matches!(
+        active_browser_home,
+        Some(super::hosts::browser_mesh::BrowserHome::Local)
+    );
     let mut entries = vec![json!({
         "name": "this",
         "self": true,
         "reach": "connected",
+        "browserHome": local_is_browser_home,
         "status": local,
     })];
     for link in links {
         let connected = core.hosts().is_connected(&link.id);
         let peer = core.hosts().machines.peer(&link.id);
+        let peer_is_browser_home = matches!(
+            &active_browser_home,
+            Some(super::hosts::browser_mesh::BrowserHome::Remote { host_id, .. })
+                if host_id == &link.id
+        );
         let last_heard_ms = core
             .hosts()
             .last_heard(&link.id)
@@ -473,6 +535,7 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
             "id": link.id,
             "self": false,
             "reach": if connected { "connected" } else { "away" },
+            "browserHome": peer_is_browser_home,
             "lastHeard": since(last_heard_ms, now),
         });
         if let Some(fields) = entry.as_object_mut() {
@@ -888,21 +951,14 @@ pub(crate) fn resolve(
     }
 }
 
-/// Why `wanted` can't be reached when it names a teammate's task or their agent on it.
+/// Why `wanted` can't be reached when it names a teammate, their task or one of their agents.
 fn teammates_work(core: &Core, project: &str, wanted: &str) -> Option<String> {
-    if super::peer::teammate_task(core, project, wanted).is_some() {
-        return Some(format!(
-            "{wanted} is a teammate's task; agent_read with it and a question asks about it"
-        ));
-    }
-    let holder = super::peer::held_by_teammate(core, project, wanted)?;
-    Some(format!(
-        "{holder}. Another person's agents can't be messaged, read, woken or closed; agent_read with their task and a question asks about it"
-    ))
+    super::peer::teammate_hint(core, project, wanted)
 }
 
 /// Whether a bare name from `caller` may mean `agent`: it works in the
-/// caller's project, or on the caller's team on any host.
+/// caller's project, on the caller's team on any host, or in any project inside the caller's
+/// Space when `caller` is that Space's top-level `@Chief`.
 pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) -> bool {
     if agent.project == project {
         return true;
@@ -910,11 +966,45 @@ pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) 
     if caller.is_empty() {
         return false;
     }
+    if let Some(space) = core.workspaces().space_of_chief(caller) {
+        if core
+            .workspaces()
+            .space_of_path(std::path::Path::new(&agent.project))
+            .is_some_and(|other| other.id == space.id)
+        {
+            return true;
+        }
+    }
     let top = match (&agent.reach, &agent.parent) {
         (Reach::Remote, Some(parent)) => core.names().team_of(parent),
         _ => core.names().team_of(&agent.agent_id),
     };
     top == core.names().team_of(caller) || started_by(core, &agent.agent_id, caller)
+}
+
+fn space_chief_summary(core: &Core, caller: &str) -> Option<Value> {
+    if caller.is_empty() {
+        return None;
+    }
+    let space = core.workspaces().space_of_chief(caller)?;
+    let projects: Vec<Value> = core
+        .workspaces()
+        .projects_in_space(&space.id)
+        .into_iter()
+        .map(|project| {
+            json!({
+                "id": project.id,
+                "name": project.name,
+                "path": project.path.to_string_lossy(),
+                "chief": project.chief,
+            })
+        })
+        .collect();
+    Some(json!({
+        "id": space.id,
+        "name": space.name,
+        "projects": projects,
+    }))
 }
 
 #[cfg(test)]

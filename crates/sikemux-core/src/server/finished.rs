@@ -380,6 +380,7 @@ mod tests {
                 id: "tab-1".to_owned(),
                 title: "Udyam Registration".to_owned(),
                 url: "https://udyamregistration.gov.in/UdyamRegistration.aspx".to_owned(),
+                artifact: false,
             }]),
         );
         assert!(!at_rest(&core, &worker, &turn, &waited));
@@ -394,6 +395,7 @@ mod tests {
                 id: "tab-3".to_owned(),
                 title: "Udyam Registration".to_owned(),
                 url: "https://udyamregistration.gov.in/UdyamRegistration.aspx".to_owned(),
+                artifact: false,
             }]),
         );
         assert!(!at_rest(&core, &worker, &turn, &waited));

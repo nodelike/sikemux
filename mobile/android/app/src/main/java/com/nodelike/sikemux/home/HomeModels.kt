@@ -1,7 +1,7 @@
 package com.nodelike.sikemux.home
 
 import androidx.compose.runtime.Immutable
-import com.nodelike.sikemux.asks.waiting
+import com.nodelike.sikemux.asks.isWaiting
 import com.nodelike.sikemux.auth.DevicePlatform
 import com.nodelike.sikemux.core.BuildChannel
 import com.nodelike.sikemux.core.DeviceView
@@ -115,7 +115,10 @@ data class HostActivityCounts(
     val working: Int = 0,
 )
 
-fun openCallsOf(view: DeviceView?): List<PersonCall> = view?.calls?.filter { it.waiting }.orEmpty()
+fun openCallsOf(
+    view: DeviceView?,
+    nowMs: Long = System.currentTimeMillis(),
+): List<PersonCall> = view?.calls?.filter { it.isWaiting(nowMs) }.orEmpty()
 
 fun summarizeHostView(view: DeviceView): String {
     val agents = view.chats.size
@@ -126,9 +129,12 @@ fun summarizeHostView(view: DeviceView): String {
     return if (parts.isEmpty()) "Nothing running" else parts.joinToString(" · ")
 }
 
-fun hostActivityCounts(view: DeviceView?): HostActivityCounts {
+fun hostActivityCounts(
+    view: DeviceView?,
+    nowMs: Long = System.currentTimeMillis(),
+): HostActivityCounts {
     if (view == null) return HostActivityCounts()
-    val calls = openCallsOf(view)
+    val calls = openCallsOf(view, nowMs)
     val callAgents = calls.map { it.asker.agentId }.toHashSet()
     val blocked =
         view.inbox.agents.count { agent ->

@@ -18,6 +18,7 @@ enum Theme {
     static var warn: Color { worn.colours.warn }
     static var command: Color { worn.colours.command }
     static var danger: Color { worn.colours.danger }
+    static var treeSpine: Color { worn.colours.treeSpine }
 
     static let raised = Color.white.opacity(0.06)
     static let hover = Color.white.opacity(0.07)
@@ -110,6 +111,8 @@ extension Color {
 
 struct Colours: Equatable {
     var ink, inkDim, inkFaint, accent, onAccent, live, warn, command, danger: Color
+    /// The lines that hang an agent's row under its lead's.
+    var treeSpine = Color(hex: "#634c94")
 
     /// The person's palette, each colour where it reads on the island's black and Sikemux's own
     /// where it does not. The inks go together, so a light theme's greys never swap their order.
@@ -132,6 +135,7 @@ struct Colours: Equatable {
         warn = reads("warn") ?? own.warn
         command = reads("cmd") ?? own.command
         danger = reads("danger") ?? own.danger
+        treeSpine = palette["treeSpine"].map { Color(hex: $0) } ?? own.treeSpine
     }
 
     init(ink: Color, inkDim: Color, inkFaint: Color, accent: Color, onAccent: Color, live: Color, warn: Color, command: Color, danger: Color) {

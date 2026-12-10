@@ -298,7 +298,7 @@ impl Menu {
             }
         });
         if !bench.read(cx).agent_setup.knows(picked.target.place()) {
-            bench.update(cx, |bench, cx| crate::agents::setup::read(bench, cx));
+            bench.update(cx, crate::agents::setup::read);
         }
         Self {
             bench: bench.downgrade(),
@@ -1601,7 +1601,7 @@ impl Render for Menu {
                         .gap(SPACE_1H)
                         .children(
                             org.as_ref()
-                                .map(|org| ui::org_mark(&org.name, &org.id, 14.)),
+                                .map(|org| ui::org_mark(&org.name, &org.id, 14., cx)),
                         )
                         .child(ui::caps(heading, cx))
                         .flex_none()

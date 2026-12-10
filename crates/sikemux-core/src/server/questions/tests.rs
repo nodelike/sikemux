@@ -305,59 +305,6 @@ async fn two_calls_about_one_worker_each_answer_their_own_question() {
     );
 }
 
-/// An access call asking the person to press a button in a page only they reach kept its
-/// "Merged both" answer out of the chat, as if it were a password. Only a secret ask's is.
-#[tokio::test(flavor = "multi_thread")]
-async fn only_a_secret_asks_answer_stays_out_of_every_chat() {
-    use crate::server::parts::Parts;
-    use crate::server::{Core, ServerCore};
-    use sikemux_view::calls::CallKind;
-
-    let data = tempfile::tempdir().unwrap();
-    let core = Core::new(Default::default(), Some(data.path())).unwrap();
-    let ask = |id: &str, params: serde_json::Value| crate::cli::protocol::HarnessRequest {
-        id: id.to_owned(),
-        project: data.path().to_string_lossy().into_owned(),
-        agent_id: Some("chief".to_owned()),
-        method: "agent.ask".to_owned(),
-        params,
-    };
-    let questions = &core.harness().questions;
-
-    let press = ask(
-        "1",
-        serde_json::json!({
-            "question": "Press Squash merge on both PRs?",
-            "kind": "access",
-            "choices": ["Merged both", "Wait"],
-        }),
-    );
-    super::ask(&core, &press).await.expect("the access ask");
-    let asked = questions.state.locked().open[0].clone();
-    let call = asked.call();
-    assert!(
-        !asked.secret && !call.secret,
-        "an access ask is not a secret"
-    );
-    assert_eq!(call.kind, CallKind::Access);
-    assert_eq!(asked.view().secret_note, None);
-
-    let password = ask(
-        "2",
-        serde_json::json!({ "question": "The staging password?", "secret": true }),
-    );
-    super::ask(&core, &password).await.expect("the secret ask");
-    let asked = questions.state.locked().open[1].clone();
-    let call = asked.call();
-    assert!(asked.secret && call.secret);
-    assert!(asked.view().secret_note.is_some());
-
-    let typed = "hunter2-staging";
-    questions.keep_secret(&asked, typed).expect("kept");
-    let sent = questions.hide_secrets(&format!("Use {typed} to sign in."));
-    assert_eq!(sent, format!("Use {} to sign in.", super::HIDDEN));
-}
-
 fn asked_in(reply: &str) -> Vec<(String, bool)> {
     (super::asked_in(reply).into_iter())
         .map(|ask| (ask.text, ask.polar))
@@ -549,17 +496,7 @@ async fn multi_hop_asks_route_to_root_lead_and_person_asks_roll_to_root_desk() {
         Some("chief")
     );
 
-    // Person-facing asks from @leaf (secret & dialog) go to Stage::Person and roll to @Chief's desk.
-    let secret_req = crate::cli::protocol::HarnessRequest {
-        id: "secret-1".to_owned(),
-        project: path.clone(),
-        agent_id: Some("leaf".to_owned()),
-        method: "agent.ask".to_owned(),
-        params: serde_json::json!({ "question": "API token?", "secret": true }),
-    };
-    let secret_res = super::ask(&core, &secret_req).await.expect("secret ask");
-    assert_eq!(secret_res["askedOf"], "the person");
-
+    // Person-facing asks from @leaf (dialog) go to Stage::Person and roll to @Chief's desk.
     super::ask_for_dialog(
         &core,
         "leaf",
@@ -577,7 +514,7 @@ async fn multi_hop_asks_route_to_root_lead_and_person_asks_roll_to_root_desk() {
         .iter()
         .filter(|call| call.asker.agent_id == "leaf")
         .collect();
-    assert_eq!(leaf_calls.len(), 2);
+    assert_eq!(leaf_calls.len(), 1);
     for call in leaf_calls {
         assert_eq!(call.shown_in, ["chief"]);
     }
@@ -988,4 +925,575 @@ async fn snooze_clears_on_edit_answer_and_withdraw() {
         .unwrap();
     assert_eq!(withdrawn.state, CallState::Closed);
     assert_eq!(withdrawn.snoozed_until, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_and_edit_enforce_visible_question_budget_while_ignoring_markdown_link_urls() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::parts::Parts;
+    use crate::server::{Core, ServerCore};
+
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = data.path().to_string_lossy().into_owned();
+    let make_req = |id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: project.clone(),
+        agent_id: Some("chief".into()),
+        method: "agent.ask".into(),
+        params,
+    };
+
+    // Reproduces a ~150-word multi-paragraph Play Console IDV wall-of-text ask.
+    let essay = "\
+Google Play Console is now asking us to complete organization identity verification before the next app update can go out, and the form has several steps that depend on which documents we choose to upload today.\n\n\
+I checked the current Vault entries and found the Indian passport details as well as both the registered business address and the Bangalore delivery address, plus the DUNS confirmation email from earlier this month. However, the Play Console upload screen specifically asks for a government-issued photo ID matching the account holder name, and submitting the wrong document or mismatched address could trigger a manual review hold that delays our production release window.\n\n\
+Please let me know whether you want to proceed right now using the Indian passport and the registered government address on file, or wait until tomorrow after we verify the exact spelling on the bank statement and upload everything together in one clean pass.";
+    assert!(essay.split_whitespace().count() >= 140);
+
+    let err = super::ask(
+        &core,
+        &make_req("r1", serde_json::json!({ "question": essay })),
+    )
+    .await
+    .expect_err("150-word essay must be rejected");
+    assert!(err.contains("visible words"), "{err}");
+    assert!(err.contains("max 80 words and 520 chars"), "{err}");
+    assert!(err.contains("page_show"), "{err}");
+    assert!(core.harness().questions.state.locked().open.is_empty());
+
+    // Over 520 visible chars even with fewer than 80 words is rejected.
+    let long_chars = vec!["verylongidentifiersegment"; 25].join(" ");
+    assert!(long_chars.split_whitespace().count() <= 80);
+    assert!(long_chars.chars().count() > 520);
+    let err = super::ask(
+        &core,
+        &make_req("r2", serde_json::json!({ "question": long_chars })),
+    )
+    .await
+    .expect_err("over 520 visible chars must be rejected");
+    assert!(err.contains("visible chars"), "{err}");
+
+    // A crisp ~55-word ask with very long markdown URLs (including balanced parens) passes even
+    // though raw length exceeds 520 chars.
+    let long_url_a = format!(
+        "https://play.google.com/console/u/0/developers/1234567890/identity-verification/step_(2)?token={}",
+        "a".repeat(260)
+    );
+    let long_url_b = format!(
+        "https://support.google.com/googleplay/android-developer/answer/10788890?hl=en&ref={}",
+        "b".repeat(260)
+    );
+    let crisp = format!(
+        "Submit [Play Console IDV]({long_url_a}) now using the Indian passport and registered business address?\n\
+         Pick: Submit now — Vault passport and DUNS records already match the form fields per [Google's checklist]({long_url_b}).\n\
+         Against: Any address spelling mismatch can trigger a seven-day manual review lock, though our DUNS record matches the passport."
+    );
+    assert!(crisp.chars().count() > 650);
+    let created = super::ask(
+        &core,
+        &make_req("r3", serde_json::json!({ "question": crisp })),
+    )
+    .await
+    .expect("crisp ask with long markdown URLs must pass");
+    let call_id = created["questionId"].as_str().expect("id").to_owned();
+
+    // Editing with an oversized question is rejected and leaves the existing text intact.
+    let edit_err = super::ask(
+        &core,
+        &make_req(
+            "r4",
+            serde_json::json!({ "edit": call_id, "question": essay }),
+        ),
+    )
+    .await
+    .expect_err("edit with 150-word essay must be rejected");
+    assert!(
+        edit_err.contains("max 80 words and 520 chars"),
+        "{edit_err}"
+    );
+    assert_eq!(core.harness().questions.state.locked().open[0].text, crisp);
+
+    // Editing with a short question succeeds.
+    super::ask(
+        &core,
+        &make_req(
+            "r5",
+            serde_json::json!({
+                "edit": call_id,
+                "question": "Submit Play Console IDV now with the Indian passport?\nPick: Submit now — records match.\nAgainst: Mismatch risks a review lock.",
+            }),
+        ),
+    )
+    .await
+    .expect("short edit must pass");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_strips_redundant_option_prefixes_and_keeps_pick_matching() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::person_calls;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+    let draft: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "id": "agent-prefix",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": dir.path(),
+            "title": "Prefix strip test",
+            "permissionMode": "auto",
+        }))
+        .expect("draft");
+    core.workspaces().put_agent_draft(draft).expect("agent");
+
+    let make_req = |id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: path.clone(),
+        agent_id: Some("agent-prefix".into()),
+        method: "ask".into(),
+        params,
+    };
+
+    let created = super::ask(
+        &core,
+        &make_req(
+            "r1",
+            serde_json::json!({
+                "question": "Which rail layout should we ship?",
+                "choices": [
+                    "A · Drop icons",
+                    "B. Group by host",
+                    "C) Flat list",
+                    "Option D: Keep",
+                ],
+                "pick": "A · Drop icons",
+            }),
+        ),
+    )
+    .await
+    .expect("ask should succeed");
+    let call_id = created["questionId"].as_str().expect("id").to_owned();
+    super::settle(&core);
+
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|call| call.id == call_id)
+        .expect("call shown");
+    let labels: Vec<&str> = call.options.iter().map(|opt| opt.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["Drop icons", "Group by host", "Flat list", "Keep"]
+    );
+    assert_eq!(call.pick.as_deref(), Some("1"));
+
+    super::ask(
+        &core,
+        &make_req(
+            "r2",
+            serde_json::json!({
+                "edit": call_id,
+                "pick": "B. Group by host",
+            }),
+        ),
+    )
+    .await
+    .expect("edit pick with prefix should match normalized choice");
+    super::settle(&core);
+
+    let edited = person_calls::shown(&core)
+        .into_iter()
+        .find(|call| call.id == call_id)
+        .expect("edited call shown");
+    assert_eq!(edited.pick.as_deref(), Some("2"));
+}
+
+#[tokio::test]
+async fn read_only_audit_offer_does_not_nudge_unrelated_grok_rule() {
+    use crate::server::{memory, Core, ServerCore};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/giorno-rule-nudge-regression";
+
+    let grok_rule = "Use a new Grok chat (Expert or Auto, signed in, own tab in the Sikemux browser) for questions that need many live sources. Fetch a known doc page directly. Use the Grok bot only when Grok chat's limit has run out.";
+    let commit_rule = "Commit all dirty or pending work, then push local commits and fix any pre-push hook failures.";
+    memory::keep_persons_rule(&core, project, grok_rule.to_owned()).unwrap();
+    memory::keep_persons_rule(&core, project, commit_rule.to_owned()).unwrap();
+
+    let giorno_reply = "The safe part with near-zero runtime risk is strictly the mechanical stuff.\n\nWant me to run a quick read-only audit on Track 1 (`idb`, `FluidAudio`, dead files/examples, and safe test cuts) and give you the exact zero-risk list before we touch a single file?";
+    let matched_giorno: Vec<String> = super::reply::asked_in(giorno_reply)
+        .into_iter()
+        .filter(|ask| ask.polar)
+        .filter_map(|offer| {
+            let work = super::reply::offered_work(&offer.text)?;
+            memory::rule_about(&core, project, &work)
+        })
+        .collect();
+    assert!(
+        matched_giorno.is_empty(),
+        "read-only audit offer must not match Grok rule, got: {matched_giorno:?}"
+    );
+
+    let commit_reply = "All checks are green.\n\nWant me to go ahead and commit and push?";
+    let matched_commit: Vec<String> = super::reply::asked_in(commit_reply)
+        .into_iter()
+        .filter(|ask| ask.polar)
+        .filter_map(|offer| {
+            let work = super::reply::offered_work(&offer.text)?;
+            memory::rule_about(&core, project, &work)
+        })
+        .collect();
+    assert_eq!(matched_commit, vec![commit_rule.to_owned()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_given() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::goals::{first_live_page, set_desks};
+    use crate::server::person_calls;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_view::calls::CallFront;
+    use sikemux_view::goals::{AgentDesk, DeskPage, DesksParams, SIMULATOR_TAB};
+
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(repo.path().to_owned()))
+            .await
+            .expect("project");
+    let project_path = project.path.to_string_lossy().into_owned();
+    for (agent, name) in [("chief", "Chief"), ("worker", "Riehlvelt")] {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": repo.path(),
+                "title": name,
+                "permissionMode": "auto",
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+        let adopted = crate::server::names::Adopted {
+            agent_id: agent,
+            name,
+            project: project_path.clone(),
+            parent: None,
+            provider: "claude",
+            reports: false,
+            task: None,
+        };
+        core.names().adopt(adopted, [agent.to_owned()].into());
+    }
+
+    let pages_dir = data.path().join(crate::pages::FOLDER);
+    let source = repo.path().join("wave1.html");
+    std::fs::write(
+        &source,
+        "<!doctype html><title>Wave 1: 120Hz feel</title><h1>Wave 1</h1>",
+    )
+    .unwrap();
+    let published = crate::pages::publish(&pages_dir, &source, "Wave 1: 120Hz feel").unwrap();
+
+    let make_req = |id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: project_path.clone(),
+        agent_id: Some("chief".into()),
+        method: "agent.ask".into(),
+        params,
+    };
+    let fetch_call = |id: &str| {
+        super::settle(&core);
+        person_calls::shown(&core)
+            .into_iter()
+            .find(|call| call.id == id)
+            .expect("call shown")
+    };
+
+    // 1. Artifact/page desk tabs (both loopback 127.0.0.1/<token>/... URLs and artifact: true)
+    // must never auto-attach as front/tab, with or without an explicit page.
+    let artifact_loopback =
+        "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/caa94d955d1b41af97d9ce4ccf0daba9.html";
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [(
+                "chief".to_owned(),
+                AgentDesk {
+                    pages: vec![DeskPage {
+                        id: "tab-artifact-url".into(),
+                        title: "Harness picker: round 3".into(),
+                        url: artifact_loopback.into(),
+                        artifact: false,
+                    }],
+                    front: Some("tab-artifact-url".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    assert_eq!(first_live_page(&core, "chief"), None);
+
+    let with_page = super::ask(
+        &core,
+        &make_req(
+            "r1",
+            serde_json::json!({
+                "title": "Wave 1 video",
+                "question": "Ship Wave 1 as-is?",
+                "about": "@Riehlvelt",
+                "page": published.id,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(with_page["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    let without_page = super::ask(
+        &core,
+        &make_req(
+            "r2",
+            serde_json::json!({
+                "title": "No page ask",
+                "question": "Proceed with deploy?",
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(without_page["questionId"].as_str().unwrap());
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    // Same check when a tab is explicitly flagged as artifact: true regardless of URL.
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [(
+                "chief".to_owned(),
+                AgentDesk {
+                    pages: vec![DeskPage {
+                        id: "tab-artifact-flag".into(),
+                        title: "Preview".into(),
+                        url: "http://localhost:9999/preview".into(),
+                        artifact: true,
+                    }],
+                    front: Some("tab-artifact-flag".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    assert_eq!(first_live_page(&core, "chief"), None);
+    let flagged_ask = super::ask(
+        &core,
+        &make_req(
+            "r3",
+            serde_json::json!({
+                "title": "Flagged artifact ask",
+                "question": "Ready to ship?",
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(flagged_ask["questionId"].as_str().unwrap());
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    // 2. External browser tab open on desk: Ask with `page` or `pages` and NO `tabId` must attach
+    // only the page(s), never the unrelated leftover browser tab.
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [(
+                "chief".to_owned(),
+                AgentDesk {
+                    pages: vec![DeskPage {
+                        id: "tab-ext".into(),
+                        title: "Storefront Cart".into(),
+                        url: "https://shop.example.com/cart".into(),
+                        artifact: false,
+                    }],
+                    simulator: Some("iPhone 16 Pro".into()),
+                    front: Some("tab-ext".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    assert_eq!(
+        first_live_page(&core, "chief").map(|p| p.id),
+        Some("tab-ext".to_owned())
+    );
+
+    let page_only = super::ask(
+        &core,
+        &make_req(
+            "r4",
+            serde_json::json!({
+                "title": "Wave 1 with external tab",
+                "question": "Approve Wave 1?",
+                "about": "@Riehlvelt",
+                "page": published.id,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(page_only["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    let pages_only = super::ask(
+        &core,
+        &make_req(
+            "r5",
+            serde_json::json!({
+                "title": "Pages list ask",
+                "question": "Approve Wave 1 list?",
+                "pages": [published.id],
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(pages_only["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    // 3. External browser tab open on desk: Ask with NO `page` still auto-attaches `front`;
+    // editing it later to add `page` drops the auto-attached `front`.
+    let browser_ask = super::ask(
+        &core,
+        &make_req(
+            "r6",
+            serde_json::json!({
+                "title": "Free shipping banner",
+                "question": "Keep the free shipping banner on the cart?",
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let browser_ask_id = browser_ask["questionId"].as_str().unwrap().to_owned();
+    let call = fetch_call(&browser_ask_id);
+    assert_eq!(
+        call.front,
+        Some(CallFront::Tab {
+            agent_id: "chief".into(),
+            tab_id: "tab-ext".into(),
+            title: "Storefront Cart".into(),
+            url: "https://shop.example.com/cart".into(),
+        })
+    );
+
+    super::ask(
+        &core,
+        &make_req(
+            "r6-edit",
+            serde_json::json!({
+                "edit": browser_ask_id,
+                "page": published.id,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(&browser_ask_id);
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(call.front, None);
+
+    // Explicit `tabId` (browser tab or "simulator") continues to work even when `page` is given.
+    let explicit_tab = super::ask(
+        &core,
+        &make_req(
+            "r7",
+            serde_json::json!({
+                "title": "Explicit browser takeover",
+                "question": "Complete login in this tab.",
+                "page": published.id,
+                "tabId": "tab-ext",
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(explicit_tab["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(
+        call.tab.as_ref().map(|t| t.tab_id.as_str()),
+        Some("tab-ext")
+    );
+    assert_eq!(call.front, None);
+
+    let explicit_sim = super::ask(
+        &core,
+        &make_req(
+            "r8",
+            serde_json::json!({
+                "title": "Explicit simulator handoff",
+                "question": "Approve Face ID on simulator.",
+                "page": published.id,
+                "tabId": SIMULATOR_TAB,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(explicit_sim["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(
+        call.front,
+        Some(CallFront::Simulator {
+            agent_id: "chief".into(),
+            device: "iPhone 16 Pro".into(),
+            named: true,
+        })
+    );
 }

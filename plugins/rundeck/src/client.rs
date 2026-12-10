@@ -187,6 +187,11 @@ pub async fn post_empty_json<T: DeserializeOwned>(
     request_as(session, Method::POST, endpoint, None, &[]).await
 }
 
+pub async fn delete_empty(session: &Session, endpoint: &str) -> RundeckResult<()> {
+    let answer = send(session, API_VERSION, Method::DELETE, endpoint, None, &[]).await?;
+    classify(answer.status, &answer.bytes).map(|_| ())
+}
+
 fn decode<T: DeserializeOwned>(answer: Answer) -> RundeckResult<T> {
     let value = classify(answer.status, &answer.bytes)?;
     serde_json::from_value::<T>(value).map_err(RundeckError::from)

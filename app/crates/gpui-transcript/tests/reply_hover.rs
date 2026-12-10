@@ -50,6 +50,7 @@ struct HoverState {
     transitions: usize,
     button_clicks: usize,
     link_clicks: usize,
+    quotes: Vec<String>,
 }
 
 struct Shell {
@@ -143,7 +144,7 @@ fn build_harness(
         let button = {
             let hover = draw_hover.clone();
             Rc::new(
-                move |place: usize, _: String, _: bool, _: &mut Window, _: &mut App| {
+                move |place: usize, quote: String, _: bool, _: &mut Window, _: &mut App| {
                     let hover = hover.clone();
                     div()
                         .id(("reply-btn", place))
@@ -151,7 +152,11 @@ fn build_harness(
                         .w(px(REPLY_BUTTON))
                         .h(px(26.))
                         .clicks(move |_, _, cx| {
-                            hover.update(cx, |state, _| state.button_clicks += 1);
+                            let quote = quote.clone();
+                            hover.update(cx, |state, _| {
+                                state.button_clicks += 1;
+                                state.quotes.push(quote);
+                            });
                         })
                         .into_any_element()
                 },
@@ -167,6 +172,7 @@ fn build_harness(
                 on_hover,
                 on_point,
                 button,
+                copy: Rc::new(|id, _, _, _| div().id(id).size(px(24.)).into_any_element()),
             }),
             ..(*pen.style()).clone()
         });
@@ -415,5 +421,89 @@ fn tall_narrow_message_keeps_reply_button_clear_of_text(cx: &mut TestAppContext)
         cx.read(|cx| hover.read(cx).link_clicks),
         0,
         "Tall narrow paragraph text must stay left of the reply button gutter"
+    );
+}
+
+/// Reported: under "02 What exists today", hovering the first sub-bullet lit the whole item and
+/// its reply quoted every sub-bullet with it.
+#[gpui::test]
+fn nested_list_items_reply_one_at_a_time(cx: &mut TestAppContext) {
+    let doc = Markdown::new(
+        &json!([{"t": "ol", "c": [
+            {"t": "li", "c": ["Plans for sharing"]},
+            {"t": "li", "c": [
+                "What exists today for ",
+                {"t": "strong", "c": ["Draft"]},
+                " sharing:",
+                {"t": "ul", "c": [
+                    {"t": "li", "c": ["Links open read only"]},
+                    {"t": "li", "c": [
+                        "Comments stay private",
+                        {"t": "ol", "c": [{"t": "li", "c": ["Even for admins"]}]},
+                    ]},
+                    {"t": "li", "c": [{"t": "p", "c": ["Nothing expires"]}]},
+                ]},
+                "Said after the list.",
+            ]},
+        ]}]),
+        0,
+    );
+
+    let width = px(960.);
+    let (hover, transcript) = build_harness(cx, width, doc);
+    let (_, cx) = cx.add_window_view(|_, _| Shell {
+        width,
+        transcript,
+        _hover: hover.clone(),
+    });
+    cx.run_until_parked();
+
+    let col = cx.debug_bounds("col-0").expect("column is drawn");
+    let x = col.origin.x + px(ROW_SIDE + 60.);
+    let mut seen: Vec<(usize, Pixels)> = Vec::new();
+    let mut y = col.origin.y + px(2.);
+    while y < col.bottom() {
+        cx.simulate_mouse_move(point(x, y), None, Modifiers::none());
+        cx.run_until_parked();
+        let part = cx.read(|cx| hover.read(cx).part);
+        if let Some(part) = part {
+            if seen.last().is_none_or(|(last, _)| *last != part) {
+                seen.push((part, y));
+            }
+        }
+        y += px(2.);
+    }
+    let order: Vec<usize> = seen.iter().map(|(part, _)| *part).collect();
+    assert_eq!(
+        order,
+        vec![0, 1, 2, 3, 4, 5, 6],
+        "each stretch is its own part, in order"
+    );
+
+    for (_, y) in &seen {
+        cx.simulate_mouse_move(point(x, *y), None, Modifiers::none());
+        cx.run_until_parked();
+        let buttons = cx
+            .debug_bounds("reply-btn")
+            .expect("hovered part shows its button");
+        assert!(
+            (buttons.center().y - *y).abs() < px(20.),
+            "the button sits beside the hovered line"
+        );
+        cx.simulate_click(buttons.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+    let quotes = cx.read(|cx| hover.read(cx).quotes.clone());
+    assert_eq!(
+        quotes,
+        vec![
+            "Plans for sharing",
+            "What exists today for **Draft** sharing:",
+            "Links open read only",
+            "Comments stay private",
+            "Even for admins",
+            "Nothing expires",
+            "Said after the list.",
+        ]
     );
 }

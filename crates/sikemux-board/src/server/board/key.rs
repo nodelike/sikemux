@@ -92,6 +92,7 @@ impl Board {
         }
         self.next = self.next.max(other.next + offset);
         self.decided.fold(other.decided, card);
+        self.receipts.fold(other.receipts, card);
         self.places.take();
     }
 
@@ -102,7 +103,11 @@ impl Board {
     /// since this host is the project's home now, and keeps its own only when `other` had none.
     pub(super) fn merge(&mut self, other: Board, archived: &HashSet<(u64, u64)>) {
         let shared_with = other.settings.shared_with.clone();
+        if shared_with.is_some() {
+            self.share_paused = other.share_paused;
+        }
         self.settings.shared_with = shared_with.or(self.settings.shared_with.take());
+        self.shared_children = other.shared_children.or(self.shared_children.take());
         let cards: Vec<Card> = (other.cards.into_iter())
             .filter(|card| !archived.contains(&(card.id, card.at)))
             .collect();
@@ -126,6 +131,7 @@ impl Board {
             }
         }
         self.decided.merge(other.decided, card);
+        self.receipts.merge(other.receipts, card);
         self.places.take();
     }
 }

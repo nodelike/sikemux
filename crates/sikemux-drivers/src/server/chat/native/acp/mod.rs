@@ -52,7 +52,7 @@ pub struct Asked {
 
 const COMPACT: &str = "compact";
 const MID_TURN_BOUNDARY_DEBOUNCE: Duration = Duration::from_millis(250);
-const MID_TURN_CONTINUE: &str = "Context was automatically compacted at the 150K token cap. Continue your task from where you left off without repeating completed work.";
+const MID_TURN_CONTINUE: &str = "Context was automatically compacted near its window limit. Continue your task from where you left off without repeating completed work.";
 
 /// How long a reply the agent began on its own stays quiet after its usage before it counts as over.
 const UNPROMPTED_QUIET: Duration = Duration::from_secs(3);
@@ -277,8 +277,8 @@ fn set(value: &mut Value, key: &str, field: Value) {
 enum MidTurnCompact {
     #[default]
     Idle,
-    /// Usage crossed the 150K cap mid-turn; waiting for in-flight tool calls and permissions to
-    /// clear before pausing the turn at a step boundary.
+    /// Usage crossed the window compaction cap mid-turn; waiting for in-flight tool calls and
+    /// permissions to clear before pausing the turn at a step boundary.
     Pending,
     /// Sent `session/cancel` at a clean step boundary; waiting for the paused prompt to settle.
     Cancelling { turn: u64 },
@@ -357,6 +357,12 @@ struct Turns {
     /// prompted, so its end can tell an error it recorded since.
     #[serde(skip)]
     log: Option<(String, i64)>,
+    /// The turn last retried once after an Antigravity error step that ran no tool calls.
+    #[serde(skip)]
+    retried_turn: Option<u64>,
+    /// Whether any tool call ran in the active turn (used to gate poisoned-session recovery).
+    #[serde(skip)]
+    turn_had_tools: bool,
     #[serde(default)]
     session_id: String,
     #[serde(default)]
@@ -367,6 +373,8 @@ struct Turns {
     manual_compact_turn: Option<u64>,
     #[serde(default)]
     last_used: u64,
+    #[serde(default)]
+    context_window: u64,
     #[serde(skip)]
     in_flight_tools: HashSet<String>,
     #[serde(skip)]
@@ -405,10 +413,26 @@ impl Turns {
         self.unanswered > 0 || self.mid_turn_compact == MidTurnCompact::Compacting { turn }
     }
 
+    fn compact_threshold(&self) -> u64 {
+        let window = if self.context_window > 0 {
+            self.context_window
+        } else {
+            crate::server::chat::cap::effective_window("antigravity", None)
+        };
+        crate::server::chat::cap::antigravity_compact_at(window)
+    }
+
+    fn compact_step(&self) -> u64 {
+        let window = if self.context_window > 0 {
+            self.context_window
+        } else {
+            crate::server::chat::cap::effective_window("antigravity", None)
+        };
+        crate::server::chat::cap::antigravity_mid_turn_step(window)
+    }
+
     fn mid_turn_compact_due(&self, used: u64) -> bool {
-        let cap = self
-            .next_compact_at
-            .max(crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT);
+        let cap = self.next_compact_at.max(self.compact_threshold());
         self.native_compact
             && self.mid_turn_compact == MidTurnCompact::Idle
             && !self.compacting
@@ -539,10 +563,14 @@ struct Driver {
     compact: &'static str,
     free_models: bool,
     antigravity: bool,
+    /// The Antigravity account folder this chat runs on, when on an added account.
+    account_config: Option<String>,
     /// Antigravity's subagent conversations whose cards the chat shows.
     subagents: antigravity::Taken,
     /// In-flight Antigravity gateway tool calls, by `toolCallId`.
     gateway_calls: Arc<antigravity::GatewayCalls>,
+    /// Queued live `ask_question` inputs awaiting their `elicitation/create` RPC.
+    asked_questions: Arc<antigravity::AskedQuestions>,
 }
 
 impl Driver {
@@ -697,9 +725,13 @@ impl Driver {
         };
         let status = update.get("status").and_then(Value::as_str);
         let finished = matches!(status, Some("completed" | "failed" | "cancelled"));
+        let reloading = self.sink.reloading();
         let should_cancel = {
             let mut turns = self.turns.locked();
             turns.boundary_token = turns.boundary_token.wrapping_add(1);
+            if !reloading && !sikemux_fold::update::is_steps_tool(update) {
+                turns.turn_had_tools = true;
+            }
             if finished {
                 turns.in_flight_tools.remove(id);
                 turns.mid_turn_compact == MidTurnCompact::Pending && turns.at_clean_boundary()
@@ -928,11 +960,9 @@ impl Driver {
             }) || (continued && carried_on);
             if !user_cancelled {
                 if succeeded {
-                    turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT.max(
-                        used.saturating_add(
-                            crate::server::chat::cap::ANTIGRAVITY_MID_TURN_COMPACT_STEP,
-                        ),
-                    );
+                    turns.next_compact_at = turns
+                        .compact_threshold()
+                        .max(used.saturating_add(turns.compact_step()));
                 } else {
                     turns.next_compact_at = u64::MAX;
                 }
@@ -1140,23 +1170,17 @@ impl Driver {
                         response: Some(response),
                     }
                 } else if let Some((session, before)) = self.turns.locked().log.take() {
-                    let sink = self.sink.clone();
+                    let driver = self.clone();
                     tokio::spawn(async move {
-                        let failure = tokio::task::spawn_blocking(move || {
-                            sessions::antigravity::turn_error(&session, before)
-                                .map(antigravity::turn_failure)
+                        let read = tokio::task::spawn_blocking(move || {
+                            let error = sessions::antigravity::turn_error(&session, before)?;
+                            let last = sessions::antigravity::last_step(&session);
+                            Some((error, (session, last)))
                         })
                         .await
                         .ok()
                         .flatten();
-                        let end = match failure {
-                            Some(failure) => TurnEnd::Failed {
-                                failure,
-                                response: Some(response),
-                            },
-                            None => TurnEnd::Completed(response),
-                        };
-                        sink.end_turn(turn, end);
+                        driver.finish_antigravity_turn(turn, response, read).await;
                     });
                     return;
                 } else {
@@ -1202,6 +1226,80 @@ impl Driver {
         self.sink.end_turn(turn, end);
     }
 
+    async fn finish_antigravity_turn(
+        &self,
+        turn: u64,
+        response: Value,
+        read: Option<(sessions::antigravity::TurnError, (String, i64))>,
+    ) {
+        let end = match read {
+            Some((mut error, log)) => {
+                if let Some(prompt) = antigravity::retry_prompt(&error) {
+                    if self.answer_again(turn, log, prompt) {
+                        return;
+                    }
+                }
+                let turn_had_tools = self.turns.locked().turn_had_tools;
+                if !turn_had_tools && antigravity::is_poisoned_session(&error) {
+                    TurnEnd::PoisonedSession {
+                        failure: antigravity::step_failure(error),
+                        response: Some(response),
+                    }
+                } else {
+                    if error.verify_at.is_none() && antigravity::is_validation_required(&error) {
+                        error.verify_at = sessions::antigravity::load_code_assist_verify_url(
+                            self.account_config.as_deref(),
+                        )
+                        .await;
+                    }
+                    TurnEnd::Failed {
+                        failure: antigravity::step_failure(error),
+                        response: Some(response),
+                    }
+                }
+            }
+            None => TurnEnd::Completed(response),
+        };
+        self.sink.end_turn(turn, end);
+    }
+
+    /// Retries an Antigravity turn once when Google dropped or paused a step before any tool
+    /// calls ran. `log` is where its steps stand now.
+    fn answer_again(&self, turn: u64, log: (String, i64), prompt: &str) -> bool {
+        let request = {
+            let mut turns = self.turns.locked();
+            if turns.retried_turn == Some(turn)
+                || turns.prompted != turn
+                || turns.cancelled == turn
+                || turns.gone
+                || turns.session_id.is_empty()
+            {
+                return false;
+            }
+            let request = prompt_blocks(
+                prompt.to_owned(),
+                Vec::new(),
+                Vec::new(),
+                turns.embedded_context,
+            )
+            .and_then(|blocks| params(PromptRequest::new(turns.session_id.clone(), blocks)));
+            let Ok(request) = request else {
+                return false;
+            };
+            turns.retried_turn = Some(turn);
+            turns.unanswered = 1;
+            turns.log = Some(log);
+            request
+        };
+        if self.send_prompt(turn, request).is_err() {
+            let mut turns = self.turns.locked();
+            turns.unanswered = 0;
+            turns.log = None;
+            return false;
+        }
+        true
+    }
+
     fn ask(&self, id: Value, mut request: Value) {
         if self.antigravity {
             {
@@ -1213,6 +1311,16 @@ impl Driver {
         }
         self.sink
             .ask(request, Asked { id }, |reply| self.responder(reply));
+    }
+
+    fn handle_elicitation(&self, id: Value, params: Value) {
+        let input = self
+            .asked_questions
+            .take()
+            .unwrap_or_else(|| antigravity::elicitation_questions(&params));
+        let told = self.sink.question(&input);
+        self.rpc
+            .respond(id, antigravity::elicitation_told(&params, &told));
     }
 
     fn responder(&self, reply: Asked) -> Respond {
@@ -1405,15 +1513,33 @@ impl Reads for Driver {
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if UpdateKind::of(&update) == Some(UpdateKind::UsageUpdate)
+                    && !self.sink.reloading()
+                {
+                    if let Some(size) = update
+                        .get("size")
+                        .and_then(Value::as_u64)
+                        .filter(|size| *size > 0)
+                    {
+                        self.sink.context_window(size);
+                    }
+                }
                 if self.antigravity {
                     if advertises_compact(&update, self.compact) {
                         self.turns.locked().native_compact = true;
                     }
                     if UpdateKind::of(&update) == Some(UpdateKind::UsageUpdate) {
+                        let reported_size = update
+                            .get("size")
+                            .and_then(Value::as_u64)
+                            .filter(|size| *size > 0);
                         if let Some(used) = update.get("used").and_then(Value::as_u64) {
                             let (compacting, continued, schedule_boundary) = {
                                 let mut turns = self.turns.locked();
                                 turns.last_used = used;
+                                if let Some(size) = reported_size {
+                                    turns.context_window = size;
+                                }
                                 let schedule = if !self.sink.reloading()
                                     && !turns.compacting
                                     && turns.mid_turn_compact_due(used)
@@ -1469,6 +1595,9 @@ impl Reads for Driver {
                         }
                     }
                     self.track_antigravity_tool(&update);
+                    if !self.sink.reloading() {
+                        self.asked_questions.record(&update);
+                    }
                     if let Some((card, prompt)) = antigravity::spawn(&update) {
                         if card.is_null() {
                             return;
@@ -1477,6 +1606,12 @@ impl Reads for Driver {
                             self.follow_subagent(session_id, &card, prompt);
                         }
                         return self.sink.update(session_id, card);
+                    }
+                    if let Some(plan) = antigravity::plan_update(&update) {
+                        if plan.is_null() {
+                            return;
+                        }
+                        return self.sink.update(session_id, plan);
                     }
                     antigravity::as_common_call(
                         &mut update,
@@ -1494,6 +1629,11 @@ impl Reads for Driver {
             {
                 self.ask(id, params);
             }
+            Some(Incoming::Request { id, method, params })
+                if self.antigravity && method == "elicitation/create" =>
+            {
+                self.handle_elicitation(id, params);
+            }
             Some(Incoming::Request { id, method, .. }) => self
                 .rpc
                 .refuse(id, &format!("Sikemux does not handle {method}")),
@@ -1509,6 +1649,7 @@ impl Reads for Driver {
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
             turns.in_flight_tools.clear();
+            turns.turn_had_tools = false;
             turns.pending_permissions = 0;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);
@@ -1520,6 +1661,7 @@ impl Reads for Driver {
         if was_compacting {
             self.sink.compaction_over();
         }
+        self.asked_questions.clear();
         self.rpc.close();
     }
 }
@@ -1572,7 +1714,7 @@ fn spawn(
     let (mut args, mut env) = match is_antigravity(launch) {
         true => (
             antigravity::launch_args(launch.permission_mode),
-            antigravity::launch_env(&launch.env),
+            antigravity::launch_env(&launch.env, launch.model.as_deref()),
         ),
         false => (Vec::new(), Vec::new()),
     };
@@ -1583,9 +1725,14 @@ fn spawn(
     Process::spawn(launch, args, env)
 }
 
-fn initialize() -> InitializeRequest {
+fn initialize(antigravity: bool) -> InitializeRequest {
+    let capabilities = if antigravity {
+        air::antigravity_client_capabilities()
+    } else {
+        air::client_capabilities()
+    };
     InitializeRequest::new(ProtocolVersion::V1)
-        .client_capabilities(air::client_capabilities())
+        .client_capabilities(capabilities)
         .client_info(Implementation::new("sikemux", env!("CARGO_PKG_VERSION")))
 }
 
@@ -1641,8 +1788,11 @@ impl Acp {
             compact: compact_word(launch),
             free_models: on_free_models(launch),
             antigravity: is_antigravity(launch),
+            account_config: crate::launch::named_account("antigravity", &launch.env)
+                .map(str::to_owned),
             subagents: Default::default(),
             gateway_calls: Arc::default(),
+            asked_questions: Arc::default(),
         };
         let (reading, _) = Reading::start(driver.clone(), lines);
         let failed = |error: String| process.start_error(error);
@@ -1651,7 +1801,7 @@ impl Acp {
             biased;
             result = driver.call(
                 AGENT_METHOD_NAMES.initialize,
-                initialize(),
+                initialize(driver.antigravity),
                 Some(ANSWER_WAIT),
             ) => match result {
                 Err(error)
@@ -1739,6 +1889,12 @@ impl Acp {
             turns.session_id = session_id.clone();
             turns.embedded_context = embedded_context;
             turns.images = images;
+            if driver.antigravity {
+                turns.context_window = crate::server::chat::cap::effective_window(
+                    "antigravity",
+                    launch.model.as_deref(),
+                );
+            }
         }
         if let Some(account) = account {
             if !account.confirmed().await {
@@ -1821,15 +1977,24 @@ impl Acp {
         Ok(())
     }
 
-    fn antigravity_system_prompt(tools: Option<&str>, brief: Option<&str>) -> Option<String> {
-        let tools = tools.filter(|text| !text.trim().is_empty());
-        let brief = brief.filter(|text| !text.trim().is_empty());
-        match (tools, brief) {
-            (Some(tools), Some(brief)) => Some(format!("{tools}\n\n{brief}")),
-            (Some(tools), None) => Some(tools.to_owned()),
-            (None, Some(brief)) => Some(brief.to_owned()),
-            (None, None) => None,
+    fn antigravity_system_prompt(
+        tools: Option<&str>,
+        extras: &[&str],
+        brief: Option<&str>,
+    ) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(tools) = tools.filter(|text| !text.trim().is_empty()) {
+            parts.push(tools);
         }
+        for extra in extras {
+            if !extra.trim().is_empty() {
+                parts.push(extra);
+            }
+        }
+        if let Some(brief) = brief.filter(|text| !text.trim().is_empty()) {
+            parts.push(brief);
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     fn session_meta(
@@ -1840,14 +2005,30 @@ impl Acp {
     ) -> Option<Meta> {
         let mut meta = native::session_meta(&launch.provider);
         if driver.antigravity {
-            let tools = servers::offers_sikemux_tools(servers)
-                .then(|| driver.sink.tool_instructions())
-                .flatten();
-            if let Some(append) = Self::antigravity_system_prompt(tools, brief) {
-                meta.get_or_insert_with(Meta::new).insert(
-                    "antigravity".into(),
-                    json!({ "systemPrompt": { "append": append } }),
+            let offers = servers::offers_sikemux_tools(servers);
+            let tools = offers.then(|| driver.sink.tool_instructions()).flatten();
+            let extras: &[&str] = if offers {
+                &[
+                    crate::server::gestures::PERSONALITY,
+                    crate::server::gestures::CHAT_VISUALS,
+                    antigravity::COLLISIONS,
+                ]
+            } else {
+                &[]
+            };
+            let mut ag = serde_json::Map::new();
+            if let Some(append) = Self::antigravity_system_prompt(tools, extras, brief) {
+                ag.insert("systemPrompt".into(), json!({ "append": append }));
+            }
+            if offers {
+                ag.insert(
+                    "eagerMcpServers".into(),
+                    json!([crate::launch::tools::TOOLS_SERVER]),
                 );
+            }
+            if !ag.is_empty() {
+                meta.get_or_insert_with(Meta::new)
+                    .insert("antigravity".into(), Value::Object(ag));
             }
         }
         meta
@@ -2130,10 +2311,11 @@ impl Backend for Acp {
             turns.manual_compact_turn = manual_compact.then_some(turn);
             turns.session_id = self.kept.session_id.clone();
             turns.in_flight_tools.clear();
+            turns.turn_had_tools = false;
             turns.pending_permissions = 0;
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.next_compact_at = turns.compact_threshold();
             turns.mid_turn_compactions = 0;
             turns.steered_during_compact.clear();
             turns.boundary_token = turns.boundary_token.wrapping_add(1);
@@ -2324,8 +2506,11 @@ impl Backend for Acp {
             compact: compact_word(launch),
             free_models: on_free_models(launch),
             antigravity: is_antigravity(launch),
+            account_config: crate::launch::named_account("antigravity", &launch.env)
+                .map(str::to_owned),
             subagents: Default::default(),
             gateway_calls: Arc::new(antigravity::GatewayCalls::restored(state.gateway_calls)),
+            asked_questions: Arc::default(),
         };
         let (reading, _) = Reading::start(driver.clone(), lines);
         if adopted.stale_compacting {
@@ -2388,18 +2573,37 @@ mod tests {
         assert!(!Acp::supports_instructions(&test_launch("grok")));
         assert!(!Acp::supports_instructions(&test_launch("hermes")));
         assert_eq!(
-            Acp::antigravity_system_prompt(Some("TOOLS"), Some("BRIEF")).as_deref(),
+            Acp::antigravity_system_prompt(Some("TOOLS"), &[], Some("BRIEF")).as_deref(),
             Some("TOOLS\n\nBRIEF")
         );
         assert_eq!(
-            Acp::antigravity_system_prompt(None, Some("BRIEF")).as_deref(),
+            Acp::antigravity_system_prompt(
+                Some("TOOLS"),
+                &[
+                    crate::server::gestures::PERSONALITY,
+                    crate::server::gestures::CHAT_VISUALS,
+                    antigravity::COLLISIONS,
+                ],
+                Some("BRIEF"),
+            )
+            .as_deref()
+            .map(|text| (
+                text.contains("[gif:"),
+                text.contains("```mermaid"),
+                text.contains("ask_question"),
+                text.contains("trigger_add"),
+            )),
+            Some((true, true, true, true))
+        );
+        assert_eq!(
+            Acp::antigravity_system_prompt(None, &[], Some("BRIEF")).as_deref(),
             Some("BRIEF")
         );
         assert_eq!(
-            Acp::antigravity_system_prompt(Some("TOOLS"), Some("   ")).as_deref(),
+            Acp::antigravity_system_prompt(Some("TOOLS"), &[], Some("   ")).as_deref(),
             Some("TOOLS")
         );
-        assert_eq!(Acp::antigravity_system_prompt(None, None), None);
+        assert_eq!(Acp::antigravity_system_prompt(None, &[], None), None);
     }
 
     #[test]
@@ -2422,6 +2626,7 @@ mod tests {
         ended: Mutex<Vec<(u64, TurnEnd)>>,
         compacted: Mutex<Vec<u64>>,
         updates: Mutex<Vec<Value>>,
+        questions: Mutex<Vec<Value>>,
         work_started: Mutex<usize>,
         after_compact: Mutex<Option<String>>,
         done: tokio::sync::Notify,
@@ -2433,6 +2638,7 @@ mod tests {
                 ended: Mutex::new(Vec::new()),
                 compacted: Mutex::new(Vec::new()),
                 updates: Mutex::new(Vec::new()),
+                questions: Mutex::new(Vec::new()),
                 work_started: Mutex::new(0),
                 after_compact: Mutex::new(None),
                 done: tokio::sync::Notify::new(),
@@ -2518,8 +2724,9 @@ mod tests {
             self.done.notify_one();
         }
         fn letter_unread(&self, _text: String) {}
-        fn question(&self, _input: &Value) -> String {
-            String::new()
+        fn question(&self, input: &Value) -> String {
+            self.questions.locked().push(input.clone());
+            "Sikemux put this question to the person in place of this tool.".to_owned()
         }
         fn ask_dialog(
             &self,
@@ -2556,10 +2763,69 @@ mod tests {
             compact: COMPACT,
             free_models: false,
             antigravity: true,
+            account_config: None,
             subagents: Default::default(),
             gateway_calls: Arc::default(),
+            asked_questions: Arc::default(),
         };
         (driver, sink, rx)
+    }
+
+    #[tokio::test]
+    async fn antigravity_intercepts_ask_question_elicitation_into_sikemux_questions() {
+        let (mut driver, sink, mut rx) = test_driver();
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "ask-1",
+                    "name": "ask_question",
+                    "title": "Run ask_question",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "questions": [{
+                            "question": "Ship now?",
+                            "options": ["(Recommended) Yes", "Hold"]
+                        }]
+                    }
+                }
+            }
+        }));
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "sessionId": "ses-1",
+                "message": "Ship now?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q0": { "type": "string", "title": "Ship now?", "enum": ["Yes", "Hold"] },
+                        "q0_other": { "type": "string", "title": "Other" }
+                    }
+                }
+            }
+        }));
+        let reply = rx.recv().await.expect("elicitation response");
+        assert_eq!(reply["id"], 77);
+        assert_eq!(reply["result"]["action"], "accept");
+        assert_eq!(
+            reply["result"]["content"]["q0_other"],
+            "Sikemux put this question to the person in place of this tool."
+        );
+        let asked = sink.questions.locked().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["questions"][0]["question"], "Ship now?");
+        assert_eq!(
+            asked[0]["questions"][0]["options"],
+            json!(["(Recommended) Yes", "Hold"])
+        );
     }
 
     #[tokio::test]
@@ -2697,14 +2963,30 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-cap".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(1, json!({ "sessionId": "ses-cap", "prompt": ["work"] }))
             .expect("initial prompt");
         let initial = rx.recv().await.expect("initial session/prompt");
 
-        // Tool call is in progress when usage crosses 150K: must NOT cancel mid-tool.
+        // 156K on a 1M model must NOT trigger premature compaction.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cap",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 156_000,
+                    "size": 1_000_000
+                }
+            }
+        }));
+        assert_eq!(driver.turns.locked().mid_turn_compact, MidTurnCompact::Idle);
+
+        // Tool call is in progress when usage crosses the 75% window cap (750K): must NOT cancel mid-tool.
         driver.message(json!({
             "jsonrpc": "2.0",
             "method": CLIENT_METHOD_NAMES.session_update,
@@ -2725,7 +3007,7 @@ mod tests {
                 "sessionId": "ses-cap",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 156_000,
+                    "used": 760_000,
                     "size": 1_000_000
                 }
             }
@@ -2831,22 +3113,35 @@ mod tests {
             unanswered: 1,
             native_compact: true,
             session_id: "ses-high".to_owned(),
+            context_window: 200_000,
             next_compact_at: crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT,
             ..Turns::default()
         };
         assert!(!turns.mid_turn_compact_due(149_999));
         assert!(turns.mid_turn_compact_due(150_000));
 
-        // Simulate post-compact usage staying at 155K: next trigger bumps by 30K step.
-        turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT
-            .max(155_000 + crate::server::chat::cap::ANTIGRAVITY_MID_TURN_COMPACT_STEP);
+        // Simulate post-compact usage staying at 155K on a 200K model: next trigger bumps by 30K step.
+        turns.next_compact_at = turns
+            .compact_threshold()
+            .max(155_000 + turns.compact_step());
         assert!(!turns.mid_turn_compact_due(160_000));
         assert!(!turns.mid_turn_compact_due(184_999));
         assert!(turns.mid_turn_compact_due(185_000));
 
+        // 1M frontier window scales cap to 750K with 100K backoff step.
+        turns.context_window = 1_000_000;
+        turns.next_compact_at = turns.compact_threshold();
+        assert!(!turns.mid_turn_compact_due(749_999));
+        assert!(turns.mid_turn_compact_due(750_000));
+        turns.next_compact_at = turns
+            .compact_threshold()
+            .max(760_000 + turns.compact_step());
+        assert!(!turns.mid_turn_compact_due(859_999));
+        assert!(turns.mid_turn_compact_due(860_000));
+
         // Reaching max compactions stops further mid-turn triggers.
         turns.mid_turn_compactions = crate::server::chat::cap::ANTIGRAVITY_MAX_MID_TURN_COMPACTIONS;
-        assert!(!turns.mid_turn_compact_due(300_000));
+        assert!(!turns.mid_turn_compact_due(950_000));
     }
 
     #[tokio::test]
@@ -2859,7 +3154,8 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-cont".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(1, json!({ "sessionId": "ses-cont", "prompt": ["work"] }))
@@ -2873,7 +3169,7 @@ mod tests {
                 "sessionId": "ses-cont",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 156_000,
+                    "used": 760_000,
                     "size": 1_000_000
                 }
             }
@@ -2984,7 +3280,8 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-handover".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(
@@ -3001,7 +3298,7 @@ mod tests {
                 "sessionId": "ses-handover",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 156_000,
+                    "used": 760_000,
                     "size": 1_000_000
                 }
             }
@@ -3055,8 +3352,10 @@ mod tests {
             compact: COMPACT,
             free_models: false,
             antigravity: true,
+            account_config: None,
             subagents: Default::default(),
             gateway_calls: Arc::default(),
+            asked_questions: Arc::default(),
         };
 
         // Tool calls and messages arriving after core takeover must remain visible.
@@ -3203,7 +3502,8 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-steer-compact".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(
@@ -3218,7 +3518,7 @@ mod tests {
             "method": CLIENT_METHOD_NAMES.session_update,
             "params": {
                 "sessionId": "ses-steer-compact",
-                "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
+                "update": { "sessionUpdate": "usage_update", "used": 760_000, "size": 1_000_000 }
             }
         }));
         let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -3465,7 +3765,8 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-media".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(1, json!({ "sessionId": "ses-media", "prompt": ["work"] }))
@@ -3477,7 +3778,7 @@ mod tests {
             "method": CLIENT_METHOD_NAMES.session_update,
             "params": {
                 "sessionId": "ses-media",
-                "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
+                "update": { "sessionUpdate": "usage_update", "used": 760_000, "size": 1_000_000 }
             }
         }));
         let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -3494,6 +3795,14 @@ mod tests {
             .expect("/compact sent")
             .expect("compact payload");
 
+        #[cfg(unix)]
+        let steer_paths = vec!["/tmp/shot-1.png".to_owned(), "/tmp/shot-2.jpg".to_owned()];
+        #[cfg(windows)]
+        let steer_paths = vec![
+            r"C:\tmp\shot-1.png".to_owned(),
+            r"C:\tmp\shot-2.jpg".to_owned(),
+        ];
+
         // Steering a message with image paths and context during compaction must buffer and return
         // Injected (never PromptRequired), preserving attachments and order.
         let steered = driver
@@ -3504,7 +3813,7 @@ mod tests {
                 Prompt {
                     message_id: None,
                     text: "[Image #1] tf is this [Image #2]".to_owned(),
-                    paths: vec!["/tmp/shot-1.png".to_owned(), "/tmp/shot-2.jpg".to_owned()],
+                    paths: steer_paths,
                     context: vec![ChatContext {
                         uri: "sikemux://note/1".to_owned(),
                         title: "Note".to_owned(),
@@ -3576,6 +3885,11 @@ mod tests {
             .expect("initial prompt");
         let initial = rx.recv().await.expect("initial session/prompt");
 
+        #[cfg(unix)]
+        let steer_paths = vec!["/tmp/screen.png".to_owned()];
+        #[cfg(windows)]
+        let steer_paths = vec![r"C:\tmp\screen.png".to_owned()];
+
         // User steers while mid-turn compact is Pending (waiting on a tool).
         let steered = driver
             .steer_into_turn(
@@ -3585,7 +3899,7 @@ mod tests {
                 Prompt {
                     message_id: None,
                     text: "check this screenshot".to_owned(),
-                    paths: vec!["/tmp/screen.png".to_owned()],
+                    paths: steer_paths,
                     context: Vec::new(),
                     letter: false,
                     resent: false,
@@ -3621,5 +3935,351 @@ mod tests {
             .expect("turn completes after flushed steer");
         assert_eq!(turn, 1);
         assert!(matches!(end, TurnEnd::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn antigravity_gives_a_dropped_answer_again_once_per_turn() {
+        let (driver, _sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 4;
+            turns.session_id = "ses-1".to_owned();
+        }
+        assert!(driver.answer_again(4, ("ses-1".to_owned(), 8555), antigravity::ANSWER_AGAIN));
+        let again = rx.recv().await.expect("prompt sent again");
+        assert_eq!(again["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert_eq!(
+            again["params"]["prompt"][0]["text"],
+            antigravity::ANSWER_AGAIN
+        );
+        assert_eq!(driver.turns.locked().log, Some(("ses-1".to_owned(), 8555)));
+
+        assert!(!driver.answer_again(4, ("ses-1".to_owned(), 8557), antigravity::ANSWER_AGAIN));
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+
+        let failure = antigravity::step_failure(sessions::antigravity::TurnError {
+            said: "INVALID_ARGUMENT (code 400): Request contains an invalid argument.".to_owned(),
+            verify_at: None,
+            after_answer: true,
+            had_response_id: true,
+            ran_tools: false,
+        });
+        assert_eq!(failure.title, antigravity::DROPPED_ANSWER);
+        assert_eq!(
+            failure.details.as_deref(),
+            Some("INVALID_ARGUMENT (code 400): Request contains an invalid argument.")
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_retries_403_validation_required_once_and_completes_cleanly() {
+        let (driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 7;
+            turns.session_id = "ses-verify".to_owned();
+        }
+        let first_url = "https://accounts.google.com/v3/signin/continue?plt=FIRST";
+        let error = sessions::antigravity::TurnError {
+            said: "PERMISSION_DENIED (code 403): Verify your account to continue.".to_owned(),
+            verify_at: Some(first_url.to_owned()),
+            after_answer: false,
+            had_response_id: false,
+            ran_tools: false,
+        };
+
+        driver
+            .finish_antigravity_turn(
+                7,
+                json!({ "stopReason": "end_turn" }),
+                Some((error, ("ses-verify".to_owned(), 102))),
+            )
+            .await;
+
+        let retry = rx.recv().await.expect("silent retry prompt sent");
+        assert_eq!(retry["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert_eq!(
+            retry["params"]["prompt"][0]["text"],
+            antigravity::VERIFY_AGAIN
+        );
+        assert_eq!(
+            driver.turns.locked().log,
+            Some(("ses-verify".to_owned(), 102))
+        );
+        assert!(sink.ended.locked().is_empty());
+
+        driver
+            .finish_antigravity_turn(7, json!({ "stopReason": "end_turn" }), None)
+            .await;
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("turn completes cleanly after retry");
+        assert_eq!(turn, 7);
+        assert!(matches!(end, TurnEnd::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn antigravity_surfaces_verify_banner_after_second_403_validation_required() {
+        let (driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 8;
+            turns.session_id = "ses-verify".to_owned();
+        }
+        let first_url = "https://accounts.google.com/v3/signin/continue?plt=FIRST";
+        let second_url = "https://accounts.google.com/v3/signin/continue?plt=SECOND";
+        let said = "PERMISSION_DENIED (code 403): Verify your account to continue.";
+
+        driver
+            .finish_antigravity_turn(
+                8,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: Some(first_url.to_owned()),
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-verify".to_owned(), 201),
+                )),
+            )
+            .await;
+        let retry = rx.recv().await.expect("first 403 triggers 1x retry");
+        assert_eq!(retry["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert!(sink.ended.locked().is_empty());
+
+        driver
+            .finish_antigravity_turn(
+                8,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: Some(second_url.to_owned()),
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-verify".to_owned(), 203),
+                )),
+            )
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("second 403 surfaces failure");
+        assert_eq!(turn, 8);
+        match end {
+            TurnEnd::Failed { failure, .. } => {
+                assert_eq!(
+                    failure.title,
+                    "Google wants to confirm this account is yours"
+                );
+                assert_eq!(failure.verify_at.as_deref(), Some(second_url));
+                assert_eq!(failure.details.as_deref(), Some(said));
+            }
+            _ => panic!("expected TurnEnd::Failed"),
+        }
+    }
+
+    #[test]
+    fn antigravity_session_meta_marks_sikemux_tools_eager() {
+        let (driver, _, _) = test_driver();
+        let launch = ChatLaunch {
+            agent_id: "agent-1".to_owned(),
+            provider: "antigravity".to_owned(),
+            program: std::path::PathBuf::from("agy"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            permission_mode: PermissionMode::Bypass,
+            model: None,
+            model_provider: None,
+            effort: None,
+            resume_id: None,
+            mcp_servers: Vec::new(),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let tools_server = McpServer::Stdio(
+            agent_client_protocol::schema::v1::McpServerStdio::new("sikemux-tools", "/bin/tools"),
+        );
+        let meta = Acp::session_meta(&driver, &launch, &[tools_server], None)
+            .expect("meta present when sikemux-tools is offered");
+        assert_eq!(
+            meta["antigravity"]["eagerMcpServers"],
+            json!(["sikemux-tools"])
+        );
+
+        let without = Acp::session_meta(&driver, &launch, &[], None);
+        assert!(without
+            .as_ref()
+            .and_then(|m| m.get("antigravity"))
+            .and_then(|ag| ag.get("eagerMcpServers"))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn antigravity_retries_mid_turn_404_once_and_skips_first_step_404() {
+        let (driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 9;
+            turns.session_id = "ses-404".to_owned();
+        }
+        let said = "NOT_FOUND (code 404): Requested entity was not found.";
+
+        // First-step 404 (no earlier response_id) must NOT retry.
+        driver
+            .finish_antigravity_turn(
+                9,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-404".to_owned(), 10),
+                )),
+            )
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("first-step 404 fails immediately");
+        assert_eq!(turn, 9);
+        assert!(matches!(end, TurnEnd::Failed { .. }));
+
+        // Mid-turn 404 (earlier planner step had response_id) retries once cleanly.
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 10;
+            turns.retried_turn = None;
+        }
+        driver
+            .finish_antigravity_turn(
+                10,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: true,
+                        ran_tools: true,
+                    },
+                    ("ses-404".to_owned(), 25),
+                )),
+            )
+            .await;
+        let retry = rx.recv().await.expect("mid-turn 404 triggers 1x retry");
+        assert_eq!(retry["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert_eq!(
+            retry["params"]["prompt"][0]["text"],
+            antigravity::NOT_FOUND_AGAIN
+        );
+
+        // Second mid-turn 404 on same turn surfaces failure without looping.
+        driver
+            .finish_antigravity_turn(
+                10,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: true,
+                        ran_tools: true,
+                    },
+                    ("ses-404".to_owned(), 27),
+                )),
+            )
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("second mid-turn 404 surfaces failure");
+        assert_eq!(turn, 10);
+        assert!(matches!(end, TurnEnd::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn antigravity_emits_poisoned_session_only_on_pre_generation_400_without_tools() {
+        let (driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 11;
+            turns.session_id = "ses-poison".to_owned();
+            turns.turn_had_tools = false;
+        }
+        let said = "INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+
+        driver
+            .finish_antigravity_turn(
+                11,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-poison".to_owned(), 40),
+                )),
+            )
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("poisoned session signal emitted");
+        assert_eq!(turn, 11);
+        assert!(matches!(end, TurnEnd::PoisonedSession { .. }));
+
+        // If a tool ran in this turn, do NOT classify as a poisoned session.
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 12;
+            turns.turn_had_tools = true;
+        }
+        driver
+            .finish_antigravity_turn(
+                12,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-poison".to_owned(), 44),
+                )),
+            )
+            .await;
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("400 after tool execution surfaces normal failure");
+        assert_eq!(turn, 12);
+        assert!(matches!(end, TurnEnd::Failed { .. }));
     }
 }

@@ -3,7 +3,11 @@
 //! over the window.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
+use std::time::Duration;
 
 use gpui_kit::{
     div, px, size, AnyElement, Context, Entity, FocusHandle, IntoElement, ParentElement, Pixels,
@@ -36,6 +40,9 @@ use crate::workbench::Workbench;
 const BOX_WIDTH: f32 = 620.;
 const TERMINAL_WIDTH: f32 = 572.;
 const TERMINAL_HEIGHT: f32 = 220.;
+const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(12);
+const FORGET_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Found {
     pub kind: String,
@@ -161,6 +168,10 @@ pub struct Setup {
     pub ended: bool,
     /// Status is being read again at the person's asking.
     pub checking: bool,
+    /// Why the initial load of this host's agents failed, while `found` is still absent.
+    pub load_error: Option<String>,
+    /// Incremented on each read so late answers from a previous read are dropped.
+    read_generation: u64,
     /// A read is due shortly, to follow an account host's update.
     following: bool,
     /// The last exits heard, for a command whose spawn reply came after its exit.
@@ -258,6 +269,73 @@ impl Setup {
             _ => Installing::Failed,
         })
     }
+
+    fn begin_read(&mut self, reached_hosts: &[String]) -> u64 {
+        self.read_generation = self.read_generation.wrapping_add(1);
+        self.checking = true;
+        self.load_error = None;
+        self.elsewhere
+            .retain(|each| reached_hosts.iter().any(|host| host == &each.host));
+        self.read_generation
+    }
+
+    fn apply_local_result(&mut self, generation: u64, result: Result<Vec<Found>, String>) -> bool {
+        if self.read_generation != generation {
+            return false;
+        }
+        self.checking = false;
+        match result {
+            Ok(found) => {
+                self.load_error = None;
+                self.found = Some(found);
+            }
+            Err(error) => {
+                if self.found.is_none() {
+                    self.load_error = Some(error);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_remote_result(&mut self, generation: u64, host: String, found: Vec<Found>) -> bool {
+        if self.read_generation != generation {
+            return false;
+        }
+        match self.elsewhere.iter_mut().find(|each| each.host == host) {
+            Some(existing) => existing.found = found,
+            None => self.elsewhere.push(Elsewhere { host, found }),
+        }
+        true
+    }
+}
+
+async fn within<T>(
+    future: impl Future<Output = Result<T, String>>,
+    timer: impl Future<Output = ()>,
+    timed_out: &'static str,
+) -> Result<T, String> {
+    let mut future = pin!(future);
+    let mut timer = pin!(timer);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = future.as_mut().poll(cx) {
+            return Poll::Ready(result);
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(timed_out.to_owned()));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn within_timeout<T>(
+    future: impl Future<Output = Result<T, String>>,
+    executor: &gpui_kit::BackgroundExecutor,
+    timeout: Duration,
+    timed_out: &'static str,
+) -> Result<T, String> {
+    within(future, executor.timer(timeout), timed_out).await
 }
 
 /// Draws the agents and the sheet again, on Settings or the welcome over the stage, and lets
@@ -314,41 +392,82 @@ fn found_of(bench: &Workbench, listed: Vec<Installed>) -> Vec<Found> {
         .collect()
 }
 
-/// Asks the core which agents are here, with those it can install that are not, and each
-/// account host reached which agents it has.
-pub fn read(bench: &Workbench, cx: &mut Context<Workbench>) {
+/// Asks this host's core which agents are here, with those it can install that are not, and
+/// independently asks each account host reached which agents it has so a slow or unreachable
+/// peer never blocks this host's list.
+pub fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let asks = bench.asks.clone();
     let hosts: Vec<String> = (bench.feeds.hosts())
         .filter(|(_, feed)| feed.reached)
         .map(|(host, _)| host.clone())
         .collect();
+    let had_error = bench.agent_setup.load_error.is_some();
+    let generation = bench.agent_setup.begin_read(&hosts);
+    if had_error {
+        redraw(bench, cx);
+    }
+    let here_asks = asks.clone();
     cx.spawn(async move |bench, cx| {
-        let here = Target::here(&asks).request_typed::<call::AgentSetup>(NoParams {});
-        let asked: Vec<_> = (hosts.into_iter())
-            .map(|host| {
-                let asked = Target::new(&asks, Place::Account(host.clone()))
-                    .request_typed::<call::AgentSetup>(NoParams {});
-                (host, asked)
-            })
-            .collect();
-        let listed = here.await.unwrap_or_default();
-        let mut there = Vec::new();
-        for (host, asked) in asked {
-            there.push((host, asked.await));
-        }
+        let asked = Target::here(&here_asks).request_typed::<call::AgentSetup>(NoParams {});
+        let result = within_timeout(
+            asked,
+            cx.background_executor(),
+            LOCAL_READ_TIMEOUT,
+            "Timed out looking for agents on this host.",
+        )
+        .await;
         let _ = bench.update(cx, |bench, cx| {
-            let found = found_of(bench, listed);
-            let elsewhere = there
-                .into_iter()
-                .filter_map(|(host, listed)| {
-                    let found = found_of(bench, listed.ok()?);
-                    Some(Elsewhere { host, found })
-                })
-                .collect();
             let was_updating = updating_kinds(&bench.agent_setup);
-            bench.agent_setup.checking = false;
-            bench.agent_setup.found = Some(found);
-            bench.agent_setup.elsewhere = elsewhere;
+            let mapped = result.map(|listed| found_of(bench, listed));
+            if !bench.agent_setup.apply_local_result(generation, mapped) {
+                return;
+            }
+            tell_updated(bench, was_updating, cx);
+            follow_updates(bench, cx);
+            redraw(bench, cx);
+        });
+    })
+    .detach();
+    for host in hosts {
+        read_host_for(&asks, host, generation, cx);
+    }
+}
+
+/// Reads the agents on one newly reached account host without disturbing this host's list.
+pub fn read_host(bench: &Workbench, host: String, cx: &mut Context<Workbench>) {
+    let generation = bench.agent_setup.read_generation;
+    read_host_for(&bench.asks, host, generation, cx);
+}
+
+fn read_host_for(
+    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
+    host: String,
+    generation: u64,
+    cx: &mut Context<Workbench>,
+) {
+    let asks = asks.clone();
+    cx.spawn(async move |bench, cx| {
+        let asked = Target::new(&asks, Place::Account(host.clone()))
+            .request_typed::<call::AgentSetup>(NoParams {});
+        let result = within_timeout(
+            asked,
+            cx.background_executor(),
+            REMOTE_READ_TIMEOUT,
+            "Timed out looking for agents on remote host.",
+        )
+        .await;
+        let Ok(listed) = result else {
+            return;
+        };
+        let _ = bench.update(cx, |bench, cx| {
+            let was_updating = updating_kinds(&bench.agent_setup);
+            let found = found_of(bench, listed);
+            if !bench
+                .agent_setup
+                .apply_remote_result(generation, host, found)
+            {
+                return;
+            }
             tell_updated(bench, was_updating, cx);
             follow_updates(bench, cx);
             redraw(bench, cx);
@@ -410,6 +529,13 @@ fn tell_updated(
             AgentStatus::Missing | AgentStatus::Broken { .. }
         );
         let ready_now = matches!(agent.status, AgentStatus::Ready { .. });
+        let sync = SyncSignInHarnessParams {
+            kind: kind.clone(),
+            host_id: host.clone(),
+            missing: missing_now,
+            signed_in: ready_now,
+            failed: failed.clone(),
+        };
         if let Some(card_agent_id) = bench
             .agent_setup
             .card_waits
@@ -417,13 +543,9 @@ fn tell_updated(
         {
             bench
                 .chat_target(&card_agent_id)
-                .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
-                    kind: kind.clone(),
-                    host_id: host.clone(),
-                    missing: missing_now,
-                    signed_in: ready_now,
-                    failed: failed.clone(),
-                });
+                .call_typed::<call::SyncSignInHarness>(sync);
+        } else if host.is_some() {
+            Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(sync);
         }
         let on = host.map(|host| bench.host_name(&host));
         let agent_name = &agent.label;
@@ -697,9 +819,16 @@ pub fn sign_in(
     let asked = Target::here(&bench.asks).request_typed::<call::AgentSetup>(NoParams {});
     let provider = provider.to_owned();
     cx.spawn(async move |bench, cx| {
-        let listed = asked.await;
+        let listed = within_timeout(
+            asked,
+            cx.background_executor(),
+            LOCAL_READ_TIMEOUT,
+            "Timed out looking for agents on this host.",
+        )
+        .await;
         let _ = bench.update(cx, |bench, cx| match listed {
             Ok(listed) => {
+                bench.agent_setup.load_error = None;
                 bench.agent_setup.found = Some(found_of(bench, listed));
                 start_sign_in(bench, &provider, folder.as_deref(), cx);
             }
@@ -954,12 +1083,19 @@ fn note_tried(bench: &mut Workbench) {
 /// Reads again where every agent stands, past what the core last heard.
 pub fn recheck(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     bench.agent_setup.checking = true;
+    bench.agent_setup.load_error = None;
     redraw(bench, cx);
     let forgot =
         Target::here(&bench.asks).request_typed::<call::ForgetAgentStatus>(Forget::default());
     cx.spawn(async move |bench, cx| {
-        let _ = forgot.await;
-        let _ = bench.update(cx, |bench, cx| read(bench, cx));
+        let _ = within_timeout(
+            forgot,
+            cx.background_executor(),
+            FORGET_TIMEOUT,
+            "Timed out clearing cached agent status.",
+        )
+        .await;
+        let _ = bench.update(cx, read);
     })
     .detach();
 }
@@ -1041,6 +1177,8 @@ fn ended(
         let _ = forgot.await;
         let (status, _) = availability(&asks, &kind, config).await;
         let _ = bench.update(cx, |bench, cx| {
+            let missing = matches!(status, AgentStatus::Missing | AgentStatus::Broken { .. });
+            let ready = matches!(status, AgentStatus::Ready { .. });
             let found = !matches!(status, AgentStatus::Missing);
             let setup = &mut bench.agent_setup;
             if found {
@@ -1048,6 +1186,17 @@ fn ended(
             }
             if let Some(sheet) = setup.running(session) {
                 sheet.phase = Phase::Done(found.then_some(status));
+            }
+            if !missing || ready {
+                Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(
+                    SyncSignInHarnessParams {
+                        kind: kind.clone(),
+                        host_id: None,
+                        missing,
+                        signed_in: ready,
+                        failed: None,
+                    },
+                );
             }
             read(bench, cx);
         });
@@ -1247,7 +1396,26 @@ pub fn sheet(
 
 #[cfg(test)]
 mod tests {
-    use super::windows_sheet_startup;
+    use super::{windows_sheet_startup, within, Found, Setup};
+    use sikemux_agents::agent_accounts::status::AgentStatus;
+
+    fn sample_found(kind: &str) -> Found {
+        Found {
+            kind: kind.to_owned(),
+            label: kind.to_owned(),
+            about: String::new(),
+            free_models: false,
+            install: Some("install".to_owned()),
+            login: None,
+            program: None,
+            status: AgentStatus::Missing,
+            version: None,
+            running: Vec::new(),
+            latest: None,
+            updating: None,
+            unlocks: Vec::new(),
+        }
+    }
 
     #[test]
     fn windows_sheet_startup_suppresses_progress_and_exits_with_status() {
@@ -1271,5 +1439,64 @@ mod tests {
         assert!(script.contains("exit $LASTEXITCODE"));
         assert!(script.contains("exit 1"));
         assert!(script.ends_with("\nexit 0"));
+    }
+
+    #[test]
+    fn within_returns_timeout_error_for_hanging_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let timed_out: Result<(), String> = runtime.block_on(within(
+            std::future::pending(),
+            std::future::ready(()),
+            "timed out",
+        ));
+        assert_eq!(timed_out.unwrap_err(), "timed out");
+
+        let answered: Result<usize, String> = runtime.block_on(within(
+            std::future::ready(Ok(3)),
+            std::future::pending(),
+            "timed out",
+        ));
+        assert_eq!(answered.unwrap(), 3);
+    }
+
+    #[test]
+    fn local_agents_load_independently_and_record_retryable_error_on_failure() {
+        let mut setup = Setup::default();
+        let gen1 = setup.begin_read(&["mac-host".to_owned()]);
+        assert!(setup.checking);
+        assert!(setup.load_error.is_none());
+
+        assert!(setup.apply_local_result(gen1, Err("core offline".to_owned())));
+        assert!(!setup.checking);
+        assert!(setup.found.is_none());
+        assert_eq!(setup.load_error.as_deref(), Some("core offline"));
+
+        let gen2 = setup.begin_read(&["mac-host".to_owned()]);
+        assert!(setup.load_error.is_none());
+        assert!(setup.apply_local_result(gen2, Ok(vec![sample_found("antigravity")])));
+        assert!(!setup.checking);
+        assert_eq!(setup.found.as_ref().map(Vec::len), Some(1));
+        assert!(setup.elsewhere.is_empty());
+
+        // Stale answers from an earlier read are ignored.
+        assert!(!setup.apply_local_result(gen1, Ok(Vec::new())));
+        assert_eq!(setup.found.as_ref().map(Vec::len), Some(1));
+
+        // A later refresh failure keeps the already loaded local agents instead of blanking them.
+        let gen3 = setup.begin_read(&["mac-host".to_owned()]);
+        assert!(setup.apply_local_result(gen3, Err("transient error".to_owned())));
+        assert_eq!(setup.found.as_ref().map(Vec::len), Some(1));
+        assert!(setup.load_error.is_none());
+
+        // Remote host results populate elsewhere independently.
+        assert!(setup.apply_remote_result(
+            gen3,
+            "mac-host".to_owned(),
+            vec![sample_found("claude")]
+        ));
+        assert_eq!(setup.elsewhere.len(), 1);
+        assert_eq!(setup.elsewhere[0].host, "mac-host");
     }
 }

@@ -13,7 +13,13 @@
       "properties": {
         "org": { "$ref": "orgs.json#/$defs/OrgId" },
         "project": { "$ref": "#/$defs/ProjectKey" },
-        "host": { "$ref": "devices.json#/$defs/DeviceKey" }
+        "host": { "$ref": "devices.json#/$defs/DeviceKey" },
+        "repo": {
+          "description": "The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
       },
       "required": ["org", "project", "host"],
       "additionalProperties": false
@@ -77,6 +83,10 @@
         "you": {
           "description": "Whether this is the account asking.",
           "type": "boolean"
+        },
+        "online": {
+          "description": "Whether this member currently has a live host connected.",
+          "type": "boolean"
         }
       },
       "required": ["id", "name", "imageUrl", "you"],
@@ -106,6 +116,20 @@
           "description": "The account's own registrations with the org.",
           "type": "array",
           "items": { "$ref": "#/$defs/SharedProject" }
+        },
+        "allowedRepos": {
+          "description": "Admin-approved Git org prefixes and single repositories for local discovery on this host.",
+          "type": "array",
+          "items": { "$ref": "orgs.json#/$defs/OrgRepoRule" }
+        },
+        "pendingRepoRequests": {
+          "description": "Normalized repository addresses this account has requested for approval in this org.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
         }
       },
       "required": ["org", "members", "shares", "mine"],

@@ -371,7 +371,7 @@ fn usage_summary(usage: &Usage, is_global: bool) -> String {
     let mut bits = Vec::new();
     if !usage.spaces.is_empty() {
         let names: Vec<&str> = usage.spaces.iter().map(|(name, _)| name.as_str()).collect();
-        bits.push(format!("Space {}", names.join(", ")));
+        bits.push(format!("Workspace {}", names.join(", ")));
     }
     if !usage.pins.is_empty() {
         let n = usage.pins.len();
@@ -561,7 +561,7 @@ pub fn render(
                 let glyph = Icon::named(space_icon).unwrap_or(Icon::Folder);
                 used_rows.push((
                     glyph,
-                    format!("Space {space_name}"),
+                    format!("Workspace {space_name}"),
                     t!("default").to_owned(),
                 ));
             }
@@ -847,7 +847,7 @@ pub(super) fn dialog(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> O
     for (space_name, _) in &usage.spaces {
         bullets.push((
             Icon::Folder,
-            format!("Space {space_name} stays, and falls back to the global default."),
+            format!("Workspace {space_name} stays, and falls back to the global default."),
         ));
     }
     for project_name in &usage.pins {

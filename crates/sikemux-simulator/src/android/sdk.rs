@@ -97,6 +97,7 @@ pub(crate) struct Running {
     pub avd: String,
     pub serial: String,
     pub grpc: Option<(u16, String)>,
+    pub pid: Option<u32>,
 }
 
 /// The folders where running emulators leave their `pid_*.ini`.
@@ -166,6 +167,7 @@ pub(crate) fn running() -> Vec<Running> {
                 avd: avd.clone(),
                 serial: format!("emulator-{port}"),
                 grpc,
+                pid: Some(pid),
             });
         }
     }

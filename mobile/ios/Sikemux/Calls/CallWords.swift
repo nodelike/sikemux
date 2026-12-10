@@ -250,34 +250,37 @@ enum CallWords {
     static let openChat = String(localized: "Open chat")
     static let nextCall = String(localized: "Next ask")
     static let whyItCameUp = String(localized: "Why it came up")
+    static func hasAskerAgent(_ call: PersonCall) -> Bool {
+        !call.asker.agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func askerName(_ call: PersonCall) -> String {
+        let fromPerson = call.fromPerson?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !hasAskerAgent(call), !fromPerson.isEmpty { return fromPerson }
+        return call.asker.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func askerLabel(_ call: PersonCall) -> String {
+        let name = askerName(call)
+        guard !name.isEmpty else { return "" }
+        if !hasAskerAgent(call) { return name }
+        return name.hasPrefix("@") ? name : "@\(name)"
+    }
+
     /// A call's page goes by its short title, or by who asks it.
     static func pageTitle(_ call: PersonCall) -> String {
         let title = call.title?.trimmingCharacters(in: .whitespaces) ?? ""
-        return title.isEmpty ? "@\(call.asker.name)" : title
+        return title.isEmpty ? askerLabel(call) : title
     }
     /// What the empty composer on a call's page says its words will be.
     static func composerHint(_ call: PersonCall, chosen: [String]) -> String {
-        if call.secret == true { return chosen.isEmpty ? secretField : addNote }
-        if chosen.contains(notDoingId) { return whyNotDoing }
-        if call.options.isEmpty || call.kind == .look { return String(localized: "Answer in your own words…") }
+        if call.options.isEmpty { return String(localized: "Answer in your own words…") }
         if chosen.isEmpty { return String(localized: "Pick one above, or answer in your own words…") }
-        return call.kind == .production ? String(localized: "Add a note, then tap Go…") : addNote
+        return addNote
     }
     static let whatRuns = String(localized: "What runs")
-    static func kept(_ name: String) -> String {
-        String(localized: "Kept private: @\(name) reads it, and it never shows in the chat.")
-    }
     /// Go with this while the host has not yet taken that this phone drew the call.
     static let connecting = String(localized: "Connecting…")
-    /// The answers a do or look call takes, by the ids the core gives its options.
-    static let doneId = "done"
-    static let notDoingId = "notDoing"
-    static let seenId = "seen"
-    /// A do call's Go before an answer is chosen, and a look call's.
-    static let done = String(localized: "Done")
-    static let seen = String(localized: "Seen")
-    /// What the composer asks for once Not doing is chosen on a do call.
-    static let whyNotDoing = String(localized: "Say why you're not doing it…")
     static let filesNeedChoiceOrWords = String(localized: "Pick a choice or write a line to go with the files.")
     static let filesNeedWords = String(localized: "Write a line to go with the files.")
     static func waiting(_ count: Int) -> String { String(localized: "\(count) asks") }
@@ -300,10 +303,36 @@ enum CallWords {
 
     /// Subtitle for an ask's attached artifact card, naming who the work belongs to.
     static func artifactSubtitle(_ call: PersonCall) -> String {
-        let owner = (call.about ?? call.asker).name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !owner.isEmpty else { return String(localized: "In Artifacts") }
-        let handle = owner.hasPrefix("@") ? owner : "@\(owner)"
+        let owner = call.about ?? call.asker
+        if owner.agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let who = (call.fromPerson?.name ?? owner.name).trimmingCharacters(in: .whitespacesAndNewlines)
+            return who.isEmpty ? String(localized: "In Artifacts") : String(localized: "Shared by \(who)")
+        }
+        let name = owner.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return String(localized: "In Artifacts") }
+        let handle = name.hasPrefix("@") ? name : "@\(name)"
         return String(localized: "\(handle)'s artifact")
+    }
+
+    static func frontOwnerName(_ call: PersonCall, agentId: String, crew: Crew?) -> String {
+        let candidates = [call.about, call.asker].compactMap { $0 } + (call.joined ?? [])
+        if let found = candidates.first(where: { $0.agentId == agentId }) {
+            let trimmed = found.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed.hasPrefix("@") ? String(trimmed.dropFirst()) : trimmed
+            }
+        }
+        if let named = crew?.agent(agentId)?.written {
+            return named.hasPrefix("@") ? String(named.dropFirst()) : named
+        }
+        return agentId
+    }
+
+    static func tabHostLabel(_ rawUrl: String) -> String {
+        guard let url = URL(string: rawUrl), let host = url.host, !host.isEmpty else { return rawUrl }
+        let clean = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        if let port = url.port { return "\(clean):\(port)" }
+        return clean
     }
 
     static func title(_ call: PersonCall) -> String {
@@ -334,12 +363,11 @@ enum CallWords {
         }
         return stripped
     }
-    /// The line that says what a call asks, and the lines under it; a do or look call's title stands over all of them.
+    /// The line that says what a call asks, and the lines under it.
     static func questionLines(_ call: PersonCall) -> (first: String, rest: [String]) {
         let lines = call.question.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        if call.kind == .do || call.kind == .look, let title = call.title { return (title, lines) }
         let first = (lines.first ?? "").replacingOccurrences(of: "^#{1,6}\\s+", with: "", options: .regularExpression)
         return (first, Array(lines.dropFirst()))
     }
@@ -419,6 +447,25 @@ enum CallWords {
         let head = line.was != nil ? String(localized: "Rule changed") : String(localized: "Rule removed")
         return (head, String(localized: "by @\(line.by)"))
     }
+    /// Where an agent kept a rule or a note, as the Mac words it.
+    static func keptRuleHead(_ rule: KeptRule) -> String {
+        let project = URL(fileURLWithPath: rule.project).lastPathComponent
+        let sensitive = rule.sensitive == true
+        if rule.undone == true {
+            return rule.knowledge == true
+                ? String(localized: "Kept as a note, then undone") : String(localized: "Kept as a rule, then undone")
+        }
+        if let org = rule.org {
+            return rule.waiting == true
+                ? String(localized: "Kept as a rule, waiting for \(org)'s admins")
+                : String(localized: "Kept as a rule for \(org)")
+        }
+        if rule.store == .personal {
+            return sensitive
+                ? String(localized: "Kept privately for all projects") : String(localized: "Kept for all projects")
+        }
+        return sensitive ? String(localized: "Kept privately for \(project)") : String(localized: "Kept for \(project)")
+    }
     /// What was decided, quoted, never as the person's own words.
     static func quoted(_ text: String) -> String { String(localized: "“\(text)”") }
     /// When the week's count came: `Monday · 09:00`.
@@ -477,7 +524,6 @@ enum CallWords {
         }
         guard let answer = call.answer else { return String(localized: "closed") }
         let picked = answer.option.map { [$0] } ?? []
-        if call.secret == true, picked.isEmpty { return String(localized: "answered, kept private") }
         if answer.words != nil { return String(localized: "in your words") }
         if !picked.isEmpty, picked == call.pick.map({ [$0] }) { return String(localized: "as picked") }
         let labels = picked.compactMap { id in call.options.first { $0.id == id }?.label }

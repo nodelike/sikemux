@@ -312,3 +312,11 @@ pub(super) fn command_line(pid: u32) -> Option<Vec<String>> {
 pub(super) fn places() -> Option<Vec<super::Place>> {
     None
 }
+
+pub(super) fn open_files(_pid: u32) -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+pub(super) fn is_zombie(_pid: u32) -> bool {
+    false
+}

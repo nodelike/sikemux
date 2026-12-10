@@ -3,6 +3,7 @@
 //! writes into an agent's own folders such as `~/.claude/skills`.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +11,9 @@ const LIBRARY: &str = "skills";
 /// Names the library in a chat's launch, for the chat drivers that must ask the agent to load it.
 pub const LIBRARY_ENV: &str = sikemux_process::vars::SKILLS_DIR;
 const CLAUDE_PLUGIN: &str = "skills-plugin";
+const ANTIGRAVITY_SKILLS: &str = "antigravity-skills";
 const SKILL_FILE: &str = "SKILL.md";
+const SEEDED_HASH_FILE: &str = ".seeded-sha256";
 const NAME_MAX: usize = 64;
 const DESCRIPTION_MAX: usize = 1024;
 const BODY_MAX: usize = 200_000;
@@ -29,18 +32,100 @@ pub fn library(data_dir: &Path) -> PathBuf {
     data_dir.join(LIBRARY)
 }
 
+pub const CHIEF_SKILL: &str = "sikemux-chief";
+pub const WORKFLOWS_SKILL: &str = "sikemux-workflows";
+
 /// The skills Sikemux ships, by name, which it puts in the library as they are.
 const BUILT_IN: &[(&str, &str)] = &[(
     "project-setup",
     include_str!("../skills/project-setup/SKILL.md"),
 )];
 
+/// Editable default skills seeded into the library once if missing, refreshed on upgrade only
+/// when unmodified from the bundled copy so user edits are never clobbered.
+const DEFAULT_EDITABLE: &[(&str, &str)] = &[
+    (
+        CHIEF_SKILL,
+        include_str!("../skills/sikemux-chief/SKILL.md"),
+    ),
+    (
+        WORKFLOWS_SKILL,
+        include_str!("../skills/sikemux-workflows/SKILL.md"),
+    ),
+];
+
+const LEGACY_SEEDED_SHA256: &[(&str, &[&str])] = &[
+    (
+        WORKFLOWS_SKILL,
+        &[
+            "90fa3b96c69deb1a2f422aa8ddf84dc8649480836efb0b443951afe3cf46185d",
+            "48ebd811bce2cdaf380935fb2ea6c6e973ff4ee1c255fa0c9f4bc5ce40e07de5",
+            "6c6e5956fe7716eb0af2800c8436be5cb255e0fd65700c4b73288c813db9dc3d",
+            "09da1703624eae4139a0cb6ee8c302498355aa2f2318232adaba37b15fe2ba19",
+        ],
+    ),
+    (
+        CHIEF_SKILL,
+        &[
+            "644935821d34997122048947554779273399357c4f215ab470350498a78dcc8b",
+            "fc49b915fe8fa202db6b60476e26c092bbc534d28ce9506d8405a8d829f47827",
+            "b396ee5719599326b106cf7a4dc71cce901972863b1a4bd5a514e3eeef081f1c",
+        ],
+    ),
+];
+
+fn skill_sha256(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    hex::encode(Sha256::digest(normalized.as_bytes()))
+}
+
+fn is_legacy_seeded(name: &str, digest: &str) -> bool {
+    LEGACY_SEEDED_SHA256
+        .iter()
+        .find(|(skill, _)| *skill == name)
+        .is_some_and(|(_, hashes)| hashes.contains(&digest))
+}
+
+fn place_default_editable(library: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    let dir = library.join(name);
+    let file = dir.join(SKILL_FILE);
+    let stamp = dir.join(SEEDED_HASH_FILE);
+    let bundled_hash = skill_sha256(text);
+    if file.exists() {
+        let Ok(existing) = fs::read_to_string(&file) else {
+            return Ok(());
+        };
+        let existing_hash = skill_sha256(&existing);
+        if existing_hash == bundled_hash {
+            if fs::read_to_string(&stamp).ok().as_deref().map(str::trim)
+                != Some(bundled_hash.as_str())
+            {
+                let _ = fs::write(&stamp, format!("{bundled_hash}\n"));
+            }
+            return Ok(());
+        }
+        let recorded = fs::read_to_string(&stamp)
+            .ok()
+            .map(|value| value.trim().to_owned());
+        let unmodified = recorded.as_deref() == Some(existing_hash.as_str())
+            || is_legacy_seeded(name, &existing_hash);
+        if !unmodified {
+            return Ok(());
+        }
+    }
+    fs::create_dir_all(&dir)?;
+    fs::write(&file, text)?;
+    fs::write(&stamp, format!("{bundled_hash}\n"))?;
+    Ok(())
+}
+
 /// Whether `name` is a skill Sikemux ships, which every host keeps as its own build has it.
 pub fn is_built_in(name: &str) -> bool {
     BUILT_IN.iter().any(|(shipped, _)| *shipped == name)
 }
 
-/// Puts the skills Sikemux ships in the library, replacing an older copy of one.
+/// Puts the skills Sikemux ships in the library, replacing an older copy of built-in skills and
+/// seeding or refreshing unmodified editable default skills without clobbering user edits.
 pub fn place_built_in(data_dir: &Path) -> std::io::Result<()> {
     let library = ready_library(data_dir)?;
     for (name, text) in BUILT_IN {
@@ -51,7 +136,26 @@ pub fn place_built_in(data_dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(library.join(name))?;
         fs::write(file, text)?;
     }
+    for (name, text) in DEFAULT_EDITABLE {
+        place_default_editable(&library, name, text)?;
+    }
     Ok(())
+}
+
+/// Reads an editable default skill's body from `data_dir` if present, falling back to the shipped default.
+pub fn default_skill_body(data_dir: Option<&Path>, name: &str) -> Option<String> {
+    if let Some(dir) = data_dir {
+        if let Some((_, text)) = read_instructions(dir, name) {
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    DEFAULT_EDITABLE
+        .iter()
+        .find(|(shipped, _)| *shipped == name)
+        .map(|(_, text)| body(text).trim().to_owned())
+        .filter(|text| !text.is_empty())
 }
 
 /// The library, made if it is missing, so an agent is never pointed at a folder that is not there.
@@ -380,9 +484,26 @@ pub fn claude_plugin(data_dir: &Path) -> std::io::Result<PathBuf> {
     let link = plugin.join("skills");
     if fs::read_link(&link).ok().as_deref() != Some(skills.as_path()) {
         let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir(&link);
         crate::os::symlink(&skills, &link)?;
     }
     Ok(plugin)
+}
+
+/// A workspace root containing `.agents/skills` linked to the Sikemux skills library,
+/// handed to Antigravity via `--add-dir` without writing into `~/.gemini`.
+pub fn antigravity_workspace(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let skills = ready_library(data_dir)?;
+    let workspace = data_dir.join(ANTIGRAVITY_SKILLS);
+    let agents = workspace.join(".agents");
+    fs::create_dir_all(&agents)?;
+    let link = agents.join("skills");
+    if fs::read_link(&link).ok().as_deref() != Some(skills.as_path()) {
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir(&link);
+        crate::os::symlink(&skills, &link)?;
+    }
+    Ok(workspace)
 }
 
 #[cfg(test)]
@@ -585,6 +706,53 @@ mod tests {
         create(&data, "deploy", "Deploys", "").unwrap();
         assert!(plugin.join("skills/deploy/SKILL.md").exists());
         assert_eq!(claude_plugin(&data).unwrap(), plugin);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn editable_defaults_refresh_when_unmodified_and_preserve_user_edits() {
+        let data = scratch();
+        let lib = ready_library(&data).unwrap();
+        let skill_dir = lib.join(WORKFLOWS_SKILL);
+        let skill_file = skill_dir.join(SKILL_FILE);
+        let stamp_file = skill_dir.join(SEEDED_HASH_FILE);
+
+        let v1 = "---\nname: sikemux-workflows\ndescription: v1\n---\n\nOld copy.\n";
+        let v2 = "---\nname: sikemux-workflows\ndescription: v2\n---\n\nNew copy.\n";
+
+        // Initial seed writes file + stamp.
+        place_default_editable(&lib, WORKFLOWS_SKILL, v1).unwrap();
+        assert_eq!(fs::read_to_string(&skill_file).unwrap(), v1);
+        assert_eq!(
+            fs::read_to_string(&stamp_file).unwrap().trim(),
+            skill_sha256(v1)
+        );
+
+        // Unmodified copy refreshes on upgrade.
+        place_default_editable(&lib, WORKFLOWS_SKILL, v2).unwrap();
+        assert_eq!(fs::read_to_string(&skill_file).unwrap(), v2);
+        assert_eq!(
+            fs::read_to_string(&stamp_file).unwrap().trim(),
+            skill_sha256(v2)
+        );
+
+        // User edit is preserved across upgrades.
+        let customized = "---\nname: sikemux-workflows\ndescription: custom\n---\n\nMy rules.\n";
+        fs::write(&skill_file, customized).unwrap();
+        place_default_editable(&lib, WORKFLOWS_SKILL, v1).unwrap();
+        assert_eq!(fs::read_to_string(&skill_file).unwrap(), customized);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn antigravity_workspace_links_the_sikemux_skills_library() {
+        let data = scratch();
+        place_built_in(&data).unwrap();
+        let workspace = antigravity_workspace(&data).unwrap();
+        assert!(workspace
+            .join(".agents/skills/sikemux-workflows/SKILL.md")
+            .exists());
+        assert_eq!(antigravity_workspace(&data).unwrap(), workspace);
         fs::remove_dir_all(data).unwrap();
     }
 }

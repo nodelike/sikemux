@@ -1,0 +1,119 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::json;
+use sikemux_calls::browser_stream::{
+    BrowserCloseTabParams, BrowserNewTabParams, BrowserStreamFrame, BrowserStreamInputParams,
+    BrowserStreamInputResult, BrowserStreamNextParams, BrowserStreamStartParams,
+    BrowserStreamStopParams, BrowserTabList, BrowserTabOpened, BrowserTabsParams,
+};
+use sikemux_wire::protocol::WindowCall;
+
+use crate::server::serving::ServeParts;
+use crate::server::{Core, CoreError, CoreResult};
+
+const STREAM_WINDOW_WAIT: Duration = Duration::from_secs(12);
+
+async fn forward<P: Serialize, R: DeserializeOwned>(
+    core: &Arc<Core>,
+    method: &str,
+    params: P,
+    agent_id: Option<&str>,
+) -> CoreResult<R> {
+    if !core.window().is_open() {
+        return Err(CoreError::from(
+            "the desktop window is not open, so live browser streaming is unavailable",
+        ));
+    }
+    let params = serde_json::to_value(params)
+        .map_err(|error| CoreError::from(format!("could not encode stream request: {error}")))?;
+    let request = json!({
+        "id": format!("bstream-{}", uuid::Uuid::new_v4().simple()),
+        "project": "/",
+        "agentId": agent_id,
+        "method": method,
+        "params": params,
+    });
+    let call = core
+        .window()
+        .call(
+            WindowCall::Harness { request },
+            "stream browser tab",
+            false,
+            agent_id,
+        )
+        .map_err(|_| CoreError::from("the desktop window is not available for streaming"))?;
+    let id = call.id;
+    let value = match tokio::time::timeout(STREAM_WINDOW_WAIT, call.answer).await {
+        Ok(Ok(Ok(value))) => value,
+        Ok(Ok(Err(error))) => return Err(CoreError::from(error)),
+        Ok(Err(_)) => {
+            return Err(CoreError::from(
+                "the desktop window closed during browser streaming",
+            ))
+        }
+        Err(_) => {
+            core.window().forget(id);
+            return Err(CoreError::from(
+                "browser stream timed out waiting on the window",
+            ));
+        }
+    };
+    serde_json::from_value(value)
+        .map_err(|error| CoreError::from(format!("invalid browser stream answer: {error}")))
+}
+
+pub async fn start(
+    core: &Arc<Core>,
+    params: BrowserStreamStartParams,
+) -> CoreResult<BrowserStreamFrame> {
+    let agent_id = params.agent_id.clone();
+    forward(core, "browser.stream.start", params, agent_id.as_deref()).await
+}
+
+pub async fn next(
+    core: &Arc<Core>,
+    params: BrowserStreamNextParams,
+) -> CoreResult<BrowserStreamFrame> {
+    forward(core, "browser.stream.next", params, None).await
+}
+
+pub async fn input(
+    core: &Arc<Core>,
+    params: BrowserStreamInputParams,
+) -> CoreResult<BrowserStreamInputResult> {
+    forward(core, "browser.stream.input", params, None).await
+}
+
+pub async fn stop(core: &Arc<Core>, params: BrowserStreamStopParams) -> CoreResult<()> {
+    if !core.window().is_open() {
+        return Ok(());
+    }
+    let _: serde_json::Value = forward(core, "browser.stream.stop", params, None).await?;
+    Ok(())
+}
+
+pub async fn tabs(core: &Arc<Core>, params: BrowserTabsParams) -> CoreResult<BrowserTabList> {
+    if !core.window().is_open() {
+        return Ok(BrowserTabList::default());
+    }
+    let agent_id = params.agent_id.clone();
+    forward(core, "browser.stream.tabs", params, Some(&agent_id)).await
+}
+
+pub async fn new_tab(
+    core: &Arc<Core>,
+    params: BrowserNewTabParams,
+) -> CoreResult<BrowserTabOpened> {
+    let agent_id = params.agent_id.clone();
+    forward(core, "browser.stream.newTab", params, Some(&agent_id)).await
+}
+
+pub async fn close_tab(core: &Arc<Core>, params: BrowserCloseTabParams) -> CoreResult<()> {
+    let agent_id = params.agent_id.clone();
+    let _: serde_json::Value =
+        forward(core, "browser.stream.closeTab", params, Some(&agent_id)).await?;
+    Ok(())
+}

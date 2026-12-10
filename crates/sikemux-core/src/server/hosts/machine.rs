@@ -135,6 +135,8 @@ pub(crate) struct HostStatus {
     pub tools: Vec<String>,
     #[serde(default)]
     pub clis: Vec<CliRoom>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_home: bool,
 }
 
 impl HostStatus {
@@ -322,8 +324,12 @@ fn cached_tools() -> Vec<String> {
 
 fn cached_capabilities(core: &Core) -> Vec<String> {
     let mut caps = BOOT_CAPS.get_or_init(probe_boot_capabilities).clone();
-    if core.window().is_open() && !caps.iter().any(|cap| cap == "desk") {
-        caps.push("desk".to_owned());
+    if core.window().is_open() {
+        for cap in ["browser", "desk"] {
+            if !caps.iter().any(|seen| seen == cap) {
+                caps.push(cap.to_owned());
+            }
+        }
         caps.sort();
     }
     caps
@@ -630,6 +636,7 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         capabilities: cached_capabilities(core),
         tools: cached_tools(),
         clis: signed_in_clis_here(core, epoch_ms()),
+        browser_home: core.window().is_open(),
     }
 }
 

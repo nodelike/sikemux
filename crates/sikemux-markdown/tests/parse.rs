@@ -427,3 +427,311 @@ fn a_review_reads_like_github_shows_it() {
         json!({"t": "pre", "v": "ssh: connect to host dev port 22: Connection refused\nretrying in 500ms\n"})
     );
 }
+
+const ANSWER_MATH: MarkdownOptions = MarkdownOptions { math: true, ..CHAT };
+
+fn answer(text: &str) -> Value {
+    blocks(text, ANSWER_MATH)
+}
+
+#[test]
+fn currency_amounts_and_inline_code_never_collide_with_inline_math() {
+    let line1 = "Total including the one-time trial: **$440 in month 1** ($140/mo developer credits + $300 free trial on dev@example.com).";
+    assert_eq!(
+        answer(line1),
+        json!([{"t": "p", "c": [
+            "Total including the one-time trial: ",
+            {"t": "strong", "c": ["$440 in month 1"]},
+            " ($140/mo developer credits + $300 free trial on ",
+            {"t": "a", "href": "mailto:dev@example.com", "c": ["dev@example.com"]},
+            ").",
+        ]}])
+    );
+
+    let line2 = "costs roughly **$2 to $6 total**, so `$140/mo` covers dozens of runs easily.";
+    assert_eq!(
+        answer(line2),
+        json!([{"t": "p", "c": [
+            "costs roughly ",
+            {"t": "strong", "c": ["$2 to $6 total"]},
+            ", so ",
+            {"t": "code", "v": "$140/mo"},
+            " covers dozens of runs easily.",
+        ]}])
+    );
+
+    for plain in [
+        "costs $2 to $6",
+        "between $10 and $20.",
+        "$100/mo and $300",
+        "$100/mo vs $300",
+        "costs $5 ($10 total)",
+        "($5\u{2013}$10)",
+        "5$, not 10$.",
+        "US$100 and CA$200",
+        "Set $PATH:$HOME",
+        "rated $$ and $$$ on Yelp",
+    ] {
+        assert_eq!(
+            answer(plain),
+            json!([{"t": "p", "c": [plain]}]),
+            "unexpected math parse in {plain:?}"
+        );
+    }
+
+    assert_eq!(
+        answer("costs **$2 to $6 total**"),
+        json!([{"t": "p", "c": ["costs ", {"t": "strong", "c": ["$2 to $6 total"]}]}])
+    );
+    assert_eq!(
+        answer("`$140/mo`"),
+        json!([{"t": "p", "c": [{"t": "code", "v": "$140/mo"}]}])
+    );
+    assert_eq!(
+        answer("It costs $100 and **$x$** is the answer ($y + 1$)."),
+        json!([{"t": "p", "c": [
+            "It costs $100 and ",
+            {"t": "strong", "c": [{"t": "code", "v": "x", "math": true}]},
+            " is the answer (",
+            {"t": "code", "v": "y + 1", "math": true},
+            ").",
+        ]}])
+    );
+}
+
+#[test]
+fn real_inline_and_display_math_still_parse() {
+    assert_eq!(
+        answer("$x + y = z$, $E = mc^2$, $O(n \\log n)$, $2x + 1$, $\\alpha + \\beta$, $1 + 2 = 3$, and $n$th."),
+        json!([{"t": "p", "c": [
+            {"t": "code", "v": "x + y = z", "math": true}, ", ",
+            {"t": "code", "v": "E = mc^2", "math": true}, ", ",
+            {"t": "code", "v": "O(n \\log n)", "math": true}, ", ",
+            {"t": "code", "v": "2x + 1", "math": true}, ", ",
+            {"t": "code", "v": "\\alpha + \\beta", "math": true}, ", ",
+            {"t": "code", "v": "1 + 2 = 3", "math": true}, ", and ",
+            {"t": "code", "v": "n", "math": true}, "th.",
+        ]}])
+    );
+
+    assert_eq!(
+        answer("**$2x + 1$** and \\(a + b\\)"),
+        json!([{"t": "p", "c": [
+            {"t": "strong", "c": [{"t": "code", "v": "2x + 1", "math": true}]},
+            " and ",
+            {"t": "code", "v": "a + b", "math": true},
+        ]}])
+    );
+
+    assert_eq!(
+        answer("$$x^2$$"),
+        json!([{"t": "p", "c": [{"t": "pre", "lang": "math", "v": "x^2\n"}]}])
+    );
+    assert_eq!(
+        answer("$$\nE = mc^2\n$$"),
+        json!([{"t": "p", "c": [{"t": "pre", "lang": "math", "v": "E = mc^2\n"}]}])
+    );
+    assert_eq!(
+        answer("\\[E = mc^2\\]"),
+        json!([{"t": "p", "c": [{"t": "pre", "lang": "math", "v": "E = mc^2\n"}]}])
+    );
+}
+
+#[test]
+fn dollars_inside_code_blocks_stay_unescaped_when_math_is_on() {
+    let fenced = "```sh\necho $HOME $140\n```";
+    assert_eq!(
+        answer(fenced),
+        json!([{"t": "pre", "lang": "sh", "v": "echo $HOME $140\n"}])
+    );
+
+    let indented = "Example:\n\n    echo $HOME $140\n";
+    assert_eq!(
+        answer(indented),
+        json!([
+            {"t": "p", "c": ["Example:"]},
+            {"t": "pre", "v": "echo $HOME $140\n"},
+        ])
+    );
+}
+
+#[test]
+fn currency_blocks_keep_exact_source_offsets_and_mentions() {
+    let text = "Total: **$440 in month 1** ($140/mo + $300).\n\nSecond paragraph with `$140/mo` and $x^2$.";
+    let (_, starts) = sikemux_markdown::parse_blocks(text, ANSWER_MATH);
+    assert_eq!(starts, vec![0, text.find("Second").unwrap()]);
+
+    let whole = parse(text, ANSWER_MATH, 0);
+    for prefix in char_prefixes(text) {
+        let partial = parse(prefix, ANSWER_MATH, 0);
+        let settled = partial.len().saturating_sub(2);
+        assert_eq!(partial[..settled], whole[..settled], "after {prefix:?}");
+    }
+
+    assert_eq!(
+        sikemux_markdown::prefix_bare_names(
+            "Total: **$440 from Nova** ($140/mo) and $Nova + 1$.",
+            &["Nova"]
+        ),
+        Some("Total: **$440 from @Nova** ($140/mo) and $Nova + 1$.".to_owned())
+    );
+}
+
+#[test]
+fn empty_list_items_and_bare_markers_produce_no_empty_bullets() {
+    for bare in [
+        "-",
+        "\n\n-",
+        "-\n",
+        "\n\n-\n",
+        "- ",
+        "* ",
+        "+ ",
+        "1. ",
+        "- [ ] ",
+        "- [x] ",
+        "- \n  - ",
+        "-\n\n-",
+        "- \u{200b}",
+    ] {
+        assert_eq!(chat(bare), json!([]), "expected no blocks for {bare:?}");
+    }
+
+    assert_eq!(chat("---"), json!([{"t": "hr"}]));
+    assert_eq!(
+        chat("- first\n- \n- second"),
+        json!([{"t": "ul", "c": [
+            {"t": "li", "c": ["first"]},
+            {"t": "li", "c": ["second"]},
+        ]}])
+    );
+
+    let mut doc = sikemux_markdown::Doc::new(CHAT);
+    doc.push("\n\n-\n");
+    assert_eq!(doc.patch(), vec![]);
+
+    let mut growing = sikemux_markdown::Doc::new(CHAT);
+    growing.push("-");
+    assert_eq!(growing.patch(), vec![]);
+    growing.push(" one thing");
+    assert_eq!(
+        serde_json::to_value(growing.patch()).unwrap(),
+        json!([{"p": [], "at": 0, "c": [{"t": "ul", "c": [{"t": "li", "c": ["one thing"]}]}]}])
+    );
+}
+
+#[test]
+fn continued_numbered_lists_after_section_labels_keep_their_start() {
+    let text = concat!(
+        "### Full Verified Engineering & Research Board (14 Plays)\n\n",
+        "**A. Tier-1 Upstream Engine PRs (all verified 0 competing PRs today):**\n",
+        "1. First play\n",
+        "2. Second play\n",
+        "3. Third play\n",
+        "4. Fourth play\n",
+        "5. Fifth play\n",
+        "6. Sixth play\n",
+        "7. Seventh play\n",
+        "8. Eighth play\n\n",
+        "**B. Original Systems Research + Upstream PR Combos (`@Nagisa` live-code smoking guns):**\n",
+        "9. **`vLLM` 7-Bit BF16 GDN Recurrent State**\n",
+        "10. **`Qwen4` Chaos Floor**\n",
+        "11. **`Inkling-2-Mini` 3x Looped MoE**\n\n",
+        "**C. Benchmark, Hardware & Ecosystem Plays:**\n",
+        "12. **QuantCliff Session 2**\n",
+    );
+
+    let parsed = answer(text);
+    let blocks = parsed.as_array().unwrap();
+    assert_eq!(blocks.len(), 7);
+    assert_eq!(blocks[0]["t"], "h");
+    assert_eq!(blocks[1]["t"], "p");
+    assert_eq!(blocks[2]["t"], "ol");
+    assert_eq!(blocks[2].get("start"), None);
+    assert_eq!(blocks[2]["c"].as_array().unwrap().len(), 8);
+    assert_eq!(blocks[3]["t"], "p");
+    assert_eq!(blocks[4]["t"], "ol");
+    assert_eq!(blocks[4]["start"], 9);
+    assert_eq!(blocks[4]["c"].as_array().unwrap().len(), 3);
+    assert_eq!(blocks[5]["t"], "p");
+    assert_eq!(blocks[6]["t"], "ol");
+    assert_eq!(blocks[6]["start"], 12);
+    assert_eq!(blocks[6]["c"].as_array().unwrap().len(), 1);
+
+    let (_, starts) = sikemux_markdown::parse_blocks(text, ANSWER_MATH);
+    assert_eq!(starts[4], text.find("9. ").unwrap());
+    assert_eq!(starts[6], text.find("12. ").unwrap());
+
+    let whole = parse(text, ANSWER_MATH, 0);
+    for prefix in char_prefixes(text) {
+        let partial = parse(prefix, ANSWER_MATH, 0);
+        let settled = partial.len().saturating_sub(2);
+        assert_eq!(partial[..settled], whole[..settled], "after {prefix:?}");
+    }
+
+    assert_eq!(
+        chat("Section B\n9. first item\n   wrapped line\n10. second item"),
+        json!([
+            {"t": "p", "c": ["Section B"]},
+            {"t": "ol", "start": 9, "c": [
+                {"t": "li", "c": ["first item\nwrapped line"]},
+                {"t": "li", "c": ["second item"]},
+            ]},
+        ])
+    );
+
+    assert_eq!(
+        chat("**Phase B:**\n9) alpha\n10) beta"),
+        json!([
+            {"t": "p", "c": [{"t": "strong", "c": ["Phase B:"]}]},
+            {"t": "ol", "start": 9, "c": [
+                {"t": "li", "c": ["alpha"]},
+                {"t": "li", "c": ["beta"]},
+            ]},
+        ])
+    );
+
+    assert_eq!(
+        chat("> **B. Quoted:**\n> 9. alpha\n> 10. beta"),
+        json!([
+            {"t": "quote", "c": [
+                {"t": "p", "c": [{"t": "strong", "c": ["B. Quoted:"]}]},
+                {"t": "ol", "start": 9, "c": [
+                    {"t": "li", "c": ["alpha"]},
+                    {"t": "li", "c": ["beta"]},
+                ]},
+            ]}
+        ])
+    );
+}
+
+#[test]
+fn wrapped_prose_years_and_code_blocks_are_not_split_into_lists() {
+    assert_eq!(
+        chat("We shipped in\n2026. Everything worked."),
+        json!([{"t": "p", "c": ["We shipped in\n2026. Everything worked."]}])
+    );
+
+    assert_eq!(
+        chat("Note:\n2026. Everything worked."),
+        json!([{"t": "p", "c": ["Note:\n2026. Everything worked."]}])
+    );
+
+    assert_eq!(
+        chat("```\nHeader:\n9. foo\n10. bar\n```"),
+        json!([{"t": "pre", "v": "Header:\n9. foo\n10. bar\n"}])
+    );
+
+    assert_eq!(
+        chat("Example:\n\n    Header:\n    9. foo\n    10. bar\n"),
+        json!([
+            {"t": "p", "c": ["Example:"]},
+            {"t": "pre", "v": "Header:\n9. foo\n10. bar\n"},
+        ])
+    );
+
+    assert_eq!(
+        chat("Run `Header:\n9. foo\n10. bar`"),
+        json!([{"t": "p", "c": ["Run ", {"t": "code", "v": "Header: 9. foo 10. bar"}]}])
+    );
+}

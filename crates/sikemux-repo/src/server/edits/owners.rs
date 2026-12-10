@@ -132,7 +132,8 @@ pub struct Diff {
     pub base: Option<String>,
     pub changed: HashMap<String, Vec<Hunk>>,
     pub untracked: HashSet<String>,
-    /// Authors whose recorded edits to a path lost exact line tracking due to an unrecorded change.
+    /// Authors whose recorded edits to a path lost exact line tracking due to an unrecorded change,
+    /// leaving out abandoned positions written before the path was last committed.
     pub uncertain: HashMap<String, Vec<usize>>,
     /// What the working tree changed beyond the index, read only for staged.
     unstaged: HashMap<String, Vec<Hunk>>,
@@ -144,8 +145,25 @@ pub struct Diff {
 }
 
 pub fn traced(core: &Core, dir: &Path, staged: bool) -> Result<(Owners, Diff), String> {
-    let mut diff = read_diff(dir, staged, false, None, false)?;
-    let (owners, uncertain) = record_over_traced(core, dir, staged, &diff);
+    let diff = read_diff(dir, staged, false, None, false)?;
+    let (owners, _) = record_over_traced(core, dir, staged, &diff, false);
+    Ok((owners, diff))
+}
+
+pub fn traced_for_commit(
+    core: &Core,
+    dir: &Path,
+    agent_id: &str,
+) -> Result<(Owners, Diff), String> {
+    let mut diff = read_diff(dir, false, false, None, false)?;
+    let changed: Vec<PathBuf> = diff
+        .changed
+        .keys()
+        .chain(&diff.untracked)
+        .map(|path| super::join_git_path(&diff.top, path))
+        .collect();
+    core.edits().flush_for(&diff.top, agent_id, changed);
+    let (owners, uncertain) = record_over_traced(core, dir, false, &diff, true);
     diff.uncertain = uncertain;
     Ok((owners, diff))
 }
@@ -345,12 +363,14 @@ fn top_and_base(dir: &Path, amend: bool) -> Result<(PathBuf, Option<String>), St
         .next()
         .filter(|_| output.status.success())
         .map(str::to_owned);
-    Ok((PathBuf::from(top), base))
+    let raw_top = PathBuf::from(top);
+    let top = sikemux_process::files::real_path(&raw_top).unwrap_or(raw_top);
+    Ok((top, base))
 }
 
 /// The record of agents' edits laid over what `diff` says changed.
 fn record_over(core: &Core, dir: &Path, staged: bool, diff: &Diff) -> Owners {
-    record_over_traced(core, dir, staged, diff).0
+    record_over_traced(core, dir, staged, diff, false).0
 }
 
 fn record_over_traced(
@@ -358,6 +378,7 @@ fn record_over_traced(
     dir: &Path,
     staged: bool,
     diff: &Diff,
+    need_uncertain: bool,
 ) -> (Owners, HashMap<String, Vec<usize>>) {
     let Diff {
         top,
@@ -369,7 +390,14 @@ fn record_over_traced(
     let paths: HashMap<String, String> = changed
         .keys()
         .chain(untracked)
-        .map(|path| (top.join(path).to_string_lossy().into_owned(), path.clone()))
+        .map(|path| {
+            (
+                super::join_git_path(top, path)
+                    .to_string_lossy()
+                    .into_owned(),
+                path.clone(),
+            )
+        })
         .collect();
     let mut owners = Owners::default();
     let mut uncertain = HashMap::new();
@@ -429,8 +457,32 @@ fn record_over_traced(
                     notes: Vec::new(),
                 });
             }
-            if !replay.uncertain.is_empty() {
-                uncertain.insert(path.clone(), replay.uncertain.into_iter().collect());
+            if need_uncertain {
+                replay.abandoned.retain(|author, _| !agents.person(*author));
+                replay
+                    .projected_uncertain
+                    .retain(|author| !agents.person(*author));
+                let needs_cutoff = !untracked.contains(path)
+                    && replay
+                        .abandoned
+                        .keys()
+                        .any(|author| !replay.projected_uncertain.contains(author));
+                if let Some(committed) = needs_cutoff
+                    .then(|| last_committed(top, diff.base.as_deref(), path))
+                    .flatten()
+                {
+                    replay.abandoned.retain(|_, at| *at / 1000 >= committed);
+                }
+                let mut lost: Vec<usize> = replay
+                    .abandoned
+                    .into_keys()
+                    .chain(replay.projected_uncertain)
+                    .collect();
+                if !lost.is_empty() {
+                    lost.sort_unstable();
+                    lost.dedup();
+                    uncertain.insert(path.clone(), lost);
+                }
             }
         }
         owners = agents.owners(core, files, &mut uncertain);
@@ -446,6 +498,16 @@ fn record_over_traced(
         }
     }
     (owners, uncertain)
+}
+
+/// When `path` was last committed up to `base`, in seconds since the epoch.
+fn last_committed(top: &Path, base: Option<&str>, path: &str) -> Option<u64> {
+    let spec = format!(":(top,literal){path}");
+    git(top, &["log", "-1", "--format=%ct", base?, "--", &spec])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Who wrote each line `commit` changed in `dir`, from `wrote`: each agent's name
@@ -492,6 +554,7 @@ pub fn commit_lines(
                 at,
                 author,
                 over: None,
+                written_at: 0,
             }
         });
         let runs = runs(owned.collect::<Vec<_>>());
@@ -685,25 +748,33 @@ struct Line {
     at: u64,
     author: usize,
     over: Option<usize>,
+    written_at: u64,
 }
 
 /// The lines agents wrote in one file as it stands after the edits so far.
 #[derive(Default)]
 struct Replay {
     lines: Vec<Line>,
-    removed: Vec<(u64, usize)>,
-    uncertain: HashSet<usize>,
+    removed: Vec<(u64, usize, u64)>,
+    abandoned: HashMap<usize, u64>,
+    projected_uncertain: HashSet<usize>,
     total: Option<u64>,
 }
 
 impl Replay {
     fn abandon_positions(&mut self) {
-        self.uncertain
-            .extend(self.lines.iter().map(|line| line.author));
-        self.uncertain
-            .extend(self.removed.iter().map(|(_, by)| *by));
-        self.lines.clear();
-        self.removed.clear();
+        for line in self.lines.drain(..) {
+            self.abandoned
+                .entry(line.author)
+                .and_modify(|at| *at = (*at).max(line.written_at))
+                .or_insert(line.written_at);
+        }
+        for (_, by, written_at) in self.removed.drain(..) {
+            self.abandoned
+                .entry(by)
+                .and_modify(|at| *at = (*at).max(written_at))
+                .or_insert(written_at);
+        }
     }
 
     fn project(
@@ -724,7 +795,7 @@ impl Replay {
                             .get(block)
                             .is_some_and(|block| block_overlaps_hunks(&block.new, hunks));
                     if active {
-                        self.uncertain.insert(line.author);
+                        self.projected_uncertain.insert(line.author);
                     }
                 }
             }
@@ -732,10 +803,16 @@ impl Replay {
         self.removed = self
             .removed
             .iter()
-            .filter_map(|&(at, by)| match place_gap(&blocks, at) {
-                Some(at) => Some((at, by)),
-                None => {
-                    self.uncertain.insert(by);
+            .filter_map(|&(at, by, written_at)| match place_gap(&blocks, at) {
+                Ok(at) => Some((at, by, written_at)),
+                Err(block) => {
+                    let active = untracked
+                        || blocks
+                            .get(block)
+                            .is_some_and(|block| block_overlaps_hunks(&block.new, hunks));
+                    if active {
+                        self.projected_uncertain.insert(by);
+                    }
                     None
                 }
             })
@@ -781,13 +858,20 @@ impl Replay {
         self.removed = self
             .removed
             .iter()
-            .filter_map(|&(at, by)| place_gap(&blocks, at).map(|at| (at, by)))
+            .filter_map(|&(at, by, written_at)| {
+                place_gap(&blocks, at).ok().map(|at| (at, by, written_at))
+            })
             .collect();
         for (Block { new: hunk, .. }, over) in blocks.iter().zip(over) {
             if hunk.count == 0 && hunk.removed > 0 {
-                self.removed.push((hunk.start, author));
+                self.removed.push((hunk.start, author, edit.at));
             }
-            lines.extend((hunk.start..hunk.start + hunk.count).map(|at| Line { at, author, over }));
+            lines.extend((hunk.start..hunk.start + hunk.count).map(|at| Line {
+                at,
+                author,
+                over,
+                written_at: edit.at,
+            }));
         }
         lines.sort_unstable_by_key(|line| line.at);
         self.lines = lines;
@@ -812,7 +896,7 @@ impl Replay {
         let removed = self
             .removed
             .iter()
-            .filter_map(|&(at, author)| index(at).map(|at| Removal { at, author }))
+            .filter_map(|&(at, author, _)| index(at).map(|at| Removal { at, author }))
             .filter(|removal| {
                 hunks
                     .iter()
@@ -921,20 +1005,19 @@ fn place(blocks: &[Block], line: u64) -> Result<u64, usize> {
     Ok((line as i64 + shift) as u64)
 }
 
-/// Where the gap just before `line` moves to, unless it was inside lines the
-/// edit replaced.
-fn place_gap(blocks: &[Block], line: u64) -> Option<u64> {
+/// Where the gap just before `line` moves to, or the block that replaced it.
+fn place_gap(blocks: &[Block], line: u64) -> Result<u64, usize> {
     let mut shift = 0;
-    for block in blocks {
+    for (at, block) in blocks.iter().enumerate() {
         if line <= block.old {
             break;
         }
         if line < block.old + block.new.removed {
-            return None;
+            return Err(at);
         }
         shift = block.shift;
     }
-    Some((line as i64 + shift) as u64)
+    Ok((line as i64 + shift) as u64)
 }
 
 /// The index's number for a working tree line, given the working tree's

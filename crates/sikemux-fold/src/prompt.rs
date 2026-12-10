@@ -201,7 +201,6 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
                 cli: attribute("cli"),
                 question,
                 text,
-                secret: attribute("secret") == "true",
                 attachments,
                 tree: None,
                 question_tree,
@@ -225,7 +224,6 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
                 tree: Some(super::send::read(&text)),
                 question_tree: None,
                 text,
-                secret: false,
                 attachments: Vec::new(),
                 trigger,
             }

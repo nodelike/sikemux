@@ -6,6 +6,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -22,6 +23,7 @@ import com.nodelike.sikemux.core.LimitsStore
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.updates.UpdateState
+import kotlinx.coroutines.delay
 
 @Composable
 fun HomeScreen(
@@ -35,7 +37,7 @@ fun HomeScreen(
     dismissedUpdateVersionCode: Int = 0,
     initialTab: HomeTab = HomeTab.Agents,
     onTabChange: (HomeTab) -> Unit = {},
-    artifactsCount: Int = 0,
+    artifactRefs: List<SidebarArtifactRef> = emptyList(),
     backEnabled: Boolean = true,
     asksTabContent: (
         @Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: SidebarProject?) -> Unit
@@ -101,7 +103,7 @@ fun HomeScreen(
         dismissedUpdateVersionCode = dismissedUpdateVersionCode,
         initialTab = initialTab,
         onTabChange = onTabChange,
-        artifactsCount = artifactsCount,
+        artifactRefs = artifactRefs,
         backEnabled = backEnabled,
         callbacks = callbacks,
         asksTabContent = asksTabContent,
@@ -109,6 +111,26 @@ fun HomeScreen(
         modifier = modifier,
     )
 }
+
+private fun homeSidebarGestureEnabled(
+    searching: Boolean,
+    sheetsClosed: Boolean,
+    tab: HomeTab,
+): Boolean = !searching && sheetsClosed && tab != HomeTab.Asks
+
+internal fun shouldShowHomeChrome(
+    tab: HomeTab,
+    searching: Boolean,
+    unpaired: AccountHostInfo?,
+): Boolean = tab != HomeTab.Asks || searching || unpaired != null
+
+internal fun shouldShowHomeCorner(
+    tab: HomeTab,
+    searching: Boolean,
+    unpaired: AccountHostInfo?,
+    pendingAsks: Int,
+    hasNewChat: Boolean,
+): Boolean = !searching && unpaired == null && tab != HomeTab.Asks && (pendingAsks > 0 || hasNewChat)
 
 @Composable
 private fun HomePairedContent(
@@ -126,7 +148,7 @@ private fun HomePairedContent(
     dismissedUpdateVersionCode: Int,
     initialTab: HomeTab,
     onTabChange: (HomeTab) -> Unit,
-    artifactsCount: Int,
+    artifactRefs: List<SidebarArtifactRef>,
     backEnabled: Boolean,
     callbacks: HomeCallbacks,
     asksTabContent: (@Composable (hosts: List<UnifiedHostEntry>, singleCore: String?, scope: SidebarProject?) -> Unit)?,
@@ -163,16 +185,28 @@ private fun HomePairedContent(
     val activeEntry = selectedCore?.let { c -> hostEntries.firstOrNull { it.core == c } }
     val activePalette = rememberActiveHostPalette(activeEntry)
     val fullAccessHosts = remember(hostEntries) { hostEntries.filter { it.device.access == DeviceAccess.FULL } }
+    var snoozeTick by remember { mutableIntStateOf(0) }
+    val nextSnoozeExpiryMs =
+        remember(hostEntries, activeEntry, snoozeTick) { nextHostSnoozeExpiryMs(hostEntries, activeEntry) }
+    LaunchedEffect(nextSnoozeExpiryMs) {
+        val expiry = nextSnoozeExpiryMs ?: return@LaunchedEffect
+        delay((expiry - System.currentTimeMillis()).coerceAtLeast(0L) + 1L)
+        snoozeTick += 1
+    }
     val sidebarData =
         rememberHomeSidebarData(
             hostEntries = hostEntries,
             activeEntry = activeEntry,
-            unpairedCount = unpaired.size,
+            unpaired = unpaired,
+            joinStates = joinStates,
+            selectedCore = selectedCore,
+            singleHost = singleHost,
             unifiedProjectKey = unifiedProjectKey,
-            artifactsCount = artifactsCount,
+            artifactRefs = artifactRefs,
+            snoozeTick = snoozeTick,
         )
     val selectedProject = sidebarData.selectedProject
-    val pendingAsksCount = sidebarData.data.asksCount
+    val pendingAsksCount = sidebarData.pendingAsksCount
 
     val isSearching = searchingCore != null && searchingCore == selectedCore
     val sheetsClosed = !hostsSheetOpen && !limitsSheetOpen
@@ -204,21 +238,30 @@ private fun HomePairedContent(
 
     val cornerClearance = rememberHomeCornerClearance()
 
-    SikemuxTheme(palette = activePalette) {
-        HomeSidebarOverlay(
-            open = drawerOpen,
-            activeTab = activeTab,
-            data = sidebarData.data,
-            gestureEnabled = !isSearching && sheetsClosed,
-            backEnabled = backEnabled && sheetsClosed,
+    val sidebarActions =
+        HomeSidebarActions(
             onOpenChange = { drawerOpen = it },
             onSelectTab = ::selectTab,
             onSelectProject = ::selectProject,
+            onSelectHost = ::selectHostCore,
+            onNewChat = onNewChat,
+            onOpenAgent = { core, agentId -> callbacks.onOpenChat(core, agentId, null) },
             onOpenHosts = {
                 manageHostCore = null
                 hostsSheetOpen = true
             },
             onOpenSettings = callbacks.onOpenAccount,
+        )
+
+    SikemuxTheme(palette = activePalette) {
+        HomeSidebarOverlay(
+            open = drawerOpen,
+            activeTab = activeTab,
+            data = sidebarData.data,
+            hub = hub,
+            gestureEnabled = homeSidebarGestureEnabled(isSearching, sheetsClosed, activeTab),
+            backEnabled = backEnabled && sheetsClosed,
+            actions = sidebarActions,
             modifier = modifier,
         ) {
             HomeMainSurface(

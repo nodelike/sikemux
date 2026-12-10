@@ -3,12 +3,10 @@
 //! device view and answers it with `answerCall`, and the answer reaches whatever raised the call.
 
 mod delivery;
-mod legacy;
 mod log;
 mod writer;
 
 pub use delivery::{answer, HOLD_ALLOW, HOLD_REFUSE};
-pub use legacy::{answer_questions, not_mine};
 
 use delivery::{after_restart, call_of};
 use writer::LogWriter;
@@ -22,17 +20,21 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use sha2::{Digest, Sha256};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_view::attention::AttentionLane;
 use sikemux_view::calls::{
-    CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallKind, CallOption, CallOutcome,
-    CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
+    CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallForwarded, CallOption,
+    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
 };
+use sikemux_view::playbook::GraduationCandidate;
+use sikemux_view::teammates::Teammate;
 use sikemux_wire::protocol::ErrorKind;
 
 use self::log::{CallLog, Entry};
 use super::access::Peer;
-use super::activity_log::ActivityLog;
+use super::activity_log::{ActivityLog, AskOutcome, AttentionMetric};
 use super::changed::What;
 use super::{Core, CoreError, CoreResult};
 
@@ -48,6 +50,13 @@ pub enum Source {
     Question(String),
     /// Raised by [`raise`], which hears the answer through its `key`.
     Raised,
+    /// Forwarded over the peer link from a teammate's host.
+    Forwarded {
+        org: String,
+        member: String,
+        host: String,
+        forward_id: String,
+    },
 }
 
 /// Another question that raised the same decision since, and the agent that asked it.
@@ -134,7 +143,6 @@ pub struct PersonCalls {
 #[derive(Clone)]
 pub struct Raise {
     pub project: String,
-    pub kind: CallKind,
     pub asker: CallAsker,
     pub question: String,
     pub context: Option<String>,
@@ -158,17 +166,20 @@ impl Raise {
             id,
             project: self.project,
             can_hand_back: false,
-            kind: self.kind,
             title: None,
             asker: self.asker,
             joined: Vec::new(),
             about: None,
             from_person: None,
+            from_note: None,
+            forwarded: None,
+            returned_by: None,
             page: None,
             more_pages: Vec::new(),
             shown_in: Vec::new(),
             link: None,
             tab: None,
+            front: None,
             question: self.question,
             headline: String::new(),
             context: self.context,
@@ -182,12 +193,15 @@ impl Raise {
             brief: self.brief,
             place: self.place,
             multi: false,
-            secret: false,
             raised_at: epoch_ms(),
             state: CallState::Open,
             snoozed_until: None,
             answer: None,
             outcome: None,
+            proof: None,
+            lane: AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -246,11 +260,24 @@ pub(super) fn ended_unused() -> CallOutcome {
 pub const ACCOUNT_REFUSED: &str = "account-refused:";
 /// The start of the key of a call Sikemux raises for an entry waiting on an org's list.
 pub const ORG_WAITING: &str = "org-waiting:";
+/// The start of the key of a call Sikemux raises for a teammate's first ask request.
+pub const TEAMMATE_TRUST: &str = "teammate-trust:";
+/// The start of the key of a call Sikemux raises for an artifact, chat, or screenshot shared by a teammate.
+pub const TEAMMATE_SHARE: &str = "teammate-share:";
 
 /// The open calls of `project` raised with a key starting `prefix`, by id, with their keys.
 pub fn open_keyed(core: &Core, project: &str, prefix: &str) -> Vec<(String, String)> {
     (core.person_calls().book.locked().iter())
         .filter(|kept| kept.call.project == project && kept.call.state == CallState::Open)
+        .filter_map(|kept| Some((kept.call.id.clone(), kept.key.clone()?)))
+        .filter(|(_, key)| key.starts_with(prefix))
+        .collect()
+}
+
+/// All open calls across every project raised with a key starting `prefix`, by id, with their keys.
+pub fn open_keyed_all(core: &Core, prefix: &str) -> Vec<(String, String)> {
+    (core.person_calls().book.locked().iter())
+        .filter(|kept| kept.call.state == CallState::Open)
         .filter_map(|kept| Some((kept.call.id.clone(), kept.key.clone()?)))
         .filter(|(_, key)| key.starts_with(prefix))
         .collect()
@@ -360,6 +387,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             call.page = edited.page;
             call.more_pages = edited.more_pages;
             call.link = edited.link;
+            call.front = edited.front;
             call.snoozed_until = None;
         }
         Entry::Snoozed { until, .. } => {
@@ -367,9 +395,29 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
                 call.snoozed_until = until;
             }
         }
+        Entry::Forwarded { forwarded, .. } => {
+            if call.state == CallState::Open {
+                call.forwarded = Some(forwarded);
+                call.returned_by = None;
+                call.snoozed_until = None;
+            }
+        }
+        Entry::Reclaimed { .. } => {
+            if call.state == CallState::Open {
+                call.forwarded = None;
+            }
+        }
+        Entry::Returned { by, .. } => {
+            if call.state == CallState::Open {
+                call.forwarded = None;
+                call.returned_by = Some(by);
+                call.snoozed_until = None;
+            }
+        }
         Entry::Answered { answer, .. } => {
             call.state = CallState::Answered;
             call.snoozed_until = None;
+            call.forwarded = None;
             call.answer = Some(answer);
         }
         Entry::Reopened { .. } => {
@@ -384,6 +432,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
                 call.state = CallState::Closed;
             }
             call.snoozed_until = None;
+            call.forwarded = None;
             call.outcome = Some(outcome);
         }
     }
@@ -399,6 +448,7 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
         &call.page,
         &call.more_pages,
         &call.link,
+        &call.front,
     ) != (
         &now.title,
         &now.question,
@@ -407,37 +457,60 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
         &now.page,
         &now.more_pages,
         &now.link,
+        &now.front,
     )
 }
 
-/// What `entry` closes of a call still open, as the usage report counts it: its kind, who
-/// answered it, and how long it waited.
-fn closing(book: &Book, entry: &Entry) -> Option<(CallKind, Option<CallClient>, u64)> {
+/// What `entry` closes of a call still open, as the usage report counts it: who
+/// answered it and how long it waited.
+fn closing(book: &Book, entry: &Entry) -> Option<(Option<CallClient>, u64)> {
     let call = &kept(book, entry.id())?.call;
     if call.state != CallState::Open {
         return None;
     }
     match entry {
-        Entry::Answered { answer, .. } => {
-            Some((call.kind, Some(answer.by.clone()), answer.waited_ms))
-        }
-        Entry::Came { outcome, .. } => {
-            Some((call.kind, None, outcome.at.saturating_sub(call.raised_at)))
-        }
+        Entry::Answered { answer, .. } => Some((Some(answer.by.clone()), answer.waited_ms)),
+        Entry::Came { outcome, .. } => Some((None, outcome.at.saturating_sub(call.raised_at))),
         _ => None,
     }
 }
 
-fn kind_name(kind: CallKind) -> &'static str {
-    match kind {
-        CallKind::Production => "production",
-        CallKind::Money => "money",
-        CallKind::Taste => "taste",
-        CallKind::Access => "access",
-        CallKind::Do => "do",
-        CallKind::Look => "look",
-        CallKind::Unknown => "unknown",
+fn ask_outcome_of(book: &Book, entry: &Entry) -> Option<AskOutcome> {
+    let call = &kept(book, entry.id())?.call;
+    if call.state != CallState::Open {
+        return None;
     }
+    let outcome = match entry {
+        Entry::Answered { answer, .. } => {
+            let first_id = call
+                .pick
+                .as_deref()
+                .or_else(|| call.options.first().map(|option| option.id.as_str()));
+            if let Some(option) = answer.option.as_deref() {
+                if first_id == Some(option) {
+                    AskOutcome::PickedFirst
+                } else {
+                    AskOutcome::PickedOther
+                }
+            } else if !answer.options.is_empty() {
+                if answer.options.len() == 1
+                    && first_id == answer.options.first().map(String::as_str)
+                {
+                    AskOutcome::PickedFirst
+                } else {
+                    AskOutcome::PickedOther
+                }
+            } else {
+                AskOutcome::CustomReply
+            }
+        }
+        Entry::Came { outcome, .. } if outcome.result == CallResult::Withdrawn => {
+            AskOutcome::Withdrawn
+        }
+        Entry::Snoozed { until: Some(_), .. } => AskOutcome::Snoozed,
+        _ => return None,
+    };
+    Some(outcome)
 }
 
 /// Entries that write each of the project's open calls down again whole.
@@ -477,7 +550,7 @@ impl PersonCalls {
             let id = kept.call.id.clone();
             let dead = match &kept.source {
                 Source::Question(question) => !question_open(question),
-                Source::Raised => false,
+                Source::Raised | Source::Forwarded { .. } => false,
             };
             if dead {
                 let outcome = outcome(CallResult::Withdrawn);
@@ -542,19 +615,31 @@ impl PersonCalls {
         }
     }
 
-    fn note_closed(&self, closes: Option<(CallKind, Option<CallClient>, u64)>) {
-        if let Some((kind, by, waited)) = closes {
-            let (kind, waited) = (kind_name(kind), Duration::from_millis(waited));
+    fn note_closed(&self, closes: Option<(Option<CallClient>, u64)>) {
+        if let Some((by, waited)) = closes {
+            let waited = Duration::from_millis(waited);
             match by {
-                Some(CallClient::App) => self.activity.call_closed(kind, Some(&Peer::App), waited),
+                Some(CallClient::App) => self.activity.call_closed("ask", Some(&Peer::App), waited),
                 Some(CallClient::Device { id }) => {
                     let peer = Peer::Device { id };
-                    self.activity.call_closed(kind, Some(&peer), waited);
+                    self.activity.call_closed("ask", Some(&peer), waited);
                 }
-                Some(CallClient::Chat) => self.activity.call_answered_in_chat(kind, waited),
-                Some(CallClient::Unknown) | None => self.activity.call_closed(kind, None, waited),
+                Some(CallClient::Chat) => self.activity.call_answered_in_chat("ask", waited),
+                Some(CallClient::Teammate { .. }) => self.activity.call_closed("ask", None, waited),
+                Some(CallClient::Unknown) | None => self.activity.call_closed("ask", None, waited),
             }
         }
+    }
+
+    fn note_outcome(&self, outcome: Option<AskOutcome>) {
+        if let Some(outcome) = outcome {
+            self.activity.ask_outcome("ask", outcome);
+        }
+    }
+
+    pub(super) fn note_push_action_tapped(&self) {
+        self.activity
+            .attention_event(AttentionMetric::PushActionTapped);
     }
 
     /// Writes `entry` down in its project's file via the serialized writer and applies it
@@ -565,10 +650,12 @@ impl PersonCalls {
         };
         let open_entries = still_open(book, &project);
         let closes = closing(book, &entry);
+        let ask_outcome = ask_outcome_of(book, &entry);
         self.history_cache.locked().remove(&project);
         self.writer.enqueue(project, entry.clone(), open_entries);
         apply(book, entry);
         self.note_closed(closes);
+        self.note_outcome(ask_outcome);
     }
 
     /// Writes `entry` durably to disk via the serialized writer WITHOUT holding `self.book`.
@@ -586,8 +673,10 @@ impl PersonCalls {
 
     fn apply_recorded(&self, book: &mut Book, entry: Entry) {
         let closes = closing(book, &entry);
+        let ask_outcome = ask_outcome_of(book, &entry);
         apply(book, entry);
         self.note_closed(closes);
+        self.note_outcome(ask_outcome);
     }
 
     pub(super) fn changed(&self, core: &Core) {
@@ -628,7 +717,6 @@ impl PersonCalls {
             .filter(|call| {
                 call.state == CallState::Open && !is_snoozed(call, now) && waits_on(call, agent_id)
             })
-            .filter(|call| call.kind != CallKind::Look)
             .collect();
         let top = open.iter().min_by_key(|call| call.raised_at)?;
         Some(AgentCall {
@@ -704,7 +792,6 @@ impl PersonCalls {
                 kept.call.state == CallState::Open
                     && matches!(kept.source, Source::Question(_))
                     && matches!(source, Source::Question(_))
-                    && kept.call.secret == call.secret
                     && kept.call.multi == call.multi
                     && same_decision(&kept.call, &call)
             };
@@ -738,10 +825,32 @@ impl PersonCalls {
             }
         }
         let moved = !entries.is_empty();
+        let mut newly_raised = Vec::new();
+        let mut cancelled_forwarded = Vec::new();
         for entry in entries {
+            if let Entry::Raised { call, .. } = &entry {
+                newly_raised.push((**call).clone());
+            }
+            if let Entry::Came { id, .. } = &entry {
+                if let Some(fwd) = kept(&book, id).and_then(|k| k.call.forwarded.clone()) {
+                    cancelled_forwarded.push((fwd.org, fwd.to.member, id.clone()));
+                }
+            }
             self.write(&mut book, entry);
         }
         drop(book);
+        if let Some(arc) = core.arc() {
+            for (org, member, id) in cancelled_forwarded {
+                (core.repo_above().peer_cancel_forwarded_ask)(&arc, org, member, id);
+            }
+        }
+        if !newly_raised.is_empty() {
+            let now = epoch_ms();
+            let taste_today = taste_answered_today(core, now);
+            for call in &newly_raised {
+                core.attention().note_if_batched(call, taste_today, now);
+            }
+        }
         if moved {
             self.changed(core);
         }
@@ -762,7 +871,7 @@ impl PersonCalls {
         kept.sources()
             .filter_map(|source| match source {
                 Source::Question(id) => Some(id.clone()),
-                Source::Raised => None,
+                Source::Raised | Source::Forwarded { .. } => None,
             })
             .collect()
     }
@@ -796,6 +905,19 @@ impl PersonCalls {
         );
     }
 
+    /// Removes an already-delivered source from `id` before reopening on partial delivery failure.
+    pub(super) fn leave_source(&self, id: &str, source: Source) {
+        let mut book = self.book.locked();
+        self.write(
+            &mut book,
+            Entry::Left {
+                id: id.to_owned(),
+                source,
+                at: epoch_ms(),
+            },
+        );
+    }
+
     pub(super) fn settle(&self, id: &str, result: CallResult) {
         let mut book = self.book.locked();
         self.write(
@@ -817,21 +939,27 @@ pub(super) fn raised_by(kept: &Kept, source: &Source) -> bool {
 /// thing with the same options, and both askers waiting or both going on, since letting an
 /// assumption stand answers only an asker that goes on.
 fn same_decision(one: &PersonCall, other: &PersonCall) -> bool {
+    if one.tab.is_some() || other.tab.is_some() || one.action.is_some() || other.action.is_some() {
+        return false;
+    }
     let plain = |text: &str| {
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         words.trim_end_matches(['?', '.', '!']).to_lowercase()
     };
-    let labels = |call: &PersonCall| -> Vec<String> {
+    let options = |call: &PersonCall| -> Vec<(String, Option<String>)> {
         call.options
             .iter()
-            .map(|option| plain(&option.label))
+            .map(|option| (plain(&option.label), option.detail.as_deref().map(plain)))
             .collect()
     };
-    one.kind == other.kind
-        && one.project == other.project
+    one.project == other.project
         && plain(&one.question) == plain(&other.question)
-        && labels(one) == labels(other)
+        && options(one) == options(other)
         && one.assumption.is_some() == other.assumption.is_some()
+        && one.page == other.page
+        && one.more_pages == other.more_pages
+        && one.link == other.link
+        && one.context.as_deref().map(plain) == other.context.as_deref().map(plain)
 }
 
 fn settled_at(call: &PersonCall) -> u64 {
@@ -844,7 +972,7 @@ fn settled_at(call: &PersonCall) -> u64 {
 /// same key. Answers the call's id, or why a production call could not be raised.
 pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
     let calls = core.person_calls();
-    let id = {
+    let (id, newly_raised) = {
         let mut book = calls.book.locked();
         let same = book.iter().find(|kept| {
             kept.call.state == CallState::Open
@@ -862,16 +990,25 @@ pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
                     at: epoch_ms(),
                 };
                 calls.write(&mut book, joined);
-                id
+                (id, None)
             }
             None => {
                 let id = uuid::Uuid::new_v4().simple().to_string();
                 let raised = raise.into_entry(id.clone());
+                let call = match &raised {
+                    Entry::Raised { call, .. } => Some((**call).clone()),
+                    _ => None,
+                };
                 calls.write(&mut book, raised);
-                id
+                (id, call)
             }
         }
     };
+    if let Some(call) = newly_raised {
+        let now = epoch_ms();
+        let taste_today = taste_answered_today(core, now);
+        core.attention().note_if_batched(&call, taste_today, now);
+    }
     calls.changed(core);
     Ok(id)
 }
@@ -969,7 +1106,7 @@ impl PersonCalls {
             .flat_map(Kept::sources)
             .filter_map(|source| match source {
                 Source::Question(id) => Some(id.clone()),
-                Source::Raised => None,
+                Source::Raised | Source::Forwarded { .. } => None,
             })
             .collect()
     }
@@ -1155,17 +1292,228 @@ pub fn answered_since(core: &Core, project: &str, from: u64, to: u64) -> Vec<boo
         .collect()
 }
 
-/// Every call the device view shows, with its headline, each asker marked when it is a project's
-/// chief.
+pub fn taste_answered_today(core: &Core, now_ms: u64) -> u32 {
+    let midnight = super::attention::local_midnight_ms(now_ms);
+    core.person_calls()
+        .book
+        .locked()
+        .iter()
+        .filter(|kept| {
+            kept.call
+                .answer
+                .as_ref()
+                .is_some_and(|answer| answer.at >= midnight)
+        })
+        .count() as u32
+}
+
+pub fn week_stats(core: &Core, now_ms: u64) -> (u32, u32, u8) {
+    let cutoff = now_ms.saturating_sub(7 * 24 * 60 * 60 * 1000);
+    let mut seen: HashMap<String, (bool, bool)> = HashMap::new();
+    let collect_call = |call: &PersonCall, map: &mut HashMap<String, (bool, bool)>| {
+        if call.raised_at < cutoff {
+            return;
+        }
+        let answered = call.answer.is_some();
+        let matched = matched_pick(call);
+        map.entry(call.id.clone()).or_insert((answered, matched));
+    };
+    for kept in core.person_calls().book.locked().iter() {
+        collect_call(&kept.call, &mut seen);
+    }
+    for calls in core.person_calls().history_cache.locked().values() {
+        for call in calls {
+            collect_call(call, &mut seen);
+        }
+    }
+    let mut interrupts: u32 = 0;
+    let mut taste_answered: u32 = 0;
+    let mut pick_total: u32 = 0;
+    let mut pick_matched: u32 = 0;
+    for (answered, matched) in seen.values() {
+        interrupts = interrupts.saturating_add(1);
+        if *answered {
+            taste_answered = taste_answered.saturating_add(1);
+            pick_total = pick_total.saturating_add(1);
+            if *matched {
+                pick_matched = pick_matched.saturating_add(1);
+            }
+        }
+    }
+    let rate = if pick_total > 0 {
+        ((u64::from(pick_matched) * 100) / u64::from(pick_total)).min(100) as u8
+    } else {
+        0
+    };
+    (interrupts, taste_answered, rate)
+}
+
+fn matched_pick(call: &PersonCall) -> bool {
+    let Some(answer) = call.answer.as_ref() else {
+        return false;
+    };
+    let pick = call
+        .options
+        .iter()
+        .find(|option| Some(&option.id) == call.pick.as_ref());
+    let typed_pick = (answer.words.as_deref().zip(pick))
+        .is_some_and(|(words, pick)| words.trim().eq_ignore_ascii_case(pick.label.trim()));
+    (call.pick.is_some() && answer.option == call.pick) || typed_pick
+}
+
+fn normalize_pattern_key(call: &PersonCall, pick_label: &str) -> (String, String) {
+    let source = call
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&call.question);
+    let words: Vec<String> = source
+        .split_whitespace()
+        .map(|word| {
+            let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+            if trimmed.chars().all(|c| c.is_ascii_digit()) && !trimmed.is_empty() {
+                "#".to_owned()
+            } else {
+                trimmed.to_ascii_lowercase()
+            }
+        })
+        .filter(|word| !word.is_empty())
+        .take(12)
+        .collect();
+    let norm = format!(
+        "{}|{}",
+        words.join(" "),
+        pick_label.trim().to_ascii_lowercase()
+    );
+    let display = source
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['?', '.', '!'])
+        .to_owned();
+    (norm, display)
+}
+
+/// Surfaces repeated high-agreement first-pick patterns ready for 1-tap graduation into Playbook rules.
+pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandidate> {
+    let policy = core.attention().policy();
+    let min_picks = policy.auto_graduate_min_picks.max(1);
+    let min_pct = policy.auto_graduate_min_match_pct.clamp(50, 100);
+    let calls = history(core, project).unwrap_or_default();
+
+    struct Bucket {
+        pattern: String,
+        sample_question: String,
+        picked_label: String,
+        matches: u32,
+        total: u32,
+        last_at: u64,
+    }
+
+    let mut groups: HashMap<String, Bucket> = HashMap::new();
+    for call in calls {
+        let Some(answer) = call.answer.as_ref() else {
+            continue;
+        };
+        let Some(pick_option) = call
+            .options
+            .iter()
+            .find(|option| Some(&option.id) == call.pick.as_ref())
+        else {
+            continue;
+        };
+        let (norm, display) = normalize_pattern_key(&call, &pick_option.label);
+        let matched = matched_pick(&call);
+        let entry = groups.entry(norm).or_insert_with(|| Bucket {
+            pattern: display,
+            sample_question: call.question.clone(),
+            picked_label: pick_option.label.clone(),
+            matches: 0,
+            total: 0,
+            last_at: answer.at,
+        });
+        entry.total = entry.total.saturating_add(1);
+        if matched {
+            entry.matches = entry.matches.saturating_add(1);
+        }
+        if answer.at > entry.last_at {
+            entry.last_at = answer.at;
+        }
+    }
+
+    let mut candidates: Vec<GraduationCandidate> = groups
+        .into_iter()
+        .filter_map(|(norm, bucket)| {
+            let overrules = bucket.total.saturating_sub(bucket.matches);
+            let match_pct = if bucket.total > 0 {
+                ((u64::from(bucket.matches) * 100) / u64::from(bucket.total)).min(100) as u8
+            } else {
+                0
+            };
+            if bucket.matches < min_picks || match_pct < min_pct {
+                return None;
+            }
+            let hash = hex::encode(Sha256::digest(format!("{project}|{norm}").as_bytes()));
+            let prefix: String = hash.chars().take(12).collect();
+            let id = format!("grad-{prefix}");
+            if core.attention().is_graduation_excluded(&id) {
+                return None;
+            }
+            let proposed_rule = format!(
+                "For \"{}\", default to \"{}\" without asking.",
+                bucket.pattern, bucket.picked_label
+            );
+            Some(GraduationCandidate {
+                id,
+                project: project.to_owned(),
+                pattern: bucket.pattern,
+                proposed_rule,
+                sample_question: bucket.sample_question,
+                picked_label: bucket.picked_label,
+                matches: bucket.matches,
+                total: bucket.total,
+                match_pct,
+                overrules,
+                last_at: bucket.last_at,
+            })
+        })
+        .collect();
+    candidates.sort_by_key(|a| std::cmp::Reverse((a.matches, a.last_at)));
+    candidates
+}
+
+/// Classifies each open call's attention lane and deck release timestamp using its current fields
+/// (including `proof`, once attached).
+pub fn classify(core: &Core, calls: &mut [PersonCall]) {
+    let now = epoch_ms();
+    let taste_today = taste_answered_today(core, now);
+    for call in calls {
+        if call.state == CallState::Open {
+            let (lane, deck_release_at) = core.attention().classify_call(call, taste_today, now);
+            call.lane = lane;
+            call.deck_release_at = deck_release_at;
+        }
+    }
+}
+
+/// Every call the device view shows, with its headline, attention lane, and chief markers.
 pub fn shown(core: &Core) -> Vec<PersonCall> {
     let chiefs = (core.repo_above().chief_all)(core);
     let mut calls = core.person_calls().shown();
     for call in &mut calls {
         call.headline = sikemux_fold::first_words(&call.question);
+        for (ix, option) in call.options.iter_mut().enumerate() {
+            let clean = sikemux_view::calls::strip_option_prefix(ix, &option.label);
+            if clean.len() != option.label.len() {
+                option.label = clean.to_owned();
+            }
+        }
         for asker in std::iter::once(&mut call.asker).chain(call.joined.iter_mut()) {
             asker.chief = chiefs.contains(&asker.agent_id);
         }
     }
+    classify(core, &mut calls);
     calls
 }
 
@@ -1180,4 +1528,531 @@ pub fn without_attached(text: &str, paths: &[String]) -> String {
     let list = attached(paths);
     let text = text.replacen(&format!("\n\n{list}"), "", 1);
     text.replacen(&list, "", 1).trim().to_owned()
+}
+
+/// Checks that `peer` is a human client allowed to forward, reclaim, or send items.
+pub fn check_reclaim_client(peer: &Peer) -> CoreResult<()> {
+    let _ = client_of(peer).ok_or(NOT_A_CLIENT)?;
+    Ok(())
+}
+
+/// Validates that open call `id` may be forwarded to a teammate and returns a snapshot of it.
+/// Vault/secrets, db_connect, access, money, local browser tabId takeovers, and system-raised
+/// asks stay local-only.
+pub fn check_forwardable(core: &Core, peer: &Peer, id: &str) -> CoreResult<PersonCall> {
+    let _ = client_of(peer).ok_or(NOT_A_CLIENT)?;
+    let book = core.person_calls().book.locked();
+    let kept = open(&book, id)?;
+    let call = &kept.call;
+    if call.tab.is_some() {
+        return Err("Browser tab takeover asks stay local".into());
+    }
+    if call.from_person.is_some() || matches!(kept.source, Source::Forwarded { .. }) {
+        return Err("Use Send back to return a teammate's ask".into());
+    }
+    if let Some(key) = &kept.key {
+        if key.starts_with(ACCOUNT_REFUSED)
+            || key.starts_with(ORG_WAITING)
+            || key.starts_with(TEAMMATE_TRUST)
+            || key.starts_with(TEAMMATE_SHARE)
+            || super::desktop_holds::DesktopHolds::is_key(key)
+        {
+            return Err("System asks stay local".into());
+        }
+    }
+    if kept.source == Source::Raised && kept.yes.is_some() {
+        return Err("System approval asks stay local".into());
+    }
+    Ok(call.clone())
+}
+
+/// Marks open call `id` as forwarded to `forwarded`.
+pub fn mark_forwarded(core: &Core, id: &str, forwarded: CallForwarded) -> CoreResult<()> {
+    let calls = core.person_calls();
+    let (project, entry, open_entries) = {
+        let book = calls.book.locked();
+        let kept = open(&book, id)?;
+        let project = kept.call.project.clone();
+        let open_entries = still_open(&book, &project);
+        let entry = Entry::Forwarded {
+            id: id.to_owned(),
+            forwarded,
+        };
+        (project, entry, open_entries)
+    };
+    calls.append_sure_off_lock(project, entry.clone(), open_entries)?;
+    {
+        let mut book = calls.book.locked();
+        calls.apply_recorded(&mut book, entry);
+    }
+    calls.changed(core);
+    Ok(())
+}
+
+/// Reclaims a forwarded open call back onto the sender's own Story Deck.
+/// Returns `(org, member)` that held it, when it was forwarded.
+pub fn reclaim_forwarded(core: &Core, id: &str) -> CoreResult<Option<(String, String)>> {
+    let calls = core.person_calls();
+    let (project, entry, open_entries, prev) = {
+        let book = calls.book.locked();
+        let kept = open(&book, id)?;
+        let prev = kept
+            .call
+            .forwarded
+            .as_ref()
+            .map(|f| (f.org.clone(), f.to.member.clone()));
+        let project = kept.call.project.clone();
+        let open_entries = still_open(&book, &project);
+        let entry = Entry::Reclaimed {
+            id: id.to_owned(),
+            at: epoch_ms(),
+        };
+        (project, entry, open_entries, prev)
+    };
+    calls.append_sure_off_lock(project, entry.clone(), open_entries)?;
+    {
+        let mut book = calls.book.locked();
+        calls.apply_recorded(&mut book, entry);
+    }
+    calls.changed(core);
+    Ok(prev)
+}
+
+/// Marks an open forwarded call as sent back by `by` so it returns to the sender's deck.
+pub fn mark_returned(core: &Core, id: &str, org: &str, by: Teammate) -> CoreResult<bool> {
+    let calls = core.person_calls();
+    let pending = {
+        let book = calls.book.locked();
+        let Some(kept) = kept(&book, id) else {
+            return Ok(false);
+        };
+        if kept.call.state != CallState::Open {
+            return Ok(false);
+        }
+        let matches = kept
+            .call
+            .forwarded
+            .as_ref()
+            .is_some_and(|f| f.org == org && f.to.member == by.member);
+        if !matches {
+            return Ok(false);
+        }
+        let project = kept.call.project.clone();
+        let open_entries = still_open(&book, &project);
+        let entry = Entry::Returned {
+            id: id.to_owned(),
+            by,
+            at: epoch_ms(),
+        };
+        (project, entry, open_entries)
+    };
+    calls.append_sure_off_lock(pending.0, pending.1.clone(), pending.2)?;
+    {
+        let mut book = calls.book.locked();
+        calls.apply_recorded(&mut book, pending.1);
+    }
+    calls.changed(core);
+    Ok(true)
+}
+
+/// An artifact, chat snapshot, or screenshot shared by a teammate, surfaced as a Look ask.
+pub struct TeammateShare {
+    pub project: String,
+    pub item_id: String,
+    pub title: String,
+    pub question: String,
+    pub from_person: Teammate,
+    pub from_note: Option<String>,
+}
+
+/// Raises a teammate share ask, deduplicated by `item_id`.
+pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
+    let calls = core.person_calls();
+    let key = format!("{TEAMMATE_SHARE}{}", share.item_id);
+    let (id, newly_raised) = {
+        let mut book = calls.book.locked();
+        if let Some(existing) = book.iter().find(|kept| {
+            kept.call.state == CallState::Open && kept.key.as_deref() == Some(key.as_str())
+        }) {
+            return existing.call.id.clone();
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let call = PersonCall {
+            id: id.clone(),
+            project: share.project,
+            can_hand_back: false,
+            title: Some(share.title.clone()),
+            asker: CallAsker {
+                agent_id: String::new(),
+                name: share.from_person.name.clone(),
+                cli: String::new(),
+                chief: false,
+            },
+            joined: Vec::new(),
+            about: None,
+            from_person: Some(share.from_person),
+            from_note: share.from_note.clone(),
+            forwarded: None,
+            returned_by: None,
+            page: Some(CallPage {
+                id: share.item_id,
+                title: share.title,
+            }),
+            more_pages: Vec::new(),
+            shown_in: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            question: share.question,
+            headline: String::new(),
+            context: share.from_note,
+            assumption: None,
+            options: vec![CallOption {
+                id: "seen".to_owned(),
+                label: "Seen".to_owned(),
+                detail: None,
+                picture: None,
+            }],
+            pick: Some("seen".to_owned()),
+            against: None,
+            evidence: Vec::new(),
+            opened: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            multi: false,
+            raised_at: epoch_ms(),
+            state: CallState::Open,
+            snoozed_until: None,
+            answer: None,
+            outcome: None,
+            proof: None,
+            lane: AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
+        };
+        let raised = Entry::Raised {
+            call: Box::new(call.clone()),
+            source: Source::Raised,
+            also: Vec::new(),
+            key: Some(key),
+            yes: None,
+        };
+        calls.write(&mut book, raised);
+        (id, call)
+    };
+    let now = epoch_ms();
+    let taste_today = taste_answered_today(core, now);
+    core.attention()
+        .note_if_batched(&newly_raised, taste_today, now);
+    calls.changed(core);
+    id
+}
+
+/// Settles any open teammate-share ask for `item_id` with `result`.
+pub fn settle_teammate_share(core: &Core, item_id: &str, result: CallResult) -> bool {
+    let key = format!("{TEAMMATE_SHARE}{item_id}");
+    let calls = core.person_calls();
+    let targets: Vec<String> = {
+        let book = calls.book.locked();
+        book.iter()
+            .filter(|kept| {
+                kept.call.state == CallState::Open && kept.key.as_deref() == Some(key.as_str())
+            })
+            .map(|kept| kept.call.id.clone())
+            .collect()
+    };
+    if targets.is_empty() {
+        return false;
+    }
+    {
+        let mut book = calls.book.locked();
+        for id in targets {
+            calls.write(
+                &mut book,
+                Entry::Came {
+                    id,
+                    outcome: outcome(result),
+                },
+            );
+        }
+    }
+    calls.changed(core);
+    true
+}
+
+/// Raises a call received from a teammate on the receiver's Story Deck.
+pub fn raise_forwarded(
+    core: &Core,
+    org: String,
+    member: String,
+    host: String,
+    forward_id: String,
+    mut call: PersonCall,
+) -> String {
+    let calls = core.person_calls();
+    let source = Source::Forwarded {
+        org,
+        member,
+        host,
+        forward_id: forward_id.clone(),
+    };
+    let id = {
+        let mut book = calls.book.locked();
+        if let Some(existing) = book.iter().find(|kept| {
+            kept.call.state == CallState::Open
+                && matches!(&kept.source, Source::Forwarded { forward_id: fid, .. } if fid == &forward_id)
+        }) {
+            return existing.call.id.clone();
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        call.id = id.clone();
+        call.state = CallState::Open;
+        call.snoozed_until = None;
+        call.forwarded = None;
+        call.returned_by = None;
+        call.answer = None;
+        call.outcome = None;
+        call.raised_at = epoch_ms();
+        let raised = Entry::Raised {
+            call: Box::new(call),
+            source,
+            also: Vec::new(),
+            key: Some(format!("forwarded:{forward_id}")),
+            yes: None,
+        };
+        calls.write(&mut book, raised);
+        id
+    };
+    calls.changed(core);
+    id
+}
+
+/// Closes a received forwarded call when the sender reclaimed or settled it.
+pub fn close_forwarded(core: &Core, org: &str, member: &str, forward_id: &str) -> bool {
+    let calls = core.person_calls();
+    let target = {
+        let book = calls.book.locked();
+        let found = book
+            .iter()
+            .find(|kept| {
+                kept.call.state == CallState::Open
+                    && matches!(
+                        &kept.source,
+                        Source::Forwarded {
+                            org: o,
+                            member: m,
+                            forward_id: fid,
+                            ..
+                        } if o == org && m == member && fid == forward_id
+                    )
+            })
+            .map(|kept| kept.call.id.clone());
+        found
+    };
+    let Some(id) = target else {
+        return false;
+    };
+    {
+        let mut book = calls.book.locked();
+        calls.write(
+            &mut book,
+            Entry::Came {
+                id,
+                outcome: outcome(CallResult::Withdrawn),
+            },
+        );
+    }
+    calls.changed(core);
+    true
+}
+
+/// Returns the `(org, host, forward_id)` of a received forwarded call `id`, and settles it as
+/// `HandedBack` once the caller notifies the sender's host.
+pub fn forwarded_source(
+    core: &Core,
+    peer: &Peer,
+    id: &str,
+) -> CoreResult<(String, String, String)> {
+    let _ = client_of(peer).ok_or(NOT_A_CLIENT)?;
+    let book = core.person_calls().book.locked();
+    let kept = open(&book, id)?;
+    match &kept.source {
+        Source::Forwarded {
+            org,
+            host,
+            forward_id,
+            ..
+        } => Ok((org.clone(), host.clone(), forward_id.clone())),
+        _ => Err("that ask was not forwarded by a teammate".into()),
+    }
+}
+
+/// Marks a received forwarded call as handed back after sending it back to the sender.
+pub fn settle_sent_back(core: &Core, id: &str) {
+    core.person_calls().settle(id, CallResult::HandedBack);
+    core.person_calls().changed(core);
+}
+
+/// Applies an authenticated teammate's answer to a forwarded open call on the sender's host
+/// and wakes the waiting agent immediately.
+#[allow(clippy::too_many_arguments)]
+pub async fn answer_from_teammate(
+    core: &Arc<Core>,
+    org: &str,
+    member: &str,
+    teammate_name: &str,
+    forward_id: &str,
+    option: Option<String>,
+    options: Vec<String>,
+    note: Option<String>,
+    words: Option<String>,
+) -> CoreResult<()> {
+    let call = {
+        let book = core.person_calls().book.locked();
+        let kept = open(&book, forward_id)?;
+        let matches = kept
+            .call
+            .forwarded
+            .as_ref()
+            .is_some_and(|f| f.org == org && f.to.member == member);
+        if !matches {
+            return Err("that ask is no longer forwarded to you".into());
+        }
+        kept.call.clone()
+    };
+    let clean = |text: Option<String>| {
+        text.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let (note, words) = (clean(note), clean(words));
+    if let Some(opt) = &option {
+        if !call.options.iter().any(|o| &o.id == opt) {
+            return Err("that is not one of the call's options".into());
+        }
+    }
+    let typed = note.clone().or(words.clone());
+    let answer = CallAnswer {
+        option,
+        options,
+        note,
+        words,
+        by: CallClient::Teammate {
+            member: member.to_owned(),
+            name: teammate_name.to_owned(),
+        },
+        at: epoch_ms(),
+        waited_ms: epoch_ms().saturating_sub(call.raised_at),
+    };
+    let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
+    core.person_calls().changed(core);
+    let reached = Box::pin(delivery::deliver(core, &call, &source, typed, Vec::new())).await;
+    if reached.is_err() {
+        core.person_calls().reopen(&call.id);
+        core.person_calls().changed(core);
+    }
+    reached
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_view::calls::{CallLink, CallOption, CallPage, CallTab};
+
+    fn sample_call() -> PersonCall {
+        PersonCall {
+            id: "c1".into(),
+            project: "/proj".into(),
+            title: None,
+            asker: CallAsker {
+                agent_id: "a1".into(),
+                name: "A".into(),
+                cli: "claude".into(),
+                chief: false,
+            },
+            joined: Vec::new(),
+            about: None,
+            from_person: None,
+            from_note: None,
+            forwarded: None,
+            returned_by: None,
+            page: None,
+            more_pages: Vec::new(),
+            shown_in: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            question: "Pick a color?".into(),
+            headline: String::new(),
+            context: None,
+            assumption: None,
+            options: vec![CallOption {
+                id: "1".into(),
+                label: "Blue".into(),
+                detail: Some("Cool tone".into()),
+                picture: None,
+            }],
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            opened: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            can_hand_back: false,
+            multi: false,
+            raised_at: 1,
+            state: CallState::Open,
+            snoozed_until: None,
+            answer: None,
+            outcome: None,
+            proof: None,
+            lane: sikemux_view::attention::AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
+        }
+    }
+
+    #[test]
+    fn same_decision_rejects_tab_action_and_distinguishes_metadata() {
+        let base = sample_call();
+        assert!(same_decision(&base, &base));
+
+        let mut with_tab = base.clone();
+        with_tab.tab = Some(CallTab {
+            agent_id: "a1".into(),
+            tab_id: "tab-1".into(),
+            profile_id: None,
+            url: "https://example.com".into(),
+        });
+        assert!(!same_decision(&with_tab, &with_tab));
+
+        let mut with_action = base.clone();
+        with_action.action = Some("deploy prod".into());
+        assert!(!same_decision(&with_action, &with_action));
+
+        let mut diff_page = base.clone();
+        diff_page.page = Some(CallPage {
+            id: "p1".into(),
+            title: "Mockup A".into(),
+        });
+        assert!(!same_decision(&base, &diff_page));
+
+        let mut diff_link = base.clone();
+        diff_link.link = Some(CallLink {
+            label: "PR".into(),
+            url: "https://example.com/pr/1".into(),
+        });
+        assert!(!same_decision(&base, &diff_link));
+
+        let mut diff_context = base.clone();
+        diff_context.context = Some("Different context".into());
+        assert!(!same_decision(&base, &diff_context));
+
+        let mut diff_detail = base.clone();
+        diff_detail.options[0].detail = Some("Warm tone".into());
+        assert!(!same_decision(&base, &diff_detail));
+    }
 }

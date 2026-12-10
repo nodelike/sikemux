@@ -21,7 +21,7 @@
       "description": "The org's key sealed for one host, in URL-safe base64.",
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]+$",
-      "maxLength": 256
+      "maxLength": 4096
     },
     "OrgWrappedKey": {
       "description": "The org's key, sealed for one member's host.",
@@ -146,6 +146,14 @@
         "computer": {
           "description": "The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.",
           "type": "string"
+        },
+        "pqKey": {
+          "description": "The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published.",
+          "$ref": "vault.json#/$defs/VaultPqKey"
+        },
+        "pqKeySignature": {
+          "description": "The host's Ed25519 signature binding pqKey to hostKey.",
+          "$ref": "vault.json#/$defs/VaultPqKeySignature"
         }
       },
       "required": ["hostKey", "member"],

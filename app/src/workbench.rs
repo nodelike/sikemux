@@ -167,10 +167,9 @@ pub struct Workbench {
     /// Settings, while they take the stage's place.
     pub settings: Entity<crate::settings::Settings>,
     pub feeds: crate::hosts::Feeds,
-    pub rooms: crate::rooms::Rooms,
     pub(crate) view_rev: u64,
     /// The stage's tabs while they move between one another.
-    pub(crate) track: crate::track::Slide<String>,
+    pub(crate) track: crate::track::Slide<crate::visits::Visit>,
     pub(crate) trust: Trust,
     /// The skills agents saved in their own folders that the person was told of, by path.
     pub(crate) skills_offered: HashSet<PathBuf>,
@@ -186,6 +185,8 @@ pub struct Workbench {
     /// What the person has done on the cards of the calls that wait on them.
     pub calls: Entity<crate::calls::Cards>,
     _calls_go: Subscription,
+    /// Where the person's teammates stand, for the bar's faces and the rail's team row.
+    pub(crate) team: Entity<crate::team_presence::Team>,
     pub(crate) vault_cards: crate::chat::vault_cards::VaultCards,
     pub(crate) _older: Option<Task<()>>,
 }
@@ -243,6 +244,7 @@ impl Workbench {
     pub fn new(link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Link { mut updates, asks } = link;
         crate::chat::clip::preload(cx);
+        crate::motion::keep_time_by(cx.background_executor().clone());
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         cx.set_decoded_image_budget(PICTURE_BUDGET);
         // The window's close button hides the app as ⌘H does, so the Dock, a link or
@@ -433,7 +435,6 @@ impl Workbench {
             skeleton: crate::skeleton::Skeleton::default(),
             space: None,
             feeds: Default::default(),
-            rooms: crate::rooms::Rooms::default(),
             view_rev: 0,
             track: crate::track::Slide::default(),
             trust: Trust::default(),
@@ -470,6 +471,7 @@ impl Workbench {
                 bench.go_with(&go.0, cx)
             }),
             calls,
+            team: cx.new(|_| crate::team_presence::Team::default()),
             vault_cards: crate::chat::vault_cards::VaultCards::new(cx),
             _older: None,
         };
@@ -480,7 +482,13 @@ impl Workbench {
         bench.parts.stage_follows(&bench.settings, cx);
         bench.parts.bar.update(cx, |part, cx| {
             part.stores
-                .push(cx.observe(&bench.calls, |_, _, cx| cx.notify()))
+                .push(cx.observe(&bench.calls, |_, _, cx| cx.notify()));
+            part.stores
+                .push(cx.observe(&bench.team, |_, _, cx| cx.notify()))
+        });
+        bench.parts.side.update(cx, |part, cx| {
+            part.stores
+                .push(cx.observe(&bench.team, |_, _, cx| cx.notify()))
         });
         bench.keys.focus.focus(window, cx);
         bench.wait_patiently(cx);
@@ -642,6 +650,17 @@ impl Workbench {
     pub fn projects(&self) -> &[ProjectInfo] {
         self.shown()
             .map_or(&[], |view| view.workspace.projects.as_slice())
+    }
+
+    pub fn projects_at(&self, place: &Place) -> &[ProjectInfo] {
+        self.view_at(place)
+            .map_or(&[], |view| view.workspace.projects.as_slice())
+    }
+
+    pub fn project_by_id(&self, place: &Place, id: &str) -> Option<&ProjectInfo> {
+        self.projects_at(place)
+            .iter()
+            .find(|project| project.id == id)
     }
 
     /// The project in front, as the core's layout says.
@@ -1059,14 +1078,14 @@ impl Render for Workbench {
         ]
         .map(|(id, open)| {
             let tucked = if open { 0. } else { 1. };
-            let (ease, shortest) = (motion::RAIL_DRAWER, motion::RAIL_DRAWER_SHORTEST);
-            motion::follow_share(id, tucked, ease, shortest, window, cx)
+            motion::spring_share(id, tucked, motion::RAIL_DRAWER.toward(open), window, cx)
         });
         let t = Tokens::get(cx);
         window.set_ground(Some(crate::see_through::ground(t.surface_sunken, cx)));
         self.fit_rails(
             f32::from(window.viewport_size().width),
             [side_tuck, tab_tuck],
+            window.scale_factor(),
         );
         let parts = &self.parts;
         div()

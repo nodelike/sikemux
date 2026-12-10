@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,10 @@ const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
 const AX_CF_RANGE: u32 = 4;
 const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.25;
+const AX_BROWSER_SETTLE_DELAY: Duration = Duration::from_millis(100);
 const CAPTURE_WAIT: Duration = Duration::from_secs(10);
+const MACOS_ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
@@ -145,6 +148,8 @@ extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    #[cfg(not(test))]
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementCopyAttributeValue(
@@ -295,9 +300,7 @@ impl Backend {
 
         let mut missing_steps = Vec::new();
         if !accessibility {
-            missing_steps.push(
-                "Grant Accessibility in System Settings -> Privacy & Security -> Accessibility for Sikemux / sikemux-desktop.".into(),
-            );
+            missing_steps.push(missing_accessibility_step());
         }
         if !screen_recording {
             missing_steps.push(
@@ -501,20 +504,12 @@ impl Backend {
         }
         // SAFETY: read-only TCC preflight check.
         if !unsafe { AXIsProcessTrusted() } {
-            return Err(HelperError::permission(
-                "Accessibility permission is not granted. Enable Sikemux in System Settings -> Privacy & Security -> Accessibility.",
-            ));
+            return Err(missing_accessibility_error());
         }
         let window = self.resolve_window(req.window_id, req.pid)?;
         let started = Instant::now();
         let max_nodes = req.max_nodes.unwrap_or(DEFAULT_MAX_NODES).clamp(16, 4000);
         let max_depth = req.max_depth.unwrap_or(DEFAULT_MAX_DEPTH).clamp(2, 64);
-        let deadline = started
-            + Duration::from_millis(
-                req.deadline_ms
-                    .unwrap_or(DEFAULT_DEADLINE_MS)
-                    .clamp(100, 5000),
-            );
 
         // SAFETY: AXUIElementCreateApplication returns a retained AXUIElementRef.
         let app_el = unsafe { AXUIElementCreateApplication(window.pid as i32) };
@@ -528,6 +523,14 @@ impl Backend {
         let app_el = unsafe { CFType::wrap_under_create_rule(app_el) };
         // SAFETY: sets per-IPC messaging timeout on app_el.
         unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+        enable_browser_ax(&app_el, &window, true);
+
+        let deadline = Instant::now()
+            + Duration::from_millis(
+                req.deadline_ms
+                    .unwrap_or(DEFAULT_DEADLINE_MS)
+                    .clamp(100, 5000),
+            );
 
         let root_el = find_ax_window(&app_el, &window).unwrap_or_else(|| app_el.clone());
 
@@ -606,9 +609,7 @@ impl Backend {
         }
         // SAFETY: read-only TCC preflight check.
         if !unsafe { AXIsProcessTrusted() } {
-            return Err(HelperError::permission(
-                "Accessibility permission is not granted. Enable Sikemux in System Settings -> Privacy & Security -> Accessibility.",
-            ));
+            return Err(missing_accessibility_error());
         }
 
         let window = self.resolve_window(req.window_id, req.pid)?;
@@ -944,9 +945,7 @@ impl Backend {
     pub fn wait_for_settle(&self, req: &WaitRequest) -> HelperResult<Value> {
         // SAFETY: read-only TCC preflight check.
         if !unsafe { AXIsProcessTrusted() } {
-            return Err(HelperError::permission(
-                "Accessibility permission is not granted.",
-            ));
+            return Err(missing_accessibility_error());
         }
         let agent_id = req.agent_id.as_deref();
         let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
@@ -1260,6 +1259,132 @@ fn is_clickthrough_system_overlay(owner: &str, win_name: &str, layer: i64) -> bo
             | "Notification Centre"
             | "SystemUIServer"
     )
+}
+
+static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
+
+fn register_for_accessibility_once() {
+    let already_prompted = ACCESSIBILITY_PROMPTED.swap(true, Ordering::SeqCst);
+    #[cfg(not(test))]
+    if !already_prompted {
+        let key = CFString::new("AXTrustedCheckOptionPrompt");
+        let options = CFDictionary::from_CFType_pairs(&[(
+            key.as_CFType(),
+            CFBoolean::true_value().as_CFType(),
+        )]);
+        // SAFETY: `options` is a live CFDictionary for the duration of the call.
+        unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+    }
+    #[cfg(test)]
+    let _ = already_prompted;
+}
+
+fn missing_accessibility_step() -> String {
+    register_for_accessibility_once();
+    format!(
+        "Grant Accessibility to `Sikemux Core` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If it is already listed after an update, toggle it off and back on."
+    )
+}
+
+fn missing_accessibility_error() -> HelperError {
+    HelperError::permission(format!(
+        "Accessibility permission is not granted on macOS. {} For web pages prefer `browser_navigate`; if you must drive an external app or browser, call `ask` so the person can enable Accessibility and retry.",
+        missing_accessibility_step()
+    ))
+}
+
+fn browser_ax_attributes(window: &WindowInfo) -> &'static [&'static str] {
+    let bid = window
+        .bundle_id
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let app = window.app.trim().to_ascii_lowercase();
+
+    let is_gecko = [
+        "mozilla",
+        "firefox",
+        "zen-browser",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "mullvad",
+        "torbrowser",
+        "thunderbird",
+        "gecko",
+        "palemoon",
+        "seamonkey",
+    ]
+    .iter()
+    .any(|needle| bid.contains(needle) || app.contains(needle))
+        || matches!(app.as_str(), "zen" | "zen browser" | "tor browser");
+    if is_gecko {
+        return &["AXEnhancedUserInterface"];
+    }
+
+    let is_chromium_or_electron = is_electron_like(window)
+        || [
+            "thebrowser",
+            "brave",
+            "edgemac",
+            "microsoft edge",
+            "vivaldi",
+            "opera",
+            "helium",
+            "comet",
+            "duckduckgo",
+            "orion",
+            "thorium",
+            "yandex",
+            "browser",
+            "windsurf",
+            "obsidian",
+            "postman",
+            "spotify",
+            "insomnia",
+            "visual studio code",
+            "com.todesktop.230313mzl4w4u92",
+        ]
+        .iter()
+        .any(|needle| bid.contains(needle) || app.contains(needle))
+        || matches!(app.as_str(), "arc" | "dia" | "edge" | "cursor" | "code");
+    if is_chromium_or_electron {
+        return &["AXEnhancedUserInterface", "AXManualAccessibility"];
+    }
+
+    &[]
+}
+
+fn enable_browser_ax(app_el: &CFType, window: &WindowInfo, wait_for_tree: bool) {
+    let attrs = browser_ax_attributes(window);
+    if attrs.is_empty() {
+        return;
+    }
+    let yes = CFBoolean::true_value();
+    let mut newly_enabled = false;
+    for &attr in attrs {
+        let already_on = ax_copy_attr(app_el, attr)
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .is_some_and(bool::from);
+        if already_on {
+            continue;
+        }
+        // SAFETY: setting boolean AX opt-in attribute on a valid retained application AXUIElementRef.
+        let err = unsafe {
+            AXUIElementSetAttributeValue(
+                app_el.as_CFTypeRef(),
+                CFString::from_static_string(attr).as_concrete_TypeRef(),
+                yes.as_CFTypeRef(),
+            )
+        };
+        if err == 0 {
+            newly_enabled = true;
+        }
+    }
+    if newly_enabled && wait_for_tree {
+        std::thread::sleep(AX_BROWSER_SETTLE_DELAY);
+    }
 }
 
 fn is_electron_like(window: &WindowInfo) -> bool {
@@ -1963,6 +2088,7 @@ fn resolve_element_by_path(window: &WindowInfo, path: &[usize]) -> HelperResult<
     let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
     // SAFETY: setting per-call AX messaging timeout.
     unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    enable_browser_ax(&app_el, window, false);
 
     let (mut current, steps) = if path.first() == Some(&usize::MAX) {
         let menu = ax_copy_attr(&app_el, "AXMenuBar")
@@ -2596,5 +2722,76 @@ fn macos_keycode(key: &str) -> Option<u16> {
         "f11" => Some(103),
         "f12" => Some(111),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(app: &str, bundle_id: Option<&str>) -> WindowInfo {
+        WindowInfo {
+            window_id: 1,
+            pid: 42,
+            app: app.into(),
+            bundle_id: bundle_id.map(str::to_owned),
+            title: "Window".into(),
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+            scale: 2.0,
+            frontmost: false,
+            on_current_space: true,
+            minimized: false,
+            elevated: false,
+        }
+    }
+
+    #[test]
+    fn browser_ax_attributes_cover_gecko_chromium_and_electron_without_native_apps() {
+        assert_eq!(
+            browser_ax_attributes(&window("Zen", Some("app.zen-browser.zen"))),
+            &["AXEnhancedUserInterface"]
+        );
+        assert_eq!(
+            browser_ax_attributes(&window("Firefox", Some("org.mozilla.firefox"))),
+            &["AXEnhancedUserInterface"]
+        );
+        for (app, bundle_id) in [
+            ("Google Chrome", Some("com.google.Chrome")),
+            ("Arc", Some("company.thebrowser.Browser")),
+            ("Brave Browser", Some("com.brave.Browser")),
+            ("Microsoft Edge", Some("com.microsoft.edgemac")),
+            ("Slack", Some("com.tinyspeck.slackmacgap")),
+            ("Code", Some("com.microsoft.VSCode")),
+            ("Cursor", Some("com.todesktop.230313mzl4w4u92")),
+            ("My Electron App", Some("com.example.electron.app")),
+        ] {
+            assert_eq!(
+                browser_ax_attributes(&window(app, bundle_id)),
+                &["AXEnhancedUserInterface", "AXManualAccessibility"],
+                "expected browser/Electron AX attrs for {app} ({bundle_id:?})"
+            );
+        }
+        assert!(
+            browser_ax_attributes(&window("Calculator", Some("com.apple.calculator"))).is_empty()
+        );
+        assert!(browser_ax_attributes(&window("Finder", Some("com.apple.finder"))).is_empty());
+    }
+
+    #[test]
+    fn missing_accessibility_error_gives_actionable_onboarding() {
+        let err = missing_accessibility_error();
+        assert_eq!(err.code, "permission_denied");
+        assert!(err
+            .message
+            .contains("System Settings -> Privacy & Security -> Accessibility"));
+        assert!(err.message.contains("Privacy_Accessibility"));
+        assert!(err.message.contains("browser_navigate"));
+        assert!(err.message.contains("`Sikemux Core`"));
+        assert!(!err.message.contains("kind:"));
     }
 }

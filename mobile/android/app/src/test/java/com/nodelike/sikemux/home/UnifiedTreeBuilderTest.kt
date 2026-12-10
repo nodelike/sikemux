@@ -5,7 +5,6 @@ import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.AgentStatus
 import com.nodelike.sikemux.core.Backdrop
 import com.nodelike.sikemux.core.CallAsker
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.ChiefHome
 import com.nodelike.sikemux.core.DeviceAccess
@@ -553,7 +552,6 @@ class UnifiedTreeBuilderTest {
                 id = "call-1",
                 project = "/work/sikemux",
                 asker = CallAsker(agentId = "a-working", name = "Otter", cli = "claude"),
-                kind = CallKind.TASTE,
                 question = "Pick a layout?",
                 options = emptyList(),
                 canHandBack = true,

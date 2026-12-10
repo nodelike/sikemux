@@ -128,9 +128,20 @@ fn rgb(colour: Hsla) -> [u8; 3] {
     [byte(colour.r), byte(colour.g), byte(colour.b)]
 }
 
+#[cfg(target_os = "macos")]
+fn load_math_font() -> Result<MathFont, String> {
+    let bytes = std::fs::read("/System/Library/Fonts/Supplemental/STIXTwoMath.otf")
+        .map_err(|fault| fault.to_string())?;
+    MathFont::from_bytes(Box::leak(bytes.into_boxed_slice())).map_err(|fault| fault.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_math_font() -> Result<MathFont, String> {
+    MathFont::stix_two_math().map_err(|fault| fault.to_string())
+}
+
 /// The math font every formula is set in, read once.
-static FONT: LazyLock<Result<MathFont, String>> =
-    LazyLock::new(|| MathFont::stix_two_math().map_err(|fault| fault.to_string()));
+static FONT: LazyLock<Result<MathFont, String>> = LazyLock::new(load_math_font);
 
 /// GPUI's loader for a formula, which typesets it off the main thread once for each text,
 /// ink and scale.

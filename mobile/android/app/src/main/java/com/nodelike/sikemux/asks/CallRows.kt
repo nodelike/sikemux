@@ -226,6 +226,7 @@ private fun CallRowItem(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        call.proof?.let { ProofBadgeChip(it) }
         Text(
             text = formatAgeShort(call.raisedAt),
             style = typography.ui(12f).copy(fontFeatureSettings = "tnum"),

@@ -15,13 +15,15 @@
             "id": "mem_arjun",
             "name": "Arjun",
             "imageUrl": null,
-            "you": false
+            "you": false,
+            "online": true
           },
           {
             "id": "mem_maya",
             "name": "Maya",
             "imageUrl": null,
-            "you": false
+            "you": false,
+            "online": true
           },
           {
             "id": "mem_theo",

@@ -40,6 +40,8 @@ import type { JoinSigner } from "./join/signer.ts";
 import { clientAddress, limit, type RateLimiter } from "./limits.ts";
 import type { Logger } from "./log.ts";
 import { networkRoutes } from "./network/routes.ts";
+import type { OauthBroker } from "./oauth-broker/providers.ts";
+import { oauthBrokerRoutes } from "./oauth-broker/routes.ts";
 import { membershipRoutes } from "./orgs/host.ts";
 import { orgLogoRoutes } from "./orgs/logo.ts";
 import type { InviteMailer } from "./orgs/mail.ts";
@@ -56,6 +58,7 @@ import { updateAssetRoutes } from "./updates/assets.ts";
 import { updateRoutes } from "./updates/routes.ts";
 import { vaultRoutes } from "./vault/routes.ts";
 import { modRoutes } from "./mods/routes.ts";
+import { orgModRoutes } from "./mods/org.ts";
 import type { Previews } from "./pages/preview/previews.ts";
 import { previewRoutes } from "./pages/preview/routes.ts";
 import { pageRoutes } from "./pages/routes.ts";
@@ -69,8 +72,6 @@ export interface Services {
   /** The API's own public origin, which webhook addresses start with. */
   apiOrigin: string;
   verifier: Verifier;
-  /** Clerk's sign-ins before the sign-up check, for the routes that fold a refused account away. */
-  signInVerifier: Verifier;
   /** The key proven work addresses are hashed with, or null when ADDRESS_PROOF_KEY is not set. */
   addressProofKey: Buffer | null;
   /** Google, for proving a work address; null when its client is not set up. */
@@ -110,6 +111,8 @@ export interface Services {
   txtRecords: (name: string) => Promise<string[]>;
   /** Sends org invite emails via Resend; null when RESEND_API_KEY is unset. */
   inviteMail: InviteMailer | null;
+  /** Stateless OAuth broker for non-DCR Remote MCP providers. */
+  oauthBroker: OauthBroker;
   billing: {
     /** Null when BILLING_PROVIDER is not set, and buying or changing anything answers unavailable. */
     provider: BillingProvider | null;
@@ -150,6 +153,7 @@ export function createApp(services: Services) {
         "sentry-trace",
         "baggage",
         "x-page-proof",
+        "x-org-vault-generation",
       ],
       exposeHeaders: ["etag", "x-request-id"],
       maxAge: 600,
@@ -164,6 +168,7 @@ export function createApp(services: Services) {
   app.route("/v1/orgs/:orgId/logo", orgLogoRoutes(services));
   // A push carries many sealed documents and a mod's files are uploaded, so mods limit their own bodies too.
   app.route("/v1/mods", modRoutes(services));
+  app.route("/v1/orgs/:orgId/mods", orgModRoutes(services));
   // A shared page is uploaded whole, so pages limit their own bodies too.
   app.route("/v1/pages", pageRoutes(services));
   app.use(limitBody());
@@ -193,13 +198,13 @@ export function createApp(services: Services) {
       webhookSecret,
       services.billing.provider,
       services.clerk,
-      services.addressProofKey,
       services.review,
       services.stash,
     ),
   );
   app.route("/v1/hooks", hookRoutes(services));
   app.route("/v1/billing", billingRoutes(services));
+  app.route("/v1/oauth/broker", oauthBrokerRoutes(services));
   app.route("/updates", updateRoutes(database, limiter));
   app.route("/updates", updateAssetRoutes(services.r2, limiter));
 

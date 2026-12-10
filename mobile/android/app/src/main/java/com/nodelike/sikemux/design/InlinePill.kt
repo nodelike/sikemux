@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
@@ -135,16 +136,14 @@ class InlinePillSizer(
     }
 
     fun iconPlaceholder(
-        widthDp: Float,
-        heightDp: Float,
+        widthEm: Float = 1.08f,
+        heightEm: Float = 0.90f,
     ): Placeholder =
-        with(density) {
-            Placeholder(
-                width = widthDp.dp.toSp(),
-                height = heightDp.dp.toSp(),
-                placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
-            )
-        }
+        Placeholder(
+            width = widthEm.em,
+            height = heightEm.em,
+            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+        )
 
     private fun measure(
         label: String,

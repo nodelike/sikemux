@@ -9,7 +9,6 @@ import com.nodelike.sikemux.chat.composer.ReplyComposer
 fun CallComposer(
     text: String,
     hint: String,
-    secret: Boolean,
     canSend: Boolean,
     onText: (String) -> Unit,
     onSend: () -> Unit,
@@ -36,8 +35,6 @@ fun CallComposer(
         onRemoveAttachment = onRemoveAttachment,
         onProblem = onProblem,
         problem = problem,
-        secret = secret,
-        secretFooter = if (secret && text.isNotEmpty()) CallWords.hidden(text) else null,
         busy = busy,
         enabled = enabled,
         allowSendTapWhenDim = allowSendTapWhenDim,

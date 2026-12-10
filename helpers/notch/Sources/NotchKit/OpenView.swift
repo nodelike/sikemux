@@ -111,7 +111,7 @@ struct AgentList: View {
     private static let chrome: CGFloat = 110
 
     var body: some View {
-        if store.entries.isEmpty && store.calls.isEmpty && store.view.hostAlerts.isEmpty && store.view.busy == nil {
+        if store.entries.isEmpty && store.calls.isEmpty && store.view.busy == nil {
             VStack(spacing: 14) {
                 Text("No agents open").font(Theme.ui(13)).foregroundStyle(Theme.inkDim)
                 Button {
@@ -140,9 +140,6 @@ struct AgentList: View {
                     if let busy = store.view.busy {
                         BusyRow(store: store, busy: busy)
                     }
-                    ForEach(store.view.hostAlerts) { alert in
-                        HostAlertRow(store: store, entry: alert)
-                    }
                     ForEach(store.entries) { entry in
                         if entry.mark == .needs, entry.ask != nil {
                             AskCard(store: store, island: island, entry: entry, marks: marks)
@@ -158,9 +155,9 @@ struct AgentList: View {
             }
             .frame(maxHeight: room)
             .fixedSize(horizontal: false, vertical: true)
-            .onAppear { if island.callsOpen { scroller.scrollTo(CallsInList.footer, anchor: .bottom) } }
-            .onChange(of: island.listCall) { _, _ in scroller.scrollTo(CallsInList.footer, anchor: .bottom) }
-            .onChange(of: island.callsOpen) { _, open in if open { scroller.scrollTo(CallsInList.footer, anchor: .bottom) } }
+            .onAppear { if island.callsOpen { scroller.scrollTo(CallsInList.top, anchor: .top) } }
+            .onChange(of: island.listCall) { _, _ in scroller.scrollTo(CallsInList.top, anchor: .top) }
+            .onChange(of: island.callsOpen) { _, open in if open { scroller.scrollTo(CallsInList.top, anchor: .top) } }
             }
         }
     }
@@ -179,41 +176,12 @@ struct EntryRow: View {
             RowLine(entry: entry, marks: marks)
                 .padding(.horizontal, 12)
                 .frame(height: 36)
+                .background(alignment: .topLeading) {
+                    TreePath(depth: entry.depth, lines: entry.lines, open: entry.open).stroke(Theme.treeSpine, lineWidth: 1)
+                }
                 .background(RoundedRectangle(cornerRadius: 12).fill(hovering ? Theme.hover : .clear))
                 .modifier(CalledWave(calledAt: entry.calledAt))
                 .contentShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-    }
-}
-
-/// A host in trouble: the server in amber, or red once it is serious, what is wrong with how long, then the host.
-struct HostAlertRow: View {
-    let store: NotchStore
-    let entry: Entry
-    @State private var hovering = false
-
-    var body: some View {
-        Button {
-            store.open(entry)
-        } label: {
-            HStack(spacing: 10) {
-                IconView(icon: Icons.server, size: 16)
-                    .foregroundStyle(entry.item?.hostAlert?.level == .danger ? Theme.danger : Theme.warn)
-                    .frame(width: 20, height: 20)
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(entry.item?.what ?? "").font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1)
-                    SinceText(mark: .needs, since: entry.since).fixedSize()
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Text(entry.title).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim).lineLimit(1)
-                    .frame(maxWidth: 150, alignment: .trailing).fixedSize()
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .background(RoundedRectangle(cornerRadius: 12).fill(hovering ? Theme.hover : .clear))
-            .contentShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
@@ -313,12 +281,10 @@ struct RowLine: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             ProjectLabel(project: entry.project).frame(maxWidth: 150, alignment: .trailing).fixedSize()
-            if entry.host != nil || entry.leadName != nil || entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.mark != .idle || entry.teamNeedsYou {
+            if (entry.host != nil && !entry.reachable) || entry.leadName != nil || entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.mark != .idle || entry.teamNeedsYou {
                 HStack(spacing: 8) {
-                    if let host = entry.host {
-                        IconView(icon: Icons.server, size: 11)
-                            .foregroundStyle(Theme.inkFaint)
-                            .help(entry.reachable ? "Runs on \(host)" : "Runs on \(host), out of reach")
+                    if let host = entry.host, !entry.reachable {
+                        Text("\(host) away").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
                     }
                     if let leadName = entry.leadName {
                         Text("@\(leadName) ›").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
@@ -336,7 +302,50 @@ struct RowLine: View {
                 }
             }
         }
-        .padding(.leading, CGFloat(entry.depth) * 14)
+        .padding(.leading, CGFloat(entry.depth) * TreePath.indent)
+        .help(entry.host.map { entry.reachable ? "Runs on \($0)" : "Runs on \($0), out of reach" } ?? "")
+    }
+}
+
+/// The spines, ticks and corners that hang a row under its lead, and the line dropping from its
+/// mark to the rows under it.
+struct TreePath: Shape {
+    /// Down the middle of a root row's mark, and how far each level sits right of the one above.
+    static let spine: CGFloat = 22
+    static let indent: CGFloat = 20
+
+    let depth: Int
+    let lines: [TreeLine]
+    let open: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let middle = rect.midY
+        let x = { (level: Int) in Self.spine + Self.indent * CGFloat(level) }
+        var path = Path()
+        for (level, line) in lines.enumerated() {
+            let spine = x(level)
+            switch line {
+            case .blank:
+                break
+            case .through, .tick:
+                path.move(to: CGPoint(x: spine, y: 0))
+                path.addLine(to: CGPoint(x: spine, y: rect.maxY))
+                if line == .tick {
+                    path.move(to: CGPoint(x: spine, y: middle))
+                    path.addLine(to: CGPoint(x: spine + 8, y: middle))
+                }
+            case .corner:
+                path.move(to: CGPoint(x: spine, y: 0))
+                path.addLine(to: CGPoint(x: spine, y: middle - 4))
+                path.addQuadCurve(to: CGPoint(x: spine + 4, y: middle), control: CGPoint(x: spine, y: middle))
+                path.addLine(to: CGPoint(x: spine + 8, y: middle))
+            }
+        }
+        if open {
+            path.move(to: CGPoint(x: x(depth), y: middle + 12))
+            path.addLine(to: CGPoint(x: x(depth), y: rect.maxY))
+        }
+        return path
     }
 }
 

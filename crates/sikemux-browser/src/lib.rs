@@ -7,6 +7,7 @@ mod discard;
 pub mod documents;
 pub mod downloads;
 mod favicon;
+pub mod find;
 mod handover;
 pub mod history;
 mod host;
@@ -29,6 +30,7 @@ pub mod pins;
 mod preview;
 mod recording;
 pub mod snip;
+pub mod stream;
 mod strip;
 mod tab;
 mod tab_events;
@@ -114,6 +116,17 @@ fn safari_version() -> Option<String> {
         .then(|| version.to_owned())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TabHandoff {
+    pub from_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserTab {
@@ -154,6 +167,22 @@ pub struct BrowserTab {
     /// Canonical `(agent_id, title)` artifact group for in-place version replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_group: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<TabHandoff>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_locked: bool,
+}
+
+impl BrowserTab {
+    pub fn is_artifact(&self) -> bool {
+        self.preview
+            || self.artifact_group.is_some()
+            || self
+                .local_file
+                .as_deref()
+                .and_then(sikemux_base::pages::page_id_of)
+                .is_some()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -421,7 +450,7 @@ pub trait TabEvents: Send + Sync + 'static {
     fn download_finished(&self, url: String, saved: bool);
     fn dialog(&self, dialog: Option<PageDialog>);
     /// Files an agent picked for the page's next file chooser.
-    fn upload(&self) -> Option<Vec<PathBuf>>;
+    fn upload(&self, cross_origin_frame: bool) -> Option<Vec<PathBuf>>;
     fn document(&self, event: DocumentEvent);
     fn health(&self, stall: Option<TabStall>);
     /// Whether this tab surfaces HTTP Basic/Digest auth challenges instead of cancelling them.

@@ -38,7 +38,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Connectors,
         "Connectors",
-        "aws bitbucket cloudflare dns zones workers pages database postgres postgresql mysql sqlite sql github gitlab forgejo gitea codeberg google play jira linear rundeck signoz slack vercel notion sentry atlassian stripe supabase posthog datadog intercom neon netlify railway prisma workos todoist huggingface context7 figma asana hubspot paypal webflow canva mcp remote oauth sign in sign out connect configure integrations plugins connectors",
+        "aws bitbucket cloudflare dns zones workers pages database postgres postgresql mysql sqlite sql github gitlab forgejo gitea codeberg google play jira linear rundeck signoz slack vercel notion sentry atlassian stripe supabase posthog datadog intercom neon netlify railway prisma workos todoist huggingface context7 figma asana hubspot gmail google drive google calendar google workspace microsoft 365 outlook teams onedrive paypal webflow canva mcp remote oauth sign in sign out connect configure integrations plugins connectors",
     ),
 ];
 
@@ -1111,7 +1111,7 @@ fn recheck(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    let checked = ask::<Value>(bench, id, "status", Value::Null);
+    let checked = ask::<Value>(bench, id, "status", json!({ "fresh": true }));
     let name = name.to_owned();
     cx.spawn_in(window, async move |bench, cx| {
         let answer = checked.await;

@@ -287,7 +287,7 @@ export function PeoplePage({
           const groupNames = teamsOf(member.id)
             .map((each) => each.name)
             .join(" ");
-          return `${nameOf(member)} ${groupNames}`
+          return `${nameOf(member)} ${member.seatEmail ?? ""} ${groupNames}`
             .toLowerCase()
             .includes(trimmed);
         });
@@ -688,6 +688,7 @@ function MemberRow({
               {member.you ? <Chip tone="you">You</Chip> : null}
             </>
           }
+          detail={member.seatEmail}
           phone={[
             ROLE_WORDS[member.role],
             ...groups.map((each) => each.name),
@@ -905,10 +906,10 @@ function InviteRow({
         <span className="m-plainrole">{ROLE_WORDS[invite.role]}</span>
       </Td>
       <Td wide>
-        <span className="m-none">—</span>
+        <span className="m-none">None</span>
       </Td>
       <Td wide>
-        <span className="m-none">—</span>
+        <span className="m-none">Pending</span>
       </Td>
       <Td end>
         {options.length > 0 ? (

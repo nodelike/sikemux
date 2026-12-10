@@ -20,7 +20,7 @@ use objc2::{
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventPhase, NSEventType, NSImage, NSImageCompressionFactor,
-    NSModalResponseOK, NSOpenPanel, NSView, NSWindowOrderingMode,
+    NSModalResponseOK, NSOpenPanel, NSView, NSWindowOcclusionState, NSWindowOrderingMode,
 };
 use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{
@@ -466,6 +466,17 @@ pub fn keep_running_when_covered(webview: &WKWebView, keep_running: bool) {
         // SAFETY: `respondsToSelector` just confirmed this private method exists; it takes
         // one BOOL and returns nothing.
         let _: () = unsafe { msg_send![&*webview, _setWindowOcclusionDetectionEnabled: enabled] };
+        let occluded = webview.window().is_some_and(|window| {
+            !window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+        });
+        // WebKit only re-evaluates visibility on an already-shown view in an occluded
+        // window when `isHidden` changes.
+        if keep_running && !webview.isHidden() && occluded {
+            webview.setHidden(true);
+            webview.setHidden(false);
+        }
     }
 }
 

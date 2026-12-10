@@ -49,6 +49,7 @@ pub fn failure(error: &Value) -> Failure {
         title: text(error, "message").unwrap_or("Turn failed").to_owned(),
         details: None,
         resets_at: None,
+        verify_at: None,
     }
 }
 

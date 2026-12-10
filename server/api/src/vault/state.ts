@@ -58,7 +58,7 @@ export async function vaultState(
       .execute(),
     db
       .selectFrom("devices")
-      .select("key")
+      .select(["key", "vault_pq_key", "vault_pq_key_signature"])
       .where("user_id", "=", userId)
       .where("role", "=", "host")
       .orderBy("created_at")
@@ -79,6 +79,17 @@ export async function vaultState(
       .execute(),
   ]);
   const holders = new Set(keys.map((key) => key.host_key));
+  const hostPqKeys = hosts.flatMap((host) =>
+    host.vault_pq_key && host.vault_pq_key_signature
+      ? [
+          {
+            hostKey: host.key,
+            pqKey: host.vault_pq_key,
+            signature: host.vault_pq_key_signature,
+          },
+        ]
+      : [],
+  );
   const state: Vault = {
     generation: vault.generation,
     recoveryKey: vault.recovery_key,
@@ -89,6 +100,7 @@ export async function vaultState(
     rotate: vault.rotate,
     entries: entries.map(toEntry),
     ended,
+    ...(hostPqKeys.length > 0 && { hostPqKeys }),
   };
   return { vault: state };
 }

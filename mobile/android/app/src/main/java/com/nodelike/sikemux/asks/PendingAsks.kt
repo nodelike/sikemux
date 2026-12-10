@@ -4,14 +4,52 @@ import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.CallState
+import com.nodelike.sikemux.core.DeviceView
+import com.nodelike.sikemux.core.HostPhase
 import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.design.BuddyArt
 
-val PersonCall.waiting: Boolean get() = state == CallState.OPEN && snoozedUntil == null
+val PersonCall.waiting: Boolean get() = isWaiting()
 
-val PersonCall.snoozed: Boolean get() = state == CallState.OPEN && snoozedUntil != null
+val PersonCall.snoozed: Boolean get() = isSnoozed()
+
+fun PersonCall.isWaiting(nowMs: Long = System.currentTimeMillis()): Boolean =
+    state == CallState.OPEN &&
+        forwarded == null &&
+        (snoozedUntil == null || snoozedUntil <= nowMs)
+
+fun PersonCall.isSnoozed(nowMs: Long = System.currentTimeMillis()): Boolean =
+    state == CallState.OPEN &&
+        forwarded == null &&
+        snoozedUntil != null &&
+        snoozedUntil > nowMs
+
+fun PersonCall.shownInChat(agentId: String): Boolean {
+    val desks = shownIn
+    return if (!desks.isNullOrEmpty()) agentId in desks else asker.agentId == agentId
+}
+
+fun chatOpenCalls(
+    view: DeviceView?,
+    agentId: String,
+    nowMs: Long = System.currentTimeMillis(),
+): List<PersonCall> =
+    view?.calls.orEmpty()
+        .filter { call -> call.isWaiting(nowMs) && call.shownInChat(agentId) }
+        .sortedByDescending { it.raisedAt }
+
+fun nextChatSnoozeExpiryMs(
+    view: DeviceView?,
+    agentId: String,
+    nowMs: Long = System.currentTimeMillis(),
+): Long? =
+    view?.calls.orEmpty()
+        .asSequence()
+        .filter { call -> call.isSnoozed(nowMs) && call.shownInChat(agentId) }
+        .mapNotNull { it.snoozedUntil }
+        .minOrNull()
 
 @Immutable
 data class PendingAsk(
@@ -47,6 +85,9 @@ data class PendingAsks(
         val index = asks.indexOfFirst { it.key == ask.key }
         return asks[(index + 1).mod(asks.size)].takeIf { it.key != ask.key }
     }
+
+    fun nextSnoozeExpiryMs(nowMs: Long = System.currentTimeMillis()): Long? =
+        snoozed.mapNotNull { it.call.snoozedUntil }.filter { it > nowMs }.minOrNull()
 }
 
 fun hostsInScope(
@@ -58,14 +99,26 @@ fun hostsInScope(
         is ActiveHostSelection.Single -> devices.filter { it.core == selection.core }
     }
 
+private fun hostsForAsks(
+    hosts: List<PairedDevice>,
+    snapshots: Map<String, HostSnapshot>,
+    selection: ActiveHostSelection,
+): List<PairedDevice> {
+    if (selection !is ActiveHostSelection.All || hosts.size <= 1) return hosts
+    val reached = hosts.filter { snapshots[it.core]?.phase !is HostPhase.Offline }
+    return reached.ifEmpty { hosts }
+}
+
 fun pendingAsks(
     snapshots: Map<String, HostSnapshot>,
     devices: List<PairedDevice>,
     selection: ActiveHostSelection,
     projectPath: String? = null,
+    nowMs: Long = System.currentTimeMillis(),
 ): PendingAsks {
-    val hosts = hostsInScope(devices, selection)
-    val showsHost = hosts.size > 1
+    val scopedHosts = hostsInScope(devices, selection)
+    val hosts = hostsForAsks(scopedHosts, snapshots, selection)
+    val showsHost = scopedHosts.size > 1
     val open =
         hosts.flatMap { device ->
             val view = snapshots[device.core]?.view ?: return@flatMap emptyList()
@@ -74,11 +127,16 @@ fun pendingAsks(
             val inboxFaces = view.inbox.agents.associate { it.agentId to it.face }
             val style = view.faceStyle
             view.calls.orEmpty()
-                .filter { it.state == CallState.OPEN && (projectPath == null || it.project == projectPath) }
+                .filter {
+                    it.state == CallState.OPEN &&
+                        it.forwarded == null &&
+                        (projectPath == null || it.project == projectPath)
+                }
                 .map { call ->
                     val id = call.asker.agentId
                     val face =
                         when {
+                            id.isBlank() -> null
                             id in workspaceFaces -> workspaceFaces[id]
                             id in inboxFaces -> inboxFaces[id]
                             style.on ->
@@ -97,13 +155,13 @@ fun pendingAsks(
                     )
                 }
         }
-    val loaded = hosts.isEmpty() || hosts.any { snapshots[it.core]?.view != null }
+    val loaded = scopedHosts.isEmpty() || scopedHosts.any { snapshots[it.core]?.view != null }
     return PendingAsks(
         asks =
-            open.filter { it.call.waiting }
+            open.filter { it.call.isWaiting(nowMs) }
                 .sortedWith(compareByDescending<PendingAsk> { it.call.raisedAt }.thenBy { it.key }),
         snoozed =
-            open.filter { it.call.snoozed }
+            open.filter { it.call.isSnoozed(nowMs) }
                 .sortedWith(
                     compareBy<PendingAsk> { it.call.snoozedUntil }
                         .thenByDescending { it.call.raisedAt }

@@ -30,7 +30,7 @@ use crate::trailers::Agent;
 use super::access::Peer;
 use super::chat::history;
 use super::connection::blocking;
-use super::{board, memory, person_calls, who_wrote, Core};
+use super::{memory, person_calls, who_wrote, Core};
 
 /// The most facts one answer gives.
 const MAX_FACTS: usize = 12;
@@ -423,7 +423,7 @@ fn agent_facts(core: &Core, asked: &Asked, agent: &str, at: u64, facts: &mut Fac
 
 /// Every decision kept in `project` that still stands, newest first.
 fn decisions_newest_first(core: &Core, project: &str) -> Vec<sikemux_view::slice::Decision> {
-    let mut decisions = board::goal::standing(core, project);
+    let mut decisions = memory::spec::standing_decisions(core, project);
     decisions.sort_by_key(|decision| Reverse(decision.learned.at));
     decisions
 }
@@ -464,11 +464,8 @@ fn decision_fact(decision: &sikemux_view::slice::Decision) -> Option<Fact> {
     })
 }
 
-/// The person's answer to `call`, in words, when they gave one. A secret call's is never a fact.
+/// The person's answer to `call`, in words, when they gave one.
 fn call_fact(call: &PersonCall) -> Option<Fact> {
-    if call.secret {
-        return None;
-    }
     let answer = call.answer.as_ref()?;
     let picked = (answer.option.iter().chain(&answer.options))
         .filter_map(|id| call.options.iter().find(|option| option.id == *id))
@@ -476,6 +473,10 @@ fn call_fact(call: &PersonCall) -> Option<Fact> {
     let typed = answer.note.iter().chain(&answer.words).cloned();
     let said: Vec<String> = picked.chain(typed).collect();
     let how = match (&answer.by, said.is_empty()) {
+        (CallClient::Teammate { name, .. }, true) => format!("{name} answered"),
+        (CallClient::Teammate { name, .. }, false) => {
+            format!("{name} answered (forwarded by you): {}", said.join("; "))
+        }
         (_, true) => "you answered".to_owned(),
         (CallClient::Chat, false) => format!("you answered in the chat: {}", said.join("; ")),
         (_, false) => format!("you answered: {}", said.join("; ")),
@@ -490,9 +491,6 @@ fn call_fact(call: &PersonCall) -> Option<Fact> {
 }
 
 fn call_facts(core: &Core, asked: &Asked, call: &PersonCall, facts: &mut Facts) {
-    if call.secret {
-        return;
-    }
     match call_fact(call) {
         Some(fact) => facts.add(fact),
         None if call.state == CallState::Open => facts.add(Fact {
@@ -995,7 +993,7 @@ impl Checking<'_> {
                 chip(WhyKind::Rule, Some(rule.learned.at), false, open)
             }
             Pointer::Decision { card, id } => {
-                let found = (board::goal::standing(core, project).into_iter())
+                let found = (memory::spec::standing_decisions(core, project).into_iter())
                     .find(|decision| decision.goal == card && decision.id == id);
                 let Some(decision) = found else {
                     return Checked::Absent;
@@ -1018,7 +1016,7 @@ impl Checking<'_> {
                 let Some(calls) = calls else {
                     return Checked::Unknown;
                 };
-                let found = (calls.iter()).find(|call| call.id == id && !call.secret);
+                let found = (calls.iter()).find(|call| call.id == id);
                 let Some(call) = found else {
                     return Checked::Absent;
                 };

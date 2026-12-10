@@ -1,9 +1,13 @@
 ---
 title: Supported agents
-description: "The coding agent CLIs Sikemux runs, and what each one can do here."
+description: "Run Claude Code, Codex, OpenCode, Hermes, Pi, OMP, Grok, Antigravity, Muse, or custom ACP coding agents in Sikemux with unified chats and limits."
 ---
 
+import { AGENTS_FAQS } from "@/lib/catalog";
+
 Sikemux runs the coding agent CLIs you already use. It finds them on your `PATH` and in the folders their own installers use.
+
+<AgentGrid caption="Each agent" />
 
 | Agent | Chat in Sikemux | YOLO | Auto | Effort levels | Several accounts | Plan limits |
 |---|---|---|---|---|---|---|
@@ -58,14 +62,25 @@ printf '\e]7501;state=blocked:kind=permission\e\\'
 
 ## Where Sikemux looks
 
-Sikemux finds an agent on your `PATH`, and in `~/.local/bin`, `~/Library/pnpm`, `~/.npm/bin` and `~/.bun/bin`, plus each agent's own folder: `~/.claude/local` and `~/.claude/bin` for Claude, `~/.opencode/bin` for OpenCode, `~/.grok/bin` for Grok, `~/.local/bin/agy` for Antigravity, and the ChatGPT app for Codex. Before using one, it checks that the program runs.
+Sikemux finds an agent on your `PATH`, in standard user and package manager folders (`~/.local/bin`, `~/Library/pnpm`, `~/.npm/bin`, `~/.bun/bin`, plus Linux non-login folders such as `~/.npm-global/bin`, `~/.local/share/pnpm`, `~/.mise/shims`, `~/.fnm`, `~/.nix-profile/bin`, `/home/linuxbrew/.linuxbrew/bin` and `/snap/bin`, and Windows Registry `PATH`, Scoop, npm/pnpm, Volta, fnm, mise, WinGet, Bun and Cargo folders, preferring `.exe` and `.cmd` wrappers over POSIX shims), plus each agent's own folder: `~/.claude/local` and `~/.claude/bin` for Claude, `~/.opencode/bin` for OpenCode, `~/.grok/bin` for Grok, `~/.local/bin/agy` for Antigravity, and the ChatGPT app for Codex. Before using one, it checks that the program runs.
 
-An agent that isn't installed shows **Not installed** on the welcome screen and in **Settings → Agents**, with an **Install** button, which runs the agent's own installer in a terminal you can watch. It installs where the agent's own updater expects, so the CLI works in your own terminal too. One that is signed out offers **Sign in** there, which runs the agent's own sign-in the same way, and one that is installed but won't run offers **Reinstall**, which is also in the row's **⋯** menu.
+An agent that isn't installed shows **Not installed** on the welcome screen and in **Settings → Agents**, with an **Install** button, which runs the agent's own installer in a terminal you can watch. It installs where the agent's own updater expects, so the CLI works in your own terminal too. One that is signed out offers **Sign in** there, which runs the agent's own sign-in the same way, and one that is installed but won't run offers **Reinstall**, which is also in the row's **⋯** menu. You can also install or update agents right from the agents rail's harness picker: it opens even with one or no harness installed, lists harnesses that aren't installed under **Not installed** with **Install**, and shows an **Update** pill on installed harnesses that are behind.
 
 ## Updating agents
 
-**Settings → Agents** gives every agent one row across your hosts: its release, **↑** with the newest when one is out, where it is installed, who is signed in, and its state. Open a row for each host's release and the models an update brings, such as Fable 5.2 for Claude. Open chats still running an older release say so, as they keep it until they restart. Sikemux looks up the newest releases at most every six hours, from npm for Claude, Codex, OpenCode, Pi and OMP, and by asking Grok's own updater for Grok.
+**Settings → Agents** gives every agent one row across your hosts: its release, **↑** with the newest when one is out, where it is installed, who is signed in, and its state. Local agents load immediately even if a linked host or slow CLI status check takes a moment, and a **Try again** action appears if loading fails. Open a row for each host's release and the models an update brings, such as Fable 5.2 for Claude. Open chats still running an older release say so, as they keep it until they restart. Sikemux looks up the newest releases at most every six hours, from npm for Claude, Codex, OpenCode, Pi and OMP, and by asking Grok's own updater for Grok.
 
 **Update to** the newest release, in the row's **⋯** menu, runs the agent's own updater, such as `claude update`, `opencode upgrade` or `grok update`; Codex has none, so its installer runs again. While it runs, the row shows the last line the updater printed, and a toast says when it is done. A failed update says why and offers **Retry**. **Update all** updates every agent with a newer release out, one at a time. When an update brings models, a chat's model menu says so too, such as **Update Claude to use Fable 5.2**, and choosing it updates Claude on the chat's host; new chats start on the new release.
 
 Each host linked to your account gets its own section, so you can update the agents there from here. When more than one host is behind, **Update every host** updates them all at once.
+
+<FaqList items={AGENTS_FAQS} heading="Frequently asked questions" />
+
+<Cards>
+  <Card icon="git" title="Parallel worktrees and handoffs" href="/agents/worktrees-and-handoffs">
+    Isolate concurrent agents in copy-on-write git worktrees and hand live chats across harnesses.
+  </Card>
+  <Card icon="cube" title="The Agent Kernel" href="/agents/agent-kernel">
+    How sikemux-core owns state, leases, and verified receipts beneath every harness.
+  </Card>
+</Cards>

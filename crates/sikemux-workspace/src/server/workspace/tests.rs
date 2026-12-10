@@ -23,7 +23,7 @@ fn launcher() -> Launcher {
 fn offer(workspaces: &Workspaces, launchers: Vec<Launcher>) {
     let project = project();
     workspaces
-        .add_project(project.path, Some(project.name), Some(project.id))
+        .add_project(project.path, Some(project.name), Some(project.id), None)
         .unwrap();
     workspaces.set_launchers(launchers);
 }
@@ -48,6 +48,7 @@ fn project() -> ProjectInfo {
         space: None,
         space_parent: None,
         space_followed: false,
+        space_unassigned: false,
         code_hosts: Default::default(),
         identity: None,
         copies: Vec::new(),
@@ -65,6 +66,7 @@ fn project() -> ProjectInfo {
         cloning: None,
         shared: None,
         browser_profile: None,
+        space_home: false,
     }
 }
 
@@ -148,7 +150,7 @@ fn a_worker_cut_from_another_repo_stays_in_its_leads_project() {
     let workspaces = Workspaces::new(None, None);
     offer(&workspaces, vec![launcher()]);
     let home = Path::new(PROJECT_PATH).parent().unwrap().to_owned();
-    let home = workspaces.add_project(home, None, None).unwrap();
+    let home = workspaces.add_project(home, None, None, None).unwrap();
     let mut lead = launch(&workspaces, choice()).unwrap();
     lead.agent_id = "agent-lead".into();
     workspaces.note_begun(&lead, None, None);
@@ -283,7 +285,7 @@ fn only_a_published_recent_chat_resumes() {
 fn a_relative_project_path_is_refused() {
     let workspaces = Workspaces::new(None, None);
     assert!(workspaces
-        .add_project("sikemux".into(), None, None)
+        .add_project("sikemux".into(), None, None, None)
         .is_err());
 }
 
@@ -296,6 +298,7 @@ fn a_first_prompt_names_an_agent_until_its_chat_titles_it_and_never_one_the_pers
             project.path.clone(),
             Some(project.name),
             Some(project.id.clone()),
+            None,
         )
         .unwrap();
     let agent = |id: &str| {
@@ -498,4 +501,458 @@ fn a_routed_model_alone_starts_omp_on_its_provider() {
         .args
         .windows(2)
         .any(|pair| pair == ["--model", "sikemux-wokey/gpt-6.2-sol"]));
+}
+
+#[test]
+fn a_folder_added_while_a_space_is_shown_joins_that_space() {
+    let workspaces = Workspaces::new(None, None);
+    let space = |id: &str| SpaceInfo {
+        id: id.into(),
+        name: id.into(),
+        icon: "folder".into(),
+        browser_profile: None,
+        org_id: None,
+        chief: None,
+        overlap_spaces: Vec::new(),
+    };
+    workspaces
+        .set_spaces(vec![space("work"), space("home")])
+        .unwrap();
+    let added = workspaces
+        .add_project(PROJECT_PATH.into(), None, None, Some("work".into()))
+        .unwrap();
+    assert_eq!(added.space.as_deref(), Some("work"));
+}
+
+fn test_space(id: &str) -> SpaceInfo {
+    SpaceInfo {
+        id: id.into(),
+        name: id.into(),
+        icon: "folder".into(),
+        browser_profile: None,
+        org_id: None,
+        chief: None,
+        overlap_spaces: Vec::new(),
+    }
+}
+
+fn space_patch(space: Option<&str>) -> Map<String, Value> {
+    let mut patch = Map::new();
+    patch.insert("space".into(), Value::from(space));
+    patch
+}
+
+fn test_path(parts: &[&str]) -> PathBuf {
+    let mut path = if cfg!(windows) {
+        PathBuf::from(r"C:\Users\me")
+    } else {
+        PathBuf::from("/Users/me")
+    };
+    for part in parts {
+        path.push(part);
+    }
+    path
+}
+
+fn resolved_project(workspaces: &Workspaces, id: &str) -> ProjectInfo {
+    let mut projects = workspaces.projects();
+    workspaces.reaches.follow(&mut projects);
+    projects.into_iter().find(|p| p.id == id).unwrap()
+}
+
+#[test]
+fn child_and_grandchild_inherit_parent_workspace_without_project_roots() {
+    let workspaces = Workspaces::new(None, None);
+    workspaces.set_spaces(vec![test_space("personal")]).unwrap();
+
+    let parent = workspaces
+        .add_project(
+            test_path(&["proj", "pers"]),
+            Some("pers".into()),
+            Some("p-pers".into()),
+            Some("personal".into()),
+        )
+        .unwrap();
+    let child = workspaces
+        .add_project(
+            test_path(&["proj", "pers", "sikemux"]),
+            Some("sikemux".into()),
+            Some("p-sikemux".into()),
+            None,
+        )
+        .unwrap();
+    let grandchild = workspaces
+        .add_project(
+            test_path(&["proj", "pers", "a", "b"]),
+            Some("b".into()),
+            Some("p-grand".into()),
+            None,
+        )
+        .unwrap();
+    let sibling = workspaces
+        .add_project(
+            test_path(&["proj", "pers2"]),
+            Some("pers2".into()),
+            Some("p-pers2".into()),
+            None,
+        )
+        .unwrap();
+
+    let child_view = resolved_project(&workspaces, &child.id);
+    assert_eq!(child_view.space.as_deref(), Some("personal"));
+    assert!(child_view.space_followed);
+    assert_eq!(child_view.space_parent.as_deref(), Some(parent.id.as_str()));
+
+    let grandchild_view = resolved_project(&workspaces, &grandchild.id);
+    assert_eq!(grandchild_view.space.as_deref(), Some("personal"));
+    assert!(grandchild_view.space_followed);
+    assert_eq!(
+        grandchild_view.space_parent.as_deref(),
+        Some(parent.id.as_str())
+    );
+
+    let sibling_view = resolved_project(&workspaces, &sibling.id);
+    assert_eq!(sibling_view.space, None);
+    assert!(!sibling_view.space_followed);
+    assert_eq!(sibling_view.space_parent, None);
+
+    let in_personal: Vec<String> = workspaces
+        .projects_in_space("personal")
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert!(in_personal.contains(&parent.id));
+    assert!(in_personal.contains(&child.id));
+    assert!(in_personal.contains(&grandchild.id));
+    assert!(!in_personal.contains(&sibling.id));
+}
+
+#[test]
+fn nearest_ancestor_wins_for_nested_workspaces() {
+    let workspaces = Workspaces::new(None, None);
+    workspaces
+        .set_spaces(vec![test_space("personal"), test_space("work")])
+        .unwrap();
+
+    workspaces
+        .add_project(
+            test_path(&["proj", "pers"]),
+            Some("pers".into()),
+            Some("p-pers".into()),
+            Some("personal".into()),
+        )
+        .unwrap();
+    let work_sub = workspaces
+        .add_project(
+            test_path(&["proj", "pers", "work-sub"]),
+            Some("work-sub".into()),
+            Some("p-work-sub".into()),
+            Some("work".into()),
+        )
+        .unwrap();
+    let app = workspaces
+        .add_project(
+            test_path(&["proj", "pers", "work-sub", "app"]),
+            Some("app".into()),
+            Some("p-app".into()),
+            None,
+        )
+        .unwrap();
+
+    let app_view = resolved_project(&workspaces, &app.id);
+    assert_eq!(app_view.space.as_deref(), Some("work"));
+    assert!(app_view.space_followed);
+    assert_eq!(app_view.space_parent.as_deref(), Some(work_sub.id.as_str()));
+    assert_eq!(
+        workspaces.space_of_path(&app.path).map(|s| s.id),
+        Some("work".into())
+    );
+}
+
+#[test]
+fn explicit_child_workspace_and_no_workspace_overrides_stick_and_clean_up() {
+    let workspaces = Workspaces::new(None, None);
+    workspaces
+        .set_spaces(vec![test_space("personal"), test_space("work")])
+        .unwrap();
+
+    let parent = workspaces
+        .add_project(
+            test_path(&["proj", "pers"]),
+            Some("pers".into()),
+            Some("p-pers".into()),
+            Some("personal".into()),
+        )
+        .unwrap();
+    let child = workspaces
+        .add_project(
+            test_path(&["proj", "pers", "sikemux"]),
+            Some("sikemux".into()),
+            Some("p-sikemux".into()),
+            None,
+        )
+        .unwrap();
+    let grandchild = workspaces
+        .add_project(
+            test_path(&["proj", "pers", "sikemux", "sub"]),
+            Some("sub".into()),
+            Some("p-sub".into()),
+            None,
+        )
+        .unwrap();
+
+    // Override child to Work.
+    let updated = workspaces
+        .update_project(&child.id, space_patch(Some("work")))
+        .unwrap();
+    assert_eq!(updated.space.as_deref(), Some("work"));
+    assert!(!updated.space_followed);
+    assert!(!updated.space_unassigned);
+    assert_eq!(
+        resolved_project(&workspaces, &grandchild.id)
+            .space
+            .as_deref(),
+        Some("work")
+    );
+
+    // Override child to explicit No Workspace: must not snap back to Personal.
+    let updated = workspaces
+        .update_project(&child.id, space_patch(None))
+        .unwrap();
+    assert_eq!(updated.space, None);
+    assert!(!updated.space_followed);
+    assert!(updated.space_unassigned);
+    let child_view = resolved_project(&workspaces, &child.id);
+    assert_eq!(child_view.space, None);
+    assert!(child_view.space_unassigned);
+    assert_eq!(resolved_project(&workspaces, &grandchild.id).space, None);
+    assert!(!workspaces
+        .projects_in_space("personal")
+        .iter()
+        .any(|p| p.id == child.id || p.id == grandchild.id));
+
+    // Move child back to ancestor's workspace (Personal): simplifies to inherit again.
+    let updated = workspaces
+        .update_project(&child.id, space_patch(Some("personal")))
+        .unwrap();
+    assert_eq!(updated.space.as_deref(), Some("personal"));
+    assert!(updated.space_followed);
+    assert!(!updated.space_unassigned);
+    let saved_child = workspaces.project_info(&child.id).unwrap();
+    assert_eq!(saved_child.space, None);
+    assert!(!saved_child.space_unassigned);
+
+    // Explicitly set No Workspace again, then remove parent from Personal:
+    // both leave Personal and stale space_unassigned is pruned cleanly.
+    workspaces
+        .update_project(&child.id, space_patch(None))
+        .unwrap();
+    assert!(workspaces.project_info(&child.id).unwrap().space_unassigned);
+
+    workspaces
+        .update_project(&parent.id, space_patch(None))
+        .unwrap();
+    assert_eq!(resolved_project(&workspaces, &parent.id).space, None);
+    assert_eq!(resolved_project(&workspaces, &child.id).space, None);
+    assert!(!workspaces.project_info(&child.id).unwrap().space_unassigned);
+    assert!(workspaces.projects_in_space("personal").is_empty());
+
+    // Re-assigning parent to Personal lets child inherit cleanly again.
+    workspaces
+        .update_project(&parent.id, space_patch(Some("personal")))
+        .unwrap();
+    let child_view = resolved_project(&workspaces, &child.id);
+    assert_eq!(child_view.space.as_deref(), Some("personal"));
+    assert!(child_view.space_followed);
+}
+
+#[test]
+fn an_agents_chat_in_a_nested_projects_checkout_counts_for_the_agents_project() {
+    let workspaces = Workspaces::new(None, None);
+    let parent = PathBuf::from(PROJECT_PATH);
+    let nested = parent.join("web");
+    let checkout = parent.join("web.worktrees").join("feat-share");
+    workspaces
+        .add_project(parent, None, Some("parent".into()), None)
+        .unwrap();
+    workspaces
+        .add_project(nested.clone(), None, Some("nested".into()), None)
+        .unwrap();
+    workspaces
+        .put_agent_draft(
+            serde_json::json!({
+                "id": "agent-share",
+                "provider": "claude",
+                "project": "parent",
+                "cwd": checkout,
+                "title": "Unified share modal",
+                "resumeId": "s-share",
+                "permissionMode": "bypass",
+                "createdAt": 1,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+    let mut chat = recent("s-share", &checkout.to_string_lossy());
+    chat.project = nested;
+    chat.active_at = 5_000;
+    workspaces.set_recent(vec![chat], HashMap::new(), HashMap::new());
+
+    let last = workspaces.last_active(&crate::server::seen::Seen::default());
+    assert_eq!(last.get("parent"), Some(&5_000));
+    assert_eq!(last.get("nested"), None);
+}
+
+#[test]
+fn a_new_turn_in_an_old_chat_puts_its_project_first_under_recent() {
+    let workspaces = Workspaces::new(None, None);
+    let busy = PathBuf::from(PROJECT_PATH);
+    let untouched = busy.with_file_name("untouched");
+    workspaces
+        .add_project(busy, None, Some("busy".into()), None)
+        .unwrap();
+    workspaces
+        .add_project(untouched.clone(), None, Some("untouched".into()), None)
+        .unwrap();
+    workspaces
+        .put_agent_draft(
+            serde_json::json!({
+                "id": "agent-chief",
+                "provider": "claude",
+                "project": "busy",
+                "cwd": PROJECT_PATH,
+                "title": "Chief",
+                "permissionMode": "bypass",
+                "createdAt": 1,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+    let mut chat = recent("s-other", &untouched.to_string_lossy());
+    chat.active_at = 5_000;
+    workspaces.set_recent(vec![chat], HashMap::new(), HashMap::new());
+    let projects = |seen: &crate::server::seen::Seen| {
+        let mut projects = ["untouched", "busy"].map(|id| ProjectInfo {
+            id: id.into(),
+            ..project()
+        });
+        sort_projects(
+            &mut projects,
+            ProjectSort::Recent,
+            &workspaces.last_active(seen),
+        );
+        projects.map(|project| project.id)
+    };
+
+    let seen = crate::server::seen::Seen::default();
+    assert_eq!(projects(&seen), ["untouched", "busy"]);
+    seen.started("agent-chief");
+    assert_eq!(projects(&seen), ["busy", "untouched"]);
+}
+
+#[test]
+fn working_projects_stay_frozen_mid_turn_and_only_move_on_discrete_boundaries() {
+    let workspaces = Workspaces::new(None, None);
+    let sikemux_path = PathBuf::from(PROJECT_PATH);
+    let benchnode_path = sikemux_path.with_file_name("benchnode");
+    workspaces
+        .add_project(sikemux_path.clone(), None, Some("sikemux".into()), None)
+        .unwrap();
+    workspaces
+        .add_project(benchnode_path.clone(), None, Some("benchnode".into()), None)
+        .unwrap();
+    for (id, project_id, path, session) in [
+        ("agent-sikemux", "sikemux", &sikemux_path, "s-sikemux"),
+        (
+            "agent-benchnode",
+            "benchnode",
+            &benchnode_path,
+            "s-benchnode",
+        ),
+    ] {
+        workspaces
+            .put_agent_draft(
+                serde_json::json!({
+                    "id": id,
+                    "provider": "claude",
+                    "project": project_id,
+                    "cwd": path,
+                    "title": id,
+                    "resumeId": session,
+                    "permissionMode": "bypass",
+                    "createdAt": 1,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+    }
+    let ordered = |seen: &crate::server::seen::Seen| {
+        let mut projects = ["sikemux", "benchnode"].map(|id| ProjectInfo {
+            id: id.into(),
+            ..project()
+        });
+        sort_projects(
+            &mut projects,
+            ProjectSort::Recent,
+            &workspaces.last_active(seen),
+        );
+        projects.map(|project| project.id)
+    };
+
+    let seen = crate::server::seen::Seen::default();
+    seen.started("agent-sikemux");
+    seen.started("agent-benchnode");
+    assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+    for _ in 0..3 {
+        seen.used_tool("agent-sikemux");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+        seen.working("agent-sikemux");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+        seen.active("agent-sikemux");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+        seen.used_tool("agent-benchnode");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+        seen.working("agent-benchnode");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+    }
+
+    let mut flushed = recent("s-sikemux", &sikemux_path.to_string_lossy());
+    flushed.active_at = u64::MAX / 2;
+    workspaces.set_recent(vec![flushed], HashMap::new(), HashMap::new());
+    assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+    seen.turn_ended("agent-sikemux");
+    assert_eq!(ordered(&seen), ["sikemux", "benchnode"]);
+
+    seen.wants_a_look("agent-benchnode");
+    assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+    seen.person_wrote("agent-sikemux");
+    assert_eq!(ordered(&seen), ["sikemux", "benchnode"]);
+
+    seen.show(1, ["agent-benchnode".to_owned()], true);
+    assert_eq!(ordered(&seen), ["sikemux", "benchnode"]);
+
+    let mut ab = ["alpha", "beta"].map(|id| ProjectInfo {
+        id: id.into(),
+        added_at: 100,
+        ..project()
+    });
+    let mut ba = ["beta", "alpha"].map(|id| ProjectInfo {
+        id: id.into(),
+        added_at: 100,
+        ..project()
+    });
+    let tied = HashMap::from([("alpha".into(), 500), ("beta".into(), 500)]);
+    sort_projects(&mut ab, ProjectSort::Recent, &tied);
+    sort_projects(&mut ba, ProjectSort::Recent, &tied);
+    assert_eq!(ab.map(|project| project.id), ba.map(|project| project.id));
 }

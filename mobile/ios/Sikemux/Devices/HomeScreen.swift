@@ -16,6 +16,7 @@ struct HomeScreen: View {
     @State private var limitsShown = false
     @State private var manageHost: PairedDevice?
     @State private var accountShown = false
+    @State private var snoozeTick = 0
 
     private func selectCore(_ core: String?) {
         searchingCore = nil
@@ -76,19 +77,33 @@ struct HomeScreen: View {
             let selectedProject = selectedProjectKey.flatMap { key in
                 sidebarProjects.first { $0.key == key }
             }
-            let agentsCount = HomeSidebarBuilder.activeAgentsCount(
-                devices: devices, activeCore: activePairedCore, selectedProject: selectedProject)
+            let _ = snoozeTick
+            let now = Date()
+            let nextSnoozeExpiryMs = HomeSidebarBuilder.nextSnoozeExpiryMs(
+                devices: devices, activeCore: activePairedCore, now: now)
+            let allAgentsCount = HomeSidebarBuilder.activeAgentsCount(
+                devices: devices, activeCore: activePairedCore, selectedProject: nil)
+            let allAsksCount = HomeSidebarBuilder.pendingAsksCount(
+                devices: devices, activeCore: activePairedCore, selectedProject: nil, now: now)
             let pendingAsks = HomeSidebarBuilder.pendingAsksCount(
-                devices: devices, activeCore: activePairedCore, selectedProject: selectedProject)
-            let artifactsCount = HomeSidebarBuilder.artifactsCount(devices: devices, activeCore: activePairedCore)
-            let hostsSummary = HomeSidebarBuilder.hostsSummary(devices: devices, unpairedCount: unpaired.count)
+                devices: devices, activeCore: activePairedCore, selectedProject: selectedProject, now: now)
+            let allArtifactsCount = HomeSidebarBuilder.artifactsCount(devices: devices, activeCore: activePairedCore)
+            let sidebarHosts = HomeSidebarBuilder.hosts(
+                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: activeCore)
+            let searchAgents = HomeSidebarBuilder.searchAgents(devices: devices, activeCore: activePairedCore)
+            let searchRecents = HomeSidebarBuilder.searchRecents(
+                devices: devices, accountHosts: accountHosts.hosts, activeCore: activePairedCore)
             let sidebarData = HomeSidebarData(
-                agentsCount: agentsCount,
-                asksCount: pendingAsks,
-                artifactsCount: artifactsCount,
+                allAgentsCount: allAgentsCount,
+                allAsksCount: allAsksCount,
+                allArtifactsCount: allArtifactsCount,
+                totalAsksCount: allAsksCount,
                 projects: sidebarProjects,
                 selectedProjectKey: selectedProjectKey,
-                hostsSummary: hostsSummary
+                hosts: sidebarHosts,
+                singleHost: singleHost,
+                searchAgents: searchAgents,
+                searchRecents: searchRecents
             )
             let isSearching = searchingCore != nil && searchingCore == activeCore
             let onNewChat = resolveNewChat(
@@ -97,13 +112,14 @@ struct HomeScreen: View {
                 fullAccess: fullAccess,
                 selectedProject: selectedProject
             )
-            let showCorner = !isSearching && selectedUnpaired == nil && (pendingAsks > 0 || onNewChat != nil)
+            let showCorner =
+                !isSearching && selectedUnpaired == nil && section != .asks && (pendingAsks > 0 || onNewChat != nil)
 
             HomeSidebarOverlay(
                 open: $drawerOpen,
                 section: section,
                 data: sidebarData,
-                gestureEnabled: !isSearching && !hostsShown && !limitsShown && !accountShown,
+                gestureEnabled: !isSearching && !hostsShown && !limitsShown && !accountShown && section != .asks,
                 onSelectSection: { section = $0 },
                 onSelectProject: { key in
                     if let core = activePairedCore {
@@ -113,6 +129,8 @@ struct HomeScreen: View {
                         unifiedProjectKey = key
                     }
                 },
+                onSelectHost: selectCore,
+                onNewChat: onNewChat,
                 onOpenHosts: {
                     manageHost = nil
                     hostsShown = true
@@ -143,7 +161,8 @@ struct HomeScreen: View {
                                     manageHost = device
                                     hostsShown = true
                                 },
-                                onOpenLimits: { limitsShown = true }
+                                onOpenLimits: { limitsShown = true },
+                                onExitAsks: { section = .agents }
                             )
                         }
                     } else {
@@ -182,7 +201,8 @@ struct HomeScreen: View {
                                             manageHost = device
                                             hostsShown = true
                                         },
-                                        onOpenLimits: { limitsShown = true }
+                                        onOpenLimits: { limitsShown = true },
+                                        onExitAsks: { section = .agents }
                                     )
                                 }
                                 .opacity(isThis ? 1 : 0)
@@ -227,6 +247,13 @@ struct HomeScreen: View {
             }
             .environment(\.palette, activePalette)
             .watchingHosts(devices.map(\.core))
+            .task(id: nextSnoozeExpiryMs) {
+                guard let expiry = nextSnoozeExpiryMs else { return }
+                let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+                let waitMs = max(0, expiry - nowMs) + 1
+                try? await Task.sleep(for: .milliseconds(waitMs))
+                if !Task.isCancelled { snoozeTick += 1 }
+            }
             .sheet(shown: $hostsShown) {
                 HostsSheet(
                     devices: devices, selectedCore: activeCore, initialHost: manageHost,
@@ -236,7 +263,7 @@ struct HomeScreen: View {
                         manageHost = nil
                     })
             }
-            .sheet(shown: $limitsShown, tall: true, scrolls: false) {
+            .sheet(shown: $limitsShown, tall: false, scrolls: false) {
                 LimitsSheet(
                     devices: devices, initialCoreFilter: activeCore,
                     onClose: { limitsShown = false })
@@ -249,34 +276,36 @@ struct HomeScreen: View {
         devices: [PairedDevice], unpaired: [WireDevice], selectedProject: SidebarProject?
     ) -> some View {
         Screen {
-            HomeTopBar(
-                title: section.title,
-                offlineDot: nil,
-                showSearch: false,
-                limitsCoreFilter: nil,
-                onOpenSidebar: { drawerOpen = true },
-                onSearch: {},
-                onOpenLimits: { limitsShown = true }
-            )
-
-            HostSwitcher(
-                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: nil,
-                onSelect: selectCore,
-                onOpenHosts: {
-                    manageHost = nil
-                    hostsShown = true
-                },
-                onManageHost: { device in
-                    manageHost = device
-                    hostsShown = true
-                })
-
-            if let selectedProject {
-                ActiveProjectScopeBar(
-                    project: selectedProject,
+            if section != .asks {
+                HomeTopBar(
+                    title: section.title,
+                    offlineDot: nil,
+                    showSearch: false,
+                    limitsCoreFilter: nil,
                     onOpenSidebar: { drawerOpen = true },
-                    onClear: { unifiedProjectKey = nil }
+                    onSearch: {},
+                    onOpenLimits: { limitsShown = true }
                 )
+
+                HostSwitcher(
+                    devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: nil,
+                    onSelect: selectCore,
+                    onOpenHosts: {
+                        manageHost = nil
+                        hostsShown = true
+                    },
+                    onManageHost: { device in
+                        manageHost = device
+                        hostsShown = true
+                    })
+
+                if let selectedProject {
+                    ActiveProjectScopeBar(
+                        project: selectedProject,
+                        onOpenSidebar: { drawerOpen = true },
+                        onClear: { unifiedProjectKey = nil }
+                    )
+                }
             }
 
             UnifiedHome(
@@ -284,7 +313,8 @@ struct HomeScreen: View {
                 accountHosts: accountHosts.hosts,
                 unpaired: unpaired,
                 section: section,
-                selectedProject: selectedProject
+                selectedProject: selectedProject,
+                onExitAsks: { section = .agents }
             )
         }
     }
@@ -384,6 +414,7 @@ private struct ScopedHostHome: View {
     let onOpenHosts: () -> Void
     let onManageHost: (PairedDevice) -> Void
     let onOpenLimits: () -> Void
+    let onExitAsks: () -> Void
 
     var body: some View {
         let live = Hub.shared.live(core)
@@ -395,31 +426,33 @@ private struct ScopedHostHome: View {
         let many = devices.count + unpaired.count > 1
 
         Screen {
-            HomeTopBar(
-                title: section.title,
-                offlineDot: many ? nil : (online: showOnline, connecting: connecting),
-                showSearch: view != nil && status.online && !searching && section != .artifacts,
-                limitsCoreFilter: core,
-                onOpenSidebar: onOpenSidebar,
-                onSearch: { searching = true },
-                onOpenLimits: onOpenLimits
-            )
-
-            if many {
-                HostSwitcher(
-                    devices: devices, accountHosts: accountHosts, unpaired: unpaired, selectedCore: selectedCore,
-                    onSelect: onSelect, onOpenHosts: onOpenHosts, onManageHost: onManageHost)
-            }
-
-            if let selectedProject, !searching {
-                ActiveProjectScopeBar(
-                    project: selectedProject,
+            if section != .asks || searching {
+                HomeTopBar(
+                    title: section.title,
+                    offlineDot: many ? nil : (online: showOnline, connecting: connecting),
+                    showSearch: view != nil && status.online && !searching && section != .artifacts,
+                    limitsCoreFilter: core,
                     onOpenSidebar: onOpenSidebar,
-                    onClear: onClearProject
+                    onSearch: { searching = true },
+                    onOpenLimits: onOpenLimits
                 )
+
+                if many {
+                    HostSwitcher(
+                        devices: devices, accountHosts: accountHosts, unpaired: unpaired, selectedCore: selectedCore,
+                        onSelect: onSelect, onOpenHosts: onOpenHosts, onManageHost: onManageHost)
+                }
+
+                if let selectedProject, !searching {
+                    ActiveProjectScopeBar(
+                        project: selectedProject,
+                        onOpenSidebar: onOpenSidebar,
+                        onClear: onClearProject
+                    )
+                }
             }
 
-            DeviceBody(core: core, searching: $searching, section: section)
+            DeviceBody(core: core, searching: $searching, section: section, onExitAsks: onExitAsks)
                 .id(core)
         }
         .onChange(of: core) {

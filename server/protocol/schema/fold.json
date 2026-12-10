@@ -132,6 +132,10 @@
         "doneWords": {
           "description": "What the confirmation screen says once the fold is done.",
           "type": "string"
+        },
+        "fromApp": {
+          "description": "True when the fold was started from the Sikemux app rather than the web app.",
+          "type": "boolean"
         }
       },
       "required": [

@@ -125,7 +125,7 @@ fn main() {
         fn dialog(&self, dialog: Option<PageDialog>) {
             *self.current.lock().expect("lock") = dialog;
         }
-        fn upload(&self) -> Option<Vec<PathBuf>> {
+        fn upload(&self, _cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
             None
         }
         fn document(&self, _event: DocumentEvent) {}
@@ -351,7 +351,7 @@ fn main() {
         fn acting(&self, _: &str) {}
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

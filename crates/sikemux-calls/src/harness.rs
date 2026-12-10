@@ -117,6 +117,36 @@ pub struct PagesParams {
     pub agent: Option<String>,
 }
 
+/// What kind of item a teammate sent directly to your host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceivedKind {
+    Artifact,
+    Chat,
+    Screenshot,
+}
+
+/// Sender attribution on an artifact, chat snapshot, or screenshot received from a teammate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageSender {
+    pub person: sikemux_view::teammates::Teammate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub kind: ReceivedKind,
+    pub received_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baton_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+}
+
 /// The latest version of a page an agent showed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +170,9 @@ pub struct ListedPage {
     /// The link it is shared through, while it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<PageShare>,
+    /// Set when a teammate sent this artifact, chat snapshot, or screenshot directly to your host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_teammate: Option<PageSender>,
 }
 
 /// A page's link, which shows its latest version until sharing stops.
@@ -222,6 +255,14 @@ impl RunSelector {
             execution_id: None,
             project: None,
             agent_id: Some(agent_id.to_owned()),
+        }
+    }
+
+    pub fn of_project(project: &str) -> Self {
+        Self {
+            execution_id: None,
+            project: Some(project.to_owned()),
+            agent_id: None,
         }
     }
 }

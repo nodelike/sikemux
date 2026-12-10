@@ -120,7 +120,7 @@ fn merge_patch(target: Option<Value>, patch: &Value) -> Option<Value> {
     Some(Value::Object(target))
 }
 
-pub(super) enum Change {
+pub(crate) enum Change {
     Set(Map<String, Value>),
     Patch(Map<String, Value>),
     Remove,
@@ -184,7 +184,7 @@ impl Change {
 }
 
 /// One write of a list the store makes all or none of.
-pub(super) struct Write {
+pub(crate) struct Write {
     pub collection: String,
     pub id: String,
     pub change: Change,
@@ -192,7 +192,7 @@ pub(super) struct Write {
 
 /// A document as a list or an agent reads it, with who changed it last and when.
 #[derive(Serialize)]
-pub(super) struct Listed {
+pub(crate) struct Listed {
     pub id: String,
     pub doc: Value,
     pub by: String,
@@ -656,7 +656,7 @@ impl Store {
     }
 
     /// The document `document`, with who changed it last, when it holds anything.
-    pub(super) fn one(
+    pub(crate) fn one(
         &self,
         id: &str,
         collection: &str,
@@ -689,7 +689,7 @@ impl Store {
 
     /// The documents of `collection` in the order of their ids, after the id `after`, at most
     /// `limit` of them.
-    pub(super) fn list(
+    pub(crate) fn list(
         &self,
         id: &str,
         collection: &str,
@@ -738,7 +738,7 @@ impl Store {
     }
 
     /// How many documents each collection of the mod `id` holds.
-    pub(super) fn counts(&self, id: &str) -> CoreResult<BTreeMap<String, u64>> {
+    pub(crate) fn counts(&self, id: &str) -> CoreResult<BTreeMap<String, u64>> {
         self.with(|open| {
             let mut statement = open
                 .connection
@@ -813,7 +813,7 @@ impl Store {
     /// Makes every write of `writes` to the mod `id` in one transaction, or none when one fails,
     /// and answers what each document reads as after it, or None where nothing was there to
     /// remove.
-    pub(super) fn write(
+    pub(crate) fn write(
         &self,
         id: &str,
         writes: Vec<Write>,
@@ -1172,7 +1172,7 @@ fn write_one(
 
 /// Whether `name` can name a collection or a document: 1 to 64 letters, digits, dashes,
 /// underscores or dots, not starting with a dot.
-pub(super) fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME
         && !name.starts_with('.')
@@ -1250,7 +1250,7 @@ fn namer(core: &Core) -> impl Fn(&str) -> Option<String> + '_ {
     }
 }
 
-pub(super) fn host_key(core: &Core) -> CoreResult<String> {
+pub(crate) fn host_key(core: &Core) -> CoreResult<String> {
     core.remote()
         .core_id()
         .ok_or_else(|| CoreError::from("this host's key has not loaded yet; try again"))

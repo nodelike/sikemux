@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.HostJoinState
 import com.nodelike.sikemux.core.HostJoins
@@ -39,17 +40,25 @@ import com.nodelike.sikemux.updates.UpdateState
 internal data class ResolvedSidebarState(
     val data: HomeSidebarData,
     val selectedProject: SidebarProject?,
+    val pendingAsksCount: Int,
 )
 
 @Composable
 internal fun rememberHomeSidebarData(
     hostEntries: List<UnifiedHostEntry>,
     activeEntry: UnifiedHostEntry?,
-    unpairedCount: Int,
+    unpaired: List<AccountHostInfo>,
+    joinStates: Map<String, HostJoinState>,
+    selectedCore: String?,
+    singleHost: Boolean,
     unifiedProjectKey: String?,
-    artifactsCount: Int,
+    artifactRefs: List<SidebarArtifactRef>,
+    snoozeTick: Int = 0,
 ): ResolvedSidebarState {
-    val projects = remember(hostEntries, activeEntry) { buildSidebarProjects(hostEntries, activeEntry) }
+    val projects =
+        remember(hostEntries, activeEntry, artifactRefs, snoozeTick) {
+            buildSidebarProjects(hostEntries, activeEntry, artifactRefs)
+        }
     val selectedProjectKey =
         if (activeEntry != null) {
             activeEntry.device.project?.takeIf { id -> projects.any { it.key == id } }
@@ -60,27 +69,55 @@ internal fun rememberHomeSidebarData(
         remember(projects, selectedProjectKey) {
             selectedProjectKey?.let { key -> projects.firstOrNull { it.key == key } }
         }
-    val agentsCount =
-        remember(hostEntries, activeEntry, selectedProject) {
-            countActiveAgents(hostEntries, activeEntry, selectedProject)
+    val allAgentsCount = remember(hostEntries, activeEntry) { countActiveAgents(hostEntries, activeEntry, null) }
+    val allAsksCount =
+        remember(hostEntries, activeEntry, snoozeTick) {
+            countPendingAsks(hostEntries, activeEntry, null)
         }
-    val asksCount =
-        remember(hostEntries, activeEntry, selectedProject) {
+    val pendingAsksCount =
+        remember(hostEntries, activeEntry, selectedProject, snoozeTick) {
             countPendingAsks(hostEntries, activeEntry, selectedProject)
         }
-    val hostsSummary = remember(hostEntries, unpairedCount) { buildHostsOnlineSummary(hostEntries, unpairedCount) }
+    val allArtifactsCount =
+        remember(hostEntries, activeEntry, artifactRefs) {
+            countSidebarArtifacts(hostEntries, activeEntry, artifactRefs)
+        }
+    val hosts =
+        remember(hostEntries, unpaired, joinStates, selectedCore) {
+            buildSidebarHosts(hostEntries, unpaired, joinStates, selectedCore)
+        }
+    val searchAgents = remember(hostEntries, activeEntry) { buildSidebarSearchAgents(hostEntries, activeEntry) }
+    val searchRecents = remember(hostEntries, activeEntry) { buildSidebarSearchRecents(hostEntries, activeEntry) }
     val data =
-        remember(agentsCount, asksCount, artifactsCount, projects, selectedProjectKey, hostsSummary) {
+        remember(
+            allAgentsCount,
+            allAsksCount,
+            allArtifactsCount,
+            projects,
+            selectedProjectKey,
+            hosts,
+            singleHost,
+            searchAgents,
+            searchRecents,
+        ) {
             HomeSidebarData(
-                agentsCount = agentsCount,
-                asksCount = asksCount,
-                artifactsCount = artifactsCount,
+                allAgentsCount = allAgentsCount,
+                allAsksCount = allAsksCount,
+                allArtifactsCount = allArtifactsCount,
+                totalAsksCount = allAsksCount,
                 projects = projects,
                 selectedProjectKey = selectedProjectKey,
-                hostsSummary = hostsSummary,
+                hosts = hosts,
+                singleHost = singleHost,
+                searchAgents = searchAgents,
+                searchRecents = searchRecents,
             )
         }
-    return ResolvedSidebarState(data = data, selectedProject = selectedProject)
+    return ResolvedSidebarState(
+        data = data,
+        selectedProject = selectedProject,
+        pendingAsksCount = pendingAsksCount,
+    )
 }
 
 @Composable
@@ -127,8 +164,10 @@ internal fun HomeMainSurface(
 ) {
     val activeBackdrop = activeEntry?.device?.backdrop
     val activeBackdropLook = remember(activeBackdrop?.look) { resolveBackdropLook(activeBackdrop?.look) }
-    val showCorner = !isSearching && selectedUnpaired == null && (pendingAsksCount > 0 || onNewChat != null)
-    val clearance = if (showCorner) cornerClearance else SikemuxSpace.s4
+    val showCorner = shouldShowHomeCorner(activeTab, isSearching, selectedUnpaired, pendingAsksCount, onNewChat != null)
+    val idleClearance = if (activeTab == HomeTab.Asks) 0.dp else SikemuxSpace.s4
+    val clearance = if (showCorner) cornerClearance else idleClearance
+    val showHomeChrome = shouldShowHomeChrome(activeTab, isSearching, selectedUnpaired)
 
     Box(modifier = Modifier.fillMaxSize().background(SikemuxTheme.palette.ground)) {
         if (shouldRenderBackdrop(activeEntry, activeBackdrop)) {
@@ -136,47 +175,47 @@ internal fun HomeMainSurface(
         }
 
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-            HomeTopBar(
-                activeTab = activeTab,
-                singleHost = singleHost,
-                activeEntry = activeEntry,
-                searching = isSearching,
-                onOpenSidebar = onOpenSidebar,
-                onSearch = onStartSearch,
-                limitsStore = limitsStore,
-                onOpenLimits = onOpenLimits,
-            )
-
-            if (!singleHost) {
-                HostSwitcher(
-                    hosts = hostEntries,
-                    unpaired = unpaired,
-                    joinStates = joinStates,
-                    selectedCore = selectedCore,
-                    onSelect = onSelectHost,
-                    onOpenHosts = onOpenHosts,
-                    onManageHost = onManageHost,
-                )
-            }
-
-            if (selectedProject != null && selectedUnpaired == null && !isSearching) {
-                ActiveProjectScopeBar(
-                    project = selectedProject,
+            if (showHomeChrome) {
+                HomeTopBar(
+                    activeTab = activeTab,
+                    singleHost = singleHost,
+                    activeEntry = activeEntry,
+                    searching = isSearching,
                     onOpenSidebar = onOpenSidebar,
-                    onClear = { onSelectProject(null) },
+                    onSearch = onStartSearch,
+                    limitsStore = limitsStore,
+                    onOpenLimits = onOpenLimits,
+                )
+
+                if (!singleHost) {
+                    HostSwitcher(
+                        hosts = hostEntries,
+                        unpaired = unpaired,
+                        joinStates = joinStates,
+                        selectedCore = selectedCore,
+                        onSelect = onSelectHost,
+                        onOpenHosts = onOpenHosts,
+                        onManageHost = onManageHost,
+                    )
+                }
+
+                if (selectedProject != null && selectedUnpaired == null && !isSearching) {
+                    ActiveProjectScopeBar(
+                        project = selectedProject,
+                        onOpenSidebar = onOpenSidebar,
+                        onClear = { onSelectProject(null) },
+                    )
+                }
+
+                UpdatePill(
+                    state = updateState,
+                    onAction = callbacks.onUpdateAction,
+                    dismissedVersionCode = dismissedUpdateVersionCode,
+                    onDismiss = callbacks.onUpdateDismiss,
+                    modifier =
+                        Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
                 )
             }
-
-            UpdatePill(
-                state = updateState,
-                onAction = callbacks.onUpdateAction,
-                dismissedVersionCode = dismissedUpdateVersionCode,
-                onDismiss = callbacks.onUpdateDismiss,
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
-            )
 
             CompositionLocalProvider(LocalBottomBarClearance provides clearance) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {

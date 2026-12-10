@@ -87,8 +87,6 @@ pub struct PlaybookTab {
     mem_editor: Entity<TextareaState>,
     revealed: HashSet<u64>,
     checking_stale: HashSet<u64>,
-    dream_log_open: bool,
-    dream_changes_open: HashSet<String>,
     dec_filter: DecisionFilter,
     open_decision: Option<(Option<u64>, u64)>,
     overruling_decision: Option<(Option<u64>, u64)>,
@@ -278,7 +276,6 @@ impl Workbench {
         if let Some(settings) = self.settings_of(folder) {
             settings.mem_inspector = Some(Inspector::Entry(id));
             settings.mem_editing = edit;
-            settings.dream_log_open = false;
             if edit {
                 settings.mem_editor.update(cx, |ed, cx| {
                     ed.set_value(text, window, cx);
@@ -295,13 +292,21 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let space_home = self
+            .playbook_of(folder)
+            .is_some_and(|playbook| playbook.space_home);
         if let Some(settings) = self.settings_of(folder) {
             settings.mem_inspector = Some(Inspector::New);
             settings.mem_editing = false;
-            settings.dream_log_open = false;
+            let store = match settings.mem_scope {
+                MemoryScope::Yours => sikemux_view::memory::Store::Personal,
+                MemoryScope::Space => sikemux_view::memory::Store::Space,
+                _ if space_home => sikemux_view::memory::Store::Space,
+                _ => sikemux_view::memory::Store::Project,
+            };
             settings.mem_draft = DraftMemory {
                 knowledge: false,
-                personal: settings.mem_scope == MemoryScope::Yours,
+                store,
                 pinned: false,
                 sensitive: false,
             };
@@ -330,22 +335,6 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
-    pub(super) fn toggle_dream_log(&mut self, folder: &str, cx: &mut Context<Self>) {
-        if let Some(settings) = self.settings_of(folder) {
-            settings.dream_log_open = !settings.dream_log_open;
-        }
-        self.parts.redraw_stage(cx);
-    }
-
-    pub(super) fn toggle_dream_change(&mut self, folder: &str, id: String, cx: &mut Context<Self>) {
-        if let Some(settings) = self.settings_of(folder) {
-            if !settings.dream_changes_open.remove(&id) {
-                settings.dream_changes_open.insert(id);
-            }
-        }
-        self.parts.redraw_stage(cx);
-    }
-
     pub(super) fn set_checking_stale(
         &mut self,
         folder: &str,
@@ -361,19 +350,6 @@ impl Workbench {
             }
         }
         self.parts.redraw_stage(cx);
-    }
-
-    pub(super) fn apply_dream_state(
-        &mut self,
-        folder: &str,
-        dreaming: sikemux_view::playbook::DreamState,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(Some(playbook)) = self.playbooks.get_mut(folder) {
-            playbook.dreaming = Some(dreaming);
-        }
-        self.parts.redraw_stage(cx);
-        self.reload_playbook(folder, cx);
     }
 
     pub(super) fn apply_playbook(
@@ -551,8 +527,6 @@ impl Workbench {
                 mem_editor,
                 revealed: HashSet::new(),
                 checking_stale: HashSet::new(),
-                dream_log_open: false,
-                dream_changes_open: HashSet::new(),
                 dec_filter: DecisionFilter::All,
                 open_decision: None,
                 overruling_decision: None,
@@ -587,14 +561,12 @@ impl SpaceOffer {
         let project = bench.project_at(folder);
         let Some(workspace) = bench.shown().map(|view| &view.workspace) else {
             return Self {
-                labels: vec![t!("No Space").into()],
+                labels: vec![t!("No Workspace").into()],
                 spaces: Vec::new(),
                 chosen: 0,
             };
         };
-        let unchosen = crate::space_editor::unchosen_label(workspace, project.into_iter());
         let chosen = project
-            .filter(|project| !project.space_followed)
             .and_then(|project| project.space.as_ref())
             .and_then(|chosen| {
                 workspace
@@ -604,7 +576,7 @@ impl SpaceOffer {
             })
             .map_or(0, |at| at + 1);
         Self {
-            labels: std::iter::once(unchosen)
+            labels: std::iter::once(t!("No Workspace").into())
                 .chain(
                     workspace
                         .spaces

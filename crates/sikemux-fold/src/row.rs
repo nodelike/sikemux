@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
-use sikemux_view::chat::{ToolAction, ToolCall, ToolFamily, ToolRow};
+use sikemux_view::chat::{
+    TeammateAskRow, TeammateAskStatus, ToolAction, ToolCall, ToolFamily, ToolRow,
+};
 
 use super::kinds;
 use super::own;
@@ -82,6 +84,30 @@ pub(super) fn name_agents(
         return;
     }
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim);
+    if name == "agent_read" {
+        if let Some(ask_row) = output.and_then(|answer| teammate_ask_row(answer, &args)) {
+            let target = match (&ask_row.agent, &ask_row.target) {
+                (Some(agent), _) => format!("{} · @{agent}", ask_row.person.name),
+                (None, Some(target)) => format!("{} · {target}", ask_row.person.name),
+                (None, None) => ask_row.person.name.clone(),
+            };
+            let row = &mut tool.row;
+            row.action = ToolAction::Read;
+            row.verb = Some("asked".to_owned());
+            row.icon = Some("users".to_owned());
+            row.activity = Some(activity("asked", &target));
+            row.target = target.clone();
+            row.subject = Some(target);
+            row.detail = (!ask_row.question.is_empty()).then(|| ask_row.question.clone());
+            row.teammate_ask = Some(Box::new(ask_row));
+            return;
+        }
+        if let Some(question) = text("question").filter(|q| !q.is_empty()) {
+            if tool.row.detail.is_none() {
+                tool.row.detail = Some(super::first_words(question));
+            }
+        }
+    }
     let (output_items, output_model) = output
         .map(|answer| output_agents(&name, answer))
         .unwrap_or_default();
@@ -133,6 +159,47 @@ pub(super) fn name_agents(
         row.subject = Some(target.clone());
         row.target = target;
     }
+}
+
+fn teammate_ask_row(answer: &Value, args: &Map<String, Value>) -> Option<TeammateAskRow> {
+    let meta = answer.get("teammateAsk")?;
+    let person: sikemux_view::teammates::Teammate =
+        serde_json::from_value(meta.get("person")?.clone()).ok()?;
+    let agent = meta
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@').to_owned())
+        .filter(|s| !s.is_empty());
+    let agent_cli = meta
+        .get("agentCli")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let target = meta
+        .get("target")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status = meta
+        .get("status")
+        .and_then(|v| serde_json::from_value::<TeammateAskStatus>(v.clone()).ok())
+        .unwrap_or(TeammateAskStatus::Answered);
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(super::first_words)
+        .unwrap_or_default();
+    Some(TeammateAskRow {
+        person,
+        agent,
+        agent_cli,
+        target,
+        question,
+        status,
+    })
 }
 
 /// The argument holding target agent names or ids, accepting the same aliases `tools_mcp` does.
@@ -314,9 +381,6 @@ fn browser_spec(title: &str) -> Option<&'static Spec> {
 }
 
 fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
-    if spec.verb == "room" {
-        return room_row(args);
-    }
     let filled = fill(spec.target, args).unwrap_or_default();
     let file = is_path(&filled).then(|| filled.clone());
     let (target, lines) = match &file {
@@ -352,116 +416,6 @@ fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
         verb: Some(spec.verb.to_owned()),
         icon: Some(spec.icon.to_owned()),
         ..ToolRow::default()
-    }
-}
-
-fn room_row(args: &Map<String, Value>) -> ToolRow {
-    let str_arg = |key: &str| {
-        args.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    };
-    let norm_topic = |raw: &str| {
-        let stripped = raw.trim().trim_start_matches('#');
-        if stripped.is_empty() {
-            "#general".to_owned()
-        } else {
-            format!("#{stripped}")
-        }
-    };
-    let clip_line = |raw: &str| -> Option<String> {
-        let line = raw.lines().find(|line| !line.trim().is_empty())?.trim();
-        let mut chars = line.chars();
-        let taken: String = chars.by_ref().take(72).collect();
-        if chars.next().is_some() {
-            Some(format!("{taken}…"))
-        } else {
-            Some(taken)
-        }
-    };
-    let topic = str_arg("topic").map(norm_topic);
-    let action_name = str_arg("action").unwrap_or("read");
-    match action_name {
-        "post" => {
-            let target = topic.unwrap_or_else(|| "#general".to_owned());
-            let files: Vec<&str> = args
-                .get("files")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(basename)
-                        .filter(|name| !name.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let preview = str_arg("text").and_then(clip_line);
-            if !files.is_empty() {
-                let files_label = match files.as_slice() {
-                    [only] => (*only).to_owned(),
-                    [first, rest @ ..] => format!("{first} +{} more", rest.len()),
-                    [] => String::new(),
-                };
-                let detail = match preview {
-                    Some(preview) => Some(format!("{files_label} · {preview}")),
-                    None => Some(files_label),
-                };
-                said(ToolAction::Edit, "shared", Some("file"), target, detail)
-            } else {
-                said(ToolAction::Edit, "posted", Some("message"), target, preview)
-            }
-        }
-        "read" => {
-            let target = topic.unwrap_or_else(|| "#general".to_owned());
-            let detail = args
-                .get("since")
-                .and_then(Value::as_u64)
-                .filter(|since| *since > 0)
-                .map(|since| format!("since #{since}"));
-            said(ToolAction::Read, "read", Some("message"), target, detail)
-        }
-        "subscribe" => {
-            let target = topic.unwrap_or_else(|| "#general".to_owned());
-            let detail = args.get("wake").and_then(Value::as_bool).map(|wake| {
-                if wake {
-                    "wakes on posts".to_owned()
-                } else {
-                    "muted".to_owned()
-                }
-            });
-            said(ToolAction::Other, "follow", Some("bell"), target, detail)
-        }
-        "artifact" => {
-            let target = str_arg("artifact_id")
-                .map(str::to_owned)
-                .or(topic)
-                .unwrap_or_default();
-            said(ToolAction::Read, "artifact", Some("file"), target, None)
-        }
-        "search" => {
-            let query = str_arg("query").map(str::to_owned);
-            let (target, detail) = match (topic, query) {
-                (Some(topic), query) => (topic, query),
-                (None, Some(query)) => (query, None),
-                (None, None) => (String::new(), None),
-            };
-            said(ToolAction::Search, "search", Some("search"), target, detail)
-        }
-        "list" => said(
-            ToolAction::Read,
-            "rooms",
-            Some("message"),
-            String::new(),
-            None,
-        ),
-        other => said(
-            ToolAction::Other,
-            "room",
-            Some("message"),
-            topic.unwrap_or_else(|| other.to_owned()),
-            None,
-        ),
     }
 }
 
@@ -595,6 +549,9 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
         (None, None, None) => None,
     }
     .filter(|aside| !aside.is_empty());
+    let stripped_run = (file.is_none() && ran.is_none() && searched.is_none())
+        .then(|| strip_run_prefix(action, line))
+        .flatten();
     let target = match (file, ran, searched) {
         (_, _, Some(pattern)) => pattern.to_owned(),
         (Some(path), _, _) => match patched.len() {
@@ -603,7 +560,7 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
         },
         (None, Some(ran), _) => ran.to_owned(),
         (None, None, None) if !command && is_path(line) => basename(line).to_owned(),
-        (None, None, None) => line.to_owned(),
+        (None, None, None) => stripped_run.unwrap_or(line).to_owned(),
     };
     let verb = (action == ToolAction::Other).then(|| {
         let word = name
@@ -615,6 +572,13 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
             .collect::<String>()
             .to_lowercase()
     });
+    let activity = if action != ToolAction::Other || target.is_empty() {
+        None
+    } else if stripped_run.is_some() {
+        Some(activity("run", &target))
+    } else {
+        fits(&target, MAX_ACTIVITY_CHARS).then(|| target.clone())
+    };
     ToolRow {
         action,
         detail: aside,
@@ -627,14 +591,32 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
             })
             .flatten()
             .filter(|path| !path.contains(';')),
-        activity: (action == ToolAction::Other
-            && !target.is_empty()
-            && fits(&target, MAX_ACTIVITY_CHARS))
-        .then(|| target.clone()),
+        activity,
         verb,
         target,
         ..ToolRow::default()
     }
+}
+
+fn strip_run_prefix(action: ToolAction, line: &str) -> Option<&str> {
+    if action != ToolAction::Other {
+        return None;
+    }
+    line.strip_prefix("Run ")
+        .or_else(|| line.strip_prefix("run "))
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty())
+}
+
+pub(super) fn tool_name(tool: &ToolCall) -> Option<&str> {
+    tool.name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let rest = tool.title.trim().strip_prefix("Run ")?.trim();
+            (!rest.is_empty() && !rest.contains(char::is_whitespace)).then_some(rest)
+        })
 }
 
 pub(super) fn action(kind: &str) -> ToolAction {

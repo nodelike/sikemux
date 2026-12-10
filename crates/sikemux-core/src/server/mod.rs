@@ -15,12 +15,15 @@ pub mod agent_vault;
 pub mod agent_view;
 mod approvals;
 pub use sikemux_workspace::server::attachments;
+mod attention_calls;
 mod backdrop;
 mod base;
+pub mod batons;
 pub use sikemux_board::server::board;
 pub(crate) use sikemux_board::server::board_above;
 pub(crate) use sikemux_board::server::board_state;
 pub mod browser_profiles;
+pub mod browser_stream;
 pub(crate) use sikemux_workspace::server::caller;
 pub(crate) mod call_desks;
 pub mod calls;
@@ -69,6 +72,9 @@ mod goals;
 mod handover;
 pub mod harness;
 mod hooks;
+mod org_spaces;
+pub(crate) mod peer_send;
+mod team_presence;
 mod teammate_asks;
 pub use sikemux_remote::server::host;
 pub mod host_stats;
@@ -101,6 +107,7 @@ mod notch;
 mod now;
 pub(crate) use sikemux_remote::server::notify;
 pub use sikemux_workspace::server::open_files;
+mod outbound_budget;
 pub mod outside;
 pub(crate) use sikemux_repo::server::overlap;
 pub(crate) use sikemux_serve::server::part;
@@ -128,9 +135,9 @@ pub(crate) use sikemux_repo::server::repo_state;
 #[cfg(unix)]
 pub(crate) use sikemux_serve::server::reaper;
 mod requests;
+pub(crate) mod role_routing;
 #[cfg(target_os = "macos")]
 mod rollback;
-pub(crate) mod rooms;
 mod roster;
 pub(crate) use sikemux_remote::server::runtime_file;
 pub mod saved;
@@ -149,6 +156,7 @@ pub use sikemux_remote::server::share;
 pub use sikemux_repo::server::desktop_holds;
 pub use sikemux_repo::server::skill_library;
 mod socket;
+pub(crate) mod space;
 pub mod spare;
 mod spawn;
 pub mod ssh;
@@ -470,6 +478,8 @@ impl ServerCore for Core {
         let person_calls = person_calls::PersonCalls::new(data_dir, activity_log.clone(), |id| {
             harness.questions.is_open(id)
         });
+        let attention =
+            sikemux_repo::server::attention::AttentionKernel::new(data_dir, activity_log.clone());
         let core = Core::build(started, listening, |me| {
             vec![
                 Box::new(serving::ServeFields {
@@ -529,6 +539,7 @@ impl ServerCore for Core {
                     repo_above: base::repo_above(),
                     desktop_holds: desktop_holds::DesktopHolds::new(),
                     person_calls,
+                    attention,
                     landing: landing::Histories::default(),
                     land_queue: Default::default(),
                     code_host_lists: Default::default(),
@@ -581,7 +592,8 @@ impl ServerCore for Core {
                     finishing: finished::Finishing::default(),
                     peer: peer::Peer::new(data_dir),
                     agent_vault: agent_vault::AgentVault::new(data_dir),
-                    rooms: rooms::Rooms::new(data_dir),
+                    space: space::SharedSpace::new(data_dir),
+                    batons: batons::Batons::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });

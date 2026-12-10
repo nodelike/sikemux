@@ -1120,16 +1120,19 @@ fn start_sign_in_on(
                         .accounts
                         .signing_map_mut(&place_owned)
                         .remove(&profile.id);
+                    let sync = SyncSignInHarnessParams {
+                        kind: profile.provider.clone(),
+                        host_id: host_id.clone(),
+                        missing: false,
+                        signed_in: true,
+                        failed: None,
+                    };
                     if let Some(card_agent_id) = card_agent {
                         bench
                             .chat_target(&card_agent_id)
-                            .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
-                                kind: profile.provider.clone(),
-                                host_id,
-                                missing: false,
-                                signed_in: true,
-                                failed: None,
-                            });
+                            .call_typed::<call::SyncSignInHarness>(sync);
+                    } else if host_id.is_some() {
+                        Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(sync);
                     }
                     let label = bench.agent_name(&profile.provider).to_owned();
                     let note = match &place_owned {

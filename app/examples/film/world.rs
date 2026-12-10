@@ -23,6 +23,7 @@ pub(super) struct World {
     pub(super) origin: Option<String>,
     /// The team's other hosts, in a scene where they ask about its tasks.
     teammates: Option<Teammates>,
+    _recorded_api: Option<teammates::RecordedApi>,
     pub(super) claude: PathBuf,
     pub(super) world: Value,
     pub(super) core_program: PathBuf,
@@ -142,6 +143,9 @@ impl World {
         let teammates = (team.is_some() && asks)
             .then(|| Teammates::seat(work, &home, &args.claude))
             .transpose()?;
+        let recorded_api = (team.is_some() && account.is_none())
+            .then(|| teammates::RecordedApi::start(work))
+            .transpose()?;
         let log = std::fs::File::create(work.join("core.log"))?;
         let mut command = core_command(&args.core, &bin);
         command
@@ -165,6 +169,8 @@ impl World {
             .stderr(log);
         if let Some(account) = &account {
             command.env(sikemux_process::vars::API_URL, &account.api);
+        } else if let Some(api) = &recorded_api {
+            command.env(sikemux_process::vars::API_URL, &api.url);
         }
         if let Some(replies) = &replies {
             command.env("FAKE_CLAUDE_SCRIPT", replies);
@@ -229,6 +235,7 @@ impl World {
             checkout: None,
             origin: team.map(|(_, origin)| origin),
             teammates,
+            _recorded_api: recorded_api,
             claude,
             world: args.world.clone(),
             core_program: args.core.clone(),
@@ -619,6 +626,8 @@ impl World {
                 step.text(3).is_ok(),
             )?,
             "saved" => self.save_chat_on(step.text(0)?, step.text(1)?)?,
+            "project-on" => self.project_on_host(step.text(0)?, step.text(1)?, step.text(2)?)?,
+            "chat-on" => self.chat_on_host(step.text(0)?, step.text(1)?)?,
             "asleep" => self.freeze(step.text(0)?)?,
             "orgrole" => self.org_change("role", step.text(0)?, step.text(1)?)?,
             "orgplan" => self.org_change("plan", step.text(0)?, step.text(1)?)?,
@@ -719,7 +728,12 @@ impl World {
                     self.client.ask(ask::AcpPrompt {
                         agent_id: chat,
                         message_id: None,
-                        text: step.text(0)?.to_owned(),
+                        text: match step.text(0)? {
+                            file if file.ends_with(".txt") => {
+                                std::fs::read_to_string(self.scenes.join(file))?
+                            }
+                            text => text.to_owned(),
+                        },
                         paths: (1..)
                             .map_while(|at| step.text(at).ok())
                             .map(|path| self.scenes.join(path).to_string_lossy().into_owned())
@@ -899,6 +913,11 @@ fn seat_team(folder: &Path, work: &Path, home: &Path, socket: &Path) -> anyhow::
         .context("shasum took no input")?
         .write_all(socket.as_os_str().as_encoded_bytes())?;
     let digest = String::from_utf8(shasum.wait_with_output()?.stdout)?;
+    // Throwaway debug cores keep the host key in `<socket>.host` (`Keeper::File`), while
+    // non-throwaway cores read it from the secret store directory beside HOME.
+    let mut host_file = socket.as_os_str().to_owned();
+    host_file.push(".host");
+    std::fs::copy(work.join("host"), &host_file)?;
     let keys = home.join(".config/sikemux/secrets/sikemux-host-dev");
     std::fs::create_dir_all(&keys)?;
     std::fs::rename(

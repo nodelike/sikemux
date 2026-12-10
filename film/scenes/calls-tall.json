@@ -11,7 +11,7 @@
         "input": {
           "kind": "taste",
           "title": "Returns policy",
-          "question": "Which returns policy should the checkout show?\nCustomers see one line under the total, and support answers for whatever it says.\nThe last month had 212 returns. 140 came back inside two weeks, 61 inside a month, and 11 after that. Every late one was a gift bought early for a birthday or a wedding.\nThe warehouse can take up to 40 returns a day. At 30 days it would see about 9, and at 60 days about 11, with a peak of 35 in January.\nCard refunds are free for 60 days. After that each one costs 0.30, and the customer's bank may refuse it, so store credit is the safe way to pay it back.\nTwo of the shops closest to ours show 30 days, one shows 14, and one shows a year but only for members.\nWhatever you pick shows on the product page, the cart, the receipt and the order email. Orders already placed keep the policy they were bought under, and the wording is checked against the rules in every country we ship to before it goes live.\nChanging it later means a new line on the receipt and a note to everyone with an open order, so it is better to settle it once.",
+          "question": "Which returns policy should the checkout show?\n\nPick 30 days: it is what most shops near ours show, and the warehouse would see about 9 returns a day, well under its 40.\n\nAgainst: 11 returns last month came back after a month, nearly all gifts, and 30 days would turn those away.",
           "pick": "30 days, what most shops nearby show",
           "link": {
             "label": "Returns report",
@@ -19,16 +19,28 @@
           },
           "choices": [
             {
-              "label": "14 days, the least work for the warehouse"
+              "label": "14 days, the least work for the warehouse",
+              "detail": "Covers 140 of last month's 212 returns. One nearby shop shows this."
             },
             {
-              "label": "30 days, what most shops nearby show"
+              "label": "30 days, what most shops nearby show",
+              "detail": "Covers 201 of 212. About 9 returns a day, peaking near 30 in January."
             },
             {
-              "label": "60 days, while card refunds are still free"
+              "label": "45 days, past the holiday rush",
+              "detail": "Catches most December gifts. Card refunds stay free."
             },
             {
-              "label": "A year, for members only"
+              "label": "60 days, while card refunds are still free",
+              "detail": "Covers every return but the late gifts. About 11 a day, 35 at the January peak."
+            },
+            {
+              "label": "90 days, store credit after 60",
+              "detail": "Card refunds after 60 days cost 0.30 each and banks may refuse them, so late ones get store credit."
+            },
+            {
+              "label": "A year, for members only",
+              "detail": "Matches the one shop that offers it. Everyone else keeps 30 days."
             }
           ]
         },

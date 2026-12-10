@@ -481,8 +481,7 @@ pub(crate) fn follow_projects(core: &Core) {
         if state_moved {
             refresh_hosts(&core, projects);
         }
-        if (paths.as_ref()).is_some_and(|paths| paths.iter().any(|path| path == watch::GIT_CONFIG))
-        {
+        if git_config_moved(paths.as_deref()) {
             refresh_identities(&core, projects.iter().map(PathBuf::from).collect());
         }
         if let Some(project) = projects.first() {
@@ -501,14 +500,50 @@ pub(crate) fn follow_projects(core: &Core) {
         core.git()
             .watches
             .follow(|| core.workspaces().project_paths(), &changed);
-        set_identities(&core, identities_of(core.workspaces().project_paths()));
+        if !set_identities(&core, identities_of(core.workspaces().project_paths())) {
+            super::shares::schedule_auto_connect(&core);
+        }
     });
 }
 
 /// Keeps what each project is known by, and moves what the person keeps by a project's identity
 /// (the copy in front, the space of a project held elsewhere, the order) to its new identity.
-fn set_identities(core: &Core, identities: Vec<(PathBuf, Option<String>)>) {
-    let renamed: Vec<(String, String)> = (core.workspaces().projects().into_iter())
+fn set_identities(
+    core: &Core,
+    discovered: Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)>,
+) -> bool {
+    use crate::git::remote::ProjectIdentities;
+    let existing_projects = core.workspaces().projects();
+    let identities: Vec<(PathBuf, Option<String>)> = discovered
+        .iter()
+        .map(|(path, found)| {
+            let existing = existing_projects
+                .iter()
+                .find(|project| &project.path == path);
+            if let Some(project) = existing.filter(|project| project.space_home) {
+                let id = project
+                    .space
+                    .as_deref()
+                    .map(sikemux_view::workspace::space_home_identity)
+                    .or_else(|| project.identity.clone());
+                return (path.clone(), id);
+            }
+            let single = match found {
+                Some(ProjectIdentities::Single(id)) => Some(id.clone()),
+                _ => existing
+                    .and_then(|project| project.identity.as_deref())
+                    .filter(|id| sikemux_view::workspace::is_workspace_identity(id))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        Some(sikemux_view::workspace::new_workspace_identity(
+                            &uuid::Uuid::new_v4().to_string(),
+                        ))
+                    }),
+            };
+            (path.clone(), single)
+        })
+        .collect();
+    let renamed: Vec<(String, String)> = (existing_projects.into_iter())
         .filter_map(|project| {
             let old = project.identity?;
             let (_, new) = identities.iter().find(|(path, _)| *path == project.path)?;
@@ -516,14 +551,31 @@ fn set_identities(core: &Core, identities: Vec<(PathBuf, Option<String>)>) {
             (old != new).then_some((old, new))
         })
         .collect();
-    if !renamed.is_empty() {
-        super::shares::renamed(core, &renamed);
+    let (child_renamed, identities_changed) = super::shares::set_identities(core, &discovered);
+    let mut all_renamed: Vec<(String, String)> = renamed
+        .iter()
+        .filter(|(old, new)| {
+            !sikemux_view::workspace::is_workspace_identity(old)
+                && !sikemux_view::workspace::is_workspace_identity(new)
+        })
+        .cloned()
+        .collect();
+    for pair in child_renamed {
+        if !all_renamed.contains(&pair) {
+            all_renamed.push(pair);
+        }
+    }
+    if !all_renamed.is_empty() {
+        super::shares::renamed(core, &all_renamed);
     }
     core.workspaces().set_identities(identities);
     super::board::rekey(core);
     super::memory::rekey(core, &renamed);
+    if identities_changed {
+        super::shares::identities_changed(core);
+    }
     if renamed.is_empty() {
-        return;
+        return identities_changed;
     }
     let preferences = core.preferences().get();
     let moved = |keyed: &std::collections::BTreeMap<String, String>| {
@@ -548,16 +600,34 @@ fn set_identities(core: &Core, identities: Vec<(PathBuf, Option<String>)>) {
     ] {
         let _ = super::preferences::set(core, change);
     }
+    identities_changed
 }
 
-/// What each of `paths` is known by on every host (ADR 0023).
-fn identities_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
+/// What each of `paths` is known by on every host (ADR 0023), including immediate child repos
+/// for polyrepo parent folders.
+fn identities_of(
+    paths: Vec<PathBuf>,
+) -> Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)> {
     (paths.into_iter())
         .map(|path| {
-            let identity = crate::git::remote::project_identity(&path.to_string_lossy());
+            let identity = crate::git::remote::project_identities(&path.to_string_lossy());
             (path, identity)
         })
         .collect()
+}
+
+/// True when a batch cannot list individual paths (such as a bulk clone rescan) or includes
+/// `.git/config` at the project root or inside an immediate child repository of a polyrepo.
+fn git_config_moved(paths: Option<&[String]>) -> bool {
+    paths.is_none_or(|paths| {
+        paths.iter().any(|path| {
+            path == watch::GIT_CONFIG
+                || path
+                    .strip_suffix(watch::GIT_CONFIG)
+                    .and_then(|prefix| prefix.strip_suffix('/'))
+                    .is_some_and(|child| !child.is_empty() && !child.contains('/'))
+        })
+    })
 }
 
 /// Works out again what the projects at `paths` are known by, as a remote added, renamed or
@@ -572,4 +642,22 @@ fn refresh_identities(core: &Arc<Core>, paths: Vec<PathBuf>) {
             .collect();
         set_identities(&core, identities_of(paths));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::git_config_moved;
+
+    #[test]
+    fn git_config_moved_detects_root_child_and_rescan() {
+        assert!(git_config_moved(None));
+        assert!(git_config_moved(Some(&[".git/config".to_owned()])));
+        assert!(git_config_moved(Some(&[
+            "marketingiq-web/.git/config".to_owned()
+        ])));
+        assert!(!git_config_moved(Some(&[
+            "nested/deep/.git/config".to_owned()
+        ])));
+        assert!(!git_config_moved(Some(&["src/main.rs".to_owned()])));
+    }
 }

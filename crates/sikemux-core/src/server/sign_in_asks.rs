@@ -232,14 +232,10 @@ pub(crate) fn moved(core: &Core, plugin: &str, failure: Option<&PluginFailure>) 
         })
         .map(|failure| failure.message.clone());
     runtime.spawn(async move {
-        let listed = super::plugins::listed(&core).await;
-        let signed_in = (listed.iter().find(|listed| listed.id == plugin))
-            .and_then(|listed| listed.signed_in)
-            .unwrap_or(false);
-        let state = match (signed_in, failed) {
-            (true, _) => SignInState::SignedIn,
-            (false, Some(reason)) => SignInState::Failed { reason },
-            (false, None) => return,
+        let state = match failed {
+            Some(reason) => SignInState::Failed { reason },
+            None if super::plugins::signed_in(&core, &plugin).await => SignInState::SignedIn,
+            None => return,
         };
         let mut back = Vec::new();
         chief::change_lines(&core, KEY, |update| {
@@ -356,7 +352,7 @@ async fn wake_completed(core: &Arc<Core>, completed: Vec<SignInCard>) {
             names.join(" and "),
             card.why
         );
-        let _ = super::messages::from_sikemux(core, card.agent_id, text).await;
+        let _ = super::messages::for_person_waiting(core, card.agent_id, text).await;
     }
 }
 
@@ -457,6 +453,254 @@ mod tests {
         assert!(
             err.contains("own linked host") || err.contains("own hosts"),
             "unexpected error: {err}"
+        );
+    }
+
+    struct FakeAwsPlugins {
+        manifest: super::super::plugins::Manifest,
+        signed_in: std::sync::atomic::AtomicBool,
+    }
+
+    impl super::super::plugins::Plugins for FakeAwsPlugins {
+        fn manifests(&self) -> Vec<&super::super::plugins::Manifest> {
+            vec![&self.manifest]
+        }
+
+        fn set_disabled(&self, _ids: Vec<String>) {}
+
+        fn disabled(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn relay_sign_in(&self, _landed: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn offers_agent_tools(&self, _plugin: &str) -> bool {
+            false
+        }
+
+        fn agent_environment(
+            &self,
+            _project: &std::path::Path,
+        ) -> std::collections::BTreeMap<String, String> {
+            Default::default()
+        }
+
+        fn call<'a>(
+            &'a self,
+            plugin: &'a str,
+            method: &'a str,
+            _params: Value,
+        ) -> super::super::plugins::Answer<'a, Value> {
+            let authed = self.signed_in.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if plugin == "sikemux.aws" && method == "status" {
+                    Ok(json!({
+                        "configured": authed,
+                        "ok": authed,
+                        "authFailed": !authed,
+                        "message": null,
+                    }))
+                } else {
+                    Err(PluginFailure::new(
+                        plugin,
+                        FailureCategory::UnknownMethod,
+                        "unknown",
+                    ))
+                }
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            plugin: &'a str,
+            _method: &'a str,
+            _params: Value,
+            _sink: super::super::plugins::Sink,
+        ) -> super::super::plugins::Answer<'a, ()> {
+            Box::pin(async move {
+                Err(PluginFailure::new(
+                    plugin,
+                    FailureCategory::UnknownMethod,
+                    "unknown",
+                ))
+            })
+        }
+
+        fn agent_tools<'a>(&'a self, _remotes: &'a [String]) -> super::super::plugins::Listing<'a> {
+            Box::pin(async { Vec::new() })
+        }
+
+        fn gated(&self, _name: &str) -> Option<super::super::plugins::Gated> {
+            None
+        }
+
+        fn call_agent_tool<'a>(
+            &'a self,
+            plugin: &'a str,
+            _arguments: Value,
+        ) -> super::super::plugins::Answer<'a, Value> {
+            Box::pin(async move {
+                Err(PluginFailure::new(
+                    plugin,
+                    FailureCategory::UnknownMethod,
+                    "unknown",
+                ))
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completing_connector_and_harness_sign_in_wakes_idle_sleeping_and_stopped_agents() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        use super::super::plugins::{Manifest, Provided};
+        use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use super::super::{socket, ServerConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let manifest: Manifest = serde_json::from_value(json!({
+            "id": "sikemux.aws",
+            "name": "AWS",
+            "accountMethods": ["setDefaultAccount", "signIn"]
+        }))
+        .unwrap();
+        let fake = Box::leak(Box::new(FakeAwsPlugins {
+            manifest,
+            signed_in: AtomicBool::new(true),
+        }));
+        let config = ServerConfig {
+            data_dir: Some(dir.path().to_owned()),
+            plugins: Some(Provided(fake)),
+            ..ServerConfig::new(std::path::PathBuf::new())
+        };
+        let core = Core::built(config, socket::not_listening(), 0).unwrap();
+        let project = add_project(&core, AddProjectParams::at(repo))
+            .await
+            .unwrap();
+
+        for (id, asleep) in [("ulti", true), ("stopped-worker", false)] {
+            let draft = json!({
+                "id": id,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": project.path,
+                "title": id,
+                "permissionMode": "auto",
+                "asleep": asleep,
+            });
+            core.workspaces()
+                .put_agent_draft(draft.as_object().cloned().unwrap())
+                .unwrap();
+        }
+
+        // Open an AWS sign-in card for sleeping @Ulti.
+        let request = HarnessRequest {
+            id: "1".into(),
+            method: "plugins.signin".into(),
+            params: json!({
+                "connectors": ["aws"],
+                "why": "refresh expired DatabaseAdministrator-680864288876 SSO session"
+            }),
+            agent_id: Some("ulti".into()),
+            project: project.path.to_string_lossy().into_owned(),
+        };
+        let shown = tool(&core, &request).await.unwrap();
+        assert_eq!(shown["shown"], json!(true));
+        assert!(waiting(&core, "ulti").is_some());
+
+        // A failed re-auth must mark the card Failed even if status still says signed in,
+        // and must NOT wake @Ulti.
+        let err = PluginFailure::new("sikemux.aws", FailureCategory::Auth, "SSO login cancelled");
+        moved(&core, "sikemux.aws", Some(&err));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some((card, _)) = waiting(&core, "ulti") {
+                    if matches!(card.connectors[0].state, SignInState::Failed { .. }) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed sign-in should mark card failed");
+        assert!(
+            super::super::messages::waiting_texts(&core, "ulti").is_empty(),
+            "failed sign-in must not wake agent"
+        );
+
+        // Now complete sign-in: card resolves and @Ulti gets an awaited Message (not a dropped Notice).
+        fake.signed_in.store(true, Ordering::SeqCst);
+        moved(&core, "sikemux.aws", None);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if waiting(&core, "ulti").is_none()
+                    && !super::super::messages::waiting_texts(&core, "ulti").is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("completed AWS sign-in must resolve card and queue wakeup for sleeping agent");
+
+        let ulti_mail = super::super::messages::waiting_texts(&core, "ulti");
+        assert!(
+            ulti_mail.iter().any(|text| {
+                text.contains("The person signed in to AWS")
+                    && text.contains("DatabaseAdministrator-680864288876")
+            }),
+            "expected AWS wakeup message for @Ulti, got: {ulti_mail:?}"
+        );
+
+        // Harness sign-in card on a stopped agent must also queue wakeup instead of failing/dropping.
+        let harness_card = SignInCard {
+            id: "harness-card-1".into(),
+            agent_id: "stopped-worker".into(),
+            name: "StoppedWorker".into(),
+            why: "run Codex worker".into(),
+            connectors: Vec::new(),
+            harnesses: vec![SignInHarness {
+                kind: "codex".into(),
+                name: "Codex".into(),
+                host_id: None,
+                host_name: None,
+                missing: false,
+                state: SignInState::Waiting,
+            }],
+            skipped: false,
+        };
+        chief::put_line(
+            &core,
+            "stopped-worker",
+            &format!("{KEY}{}", harness_card.id),
+            sikemux_fold::update::sign_in_notice(harness_card),
+        );
+        harness_moved(&core, "codex", None, false, SignInState::SignedIn);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !super::super::messages::waiting_texts(&core, "stopped-worker").is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("completed harness sign-in must queue wakeup for stopped agent");
+
+        let worker_mail = super::super::messages::waiting_texts(&core, "stopped-worker");
+        assert!(
+            worker_mail
+                .iter()
+                .any(|text| text.contains("The person signed in to Codex")),
+            "expected Codex wakeup message, got: {worker_mail:?}"
         );
     }
 }
