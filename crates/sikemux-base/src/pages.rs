@@ -123,10 +123,17 @@ pub fn is_internal_page_url(url: &str) -> bool {
         return false;
     };
     if parsed.scheme() == "file" {
+        if !matches!(parsed.host_str(), None | Some("" | "localhost")) {
+            return false;
+        }
         return parsed
             .to_file_path()
             .ok()
-            .is_some_and(|path| page_id_of(&path).is_some());
+            .is_some_and(|path| page_id_of(&path).is_some())
+            || parsed
+                .path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .is_some_and(|name| page_id_of(Path::new(name)).is_some());
     }
     if parsed.scheme() != "http" {
         return false;

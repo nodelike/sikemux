@@ -2027,7 +2027,7 @@ mod tests {
         assert!(refusal("git push origin main", &project, &others, &in_project).is_some());
         assert!(refusal("git push origin main", &other_project, &others, &in_project).is_some());
         assert!(refusal(
-            &format!("git -C {} push origin main", other_project.display()),
+            &format!("git -C '{}' push origin main", other_project.display()),
             &project,
             &others,
             &in_project,
@@ -2040,7 +2040,7 @@ mod tests {
         );
         assert_eq!(
             refusal(
-                &format!("git -C {} push origin main", external.display()),
+                &format!("git -C '{}' push origin main", external.display()),
                 &project,
                 &others,
                 &in_project,
@@ -2053,7 +2053,7 @@ mod tests {
         );
         assert_eq!(
             refusal(
-                &format!("git -C {} push origin main", nested.display()),
+                &format!("git -C '{}' push origin main", nested.display()),
                 &project,
                 &others,
                 &in_project,
@@ -2063,7 +2063,7 @@ mod tests {
 
         for from in [&non_git, &external] {
             assert!(refusal(
-                &format!("git -C {} push origin main", project.display()),
+                &format!("git -C '{}' push origin main", project.display()),
                 from,
                 &others,
                 &in_project,
@@ -2071,7 +2071,7 @@ mod tests {
             .is_some());
             assert!(refusal(
                 &format!(
-                    "git --git-dir={} push origin main",
+                    "git --git-dir='{}' push origin main",
                     project.join(".git").display()
                 ),
                 from,
@@ -2081,7 +2081,7 @@ mod tests {
             .is_some());
             assert!(refusal(
                 &format!(
-                    "git --git-dir {} push origin main",
+                    "git --git-dir '{}' push origin main",
                     project.join(".git").display()
                 ),
                 from,
@@ -2103,7 +2103,7 @@ mod tests {
         assert_eq!(
             refusal(
                 &format!(
-                    "git -C {} push origin HEAD:refs/heads/main",
+                    "git -C '{}' push origin HEAD:refs/heads/main",
                     worktree.display()
                 ),
                 &non_git,
@@ -2118,7 +2118,7 @@ mod tests {
             let symlinked = root.join("link-to-sikemux");
             std::os::unix::fs::symlink(&project, &symlinked).unwrap();
             assert!(refusal(
-                &format!("git -C {} push origin main", symlinked.display()),
+                &format!("git -C '{}' push origin main", symlinked.display()),
                 &non_git,
                 &others,
                 &in_project,
