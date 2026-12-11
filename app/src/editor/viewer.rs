@@ -14,10 +14,10 @@ use gpui::{PinchEvent, ScrollEvent};
 use gpui_kit::component::table::TableState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, div, img, point, px, size, uniform_list, AnyElement, App, Bounds, Context, Entity,
-    FontWeight, ImgResourceLoader, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    Pixels, Point, RenderOnce, Resource, SharedString, Size, StatefulInteractiveElement, Styled,
-    StyledImage, Window,
+    canvas, div, img, point, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, Context,
+    Entity, FontWeight, ImgResourceLoader, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Pixels, Point, RenderOnce, Resource, SharedString, Size,
+    StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window,
 };
 
 use super::sheet::{self, Sheet};
@@ -186,7 +186,6 @@ fn kind_of(mime: &str) -> Kind {
             mime,
             "application/rtf"
                 | "application/msword"
-                | "application/vnd.ms-excel"
                 | "application/vnd.ms-powerpoint"
                 | "application/vnd.apple.pages"
                 | "application/vnd.apple.numbers"
@@ -362,11 +361,23 @@ fn show_workbook(editors: &mut Editors, key: FileKey, cx: &mut Context<Editors>)
         let Ok(Ok(Some(opened))) = opened else {
             return;
         };
-        if opened.await.is_err() {
-            let _ = this.update(cx, |editors, cx| show_quick_look(editors, &key, true, cx));
-        }
+        read_workbook(this, key, opened, cx).await;
     })
     .detach();
+}
+
+/// Shows the workbook's sheet tabs once it is read, or macOS's viewer when it cannot be.
+async fn read_workbook(
+    editors: WeakEntity<Editors>,
+    key: FileKey,
+    opened: Task<Result<(), String>>,
+    cx: &mut AsyncApp,
+) {
+    let read = opened.await;
+    let _ = editors.update(cx, |editors, cx| match read {
+        Ok(()) => cx.notify(),
+        Err(_) => show_quick_look(editors, &key, true, cx),
+    });
 }
 
 /// Shows the workbook in macOS's viewer, or back as a table.
@@ -414,7 +425,10 @@ pub(super) fn reopen(bench: &mut Workbench, keys: &[FileKey], cx: &mut Context<W
         let table =
             (bench.editors.read(cx).viewers.get(key)).and_then(|viewer| viewer.sheet.clone());
         if let Some(table) = table {
-            sheet::show_book(&table, key.path.clone(), cx).detach();
+            let opened = sheet::show_book(&table, key.path.clone(), cx);
+            let (editors, key) = (bench.editors.downgrade(), key.clone());
+            cx.spawn(async move |_, cx| read_workbook(editors, key, opened, cx).await)
+                .detach();
         }
     }
     #[cfg(target_os = "macos")]
@@ -787,7 +801,15 @@ fn sheets_bar(this: &Entity<Workbench>, key: &FileKey, viewer: &Viewer, cx: &App
             .children(names.into_iter().enumerate().map(|(ix, name)| {
                 let table = table.clone();
                 tab(("viewer-sheet", ix), ix == shown)
-                    .clicks(move |_, _, cx| sheet::show_sheet(&table, ix, cx))
+                    .clicks({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            sheet::show_sheet(&table, ix, cx);
+                            this.update(cx, |bench, cx| {
+                                bench.editors.update(cx, |_, cx| cx.notify())
+                            });
+                        }
+                    })
                     .child(name)
             }))
     });

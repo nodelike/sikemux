@@ -98,7 +98,7 @@ enum Step {
 
 /// The workbook a table shows one sheet of.
 struct Book {
-    path: PathBuf,
+    open: workbook::Workbook,
     names: Vec<String>,
     shown: usize,
 }
@@ -298,8 +298,7 @@ pub(crate) fn show_book(
     cx: &mut App,
 ) -> Task<Result<(), String>> {
     let shown = (table.read(cx).delegate().book.as_ref()).map_or(0, |book| book.shown);
-    let opening = path.clone();
-    let open = cx.background_spawn(async move { workbook::open(&opening, shown) });
+    let open = cx.background_spawn(async move { workbook::open(&path, shown) });
     let weak = table.downgrade();
     cx.spawn(async move |cx| {
         let opened = open.await?;
@@ -308,35 +307,39 @@ pub(crate) fn show_book(
             sheet.reading = None;
             sheet.grid = Some(opened.grid);
             sheet.book = Some(Book {
-                path,
+                open: opened.book,
                 names: opened.names,
                 shown: opened.shown,
             });
             table.refresh(cx);
+            cx.notify();
         })
         .map_err(|error| error.to_string())
     })
 }
 
-/// Shows the workbook's sheet `ix`, counted from 0.
 pub(crate) fn show_sheet(table: &Entity<TableState<Sheet>>, ix: usize, cx: &mut App) {
     let picked = table.update(cx, |table, cx| {
         let sheet = table.delegate_mut();
         let book = sheet.book.as_mut().filter(|book| book.shown != ix)?;
         let name = book.names.get(ix)?.clone();
         book.shown = ix;
-        let path = book.path.clone();
+        let open = book.open.clone();
         sheet.grid = None;
         table.refresh(cx);
-        Some((path, name))
+        cx.notify();
+        Some((open, name))
     });
-    if let Some((path, name)) = picked {
-        let read = cx.background_spawn(async move { workbook::sheet(&path, &name) });
+    if let Some((open, name)) = picked {
+        let read = cx.background_spawn(async move {
+            workbook::sheet(&open, &name).unwrap_or_else(|error| {
+                workbook::note(t!("This sheet can't be read: {error}", error = error))
+            })
+        });
         show(table, read, cx);
     }
 }
 
-/// The workbook's sheets, and which is shown.
 pub(crate) fn sheets(table: &TableState<Sheet>) -> Option<(&[String], usize)> {
     let book = table.delegate().book.as_ref()?;
     Some((&book.names, book.shown))
