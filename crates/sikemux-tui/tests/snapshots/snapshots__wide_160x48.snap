@@ -11,12 +11,12 @@ expression: text
  ○ MacBook Air         away │                                                                                          │ ◆ @Chief                Chief of staff
                             │   Rule           Where         Check                                                     │ ├ ◆ ! Sikemux TUI              @CLI ?1
  ▾ PROJECTS ────────────────│   ────────────────────────────────────────────────────────────────────────────────────   │ └ ◈ Process GitHub PR Event @Velzard •
- ▾ ● sikemux             !1 │   Sync frames    terminal.rs   Every draw sits inside one synchronized update, so a      │
-   ├ ◎ Agents             3 │                                slow terminal never shows half a frame                    │ PINNED ───────────────────────────────
-   ├ ± Changes         4 ↑2 │   ────────────────────────────────────────────────────────────────────────────────────   │ ✦ Release notes and DMG size         ★
-   └ ! Asks               1 │   Width oracle   text.rs       One function measures every cell, CJK and emoji           │ ◆ Mobile Story Deck sync             ★
- ▸ ● sikemux-front        1 │                                included                                                  │
- ▸ ◦ benchnode              │   ────────────────────────────────────────────────────────────────────────────────────   │ RECENT ───────────────────────────────
+ ● sikemux               !1 │   Sync frames    terminal.rs   Every draw sits inside one synchronized update, so a      │
+ ├ ◎ Agents               3 │                                slow terminal never shows half a frame                    │ PINNED ───────────────────────────────
+ ├ ± Changes           4 ↑2 │   ────────────────────────────────────────────────────────────────────────────────────   │ ✦ Release notes and DMG size         ★
+ └ ! Asks                 1 │   Width oracle   text.rs       One function measures every cell, CJK and emoji           │ ◆ Mobile Story Deck sync             ★
+ ● sikemux-front          1 │                                included                                                  │
+ ◦ benchnode                │   ────────────────────────────────────────────────────────────────────────────────────   │ RECENT ───────────────────────────────
                             │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │ ✦ Story Deck Round 2 polish        39m
                             │                                                                                          │ ◈ Audit local_peer PID check        1h
                             │   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   │ ◆ Compare terminal composers        4h

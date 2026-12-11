@@ -222,9 +222,7 @@ async fn live_scene(args: &Args, name: &str) {
                     });
                 }
                 if let Some(project) = project {
-                    state.place_mut().active_project = Some(project.clone());
-                    state.expanded_projects.clear();
-                    state.expanded_projects.insert(project);
+                    state.place_mut().active_project = Some(project);
                 }
                 target = Some(agent_id);
             }

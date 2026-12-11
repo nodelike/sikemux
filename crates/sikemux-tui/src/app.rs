@@ -697,18 +697,8 @@ fn handle_left_rail_key(
                 match row {
                     LeftRow::HostsHeader => state.hosts_collapsed = true,
                     LeftRow::ProjectsHeader => state.projects_collapsed = true,
-                    LeftRow::Project { project_id } => {
-                        state.expanded_projects.remove(&project_id);
-                    }
                     LeftRow::ProjectChild { project_id, .. } => {
-                        state.expanded_projects.remove(&project_id);
-                        let updated = state.left_rows();
-                        if let Some(pos) = updated
-                            .iter()
-                            .position(|r| matches!(r, LeftRow::Project { project_id: pid } if pid == &project_id))
-                        {
-                            state.left_selected = pos;
-                        }
+                        select_left_row(state, &LeftRow::Project { project_id });
                     }
                     _ => {}
                 }
@@ -719,9 +709,6 @@ fn handle_left_rail_key(
                 match row {
                     LeftRow::HostsHeader => state.hosts_collapsed = false,
                     LeftRow::ProjectsHeader => state.projects_collapsed = false,
-                    LeftRow::Project { project_id } => {
-                        state.expanded_projects.insert(project_id);
-                    }
                     _ => {}
                 }
             }
@@ -758,17 +745,8 @@ fn activate_left_row(state: &mut AppState, actions: &mpsc::UnboundedSender<Clien
             state.projects_collapsed = !state.projects_collapsed;
         }
         LeftRow::Project { project_id } => {
-            let was_active = state.place().active_project.as_deref() == Some(project_id.as_str());
-            if was_active {
-                if state.expanded_projects.contains(&project_id) {
-                    state.expanded_projects.remove(&project_id);
-                } else {
-                    state.expanded_projects.insert(project_id.clone());
-                }
-            } else {
-                state.expanded_projects.insert(project_id.clone());
-                select_project(state, &project_id, actions);
-            }
+            select_project(state, &project_id, actions);
+            select_left_row(state, &LeftRow::Project { project_id });
         }
         LeftRow::ProjectChild { project_id, kind } => {
             select_project(state, &project_id, actions);
@@ -803,6 +781,13 @@ fn activate_left_row(state: &mut AppState, actions: &mpsc::UnboundedSender<Clien
                 }
             }
         }
+    }
+}
+
+/// The active project's rows open and the last one's close, which moves every row below them.
+fn select_left_row(state: &mut AppState, row: &LeftRow) {
+    if let Some(position) = state.left_rows().iter().position(|each| each == row) {
+        state.left_selected = position;
     }
 }
 
@@ -1042,8 +1027,7 @@ fn activate_right_agent_row(state: &mut AppState, actions: &mpsc::UnboundedSende
                 let agent_id = agent.agent_id.clone();
                 if let Some(pid) = agent.project.clone() {
                     if state.place().active_project.as_deref() != Some(pid.as_str()) {
-                        state.place_mut().active_project = Some(pid.clone());
-                        state.expanded_projects.insert(pid);
+                        state.place_mut().active_project = Some(pid);
                     }
                 }
                 select_agent(state, agent_id, actions);

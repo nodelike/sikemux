@@ -49,7 +49,6 @@ pub fn demo_state() -> AppState {
     state.on_device_view(crate::place::Place::This, view);
     state.place_mut().active_agent = Some("agent-cli".into());
     state.place_mut().active_project = Some("proj-sikemux".into());
-    state.expanded_projects.insert("proj-sikemux".into());
     state
         .place_mut()
         .chats

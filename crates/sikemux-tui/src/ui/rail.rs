@@ -156,8 +156,6 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     .find(|p| p.id == *project_id)
                 {
                     let is_active = active_proj == Some(project.id.as_str());
-                    let is_expanded = state.expanded_projects.contains(&project.id);
-                    let chevron = if is_expanded { "▾" } else { "▸" };
                     let (dot, dot_fg) = match project.standing {
                         ProjectStanding::NeedsYou => ("●", t.warn),
                         ProjectStanding::AtWork => ("●", t.live),
@@ -178,7 +176,7 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                         " ".to_owned()
                     };
                     let right_w = display_width(&right_meta);
-                    let left_fixed = 5; // " ▾ ● "
+                    let left_fixed = 3;
                     let name_budget = width.saturating_sub(left_fixed + right_w).max(4);
                     let name = truncate_ellipsis(&project.name, name_budget);
                     let gap = width.saturating_sub(left_fixed + display_width(&name) + right_w);
@@ -195,12 +193,9 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     } else {
                         row_bg.fg(t.text_tertiary)
                     };
-                    let chevron_fg = if is_active { t.accent } else { t.text_tertiary };
 
                     visual_lines.push(Line::from(vec![
-                        Span::styled(" ", row_bg),
-                        Span::styled(format!("{chevron} "), row_bg.fg(chevron_fg)),
-                        Span::styled(format!("{dot} "), row_bg.fg(dot_fg)),
+                        Span::styled(format!(" {dot} "), row_bg.fg(dot_fg)),
                         Span::styled(name, name_style),
                         Span::styled(" ".repeat(gap), row_bg),
                         Span::styled(right_meta, meta_style),
@@ -266,7 +261,7 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     }
                 };
 
-                let prefix = format!("   {branch_glyph} {icon} ");
+                let prefix = format!(" {branch_glyph} {icon} ");
                 let left_fixed = display_width(&prefix);
                 let right_w = display_width(&badge);
                 let label_budget = width.saturating_sub(left_fixed + right_w).max(4);
@@ -289,7 +284,7 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                 };
 
                 visual_lines.push(Line::from(vec![
-                    Span::styled(format!("   {branch_glyph} "), row_bg.patch(t.guide())),
+                    Span::styled(format!(" {branch_glyph} "), row_bg.patch(t.guide())),
                     Span::styled(format!("{icon} "), row_bg.fg(icon_fg)),
                     Span::styled(shown, text_style),
                     Span::styled(" ".repeat(gap), row_bg),

@@ -225,7 +225,6 @@ pub struct AppState {
     pub all_projects: bool,
     pub hosts_collapsed: bool,
     pub projects_collapsed: bool,
-    pub expanded_projects: HashSet<String>,
     pub left_selected: usize,
     pub agent_selected: usize,
     pub file_selected: usize,
@@ -259,7 +258,6 @@ impl AppState {
             all_projects: false,
             hosts_collapsed: false,
             projects_collapsed: false,
-            expanded_projects: HashSet::new(),
             left_selected: 0,
             agent_selected: 0,
             file_selected: 0,
@@ -470,11 +468,12 @@ impl AppState {
         }
         rows.push(LeftRow::ProjectsHeader);
         if !self.projects_collapsed {
+            let active = self.place().active_project.as_deref();
             for project in self.visible_projects() {
                 rows.push(LeftRow::Project {
                     project_id: project.id.clone(),
                 });
-                if self.expanded_projects.contains(&project.id) {
+                if active == Some(project.id.as_str()) {
                     rows.push(LeftRow::ProjectChild {
                         project_id: project.id.clone(),
                         kind: ProjectChildKind::Agents,
@@ -729,9 +728,8 @@ impl AppState {
     }
 
     /// Applies an incoming `DeviceView` snapshot and selects a sensible default project and agent
-    /// when none is chosen yet, expanding the active project in the left tree.
+    /// when none is chosen yet.
     pub fn on_device_view(&mut self, place: Place, view: DeviceView) -> Option<String> {
-        let mut expanded_id: Option<String> = None;
         let auto_selected = {
             let state = self.place_for_mut(&place);
 
@@ -745,10 +743,6 @@ impl AppState {
                     .map(|p| p.id.clone());
                 state.active_project = first_proj;
             }
-            if let Some(pid) = state.active_project.clone() {
-                expanded_id = Some(pid);
-            }
-
             let needs_pick = state.active_agent.as_deref().is_none_or(|id| {
                 !view.inbox.agents.iter().any(|a| a.agent_id == id)
                     && !view.inbox.kept.iter().any(|a| a.agent_id == id)
@@ -775,11 +769,6 @@ impl AppState {
             picked
         };
 
-        if let Some(pid) = expanded_id {
-            if self.expanded_projects.is_empty() {
-                self.expanded_projects.insert(pid);
-            }
-        }
         auto_selected
     }
 }

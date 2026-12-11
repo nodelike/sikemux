@@ -11,12 +11,12 @@ expression: text
  ○ MacBook Air                                         away
 
  ▾ PROJECTS ────────────────────────────────────────────────
- ▾ ● sikemux                                             !1
-   ├ ◎ Agents                                             3
-   ├ ± Changes                                         4 ↑2
-   └ ! Asks                                               1
- ▸ ● sikemux-front                                        1
- ▸ ◦ benchnode
+ ● sikemux                                               !1
+ ├ ◎ Agents                                               3
+ ├ ± Changes                                           4 ↑2
+ └ ! Asks                                                 1
+ ● sikemux-front                                          1
+ ◦ benchnode
 
 
 

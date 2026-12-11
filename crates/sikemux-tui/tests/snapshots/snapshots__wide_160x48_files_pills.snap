@@ -11,12 +11,12 @@ expression: text
  ○ MacBook Air         away │   ────────────────────────────────────────────────────────────────────────────────────   │ M …/src/server/local_peer.rs      @CLI
                             │   Sync frames    terminal.rs   Every draw sits inside one synchronized update, so a      │ A crates/sikemux-tui/src/text.rs
  ▾ PROJECTS ────────────────│                                slow terminal never shows half a frame                    │ A …/sikemux-tui/src/ui/transcript.rs
- ▾ ● sikemux             !1 │   ────────────────────────────────────────────────────────────────────────────────────   │
-   ├ ◎ Agents             3 │   Width oracle   text.rs       One function measures every cell, CJK and emoji           │
-   ├ ± Changes         4 ↑2 │                                included                                                  │
-   └ ! Asks               1 │   ────────────────────────────────────────────────────────────────────────────────────   │
- ▸ ● sikemux-front        1 │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │
- ▸ ◦ benchnode              │                                                                                          │
+ ● sikemux               !1 │   ────────────────────────────────────────────────────────────────────────────────────   │
+ ├ ◎ Agents               3 │   Width oracle   text.rs       One function measures every cell, CJK and emoji           │
+ ├ ± Changes           4 ↑2 │                                included                                                  │
+ └ ! Asks                 1 │   ────────────────────────────────────────────────────────────────────────────────────   │
+ ● sikemux-front          1 │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │
+ ◦ benchnode                │                                                                                          │
                             │   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   │
                             │     rust                                                                                 │ …/src/server/local_peer.rs ───────────
                             │     fn tui_identity(pid: u32) -> LocalIdentity {                                         │  ··· 184 unchanged lines ···

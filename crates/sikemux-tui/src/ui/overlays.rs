@@ -143,7 +143,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ("Tab  Shift+Tab", "Move focus between panes"),
         ("1 2 3 4", "Switch view on a narrow screen"),
         ("j k  ↑ ↓", "Move in a list, scroll the chat"),
-        ("← →  Space", "Fold or open a host or project"),
+        ("← →  Space", "Fold or open HOSTS or PROJECTS"),
         ("Enter", "Open the row, send the message"),
         ("Shift+Enter", "New line (Alt+Enter too)"),
         ("Alt+S", "Steer a busy agent mid-turn"),
