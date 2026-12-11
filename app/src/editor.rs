@@ -42,6 +42,7 @@ mod lsp;
 
 pub(crate) use lsp::{allow as allow_language_servers, allowed as language_servers_allowed};
 pub(crate) mod preview;
+mod sheet;
 mod viewer;
 
 /// Opens a file in the editor with the cursor at a line, counted from 0, and
@@ -80,6 +81,7 @@ const MAX_PEEKED: usize = 300;
 
 pub fn install(cx: &mut App) {
     preview::install(cx);
+    sheet::install(cx);
     crate::ui::find_bar::install(cx);
     let save = if cfg!(target_os = "macos") {
         "cmd-s"
@@ -181,7 +183,7 @@ struct Document {
     peek: Option<Peek>,
     /// The selection ⌘D started from, and where the match it last added ends.
     next_match: Option<(std::ops::Range<usize>, usize)>,
-    /// Whether it shows its text or, for markdown, DBML and HTML, how it reads, and that
+    /// Whether it shows its text or, for markdown, DBML, HTML and tables, how it reads, and that
     /// rendering.
     mode: preview::Mode,
     rendered: Option<Rendered>,
@@ -202,6 +204,10 @@ enum Rendered {
     Diagram(Entity<diagram::Diagram>),
     /// None once WebKit would not make the page's view.
     Page(Option<crate::page_view::View>),
+    Table {
+        table: Entity<gpui_kit::component::table::TableState<sheet::Sheet>>,
+        _events: Subscription,
+    },
 }
 
 impl Document {
@@ -312,8 +318,13 @@ pub fn pane(
                 return;
             };
             let look = preview::look(&focused.path);
-            match document.mode {
-                preview::Mode::Preview
+            let table = match &document.rendered {
+                Some(Rendered::Table { table, .. }) => Some(table.clone()),
+                _ => None,
+            };
+            match (document.mode, table) {
+                (preview::Mode::Preview, Some(table)) => table.focus_handle(cx).focus(window, cx),
+                (preview::Mode::Preview, None)
                     if matches!(look, Some(preview::Look::Markdown | preview::Look::Page)) =>
                 {
                     document.preview_focus.clone().focus(window, cx)
@@ -491,6 +502,9 @@ pub fn pane(
                 .flex_1()
                 .min_h_0(),
             ),
+            (preview::Mode::Preview, Some(Rendered::Table { table, .. })) => {
+                pane.child(sheet::view(table))
+            }
             (preview::Mode::Preview, Some(Rendered::Diagram(diagram))) => pane.child(
                 div().flex_1().min_h_0().child(
                     gpui_kit::AnyView::from(diagram.clone())
@@ -1712,11 +1726,12 @@ fn show_mode(
                 show_rendered(document, key, &text, &asks, this, window, cx);
                 document.goto = None;
                 preview::refind(document, cx);
-                if matches!(
-                    document.rendered,
-                    Some(Rendered::Markdown(_) | Rendered::Page(Some(_)))
-                ) {
-                    document.preview_focus.focus(window, cx);
+                match &document.rendered {
+                    Some(Rendered::Markdown(_) | Rendered::Page(Some(_))) => {
+                        document.preview_focus.focus(window, cx)
+                    }
+                    Some(Rendered::Table { table, .. }) => table.focus_handle(cx).focus(window, cx),
+                    _ => {}
                 }
             }
             preview::Mode::Source => document
@@ -1727,7 +1742,8 @@ fn show_mode(
 }
 
 /// Renders `text` as the file reads: markdown as a page, DBML as a diagram that keeps
-/// where its tables were moved to, and HTML in WebKit, which opens its web links in the browser.
+/// where its tables were moved to, HTML in WebKit, which opens its web links in the browser,
+/// and comma- or tab-separated values as a table.
 fn show_rendered(
     document: &mut Document,
     key: &FileKey,
@@ -1761,6 +1777,41 @@ fn show_rendered(
             })
             .detach();
             document.rendered = Some(Rendered::Page(page));
+        }
+        Some(preview::Look::Table) => {
+            if let Some(Rendered::Table { table, .. }) = &document.rendered {
+                sheet::show_text(table, &key.path, text.to_owned(), cx);
+                return;
+            }
+            let table = sheet::table(window, cx);
+            let opened = key.clone();
+            let events = window.subscribe(&table, cx, move |table, event, window, cx| {
+                let gpui_kit::component::table::TableEvent::DoubleClickedCell(row, column) = event
+                else {
+                    return;
+                };
+                let Some((line, column)) = sheet::place(table.read(cx), *row, *column) else {
+                    return;
+                };
+                let at = OpenAt {
+                    path: opened.path.clone(),
+                    line,
+                    column,
+                };
+                let _ = bench.update(cx, |bench, cx| {
+                    bench.editors.update(cx, |editors, _| {
+                        if let Some(document) = editors.open.get_mut(&opened) {
+                            document.mode = preview::Mode::Source;
+                        }
+                    });
+                    place_cursor(bench, &opened, &at, window, cx)
+                });
+            });
+            sheet::show_text(&table, &key.path, text.to_owned(), cx);
+            document.rendered = Some(Rendered::Table {
+                table,
+                _events: events,
+            });
         }
         Some(preview::Look::Diagram) => {
             if let Some(Rendered::Diagram(diagram)) = &document.rendered {

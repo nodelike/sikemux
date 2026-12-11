@@ -62,6 +62,8 @@ pub(super) enum Look {
     Diagram,
     /// An HTML file, drawn by WebKit as a browser would.
     Page,
+    /// Comma- or tab-separated values, drawn as a table.
+    Table,
 }
 
 pub(super) fn look(path: &Path) -> Option<Look> {
@@ -70,20 +72,21 @@ pub(super) fn look(path: &Path) -> Option<Look> {
         "md" | "markdown" => Some(Look::Markdown),
         "dbml" => Some(Look::Diagram),
         "html" | "htm" => Some(Look::Page),
+        "csv" | "tsv" | "tab" => Some(Look::Table),
         _ => None,
     }
 }
 
-/// The editor a file opens in first: markdown and DBML read as themselves, and HTML, which
+/// The editor a file opens in first: markdown, DBML and tables read as themselves, and HTML, which
 /// is mostly edited and often only draws once built, as its text.
 pub(super) fn first_mode(path: &Path) -> Mode {
     match look(path) {
-        Some(Look::Markdown | Look::Diagram) => Mode::Preview,
+        Some(Look::Markdown | Look::Diagram | Look::Table) => Mode::Preview,
         Some(Look::Page) | None => Mode::Source,
     }
 }
 
-/// The bar over a markdown, DBML or HTML file's editor that switches it between its
+/// The bar over a markdown, DBML, HTML or table file's editor that switches it between its
 /// source and how it reads.
 pub(super) fn toolbar(
     this: &Entity<Workbench>,
@@ -127,12 +130,20 @@ pub(super) fn toolbar(
         .border_b(crate::theme::border())
         .border_color(t.border)
         .text_size(crate::theme::ui_text(TEXT_XS))
-        .child(choice("markdown-source", t!("Source"), Mode::Source))
+        .child(choice(
+            "markdown-source",
+            match look {
+                Look::Table => t!("Text"),
+                Look::Markdown | Look::Diagram | Look::Page => t!("Source"),
+            },
+            Mode::Source,
+        ))
         .child(choice(
             "markdown-preview",
             match look {
                 Look::Markdown | Look::Page => t!("Preview"),
                 Look::Diagram => t!("Diagram"),
+                Look::Table => t!("Table"),
             },
             Mode::Preview,
         ))
