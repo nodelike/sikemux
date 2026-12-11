@@ -883,7 +883,20 @@ pub(crate) fn terminal_answers(
     let mut answers: Vec<String> = build(ended(excerpt.said, excerpt.next))
         .into_iter()
         .filter_map(|turn| {
-            let joined = turn.said.join("\n\n");
+            let cleaned: Vec<&str> = turn
+                .said
+                .iter()
+                .filter_map(|part| {
+                    if sikemux_fold::says_nothing(part) {
+                        return None;
+                    }
+                    let text = sikemux_fold::strip_trailing_lone_dash(part)
+                        .unwrap_or(part)
+                        .trim();
+                    (!text.is_empty() && !sikemux_fold::says_nothing(text)).then_some(text)
+                })
+                .collect();
+            let joined = cleaned.join("\n\n");
             let text = joined.trim();
             if text.is_empty() {
                 return None;

@@ -295,9 +295,40 @@ pub(super) fn askable(core: &Core, target: &Listed) -> bool {
     }
 }
 
+fn without_secret_lines(text: &str) -> String {
+    if !may_hold_secret(text) {
+        return text.to_owned();
+    }
+    let mut in_pem = false;
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        if line.contains("-----BEGIN") {
+            in_pem = true;
+            continue;
+        }
+        if in_pem {
+            if line.contains("-----END") {
+                in_pem = false;
+            }
+            continue;
+        }
+        if may_hold_secret(line) {
+            continue;
+        }
+        kept.push(line);
+    }
+    let cleaned = kept.join("\n");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || may_hold_secret(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// The agent's own side of its newest exchanges, newest last, within the digest's length:
 /// what it wrote back to the person, to its lead and to any other agent. What it was sent is
-/// left out, and so is any answer that may hold a secret.
+/// left out, and so is any line that may hold a secret.
 pub(super) fn said(core: &Core, agent_id: &str) -> Result<Vec<String>, String> {
     let raw = match core.chats().readable(agent_id) {
         Ok(feed) => feed.answers(EXCHANGES, LONGEST_SAID),
@@ -307,7 +338,8 @@ pub(super) fn said(core: &Core, agent_id: &str) -> Result<Vec<String>, String> {
     let mut kept = Vec::new();
     let mut room = DIGEST_CHARS;
     for answered in raw.into_iter().rev() {
-        if answered.is_empty() || may_hold_secret(&answered) {
+        let answered = without_secret_lines(&answered);
+        if answered.is_empty() {
             continue;
         }
         let Some(left) = room.checked_sub(answered.chars().count()) else {
@@ -656,5 +688,139 @@ mod tests {
             reply["answer"],
             json!("Yes, react-portfolio owns nodelike.com and kishorely.com.")
         );
+    }
+
+    #[tokio::test]
+    async fn stopped_worker_with_env_line_still_answers_and_strips_secret_lines() {
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let launch = ChatLaunch {
+            agent_id: "agent-serpico".into(),
+            provider: "claude".into(),
+            cwd: "/repo".into(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let chat = core
+            .chats()
+            .insert(&core, launch, Origin::default(), None)
+            .unwrap()
+            .chat;
+        chat.feed.emit(
+            ChatEventKind::Prompt,
+            json!({ "text": "<agent-message from=\"@Chief\">Run the eval</agent-message>" }),
+        );
+        chat.feed.emit(ChatEventKind::TurnStarted, json!({}));
+        chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "Eval completed cleanly.\nCUDA_VISIBLE_DEVICES=0\nAPI_KEY=sk-live-1234567890abcdef123456\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----\nScore: 94.2% across 500 prompts."
+                    }
+                }
+            }),
+        );
+        chat.feed.emit(
+            ChatEventKind::TurnCompleted,
+            json!({ "stopReason": "end_turn" }),
+        );
+
+        let target = listed("agent-serpico", "Serpico", "claude", Reach::Stopped);
+        let words = said(&core, "agent-serpico").unwrap();
+        assert_eq!(words.len(), 1);
+        assert!(words[0].contains("Eval completed cleanly."), "{words:?}");
+        assert!(words[0].contains("Score: 94.2%"), "{words:?}");
+        assert!(!words[0].contains("CUDA_VISIBLE_DEVICES"), "{words:?}");
+        assert!(!words[0].contains("sk-live-"), "{words:?}");
+        assert!(!words[0].contains("BEGIN PRIVATE KEY"), "{words:?}");
+        assert!(!words[0].contains("MIIEvQIBADAN"), "{words:?}");
+
+        let mut captured_prompt = String::new();
+        let reply = answer_with(
+            &core,
+            "agent-chief",
+            &target,
+            "What was the eval score?",
+            |prompt, _| {
+                captured_prompt = prompt.to_owned();
+                Ok("94.2% across 500 prompts.".to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(reply["answer"], json!("94.2% across 500 prompts."));
+        assert!(captured_prompt.contains("Score: 94.2%"));
+        assert!(!captured_prompt.contains("sk-live-"));
+    }
+
+    #[tokio::test]
+    async fn live_antigravity_lone_dash_mid_turn_is_not_passed_as_said() {
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let launch = ChatLaunch {
+            agent_id: "agent-kunimitsu".into(),
+            provider: "antigravity".into(),
+            cwd: "/repo".into(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let chat = core
+            .chats()
+            .insert(&core, launch, Origin::default(), None)
+            .unwrap()
+            .chat;
+        chat.feed.emit(
+            ChatEventKind::Prompt,
+            json!({ "text": "Inspect the failure" }),
+        );
+        chat.feed.emit(ChatEventKind::TurnStarted, json!({}));
+        chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "-" }
+                }
+            }),
+        );
+        chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t1",
+                    "title": "read_file"
+                }
+            }),
+        );
+        chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "-" }
+                }
+            }),
+        );
+
+        assert!(said(&core, "agent-kunimitsu").unwrap().is_empty());
     }
 }

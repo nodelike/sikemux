@@ -3994,11 +3994,11 @@ fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
     row.fresh = true;
 }
 
-pub(crate) fn says_nothing(text: &str) -> bool {
+pub fn says_nothing(text: &str) -> bool {
     text.lines().all(line_is_empty_list_marker)
 }
 
-fn strip_trailing_lone_dash(text: &str) -> Option<&str> {
+pub fn strip_trailing_lone_dash(text: &str) -> Option<&str> {
     if in_open_fence(text) {
         return None;
     }

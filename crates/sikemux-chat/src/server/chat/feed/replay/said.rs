@@ -135,10 +135,37 @@ impl Replay {
     fn collect_exchanges(&self, anyone: bool) -> Vec<super::super::Exchange> {
         let mut exchanges: Vec<super::super::Exchange> = Vec::new();
         let mut open = false;
+        let mut seen_prompt = false;
+        let mut in_user_chunk = false;
+        let mut pending = String::new();
+        let flush = |pending: &mut String, exchanges: &mut Vec<super::super::Exchange>| {
+            if pending.is_empty() {
+                return;
+            }
+            let chunk = std::mem::take(pending);
+            if sikemux_fold::says_nothing(&chunk) {
+                return;
+            }
+            let cleaned = sikemux_fold::strip_trailing_lone_dash(&chunk)
+                .unwrap_or(&chunk)
+                .trim();
+            if cleaned.is_empty() || sikemux_fold::says_nothing(cleaned) {
+                return;
+            }
+            if let Some(exchange) = exchanges.last_mut() {
+                if !exchange.answered.is_empty() {
+                    exchange.answered.push_str("\n\n");
+                }
+                exchange.answered.push_str(cleaned);
+            }
+        };
         for entry in &self.entries {
             let payload = &entry.event.payload;
             match entry.event.kind {
                 ChatEventKind::Prompt => {
+                    flush(&mut pending, &mut exchanges);
+                    seen_prompt = true;
+                    in_user_chunk = false;
                     let person = payload.get("person") == Some(&Value::Bool(true));
                     let text = payload
                         .get("text")
@@ -154,20 +181,71 @@ impl Replay {
                         });
                     }
                 }
-                ChatEventKind::SessionUpdate if open && !self.work.in_subagent(payload) => {
-                    if UpdateKind::within(payload) != Some(UpdateKind::AgentMessageChunk) {
-                        continue;
+                ChatEventKind::SessionUpdate if !self.work.in_subagent(payload) => {
+                    match UpdateKind::within(payload) {
+                        Some(UpdateKind::UserMessageChunk) if anyone => {
+                            flush(&mut pending, &mut exchanges);
+                            seen_prompt = true;
+                            let text = payload
+                                .pointer("/update/content/text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if in_user_chunk {
+                                if let Some(exchange) = exchanges.last_mut() {
+                                    exchange.asked.push_str(text);
+                                }
+                            } else {
+                                let trimmed = text.trim();
+                                open = !trimmed.is_empty();
+                                in_user_chunk = open;
+                                if open {
+                                    exchanges.push(super::super::Exchange {
+                                        asked: trimmed.to_owned(),
+                                        answered: String::new(),
+                                        person: false,
+                                    });
+                                }
+                            }
+                        }
+                        Some(UpdateKind::AgentMessageChunk) if open || (anyone && !seen_prompt) => {
+                            in_user_chunk = false;
+                            if !open {
+                                open = true;
+                                seen_prompt = true;
+                                exchanges.push(super::super::Exchange {
+                                    asked: String::new(),
+                                    answered: String::new(),
+                                    person: false,
+                                });
+                            }
+                            if let Some(said) = payload
+                                .pointer("/update/content/text")
+                                .and_then(Value::as_str)
+                            {
+                                pending.push_str(said);
+                            }
+                        }
+                        Some(
+                            UpdateKind::ToolCall
+                            | UpdateKind::ToolCallUpdate
+                            | UpdateKind::AgentThoughtChunk,
+                        ) => {
+                            flush(&mut pending, &mut exchanges);
+                            in_user_chunk = false;
+                        }
+                        _ => {}
                     }
-                    let said = payload
-                        .pointer("/update/content/text")
-                        .and_then(Value::as_str);
-                    if let (Some(said), Some(exchange)) = (said, exchanges.last_mut()) {
-                        exchange.answered.push_str(said);
-                    }
+                }
+                ChatEventKind::TurnStarted
+                | ChatEventKind::TurnCompleted
+                | ChatEventKind::Error => {
+                    flush(&mut pending, &mut exchanges);
+                    in_user_chunk = false;
                 }
                 _ => {}
             }
         }
+        flush(&mut pending, &mut exchanges);
         exchanges
     }
 

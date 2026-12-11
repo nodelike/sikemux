@@ -959,6 +959,101 @@ pub mod tests {
     }
 
     #[test]
+    fn answers_reads_replayed_user_chunks_and_trimmed_opening_prompt() {
+        let wrote = |message: &str, said: &str| text("agent_message_chunk", Some(message), said);
+        let asked = |said: &str| {
+            json!({
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": { "type": "text", "text": said }
+                }
+            })
+        };
+
+        let mut replayed = Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, None);
+        replayed.push(ChatEventKind::SessionUpdate, &asked("Run the benchmark."));
+        replayed.push(
+            ChatEventKind::SessionUpdate,
+            &wrote("m1", "Throughput reached 412 tok/s."),
+        );
+        assert_eq!(
+            replayed.answers(8, 1_500),
+            ["Throughput reached 412 tok/s."]
+        );
+
+        let mut trimmed = Replay::new(MAX_REPLAY_BYTES, 3, None);
+        trimmed.push(
+            ChatEventKind::Prompt,
+            &json!({ "text": "Run the benchmark.", "paths": [] }),
+        );
+        trimmed.push(ChatEventKind::TurnStarted, &json!({}));
+        trimmed.push(
+            ChatEventKind::SessionUpdate,
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t1",
+                    "title": "run bench"
+                }
+            }),
+        );
+        trimmed.push(
+            ChatEventKind::SessionUpdate,
+            &wrote("m2", "Final benchmark report: p99 18 ms."),
+        );
+        trimmed.push(
+            ChatEventKind::TurnCompleted,
+            &json!({ "stopReason": "end_turn" }),
+        );
+        assert_eq!(
+            trimmed.answers(8, 1_500),
+            ["Final benchmark report: p99 18 ms."]
+        );
+    }
+
+    #[test]
+    fn answers_drops_antigravity_lone_dash_placeholders() {
+        let wrote = |message: &str, said: &str| text("agent_message_chunk", Some(message), said);
+        let tool = |id: &str| {
+            json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "title": "read_file"
+                }
+            })
+        };
+
+        let mut mid_turn = Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, None);
+        mid_turn.push(
+            ChatEventKind::Prompt,
+            &json!({ "text": "Check the diff", "paths": [] }),
+        );
+        mid_turn.push(ChatEventKind::TurnStarted, &json!({}));
+        mid_turn.push(ChatEventKind::SessionUpdate, &wrote("m1", "-"));
+        mid_turn.push(ChatEventKind::SessionUpdate, &tool("t1"));
+        mid_turn.push(ChatEventKind::SessionUpdate, &wrote("m2", "\n\n-"));
+        assert!(mid_turn.answers(8, 1_500).is_empty());
+
+        mid_turn.push(ChatEventKind::SessionUpdate, &tool("t2"));
+        mid_turn.push(
+            ChatEventKind::SessionUpdate,
+            &wrote(
+                "m3",
+                "Found two issues:\n- missing guard\n- stale cache\n\n-",
+            ),
+        );
+        mid_turn.push(
+            ChatEventKind::TurnCompleted,
+            &json!({ "stopReason": "end_turn" }),
+        );
+        assert_eq!(
+            mid_turn.answers(8, 1_500),
+            ["Found two issues:\n- missing guard\n- stale cache"]
+        );
+    }
+
+    #[test]
     fn a_rewind_forgets_the_message_and_everything_after_it() {
         let mut replay = Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, None);
         let prompt = |id: &str| json!({ "text": id, "paths": [], "messageId": id });
