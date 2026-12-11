@@ -352,15 +352,24 @@ async fn commit_ended(
     since: u64,
     fresh: bool,
 ) -> Result<Ci, String> {
-    let short: String = sha.chars().take(SHORT_SHA).collect();
     let checks = if fresh {
         codehost::commit_checks_fresh(repo, None, sha, &[]).await?
     } else {
-        codehost::commit_checks(repo, None, sha, &[]).await?
+        match codehost::commit_checks(repo, None, sha, &[]).await? {
+            Checks::Passed | Checks::Failed(_) | Checks::Stopped(_) => {
+                codehost::commit_checks_fresh(repo, None, sha, &[]).await?
+            }
+            other => other,
+        }
     };
-    Ok(match checks {
-        Checks::Running { .. } => Ci::Going { running: true },
-        Checks::None if epoch_ms().saturating_sub(since) < CI_START_WAIT_MS => {
+    Ok(evaluate_commit(sha, checks, since, epoch_ms()))
+}
+
+fn evaluate_commit(sha: &str, checks: Checks, since: u64, now: u64) -> Ci {
+    let short: String = sha.chars().take(SHORT_SHA).collect();
+    match checks {
+        Checks::Running { running, .. } => Ci::Going { running },
+        Checks::None if now.saturating_sub(since) < CI_START_WAIT_MS => {
             Ci::Going { running: false }
         }
         Checks::None => Ci::Ended(
@@ -379,7 +388,7 @@ async fn commit_ended(
             format!("CI on {short} was stopped:\n{lines}"),
             CiEnded::Stopped,
         ),
-    })
+    }
 }
 
 fn id_text(id: &Value) -> String {
@@ -737,6 +746,53 @@ mod tests {
         assert!(matches!(
             evaluate_run(&id, &cancelled),
             Ci::Ended(ref said, CiEnded::Stopped) if said.contains("ended stopped")
+        ));
+    }
+
+    #[test]
+    fn commit_trigger_stays_going_until_siblings_complete() {
+        let sha = "1d19d1440923079d3f632c480004de0334de0eb7";
+        let since = 1_000;
+
+        assert!(matches!(
+            evaluate_commit(
+                sha,
+                Checks::Running {
+                    workflow: "CI".into(),
+                    url: None,
+                    running: true,
+                },
+                since,
+                since + 5_000,
+            ),
+            Ci::Going { running: true }
+        ));
+        assert!(matches!(
+            evaluate_commit(
+                sha,
+                Checks::Running {
+                    workflow: "Mobile CI".into(),
+                    url: None,
+                    running: false,
+                },
+                since,
+                since + 5_000,
+            ),
+            Ci::Going { running: false }
+        ));
+
+        let final_failure =
+            "Labeler: startup_failure https://github.com/nodelike/sikemux/actions/runs/48748900927";
+        assert!(matches!(
+            evaluate_commit(
+                sha,
+                Checks::Failed(final_failure.into()),
+                since,
+                since + 60_000,
+            ),
+            Ci::Ended(ref said, CiEnded::Failed)
+                if said.contains("CI on 1d19d1440 failed:")
+                    && said.contains(final_failure)
         ));
     }
 }

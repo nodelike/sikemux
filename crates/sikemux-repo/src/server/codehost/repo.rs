@@ -404,10 +404,12 @@ pub const CI_START_WAIT_MS: u64 = 3 * 60 * 1000;
 pub enum Checks {
     /// Nothing has run on the commit yet.
     None,
-    /// `workflow`'s run, at `url`, is among those still going.
+    /// `workflow`'s run, at `url`, is among those still going; `running` is true once
+    /// at least one in-flight run is `in_progress`.
     Running {
         workflow: String,
         url: Option<String>,
+        running: bool,
     },
     Passed,
     /// What failed, a line each.
@@ -418,9 +420,8 @@ pub enum Checks {
 }
 
 /// How the CI runs on `sha` went, the one way a code host's checks on a commit
-/// are read: only the `workflows` named count when any are, and until each of
-/// those has run, nothing has. A failed job fails them at once, while other
-/// runs or jobs are still queued or going.
+/// are read: only the `workflows` named count when any are, and while any run
+/// on the commit is still in flight, they stay running.
 pub async fn commit_checks(
     repo: &Repo,
     branch: Option<&str>,
@@ -447,19 +448,14 @@ async fn commit_checks_inner(
     fresh: bool,
 ) -> Result<Checks, String> {
     let runs = runs_on(repo, branch, sha, workflows, fresh).await?;
+    if runs.iter().any(going) {
+        return Ok(verdict(&runs, &[], workflows));
+    }
     let mut ends = Vec::with_capacity(runs.len());
     for run in &runs {
-        ends.push(if going(run) {
-            if run["status"].as_str() == Some("in_progress") {
-                failed_so_far(repo, run, fresh).await
-            } else {
-                None
-            }
-        } else {
-            match conclusion(run) {
-                Some(Conclusion::Failed) => Some(failed_or_stopped(repo, run, fresh).await),
-                other => other,
-            }
+        ends.push(match conclusion(run) {
+            Some(Conclusion::Failed) => Some(failed_or_stopped(repo, run, fresh).await),
+            other => other,
         });
     }
     Ok(verdict(&runs, &ends, workflows))
@@ -467,11 +463,33 @@ async fn commit_checks_inner(
 
 fn going(run: &Value) -> bool {
     run["status"].as_str() != Some("completed")
+        || run["conclusion"].as_str().is_none_or(str::is_empty)
 }
 
-/// How the runs on a commit stand, given how each ended, or for one still going,
-/// whether a job of it has already failed.
+fn active(run: &Value) -> bool {
+    run["status"].as_str() == Some("in_progress")
+}
+
+/// How the runs on a commit stand once every in-flight run on it has completed.
 fn verdict(runs: &[Value], ends: &[Option<Conclusion>], workflows: &[String]) -> Checks {
+    if let Some(in_flight) = runs
+        .iter()
+        .find(|run| active(run))
+        .or_else(|| runs.iter().find(|run| going(run)))
+    {
+        return Checks::Running {
+            workflow: text(in_flight, "name").unwrap_or_default(),
+            url: text(in_flight, "url"),
+            running: active(in_flight),
+        };
+    }
+    let all_ran = workflows.iter().all(|workflow| {
+        runs.iter()
+            .any(|run| text(run, "name").as_ref() == Some(workflow))
+    });
+    if runs.is_empty() || !all_ran {
+        return Checks::None;
+    }
     let ended = |wanted: Conclusion| -> Vec<String> {
         runs.iter()
             .zip(ends)
@@ -492,19 +510,6 @@ fn verdict(runs: &[Value], ends: &[Option<Conclusion>], workflows: &[String]) ->
     let failed = ended(Conclusion::Failed);
     if !failed.is_empty() {
         return Checks::Failed(failed.join("\n"));
-    }
-    if let Some(going) = runs.iter().find(|run| going(run)) {
-        return Checks::Running {
-            workflow: text(going, "name").unwrap_or_default(),
-            url: text(going, "url"),
-        };
-    }
-    let all_ran = workflows.iter().all(|workflow| {
-        runs.iter()
-            .any(|run| text(run, "name").as_ref() == Some(workflow))
-    });
-    if runs.is_empty() || !all_ran {
-        return Checks::None;
     }
     let stopped = ended(Conclusion::Stopped);
     if stopped.is_empty() {
@@ -571,6 +576,9 @@ fn conclusion(run_or_job: &Value) -> Option<Conclusion> {
 /// A run GitHub calls failed whose jobs were only cancelled, as when a newer
 /// push supersedes it, says nothing of the change.
 async fn failed_or_stopped(repo: &Repo, run: &Value, fresh: bool) -> Conclusion {
+    if run["conclusion"].as_str() == Some("startup_failure") {
+        return Conclusion::Failed;
+    }
     let read = if fresh {
         self::run_fresh(repo, &run["id"]).await
     } else {
@@ -580,25 +588,6 @@ async fn failed_or_stopped(repo: &Repo, run: &Value, fresh: bool) -> Conclusion 
         Ok(detail) => jobs_conclusion(&detail),
         Err(_) => Conclusion::Failed,
     }
-}
-
-/// `Failed` once a job of the running `run` has failed, so its commit's CI
-/// fails without waiting on the rest.
-async fn failed_so_far(repo: &Repo, run: &Value, fresh: bool) -> Option<Conclusion> {
-    let detail = if fresh {
-        self::run_fresh(repo, &run["id"]).await.ok()?
-    } else {
-        self::run(repo, &run["id"]).await.ok()?
-    };
-    let jobs = detail.get("jobs")?.as_array()?;
-    (jobs.iter())
-        .any(|job| {
-            job.get("status")
-                .and_then(Value::as_str)
-                .is_none_or(|status| status == "completed")
-                && conclusion(job) == Some(Conclusion::Failed)
-        })
-        .then_some(Conclusion::Failed)
 }
 
 /// How a run that ended as failed went, by its jobs in `detail`.
@@ -802,20 +791,152 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_run_fails_the_commit_while_another_is_pending() {
-        let failed = json!({ "name": "CI", "status": "completed", "conclusion": "failure" });
-        let pending = json!({ "name": "Mobile CI", "status": "pending", "conclusion": null });
-        let checks = verdict(&[failed, pending], &[Some(Conclusion::Failed), None], &[]);
-        assert!(matches!(checks, Checks::Failed(lines) if lines.starts_with("CI: failure")));
+    fn commit_waits_for_in_flight_siblings_after_startup_failure() {
+        let labeler_url = "https://github.com/nodelike/sikemux/actions/runs/48748900927";
+        let labeler = json!({
+            "name": "Labeler",
+            "status": "completed",
+            "conclusion": "startup_failure",
+            "url": labeler_url,
+        });
+        let ci_running = json!({
+            "name": "CI",
+            "status": "in_progress",
+            "conclusion": null,
+            "url": "https://github.com/nodelike/sikemux/actions/runs/48748900928",
+        });
+        let mobile_queued = json!({
+            "name": "Mobile CI",
+            "status": "queued",
+            "conclusion": null,
+        });
+        let credits_pending = json!({
+            "name": "Credits",
+            "status": "pending",
+            "conclusion": null,
+        });
 
-        let passed = json!({ "name": "CI", "status": "completed", "conclusion": "success" });
-        let pending = json!({ "name": "Mobile CI", "status": "queued", "conclusion": null });
-        let runs = [passed.clone(), pending];
-        let checks = verdict(&runs, &[Some(Conclusion::Passed), None], &[]);
-        assert!(matches!(checks, Checks::Running { workflow, .. } if workflow == "Mobile CI"));
+        let checks = verdict(
+            &[
+                labeler.clone(),
+                ci_running,
+                mobile_queued.clone(),
+                credits_pending,
+            ],
+            &[Some(Conclusion::Failed), None, None, None],
+            &[],
+        );
+        assert!(matches!(
+            checks,
+            Checks::Running {
+                ref workflow,
+                running: true,
+                ..
+            } if workflow == "CI"
+        ));
+
+        for status in [
+            "queued",
+            "pending",
+            "waiting",
+            "requested",
+            "action_required",
+        ] {
+            let sibling = json!({ "name": "Mobile CI", "status": status, "conclusion": null });
+            let checks = verdict(
+                &[labeler.clone(), sibling],
+                &[Some(Conclusion::Failed), None],
+                &[],
+            );
+            assert!(
+                matches!(
+                    checks,
+                    Checks::Running {
+                        ref workflow,
+                        running: false,
+                        ..
+                    } if workflow == "Mobile CI"
+                ),
+                "expected Running(running: false) for sibling status `{status}`"
+            );
+        }
+
+        let completed_without_conclusion = json!({
+            "name": "CI",
+            "status": "completed",
+            "conclusion": null,
+        });
+        let checks = verdict(
+            &[labeler.clone(), completed_without_conclusion],
+            &[Some(Conclusion::Failed), None],
+            &[],
+        );
+        assert!(matches!(
+            checks,
+            Checks::Running {
+                ref workflow,
+                running: false,
+                ..
+            } if workflow == "CI"
+        ));
+
+        let ci_passed = json!({ "name": "CI", "status": "completed", "conclusion": "success" });
+        let mobile_passed =
+            json!({ "name": "Mobile CI", "status": "completed", "conclusion": "success" });
+        let credits_passed =
+            json!({ "name": "Credits", "status": "completed", "conclusion": "success" });
+        let checks = verdict(
+            &[
+                labeler.clone(),
+                ci_passed.clone(),
+                mobile_passed.clone(),
+                credits_passed,
+            ],
+            &[
+                Some(Conclusion::Failed),
+                Some(Conclusion::Passed),
+                Some(Conclusion::Passed),
+                Some(Conclusion::Passed),
+            ],
+            &[],
+        );
+        assert!(matches!(
+            checks,
+            Checks::Failed(ref lines) if lines == &format!("Labeler: startup_failure {labeler_url}")
+        ));
+
+        let ci_failed = json!({ "name": "CI", "status": "completed", "conclusion": "failure" });
+        let checks = verdict(
+            &[labeler, ci_failed, mobile_passed],
+            &[
+                Some(Conclusion::Failed),
+                Some(Conclusion::Failed),
+                Some(Conclusion::Passed),
+            ],
+            &[],
+        );
+        assert!(matches!(
+            checks,
+            Checks::Failed(ref lines)
+                if lines.contains("Labeler: startup_failure") && lines.contains("CI: failure")
+        ));
+
+        let checks = verdict(
+            &[ci_passed.clone(), mobile_queued],
+            &[Some(Conclusion::Passed), None],
+            &[],
+        );
+        assert!(matches!(
+            checks,
+            Checks::Running {
+                ref workflow,
+                running: false,
+                ..
+            } if workflow == "Mobile CI"
+        ));
 
         let ends = [Some(Conclusion::Passed), Some(Conclusion::Passed)];
-        let checks = verdict(&[passed.clone(), passed], &ends, &[]);
+        let checks = verdict(&[ci_passed.clone(), ci_passed], &ends, &[]);
         assert!(matches!(checks, Checks::Passed));
     }
 
