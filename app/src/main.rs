@@ -11,6 +11,8 @@ fn main() {
     hand_cli_to_core();
     #[cfg(target_os = "linux")]
     forget_stale_appimage_runtime();
+    #[cfg(unix)]
+    sikemux_process::files::forget_stale_tmpdir();
     #[cfg(windows)]
     start_core_at_sign_in();
     let began = std::time::SystemTime::now();

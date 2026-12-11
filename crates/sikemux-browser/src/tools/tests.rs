@@ -803,3 +803,79 @@ async fn untargeted_drive_navigate_and_handoff_do_not_pre_mark_active_artifact_o
         .collect();
     assert!(acting_after_sibling.is_empty(), "{acting_after_sibling:?}");
 }
+
+#[test]
+fn allowed_page_roots_accepts_unix_tmp_and_agent_temp_without_weakening_containment() {
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let own_temp = data
+        .path()
+        .join(sikemux_process::files::AGENT_TEMP_DIR)
+        .join("agent-okkotsu");
+    let other_temp = data
+        .path()
+        .join(sikemux_process::files::AGENT_TEMP_DIR)
+        .join("agent-other");
+    std::fs::create_dir_all(&own_temp).unwrap();
+    std::fs::create_dir_all(&other_temp).unwrap();
+
+    let own_page = own_temp.join("mockup.html");
+    std::fs::write(&own_page, "<!doctype html><h1>Own temp</h1>").unwrap();
+    let other_page = other_temp.join("secret.html");
+    std::fs::write(&other_page, "<!doctype html><h1>Other temp</h1>").unwrap();
+
+    let own_temp_real = sikemux_process::files::real_path(&own_temp).unwrap();
+    let roots = allowed_page_roots_with(
+        project.path().to_str().unwrap(),
+        &own_page,
+        std::slice::from_ref(&own_temp_real),
+    );
+    let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+    assert!(
+        sikemux_base::pages::build(&own_page, None, Some(&root_refs)).is_ok(),
+        "calling agent temp file should build: roots={roots:?}"
+    );
+
+    let roots = allowed_page_roots_with(
+        project.path().to_str().unwrap(),
+        &other_page,
+        std::slice::from_ref(&own_temp_real),
+    );
+    let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+    let err = sikemux_base::pages::build(&other_page, None, Some(&root_refs)).unwrap_err();
+    assert!(err.contains("outside the allowed folder"), "{err}");
+
+    #[cfg(unix)]
+    {
+        let missing_tmpdir = data.path().join("deleted-tmpdir");
+        let temp_roots = sikemux_process::files::temp_roots_with(
+            &missing_tmpdir,
+            Some(data.path()),
+            Some("agent-okkotsu"),
+        );
+        let unix_tmp_dir = tempfile::Builder::new()
+            .prefix("sikemux-page-ops-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let tmp_page = unix_tmp_dir.path().join("mockup.html");
+        std::fs::write(&tmp_page, "<!doctype html><h1>Unix tmp</h1>").unwrap();
+        let roots =
+            allowed_page_roots_with(project.path().to_str().unwrap(), &tmp_page, &temp_roots);
+        let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+        assert!(
+            sikemux_base::pages::build(&tmp_page, None, Some(&root_refs)).is_ok(),
+            "/tmp file should build even when TMPDIR is deleted or elsewhere: roots={roots:?}"
+        );
+
+        let symlink_escape = unix_tmp_dir.path().join("escape-link.html");
+        std::os::unix::fs::symlink("/etc/hosts", &symlink_escape).unwrap();
+        let roots = allowed_page_roots_with(
+            project.path().to_str().unwrap(),
+            &symlink_escape,
+            &temp_roots,
+        );
+        let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+        let err = sikemux_base::pages::build(&symlink_escape, None, Some(&root_refs)).unwrap_err();
+        assert!(err.contains("outside the allowed folder"), "{err}");
+    }
+}

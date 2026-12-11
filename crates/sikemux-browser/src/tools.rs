@@ -456,7 +456,7 @@ async fn run(
                 (None, None) => return Err("url or go is required".into()),
                 (Some(url), None) => url,
             };
-            let roots = allowed_local_roots(project, true);
+            let roots = allowed_local_roots(project, Some(agent_id), true);
             let url = manager
                 .page_url_within(&url, &roots)
                 .map_err(|error| error.to_string())?;
@@ -816,7 +816,7 @@ async fn run(
                     if !path.is_file() {
                         return Err(format!("{} is not a file", path.display()));
                     }
-                    let checked = uploadable(manager, path, &params["uploadFrom"])?;
+                    let checked = uploadable(manager, agent_id, path, &params["uploadFrom"])?;
                     if let Some(name) = checked.file_name() {
                         names.push(name.to_string_lossy().into_owned());
                     }
@@ -1706,7 +1706,7 @@ async fn run(
             if !source.is_absolute() {
                 return Err(format!("{} is not an absolute path", source.display()));
             }
-            let roots = allowed_page_roots(project, &source);
+            let roots = allowed_page_roots(project, Some(agent_id), &source);
             let width = params
                 .get("width")
                 .and_then(Value::as_u64)
@@ -1824,7 +1824,7 @@ async fn run(
                     let area =
                         call_when_shown(view, "areaOf", &[json!({ "selector": selector })]).await?;
                     let image = screenshot(view, None, Some(area_rect(&area))).await?;
-                    let saved = std::env::temp_dir().join(format!(
+                    let saved = sikemux_process::files::usable_temp_dir().join(format!(
                         "sikemux-element-{}.jpg",
                         uuid::Uuid::new_v4().simple()
                     ));

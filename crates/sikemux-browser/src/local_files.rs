@@ -311,7 +311,7 @@ fn is_broad(folder: &Path) -> bool {
     else {
         return true;
     };
-    let temporary = sikemux_process::files::real_path(std::env::temp_dir()).ok();
+    let temporary = sikemux_process::files::temp_roots_for(None);
     folder.parent().is_none()
         || home.starts_with(folder)
         || CATCH_ALL_FOLDERS
@@ -320,7 +320,7 @@ fn is_broad(folder: &Path) -> bool {
         || TEMPORARY_FOLDERS
             .iter()
             .any(|path| Path::new(path) == folder)
-        || temporary.is_some_and(|temporary| temporary == folder)
+        || temporary.iter().any(|temp| temp == folder)
 }
 
 const CATCH_ALL_FOLDERS: &[&str] = &[
@@ -333,7 +333,7 @@ const CATCH_ALL_FOLDERS: &[&str] = &[
     "Pictures",
     "Public",
 ];
-const TEMPORARY_FOLDERS: &[&str] = &["/private/tmp", "/private/var/folders"];
+const TEMPORARY_FOLDERS: &[&str] = &["/tmp", "/private/tmp", "/private/var/folders"];
 
 #[derive(Clone)]
 struct Folder {

@@ -177,6 +177,108 @@ pub fn confine_to_project(project: &str, path: &str) -> std::io::Result<Option<P
     Ok(target.starts_with(&root).then_some(target))
 }
 
+/// The folder under Sikemux's data directory where per-agent temporary files live.
+pub const AGENT_TEMP_DIR: &str = "temp";
+
+/// The temporary roots Sikemux tools allow: `std::env::temp_dir()` when present, `/tmp` on Unix,
+/// and the calling agent's own `<data_dir>/temp/<agent_id>` folder when `agent_id` is given.
+pub fn temp_roots_for(agent_id: Option<&str>) -> Vec<PathBuf> {
+    let env_temp = std::env::temp_dir();
+    let data_dir = crate::paths::data_dir();
+    temp_roots_with(&env_temp, data_dir.as_deref(), agent_id)
+}
+
+pub fn temp_roots_with(
+    env_temp: &Path,
+    data_dir: Option<&Path>,
+    agent_id: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_dir = |candidate: &Path| {
+        if let Ok(real) = real_path(candidate) {
+            if real.is_dir() && !roots.contains(&real) {
+                roots.push(real);
+            }
+        }
+    };
+    push_dir(env_temp);
+    #[cfg(unix)]
+    push_dir(Path::new("/tmp"));
+    if let (Some(data), Some(agent_id)) = (data_dir, agent_id) {
+        if is_single_normal_component(agent_id) {
+            if let Ok(parent) = real_path(data.join(AGENT_TEMP_DIR)) {
+                if let Ok(agent_dir) = real_path(parent.join(agent_id)) {
+                    if agent_dir.is_dir()
+                        && agent_dir.starts_with(&parent)
+                        && agent_dir != parent
+                        && !roots.contains(&agent_dir)
+                    {
+                        roots.push(agent_dir);
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// A writable temp directory, falling back to `/tmp` on Unix when `TMPDIR` points somewhere gone.
+pub fn usable_temp_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    if temp.is_dir() {
+        return temp;
+    }
+    #[cfg(unix)]
+    {
+        let fallback = PathBuf::from("/tmp");
+        if fallback.is_dir() {
+            return fallback;
+        }
+    }
+    temp
+}
+
+/// Whether an inherited `TMPDIR` came from a Sikemux per-agent temp folder or points somewhere gone.
+pub fn should_clear_inherited_tmpdir(tmpdir: &Path, data_dir: Option<&Path>) -> bool {
+    if tmpdir.as_os_str().is_empty() || !tmpdir.is_dir() {
+        return true;
+    }
+    let Some(data) = data_dir else {
+        return false;
+    };
+    let agent_temp = data.join(AGENT_TEMP_DIR);
+    if tmpdir.starts_with(&agent_temp) {
+        return true;
+    }
+    if let (Ok(real_tmpdir), Ok(real_agent_temp)) = (real_path(tmpdir), real_path(&agent_temp)) {
+        return real_tmpdir.starts_with(&real_agent_temp);
+    }
+    false
+}
+
+/// Clears `CLAUDE_CODE_TMPDIR` and any `TMPDIR` inherited from a Sikemux agent or a deleted folder,
+/// while leaving a valid system `TMPDIR` (such as macOS's `/var/folders/...`) intact.
+#[cfg(unix)]
+pub fn forget_stale_tmpdir() {
+    let data_dir = crate::paths::data_dir();
+    if let Some(claude_tmp) = std::env::var_os("CLAUDE_CODE_TMPDIR") {
+        if should_clear_inherited_tmpdir(Path::new(&claude_tmp), data_dir.as_deref()) {
+            std::env::remove_var("CLAUDE_CODE_TMPDIR");
+        }
+    }
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        if should_clear_inherited_tmpdir(Path::new(&tmpdir), data_dir.as_deref()) {
+            std::env::remove_var("TMPDIR");
+        }
+    }
+}
+
+fn is_single_normal_component(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
 /// An output file path the agent gave, which may not exist yet and must resolve inside its project
 /// or the system temp folder.
 pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String> {
@@ -200,15 +302,9 @@ pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String>
     }
     let (candidate, allowed_roots) = if expanded.is_absolute() {
         let mut roots = vec![project_root];
-        if let Ok(temp_root) = real_path(std::env::temp_dir()) {
+        for temp_root in temp_roots_for(None) {
             if !roots.contains(&temp_root) {
                 roots.push(temp_root);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if let Ok(tmp_root) = real_path("/tmp") {
-            if !roots.contains(&tmp_root) {
-                roots.push(tmp_root);
             }
         }
         (expanded, roots)
@@ -282,4 +378,75 @@ fn staging_path(parent: &Path, path: &Path) -> PathBuf {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_roots_keep_unix_tmp_when_env_tmpdir_is_elsewhere_or_deleted() {
+        let separate = tempfile::tempdir().unwrap();
+        let separate_real = real_path(separate.path()).unwrap();
+        let roots = temp_roots_with(separate.path(), None, None);
+        assert!(roots.contains(&separate_real), "{roots:?}");
+        #[cfg(unix)]
+        {
+            let tmp_real = real_path("/tmp").unwrap();
+            assert!(roots.contains(&tmp_real), "{roots:?}");
+        }
+
+        let deleted = separate.path().join("gone-agent-tmpdir");
+        let roots = temp_roots_with(&deleted, None, None);
+        #[cfg(unix)]
+        {
+            let tmp_real = real_path("/tmp").unwrap();
+            assert!(roots.contains(&tmp_real), "{roots:?}");
+        }
+        assert!(!roots.iter().any(|root| root == &deleted), "{roots:?}");
+    }
+
+    #[test]
+    fn temp_roots_include_only_calling_agent_temp_dir_and_reject_traversal() {
+        let data = tempfile::tempdir().unwrap();
+        let own = data.path().join(AGENT_TEMP_DIR).join("agent-a");
+        let other = data.path().join(AGENT_TEMP_DIR).join("agent-b");
+        fs::create_dir_all(&own).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let own_real = real_path(&own).unwrap();
+        let other_real = real_path(&other).unwrap();
+
+        let roots = temp_roots_with(
+            &data.path().join("missing"),
+            Some(data.path()),
+            Some("agent-a"),
+        );
+        assert!(roots.contains(&own_real), "{roots:?}");
+        assert!(!roots.contains(&other_real), "{roots:?}");
+
+        for bad in ["", ".", "..", "../agent-b", "agent-a/nested"] {
+            let roots = temp_roots_with(&data.path().join("missing"), Some(data.path()), Some(bad));
+            assert!(!roots.contains(&own_real), "bad={bad} roots={roots:?}");
+            assert!(!roots.contains(&other_real), "bad={bad} roots={roots:?}");
+        }
+    }
+
+    #[test]
+    fn inherited_tmpdir_check_scrubs_agent_and_deleted_dirs_but_preserves_system_tmpdir() {
+        let data = tempfile::tempdir().unwrap();
+        let agent_tmp = data.path().join(AGENT_TEMP_DIR).join("agent-old");
+        fs::create_dir_all(&agent_tmp).unwrap();
+        let system_tmp = tempfile::tempdir().unwrap();
+        let deleted_tmp = system_tmp.path().join("removed");
+
+        assert!(should_clear_inherited_tmpdir(&agent_tmp, Some(data.path())));
+        assert!(should_clear_inherited_tmpdir(
+            &deleted_tmp,
+            Some(data.path())
+        ));
+        assert!(!should_clear_inherited_tmpdir(
+            system_tmp.path(),
+            Some(data.path())
+        ));
+    }
 }

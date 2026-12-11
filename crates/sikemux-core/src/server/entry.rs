@@ -287,6 +287,7 @@ fn forget_starting_terminal() {
     for name in OPTIONAL_PTY_ENV.iter().chain(&vars::LAUNCHING_SESSION) {
         std::env::remove_var(name);
     }
+    sikemux_process::files::forget_stale_tmpdir();
     crate::agent_shell::leave();
     if crate::git_guard::shim::is_browser_shim_env(std::env::var("BROWSER").ok().as_deref()) {
         std::env::remove_var("BROWSER");

@@ -263,7 +263,11 @@ pub(super) fn brings_the_desk_out(method: &str, has_a_tab: bool) -> bool {
     }
 }
 
-pub(super) fn allowed_local_roots(project: &str, include_temp: bool) -> Vec<PathBuf> {
+pub(super) fn allowed_local_roots(
+    project: &str,
+    agent_id: Option<&str>,
+    include_temp: bool,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if !project.is_empty() {
         let project_path = PathBuf::from(project);
@@ -287,7 +291,7 @@ pub(super) fn allowed_local_roots(project: &str, include_temp: bool) -> Vec<Path
         }
     }
     if include_temp {
-        if let Ok(temp) = sikemux_process::files::real_path(std::env::temp_dir()) {
+        for temp in sikemux_process::files::temp_roots_for(agent_id) {
             if !roots.contains(&temp) {
                 roots.push(temp);
             }
@@ -296,13 +300,23 @@ pub(super) fn allowed_local_roots(project: &str, include_temp: bool) -> Vec<Path
     roots
 }
 
-pub(super) fn allowed_page_roots(project: &str, source: &std::path::Path) -> Vec<PathBuf> {
-    let mut roots = allowed_local_roots(project, false);
-    if let (Ok(temp), Ok(real_source)) = (
-        sikemux_process::files::real_path(std::env::temp_dir()),
-        sikemux_process::files::real_path(source),
-    ) {
-        if real_source.starts_with(&temp) {
+pub(super) fn allowed_page_roots(
+    project: &str,
+    agent_id: Option<&str>,
+    source: &std::path::Path,
+) -> Vec<PathBuf> {
+    let temp_roots = sikemux_process::files::temp_roots_for(agent_id);
+    allowed_page_roots_with(project, source, &temp_roots)
+}
+
+pub(super) fn allowed_page_roots_with(
+    project: &str,
+    source: &std::path::Path,
+    temp_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = allowed_local_roots(project, None, false);
+    if let Ok(real_source) = sikemux_process::files::real_path(source) {
+        if temp_roots.iter().any(|temp| real_source.starts_with(temp)) {
             if let Some(parent) = real_source.parent() {
                 let parent = parent.to_path_buf();
                 if !roots.contains(&parent) {
@@ -473,6 +487,7 @@ pub(super) fn script_failure(error: &str, limit: Duration) -> String {
 /// any file.
 pub(super) fn uploadable(
     manager: &BrowserManager,
+    agent_id: &str,
     path: PathBuf,
     from: &Value,
 ) -> Result<PathBuf, String> {
@@ -483,15 +498,13 @@ pub(super) fn uploadable(
         .map_err(|error| format!("{} could not be read: {error}", path.display()))?;
     let home = sikemux_process::paths::home()
         .and_then(|home| sikemux_process::files::real_path(home).ok());
-    let made_by_tools = [
-        Some(std::env::temp_dir()),
-        cfg!(unix).then(|| PathBuf::from("/tmp")),
-        manager.held_downloads_dir(),
-        crate::recording::folder(manager),
-    ];
+    let made_by_tools = sikemux_process::files::temp_roots_for(Some(agent_id))
+        .into_iter()
+        .chain(manager.held_downloads_dir())
+        .chain(crate::recording::folder(manager));
     let allowed = (project.iter().filter_map(Value::as_str))
         .map(PathBuf::from)
-        .chain(made_by_tools.into_iter().flatten())
+        .chain(made_by_tools)
         .filter_map(|folder| sikemux_process::files::real_path(folder).ok())
         .filter(|folder| !(home.as_ref()).is_some_and(|home| home.starts_with(folder)))
         .any(|folder| real.starts_with(folder));
