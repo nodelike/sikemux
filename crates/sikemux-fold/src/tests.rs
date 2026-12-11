@@ -3034,6 +3034,98 @@ mod transcript {
             "turn-ending error must drop lone dash: {ended_texts:?}"
         );
     }
+
+    /// @Chief on Antigravity emitted "\n\n-" both right after real prose before
+    /// turn_completed and between a tool_call and its tool_call_update.
+    #[test]
+    fn antigravity_trailing_and_inter_tool_lone_dashes_do_not_leak_into_text() {
+        let said = |text: &str| json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } });
+        let texts_of = |rows: &[ChatMessage]| -> Vec<String> {
+            rows.iter()
+                .filter(|row| row.role == ChatRole::Assistant)
+                .flat_map(|row| &row.parts)
+                .filter_map(|part| match part {
+                    ChatPart::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Real prose followed by a "\n\n-" filler chunk before turn_completed.
+        let mut prose = Chat::running();
+        prose
+            .update(said("All checks passed on `main`."))
+            .update(said("\n\n-"));
+        prose.flush();
+        prose.turn_completed(Some("end_turn"));
+        let changes = prose.flush();
+        assert!(
+            changes.iter().any(|change| matches!(
+                change,
+                ChatChange::Part { part: ChatPart::Text { text, .. }, .. }
+                if text == "All checks passed on `main`."
+            )),
+            "trimming trailing lone dash must resend the cleaned text part: {changes:?}"
+        );
+        assert_eq!(texts_of(&prose.rows()), ["All checks passed on `main`."]);
+
+        // 2. "\n\n-" between tool_call and tool_call_update must not survive or prefix later text.
+        let mut mid_tool = Chat::running();
+        mid_tool
+            .update(json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "promote.sh", "kind": "execute", "status": "in_progress" }))
+            .update(said("\n\n-"))
+            .update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "title": "promote.sh", "status": "completed" }));
+        mid_tool.flush();
+        assert!(
+            texts_of(&mid_tool.rows()).is_empty(),
+            "tool_call_update must drop the stray dash emitted while the tool ran"
+        );
+        mid_tool
+            .update(said("Promoted cleanly."))
+            .turn_completed(Some("end_turn"));
+        assert_eq!(texts_of(&mid_tool.rows()), ["Promoted cleanly."]);
+
+        // 3. "-" emitted before update_steps must drop rather than prefix later text.
+        let mut steps = Chat::running();
+        steps
+            .update(said("-"))
+            .update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "s1",
+                "title": "update_steps",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Verify", "status": "in_progress" }] }
+            }))
+            .update(said("Step updated."))
+            .turn_completed(Some("end_turn"));
+        assert_eq!(texts_of(&steps.rows()), ["Step updated."]);
+
+        // 4. Real markdown (lists, horizontal rules, code fences) and user "-" stay intact.
+        let mut preserved = Chat::new();
+        preserved
+            .prompt(json!({ "text": "-", "paths": [] }))
+            .turn_started()
+            .update(said("- item one\n- item two\n\n---"))
+            .turn_completed(Some("end_turn"));
+        let rows = preserved.rows();
+        let user_texts: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.role == ChatRole::User)
+            .flat_map(|row| &row.parts)
+            .filter_map(|part| match part {
+                ChatPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, ["-"]);
+        assert_eq!(texts_of(&rows), ["- item one\n- item two\n\n---"]);
+
+        let mut fenced = Chat::running();
+        fenced
+            .update(said("```text\n-\n```"))
+            .turn_completed(Some("end_turn"));
+        assert_eq!(texts_of(&fenced.rows()), ["```text\n-\n```"]);
+    }
 }
 
 mod tool_labels {

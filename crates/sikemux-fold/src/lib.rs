@@ -225,6 +225,13 @@ struct Row {
     fields: BTreeSet<&'static str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrailingTextCleanup {
+    None,
+    Trimmed,
+    Dropped,
+}
+
 impl Row {
     fn new(id: String, role: ChatRole, index: u64) -> Self {
         Self {
@@ -310,22 +317,29 @@ impl Row {
         self.set("parts");
     }
 
-    fn drop_said_nothing(&mut self) -> bool {
+    fn drop_said_nothing(&mut self) -> TrailingTextCleanup {
         let Some(at) = trailing_open_part(&self.msg.parts) else {
-            return false;
+            return TrailingTextCleanup::None;
         };
         let Some(ChatPart::Text { text, .. }) = self.msg.parts.get(at) else {
-            return false;
+            return TrailingTextCleanup::None;
         };
-        if !says_nothing(text) {
-            return false;
+        if says_nothing(text) {
+            self.msg.parts.remove(at);
+            self.sides.remove(at);
+            self.parts.clear();
+            self.left += 1;
+            self.fresh = true;
+            return TrailingTextCleanup::Dropped;
         }
-        self.msg.parts.remove(at);
-        self.sides.remove(at);
-        self.parts.clear();
-        self.left += 1;
-        self.fresh = true;
-        true
+        let Some(trimmed_len) = strip_trailing_lone_dash(text).map(str::len) else {
+            return TrailingTextCleanup::None;
+        };
+        if let Some(ChatPart::Text { text, .. }) = self.msg.parts.get_mut(at) {
+            text.truncate(trimmed_len);
+        }
+        self.touch_part(at);
+        TrailingTextCleanup::Trimmed
     }
 }
 
@@ -1885,6 +1899,7 @@ impl Fold {
                     return false;
                 };
                 if update::is_steps_tool(update) {
+                    self.close_open_assistant(within, false);
                     if let Some(id) = text_of(raw.get("toolCallId")) {
                         self.plan_tools.insert((within.clone(), id.to_owned()));
                     }
@@ -1911,6 +1926,7 @@ impl Fold {
                 if update::is_steps_tool(update)
                     || self.plan_tools.contains(&(within.clone(), id.to_owned()))
                 {
+                    self.close_open_assistant(within, false);
                     if within.is_none() {
                         if let Some(plan) = update::steps_plan(update) {
                             self.set_plan(plan_entries(&plan));
@@ -2137,6 +2153,7 @@ impl Fold {
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect();
                     self.restate_tool(&within, &row, part, &patch);
+                    self.close_open_assistant(&within, false);
                     return true;
                 }
             };
@@ -2155,6 +2172,7 @@ impl Fold {
             } else {
                 self.settle_tool(&within, &row, part, &raw, at);
             }
+            self.close_open_assistant(&within, false);
             return true;
         }
 
@@ -2165,6 +2183,7 @@ impl Fold {
         if text_of(update.get("title")).is_none_or(str::is_empty) {
             return false;
         }
+        self.close_open_assistant(within, false);
         let ended = !tools::running(text_of(update.get("status")));
         // Reloading a session replays its whole history at once, so a call
         // already finished the first time this side sees it never ran here.
@@ -3477,11 +3496,12 @@ impl Fold {
         else {
             return;
         };
-        if !last.drop_said_nothing() {
-            return;
-        }
-        if finish_silent && last.msg.ended_at.is_none() {
-            last.finished = true;
+        match last.drop_said_nothing() {
+            TrailingTextCleanup::None => return,
+            TrailingTextCleanup::Dropped if finish_silent && last.msg.ended_at.is_none() => {
+                last.finished = true;
+            }
+            TrailingTextCleanup::Dropped | TrailingTextCleanup::Trimmed => {}
         }
         transcript.touch(prev);
         self.note_main_change(within, prev);
@@ -3976,6 +3996,55 @@ fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
 
 pub(crate) fn says_nothing(text: &str) -> bool {
     text.lines().all(line_is_empty_list_marker)
+}
+
+fn strip_trailing_lone_dash(text: &str) -> Option<&str> {
+    if in_open_fence(text) {
+        return None;
+    }
+    let mut rest = text;
+    let mut stripped = false;
+    loop {
+        let trimmed = rest.trim_end_matches([' ', '\t', '\r', '\n']);
+        let (before, last_line) = trimmed.rsplit_once('\n').unwrap_or(("", trimmed));
+        if last_line.trim() == "-" {
+            stripped = true;
+            rest = before;
+        } else {
+            break;
+        }
+    }
+    stripped.then(|| rest.trim_end_matches([' ', '\t', '\r', '\n']))
+}
+
+fn in_open_fence(text: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 {
+            continue;
+        }
+        let Some(ch) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            continue;
+        };
+        let rest = trimmed.trim_start_matches(ch);
+        let count = trimmed.len() - rest.len();
+        if count < 3 {
+            continue;
+        }
+        match open {
+            Some((open_ch, open_len)) if open_ch == ch && count >= open_len => {
+                if rest.trim().is_empty() {
+                    open = None;
+                }
+            }
+            None if ch == '~' || !rest.contains('`') => {
+                open = Some((ch, count));
+            }
+            _ => {}
+        }
+    }
+    open.is_some()
 }
 
 fn line_is_empty_list_marker(line: &str) -> bool {
