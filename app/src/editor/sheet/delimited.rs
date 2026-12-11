@@ -38,8 +38,10 @@ pub(crate) fn delimiter(extension: &str, text: &str) -> u8 {
     }
 }
 
-pub(crate) fn parse(text: String, delimiter: u8) -> Grid {
+/// Reads `text` as a grid, keeping the rows of names `names` when given.
+pub(crate) fn parse(text: String, delimiter: u8, names: Option<Vec<usize>>) -> Grid {
     let mut built = Builder::default();
+    built.names = names;
     read(text.as_bytes(), delimiter, &mut built);
     built.text = text;
     let mut grid = built.finish();
@@ -52,6 +54,8 @@ pub(crate) struct Edit {
     pub range: Range<usize>,
     pub was: String,
     pub with: String,
+    /// How long the text the change was made against is.
+    pub len: usize,
 }
 
 /// The change to the grid's text that makes the cell read `value`, adding fields to a row
@@ -61,7 +65,10 @@ pub(crate) fn edit(grid: &Grid, row: Row, column: usize, value: &str) -> Option<
     if !matches!(row.kind, RowKind::Cells | RowKind::Names) {
         return None;
     }
-    let field = field(value, delimiter, column == 0);
+    if grid.text_of(row, column).unwrap_or_default() == value {
+        return None;
+    }
+    let field = field(value, delimiter, column == 0, row.count <= 1);
     let (range, with) = match grid.field(row, column) {
         Some(range) => (range, field),
         None if value.is_empty() => return None,
@@ -73,16 +80,24 @@ pub(crate) fn edit(grid: &Grid, row: Row, column: usize, value: &str) -> Option<
         }
     };
     let was = grid.raw(range.clone())?.to_owned();
-    (was != with).then_some(Edit { range, was, with })
+    let len = grid.text_len();
+    (was != with).then_some(Edit {
+        range,
+        was,
+        with,
+        len,
+    })
 }
 
 /// The value written as a field, quoted as RFC 4180 has it when it holds the delimiter, a
-/// quote or a line break, and when it would otherwise start a row read as a comment.
-fn field(value: &str, delimiter: u8, first: bool) -> String {
+/// quote or a line break. A row's first field is quoted too when it would make the row read
+/// as a comment, and a row's only field when it would leave the line blank.
+fn field(value: &str, delimiter: u8, first: bool, alone: bool) -> String {
     let needs_quotes = value
         .bytes()
         .any(|byte| byte == delimiter || matches!(byte, b'"' | b'\n' | b'\r'))
-        || (first && value.trim_start().starts_with('#'));
+        || (first && value.trim_start().starts_with('#'))
+        || (alone && value.trim().is_empty());
     if needs_quotes {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {

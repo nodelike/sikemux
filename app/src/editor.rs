@@ -1378,10 +1378,16 @@ fn reload(bench: &mut Workbench, key: FileKey, window: &mut Window, cx: &mut Con
 /// Saves the editor's text over the file, refused by the core when the file
 /// moved on since it was read. A save of an unchanged file reloads it.
 fn save(bench: &mut Workbench, key: &FileKey, window: &mut Window, cx: &mut Context<Workbench>) {
+    let table =
+        (bench.editors.read(cx).open.get(key)).and_then(|document| match &document.rendered {
+            Some(Rendered::Table { table, .. }) => Some(table.clone()),
+            _ => None,
+        });
+    let committed = table.is_some_and(|table| sheet::commit(&table, window, cx));
     let Some(document) = bench.editors.read(cx).open.get(key) else {
         return;
     };
-    if !document.dirty {
+    if !document.dirty && !committed {
         return reload(bench, key.clone(), window, cx);
     }
     let text = document.state.read(cx).value().to_string();
@@ -1784,21 +1790,22 @@ fn show_rendered(
                 return;
             }
             let table = sheet::table(window, cx);
-            let (written, writer) = (key.clone(), bench.clone());
+            let written = document.state.downgrade();
             let writes: sheet::Writes = Rc::new(move |edit, window, cx| {
-                let editors = writer.upgrade()?.read(cx).editors.clone();
-                let state = editors.read(cx).open.get(&written)?.state.clone();
-                state.update(cx, |state, cx| {
-                    if state.value().get(edit.range.clone()) != Some(edit.was.as_str()) {
+                written.upgrade()?.update(cx, |state, cx| {
+                    let text = state.text();
+                    let unchanged = text.len() == edit.len
+                        && (text.try_slice(edit.range.clone()))
+                            .is_ok_and(|was| was == *edit.was.as_str());
+                    if !unchanged {
                         return None;
                     }
                     state.set_selected_range(edit.range.clone(), cx);
                     state.replace(edit.with.clone(), window, cx);
-                    Some(state.value().to_string())
+                    Some(state.text().to_string())
                 })
             });
             sheet::set_writes(&table, writes, cx);
-            let opened = key.clone();
             let events = window.subscribe(&table, cx, move |table, event, window, cx| {
                 let gpui_kit::component::table::TableEvent::DoubleClickedCell(row, column) = event
                 else {
@@ -1812,17 +1819,22 @@ fn show_rendered(
                 let Some((line, column)) = sheet::place(table.read(cx), *row, *column) else {
                     return;
                 };
-                let at = OpenAt {
-                    path: opened.path.clone(),
-                    line,
-                    column,
-                };
                 let _ = bench.update(cx, |bench, cx| {
-                    bench.editors.update(cx, |editors, _| {
-                        if let Some(document) = editors.open.get_mut(&opened) {
-                            document.mode = preview::Mode::Source;
-                        }
+                    let opened = bench.editors.update(cx, |editors, _| {
+                        let (key, document) = (editors.open.iter_mut()).find(|(_, document)| {
+                            matches!(&document.rendered, Some(Rendered::Table { table: shown, .. }) if shown == &table)
+                        })?;
+                        document.mode = preview::Mode::Source;
+                        Some(key.clone())
                     });
+                    let Some(opened) = opened else {
+                        return;
+                    };
+                    let at = OpenAt {
+                        path: opened.path.clone(),
+                        line,
+                        column,
+                    };
                     place_cursor(bench, &opened, &at, window, cx)
                 });
             });

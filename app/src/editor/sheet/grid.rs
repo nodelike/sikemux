@@ -64,6 +64,9 @@ pub(crate) struct Grid {
 #[derive(Default)]
 pub(crate) struct Builder {
     pub text: String,
+    /// The rows that name the columns below them, kept from an earlier reading of the text
+    /// so that editing a cell doesn't change which rows are headers.
+    pub names: Option<Vec<usize>>,
     spans: Vec<Span>,
     rows: Vec<Row>,
     first_of_row: u32,
@@ -104,9 +107,18 @@ impl Builder {
             .map(|row| row.count as usize)
             .max()
             .unwrap_or(0);
-        let names: Vec<usize> = (0..grid.rows.len())
-            .filter(|&ix| grid.names_columns(ix))
-            .collect();
+        let names: Vec<usize> = match self.names {
+            Some(names) => (names.into_iter())
+                .filter(|&ix| {
+                    grid.rows
+                        .get(ix)
+                        .is_some_and(|row| row.kind == RowKind::Cells)
+                })
+                .collect(),
+            None => (0..grid.rows.len())
+                .filter(|&ix| grid.names_columns(ix))
+                .collect(),
+        };
         for &ix in &names {
             if let Some(row) = grid.rows.get_mut(ix) {
                 row.kind = RowKind::Names;
@@ -234,6 +246,17 @@ impl Grid {
 
     pub fn raw(&self, range: Range<usize>) -> Option<&str> {
         self.text.get(range)
+    }
+
+    pub fn text_len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub fn names(&self) -> Vec<usize> {
+        (self.rows.iter().enumerate())
+            .filter(|(_, row)| row.kind == RowKind::Names)
+            .map(|(ix, _)| ix)
+            .collect()
     }
 
     fn span(&self, row: Row, column: usize) -> Option<Span> {
