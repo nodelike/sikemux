@@ -230,7 +230,7 @@ fn tool_updated(core: &Core, chat: &Chat, update: &Value) {
     }
 }
 
-fn agents_gone(core: &Core, gone: &[&String]) {
+pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
     for agent_id in gone {
         core.chats().close(agent_id);
     }

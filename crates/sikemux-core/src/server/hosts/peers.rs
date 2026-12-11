@@ -61,6 +61,10 @@ impl Peers {
         peers.values().map(|(_, agent)| agent.clone()).collect()
     }
 
+    pub(crate) fn forget(&self, agent_id: &str) -> bool {
+        self.0.locked().remove(agent_id).is_some()
+    }
+
     pub(crate) fn forget_host(&self, host: &str) {
         self.0.locked().retain(|_, (on, _)| on != host);
     }

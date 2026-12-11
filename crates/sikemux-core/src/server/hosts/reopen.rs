@@ -202,6 +202,10 @@ pub(super) async fn reopen_here(
     };
     let project = core.workspaces().project_of(&resumed.cwd);
     remote::take_lead(core, host, &params.lead, &project);
+    let _ = core
+        .hosts()
+        .outbox
+        .take(host, |post| post.key.as_deref() == Some("team"));
     let lead = &params.lead;
     let session = saved.session_id.clone();
     let plan = ForHost {

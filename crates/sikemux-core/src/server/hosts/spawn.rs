@@ -670,6 +670,10 @@ pub(super) async fn start_here(
     let project = core.workspaces().project_of(&cwd);
     let lead = &params.lead;
     take_lead(core, host, lead, &project);
+    let _ = core
+        .hosts()
+        .outbox
+        .take(host, |post| post.key.as_deref() == Some("team"));
     core.hosts().team.add_tree(tree.clone());
     let plan = ForHost {
         agent_id: params.agent_id.clone(),

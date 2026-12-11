@@ -353,6 +353,13 @@ fn hear(core: &Core, agent_id: &str, status: AgentStatus, said: Option<Said>) {
 }
 
 pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> CoreResult<Value> {
+    let closed = params.kind == Happened::Gone.kind();
+    if closed
+        && core.hosts().peers.host(&params.agent_id).as_deref() == Some(host)
+        && core.hosts().peers.forget(&params.agent_id)
+    {
+        core.changed(What::Agents);
+    }
     let Some(foreign) = core
         .hosts()
         .team
@@ -366,7 +373,6 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
         ASLEEP | SHOWN => None,
         kind => Happened::of(kind),
     };
-    let closed = params.kind == Happened::Gone.kind();
     if params.said.is_none() && happened.is_some() {
         core.hosts().team.update(&foreign.agent_id, |foreign| {
             foreign.active_at = Some(epoch_ms());
@@ -396,6 +402,7 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
         }
         let leads = foreign.role == Role::Lead && leads_here(core, &foreign.agent_id, None);
         if closed && !leads {
+            core.hosts().peers.forget(&foreign.agent_id);
             core.hosts().team.close(&foreign.agent_id);
             pin(core);
         }
@@ -410,6 +417,15 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
 pub(crate) fn resync(core: &Arc<Core>, host: &str) {
     let foreign = core.hosts().team.on(host);
     if foreign.is_empty() {
+        post(
+            core,
+            host,
+            Sending::new(
+                asks::Team::METHOD,
+                params_of::<asks::Team>(&TeamParams { agents: Vec::new() }),
+            )
+            .keyed("team".to_owned()),
+        );
         return;
     }
     let (core, host) = (core.clone(), host.to_owned());
@@ -550,13 +566,17 @@ pub(super) struct TeamParams {
 /// What `host` says its agents of shared teams are doing. Those it no longer
 /// lists have stopped running there.
 pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResult<Value> {
+    let on_host = core.hosts().team.on(host);
+    if on_host.is_empty() {
+        return Ok(Value::Null);
+    }
     let present: HashMap<String, (AgentStatus, Option<Said>)> = params
         .agents
         .into_iter()
         .map(|standing| (standing.agent_id, (standing.status, standing.said)))
         .collect();
     let was_away = core.hosts().take_told_away(host);
-    for foreign in core.hosts().team.on(host) {
+    for foreign in on_host {
         match present.get(&foreign.agent_id) {
             None if foreign.pending.is_some() => {}
             Some((status, said)) => {
@@ -568,6 +588,7 @@ pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResu
                     Happened::Gone.kind(),
                     &foreign.agent_id,
                 );
+                core.hosts().peers.forget(&foreign.agent_id);
                 core.hosts().team.close(&foreign.agent_id);
                 if foreign.role == Role::Lead
                     && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
@@ -856,7 +877,32 @@ pub(crate) async fn close(
     agent_id: &str,
 ) -> Result<String, String> {
     let (name, _) = ask_about::<asks::Close>(core, caller, agent_id, "closed").await?;
+    close_local_foreign(core, &[agent_id.to_owned()]);
     Ok(name)
+}
+
+fn close_local_foreign(core: &Core, agent_ids: &[String]) {
+    let mut changed = false;
+    for agent_id in agent_ids {
+        changed |= core.hosts().peers.forget(agent_id);
+        let leads =
+            core.hosts().team.get(agent_id).is_some_and(|foreign| {
+                foreign.role == Role::Lead && leads_here(core, agent_id, None)
+            });
+        if leads {
+            continue;
+        }
+        if let Some(worker) = core.hosts().team.close(agent_id) {
+            core.harness()
+                .note_agent(&worker.project, Happened::Gone.kind(), agent_id);
+            changed = true;
+        }
+    }
+    if changed {
+        pin(core);
+        core.changed(What::Agents);
+        super::changed(core);
+    }
 }
 
 /// Stops the turn of `agent_id`, an agent on another host that `caller` leads. Answers the agent
@@ -905,10 +951,26 @@ pub(super) struct CloseParams {
 }
 
 pub(super) fn close_here(core: &Core, host: &str, params: CloseParams) -> CoreResult<Value> {
-    if !led_from(core, host, &params) {
+    let in_workspace = core.workspaces().agent(&params.agent_id).is_some();
+    let open = in_workspace || core.open_agents().contains(&params.agent_id);
+    if open {
+        if !led_from(core, host, &params) {
+            return Err("only the agent's lead may close it".into());
+        }
+        if in_workspace {
+            super::super::workspace::close(core, &[params.agent_id])?;
+        } else {
+            super::super::base::agents_gone(core, &[&params.agent_id]);
+            core.names().settle(core.open_agents());
+        }
+        return Ok(Value::Null);
+    }
+    let known = core.names().get(&params.agent_id).is_some()
+        || !core.names().leads_of(&params.agent_id).is_empty();
+    if known && !roster::started_by(core, &params.agent_id, &params.caller) {
         return Err("only the agent's lead may close it".into());
     }
-    super::super::workspace::close(core, &[params.agent_id])?;
+    closed(core, &[&params.agent_id]);
     Ok(Value::Null)
 }
 
@@ -1212,15 +1274,7 @@ pub(crate) async fn act(
             Failed::Refused(why) | Failed::NotLinked(why) => CoreError::from(why),
         })?;
     if let Some(workers) = workers {
-        for agent_id in workers {
-            if let Some(worker) = core.hosts().team.close(&agent_id) {
-                core.harness()
-                    .note_agent(&worker.project, Happened::Gone.kind(), &agent_id);
-            }
-        }
-        pin(core);
-        core.changed(What::Agents);
-        super::changed(core);
+        close_local_foreign(core, &workers);
     }
     Ok(answered)
 }
@@ -1343,8 +1397,18 @@ mod tests {
     use sikemux_view::workspace::AgentFace;
     use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
-    use super::{heard, Foreign, HappenedParams, Role, Said, Standing, SHOWN};
+    use super::{
+        close_here, close_local_foreign, closed, happened, happened_here, heard, resync, team_here,
+        CloseParams, Foreign, Happened, HappenedParams, Role, Said, Standing, TeamParams, SHOWN,
+    };
+    use crate::server::hosts::peers;
     use crate::server::inbox::shown_here;
+    use crate::server::names::Adopted;
+    use crate::server::parts::Parts;
+    use crate::server::roster;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
 
     /// What a row says only of the host that made it, so the host showing a teammate's row
     /// says its own.
@@ -1525,5 +1589,267 @@ mod tests {
         assert_eq!(shown.name.as_deref(), Some("Otter"));
         assert_eq!(shown.title, "Claude");
         assert_eq!(shown.status, AgentStatus::Starting);
+    }
+
+    fn foreign_entry(
+        agent_id: &str,
+        host: &str,
+        name: &str,
+        role: Role,
+        parent: Option<&str>,
+    ) -> Foreign {
+        Foreign {
+            agent_id: agent_id.into(),
+            host: host.into(),
+            name: name.into(),
+            cli: "claude".into(),
+            project: "/tmp/widget".into(),
+            parent: parent.map(str::to_owned),
+            role,
+            status: AgentStatus::Done,
+            said: None,
+            active_at: None,
+            last_heard: None,
+            repo: None,
+            landed: None,
+            landed_head: None,
+            branch: None,
+            pending: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_foreign_worker_removes_it_immediately_and_stays_gone_after_sync() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let mut remote = foreign_entry(
+            "agent-ashitaka",
+            "temple",
+            "Ashitaka",
+            Role::Worker,
+            Some("agent-chief"),
+        );
+        remote.status = AgentStatus::Working;
+        core.hosts().team.add(remote);
+        peers::heard_from(&core, "temple", "agent-ashitaka", "Ashitaka", "claude");
+        assert!(roster::listed(&core)
+            .iter()
+            .any(|agent| agent.agent_id == "agent-ashitaka"));
+
+        close_local_foreign(&core, &["agent-ashitaka".to_owned()]);
+
+        assert!(core.hosts().team.get("agent-ashitaka").is_none());
+        assert!(core.hosts().peers.get("agent-ashitaka").is_none());
+        assert!(!roster::listed(&core)
+            .iter()
+            .any(|agent| agent.agent_id == "agent-ashitaka"));
+        assert!(core
+            .hosts()
+            .team
+            .closed_worker("agent-chief", "agent-ashitaka", Some("temple"))
+            .is_some());
+
+        happened_here(
+            &core,
+            "temple",
+            HappenedParams {
+                agent_id: "agent-ashitaka".into(),
+                kind: Happened::Gone.kind().into(),
+                status: AgentStatus::Stopped,
+                said: None,
+            },
+        )
+        .unwrap();
+        team_here(&core, "temple", TeamParams { agents: Vec::new() }).unwrap();
+        assert!(!roster::listed(&core)
+            .iter()
+            .any(|agent| agent.agent_id == "agent-ashitaka"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_here_handles_open_and_already_closed_remote_workers_and_refuses_others() {
+        let remote = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::server::workspace::add_project(
+            &remote,
+            AddProjectParams::at(dir.path().to_owned()),
+        )
+        .await
+        .unwrap();
+        let project_path = project.path.to_string_lossy().into_owned();
+
+        remote.hosts().team.add(foreign_entry(
+            "agent-chief",
+            "throne",
+            "Chief",
+            Role::Lead,
+            None,
+        ));
+        let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "id": "agent-ashitaka",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": project.path,
+            "title": "Ashitaka",
+            "permissionMode": "auto",
+            "terminal": true,
+        }))
+        .unwrap();
+        remote.workspaces().put_agent_draft(draft).unwrap();
+        remote.names().adopt(
+            Adopted {
+                agent_id: "agent-ashitaka",
+                name: "Ashitaka",
+                project: project_path,
+                parent: Some("agent-chief"),
+                provider: "claude",
+                reports: true,
+                task: None,
+            },
+            ["agent-ashitaka".to_owned()].into(),
+        );
+
+        let err = close_here(
+            &remote,
+            "throne",
+            CloseParams {
+                caller: "agent-other".into(),
+                agent_id: "agent-ashitaka".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("lead"));
+
+        close_here(
+            &remote,
+            "throne",
+            CloseParams {
+                caller: "agent-chief".into(),
+                agent_id: "agent-ashitaka".into(),
+            },
+        )
+        .unwrap();
+        assert!(remote.workspaces().agent("agent-ashitaka").is_none());
+        assert!(remote.hosts().team.get("agent-chief").is_none());
+
+        let err = close_here(
+            &remote,
+            "throne",
+            CloseParams {
+                caller: "agent-other".into(),
+                agent_id: "agent-ashitaka".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("lead"));
+
+        close_here(
+            &remote,
+            "throne",
+            CloseParams {
+                caller: "agent-chief".into(),
+                agent_id: "agent-ashitaka".into(),
+            },
+        )
+        .unwrap();
+
+        close_here(
+            &remote,
+            "throne",
+            CloseParams {
+                caller: "agent-chief".into(),
+                agent_id: "agent-unknown".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_resync_prunes_stale_foreign_workers_without_dropping_pending_spawns() {
+        let remote = Core::new(Default::default(), None).unwrap();
+        let caller = Core::new(Default::default(), None).unwrap();
+
+        caller.hosts().team.add(foreign_entry(
+            "agent-stale",
+            "temple",
+            "Ashitaka",
+            Role::Worker,
+            Some("agent-chief"),
+        ));
+        peers::heard_from(&caller, "temple", "agent-stale", "Ashitaka", "claude");
+        let mut pending = foreign_entry(
+            "agent-pending",
+            "temple",
+            "Okkotsu",
+            Role::Worker,
+            Some("agent-chief"),
+        );
+        pending.pending = Some("call-1".into());
+        caller.hosts().team.add(pending);
+
+        resync(&remote, "throne");
+        let posts = remote
+            .hosts()
+            .outbox
+            .take("throne", |post| post.key.as_deref() == Some("team"));
+        assert_eq!(posts.len(), 1);
+        let synced: TeamParams = serde_json::from_value(posts[0].params.clone()).unwrap();
+        assert!(synced.agents.is_empty());
+
+        team_here(&caller, "temple", synced).unwrap();
+
+        assert!(caller.hosts().team.get("agent-stale").is_none());
+        assert!(caller.hosts().peers.get("agent-stale").is_none());
+        assert!(!roster::listed(&caller)
+            .iter()
+            .any(|agent| agent.agent_id == "agent-stale"));
+        assert!(caller.hosts().team.get("agent-pending").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ended_event_does_not_overwrite_kept_close_notification_in_outbox() {
+        let remote = Core::new(Default::default(), None).unwrap();
+        remote.hosts().team.add(foreign_entry(
+            "agent-chief",
+            "throne",
+            "Chief",
+            Role::Lead,
+            None,
+        ));
+        remote.names().adopt(
+            Adopted {
+                agent_id: "agent-ashitaka",
+                name: "Ashitaka",
+                project: "/tmp/widget".into(),
+                parent: Some("agent-chief"),
+                provider: "claude",
+                reports: true,
+                task: None,
+            },
+            ["agent-ashitaka".to_owned(), "agent-okkotsu".to_owned()].into(),
+        );
+        remote.names().adopt(
+            Adopted {
+                agent_id: "agent-okkotsu",
+                name: "Okkotsu",
+                project: "/tmp/widget".into(),
+                parent: Some("agent-chief"),
+                provider: "claude",
+                reports: true,
+                task: None,
+            },
+            ["agent-ashitaka".to_owned(), "agent-okkotsu".to_owned()].into(),
+        );
+
+        let closed_id = "agent-ashitaka".to_owned();
+        closed(&remote, &[&closed_id]);
+        happened(&remote, "agent-ashitaka", Happened::Gone);
+
+        let posts = remote.hosts().outbox.take("throne", |post| {
+            post.key.as_deref() == Some("happened:agent-ashitaka")
+        });
+        assert!(posts.iter().any(|post| {
+            post.keep
+                && post.params.get("kind").and_then(Value::as_str) == Some(Happened::Gone.kind())
+        }));
     }
 }
