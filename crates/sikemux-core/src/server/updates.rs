@@ -89,6 +89,7 @@ struct Held {
     found: Option<Found>,
     /// The download is in place of the app already.
     installed: bool,
+    install_task: Option<tokio::task::AbortHandle>,
 
     /// When `status.state` last changed.
     since: Option<Instant>,
@@ -349,6 +350,29 @@ impl Updates {
                 .then(|| (before, held.status.clone()))
         };
         if let Some((before, status)) = failed {
+            report_failure(core, before, &status);
+        }
+        core.changed(What::Read(Topic::Update));
+        if is_host() {
+            core.changed(What::View);
+        }
+    }
+
+    fn edit_for(&self, core: &Core, id: &str, change: impl FnOnce(&mut Held)) {
+        let changed = {
+            let mut held = self.held.locked();
+            if held.status.id.as_deref() != Some(id) {
+                return;
+            }
+            let before = held.status.state;
+            change(&mut held);
+            if held.status.state != before {
+                held.since = Some(Instant::now());
+            }
+            (held.status.state == UpdateState::Failed && before != UpdateState::Failed)
+                .then(|| (before, held.status.clone()))
+        };
+        if let Some((before, status)) = changed {
             report_failure(core, before, &status);
         }
         core.changed(What::Read(Topic::Update));
@@ -667,13 +691,6 @@ fn on_read_only_disk(bundle: &Path) -> bool {
 /// `by_itself` is an update a desktop app began on its own, which restarts the windows only once
 /// the person is idle.
 fn begin_install(core: &Arc<Core>, force: bool, by_itself: bool) -> CoreResult<UpdateStatus> {
-    let status = core.updates().status();
-    if matches!(
-        status.state,
-        UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
-    ) {
-        return Ok(status);
-    }
     let app = own_app().ok_or_else(|| CoreError::from("this build does not update itself"))?;
     #[cfg(target_os = "macos")]
     if matches!(&app, OwnApp::Bundle(bundle) if on_read_only_disk(bundle)) {
@@ -682,15 +699,30 @@ fn begin_install(core: &Arc<Core>, force: bool, by_itself: bool) -> CoreResult<U
              Applications and open it from there to get updates.",
         ));
     }
-    let (found, installed) = {
-        let held = core.updates().held.locked();
-        (held.found.clone(), held.installed)
-    };
-    let found = found.ok_or_else(|| CoreError::from("there is no update to install"))?;
-    core.updates().edit(core, |held| {
-        if !installed {
-            begin_update(held);
+    let status = {
+        let mut held = core.updates().held.locked();
+        if matches!(
+            held.status.state,
+            UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
+        ) {
+            return Ok(held.status.clone());
         }
+        let found = held
+            .found
+            .clone()
+            .ok_or_else(|| CoreError::from("there is no update to install"))?;
+        let installed = held.installed;
+        if let Some(task) = held.install_task.take() {
+            task.abort();
+        }
+        if !installed {
+            begin_update(&mut held);
+        }
+        let id = held
+            .status
+            .id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         held.status.forced = force;
         held.status.by_itself = by_itself;
         held.status.error = None;
@@ -701,26 +733,36 @@ fn begin_install(core: &Arc<Core>, force: bool, by_itself: bool) -> CoreResult<U
         } else {
             UpdateState::Downloading
         };
-    });
-    let status = core.updates().status();
-    let core = core.clone();
-    tokio::spawn(async move {
-        if let Err(error) = put_in_place(&core, &app, &found, installed).await {
-            core.updates().edit(&core, |held| {
-                held.status.state = UpdateState::Failed;
-                held.status.error = Some(error);
-            });
-            return;
-        }
-        core.updates()
-            .edit(&core, |held| held.status.state = UpdateState::Ready);
-        if matches!(app, OwnApp::Host) {
-            if core.window().is_open() && !by_itself {
-                tokio::time::sleep(ANSWER_GRACE).await;
+        held.since = Some(Instant::now());
+        let status = held.status.clone();
+        let core = core.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(error) = put_in_place(&core, &app, &found, installed, &id).await {
+                core.updates().edit_for(&core, &id, |held| {
+                    held.install_task = None;
+                    held.status.state = UpdateState::Failed;
+                    held.status.error = Some(error);
+                });
+                return;
             }
-            restart_into_installed(&core).await;
-        }
-    });
+            core.updates().edit_for(&core, &id, |held| {
+                held.install_task = None;
+                held.status.state = UpdateState::Ready;
+            });
+            if matches!(app, OwnApp::Host) {
+                if core.window().is_open() && !by_itself {
+                    tokio::time::sleep(ANSWER_GRACE).await;
+                }
+                restart_into_installed(&core).await;
+            }
+        });
+        held.install_task = Some(handle.abort_handle());
+        status
+    };
+    core.changed(What::Read(Topic::Update));
+    if is_host() {
+        core.changed(What::View);
+    }
     Ok(status)
 }
 
@@ -966,6 +1008,20 @@ async fn watch_stalls(core: Arc<Core>) {
         let working = matches!(state, UpdateState::Downloading | UpdateState::Installing);
         if working && since.is_some_and(|since| since.elapsed() > WORKING_LIMIT) {
             core.updates().edit(&core, |held| {
+                let still_working = matches!(
+                    held.status.state,
+                    UpdateState::Downloading | UpdateState::Installing
+                );
+                if !still_working
+                    || !held
+                        .since
+                        .is_some_and(|since| since.elapsed() > WORKING_LIMIT)
+                {
+                    return;
+                }
+                if let Some(task) = held.install_task.take() {
+                    task.abort();
+                }
                 held.status.state = UpdateState::Failed;
                 held.status.error = Some(format!(
                     "it did not finish in {} minutes",
@@ -1059,11 +1115,28 @@ pub(crate) fn cancel(core: &Core) -> UpdateStatus {
     core.updates().status()
 }
 
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 async fn put_in_place(
     core: &Core,
     app: &OwnApp,
     found: &Found,
     installed: bool,
+    id: &str,
 ) -> Result<(), String> {
     if installed {
         return Ok(());
@@ -1073,7 +1146,8 @@ async fn put_in_place(
         if in_place.is_none() {
             return Err(refusal(&steps));
         }
-        core.updates().edit(core, |held| held.installed = true);
+        core.updates()
+            .edit_for(core, id, |held| held.installed = true);
         return Ok(());
     }
     let update = Update {
@@ -1097,7 +1171,7 @@ async fn put_in_place(
             setup
         }
         OwnApp::Bundle(_) => {
-            std::env::temp_dir().join(format!("sikemux-update-{}.tar.gz", std::process::id()))
+            std::env::temp_dir().join(format!("sikemux-update-{}-{id}.tar.gz", std::process::id()))
         }
         // Beside the AppImage, so putting it in place is one rename on the same disk.
         OwnApp::AppImage(file) => beside(file, "update")?,
@@ -1105,29 +1179,27 @@ async fn put_in_place(
         OwnApp::Installer => return Err("only Windows has an installer".into()),
         OwnApp::Host => return Err("root puts a host's core in place".into()),
     };
+    let mut cleanup = RemoveOnDrop(Some(archive.clone()));
     let mut last = Instant::now();
-    let fetched =
-        release_feed::fetch_verified(&update, &found.asset, &key, &archive, |done, total| {
-            if last.elapsed() >= PROGRESS_EVERY || total == Some(done) {
-                last = Instant::now();
-                core.updates().edit(core, |held| {
-                    held.status.downloaded_bytes = done;
-                    held.status.total_bytes = total;
-                });
-            }
-        })
-        .await;
-    if let Err(error) = fetched {
-        let _ = std::fs::remove_file(&archive);
-        return Err(error);
-    }
+    release_feed::fetch_verified(&update, &found.asset, &key, &archive, |done, total| {
+        if last.elapsed() >= PROGRESS_EVERY || total == Some(done) {
+            last = Instant::now();
+            core.updates().edit_for(core, id, |held| {
+                held.status.downloaded_bytes = done;
+                held.status.total_bytes = total;
+            });
+        }
+    })
+    .await?;
     // The app runs the installer when it starts again, and the installer replaces both.
     if let OwnApp::Installer = app {
-        core.updates().edit(core, |held| held.installed = true);
+        cleanup.keep();
+        core.updates()
+            .edit_for(core, id, |held| held.installed = true);
         return Ok(());
     }
     core.updates()
-        .edit(core, |held| held.status.state = UpdateState::Installing);
+        .edit_for(core, id, |held| held.status.state = UpdateState::Installing);
     #[cfg(target_os = "macos")]
     let bundle = matches!(app, OwnApp::Bundle(_));
     let (app, unpack) = (app.clone(), archive.clone());
@@ -1141,13 +1213,14 @@ async fn put_in_place(
         .map_err(CoreError::from)
     })
     .await;
-    let _ = std::fs::remove_file(&archive);
+    drop(cleanup);
     swapped.map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
     if bundle {
         expect_the_new_core(core).await;
     }
-    core.updates().edit(core, |held| held.installed = true);
+    core.updates()
+        .edit_for(core, id, |held| held.installed = true);
     Ok(())
 }
 
@@ -1223,14 +1296,23 @@ fn swap(bundle: &Path, archive: &Path) -> Result<(), String> {
         .arg(archive)
         .arg("-C")
         .arg(&staging)
-        .status()
+        .output()
         .map_err(|error| error.to_string())?;
+    if !unpacked.status.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        let detail = String::from_utf8_lossy(&unpacked.stderr).trim().to_owned();
+        return Err(if detail.is_empty() {
+            format!("could not unpack update ({})", unpacked.status)
+        } else {
+            format!("could not unpack update: {detail}")
+        });
+    }
     let new = std::fs::read_dir(&staging)
         .map_err(|error| error.to_string())?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .find(|path| path.extension().is_some_and(|extension| extension == "app"));
-    let Some(new) = new.filter(|_| unpacked.success()) else {
+    let Some(new) = new else {
         let _ = std::fs::remove_dir_all(&staging);
         return Err("the download holds no app".into());
     };
