@@ -8,34 +8,58 @@ use super::grid::{Builder, Grid, Row, RowKind};
 /// How many lines a `.csv` file's delimiter is guessed from.
 const GUESSED_LINES: usize = 20;
 
+/// The delimiter of a `.csv` file: of commas, tabs and semicolons, the one most of its first
+/// rows hold the same number of, so that decimal commas in a semicolon file don't win.
 pub(crate) fn delimiter(extension: &str, text: &str) -> u8 {
+    const CANDIDATES: [u8; 3] = *b",\t;";
     if matches!(extension, "tsv" | "tab") {
         return b'\t';
     }
-    let (mut commas, mut semicolons, mut tabs) = (0usize, 0usize, 0usize);
-    let (mut quoted, mut lines) = (false, 0);
-    for &byte in text.as_bytes() {
-        match byte {
-            b'"' => quoted = !quoted,
-            b'\n' if !quoted => {
-                lines += 1;
-                if lines == GUESSED_LINES {
+    let mut rows: Vec<[usize; 3]> = Vec::new();
+    let mut counts = [0usize; 3];
+    let (mut quoted, mut first) = (false, None);
+    for &byte in text.as_bytes().iter().chain(b"\n") {
+        if byte == b'\n' && !quoted {
+            if first.is_some_and(|first| first != b'#') {
+                rows.push(counts);
+                if rows.len() == GUESSED_LINES {
                     break;
                 }
             }
-            b',' if !quoted => commas += 1,
-            b';' if !quoted => semicolons += 1,
-            b'\t' if !quoted => tabs += 1,
-            _ => {}
+            (counts, first) = ([0; 3], None);
+            continue;
+        }
+        if first.is_none() && !byte.is_ascii_whitespace() {
+            first = Some(byte);
+        }
+        if byte == b'"' {
+            quoted = !quoted;
+        } else if let Some(ix) = CANDIDATES.iter().position(|&candidate| candidate == byte) {
+            if let Some(count) = counts.get_mut(ix) {
+                *count += usize::from(!quoted);
+            }
         }
     }
-    if semicolons > commas && semicolons >= tabs {
-        b';'
-    } else if tabs > commas {
-        b'\t'
-    } else {
-        b','
+    let mut best = (b',', (0, 0));
+    for (ix, &candidate) in CANDIDATES.iter().enumerate() {
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        for row in &rows {
+            let count = row.get(ix).copied().unwrap_or(0);
+            match seen.iter_mut().find(|(seen, _)| *seen == count) {
+                Some((_, times)) => *times += 1,
+                None => seen.push((count, 1)),
+            }
+        }
+        let steadiest = (seen.into_iter())
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, times)| (times, count))
+            .max()
+            .unwrap_or((0, 0));
+        if steadiest > best.1 {
+            best = (candidate, steadiest);
+        }
     }
+    best.0
 }
 
 /// Reads `text` as a grid, keeping the rows of names `names` when given.
@@ -116,7 +140,9 @@ fn read(bytes: &[u8], delimiter: u8, built: &mut Builder) {
         let line_end = find(bytes, at, b'\n').unwrap_or(bytes.len());
         let content_end = without_return(bytes, at, line_end);
         let content = bytes.get(at..content_end).unwrap_or_default();
-        match content.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        let first =
+            (content.iter()).find(|&&byte| byte == delimiter || !byte.is_ascii_whitespace());
+        match first {
             None => built.row(line, at, RowKind::Blank),
             Some(b'#') => {
                 built.cell(at, content_end, false);
