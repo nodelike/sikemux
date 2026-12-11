@@ -1,0 +1,21 @@
+# A messy CSV export and a workbook of several sheets, each opened in the editor as a table, and a cell edited in place.
+stage 1440 900
+window 1440 900
+project storefront sheets
+chat Wren
+title "Clean up the orders export"
+settle 4
+click 970,862
+open orders.csv
+settle 3
+snap table
+dclick 1011,294
+settle 1
+type "Leave with neighbour" 60
+settle 1
+snap editing
+key escape
+open budget.xlsx
+settle 4
+snap workbook
+end 0.5
