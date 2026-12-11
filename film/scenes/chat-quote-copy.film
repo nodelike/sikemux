@@ -1,5 +1,5 @@
-# Two drafted posts in quotes, one with bullets between paragraphs and one with links, hovered
-# so each shows its Copy button beside the reply button, on Aura Noir.
+# Three drafted posts in quotes: one with bullets between paragraphs, one with links and one of a
+# single line. Each is hovered so its Copy button shows under the reply button, on Aura Noir.
 stage 1440 900
 window 1440 900
 replies chat-quote-copy.json
@@ -12,18 +12,24 @@ settle 8
 front Wren
 settle 2
 snap quotes
-move 700,330 0.3
+move 700,254 0.3
 wait 0.8
 snap first-hover
-move 700,420 0.3
+move 700,320 0.3
 wait 0.8
 snap bullet-hover
-move 1075,277 0.3
-wait 0.5
+move 1075,229 0.3
+wait 1.5
 snap copy-pointed
-move 700,560 0.3
+move 700,471 0.3
 wait 0.8
 snap second-hover
+move 700,556 0.3
+wait 0.8
+snap one-line-hover
+move 1075,565 0.3
+wait 1.5
+snap one-line-copy
 move 700,640 0.3
 wait 0.8
 snap low-hover
