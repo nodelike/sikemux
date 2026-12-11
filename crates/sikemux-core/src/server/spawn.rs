@@ -184,6 +184,14 @@ fn known_model(core: &Core, provider: &str, model: &str) -> Result<(), String> {
     ))
 }
 
+fn carry_uncommitted(params: &Value) -> Result<bool, String> {
+    match params.get("uncommitted") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(carry)) => Ok(*carry),
+        Some(_) => Err("uncommitted must be a boolean".into()),
+    }
+}
+
 fn reports_back(params: &Value) -> Result<bool, String> {
     match params.get("report") {
         None | Some(Value::Null) => Ok(true),
@@ -445,6 +453,16 @@ fn start(
     if own && resume.is_some() {
         return Err("resume reopens a session where it ran; leave checkout out".into());
     }
+    let uncommitted = carry_uncommitted(params)?;
+    if uncommitted && resume.is_some() {
+        return Err("resume reopens a session where it ran; leave uncommitted out".into());
+    }
+    if uncommitted && !own && text_param(params, "host", 200)?.is_none() {
+        return Err(
+            "uncommitted carries uncommitted work into an own checkout or remote host; pass checkout: \"own\" or host too"
+                .into(),
+        );
+    }
     let branch = text_param(params, "branch", MAX_BRANCH_BYTES)?.map(str::trim);
     if branch.is_some() && !own {
         return Err(
@@ -482,8 +500,8 @@ fn start(
         let branch = checkout_branch(branch, Some(&task), prompt);
         let from = repo.map_or_else(|| cwd.clone(), |repo| cwd.join(repo));
         let (checkout, tree_cwd) = match repo {
-            Some(_) => worktree::agent::cut_for(&from, &cwd, &branch)?,
-            None => worktree::agent::cut_or_snapshot(&from, &cwd, &branch)?,
+            Some(_) => worktree::agent::cut_for_with(&from, &cwd, &branch, uncommitted)?,
+            None => worktree::agent::cut_or_snapshot_with(&from, &cwd, &branch, uncommitted)?,
         };
         (Unclaimed(Some(checkout)), tree_cwd)
     } else {

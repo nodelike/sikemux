@@ -18,6 +18,7 @@ pub mod published;
 pub mod removal;
 pub mod snapshot;
 pub mod stale_builds;
+mod uncommitted;
 mod warm;
 
 pub use warm::seed_in_background;
