@@ -18,8 +18,8 @@ use sikemux_view::inbox::{AgentShown, Inbox, RemoteAgent};
 use sikemux_view::layout::Layout;
 use sikemux_view::owners::{FileOwners, LineAuthor, LineRun, Owners};
 use sikemux_view::workspace::{
-    ConfigChoice, ConfigPicker, LauncherInfo, PinnedChat, ProjectGit, ProjectInfo, ProjectStanding,
-    SpaceInfo, Workspace,
+    AgentFace, ConfigChoice, ConfigPicker, LauncherInfo, PinnedChat, ProjectGit, ProjectInfo,
+    ProjectStanding, SpaceInfo, Workspace,
 };
 use sikemux_wire::protocol::{
     AgentGroup, AgentStatus, ChatInfo, ChatMark, ChatState, PermissionMode,
@@ -393,7 +393,12 @@ fn sample_device_view() -> DeviceView {
             triggers: 0,
             line: None,
             called_at: None,
-            face: None,
+            face: Some(AgentFace {
+                pack: "buddies".into(),
+                shape: "mochi".into(),
+                color: 0,
+                view_box: "1.50 3.80 21.00 21.00".into(),
+            }),
             lead: Some("agent-chief".into()),
             project: Some("proj-sikemux".into()),
             project_name: Some("sikemux".into()),

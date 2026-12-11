@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use crate::graphics::BrandMark;
 use crate::markdown::{self, Prose};
 use crate::store::{AppState, FocusPane};
 use crate::text::{display_width, truncate_ellipsis, wrap_clamped};
@@ -166,7 +167,7 @@ pub fn render_ask_dock(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Span::styled(
                     format!("{asker} "),
                     Style::default()
-                        .fg(t.brand_color(&call.asker.cli))
+                        .fg(t.mark_ink(BrandMark::from_provider(&call.asker.cli)))
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(

@@ -314,10 +314,6 @@ impl AppState {
         self.place().device_view.as_ref()
     }
 
-    pub fn face_style_on(&self) -> bool {
-        self.device_view().is_none_or(|v| v.face_style.on)
-    }
-
     pub fn agent_face<'a>(&'a self, agent: &'a AgentShown) -> Option<&'a AgentFace> {
         if let Some(face) = agent.face.as_ref() {
             return Some(face);
@@ -346,7 +342,10 @@ impl AppState {
     }
 
     pub fn active_agent_shown(&self) -> Option<&AgentShown> {
-        let id = self.place().active_agent.as_deref()?;
+        self.agent_shown(self.place().active_agent.as_deref()?)
+    }
+
+    pub fn agent_shown(&self, id: &str) -> Option<&AgentShown> {
         let view = self.device_view()?;
         view.inbox
             .agents

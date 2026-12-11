@@ -5,6 +5,8 @@
 use ratatui::style::{Color, Modifier, Style};
 use sikemux_view::theme::{Palette, ThemeHighlight};
 
+use crate::graphics::BrandMark;
+
 #[derive(Clone, Debug)]
 pub struct TuiTheme {
     pub no_color: bool,
@@ -199,27 +201,12 @@ impl TuiTheme {
         }
     }
 
-    /// Agent and provider brand color, preserved regardless of agent state per `DESIGN.md`.
-    pub fn brand_color(&self, provider: &str) -> Color {
+    /// A mark's own colour, which it keeps whatever its agent is doing, per `DESIGN.md`.
+    pub fn mark_ink(&self, mark: BrandMark) -> Color {
         if self.no_color {
             return Color::Reset;
         }
-        let lower = provider.to_ascii_lowercase();
-        if lower.contains("claude") {
-            Color::Rgb(217, 119, 87)
-        } else if lower.contains("codex") || lower.contains("openai") {
-            Color::Rgb(16, 185, 129)
-        } else if lower.contains("gemini") || lower.contains("antigravity") {
-            Color::Rgb(96, 165, 250)
-        } else if lower.contains("opencode") {
-            Color::Rgb(168, 85, 247)
-        } else if lower.contains("hermes") {
-            Color::Rgb(245, 158, 11)
-        } else if lower.contains("pi") {
-            Color::Rgb(236, 72, 153)
-        } else {
-            self.accent
-        }
+        tint(mark.colour(self.dark))
     }
 
     pub fn text(&self) -> Style {

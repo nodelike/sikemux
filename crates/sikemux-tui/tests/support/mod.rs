@@ -100,8 +100,48 @@ pub fn screen_text(parser: &vt100::Parser) -> String {
     out
 }
 
-/// The screen as a grid of cells with their colours, for `scripts/tui-shots.py` to draw.
-pub fn grid_json(name: &str, parser: &vt100::Parser) -> serde_json::Value {
+/// The pictures in `uploads`, the Kitty graphics commands a frame sent ahead of its cells, by
+/// image id: each one's PNG as base64 and the cells it is placed over.
+pub fn uploaded_images(uploads: &[u8]) -> serde_json::Value {
+    let text = String::from_utf8_lossy(uploads);
+    let mut images = serde_json::Map::new();
+    let mut receiving: Option<String> = None;
+    for command in text.split("\x1b_G").skip(1) {
+        let command = command.trim_end_matches("\x1b\\");
+        let (control, payload) = command.split_once(';').unwrap_or((command, ""));
+        let key = |name: &str| {
+            control
+                .split(',')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        };
+        match key("a") {
+            Some("t") => {
+                let id = key("i").expect("image id").to_owned();
+                images.insert(id.clone(), serde_json::json!({ "png": payload }));
+                receiving = Some(id);
+            }
+            Some("p") => {
+                let image = &mut images[key("i").expect("placed image id")];
+                image["cols"] = key("c").expect("columns").parse::<u8>().unwrap().into();
+                image["rows"] = key("r").expect("rows").parse::<u8>().unwrap().into();
+            }
+            _ => {
+                let image = &mut images[receiving.as_deref().expect("a chunk follows an image")];
+                let so_far = image["png"].as_str().unwrap().to_owned();
+                image["png"] = format!("{so_far}{payload}").into();
+            }
+        }
+    }
+    images.into()
+}
+
+/// The screen as a grid of cells with their colours, and the pictures its placeholder cells
+/// stand for, for `scripts/tui-shots.py` to draw.
+pub fn grid_json(
+    name: &str,
+    parser: &vt100::Parser,
+    images: serde_json::Value,
+) -> serde_json::Value {
     let screen = parser.screen();
     let (rows, cols) = screen.size();
     let (rows, cols) = (rows.get(), cols.get());
@@ -130,6 +170,7 @@ pub fn grid_json(name: &str, parser: &vt100::Parser) -> serde_json::Value {
         "cols": cols,
         "rows": rows,
         "grid": grid_rows,
+        "images": images,
     })
 }
 

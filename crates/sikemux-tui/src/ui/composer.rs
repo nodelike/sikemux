@@ -3,17 +3,16 @@
 //! and a quiet row of keys beneath.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::composer::ComposerAtom;
-use crate::graphics::BrandMark;
+use crate::graphics::{BrandMark, Slot};
 use crate::store::{AppState, FocusPane};
 use crate::text::{display_width, truncate_ellipsis};
-use crate::ui::hint_spans;
-use crate::ui::rail::provider_mark;
+use crate::ui::{brand_mark, hint_spans};
 
 /// Cells left for typing inside a card `card_w` wide: its border, a space and the prompt on the
 /// left, a space and the border on the right.
@@ -225,19 +224,12 @@ fn render_outside_meta_row(
             .active_chat_info()
             .and_then(|c| c.model.as_deref())
             .unwrap_or(&agent.cli);
-        if let Some(icon) =
-            state
-                .graphics
-                .brand_span(BrandMark::from_provider(&agent.cli), t.dark, Color::Reset)
-        {
-            right.push(icon);
-            right.push(Span::raw(" "));
-        } else {
-            right.push(Span::styled(
-                format!("{} ", provider_mark(&agent.cli)),
-                Style::default().fg(t.brand_color(&agent.cli)),
-            ));
-        }
+        right.push(brand_mark(
+            state,
+            BrandMark::from_provider(&agent.cli),
+            Slot::Line,
+            Style::default(),
+        ));
         right.push(Span::styled(model.to_owned(), t.muted()));
     }
     let width_of = |spans: &[Span<'static>]| -> usize {

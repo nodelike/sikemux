@@ -15,7 +15,7 @@ use sikemux_view::chat::{
 };
 use sikemux_view::turn::{TurnPhase, TurnWaitKind};
 
-use crate::graphics::BrandMark;
+use crate::graphics::{BrandMark, Slot};
 use crate::markdown::{self, Prose};
 use crate::store::chat::ChatStore;
 use crate::store::{AppState, ConnectionState, FocusPane};
@@ -24,8 +24,7 @@ use crate::text::{
     StyledRun,
 };
 use crate::theme::TuiTheme;
-use crate::ui::rail::provider_mark;
-use crate::ui::{reading_column, TEXT_INSET};
+use crate::ui::{agent_mark, brand_mark, mark_of, reading_column, TEXT_INSET};
 
 const QUIET_THOUGHT_LINES: usize = 3;
 const NOTICE_LINES: usize = 2;
@@ -40,9 +39,16 @@ struct Look<'a> {
     chat: &'a ChatStore,
     theme: &'a TuiTheme,
     width: usize,
-    brand: BrandMark,
-    mark: &'static str,
-    mark_fg: Color,
+}
+
+impl Look<'_> {
+    /// The mark of the agent whose chat this is, opening one of its lines.
+    fn own_mark(&self) -> Span<'static> {
+        match self.state.active_agent_shown() {
+            Some(agent) => agent_mark(self.state, agent, Slot::Line, Style::default()),
+            None => brand_mark(self.state, BrandMark::Agent, Slot::Line, Style::default()),
+        }
+    }
 }
 
 struct Block {
@@ -78,23 +84,11 @@ pub fn render_transcript(
         return nothing();
     };
 
-    let (brand, mark, mark_fg) = match state.active_agent_shown() {
-        Some(agent) if agent.chief => (BrandMark::Sikemux, "◆", t.accent),
-        Some(agent) => (
-            BrandMark::from_provider(&agent.cli),
-            provider_mark(&agent.cli),
-            t.brand_color(&agent.cli),
-        ),
-        None => (BrandMark::Agent, "●", t.accent),
-    };
     let look = Look {
         state,
         chat,
         theme: t,
         width,
-        brand,
-        mark,
-        mark_fg,
     };
 
     let mut blocks: Vec<Block> = Vec::new();
@@ -429,11 +423,9 @@ fn team_line(line: &TeamLine, open: bool, look: &Look<'_>) -> Line<'static> {
                 .find(|agent| agent.agent_id == said.agent_id)
                 .map_or("", |agent| agent.cli.as_str());
             let name = at_name(&said.name);
-            used += 2 + display_width(&name) + 2;
-            spans.push(Span::styled(
-                format!("{} ", provider_mark(cli)),
-                Style::default().fg(t.brand_color(cli)),
-            ));
+            let mark = mark_of(look.state, &said.agent_id, cli, Slot::Line);
+            used += display_width(mark.content.as_ref()) + display_width(&name) + 2;
+            spans.push(mark);
             spans.push(Span::styled(format!("{name}  "), t.secondary()));
             let words = said.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let budget = look
@@ -445,10 +437,7 @@ fn team_line(line: &TeamLine, open: bool, look: &Look<'_>) -> Line<'static> {
         }
         None => {
             for agent in &line.agents {
-                spans.push(Span::styled(
-                    format!("{} ", provider_mark(&agent.cli)),
-                    Style::default().fg(t.brand_color(&agent.cli)),
-                ));
+                spans.push(mark_of(look.state, &agent.agent_id, &agent.cli, Slot::Line));
             }
         }
     }
@@ -481,22 +470,10 @@ fn letter_lines(letter: &AgentLetter, look: &Look<'_>) -> Vec<Line<'static>> {
         (LetterKind::Trigger, true) => "Trigger".to_owned(),
         _ => at_name(&letter.name),
     };
-    let mut head_spans = Vec::with_capacity(3);
-    if let Some(icon) =
-        look.state
-            .graphics
-            .brand_span(BrandMark::from_provider(&letter.cli), t.dark, Color::Reset)
-    {
-        head_spans.push(icon);
-        head_spans.push(Span::raw(" "));
-    } else {
-        head_spans.push(Span::styled(
-            format!("{} ", provider_mark(&letter.cli)),
-            Style::default().fg(t.brand_color(&letter.cli)),
-        ));
-    }
-    head_spans.push(Span::styled(who, t.secondary()));
-    let mut out = vec![Line::from(head_spans)];
+    let mut out = vec![Line::from(vec![
+        mark_of(look.state, &letter.agent_id, &letter.cli, Slot::Line),
+        Span::styled(who, t.secondary()),
+    ])];
     let prose = Prose {
         theme: t,
         quiet: true,
@@ -685,31 +662,19 @@ fn fold_line(fold: &WorkFold, open: bool, look: &Look<'_>) -> Line<'static> {
         n => format!(" · {n} tool calls"),
     };
     let chevron = if open { " ∨" } else { " ›" };
-    let mut spans = Vec::with_capacity(4);
-    let mark_w = if let Some(icon) =
-        look.state
-            .graphics
-            .brand_span(look.brand, t.dark, Color::Reset)
-    {
-        spans.push(icon);
-        spans.push(Span::raw(" "));
-        usize::from(look.state.graphics.icon_cols()) + 1
-    } else {
-        spans.push(Span::styled(
-            format!("{} ", look.mark),
-            Style::default().fg(look.mark_fg),
-        ));
-        2
-    };
-    spans.push(Span::styled(
-        truncate_ellipsis(
-            &format!("{worked}{calls}"),
-            look.width.saturating_sub(mark_w + 2),
+    let mark = look.own_mark();
+    let mark_w = display_width(mark.content.as_ref());
+    Line::from(vec![
+        mark,
+        Span::styled(
+            truncate_ellipsis(
+                &format!("{worked}{calls}"),
+                look.width.saturating_sub(mark_w + 2),
+            ),
+            t.muted(),
         ),
-        t.muted(),
-    ));
-    spans.push(Span::styled(chevron.to_owned(), t.guide()));
-    Line::from(spans)
+        Span::styled(chevron.to_owned(), t.guide()),
+    ])
 }
 
 fn thought_lines(text: &str, whole: bool, look: &Look<'_>) -> Vec<Line<'static>> {
@@ -983,31 +948,19 @@ fn status_line(look: &Look<'_>) -> Option<Line<'static>> {
         },
         _ => return None,
     };
-    let mut spans = Vec::with_capacity(3);
-    let mark_w = if let Some(icon) =
-        look.state
-            .graphics
-            .brand_span(look.brand, t.dark, Color::Reset)
-    {
-        spans.push(icon);
-        spans.push(Span::raw(" "));
-        usize::from(look.state.graphics.icon_cols()) + 1
-    } else {
-        spans.push(Span::styled(
-            format!("{} ", look.mark),
-            Style::default().fg(look.mark_fg),
-        ));
-        2
-    };
-    spans.push(Span::styled(
-        truncate_ellipsis(&text, look.width.saturating_sub(mark_w)),
-        if t.no_color {
-            Style::default().add_modifier(Modifier::ITALIC)
-        } else {
-            Style::default().fg(t.accent)
-        },
-    ));
-    Some(Line::from(spans))
+    let mark = look.own_mark();
+    let mark_w = display_width(mark.content.as_ref());
+    Some(Line::from(vec![
+        mark,
+        Span::styled(
+            truncate_ellipsis(&text, look.width.saturating_sub(mark_w)),
+            if t.no_color {
+                Style::default().add_modifier(Modifier::ITALIC)
+            } else {
+                Style::default().fg(t.accent)
+            },
+        ),
+    ]))
 }
 
 fn render_empty_state(state: &AppState, width: usize) -> Vec<Line<'static>> {

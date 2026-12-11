@@ -12,11 +12,17 @@ installed) on a fixed grid, and box-drawing and block characters as shapes that 
 cell, so lines join. `--backdrop` puts a picture behind every cell that has no fill of its
 own, which is what a see-through terminal over a wallpaper shows: PICTURE when given (a
 screenshot of the real terminal with its text blurred away is the truest), else a stand-in.
+
+A grid captured with `--cell-px` carries the pictures a Kitty-graphics terminal is sent. They
+are drawn over their placeholder cells as that terminal fits them; pass the same size as
+`--cell` so they land pixel for pixel.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import json
 import math
 import random
@@ -194,6 +200,27 @@ def backdrop(width: int, height: int, picture: Path | None) -> Image.Image:
     return img.filter(ImageFilter.GaussianBlur(width // 160))
 
 
+PLACEHOLDER = "\U0010eeee"
+# The marks after a placeholder say which row and column of its picture the cell shows.
+ROW_COLUMN_MARKS = "\u0305\u030d\u030e\u0310"
+
+
+def placed_pictures(images: dict) -> dict[int, Image.Image]:
+    """Each picture as a Kitty terminal lays it over its cells: fitted whole, centred."""
+    placed = {}
+    for image_id, image in images.items():
+        picture = Image.open(io.BytesIO(base64.b64decode(image["png"]))).convert("RGBA")
+        box = (image["cols"] * CELL_W, image["rows"] * CELL_H)
+        scale = min(box[0] / picture.width, box[1] / picture.height)
+        size = (round(picture.width * scale), round(picture.height * scale))
+        if size != picture.size:
+            picture = picture.resize(size, Image.BILINEAR)
+        fitted = Image.new("RGBA", box, (0, 0, 0, 0))
+        fitted.paste(picture, ((box[0] - size[0]) // 2, (box[1] - size[1]) // 2))
+        placed[int(image_id)] = fitted
+    return placed
+
+
 def render(data: dict, faces, bg, wallpaper: Path | bool | None) -> Image.Image:
     main, fallbacks = faces
     cols, rows = data["cols"], data["rows"]
@@ -206,6 +233,7 @@ def render(data: dict, faces, bg, wallpaper: Path | bool | None) -> Image.Image:
     regular = main[(False, False)]
     ascent, descent = regular.font.getmetrics()
     baseline = round((CELL_H - (ascent + descent)) / 2 + ascent)
+    pictures = placed_pictures(data.get("images") or {})
 
     for r, row in enumerate(data["grid"]):
         y = PAD + r * CELL_H
@@ -219,6 +247,14 @@ def render(data: dict, faces, bg, wallpaper: Path | bool | None) -> Image.Image:
         y = PAD + r * CELL_H
         for c, cell in enumerate(row):
             raw = cell.get("s") or ""
+            if raw.startswith(PLACEHOLDER):
+                red, green, blue = cell["fg"]
+                picture = pictures[red << 16 | green << 8 | blue]
+                left = ROW_COLUMN_MARKS.index(raw[2]) * CELL_W
+                top = ROW_COLUMN_MARKS.index(raw[1]) * CELL_H
+                part = picture.crop((left, top, left + CELL_W, top + CELL_H))
+                img.paste(part, (PAD + c * CELL_W, y), part)
+                continue
             ch = "".join(c for c in raw if ord(c) not in (0xFE0F, 0x200D))
             if cell.get("wc") or not ch.strip():
                 if cell.get("u") and not cell.get("wc"):
@@ -261,11 +297,16 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--bg", default="15141b", help="the terminal's own background, as hex")
     ap.add_argument("--backdrop", nargs="?", const=True, type=Path)
+    ap.add_argument("--cell", help="one cell's size in pixels, as WxH; 16x34 unless given")
     ap.add_argument("--only", action="append")
     ap.add_argument("--crop", help="C0,R0,C1,R1 in cells")
     ap.add_argument("--suffix", default="")
     args = ap.parse_args()
 
+    if args.cell:
+        global CELL_W, CELL_H, FONT_PX
+        CELL_W, CELL_H = (int(v) for v in args.cell.split("x"))
+        FONT_PX = round(CELL_W * 13 / 8)
     bg = tuple(int(args.bg[i : i + 2], 16) for i in (0, 2, 4))
     faces = load_faces()
     args.out.mkdir(parents=True, exist_ok=True)

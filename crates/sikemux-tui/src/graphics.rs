@@ -68,12 +68,25 @@ impl GraphicsMode {
     }
 }
 
+/// Where a picture sits among the cells around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slot {
+    /// In a row of a list: centred on one cell, with the cell either side for room, so a tree
+    /// guide's stem in that column runs into the picture's middle. Three cells.
+    Row,
+    /// Opening a line of text: flush with where the line starts, and the space after it.
+    Line,
+}
+
 /// Terminal cell pixel geometry measured via `TIOCGWINSZ`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellMetrics {
     pub cell_px: Option<(u16, u16)>,
     pub icon_cols: u8,
 }
+
+/// The cell assumed while the terminal has not said how big its own is.
+const USUAL_CELL_PX: (u16, u16) = (16, 32);
 
 impl Default for CellMetrics {
     fn default() -> Self {
@@ -99,28 +112,28 @@ impl CellMetrics {
         Self { cell_px, icon_cols }
     }
 
-    /// Target RGBA canvas dimensions matching the virtual placement cell box so icons
-    /// render at 1:1 device pixels without stretching.
-    pub fn canvas_px(self) -> (u32, u32) {
-        match self.cell_px {
-            Some((cw, ch)) if cw > 0 && ch > 0 => {
-                let raw_w = u32::from(self.icon_cols) * u32::from(cw);
-                let raw_h = u32::from(ch);
-                let max_dim = raw_w.max(raw_h);
-                if max_dim > 64 {
-                    let w = (raw_w * 64 / max_dim).max(24);
-                    let h = (raw_h * 64 / max_dim).max(24);
-                    (w, h)
-                } else if max_dim < 24 {
-                    let w = (raw_w * 32 / max_dim).max(24);
-                    let h = (raw_h * 32 / max_dim).max(24);
-                    (w, h)
-                } else {
-                    (raw_w, raw_h)
-                }
-            }
-            _ => (48, 48),
+    /// How many cells across a picture's placement is in `slot`.
+    fn placed_cols(self, slot: Slot) -> u8 {
+        match slot {
+            Slot::Row if self.icon_cols == 2 => 3,
+            Slot::Row | Slot::Line => self.icon_cols,
         }
+    }
+
+    /// The pixels of a placement in `slot`. A picture drawn at exactly this size reaches the
+    /// screen pixel for pixel, with nothing for the terminal to scale.
+    pub fn canvas_px(self, slot: Slot) -> (u32, u32) {
+        let (cell_w, cell_h) = self.cell_px.unwrap_or(USUAL_CELL_PX);
+        (
+            u32::from(self.placed_cols(slot)) * u32::from(cell_w),
+            u32::from(cell_h),
+        )
+    }
+
+    /// The side of the square a picture is drawn in, in the middle of its placement.
+    fn art_px(self) -> u32 {
+        let (cell_w, cell_h) = self.cell_px.unwrap_or(USUAL_CELL_PX);
+        (u32::from(self.icon_cols) * u32::from(cell_w)).min(u32::from(cell_h))
     }
 }
 
@@ -198,19 +211,50 @@ impl BrandMark {
         }
     }
 
-    fn tint_hex(self, dark: bool) -> Option<&'static str> {
+    /// The glyph that stands for the mark where the terminal draws no pictures.
+    pub fn glyph(self) -> &'static str {
         match self {
-            Self::Sikemux => Some("#a277ff"),
-            Self::Claude => Some("#d97757"),
-            Self::OpenCode => Some("#a855f7"),
-            Self::Grok => Some(if dark { "#ececf0" } else { "#1c1c22" }),
-            Self::Hermes => Some("#f59e0b"),
-            Self::Pi => Some("#ec4899"),
-            Self::Agent => Some(if dark { "#8b8898" } else { "#646472" }),
-            Self::Antigravity | Self::Codex | Self::Muse | Self::Omp => None,
+            Self::Claude => "✦",
+            Self::Codex => "◈",
+            Self::Sikemux | Self::Antigravity => "◆",
+            Self::OpenCode => "◇",
+            Self::Hermes => "▲",
+            Self::Grok | Self::Muse | Self::Omp | Self::Pi | Self::Agent => "●",
+        }
+    }
+
+    /// Its colour as the agent catalog gives it (`shared/agents/catalog.generated.json`), which
+    /// the Mac app tints the same mark with. Grok's white turns to ink on a light theme.
+    pub fn colour(self, dark: bool) -> (u8, u8, u8) {
+        match self {
+            Self::Sikemux => (0xa2, 0x77, 0xff),
+            Self::Claude => (0xd9, 0x77, 0x57),
+            Self::Antigravity => (0x42, 0x85, 0xf4),
+            Self::Codex => (0x7a, 0x9d, 0xff),
+            Self::OpenCode => (0xa7, 0x8b, 0xfa),
+            Self::Grok if dark => (0xfc, 0xfc, 0xfc),
+            Self::Grok => (0x1c, 0x1c, 0x22),
+            Self::Hermes => (0xe0, 0xa0, 0x50),
+            Self::Muse => (0x00, 0x81, 0xfb),
+            Self::Omp => (0xf9, 0x73, 0x16),
+            Self::Pi => (0x7d, 0xd3, 0xfc),
+            Self::Agent if dark => (0x8b, 0x88, 0x98),
+            Self::Agent => (0x64, 0x64, 0x72),
+        }
+    }
+
+    /// How much larger than its square the mark is drawn. Every mark's art fills three quarters
+    /// of its viewBox but Sikemux's own, which the Mac app enlarges by this much to match.
+    fn zoom(self) -> f32 {
+        match self {
+            Self::Sikemux => 0.75 * 420.0 / 265.0,
+            _ => 1.0,
         }
     }
 }
+
+/// A buddy's drawing reaches the edges of its square; this keeps one row's buddy off the next's.
+const BUDDY_ZOOM: f32 = 0.88;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum IconKey {
@@ -227,12 +271,14 @@ enum IconKey {
     },
 }
 
+type Placed = (IconKey, Slot);
+
 struct GraphicsInner {
     enabled: bool,
     metrics: CellMetrics,
     next_id: u32,
-    uploaded: HashMap<IconKey, u32>,
-    png_cache: HashMap<IconKey, Option<Vec<u8>>>,
+    uploaded: HashMap<Placed, u32>,
+    png_cache: HashMap<Placed, Option<Vec<u8>>>,
     shapes: HashMap<String, Option<Drawings>>,
     sink: Option<Arc<Mutex<Vec<u8>>>>,
     pending: Vec<u8>,
@@ -267,10 +313,6 @@ impl GraphicsEngine {
         self.inner.borrow().enabled
     }
 
-    pub fn icon_cols(&self) -> u8 {
-        self.inner.borrow().metrics.icon_cols
-    }
-
     /// Connects the engine to `WidthSafeBackend`'s pre-draw byte queue so uploads always
     /// precede placeholder cells inside the same `DEC 2026` synchronized frame.
     pub fn attach_sink(&self, sink: Arc<Mutex<Vec<u8>>>) {
@@ -299,31 +341,27 @@ impl GraphicsEngine {
         std::mem::take(&mut inner.pending)
     }
 
-    /// Returns a Kitty `U+10EEEE` placeholder span for an official brand mark when Kitty
-    /// graphics are active, or `None` so the caller renders its Unicode fallback glyph.
-    pub fn brand_span(&self, mark: BrandMark, dark: bool, bg: Color) -> Option<Span<'static>> {
-        let mut inner = self.inner.borrow_mut();
-        if !inner.enabled {
-            return None;
-        }
-        let key = IconKey::Brand { mark, dark };
-        let cols = inner.metrics.icon_cols;
-        let id = ensure_uploaded(&mut inner, key)?;
-        Some(placeholder_span(id, cols, bg))
+    /// A brand mark's picture for `slot` over `bg`, or `None` where the terminal draws no
+    /// pictures and the caller shows the mark's glyph.
+    pub fn brand_span(
+        &self,
+        mark: BrandMark,
+        dark: bool,
+        slot: Slot,
+        bg: Color,
+    ) -> Option<Span<'static>> {
+        self.span(IconKey::Brand { mark, dark }, slot, bg)
     }
 
-    /// Returns a Kitty `U+10EEEE` placeholder span for a static buddy sprite when Kitty
-    /// graphics are active, or `None` if disabled or unavailable in `faces.bin.zst`.
+    /// A buddy's picture as its agent's `group` shows it, or `None` where the terminal draws no
+    /// pictures or the face is one this build does not carry.
     pub fn buddy_span(
         &self,
         face: &AgentFace,
         group: AgentGroup,
+        slot: Slot,
         bg: Color,
     ) -> Option<Span<'static>> {
-        let mut inner = self.inner.borrow_mut();
-        if !inner.enabled {
-            return None;
-        }
         let key = IconKey::Buddy {
             pack: face.pack.clone(),
             shape: face.shape.clone(),
@@ -331,36 +369,33 @@ impl GraphicsEngine {
             view_box: face.view_box.clone(),
             state: group_face_state(group),
         };
-        let cols = inner.metrics.icon_cols;
-        let id = ensure_uploaded(&mut inner, key)?;
-        Some(placeholder_span(id, cols, bg))
+        self.span(key, slot, bg)
     }
 
-    /// Resolves an agent's icon mirroring `app/src/agents/rows.rs`: `@Chief` wears the
-    /// Sikemux mark, other agents wear their static buddy when `face_style_on && face.is_some()`,
-    /// otherwise their harness brand mark.
+    /// An agent's picture as the Mac app picks it (`app/src/agents/rows.rs`): the chief wears
+    /// Sikemux's mark, another agent the face the core gave it, else its harness's mark.
     pub fn agent_span(
         &self,
         agent: &AgentShown,
         face: Option<&AgentFace>,
-        face_style_on: bool,
         dark: bool,
+        slot: Slot,
         bg: Color,
     ) -> Option<Span<'static>> {
-        if !self.enabled() {
+        if agent.chief {
+            return self.brand_span(BrandMark::Sikemux, dark, slot, bg);
+        }
+        face.and_then(|face| self.buddy_span(face, agent.group, slot, bg))
+            .or_else(|| self.brand_span(BrandMark::from_provider(&agent.cli), dark, slot, bg))
+    }
+
+    fn span(&self, icon: IconKey, slot: Slot, bg: Color) -> Option<Span<'static>> {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.enabled {
             return None;
         }
-        if agent.chief {
-            return self.brand_span(BrandMark::Sikemux, dark, bg);
-        }
-        if face_style_on {
-            if let Some(face) = face {
-                if let Some(span) = self.buddy_span(face, agent.group, bg) {
-                    return Some(span);
-                }
-            }
-        }
-        self.brand_span(BrandMark::from_provider(&agent.cli), dark, bg)
+        let id = ensure_uploaded(&mut inner, (icon, slot))?;
+        Some(slot_span(id, inner.metrics, slot, bg))
     }
 }
 
@@ -373,25 +408,24 @@ fn group_face_state(group: AgentGroup) -> &'static str {
     }
 }
 
-fn ensure_uploaded(inner: &mut GraphicsInner, key: IconKey) -> Option<u32> {
+fn ensure_uploaded(inner: &mut GraphicsInner, key: Placed) -> Option<u32> {
     if let Some(&id) = inner.uploaded.get(&key) {
         return Some(id);
     }
     if inner.next_id > MAX_IMAGE_ID {
         return None;
     }
-    let (w, h) = inner.metrics.canvas_px();
     let png = if let Some(cached) = inner.png_cache.get(&key) {
         cached.clone()?
     } else {
-        let rendered = rasterize_key(inner, &key, w, h);
+        let rendered = rasterize_key(inner, &key);
         inner.png_cache.insert(key.clone(), rendered.clone());
         rendered?
     };
 
     let id = inner.next_id;
     inner.next_id = inner.next_id.saturating_add(1);
-    let seq = encode_transmit_virtual(id, &png, inner.metrics.icon_cols, 1);
+    let seq = encode_transmit_virtual(id, &png, inner.metrics.placed_cols(key.1), 1);
     if let Some(sink) = &inner.sink {
         if let Ok(mut guard) = sink.lock() {
             guard.extend_from_slice(&seq);
@@ -403,20 +437,16 @@ fn ensure_uploaded(inner: &mut GraphicsInner, key: IconKey) -> Option<u32> {
     Some(id)
 }
 
-fn rasterize_key(
-    inner: &mut GraphicsInner,
-    key: &IconKey,
-    width: u32,
-    height: u32,
-) -> Option<Vec<u8>> {
-    match key {
+fn rasterize_key(inner: &mut GraphicsInner, (icon, slot): &Placed) -> Option<Vec<u8>> {
+    let canvas = inner.metrics.canvas_px(*slot);
+    let art = inner.metrics.art_px();
+    match icon {
         IconKey::Brand { mark, dark } => {
-            let raw = mark.svg_source();
-            let tinted = match mark.tint_hex(*dark) {
-                Some(hex) => raw.replace("currentColor", hex),
-                None => raw.to_owned(),
-            };
-            rasterize_svg_to_png(&tinted, width, height, 0.08)
+            let (r, g, b) = mark.colour(*dark);
+            let tinted = mark
+                .svg_source()
+                .replace("currentColor", &format!("#{r:02x}{g:02x}{b:02x}"));
+            rasterize_svg_to_png(&tinted, canvas, art as f32 * mark.zoom())
         }
         IconKey::Buddy {
             pack,
@@ -440,37 +470,27 @@ fn rasterize_key(
                 &format!(r#"viewBox="{view_box}""#),
                 1,
             );
-            rasterize_svg_to_png(&cropped, width, height, 0.04)
+            rasterize_svg_to_png(&cropped, canvas, art as f32 * BUDDY_ZOOM)
         }
     }
 }
 
-/// Rasterizes an SVG string into an RGBA transparent PNG centered inside `(width, height)`.
-pub fn rasterize_svg_to_png(
-    svg: &str,
-    width: u32,
-    height: u32,
-    inset_ratio: f32,
-) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 {
-        return None;
-    }
+/// Draws an SVG `side` pixels across its longer edge in the middle of a clear `canvas`, as a PNG.
+/// The drawing starts on a whole pixel, so edges that were sharp stay sharp.
+pub fn rasterize_svg_to_png(svg: &str, canvas: (u32, u32), side: f32) -> Option<Vec<u8>> {
+    let (width, height) = canvas;
     let options = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_str(svg, &options).ok()?;
     let size = tree.size();
-    let src_w = size.width();
-    let src_h = size.height();
-    if src_w <= 0.0 || src_h <= 0.0 {
+    let longest = size.width().max(size.height());
+    if longest <= 0.0 || side <= 0.0 {
         return None;
     }
 
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
-    let pad = inset_ratio.clamp(0.0, 0.35);
-    let avail_w = (width as f32) * (1.0 - 2.0 * pad);
-    let avail_h = (height as f32) * (1.0 - 2.0 * pad);
-    let scale = (avail_w / src_w).min(avail_h / src_h);
-    let tx = ((width as f32) - src_w * scale) * 0.5;
-    let ty = ((height as f32) - src_h * scale) * 0.5;
+    let scale = side / longest;
+    let tx = ((width as f32 - size.width() * scale) * 0.5).round();
+    let ty = ((height as f32 - size.height() * scale) * 0.5).round();
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     pixmap.encode_png().ok()
@@ -550,6 +570,13 @@ pub fn id_color(id: u32) -> Color {
 /// Builds a 1-row `cols`-wide Kitty Unicode placeholder span (`U+10EEEE` + row/col diacritics)
 /// preserving `bg` for transparent terminals and selected row highlights.
 pub fn placeholder_span(id: u32, cols: u8, bg: Color) -> Span<'static> {
+    Span::styled(
+        placeholder_cells(cols),
+        Style::default().fg(id_color(id)).bg(bg),
+    )
+}
+
+fn placeholder_cells(cols: u8) -> String {
     let count = usize::from(cols).clamp(1, ROW_COL_DIACRITICS.len());
     let row_d = '\u{0305}';
     let mut text = String::with_capacity(count * 8);
@@ -560,6 +587,18 @@ pub fn placeholder_span(id: u32, cols: u8, bg: Color) -> Span<'static> {
             text.push(col_d);
         }
     }
+    text
+}
+
+/// The cells `slot` takes, with image `id`'s placeholders where its placement lies. A picture
+/// one cell across keeps a row's three cells by standing between two spaces.
+fn slot_span(id: u32, metrics: CellMetrics, slot: Slot, bg: Color) -> Span<'static> {
+    let cells = placeholder_cells(metrics.placed_cols(slot));
+    let text = match slot {
+        Slot::Row if metrics.icon_cols == 1 => format!(" {cells} "),
+        Slot::Row => cells,
+        Slot::Line => format!("{cells} "),
+    };
     Span::styled(text, Style::default().fg(id_color(id)).bg(bg))
 }
 
@@ -612,7 +651,7 @@ mod tests {
     fn all_eleven_brand_svgs_rasterize_to_transparent_png() {
         let engine = GraphicsEngine::new(true, CellMetrics::from_cell_px(Some((18, 36))));
         for mark in BrandMark::ALL {
-            let span = engine.brand_span(mark, true, Color::Reset);
+            let span = engine.brand_span(mark, true, Slot::Line, Color::Reset);
             assert!(span.is_some(), "brand {mark:?} failed to rasterize");
         }
         let uploaded = engine.take_pending();
@@ -620,7 +659,9 @@ mod tests {
 
         // Second request for the same marks emits zero bytes (0 B/frame steady state).
         for mark in BrandMark::ALL {
-            assert!(engine.brand_span(mark, true, Color::Reset).is_some());
+            assert!(engine
+                .brand_span(mark, true, Slot::Line, Color::Reset)
+                .is_some());
         }
         assert!(engine.take_pending().is_empty());
     }
@@ -634,7 +675,7 @@ mod tests {
             view_box: "2 2 20 20".to_owned(),
         };
         let engine = GraphicsEngine::new(true, CellMetrics::from_cell_px(Some((18, 36))));
-        let span = engine.buddy_span(&face, AgentGroup::Working, Color::Reset);
+        let span = engine.buddy_span(&face, AgentGroup::Working, Slot::Line, Color::Reset);
         assert!(
             span.is_some(),
             "expected buddies.mochi static buddy to rasterize"
@@ -644,14 +685,14 @@ mod tests {
 
         // Steady state re-render emits 0 bytes.
         assert!(engine
-            .buddy_span(&face, AgentGroup::Working, Color::Reset)
+            .buddy_span(&face, AgentGroup::Working, Slot::Line, Color::Reset)
             .is_some());
         assert!(engine.take_pending().is_empty());
 
         // Invalidate after SIGCONT re-transmits on next request.
         engine.invalidate_uploads();
         assert!(engine
-            .buddy_span(&face, AgentGroup::Working, Color::Reset)
+            .buddy_span(&face, AgentGroup::Working, Slot::Line, Color::Reset)
             .is_some());
         assert!(!engine.take_pending().is_empty());
     }
@@ -660,15 +701,17 @@ mod tests {
     fn cell_metrics_picks_aspect_matched_columns() {
         let tall = CellMetrics::from_cell_px(Some((18, 36)));
         assert_eq!(tall.icon_cols, 2);
-        assert_eq!(tall.canvas_px(), (36, 36));
+        assert_eq!(tall.canvas_px(Slot::Line), (36, 36));
+        assert_eq!(tall.canvas_px(Slot::Row), (54, 36));
 
         let square = CellMetrics::from_cell_px(Some((20, 24)));
         assert_eq!(square.icon_cols, 1);
-        assert_eq!(square.canvas_px(), (20, 24));
+        assert_eq!(square.canvas_px(Slot::Line), (20, 24));
+        assert_eq!(square.canvas_px(Slot::Row), (20, 24));
 
         let small = CellMetrics::from_cell_px(Some((8, 16)));
         assert_eq!(small.icon_cols, 2);
-        assert_eq!(small.canvas_px(), (32, 32));
+        assert_eq!(small.canvas_px(Slot::Line), (16, 16));
     }
 
     #[test]
@@ -723,7 +766,7 @@ mod tests {
             .unwrap_or_default();
         let first_text = String::from_utf8_lossy(&first_bytes);
         assert!(first_text.contains("\x1b_Ga=t,f=100,i=1,q=2;"));
-        assert!(first_text.contains("\x1b_Ga=p,U=1,i=1,c=2,r=1,q=2;\x1b\\"));
+        assert!(first_text.contains("\x1b_Ga=p,U=1,i=1,c=3,r=1,q=2;\x1b\\"));
 
         let has_placeholder = terminal
             .backend()

@@ -17,13 +17,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::graphics::BrandMark;
+use sikemux_view::inbox::AgentShown;
+
+use crate::graphics::{BrandMark, Slot};
 use crate::store::{
     AppState, ConnectionState, FocusPane, LayoutTier, NarrowTab, RightTab, UiRects,
 };
 use crate::text::{clear_clipped_wide_cells, display_width, truncate_ellipsis};
 use crate::theme::TuiTheme;
-use crate::ui::rail::provider_mark;
 
 /// The widest the chat's reading column gets, as the Mac app caps its own.
 const READING_COLS: u16 = 98;
@@ -63,6 +64,54 @@ pub(crate) fn hint_spans(
         used += separator + width;
     }
     spans
+}
+
+/// A brand's mark for `slot` on `ground`: its picture where the terminal draws pictures, else
+/// its glyph. In a row the two take the same three cells, so the row lays out alike.
+pub(crate) fn brand_mark(
+    state: &AppState,
+    mark: BrandMark,
+    slot: Slot,
+    ground: Style,
+) -> Span<'static> {
+    let t = &state.theme;
+    let bg = ground.bg.unwrap_or(Color::Reset);
+    (state.graphics.brand_span(mark, t.dark, slot, bg)).unwrap_or_else(|| {
+        let glyph = mark.glyph();
+        let text = match slot {
+            Slot::Row => format!(" {glyph} "),
+            Slot::Line => format!("{glyph} "),
+        };
+        Span::styled(text, ground.fg(t.mark_ink(mark)))
+    })
+}
+
+/// An agent's mark as every list draws it: Sikemux's for the chief, the face it wears, else
+/// its harness's.
+pub(crate) fn agent_mark(
+    state: &AppState,
+    agent: &AgentShown,
+    slot: Slot,
+    ground: Style,
+) -> Span<'static> {
+    let t = &state.theme;
+    let bg = ground.bg.unwrap_or(Color::Reset);
+    let face = state.agent_face(agent);
+    (state.graphics.agent_span(agent, face, t.dark, slot, bg)).unwrap_or_else(|| {
+        let mark = match agent.chief {
+            true => BrandMark::Sikemux,
+            false => BrandMark::from_provider(&agent.cli),
+        };
+        brand_mark(state, mark, slot, ground)
+    })
+}
+
+/// The mark of the agent `id` when it is one this place lists, else that of its harness `cli`.
+pub(crate) fn mark_of(state: &AppState, id: &str, cli: &str, slot: Slot) -> Span<'static> {
+    match state.agent_shown(id) {
+        Some(agent) => agent_mark(state, agent, slot, Style::default()),
+        None => brand_mark(state, BrandMark::from_provider(cli), slot, Style::default()),
+    }
 }
 
 fn spans_width(spans: &[Span<'_>]) -> usize {
@@ -169,16 +218,12 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, tier: Lay
         return;
     }
 
-    let mut left = vec![Span::raw(" ")];
-    if let Some(icon) = state
-        .graphics
-        .brand_span(BrandMark::Sikemux, t.dark, Color::Reset)
-    {
-        left.push(icon);
-        left.push(Span::raw(" "));
-    } else {
-        left.push(Span::styled("◆ ", Style::default().fg(t.accent)));
-    }
+    let mut left = vec![brand_mark(
+        state,
+        BrandMark::Sikemux,
+        Slot::Row,
+        Style::default(),
+    )];
     left.push(Span::styled(
         "sikemux",
         Style::default()
@@ -379,16 +424,6 @@ fn render_chat_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     };
 
-    let brand = if agent.chief {
-        t.accent
-    } else {
-        t.brand_color(&agent.cli)
-    };
-    let mark = if agent.chief {
-        "◆"
-    } else {
-        provider_mark(&agent.cli)
-    };
     let handle = agent
         .name
         .as_deref()
@@ -420,18 +455,8 @@ fn render_chat_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         t.text_tertiary
     };
 
-    let gfx_icon = state.graphics.agent_span(
-        agent,
-        state.agent_face(agent),
-        state.face_style_on(),
-        t.dark,
-        Color::Reset,
-    );
-    let prefix_w = if gfx_icon.is_some() {
-        usize::from(state.graphics.icon_cols()) + 2
-    } else {
-        3
-    };
+    let mark = agent_mark(state, agent, Slot::Row, Style::default());
+    let prefix_w = display_width(mark.content.as_ref());
 
     let right_str = format!("{model_info} · {status_text} ");
     let right_w = display_width(&right_str);
@@ -445,13 +470,7 @@ fn render_chat_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let left_w = prefix_w + display_width(&handle) + display_width(&subtitle);
     let gap = width.saturating_sub(left_w + right_w);
 
-    let mut spans = vec![Span::raw(" ")];
-    if let Some(icon) = gfx_icon {
-        spans.push(icon);
-        spans.push(Span::raw(" "));
-    } else {
-        spans.push(Span::styled(format!("{mark} "), Style::default().fg(brand)));
-    }
+    let mut spans = vec![mark];
     spans.push(Span::styled(
         handle,
         Style::default()

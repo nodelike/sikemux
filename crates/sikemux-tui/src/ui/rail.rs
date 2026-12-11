@@ -342,20 +342,3 @@ fn collapsible_header(
         Span::styled("─".repeat(rule_w), row_bg.patch(t.hairline())),
     ])
 }
-
-pub fn provider_mark(provider: &str) -> &'static str {
-    let lower = provider.to_ascii_lowercase();
-    if lower.contains("claude") {
-        "✦"
-    } else if lower.contains("codex") || lower.contains("openai") {
-        "◈"
-    } else if lower.contains("gemini") || lower.contains("antigravity") {
-        "◆"
-    } else if lower.contains("opencode") {
-        "◇"
-    } else if lower.contains("hermes") {
-        "▲"
-    } else {
-        "●"
-    }
-}
