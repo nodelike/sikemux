@@ -158,7 +158,7 @@ fn forget_stale_appimage_runtime() {
         let exe_str = exe.to_string_lossy();
         let clean = std::path::Path::new(exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str));
         clean.starts_with(appdir_path)
-            || std::fs::canonicalize(appdir_path)
+            || sikemux_process::files::real_path(appdir_path)
                 .ok()
                 .is_some_and(|canon| clean.starts_with(canon))
     });
