@@ -60,6 +60,8 @@ subtle = { version = "2", default-features = false, features = ["const-generics"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io-util", "rt"] }
+toml_datetime = { version = "1", default-features = false, features = ["serde", "std"] }
+toml_parser = { version = "1", default-features = false, features = ["std"] }
 tracing = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
@@ -69,12 +71,14 @@ zeroize = { version = "1", features = ["derive"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 digest = { version = "0.11", features = ["alloc", "oid"] }
 indexmap = { version = "2" }
-once_cell = { version = "1" }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
 time-macros = { version = "0.2", default-features = false, features = ["formatting", "parsing"] }
+toml_datetime = { version = "1" }
+toml_parser = { version = "1" }
+winnow = { version = "1" }
 
 [target.aarch64-apple-darwin.dependencies]
 async-lock = { version = "3" }
