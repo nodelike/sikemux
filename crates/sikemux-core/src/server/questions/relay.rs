@@ -118,10 +118,23 @@ pub(crate) fn relayed_here(core: &Core, host: &str, params: Value) -> Result<Val
         Stage::Person { lead } => Stage::Person { lead },
         Stage::Lead { .. } => Stage::Person { lead: None },
     };
+    let call_id = question.id.clone();
+    let page_ids: Vec<String> = question.pages().map(|page| page.id.clone()).collect();
     let mut state = core.harness().questions.state.locked();
     state.open.retain(|open| open.id != question.id);
     state.open.push(question);
     core.harness().questions.changed(&mut state);
+    drop(state);
+    if !page_ids.is_empty() {
+        let index = core.harness().page_index.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || {
+                index.link_calls(&page_ids, &call_id);
+            });
+        } else {
+            index.link_calls(&page_ids, &call_id);
+        }
+    }
     Ok(Value::Null)
 }
 

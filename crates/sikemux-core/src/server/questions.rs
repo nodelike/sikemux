@@ -578,14 +578,17 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     } else {
         None
     };
-    let (pages, unknown_pages): (Vec<_>, Vec<_>) = (pages_wanted.iter())
-        .map(|id| page_of(core, id).ok_or(id.clone()))
-        .partition(Result::is_ok);
-    let mut pages: Vec<CallPage> = pages.into_iter().flatten().collect();
+    let mut pages = Vec::new();
+    let mut unknown_pages = Vec::new();
+    for id in &pages_wanted {
+        match resolve_page(core, id).await {
+            Some(page) => pages.push(page),
+            None => unknown_pages.push(id.clone()),
+        }
+    }
     if pages_wanted.is_empty() {
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
-    let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
     let has_pages = !pages_wanted.is_empty() || !pages.is_empty();
     let front = if tab.is_some() || (!simulator_named && has_pages) {
         None
@@ -688,9 +691,13 @@ async fn edit(
     }
     let pick = params.get("pick").and_then(Value::as_str);
     let link = link_param(params.get("link"))?;
-    let pages = (pages_param(params)?.iter())
-        .map(|id| page_of(core, id).ok_or(format!("no page {id} to show")))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut pages = Vec::new();
+    for id in &pages_param(params)? {
+        match resolve_page(core, id).await {
+            Some(page) => pages.push(page),
+            None => return Err(format!("no page {id} to show")),
+        }
+    }
     let edited = {
         let questions = &core.harness().questions;
         let mut state = questions.state.locked();
@@ -875,7 +882,7 @@ fn left_off(note: String, about: Option<String>, pages: &[String]) -> String {
     });
     let pages = (!pages.is_empty()).then(|| {
         format!(
-            " The card leaves off {}: no page you showed with page_show has that id.",
+            " The card leaves off {}: no kept page from page_show has that id.",
             pages.join(", ")
         )
     });
@@ -955,6 +962,16 @@ fn page_of(core: &Core, id: &str) -> Option<CallPage> {
         title: crate::pages::title(&dir, id)?,
         id: id.to_owned(),
     })
+}
+
+async fn resolve_page(core: &Arc<Core>, id: &str) -> Option<CallPage> {
+    if let Some(page) = page_of(core, id) {
+        return Some(page);
+    }
+    if crate::server::hosts::pages::fetch_from_linked_hosts(core, id).await {
+        return page_of(core, id);
+    }
+    None
 }
 
 /// The page `agent` showed in the last hour, which a call about its work links when the asker

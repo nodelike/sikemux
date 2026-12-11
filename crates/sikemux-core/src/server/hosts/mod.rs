@@ -23,6 +23,7 @@ mod listed;
 pub(crate) mod machine;
 pub mod open;
 mod outbox;
+pub(crate) mod pages;
 pub(crate) mod peers;
 pub(crate) mod place;
 pub(crate) mod probe;
@@ -1031,9 +1032,9 @@ async fn answer_asks(core: Arc<Core>, host: String, connection: Connection) {
             let mut incoming = incoming;
             let method = std::mem::take(&mut incoming.method);
             let params = std::mem::take(&mut incoming.params);
-            if method == calls::PullCommits::METHOD {
-                match calls::pulled(&core, &host, &method, params) {
-                    Ok(path) => incoming.reply_body(&path).await,
+            if method == calls::PullCommits::METHOD || method == calls::PullPage::METHOD {
+                match calls::pulled(&core, &host, &method, params).await {
+                    Ok(pulled) => incoming.reply_body(pulled.path()).await,
                     Err(refusal) => incoming.reply(Err(refusal)).await,
                 }
                 drop(slot);

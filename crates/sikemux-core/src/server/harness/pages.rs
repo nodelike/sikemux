@@ -53,7 +53,7 @@ impl Default for LinkGate {
 }
 
 impl PageShares {
-    fn wake_now(&self, reset_backoff: bool) {
+    pub(crate) fn wake_now(&self, reset_backoff: bool) {
         if reset_backoff {
             self.reset_backoff.store(true, Ordering::Release);
         }
@@ -102,17 +102,21 @@ fn pages_dir(core: &Core) -> Result<(PathBuf, PathBuf), String> {
 
 /// Keeps the page an agent wrote, or takes one already kept by its id, and opens it in a tab on
 /// the agent's desk. A chat's reply shows a card with a picture of it that brings the tab forward.
-pub(super) async fn show_page(
+pub(crate) async fn show_page(
     core: &Arc<Core>,
     mut request: HarnessRequest,
 ) -> Result<Value, String> {
     let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let asker = request.agent_id.clone();
+    let project = crate::server::caller::project_of(core, &request);
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
-    let (page, owner_agent) = match request.params.get("id").and_then(Value::as_str) {
+    let (page, owner_agent, should_sync) = match request.params.get("id").and_then(Value::as_str) {
         Some(id) => {
             let id = id.trim().to_owned();
+            if crate::pages::is_page_id(&id) && crate::pages::page_file(&dir, &id).is_none() {
+                let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
+            }
             let fallback_agent = asker.clone().unwrap_or_default();
             blocking(move || {
                 let kept = crate::pages::page_file(&dir, &id).is_some();
@@ -135,7 +139,7 @@ pub(super) async fn show_page(
                     .flatten()
                     .or_else(|| crate::pages::title(&dir, &id))
                     .unwrap_or_else(|| "Page".to_owned());
-                Ok(Ok((crate::pages::PageRef { id, title }, owner)))
+                Ok(Ok((crate::pages::PageRef { id, title }, owner, changed)))
             })
             .await
             .map_err(|error| error.to_string())??
@@ -148,7 +152,7 @@ pub(super) async fn show_page(
             let title = required_text(&request.params, "title")?.to_owned();
             let owner = asker.clone().unwrap_or_default();
             let mut shown = page_index::Shown {
-                project: crate::server::caller::project_of(core, &request),
+                project: project.clone(),
                 agent: owner.clone(),
                 name: (asker.as_deref())
                     .and_then(|agent_id| core.names().get(agent_id))
@@ -170,7 +174,7 @@ pub(super) async fn show_page(
             })
             .await
             .map_err(|error| error.to_string())??;
-            (page, owner)
+            (page, owner, true)
         }
     };
     core.changed(What::Read(Topic::Pages));
@@ -204,6 +208,17 @@ pub(super) async fn show_page(
     }
     if let Some(agent_id) = asker.as_deref() {
         shown_by(core, agent_id, &page);
+    }
+    if should_sync {
+        crate::server::hosts::pages::sync_shown(
+            core,
+            asker.as_deref(),
+            &project,
+            &page.id,
+            &page.title,
+            ask,
+        )
+        .await;
     }
     let note = match (on_desk, in_chat) {
         (true, true) if shut => PAGE_ON_SHUT_DESK,
@@ -240,7 +255,10 @@ pub(super) async fn show_page(
 }
 
 /// The latest version of each page agents showed, newest first.
-pub(super) async fn list_pages(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
+pub(crate) async fn list_pages(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let words = request.params.get("words").and_then(Value::as_str);
@@ -251,16 +269,32 @@ pub(super) async fn list_pages(core: &Core, request: &HarnessRequest) -> Result<
     let every = request.params.get("allProjects").and_then(Value::as_bool) == Some(true);
     let project = (!every).then(|| crate::server::caller::project_of(core, request));
     let open_calls = core.harness().questions.open_ids();
-    let pages = blocking(move || {
+    let words_local = words.clone();
+    let project_local = project.clone();
+    let local_pages = blocking(move || {
         Ok(index.list(
-            &words,
-            project.as_deref(),
+            &words_local,
+            project_local.as_deref(),
             &open_calls,
             page_index::MOST_LISTED,
         ))
     })
     .await
     .map_err(|error| error.to_string())??;
+    let remote_pages = crate::server::hosts::pages::list_elsewhere(
+        core,
+        request.agent_id.as_deref(),
+        project.as_deref(),
+        &words,
+        every,
+        page_index::MOST_LISTED,
+    )
+    .await;
+    let pages = crate::server::hosts::pages::merge_listed(
+        local_pages,
+        remote_pages,
+        page_index::MOST_LISTED as usize,
+    );
     let pages: Vec<ListedPage> = pages
         .into_iter()
         .map(|mut page| {
@@ -348,10 +382,21 @@ fn session_agents(core: &Core, lead: &str) -> Vec<String> {
     let mut team = core.names().session_team(lead);
     let mut seen: std::collections::HashSet<String> = team.iter().cloned().collect();
     let workspace_leads = core.workspaces().agent_leads();
+    let foreign_leads: Vec<(String, String)> = core
+        .hosts()
+        .team
+        .all_including_closed()
+        .into_iter()
+        .filter_map(|foreign| Some((foreign.agent_id, foreign.parent?)))
+        .collect();
     let mut added = true;
     while added {
         added = false;
-        for (worker, parent) in &workspace_leads {
+        for (worker, parent) in workspace_leads.iter().chain(
+            foreign_leads
+                .iter()
+                .map(|(worker, parent)| (worker, parent)),
+        ) {
             if seen.contains(parent) && seen.insert(worker.clone()) {
                 team.push(worker.clone());
                 added = true;
@@ -389,6 +434,11 @@ pub(crate) async fn keep_page(core: &Core, params: KeepPageParams) -> CoreResult
 /// Shares a page through a public link of its own, which keeps it until sharing stops.
 pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResult<PageShare> {
     let (_, dir) = pages_dir(core)?;
+    if crate::pages::is_page_id(&params.id) && crate::pages::page_file(&dir, &params.id).is_none() {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &params.id).await;
+        }
+    }
     let index = core.harness().page_index.clone();
     let initial = read_shared(index.clone(), dir.clone(), params.id.clone()).await?;
     let (link, existing) = match initial.link {
@@ -833,6 +883,11 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     }
     let data_dir = (core.config().data_dir.clone()).ok_or("this core keeps no pages")?;
     let dir = data_dir.join(crate::pages::FOLDER);
+    if crate::pages::page_file(&dir, &params.id).is_none() {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &params.id).await;
+        }
+    }
     let index = core.harness().page_index.clone();
     let open_calls = core.harness().questions.open_ids();
     let id = params.id.clone();
@@ -910,6 +965,11 @@ pub(crate) async fn read_page_asset(core: &Core, params: PageAssetParams) -> Cor
     }
     let data_dir = (core.config().data_dir.clone()).ok_or("this core keeps no pages")?;
     let dir = data_dir.join(crate::pages::FOLDER);
+    if crate::pages::page_file(&dir, &params.id).is_none() {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &params.id).await;
+        }
+    }
     blocking(move || {
         use base64::Engine as _;
         let chunk = crate::pages::read_page_asset(

@@ -80,11 +80,17 @@ fn watchers(core: &Core, agent_id: &str) -> HashSet<String> {
 /// The host the lead at the top of `agent_id`'s team runs on, when that is
 /// another host.
 pub(crate) fn lead_host(core: &Core, agent_id: &str) -> Option<String> {
+    lead_remote(core, agent_id).map(|(host, _)| host)
+}
+
+/// The host and agent id of the lead at the top of `agent_id`'s team, when that
+/// lead runs on another host.
+pub(crate) fn lead_remote(core: &Core, agent_id: &str) -> Option<(String, String)> {
     let mut current = agent_id.to_owned();
     for _ in 0..MAX_CHAIN {
         let parent = core.names().get(&current)?.parent?;
         if let Some(foreign) = core.hosts().team.get(&parent) {
-            return (foreign.role == Role::Lead).then_some(foreign.host);
+            return (foreign.role == Role::Lead).then_some((foreign.host, foreign.agent_id));
         }
         current = parent;
     }

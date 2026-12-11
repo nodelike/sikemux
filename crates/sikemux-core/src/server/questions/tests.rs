@@ -1868,3 +1868,106 @@ async fn hand_browser_tab_wakes_agent_for_takeover_ask_idle_working_and_transfer
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_can_attach_worker_page_show_artifact_on_ask() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::names::Adopted;
+    use crate::server::parts::Parts;
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+
+    let data = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = core.workspaces().project_of(project_dir.path());
+
+    core.names().adopt(
+        Adopted {
+            agent_id: "chief",
+            name: "Chief",
+            project: project.clone(),
+            parent: None,
+            provider: "antigravity",
+            reports: false,
+            task: None,
+        },
+        ["chief".to_owned(), "okkotsu".to_owned()].into(),
+    );
+    core.names().adopt(
+        Adopted {
+            agent_id: "okkotsu",
+            name: "Okkotsu",
+            project: project.clone(),
+            parent: Some("chief"),
+            provider: "antigravity",
+            reports: true,
+            task: None,
+        },
+        ["chief".to_owned(), "okkotsu".to_owned()].into(),
+    );
+
+    let html_path = project_dir.path().join("proposal.html");
+    std::fs::write(
+        &html_path,
+        "<!doctype html><html><body><h1>Proposal</h1></body></html>",
+    )
+    .unwrap();
+
+    let shown = crate::server::harness::pages::show_page(
+        &core,
+        HarnessRequest {
+            id: "w1".into(),
+            project: project.clone(),
+            agent_id: Some("okkotsu".into()),
+            method: "page.show".into(),
+            params: serde_json::json!({
+                "path": html_path.to_string_lossy(),
+                "title": "Worker Proposal",
+            }),
+        },
+    )
+    .await
+    .expect("worker page_show");
+    let page_id = shown["page"]["id"].as_str().expect("page id").to_owned();
+
+    let asked = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "c1".into(),
+            project: project.clone(),
+            agent_id: Some("chief".into()),
+            method: "agent.ask".into(),
+            params: serde_json::json!({
+                "question": "Approve @Okkotsu's proposal?",
+                "page": page_id,
+            }),
+        },
+    )
+    .await
+    .expect("chief ask attaching worker page");
+    let note = asked["note"].as_str().unwrap_or_default();
+    assert!(
+        !note.contains("leaves off"),
+        "lead ask left off worker page: {note}"
+    );
+    let call_id = asked["questionId"].as_str().expect("questionId");
+    let question = core
+        .harness()
+        .questions
+        .state
+        .locked()
+        .open
+        .iter()
+        .find(|open| open.id == call_id)
+        .cloned()
+        .expect("open question");
+    assert_eq!(
+        question.page.as_ref().map(|p| p.id.as_str()),
+        Some(page_id.as_str())
+    );
+    assert_eq!(
+        question.page.as_ref().map(|p| p.title.as_str()),
+        Some("Worker Proposal")
+    );
+}

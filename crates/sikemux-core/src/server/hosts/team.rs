@@ -145,8 +145,28 @@ impl Team {
             .cloned()
     }
 
+    pub(crate) fn get_any(&self, agent_id: &str) -> Option<Foreign> {
+        let record = self.record.locked();
+        record
+            .agents
+            .iter()
+            .chain(&record.closed)
+            .find(|agent| agent.agent_id == agent_id)
+            .cloned()
+    }
+
     pub(crate) fn all(&self) -> Vec<Foreign> {
         self.record.locked().agents.clone()
+    }
+
+    pub(crate) fn all_including_closed(&self) -> Vec<Foreign> {
+        let record = self.record.locked();
+        record
+            .agents
+            .iter()
+            .chain(&record.closed)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn ids(&self) -> HashSet<String> {

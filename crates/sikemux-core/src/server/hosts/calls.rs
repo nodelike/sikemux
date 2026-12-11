@@ -15,7 +15,7 @@ use super::link::{Answer, Kind, Received, Refusal};
 use super::receipts::Stands;
 use super::{
     admitted, answered, browser_mesh, chat_move, chief_copy, code, copies, introduction, machine,
-    not_linked, open, peers, record, rehome, reopen, route, search, spawn, transfer,
+    not_linked, open, pages, peers, record, rehome, reopen, route, search, spawn, transfer,
 };
 
 /// One ask between hosts: what it is called and what it carries, shared by the host asking
@@ -80,6 +80,9 @@ host_asks! {
     BrowserTunnel "browserTunnel" browser_mesh::BrowserTunnelParams;
     PortForward "portForward" browser_mesh::PortForwardParams;
     TakeBaton "takeBaton" super::super::batons::TakeBatonParams;
+    KeepPage "keepPage" pages::KeepPageParams;
+    ListPages "listPages" pages::ListPagesParams;
+    PullPage "pullPage" pages::PullPageParams;
 }
 
 /// Asks what became of the call `call`.
@@ -96,18 +99,35 @@ fn read<A: HostAsk>(params: Value) -> Result<A::Params, String> {
     serde_json::from_value(params).map_err(|error| format!("unreadable {}: {error}", A::METHOD))
 }
 
-/// The file a linked host fetches for a post this host sent it.
-pub(super) fn pulled(
-    core: &Core,
+pub(super) enum PulledFile {
+    Path(std::path::PathBuf),
+    Temp(tempfile::NamedTempFile),
+}
+
+impl PulledFile {
+    pub(super) fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Path(path) => path,
+            Self::Temp(file) => file.path(),
+        }
+    }
+}
+
+/// The file a linked host fetches for a post this host sent it or a page it asked for.
+pub(super) async fn pulled(
+    core: &Arc<Core>,
     host: &str,
     method: &str,
     params: Value,
-) -> Result<std::path::PathBuf, Refusal> {
+) -> Result<PulledFile, Refusal> {
     if core.remote().link(host).is_none() {
         return Err(Refusal::not_linked(not_linked(core, host).to_string()));
     }
     match method {
-        PullCommits::METHOD => spawn::commits_for(core, host, read::<PullCommits>(params)?),
+        PullCommits::METHOD => {
+            spawn::commits_for(core, host, read::<PullCommits>(params)?).map(PulledFile::Path)
+        }
+        PullPage::METHOD => pages::pull_here(core, read::<PullPage>(params)?).await,
         _ => Err(format!("this host does not know {method}").into()),
     }
 }
@@ -238,6 +258,8 @@ async fn dispatch(
         TakeBaton::METHOD => {
             super::super::batons::take_baton_here(core, read::<TakeBaton>(params)?).await
         }
+        KeepPage::METHOD => pages::keep_here(core, host, read::<KeepPage>(params)?, body).await,
+        ListPages::METHOD => pages::list_here(core, read::<ListPages>(params)?).await,
         _ => Err(format!("this host does not know {method}")),
     }
 }
