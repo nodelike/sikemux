@@ -3228,8 +3228,21 @@ pub(crate) fn place(view: &Tab, layout: viewport::Layout, awake: bool) {
     });
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool) {
+    match layout {
+        viewport::Layout::Shown { frame, page } => view.place_shown(
+            (frame.x, frame.y, frame.width, frame.height),
+            (frame.clip_left, frame.clip_right),
+            frame.scale,
+            page.map(|(page_width, _)| page_width),
+        ),
+        viewport::Layout::Parked { page } => view.place_parked(page),
+    }
+}
+
 /// Elsewhere a fixed viewport can only be had by zooming the page.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool) {
     let (frame, sides, zoom) = match layout {
         viewport::Layout::Shown { frame, page } => (
@@ -3259,6 +3272,7 @@ pub(crate) fn validate_bounds(bounds: &BrowserBounds) -> BrowserResult<()> {
         bounds.dim,
         bounds.opacity,
         bounds.bottom_radius,
+        bounds.scale,
         bounds.x,
         bounds.y,
         bounds.width,
@@ -3288,6 +3302,7 @@ pub(crate) fn validate_bounds(bounds: &BrowserBounds) -> BrowserResult<()> {
         || !(0.0..=1.0).contains(&bounds.dim)
         || !(0.0..=1.0).contains(&bounds.opacity)
         || bounds.bottom_radius < 0.0
+        || bounds.scale <= 0.0
     {
         return Err(Error::BadArg("invalid browser bounds"));
     }
@@ -3438,6 +3453,7 @@ mod tests {
             dim: 0.0,
             opacity: 1.0,
             bottom_radius: 0.0,
+            scale: 1.0,
         };
         assert!(validate_bounds(&good).is_ok());
         assert!(validate_bounds(&BrowserBounds {
@@ -3529,6 +3545,7 @@ mod tests {
             dim: 0.0,
             opacity: 1.0,
             bottom_radius: 0.0,
+            scale: 1.0,
         };
         manager.set_bounds(agent, Some(collapsed)).unwrap();
         assert!(manager.agents.locked().get(agent).unwrap().desk_coming);
@@ -3545,6 +3562,7 @@ mod tests {
             dim: 0.0,
             opacity: 1.0,
             bottom_radius: 0.0,
+            scale: 1.0,
         };
         manager.set_bounds(agent, Some(visible)).unwrap();
         assert!(!manager.agents.locked().get(agent).unwrap().desk_coming);

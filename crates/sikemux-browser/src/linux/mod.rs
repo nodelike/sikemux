@@ -124,6 +124,23 @@ impl Page {
         });
     }
 
+    pub(crate) fn place_parked(&self, width: f64, height: f64) {
+        let _trap = X11ErrorTrap::new();
+        let gtk_scale = f64::from(self.view.webview().scale_factor().max(1));
+        let placement = crate::viewport::linux_parked_placement((width, height), gtk_scale);
+        let _ = self.view.zoom(placement.zoom);
+        self.clip
+            .place(PARKED, PARKED, placement.clip_size.0, placement.clip_size.1);
+        let _ = self.view.set_bounds(wry::Rect {
+            position: wry::dpi::LogicalPosition::new(0., 0.).into(),
+            size: wry::dpi::LogicalSize::new(
+                placement.logical_view_size.0,
+                placement.logical_view_size.1,
+            )
+            .into(),
+        });
+    }
+
     pub(crate) fn show(&self, shown: bool) {
         let _trap = X11ErrorTrap::new();
         if shown {
@@ -479,14 +496,12 @@ impl Tab {
                     build(wry::WebViewBuilder::new_with_web_context(ctx))
                 })?
             };
-            // wry sizes a new child window by the screen's DPI over 96, but every later
-            // placement by GTK's own scale, so the page is sized once more the later way.
-            let _ = view.set_bounds(wry::Rect {
-                position: wry::dpi::LogicalPosition::new(0., 0.).into(),
-                size: wry::dpi::LogicalSize::new(size.0, size.1).into(),
-            });
             crate::linux::page::attach(&view.webview(), &agent_id, &tab_id, attached);
-            Ok(Held::new(Page::new(view, clip, parent.ground)))
+            let page = Page::new(view, clip, parent.ground);
+            // wry sizes a new child window by the screen's DPI over 96, but every later
+            // placement by GTK's own scale, so the page and clip are sized once more that way.
+            page.place_parked(size.0, size.1);
+            Ok(Held::new(page))
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         on_gtk(move || {
@@ -569,6 +584,32 @@ impl Tab {
         let (left, right) = sides;
         self.view
             .with(move |page| page.place((x + left, y, width - left - right, height), frame));
+    }
+
+    pub(crate) fn place_shown(
+        &self,
+        frame: (f64, f64, f64, f64),
+        sides: (f64, f64),
+        window_scale: f64,
+        page_width: Option<f64>,
+    ) {
+        self.view.with(move |page| {
+            let gtk_scale = f64::from(page.view.webview().scale_factor().max(1));
+            let placement = crate::viewport::linux_shown_placement(
+                frame,
+                sides,
+                window_scale,
+                gtk_scale,
+                page_width,
+            );
+            let _ = page.view.zoom(placement.zoom);
+            page.place(placement.shown, placement.page);
+        });
+    }
+
+    pub(crate) fn place_parked(&self, size: (f64, f64)) {
+        self.view
+            .with(move |page| page.place_parked(size.0, size.1));
     }
 
     /// Runs `script` in the page and hands back its value as JSON, or an empty string when it

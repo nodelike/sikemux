@@ -56,13 +56,13 @@ pub trait Surface: 'static {
     }
 }
 
-/// Where an element sits from the window's top left: in points on macOS, and on Linux in the
-/// device pixels X11 places a native window by.
+/// Where an element sits, in window points from the top left, with the window's scale factor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     pub bounds: Bounds<Pixels>,
     /// The part of `bounds` its ancestors let show, as a scrolled list's edge.
     pub visible: Bounds<Pixels>,
+    pub scale: f32,
 }
 
 /// A surface and which element last placed it.
@@ -186,15 +186,12 @@ impl Element for NativeView {
             HitboxBehavior::BlockMouseExceptScroll
         };
         let hitbox = window.insert_hitbox(visible, behavior);
-        #[cfg(target_os = "linux")]
-        let (bounds, visible) = {
-            let scale = window.scale_factor();
-            (
-                bounds.map(|value| value * scale),
-                visible.map(|value| value * scale),
-            )
-        };
-        let frame = (!visible.is_empty()).then_some(Frame { bounds, visible });
+        let scale = window.scale_factor();
+        let frame = (!visible.is_empty()).then_some(Frame {
+            bounds,
+            visible,
+            scale,
+        });
         let Some(id) = id else {
             return hitbox;
         };

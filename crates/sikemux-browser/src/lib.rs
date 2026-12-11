@@ -223,6 +223,8 @@ pub struct BrowserBounds {
     pub opacity: f64,
     #[serde(default)]
     pub bottom_radius: f64,
+    #[serde(default = "opaque")]
+    pub scale: f64,
 }
 
 fn opaque() -> f64 {

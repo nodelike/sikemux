@@ -191,18 +191,25 @@ pub(super) struct DeskPage {
 
 impl Surface for DeskPage {
     fn place(&self, frame: Option<Frame>) {
-        let bounds = frame.map(|Frame { bounds, visible }| BrowserBounds {
-            x: f64::from(bounds.left()),
-            y: f64::from(bounds.top()),
-            width: f64::from(bounds.size.width),
-            height: f64::from(bounds.size.height),
-            clip_left: f64::from(visible.left() - bounds.left()),
-            clip_right: f64::from(bounds.right() - visible.right()),
-            holes: Vec::new(),
-            dim: 0.,
-            opacity: 1.,
-            bottom_radius: f64::from(inside_pane_radius()),
-        });
+        let bounds = frame.map(
+            |Frame {
+                 bounds,
+                 visible,
+                 scale,
+             }| BrowserBounds {
+                x: f64::from(bounds.left()),
+                y: f64::from(bounds.top()),
+                width: f64::from(bounds.size.width),
+                height: f64::from(bounds.size.height),
+                clip_left: f64::from(visible.left() - bounds.left()),
+                clip_right: f64::from(bounds.right() - visible.right()),
+                holes: Vec::new(),
+                dim: 0.,
+                opacity: 1.,
+                bottom_radius: f64::from(inside_pane_radius()),
+                scale: f64::from(scale),
+            },
+        );
         if let Err(error) = self.engine.set_bounds(&self.agent, bounds) {
             eprintln!("sikemux: the desk's page could not be placed: {error}");
         }

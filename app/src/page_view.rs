@@ -112,6 +112,7 @@ fn parked() -> gpui_native_view::Frame {
     gpui_native_view::Frame {
         bounds: gpui_kit::Bounds::default(),
         visible: gpui_kit::Bounds::default(),
+        scale: 1.0,
     }
 }
 
@@ -144,15 +145,17 @@ struct Shows(std::rc::Rc<sikemux_browser::page_view::PageView>);
 #[cfg(target_os = "linux")]
 impl gpui_native_view::Surface for Shows {
     fn place(&self, frame: Option<gpui_native_view::Frame>) {
-        let rect = |bounds: gpui_kit::Bounds<gpui_kit::Pixels>| {
+        let rect = |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, scale: f64| {
             (
-                f64::from(bounds.left()),
-                f64::from(bounds.top()),
-                f64::from(bounds.size.width),
-                f64::from(bounds.size.height),
+                f64::from(bounds.left()) * scale,
+                f64::from(bounds.top()) * scale,
+                f64::from(bounds.size.width) * scale,
+                f64::from(bounds.size.height) * scale,
             )
         };
-        self.0
-            .place(frame.map(|frame| (rect(frame.bounds), rect(frame.visible))));
+        self.0.place(frame.map(|frame| {
+            let scale = f64::from(frame.scale);
+            (rect(frame.bounds, scale), rect(frame.visible, scale))
+        }));
     }
 }
