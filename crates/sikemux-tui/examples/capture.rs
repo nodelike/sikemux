@@ -12,6 +12,9 @@
     reason = "a developer tool"
 )]
 
+// rustfmt reaches this module through the tests. The push check formats this file with only
+// its own folder beside it, where the path leads nowhere.
+#[rustfmt::skip]
 #[path = "../tests/support/mod.rs"]
 mod support;
 
