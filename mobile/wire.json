@@ -84,6 +84,8 @@
     "takeOverChief",
     "takeStep",
     "takeoverTabClosed",
+    "terminalText",
+    "typeInTerminal",
     "undoOverrule",
     "useAgentReset"
   ]

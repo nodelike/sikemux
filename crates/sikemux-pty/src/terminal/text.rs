@@ -98,6 +98,23 @@ impl Terminal {
         )
     }
 
+    /// Up to the last `max_lines` terminal rows, history and screen.
+    pub fn tail_text(&self, max_lines: usize) -> String {
+        let count = u64::try_from(max_lines.max(1)).unwrap_or(u64::MAX);
+        let last = self.last_line();
+        let first = last.saturating_sub(count - 1).max(self.first_line());
+        self.text(
+            GridPoint {
+                line: first,
+                col: 0,
+            },
+            GridPoint {
+                line: last,
+                col: u16::MAX,
+            },
+        )
+    }
+
     /// The screen's text the way agent detection reads it: rows that wrapped
     /// joined, blanks after a row's last character and empty rows at the
     /// bottom left out.

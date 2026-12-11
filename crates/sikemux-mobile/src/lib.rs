@@ -20,7 +20,6 @@ use sikemux_wire::protocol::{
     ask, ask::Ask, CallId, Event, NotifyPrefs, PermissionMode, Request, StreamId, WindowCall,
     MAX_ATTACHMENT_BYTES, OLDEST_PROTOCOL_VERSION, WAKE_WAIT,
 };
-use sikemux_wire::terminal::TerminalInput;
 use tokio::sync::mpsc;
 
 mod records;
@@ -917,35 +916,6 @@ impl Connection {
             .await?
             .map_err(|error| invalid(format!("could not save the file: {error}")))?;
         Ok(records::json(&result))
-    }
-
-    /// Everything a terminal on the host holds, its history then its screen.
-    pub async fn terminal_text(&self, session: u64) -> Result<String, MobileError> {
-        self.ask(ask::TerminalText {
-            id: session,
-            range: None,
-        })
-        .await
-    }
-
-    pub async fn type_in_terminal(
-        &self,
-        session: u64,
-        text: String,
-        enter: bool,
-    ) -> Result<(), MobileError> {
-        if !text.is_empty() {
-            let input = TerminalInput::Text { text };
-            self.ask(ask::TerminalInput { id: session, input }).await?;
-        }
-        if enter {
-            let input = TerminalInput::Key {
-                key: "Enter".into(),
-                mods: Default::default(),
-            };
-            self.ask(ask::TerminalInput { id: session, input }).await?;
-        }
-        Ok(())
     }
 
     pub async fn cancel(&self, agent_id: String) -> Result<(), MobileError> {
