@@ -1,0 +1,52 @@
+---
+source: crates/sikemux-tui/tests/snapshots.rs
+expression: text
+---
+ ◆ sikemux  ·  sikemux (main*)   ! 1 waiting                                                                                  CPU 24%  ● local v0.6.7-nightly.3
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▾ HOSTS ───────────────────│ ◆ @CLI  Sikemux TUI                                              Gemini 4 Neon · Working │ AGENTS (3)   FILES (4)
+ ● This host       4 agents │──────────────────────────────────────────────────────────────────────────────────────────│──────────────━━━━━━━━━─────────────────
+ ● Mac Studio            on │                                                                                          │ main ↑2 · 4 changed ──────────────────
+ ● gpu-runner-01         on │   Rule           Where         Check                                                     │ A …/sikemux-tui/src/terminal.rs   @CLI
+ ○ MacBook Air         away │   ────────────────────────────────────────────────────────────────────────────────────   │ M …/src/server/local_peer.rs      @CLI
+                            │   Sync frames    terminal.rs   Every draw sits inside one synchronized update, so a      │ A crates/sikemux-tui/src/text.rs
+ ▾ PROJECTS ────────────────│                                slow terminal never shows half a frame                    │ A …/sikemux-tui/src/ui/transcript.rs
+ ▾ ● sikemux             !1 │   ────────────────────────────────────────────────────────────────────────────────────   │
+   ├ ◎ Agents             3 │   Width oracle   text.rs       One function measures every cell, CJK and emoji           │
+   ├ ± Changes         4 ↑2 │                                included                                                  │
+   └ ! Asks               1 │   ────────────────────────────────────────────────────────────────────────────────────   │
+ ▸ ● sikemux-front        1 │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │
+ ▸ ◦ benchnode              │                                                                                          │
+                            │   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   │
+                            │     rust                                                                                 │ …/src/server/local_peer.rs ───────────
+                            │     fn tui_identity(pid: u32) -> LocalIdentity {                                         │  ··· 184 unchanged lines ···
+                            │         let from_agent = callers::agent_of(pid).is_some();                               │ 185       if matches_app_path {
+                            │         LocalIdentity { peer: if from_agent { Peer::Local } else { Peer::App },          │ 186           return LocalIdentity {
+                            │         sikemux_binary: true }                                                           │ 187               peer: Peer::App,
+                            │     }                                                                                    │ 188               sikemux_binary…
+                            │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   │ 189           };
+                            │                                                                                          │ 190       }
+                            │   │ Clippy next, then the snapshot pass at four terminal sizes.                          │ 191 -     // TUI fell through to…
+                            │                                                                                          │ 191 +     if matches_tui {
+                            │   ● 2 tool calls ›                                                                       │ 192 +         return tui_identity(pid…
+                            │                                                                                          │ 193 +     }
+                            │   ◆ Run cargo clippy -p sikemux-tui --all-targets                                        │ 194       LocalIdentity {
+                            │                                                                                         ┃│
+                            │ ╭──────────────────────────────────────────────────────────────────────────────────────╮ │
+                            │ │ ? @CLI TUI auth policy                                                               │ │
+                            │ │   Confirm trusting signed sikemux-tui as Peer::App outside agent shells? Pick:       │ │
+                            │ │   Approve it behind the PID-tree guard, so a shell an agent started still gets       │ │
+                            │ │   Peer::Local.                                                                       │ │
+                            │ │   [1] Approve PID-tree guarded Peer::App (recommended)                               │ │
+                            │ │   [2] Keep local socket read-only                                                    │ │
+                            │ │   Against: Requires signed identifier on release macOS builds.                       │ │
+                            │ │   1-4 pick  s snooze 30m  x hand back                                                │ │
+                            │ ╰──────────────────────────────────────────────────────────────────────────────────────╯ │
+                            │  Mention                                               ↑↓ move · Tab insert · Esc close  │
+                            │  @Chief  claude · Ready                                                                  │
+                            │ ╭──────────────────────────────────────────────────────────────────────────────────────╮ │
+                            │ │ › review [Pasted 14 lines] with @ch                                                  │ │
+                            │ ╰──────────────────────────────────────────────────────────────────────────────────────╯ │
+                            │   ● Working   Enter queue · Esc stop · Alt+S steer                     ◆ Gemini 4 Neon   │
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● This host / sikemux / main   COMPOSE                                  ? help · Tab focus · ^K switch · n new · g files · a scope · / find · f folds · y copy

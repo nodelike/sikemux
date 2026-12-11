@@ -1,0 +1,38 @@
+[package]
+name = "sikemux-tui"
+version.workspace = true
+edition = "2021"
+publish = false
+description = "Terminal client for Sikemux"
+
+[[bin]]
+name = "sikemux-tui"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+crossterm = { version = "0.29.0", features = ["bracketed-paste", "event-stream", "osc52", "use-dev-tty"] }
+futures-util = { version = "0.3", default-features = false }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-widget-ref"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sikemux-calls = { path = "../sikemux-calls" }
+sikemux-client = { path = "../sikemux-client" }
+sikemux-corekit = { path = "../sikemux-corekit" }
+sikemux-git = { path = "../sikemux-git" }
+sikemux-markdown = { path = "../sikemux-markdown" }
+sikemux-view = { path = "../sikemux-view" }
+sikemux-wire = { path = "../sikemux-wire" }
+textmate-highlight = { path = "../../app/crates/textmate-highlight" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+insta = "1.49.0"
+vt100 = "0.18.1"
+
+[lints]
+workspace = true

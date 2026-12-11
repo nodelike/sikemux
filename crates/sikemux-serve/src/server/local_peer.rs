@@ -26,6 +26,7 @@ use crate::host_update;
 
 /// The window's executable, beside the core's own in a build.
 const APP: &str = sikemux_process::names::APP_EXECUTABLE;
+const TUI: &str = sikemux_process::names::TUI_EXECUTABLE;
 const BUNDLED_APP: &str = "Contents/MacOS/sikemux";
 pub const BUNDLED_NOTCH: &str = "Contents/Helpers/Sikemux Notch.app";
 pub const NOTCH_EXECUTABLE: &str = "Contents/MacOS/sikemux-notch";
@@ -39,6 +40,8 @@ struct Trust {
     team_signed: bool,
     /// Empty for a core its team signed, which never trusts a path.
     app_paths: Vec<PathBuf>,
+    /// Terminal client paths trusted in unsigned/dev builds when not descended from an agent.
+    tui_paths: Vec<PathBuf>,
     /// Own executable path for unsigned/dev builds so `sikemux restart` authenticates.
     own_path: Option<PathBuf>,
     /// True when this core runs from an installed Linux system or overlay location.
@@ -72,6 +75,10 @@ fn trust() -> &'static Trust {
             Some(own) if !team_signed => app_paths_beside(own),
             _ => Vec::new(),
         };
+        let tui_paths = match &own {
+            Some(own) if !team_signed => tui_paths_beside(own),
+            _ => Vec::new(),
+        };
         let own_path = (!team_signed).then_some(own).flatten();
         #[cfg(windows)]
         let starter = if cfg!(debug_assertions) && !team_signed {
@@ -82,6 +89,7 @@ fn trust() -> &'static Trust {
         Trust {
             team_signed,
             app_paths,
+            tui_paths,
             own_path,
             installed_linux_core,
             #[cfg(windows)]
@@ -119,6 +127,17 @@ fn app_paths_beside(own: &Path) -> Vec<PathBuf> {
                 .join("examples")
                 .join(format!("remote{}", std::env::consts::EXE_SUFFIX)),
         );
+    }
+    paths
+}
+
+fn tui_paths_beside(own: &Path) -> Vec<PathBuf> {
+    let Some(directory) = own.parent() else {
+        return Vec::new();
+    };
+    let mut paths = vec![directory.join(TUI)];
+    if host_update::is_installed_core(own) {
+        paths.push(PathBuf::from(host_update::SYSTEM_TUI));
     }
     paths
 }
@@ -196,6 +215,14 @@ fn classify(credentials: &Credentials) -> LocalIdentity {
             sikemux_binary: true,
         };
     }
+    let matches_tui = examined.signed_tui
+        || examined.program.as_ref().is_some_and(|program| {
+            trust.tui_paths.contains(program)
+                || (trust.installed_linux_core && trusted_overlay_tui(program))
+        });
+    if matches_tui {
+        return tui_identity(pid);
+    }
     let matches_own_path = examined.program.as_ref().is_some_and(|program| {
         trust.own_path.as_ref() == Some(program)
             || (trust.installed_linux_core && trusted_overlay_core(program))
@@ -204,6 +231,46 @@ fn classify(credentials: &Credentials) -> LocalIdentity {
         peer: Peer::Local,
         sikemux_binary: examined.signed_team || matches_own_path,
     }
+}
+
+/// Grants `Peer::App` to `sikemux-tui` only outside active agent process trees.
+/// An agent spawning `sikemux-tui` inside a PTY is downgraded to read-only `Peer::Local`.
+fn tui_identity(pid: u32) -> LocalIdentity {
+    let descended_from_agent = sikemux_agents::callers::agent_of(pid).is_some();
+    LocalIdentity {
+        peer: if descended_from_agent {
+            Peer::Local
+        } else {
+            Peer::App
+        },
+        sikemux_binary: true,
+    }
+}
+
+#[cfg(unix)]
+fn trusted_overlay_tui(program: &Path) -> bool {
+    is_trusted_overlay_tui_under(
+        Path::new(host_update::OVERLAY_ROOT),
+        Path::new(host_update::VERSIONS_DIR),
+        program,
+        0,
+    )
+}
+
+#[cfg(not(unix))]
+fn trusted_overlay_tui(_program: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_trusted_overlay_tui_under(
+    overlay_root: &Path,
+    versions_dir: &Path,
+    program: &Path,
+    expected_uid: u32,
+) -> bool {
+    host_update::is_overlay_tui_under(versions_dir, program)
+        && is_owned_and_protected(overlay_root, program, expected_uid)
 }
 
 #[cfg(unix)]
@@ -334,6 +401,8 @@ fn own_executable() -> Option<PathBuf> {
 struct Examined {
     /// Signed by Sikemux's team as its app or notch.
     signed_app: bool,
+    /// Signed by Sikemux's team as its terminal client (`sikemux-tui`).
+    signed_tui: bool,
     /// Signed by Sikemux's team (any Sikemux binary, including the CLI).
     signed_team: bool,
     program: Option<PathBuf>,
@@ -362,6 +431,8 @@ mod platform {
         r#" and (identifier "com.nodelike.sikemux" or identifier "com.nodelike.sikemux.notch")"#
     );
 
+    const SIGNED_TUI: &str = concat!(team!(), r#" and identifier "com.nodelike.sikemux.tui""#);
+
     pub fn own_code_signed_by_team() -> bool {
         let Ok(code) = SecCode::for_self(Flags::NONE) else {
             return false;
@@ -383,6 +454,7 @@ mod platform {
         let Ok(code) = SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE) else {
             return Examined {
                 signed_app: false,
+                signed_tui: false,
                 signed_team: false,
                 program: None,
             };
@@ -390,17 +462,23 @@ mod platform {
         let signed_app = SIGNED_APP
             .parse::<SecRequirement>()
             .is_ok_and(|requirement| code.check_validity(Flags::NONE, &requirement).is_ok());
+        let signed_tui = !signed_app
+            && SIGNED_TUI
+                .parse::<SecRequirement>()
+                .is_ok_and(|requirement| code.check_validity(Flags::NONE, &requirement).is_ok());
         let signed_team = signed_app
+            || signed_tui
             || team!()
                 .parse::<SecRequirement>()
                 .is_ok_and(|requirement| code.check_validity(Flags::NONE, &requirement).is_ok());
-        let program = (!signed_app)
+        let program = (!signed_app && !signed_tui)
             .then(|| {
                 sikemux_process::files::real_path(code.path(Flags::NONE).ok()?.to_path()?).ok()
             })
             .flatten();
         Examined {
             signed_app,
+            signed_tui,
             signed_team,
             program,
         }
@@ -418,6 +496,7 @@ mod platform {
     pub fn examine(credentials: &Credentials) -> Examined {
         Examined {
             signed_app: false,
+            signed_tui: false,
             signed_team: false,
             program: credentials
                 .program()
@@ -490,5 +569,21 @@ mod tests {
 
         fs::set_permissions(&ver, fs::Permissions::from_mode(0o775)).unwrap();
         assert!(!is_trusted_overlay_app_under(&root, &versions, &app, uid));
+    }
+
+    #[test]
+    fn tui_identity_downgrades_agent_descendants_to_local() {
+        let mut child = sikemux_process::user_environment::command("/bin/sh")
+            .args(["-c", "sleep 2"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert_eq!(tui_identity(pid).peer, Peer::App);
+        sikemux_agents::callers::started(pid, "agent-tui-auth-test");
+        let downgraded = tui_identity(pid);
+        assert_eq!(downgraded.peer, Peer::Local);
+        assert!(downgraded.sikemux_binary);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

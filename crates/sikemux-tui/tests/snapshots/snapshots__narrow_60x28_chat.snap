@@ -1,0 +1,32 @@
+---
+source: crates/sikemux-tui/tests/snapshots.rs
+expression: text
+---
+ 1 Projects · 2 Chat · 3 Agents · 4 Files  !1
+────────────────────────────────────────────────────────────
+ ◆ @CLI  Sikemux TUI                Gemini 4 Neon · Working
+────────────────────────────────────────────────────────────
+   │ Clippy next, then the snapshot pass at four terminal
+   │ sizes.
+
+   ● 2 tool calls ›
+
+   ◆ Run cargo clippy -p sikemux-tui --all-targets
+                                                           ┃
+ ╭────────────────────────────────────────────────────────╮
+ │ ? @CLI TUI auth policy                                 │
+ │   Confirm trusting signed sikemux-tui as Peer::App     │
+ │   outside agent shells? Pick: Approve it behind the    │
+ │   PID-tree guard, so a shell an agent started still…   │
+ │   [1] Approve PID-tree guarded Peer::App (recommended) │
+ │   [2] Keep local socket read-only                      │
+ │   Against: Requires signed identifier on release       │
+ │            macOS builds.                               │
+ │   1-4 pick  s snooze 30m  x hand back                  │
+ ╰────────────────────────────────────────────────────────╯
+ ╭────────────────────────────────────────────────────────╮
+ │ › Steer @CLI or queue a follow-up…                     │
+ ╰────────────────────────────────────────────────────────╯
+   ● Working   Enter queue · Esc stop     ◆ Gemini 4 Neon
+────────────────────────────────────────────────────────────
+  COMPOSE    ? help · 1-4 views · n new · a scope · ^Q quit

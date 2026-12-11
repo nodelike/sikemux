@@ -1,0 +1,32 @@
+---
+source: crates/sikemux-tui/tests/snapshots.rs
+expression: text
+---
+ 1 Projects · 2 Chat · 3 Agents · 4 Files  !1
+────────────────────────────────────────────────────────────
+ ▾ HOSTS ───────────────────────────────────────────────────
+ ● This host                                       4 agents
+ ● Mac Studio                                            on
+ ● gpu-runner-01                                         on
+ ○ MacBook Air                                         away
+
+ ▾ PROJECTS ────────────────────────────────────────────────
+ ▾ ● sikemux                                             !1
+   ├ ◎ Agents                                             3
+   ├ ± Changes                                         4 ↑2
+   └ ! Asks                                               1
+ ▸ ● sikemux-front                                        1
+ ▸ ◦ benchnode
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────
+  PROJECTS   ? help · 1-4 views · n new · a scope · ^Q quit

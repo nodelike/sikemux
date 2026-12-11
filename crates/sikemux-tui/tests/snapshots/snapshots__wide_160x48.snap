@@ -1,0 +1,52 @@
+---
+source: crates/sikemux-tui/tests/snapshots.rs
+expression: text
+---
+ ◆ sikemux  ·  sikemux (main*)   ! 1 waiting                                                                                  CPU 24%  ● local v0.6.7-nightly.3
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▾ HOSTS ───────────────────│ ◆ @CLI  Sikemux TUI                                              Gemini 4 Neon · Working │ AGENTS (3)   FILES (4)
+ ● This host       4 agents │──────────────────────────────────────────────────────────────────────────────────────────│─━━━━━━━━━━─────────────────────────────
+ ● Mac Studio            on │   • Single Unicode width oracle (unicode-segmentation + unicode-width) verified on       │  sikemux   All projects 4
+ ● gpu-runner-01         on │     日本語 and https://docs.sikemux.com/cli-tui                                          │
+ ○ MacBook Air         away │                                                                                          │ ◆ @Chief                Chief of staff
+                            │   Rule           Where         Check                                                     │ ├ ◆ ! Sikemux TUI              @CLI ?1
+ ▾ PROJECTS ────────────────│   ────────────────────────────────────────────────────────────────────────────────────   │ └ ◈ Process GitHub PR Event @Velzard •
+ ▾ ● sikemux             !1 │   Sync frames    terminal.rs   Every draw sits inside one synchronized update, so a      │
+   ├ ◎ Agents             3 │                                slow terminal never shows half a frame                    │ PINNED ───────────────────────────────
+   ├ ± Changes         4 ↑2 │   ────────────────────────────────────────────────────────────────────────────────────   │ ✦ Release notes and DMG size         ★
+   └ ! Asks               1 │   Width oracle   text.rs       One function measures every cell, CJK and emoji           │ ◆ Mobile Story Deck sync             ★
+ ▸ ● sikemux-front        1 │                                included                                                  │
+ ▸ ◦ benchnode              │   ────────────────────────────────────────────────────────────────────────────────────   │ RECENT ───────────────────────────────
+                            │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │ ✦ Story Deck Round 2 polish        39m
+                            │                                                                                          │ ◈ Audit local_peer PID check        1h
+                            │   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   │ ◆ Compare terminal composers        4h
+                            │     rust                                                                                 │
+                            │     fn tui_identity(pid: u32) -> LocalIdentity {                                         │
+                            │         let from_agent = callers::agent_of(pid).is_some();                               │
+                            │         LocalIdentity { peer: if from_agent { Peer::Local } else { Peer::App },          │
+                            │         sikemux_binary: true }                                                           │
+                            │     }                                                                                    │
+                            │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   │
+                            │                                                                                          │
+                            │   │ Clippy next, then the snapshot pass at four terminal sizes.                          │
+                            │                                                                                          │
+                            │   ● 2 tool calls ›                                                                       │
+                            │                                                                                          │
+                            │   ◆ Run cargo clippy -p sikemux-tui --all-targets                                        │
+                            │                                                                                         ┃│
+                            │ ╭──────────────────────────────────────────────────────────────────────────────────────╮ │
+                            │ │ ? @CLI TUI auth policy                                                               │ │
+                            │ │   Confirm trusting signed sikemux-tui as Peer::App outside agent shells? Pick:       │ │
+                            │ │   Approve it behind the PID-tree guard, so a shell an agent started still gets       │ │
+                            │ │   Peer::Local.                                                                       │ │
+                            │ │   [1] Approve PID-tree guarded Peer::App (recommended)                               │ │
+                            │ │   [2] Keep local socket read-only                                                    │ │
+                            │ │   Against: Requires signed identifier on release macOS builds.                       │ │
+                            │ │   1-4 pick  s snooze 30m  x hand back                                                │ │
+                            │ ╰──────────────────────────────────────────────────────────────────────────────────────╯ │
+                            │ ╭──────────────────────────────────────────────────────────────────────────────────────╮ │
+                            │ │ › Steer @CLI or queue a follow-up…                                                   │ │
+                            │ ╰──────────────────────────────────────────────────────────────────────────────────────╯ │
+                            │   ● Working   Enter queue · Esc stop · Alt+S steer                     ◆ Gemini 4 Neon   │
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ● This host / sikemux / main   COMPOSE                                  ? help · Tab focus · ^K switch · n new · g files · a scope · / find · f folds · y copy
