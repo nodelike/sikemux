@@ -2,9 +2,10 @@
 
 mod delimited;
 mod grid;
+mod workbook;
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableSelection, TableState};
 use gpui_kit::component::theme::Theme as KitTheme;
@@ -47,6 +48,14 @@ fn extension(path: &Path) -> String {
 pub(crate) struct Sheet {
     grid: Option<Grid>,
     reading: Option<Task<()>>,
+    book: Option<Book>,
+}
+
+/// The workbook a table shows one sheet of.
+struct Book {
+    path: PathBuf,
+    names: Vec<String>,
+    shown: usize,
 }
 
 pub(crate) fn table(window: &mut Window, cx: &mut App) -> Entity<TableState<Sheet>> {
@@ -85,6 +94,58 @@ pub(crate) fn show(table: &Entity<TableState<Sheet>>, read: Task<Grid>, cx: &mut
         });
     });
     table.update(cx, |table, _| table.delegate_mut().reading = Some(reading));
+}
+
+/// Reads the workbook at `path` away from the window and shows the sheet shown before, or its
+/// first; the task fails with why when the workbook cannot be read.
+pub(crate) fn show_book(
+    table: &Entity<TableState<Sheet>>,
+    path: PathBuf,
+    cx: &mut App,
+) -> Task<Result<(), String>> {
+    let shown = (table.read(cx).delegate().book.as_ref()).map_or(0, |book| book.shown);
+    let opening = path.clone();
+    let open = cx.background_spawn(async move { workbook::open(&opening, shown) });
+    let weak = table.downgrade();
+    cx.spawn(async move |cx| {
+        let opened = open.await?;
+        weak.update(cx, |table, cx| {
+            let sheet = table.delegate_mut();
+            sheet.reading = None;
+            sheet.grid = Some(opened.grid);
+            sheet.book = Some(Book {
+                path,
+                names: opened.names,
+                shown: opened.shown,
+            });
+            table.refresh(cx);
+        })
+        .map_err(|error| error.to_string())
+    })
+}
+
+/// Shows the workbook's sheet `ix`, counted from 0.
+pub(crate) fn show_sheet(table: &Entity<TableState<Sheet>>, ix: usize, cx: &mut App) {
+    let picked = table.update(cx, |table, cx| {
+        let sheet = table.delegate_mut();
+        let book = sheet.book.as_mut().filter(|book| book.shown != ix)?;
+        let name = book.names.get(ix)?.clone();
+        book.shown = ix;
+        let path = book.path.clone();
+        sheet.grid = None;
+        table.refresh(cx);
+        Some((path, name))
+    });
+    if let Some((path, name)) = picked {
+        let read = cx.background_spawn(async move { workbook::sheet(&path, &name) });
+        show(table, read, cx);
+    }
+}
+
+/// The workbook's sheets, and which is shown.
+pub(crate) fn sheets(table: &TableState<Sheet>) -> Option<(&[String], usize)> {
+    let book = table.delegate().book.as_ref()?;
+    Some((&book.names, book.shown))
 }
 
 pub(crate) fn view(table: &Entity<TableState<Sheet>>) -> AnyElement {

@@ -25,6 +25,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 jpeg-decoder = { version = "0.3", default-features = false }
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+calamine = { version = "0.40", features = ["dates"] }
 libc = "0.2"
 # The same GPUI as GPUI Kit's, named `gpui` for the macros that expand to it.
 gpui = { package = "gpui-pre", version = "=0.3.10" }
