@@ -3,8 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -433,10 +434,97 @@ pub fn redact_value(val: &mut Value, secrets: &[String]) {
             }
         }
         Value::Object(map) => {
-            for v in map.values_mut() {
+            let skip_image_data = is_encoded_image_payload(map);
+            for (key, v) in map.iter_mut() {
+                if skip_image_data && key == "data" {
+                    continue;
+                }
                 redact_value(v, secrets);
             }
         }
         _ => {}
+    }
+}
+
+fn is_encoded_image_payload(map: &Map<String, Value>) -> bool {
+    let Some(mime) = map.get("mimeType").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(data) = map.get("data").and_then(Value::as_str) else {
+        return false;
+    };
+    is_valid_raster_image_base64(mime, data)
+}
+
+fn is_valid_raster_image_base64(mime: &str, data: &str) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let media_type = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return false;
+    };
+    match media_type.as_str() {
+        "image/jpeg" | "image/jpg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/webp" => bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_value_preserves_inline_screenshot_base64_and_redacts_text() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend((0..66_000usize).map(|i| ((i.wrapping_mul(37) ^ (i >> 2)) & 0xFF) as u8));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        assert!(b64.len() > 66_450);
+
+        let colliding_cvc = b64.get(66_442..66_445).unwrap().to_owned();
+        let secrets = vec!["s3cr3t-pass".to_owned(), colliding_cvc.clone()];
+
+        let mut payload = json!({
+            "ok": true,
+            "mimeType": "image/png",
+            "data": b64,
+            "value": {
+                "title": format!("Window s3cr3t-pass {colliding_cvc}"),
+                "screenshot": {
+                    "mimeType": "image/png",
+                    "data": b64,
+                }
+            }
+        });
+        redact_value(&mut payload, &secrets);
+
+        assert_eq!(payload["data"].as_str(), Some(b64.as_str()));
+        assert_eq!(
+            payload["value"]["screenshot"]["data"].as_str(),
+            Some(b64.as_str())
+        );
+        assert!(!payload["value"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("s3cr3t-pass"));
+        assert!(!payload["value"]["title"]
+            .as_str()
+            .unwrap()
+            .contains(&colliding_cvc));
+
+        let mut forged = json!({
+            "mimeType": "image/png",
+            "data": "plaintext s3cr3t-pass",
+        });
+        redact_value(&mut forged, &secrets);
+        assert!(!forged["data"].as_str().unwrap().contains("s3cr3t-pass"));
     }
 }

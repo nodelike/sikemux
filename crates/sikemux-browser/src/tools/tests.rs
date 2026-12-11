@@ -47,6 +47,86 @@ fn blind_fill_redaction_scrubs_outputs_errors_and_cleans_staged_files() {
 }
 
 #[test]
+#[allow(clippy::unwrap_used)]
+fn blind_fill_redaction_preserves_inline_image_base64_and_redacts_metadata() {
+    use base64::Engine as _;
+
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpeg.extend((0..66_000usize).map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xFF) as u8));
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    assert!(b64.len() > 66_450);
+
+    let colliding_cvc = b64.get(66_442..66_445).unwrap().to_owned();
+    let secrets = vec!["4242424242424242".to_owned(), colliding_cvc.clone()];
+
+    let mut screenshot = json!({
+        "tabId": "tab-1",
+        "url": format!("https://checkout.example/?cvc={colliding_cvc}"),
+        "title": "Card 4242424242424242",
+        "mimeType": "image/jpeg",
+        "data": b64,
+        "elements": format!("[1] input {colliding_cvc}"),
+    });
+    redact_value(&mut screenshot, &secrets);
+
+    assert_eq!(screenshot["data"].as_str(), Some(b64.as_str()));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(screenshot["data"].as_str().unwrap())
+            .unwrap(),
+        jpeg
+    );
+    assert!(!screenshot["url"].as_str().unwrap().contains(&colliding_cvc));
+    assert!(!screenshot["title"]
+        .as_str()
+        .unwrap()
+        .contains("4242424242424242"));
+    assert!(!screenshot["elements"]
+        .as_str()
+        .unwrap()
+        .contains(&colliding_cvc));
+
+    let mut nested_drive = json!({
+        "result": {
+            "shot": {
+                "mimeType": "image/jpeg",
+                "data": b64,
+                "note": format!("leak {colliding_cvc}"),
+            }
+        }
+    });
+    redact_value(&mut nested_drive, &secrets);
+    assert_eq!(
+        nested_drive["result"]["shot"]["data"].as_str(),
+        Some(b64.as_str())
+    );
+    assert!(!nested_drive["result"]["shot"]["note"]
+        .as_str()
+        .unwrap()
+        .contains(&colliding_cvc));
+
+    let mut forged = json!({
+        "mimeType": "image/png",
+        "data": format!("exfiltrated 4242424242424242 and {colliding_cvc}"),
+    });
+    redact_value(&mut forged, &secrets);
+    assert!(!forged["data"]
+        .as_str()
+        .unwrap()
+        .contains("4242424242424242"));
+    assert!(!forged["data"].as_str().unwrap().contains(&colliding_cvc));
+
+    let mut svg = json!({
+        "mimeType": "image/svg+xml",
+        "data": format!("<svg>4242424242424242 {colliding_cvc}</svg>"),
+    });
+    redact_value(&mut svg, &secrets);
+    assert!(!svg["data"].as_str().unwrap().contains("4242424242424242"));
+    assert!(!svg["data"].as_str().unwrap().contains(&colliding_cvc));
+}
+
+#[test]
 fn looking_at_the_page_with_no_tab_leaves_the_desk_shut() {
     assert!(!brings_the_desk_out("browser.state", false));
     assert!(!brings_the_desk_out("browser.page", false));

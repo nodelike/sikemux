@@ -699,7 +699,7 @@ fn shrink_for_model_caps_resolution_and_compresses_page_previews() {
         .encode_image(&img)
         .unwrap();
     let input_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_q82);
-    let shrunk = shrink::for_model(&input_b64, "image/jpeg");
+    let shrunk = shrink::for_model(&input_b64, "image/jpeg").unwrap();
     assert_eq!(shrunk.mime_type, "image/jpeg");
     assert!(shrunk.scale.is_some());
     assert!(
@@ -713,6 +713,63 @@ fn shrink_for_model_caps_resolution_and_compresses_page_previews() {
         .unwrap();
     let parsed = image::load_from_memory(&decoded).unwrap();
     assert!(parsed.width().max(parsed.height()) <= shrink::LONGEST_SIDE);
+}
+
+#[test]
+fn large_inline_screenshot_keeps_valid_base64_and_rejects_corrupted_base64() {
+    use base64::Engine as _;
+    use image::codecs::jpeg::JpegEncoder;
+    use std::io::Cursor;
+
+    let img = image::RgbImage::from_fn(900, 900, |x, y| {
+        let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(73)) & 0xFF) as u8;
+        image::Rgb([v, v.wrapping_add(41), v.wrapping_mul(3)])
+    });
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 92)
+        .encode_image(&img)
+        .unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    assert!(b64.len() > 66_442);
+
+    let manifest = Manifest::load();
+    let tool = manifest.tool("browser_screenshot").unwrap();
+    let reply = answer(
+        tool,
+        Ok(json!({
+            "tabId": "tab-1",
+            "title": "Checkout",
+            "url": "https://workspace.google.com/u/4/checkout/payment",
+            "mimeType": "image/jpeg",
+            "data": b64,
+        })),
+    );
+    let blocks = reply["content"].as_array().unwrap();
+    assert_eq!(blocks[0]["type"], json!("image"));
+    let out_b64 = blocks[0]["data"].as_str().unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(out_b64)
+        .expect("inline screenshot base64 must stay valid");
+    assert!(image::load_from_memory(&decoded).is_ok());
+
+    let mut corrupted = b64;
+    corrupted.replace_range(66_442..66_445, "••••••••");
+    let bad_reply = answer(
+        tool,
+        Ok(json!({
+            "tabId": "tab-1",
+            "title": "Checkout",
+            "url": "https://workspace.google.com/u/4/checkout/payment",
+            "mimeType": "image/jpeg",
+            "data": corrupted,
+        })),
+    );
+    let bad_blocks = bad_reply["content"].as_array().unwrap();
+    assert_eq!(bad_blocks[0]["type"], json!("text"));
+    assert!(bad_blocks[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("invalid image/jpeg base64 payload omitted"));
 }
 
 /// The numbers drawn on an annotated picture are only useful beside the list

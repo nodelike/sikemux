@@ -4,7 +4,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 
-use serde_json::Value;
+use base64::Engine as _;
+use serde_json::{Map, Value};
 
 /// Host-resolved Vault payload, strictly consumed inside the browser engine and never echoed
 /// back to agents.
@@ -92,10 +93,46 @@ pub fn redact_value(value: &mut Value, secrets: &[String]) {
             }
         }
         Value::Object(map) => {
-            for val in map.values_mut() {
+            let skip_image_data = is_encoded_image_payload(map);
+            for (key, val) in map.iter_mut() {
+                if skip_image_data && key == "data" {
+                    continue;
+                }
                 redact_value(val, secrets);
             }
         }
         _ => {}
+    }
+}
+
+fn is_encoded_image_payload(map: &Map<String, Value>) -> bool {
+    let Some(mime) = map.get("mimeType").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(data) = map.get("data").and_then(Value::as_str) else {
+        return false;
+    };
+    is_valid_raster_image_base64(mime, data)
+}
+
+fn is_valid_raster_image_base64(mime: &str, data: &str) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let media_type = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return false;
+    };
+    match media_type.as_str() {
+        "image/jpeg" | "image/jpg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/webp" => bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        _ => false,
     }
 }

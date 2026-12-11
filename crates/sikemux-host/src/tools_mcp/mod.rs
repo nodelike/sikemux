@@ -1158,16 +1158,20 @@ fn content_for(kind: Option<&str>, value: &Value) -> Vec<Value> {
             .and_then(Value::as_str)
             .unwrap_or("image/png");
         let saved_path = field("path");
-        let loaded = if let Some(data) = value.get("data").and_then(Value::as_str) {
-            Some((shrink::for_model(data, mime_type), true))
-        } else if !saved_path.is_empty() {
-            std::fs::read(saved_path)
-                .ok()
-                .and_then(|bytes| shrink::for_model_file(&bytes, mime_type))
-                .map(|pic| (pic, false))
-        } else {
-            None
-        };
+        let loaded = value
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(|data| shrink::for_model(data, mime_type))
+            .map(|pic| (pic, true))
+            .or_else(|| {
+                if saved_path.is_empty() {
+                    return None;
+                }
+                std::fs::read(saved_path)
+                    .ok()
+                    .and_then(|bytes| shrink::for_model_file(&bytes, mime_type))
+                    .map(|pic| (pic, false))
+            });
         if let Some((picture, show_scale)) = loaded {
             let mut caption = format!("{} {}", field("title"), field("url"))
                 .trim()
@@ -1237,12 +1241,17 @@ fn picture(value: &Value) -> Vec<Value> {
     }
     match mime_type {
         Some(mime_type) if mime_type.starts_with("image/") => {
-            let picture = shrink::for_model(data, mime_type);
-            let mut caption = rest.to_string();
-            if let Some(scale) = picture.scale {
-                caption.push_str(&scaled_note(scale));
+            if let Some(picture) = shrink::for_model(data, mime_type) {
+                let mut caption = rest.to_string();
+                if let Some(scale) = picture.scale {
+                    caption.push_str(&scaled_note(scale));
+                }
+                vec![image_block(&picture), text(&caption)]
+            } else {
+                vec![text(&format!(
+                    "{rest} (invalid {mime_type} base64 payload omitted)"
+                ))]
             }
-            vec![image_block(&picture), text(&caption)]
         }
         _ => vec![text(&format!(
             "{rest} ({} bytes of {} left out)",

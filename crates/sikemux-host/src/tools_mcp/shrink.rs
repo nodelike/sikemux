@@ -22,13 +22,20 @@ pub struct Picture {
 
 /// `data`, base64 of a `mime_type` picture, fitted inside [`LONGEST_SIDE`] and
 /// sent as JPEG. A picture already small enough, one with see-through parts
-/// JPEG cannot keep, or one that cannot be read, is passed on as it came.
-pub fn for_model(data: &str, mime_type: &str) -> Picture {
-    shrunk(data, mime_type).unwrap_or_else(|| Picture {
-        data: data.to_owned(),
-        mime_type: mime_type.to_owned(),
-        scale: None,
-    })
+/// JPEG cannot keep, or one that cannot be decoded as an image is passed on as
+/// it came if its base64 is valid; malformed base64 returns `None`.
+pub fn for_model(data: &str, mime_type: &str) -> Option<Picture> {
+    if let Some(picture) = shrunk(data, mime_type) {
+        return Some(picture);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()
+        .map(|_| Picture {
+            data: data.to_owned(),
+            mime_type: mime_type.to_owned(),
+            scale: None,
+        })
 }
 
 const MAX_INLINE_FILE_BYTES: usize = 256 * 1024;
