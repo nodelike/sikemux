@@ -211,7 +211,17 @@ impl Workbench {
 
     /// Asks a new chat's agent again which models it offers, when the core's list may be out of
     /// date. A host whose core predates this does not know the method, which nobody needs to hear.
-    pub fn read_models(&self, agent: &str) {
+    pub fn read_models(&mut self, agent: &str) {
+        if let Some(chat) = self.chats.open.get_mut(agent) {
+            if chat.move_failed {
+                chat.forget_choices();
+                self.ask_chat(crate::core::ChatAsk::Restart {
+                    agent: agent.to_owned(),
+                    held: true,
+                });
+                return;
+            }
+        }
         drop(
             self.chat_target(agent)
                 .request_typed::<call::ReadModels>(AgentParams {

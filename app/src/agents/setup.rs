@@ -178,10 +178,17 @@ pub struct Setup {
     exits: Vec<(SessionId, Option<u32>)>,
     /// Open in-transcript sign-in cards waiting on a remote harness install `(host_id, kind) -> card_agent_id`.
     card_waits: HashMap<(Option<String>, String), String>,
+    remote_installs: HashMap<(String, String), RemoteInstall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RemoteInstall {
+    Starting { accepted: bool },
+    Failed(String),
 }
 
 /// How an install running with no sheet is going.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installing {
     Running,
     Failed,
@@ -270,6 +277,81 @@ impl Setup {
         })
     }
 
+    pub fn installing_on(&self, place: &Place, kind: &str) -> Option<Installing> {
+        match place {
+            Place::This => self.installing(kind),
+            Place::Account(host) => {
+                if let Some(state) = self.remote_installs.get(&(host.clone(), kind.to_owned())) {
+                    return Some(match state {
+                        RemoteInstall::Starting { .. } => Installing::Running,
+                        RemoteInstall::Failed(_) => Installing::Failed,
+                    });
+                }
+                let found = self
+                    .on(place)
+                    .and_then(|list| list.iter().find(|agent| agent.kind == kind))?;
+                if !matches!(
+                    found.status,
+                    AgentStatus::Missing | AgentStatus::Broken { .. }
+                ) {
+                    return None;
+                }
+                match &found.updating {
+                    Some(Updating::Queued | Updating::Running { .. }) => Some(Installing::Running),
+                    Some(Updating::Failed { .. }) => Some(Installing::Failed),
+                    None => None,
+                }
+            }
+        }
+    }
+
+    pub fn install_detail_on(&self, place: &Place, kind: &str) -> Option<&str> {
+        let Place::Account(host) = place else {
+            return None;
+        };
+        if let Some(RemoteInstall::Failed(reason)) =
+            self.remote_installs.get(&(host.clone(), kind.to_owned()))
+        {
+            return Some(reason.as_str());
+        }
+        let found = self
+            .on(place)
+            .and_then(|list| list.iter().find(|agent| agent.kind == kind))?;
+        if !matches!(
+            found.status,
+            AgentStatus::Missing | AgentStatus::Broken { .. }
+        ) {
+            return None;
+        }
+        match &found.updating {
+            Some(Updating::Running { said }) => said.as_deref(),
+            Some(Updating::Failed { reason }) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    fn note_remote_install_started(&mut self, host: String, kind: String) {
+        self.remote_installs
+            .insert((host, kind), RemoteInstall::Starting { accepted: false });
+    }
+
+    fn note_remote_install_rpc(&mut self, host: &str, kind: &str, result: Result<(), String>) {
+        let key = (host.to_owned(), kind.to_owned());
+        match result {
+            Ok(()) => {
+                if let Some(RemoteInstall::Starting { accepted }) =
+                    self.remote_installs.get_mut(&key)
+                {
+                    *accepted = true;
+                }
+            }
+            Err(reason) => {
+                self.remote_installs
+                    .insert(key, RemoteInstall::Failed(reason));
+            }
+        }
+    }
+
     fn begin_read(&mut self, reached_hosts: &[String]) -> u64 {
         self.read_generation = self.read_generation.wrapping_add(1);
         self.checking = true;
@@ -301,6 +383,22 @@ impl Setup {
     fn apply_remote_result(&mut self, generation: u64, host: String, found: Vec<Found>) -> bool {
         if self.read_generation != generation {
             return false;
+        }
+        for agent in &found {
+            let key = (host.clone(), agent.kind.clone());
+            let installed = !matches!(
+                agent.status,
+                AgentStatus::Missing | AgentStatus::Broken { .. }
+            );
+            let clear = agent.updating.is_some()
+                || installed
+                || matches!(
+                    self.remote_installs.get(&key),
+                    Some(RemoteInstall::Starting { accepted: true })
+                );
+            if clear {
+                self.remote_installs.remove(&key);
+            }
         }
         match self.elsewhere.iter_mut().find(|each| each.host == host) {
             Some(existing) => existing.found = found,
@@ -647,6 +745,12 @@ pub fn install_for_card(
         Place::This => None,
         Place::Account(host) => Some(host.clone()),
     };
+    if let Some(host) = &host_key {
+        bench
+            .agent_setup
+            .note_remote_install_started(host.clone(), kind.clone());
+        redraw(bench, cx);
+    }
     if let Some(card_agent_id) = card_agent_id {
         bench
             .agent_setup
@@ -670,6 +774,13 @@ pub fn install_for_card(
     cx.spawn(async move |bench, cx| {
         let answer = asked.await;
         let _ = bench.update(cx, |bench, cx| {
+            if let Some(host) = &host_key {
+                bench.agent_setup.note_remote_install_rpc(
+                    host,
+                    &kind,
+                    answer.as_ref().map(|_| ()).map_err(Clone::clone),
+                );
+            }
             if let Err(error) = answer {
                 if let Some(card_agent_id) = bench
                     .agent_setup
@@ -680,7 +791,7 @@ pub fn install_for_card(
                         .chat_target(&card_agent_id)
                         .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
                             kind,
-                            host_id: host_key,
+                            host_id: host_key.clone(),
                             missing: true,
                             signed_in: false,
                             failed: Some(error.clone()),
@@ -690,8 +801,14 @@ pub fn install_for_card(
                     crate::toast::error(t!("Could not install: {error}", error = error)),
                     cx,
                 );
+                redraw(bench, cx);
             }
-            read(bench, cx);
+            match &host_key {
+                Some(host) if bench.agent_setup.found.is_some() => {
+                    read_host(bench, host.clone(), cx);
+                }
+                _ => read(bench, cx),
+            }
         });
     })
     .detach();
@@ -1498,5 +1615,92 @@ mod tests {
         ));
         assert_eq!(setup.elsewhere.len(), 1);
         assert_eq!(setup.elsewhere[0].host, "mac-host");
+    }
+
+    #[test]
+    fn remote_install_state_tracks_start_progress_failure_and_completion() {
+        use crate::hosts::Place;
+        use sikemux_calls::agent_updates::Updating;
+
+        let mut setup = Setup::default();
+        let host = "temple".to_owned();
+        let place = Place::Account(host.clone());
+        let gen = setup.begin_read(std::slice::from_ref(&host));
+
+        let mut agy = sample_found("antigravity");
+        agy.status = AgentStatus::Missing;
+        let mut claude = sample_found("claude");
+        claude.status = AgentStatus::Ready { account: None };
+        claude.updating = Some(Updating::Running {
+            said: Some("Updating Claude...".to_owned()),
+        });
+        assert!(setup.apply_remote_result(gen, host.clone(), vec![agy, claude]));
+
+        // Updating an already-installed CLI does not report as an install.
+        assert!(setup.installing_on(&place, "claude").is_none());
+        assert!(setup.installing_on(&place, "antigravity").is_none());
+
+        // Starting an install shows Running immediately, and stays Running across RPC Ok until
+        // the next agentSetup snapshot arrives.
+        setup.note_remote_install_started(host.clone(), "antigravity".to_owned());
+        assert_eq!(
+            setup.installing_on(&place, "antigravity"),
+            Some(super::Installing::Running)
+        );
+        setup.note_remote_install_rpc(&host, "antigravity", Ok(()));
+        assert_eq!(
+            setup.installing_on(&place, "antigravity"),
+            Some(super::Installing::Running)
+        );
+
+        // Live server progress takes over on the next remote snapshot.
+        let mut running_agy = sample_found("antigravity");
+        running_agy.status = AgentStatus::Missing;
+        running_agy.updating = Some(Updating::Running {
+            said: Some("Installing agy".to_owned()),
+        });
+        assert!(setup.apply_remote_result(gen, host.clone(), vec![running_agy]));
+        assert_eq!(
+            setup.installing_on(&place, "antigravity"),
+            Some(super::Installing::Running)
+        );
+        assert_eq!(
+            setup.install_detail_on(&place, "antigravity"),
+            Some("Installing agy")
+        );
+
+        // Server install failure surfaces its reason.
+        let mut failed_agy = sample_found("antigravity");
+        failed_agy.status = AgentStatus::Missing;
+        failed_agy.updating = Some(Updating::Failed {
+            reason: "network unreachable".to_owned(),
+        });
+        assert!(setup.apply_remote_result(gen, host.clone(), vec![failed_agy]));
+        assert_eq!(
+            setup.installing_on(&place, "antigravity"),
+            Some(super::Installing::Failed)
+        );
+        assert_eq!(
+            setup.install_detail_on(&place, "antigravity"),
+            Some("network unreachable")
+        );
+
+        // Once installed (even if signed out), installing_on clears.
+        let mut installed_agy = sample_found("antigravity");
+        installed_agy.status = AgentStatus::SignedOut;
+        assert!(setup.apply_remote_result(gen, host.clone(), vec![installed_agy]));
+        assert!(setup.installing_on(&place, "antigravity").is_none());
+
+        // An RPC-level refusal (before server starts) is surfaced as Failed with its message.
+        setup.note_remote_install_started(host.clone(), "antigravity".to_owned());
+        setup.note_remote_install_rpc(&host, "antigravity", Err("owner only".to_owned()));
+        assert_eq!(
+            setup.installing_on(&place, "antigravity"),
+            Some(super::Installing::Failed)
+        );
+        assert_eq!(
+            setup.install_detail_on(&place, "antigravity"),
+            Some("owner only")
+        );
     }
 }

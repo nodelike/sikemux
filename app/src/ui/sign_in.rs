@@ -240,10 +240,19 @@ pub fn waiting(
     cancel: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
+    progress(id, words, cx).child(
+        link(SharedString::from(format!("{id}-cancel")), t!("Cancel"), cx)
+            .ml(SPACE_1)
+            .clicks(cancel),
+    )
+}
+
+pub fn progress(id: &'static str, words: impl Into<SharedString>, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .w_full()
         .h(px(ACTION))
+        .px(SPACE_3)
         .flex()
         .items_center()
         .justify_center()
@@ -254,12 +263,7 @@ pub fn waiting(
         .text_size(theme::ui_text(TEXT_SM))
         .text_color(t.text_secondary)
         .child(spinner(id, cx))
-        .child(words.into())
-        .child(
-            link(SharedString::from(format!("{id}-cancel")), t!("Cancel"), cx)
-                .ml(SPACE_1)
-                .clicks(cancel),
-        )
+        .child(div().min_w_0().truncate().child(words.into()))
 }
 
 /// A small ring with its head running round in the accent; still for a person who asked for

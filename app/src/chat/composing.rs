@@ -610,14 +610,19 @@ fn models_unread(
     };
     let account = (failure.account.as_deref())
         .or(saved.profile_id.as_deref())
-        .and_then(|id| bench.accounts.profile(id))
-        .or_else(|| bench.accounts.current(&agent.provider))
+        .and_then(|id| bench.accounts.profile_on(&agent.place, id))
+        .or_else(|| bench.accounts.current_on(&agent.place, &agent.provider))
         .map(|profile| profile.id.clone());
+    let sign_in = match (failure.kind == FailureKind::SignIn, &agent.place) {
+        (true, crate::hosts::Place::This) => account,
+        (true, crate::hosts::Place::Account(_)) => {
+            account.or_else(|| Some(crate::accounts::harness_signing_id(&agent.provider)))
+        }
+        (false, _) => None,
+    };
     crate::chat::model_picker::Unread {
         said: said.into(),
-        sign_in: account.filter(|_| {
-            failure.kind == FailureKind::SignIn && agent.place == crate::hosts::Place::This
-        }),
+        sign_in,
         retry: (failure.kind != FailureKind::SignIn).then_some(retry),
     }
 }
@@ -765,7 +770,11 @@ pub(super) fn composer(
                 .map(|failure| {
                     let (this, id) = (this.clone(), agent.id.clone());
                     let retry = Rc::new(move |_: &mut Window, cx: &mut App| {
-                        this.update(cx, |bench, _| bench.read_models(&id)).ok();
+                        this.update(cx, |bench, cx| {
+                            bench.read_models(&id);
+                            bench.redraw_composer(&id, cx);
+                        })
+                        .ok();
                     });
                     models_unread(bench, agent, saved, failure, retry)
                 }),

@@ -30,10 +30,10 @@ use rows::*;
 use serde_json::{json, Value};
 use sikemux_view::catalog::ChatDriver;
 use sikemux_view::chat::{
-    AgentLetter, AgentNotice, ChatConnection, ChatHead, ChatMessage, ChatPage, ChatPart, ChatRole,
-    ChatView, FiredRequest, LetterKind, MoveReason, NoticeSeverity, NoticeState, PartTree,
-    PermissionAsk, RestoredPart, SubagentCard, SubagentState, TeamFold, TeamLine, ToolDetail,
-    WorkFold,
+    AgentLetter, AgentNotice, ChatConnection, ChatFailure, ChatHead, ChatMessage, ChatPage,
+    ChatPart, ChatRole, ChatView, FailureKind, FiredRequest, LetterKind, MoveReason,
+    NoticeSeverity, NoticeState, PartTree, PermissionAsk, RestoredPart, SubagentCard,
+    SubagentState, TeamFold, TeamLine, ToolDetail, WorkFold,
 };
 use sikemux_view::layout::PaneKind;
 use sikemux_view::questions::{AgentQuestion, QuestionState};
@@ -965,6 +965,7 @@ pub struct Chat {
     pub(crate) outside: bool,
     /// The rows of the ask shown alone it has been given since it began showing it.
     ask_rows: usize,
+    pub(crate) move_failed: bool,
 }
 
 impl Chat {
@@ -1156,6 +1157,7 @@ impl Chat {
             narrowed: None,
             outside: false,
             ask_rows: 0,
+            move_failed: false,
         }
     }
 
@@ -1303,6 +1305,7 @@ impl Chat {
         let ask = |chat: &Self, ask: ChatAsk| chat.target.ask(Ask::Chat(ask));
         match news {
             ChatNews::Attached(attachment) | ChatNews::Arrived(attachment) => {
+                self.move_failed = false;
                 if let Some(next) = self.attached(agent, attachment, cx) {
                     ask(self, next);
                 }
@@ -1312,6 +1315,9 @@ impl Chat {
                     if matches!(composing.stage, ComposeStage::Sent(_)) {
                         composing.stage = ComposeStage::Writing;
                     }
+                }
+                if attachment.is_some() {
+                    self.move_failed = false;
                 }
                 if let Some(next) = attachment.and_then(|it| self.attached(agent, it, cx)) {
                     ask(self, next);
@@ -1370,6 +1376,7 @@ impl Chat {
             ChatNews::LeftOut { message, parts } => self.left_out(message, parts, cx),
             ChatNews::Replied { request, error } => self.replied(&request, error),
             ChatNews::TaskStopped { task, error } => self.task_stopped(&task, error),
+            ChatNews::MoveFailed { error } => self.move_failed(error),
             ChatNews::Refused { error, text } => {
                 if let Some(composing) = self.composer.as_mut() {
                     composing.refusal = Some(error.into());
@@ -1548,11 +1555,27 @@ impl Chat {
     }
 
     fn forget_choices(&mut self) {
+        self.move_failed = false;
         if let Some(state) = self.state.as_mut() {
             state.model = None;
             state.effort = None;
             state.speed = None;
+            state.models_unread = None;
         }
+        self.head_moved = true;
+    }
+
+    fn move_failed(&mut self, error: String) {
+        self.move_failed = true;
+        let head = self.state.get_or_insert_with(ChatHead::default);
+        head.models_unread = Some(ChatFailure {
+            kind: FailureKind::Other,
+            details: Some(error),
+            account: None,
+            resumes_at: None,
+            carry_on_with: None,
+            verify_at: None,
+        });
         self.head_moved = true;
     }
 

@@ -524,6 +524,7 @@ impl Workbench {
     pub fn reconnect(&mut self, agent: &str) {
         self.ask_chat(ChatAsk::Restart {
             agent: agent.to_owned(),
+            held: false,
         });
     }
 

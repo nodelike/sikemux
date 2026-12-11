@@ -680,6 +680,11 @@ impl Workbench {
             .map_or(&[], |view| view.workspace.launchers.as_slice())
     }
 
+    pub fn launchers_at(&self, place: &Place) -> &[LauncherInfo] {
+        self.view_at(place)
+            .map_or(&[], |view| view.workspace.launchers.as_slice())
+    }
+
     /// The agents the host has that run only in their own terminal, such as Pi.
     pub fn terminal_launchers(&self) -> &[LauncherInfo] {
         self.shown()
@@ -689,6 +694,12 @@ impl Workbench {
     /// Whether the host in front has the agent `provider`.
     pub fn has_agent(&self, provider: &str) -> bool {
         self.launchers().iter().any(|launcher| {
+            launcher.provider == provider && launcher.status.as_deref() != Some("missing")
+        })
+    }
+
+    pub fn has_agent_at(&self, place: &Place, provider: &str) -> bool {
+        self.launchers_at(place).iter().any(|launcher| {
             launcher.provider == provider && launcher.status.as_deref() != Some("missing")
         })
     }

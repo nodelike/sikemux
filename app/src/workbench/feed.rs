@@ -519,13 +519,16 @@ impl Workbench {
         }
         if topic == Topic::AgentStatus {
             crate::accounts::statuses_moved_on(self, &place, cx);
-            if self.agent_setup.found.is_some() {
-                match &place {
-                    Place::This => crate::agents::setup::read(self, cx),
-                    Place::Account(host) => {
-                        crate::agents::setup::read_host(self, host.clone(), cx);
-                    }
+            match &place {
+                Place::This if self.agent_setup.found.is_some() => {
+                    crate::agents::setup::read(self, cx);
                 }
+                Place::Account(host)
+                    if self.agent_setup.found.is_some() || self.agent_setup.knows(&place) =>
+                {
+                    crate::agents::setup::read_host(self, host.clone(), cx);
+                }
+                _ => {}
             }
         }
         if place != Place::This {

@@ -163,6 +163,10 @@ pub enum ChatNews {
         task: String,
         error: Option<String>,
     },
+    /// Moving or restarting a waiting chat failed before its new session attached.
+    MoveFailed {
+        error: String,
+    },
 }
 
 /// What an attached terminal sends, decoded on the core's thread.
@@ -438,9 +442,11 @@ pub enum ChatAsk {
         agent: String,
         since: Option<ChatMark>,
     },
-    /// Starts the session of a chat that dropped, and attaches to it again.
+    /// Starts the session of a chat that dropped (or waits for the person when `held`),
+    /// and attaches to it again.
     Restart {
         agent: String,
+        held: bool,
     },
     /// Moves a chat that has not started to another agent, account or model: its session
     /// stops, the core changes the agent by `patch`, and a session starts on what it is now.
@@ -547,7 +553,7 @@ impl ChatAsk {
     pub fn agent(&self) -> &str {
         match self {
             ChatAsk::Attach { agent, .. }
-            | ChatAsk::Restart { agent }
+            | ChatAsk::Restart { agent, .. }
             | ChatAsk::Move { agent, .. }
             | ChatAsk::Detach { agent }
             | ChatAsk::History { agent, .. }
@@ -1843,7 +1849,18 @@ async fn run(
                                             Some(linked) => linked.client(&host).await.ok(),
                                             None => None,
                                         }) else {
-                                            return eprintln!("sikemux: {host}'s chats are out of reach");
+                                            eprintln!("sikemux: {host}'s chats are out of reach");
+                                            if let ChatAsk::Move { agent, .. }
+                                            | ChatAsk::Restart { agent, held: true } = ask
+                                            {
+                                                let _ = updates.send(Update::Chat(
+                                                    agent,
+                                                    ChatNews::MoveFailed {
+                                                        error: format!("{host} is out of reach"),
+                                                    },
+                                                ));
+                                            }
+                                            return;
                                         };
                                         let (told, mut heard) = mpsc::unbounded_channel();
                                         let forward = tokio::spawn(async move {
@@ -2074,9 +2091,10 @@ async fn wait_to_start(
 
 async fn chat(client: &CoreClient, ask: ChatAsk, updates: &mpsc::UnboundedSender<Update>) {
     let (agent, news) = match ask {
-        ChatAsk::Restart { agent } => match restarted(client, agent, false).await {
-            Some(news) => news,
-            None => return,
+        ChatAsk::Restart { agent, held } => match restarted(client, agent, held).await {
+            Ok(news) => news,
+            Err((agent, error)) if held => (agent, ChatNews::MoveFailed { error }),
+            Err(_) => return,
         },
         ChatAsk::Move { agent, patch } => {
             report(
@@ -2091,11 +2109,13 @@ async fn chat(client: &CoreClient, ask: ChatAsk, updates: &mpsc::UnboundedSender
                 called::<call::UpdateAgent>(client, UpdateAgentParams::new(agent.clone(), patch))
                     .await;
             if let Err(error) = changed {
-                return eprintln!("sikemux: the core did not move chat {agent}: {error}");
-            }
-            match restarted(client, agent, true).await {
-                Some(news) => news,
-                None => return,
+                eprintln!("sikemux: the core did not move chat {agent}: {error}");
+                (agent, ChatNews::MoveFailed { error })
+            } else {
+                match restarted(client, agent, true).await {
+                    Ok(news) => news,
+                    Err((agent, error)) => (agent, ChatNews::MoveFailed { error }),
+                }
             }
         }
         ChatAsk::Attach { agent, since } => match attach(client, &agent, since).await {
@@ -2359,7 +2379,11 @@ where
 }
 
 /// Starts `agent` again and attaches to it; one `held` waits for the person before its agent starts.
-async fn restarted(client: &CoreClient, agent: String, held: bool) -> Option<(String, ChatNews)> {
+async fn restarted(
+    client: &CoreClient,
+    agent: String,
+    held: bool,
+) -> Result<(String, ChatNews), (String, String)> {
     let started = called::<call::StartChat>(
         client,
         StartParams {
@@ -2371,13 +2395,13 @@ async fn restarted(client: &CoreClient, agent: String, held: bool) -> Option<(St
     .await;
     if let Err(error) = started {
         eprintln!("sikemux: the core did not start chat {agent} again: {error}");
-        return None;
+        return Err((agent, error));
     }
     match attach(client, &agent, None).await {
-        Ok(attachment) => Some((agent, ChatNews::Attached(attachment))),
+        Ok(attachment) => Ok((agent, ChatNews::Attached(attachment))),
         Err(error) => {
             eprintln!("sikemux: the core refused to attach chat {agent}: {error}");
-            None
+            Err((agent, error.to_string()))
         }
     }
 }

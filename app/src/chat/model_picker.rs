@@ -197,16 +197,62 @@ struct Agent {
 }
 
 /// What an agent needs before a chat can run on it.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Need {
     Install {
         broken: bool,
     },
-    Installing,
-    InstallFailed,
+    Installing(Option<String>),
+    InstallFailed(Option<String>),
     /// Signing in, to the account when it has one.
     SignIn(Option<String>),
     Ready,
+}
+
+struct NeedInput<'a> {
+    own: bool,
+    locked: bool,
+    has_models: bool,
+    installing: Option<Installing>,
+    install_detail: Option<&'a str>,
+    status: Option<&'a AgentStatus>,
+    has_agent: bool,
+    has_view: bool,
+    signed_out: Option<bool>,
+    account: Option<String>,
+    unread_sign_in: Option<String>,
+}
+
+fn resolve_need(input: NeedInput<'_>) -> Need {
+    match input.installing {
+        Some(Installing::Running) => {
+            return Need::Installing(input.install_detail.map(str::to_owned));
+        }
+        Some(Installing::Failed) => {
+            return Need::InstallFailed(input.install_detail.map(str::to_owned));
+        }
+        None => {}
+    }
+    let missing = match input.status {
+        Some(status) => matches!(status, AgentStatus::Missing | AgentStatus::Broken { .. }),
+        None => input.has_view && !input.has_agent,
+    };
+    let broken = matches!(input.status, Some(AgentStatus::Broken { .. }));
+    if input.own {
+        if !input.locked && !input.has_models && missing {
+            return Need::Install { broken };
+        }
+        return input
+            .unread_sign_in
+            .map_or(Need::Ready, |account| Need::SignIn(Some(account)));
+    }
+    if missing {
+        return Need::Install { broken };
+    }
+    match (input.signed_out, input.status) {
+        (Some(true), _) | (None, Some(AgentStatus::SignedOut)) => Need::SignIn(input.account),
+        _ => Need::Ready,
+    }
 }
 
 /// The open menu: its search, the row the keys are on, and the connected providers.
@@ -216,8 +262,8 @@ pub struct Menu {
     query: Entity<InputState>,
     chosen: usize,
     routes: Vec<Route>,
-    /// The agent `routes` were read for.
-    routes_of: Option<String>,
+    /// The host and agent `routes` were read for.
+    routes_of: Option<(Place, String)>,
     close: Dismiss,
     scroll: ScrollHandle,
     /// The keys moved the chosen row, so the list scrolls it into view when it next draws.
@@ -298,7 +344,14 @@ impl Menu {
             }
         });
         if !bench.read(cx).agent_setup.knows(picked.target.place()) {
-            bench.update(cx, crate::agents::setup::read);
+            let place = picked.target.place().clone();
+            bench.update(cx, |bench, cx| match place {
+                Place::This => crate::agents::setup::read(bench, cx),
+                Place::Account(host) => match bench.agent_setup.found.is_some() {
+                    true => crate::agents::setup::read_host(bench, host, cx),
+                    false => crate::agents::setup::read(bench, cx),
+                },
+            });
         }
         Self {
             bench: bench.downgrade(),
@@ -324,10 +377,14 @@ impl Menu {
 
     /// Reads the connected providers the chat's agent runs on, when that agent changed.
     fn read_routes(&mut self, cx: &mut Context<Self>) {
-        if self.routes_of.as_deref() == Some(self.picked.provider.as_str()) {
+        let key = (
+            self.picked.target.place().clone(),
+            self.picked.provider.clone(),
+        );
+        if self.routes_of.as_ref() == Some(&key) {
             return;
         }
-        self.routes_of = Some(self.picked.provider.clone());
+        self.routes_of = Some(key);
         let target = self.picked.target.clone();
         let params = RoutesParams {
             agent: self.picked.provider.clone(),
@@ -419,7 +476,7 @@ impl Menu {
             );
         } else {
             let offered = bench
-                .launchers()
+                .launchers_at(self.picked.target.place())
                 .iter()
                 .find(|launcher| launcher.provider == own)
                 .and_then(|launcher| launcher.model.clone())
@@ -574,7 +631,7 @@ impl Menu {
             }
             _ => false,
         };
-        (bench.launchers().iter())
+        (bench.launchers_at(self.picked.target.place()).iter())
             .find(|launcher| launcher.provider == self.picked.provider)
             .map(|launcher| launcher.recent_models.as_slice())
             .unwrap_or_default()
@@ -616,9 +673,16 @@ impl Menu {
                 }
             }
             Act::SignIn(account) => {
+                let (place, provider) = (
+                    self.picked.target.place().clone(),
+                    self.picked.provider.clone(),
+                );
                 if let Some(bench) = self.bench.upgrade() {
-                    bench.update(cx, |bench, cx| {
-                        crate::accounts::sign_in(bench, &account, window, cx)
+                    bench.update(cx, |bench, cx| match place {
+                        Place::This => crate::accounts::sign_in(bench, &account, window, cx),
+                        Place::Account(_) => crate::accounts::sign_in_harness_on(
+                            bench, &place, &provider, true, None, window, cx,
+                        ),
                     });
                 }
             }
@@ -732,6 +796,7 @@ impl Menu {
             return Vec::new();
         };
         let bench = bench.read(cx);
+        let place = self.picked.target.place();
         bench
             .reads
             .catalog
@@ -739,13 +804,14 @@ impl Menu {
             .filter(|kind| kind.chat.is_some())
             .filter_map(|kind| {
                 let provider = kind.kind.clone();
-                let installed = provider == self.picked.provider || bench.has_agent(&provider);
+                let installed =
+                    provider == self.picked.provider || bench.has_agent_at(place, &provider);
                 if !installed && kind.install.is_none() {
                     return None;
                 }
                 Some(Agent {
                     label: kind.label.clone(),
-                    installing: bench.agent_setup.installing(&provider),
+                    installing: bench.agent_setup.installing_on(place, &provider),
                     provider,
                 })
             })
@@ -1158,9 +1224,9 @@ impl Menu {
     /// card that gets it ready.
     fn show_agent(&mut self, going: Moving, window: &mut Window, cx: &mut Context<Self>) {
         let own = going.provider == self.picked.provider;
-        let need = match (self.here(), self.bench.upgrade()) {
-            (true, Some(bench)) => self.need(bench.read(cx), &going.provider),
-            _ => Need::Ready,
+        let need = match self.bench.upgrade() {
+            Some(bench) => self.need(bench.read(cx), &going.provider),
+            None => Need::Ready,
         };
         self.viewing = (need != Need::Ready && !own).then(|| going.provider.clone());
         if need == Need::Ready && !own {
@@ -1169,42 +1235,24 @@ impl Menu {
         cx.notify();
     }
 
-    /// What `provider` needs before a chat runs on it on this host.
+    /// What `provider` needs before a chat runs on it on the chat's host.
     fn need(&self, bench: &Workbench, provider: &str) -> Need {
-        match bench.agent_setup.installing(provider) {
-            Some(Installing::Running) => return Need::Installing,
-            Some(Installing::Failed) => return Need::InstallFailed,
-            None => {}
-        }
-        if provider == self.picked.provider {
-            return (self.picked.unread.as_ref())
-                .and_then(|unread| unread.sign_in.clone())
-                .map_or(Need::Ready, |account| Need::SignIn(Some(account)));
-        }
-        let status = (bench.agent_setup.on(&Place::This))
+        let place = self.picked.target.place();
+        let status = (bench.agent_setup.on(place))
             .and_then(|found| found.iter().find(|agent| agent.kind == provider))
             .map(|agent| &agent.status);
-        let missing = match status {
-            Some(status) => matches!(status, AgentStatus::Missing | AgentStatus::Broken { .. }),
-            None => !bench.has_agent(provider),
-        };
-        if missing {
-            return Need::Install {
-                broken: matches!(status, Some(AgentStatus::Broken { .. })),
-            };
-        }
-        let profiles = bench.accounts.of(provider);
-        let profile = bench.accounts.current(provider);
+        let profiles = bench.accounts.of_on(place, provider);
+        let profile = bench.accounts.current_on(place, provider);
         let signed_out = if profiles.is_empty() {
             None
         } else if profiles.iter().any(|profile| {
-            accounts::status(bench, profile)
+            accounts::status_on(bench, place, profile)
                 .and_then(|status| status.as_ref().ok())
                 .is_some_and(|status| status.signed_in)
         }) {
             Some(false)
         } else if profiles.iter().all(|profile| {
-            accounts::status(bench, profile)
+            accounts::status_on(bench, place, profile)
                 .and_then(|status| status.as_ref().ok())
                 .is_some_and(|status| !status.signed_in)
         }) {
@@ -1212,19 +1260,23 @@ impl Menu {
         } else {
             None
         };
-        match (signed_out, status) {
-            (Some(true), _) | (None, Some(AgentStatus::SignedOut)) => {
-                Need::SignIn(profile.map(|profile| profile.id.clone()))
-            }
-            _ => Need::Ready,
-        }
+        resolve_need(NeedInput {
+            own: provider == self.picked.provider,
+            locked: self.picked.locked,
+            has_models: self.picked.model.is_some(),
+            installing: bench.agent_setup.installing_on(place, provider),
+            install_detail: bench.agent_setup.install_detail_on(place, provider),
+            status,
+            has_agent: bench.has_agent_at(place, provider),
+            has_view: bench.view_at(place).is_some(),
+            signed_out,
+            account: profile.map(|profile| profile.id.clone()),
+            unread_sign_in: (self.picked.unread.as_ref()).and_then(|unread| unread.sign_in.clone()),
+        })
     }
 
     /// The agent whose welcome card shows instead of the models, and what it needs.
     fn card(&self, cx: &App) -> Option<(String, Need)> {
-        if !self.here() {
-            return None;
-        }
         let bench = self.bench.upgrade()?;
         let bench = bench.read(cx);
         let need = self.need(bench, self.shown());
@@ -1309,20 +1361,37 @@ impl Menu {
         };
         let install = |menu: &mut Menu, provider: &str, _: &mut Window, cx: &mut Context<Menu>| {
             menu.installed = Some(provider.to_owned());
+            let place = menu.picked.target.place().clone();
             if let Some(bench) = menu.bench.upgrade() {
-                bench.update(cx, |bench, cx| setup::install_behind(bench, provider, cx));
+                bench.update(cx, |bench, cx| match place {
+                    Place::This => setup::install_behind(bench, provider, cx),
+                    Place::Account(_) => setup::install(bench, place, provider.to_owned(), cx),
+                });
             }
         };
         let title = match &need {
             Need::Install { .. } => t!("Get {agent}", agent = label),
-            Need::Installing => t!("Installing {agent}", agent = label),
-            Need::InstallFailed => t!("{agent} did not install", agent = label),
+            Need::Installing(_) => t!("Installing {agent}", agent = label),
+            Need::InstallFailed(_) => t!("{agent} did not install", agent = label),
             Need::SignIn(_) | Need::Ready => t!("Sign in to {agent}", agent = label),
+        };
+        let has_install = shown
+            .reads
+            .catalog
+            .kind(provider)
+            .is_some_and(|kind| kind.install.is_some());
+        let install_note = match self.picked.target.place() {
+            Place::This => t!("Runs {agent}'s own installer on this host.", agent = label),
+            Place::Account(host) => t!(
+                "Runs {agent}'s own installer on {host}.",
+                agent = label,
+                host = shown.host_name(host)
+            ),
         };
         let screen = sign_in::Screen::new("model-welcome", ui::mark(provider, 34., cx), title)
             .when_some(about, |screen, about| screen.lede(about));
         let screen = match need {
-            Need::Install { broken } => screen
+            Need::Install { broken } if has_install => screen
                 .child(
                     ui::Button::new(
                         "model-welcome-install",
@@ -1336,24 +1405,31 @@ impl Menu {
                     .wide()
                     .on_click(on(install)),
                 )
-                .child(sign_in::note(
-                    t!("Runs {agent}'s own installer on this host.", agent = label),
+                .child(sign_in::note(install_note, cx)),
+            Need::Install { .. } => screen.child(sign_in::note(t!("Not installed"), cx)),
+            Need::Installing(said) => match self.here() {
+                true => screen.child(sign_in::waiting(
+                    "model-welcome-installing",
+                    t!("Installing…"),
+                    on(|menu, provider, _, cx| {
+                        menu.installed = None;
+                        if let Some(bench) = menu.bench.upgrade() {
+                            bench.update(cx, |bench, cx| setup::cancel_behind(bench, provider, cx));
+                        }
+                    }),
                     cx,
                 )),
-            Need::Installing => screen.child(sign_in::waiting(
-                "model-welcome-installing",
-                t!("Installing…"),
-                on(|menu, provider, _, cx| {
-                    menu.installed = None;
-                    if let Some(bench) = menu.bench.upgrade() {
-                        bench.update(cx, |bench, cx| setup::cancel_behind(bench, provider, cx));
-                    }
-                }),
-                cx,
-            )),
-            Need::InstallFailed => screen
+                false => screen.child(sign_in::progress(
+                    "model-welcome-installing",
+                    said.unwrap_or_else(|| t!("Installing…").to_owned()),
+                    cx,
+                )),
+            },
+            Need::InstallFailed(reason) => screen
                 .child(sign_in::error(
-                    t!("The installer stopped before it finished."),
+                    reason.unwrap_or_else(|| {
+                        t!("The installer stopped before it finished.").to_owned()
+                    }),
                     cx,
                 ))
                 .child(
@@ -1361,49 +1437,75 @@ impl Menu {
                         .wide()
                         .on_click(on(install)),
                 )
-                .child(sign_in::links().child(
-                    sign_in::link("model-welcome-output", t!("See what it printed"), cx).clicks(
-                        on(|menu, provider, window, cx| {
-                            (menu.close)(window, cx);
-                            if let Some(bench) = menu.bench.upgrade() {
-                                bench.update(cx, |bench, cx| {
-                                    setup::show_install(bench, provider, cx)
-                                });
-                            }
-                        }),
-                    ),
-                )),
+                .when(self.here(), |screen| {
+                    screen.child(
+                        sign_in::links().child(
+                            sign_in::link("model-welcome-output", t!("See what it printed"), cx)
+                                .clicks(on(|menu, provider, window, cx| {
+                                    (menu.close)(window, cx);
+                                    if let Some(bench) = menu.bench.upgrade() {
+                                        bench.update(cx, |bench, cx| {
+                                            setup::show_install(bench, provider, cx)
+                                        });
+                                    }
+                                })),
+                        ),
+                    )
+                }),
             Need::SignIn(account) => {
                 let installed = self.installed.as_deref() == Some(provider);
-                let go = match account {
-                    Some(account) => {
-                        let (menu, provider) = (this.clone(), provider.to_owned());
-                        ui::Button::new(
-                            "model-welcome-sign-in",
-                            t!("Continue with {agent}", agent = label),
-                            ui::Variant::Primary,
-                        )
+                let go = if !self.here() {
+                    let (menu, provider) = (this.clone(), provider.to_owned());
+                    let button = match account {
+                        Some(_) => t!("Continue with {agent}", agent = label),
+                        None => t!("Sign in").to_owned(),
+                    };
+                    ui::Button::new("model-welcome-sign-in", button, ui::Variant::Primary)
                         .wide()
                         .on_click(move |_, window, cx| {
                             menu.update(cx, |menu, cx| {
-                                menu.add_account(&provider, Some(&account), window, cx)
+                                let place = menu.picked.target.place().clone();
+                                (menu.close)(window, cx);
+                                if let Some(bench) = menu.bench.upgrade() {
+                                    bench.update(cx, |bench, cx| {
+                                        accounts::sign_in_harness_on(
+                                            bench, &place, &provider, true, None, window, cx,
+                                        );
+                                    });
+                                }
                             })
                         })
-                    }
-                    None => ui::Button::new(
-                        "model-welcome-sign-in",
-                        t!("Sign in"),
-                        ui::Variant::Primary,
-                    )
-                    .wide()
-                    .on_click(on(|menu, provider, window, cx| {
-                        (menu.close)(window, cx);
-                        if let Some(bench) = menu.bench.upgrade() {
-                            bench.update(cx, |bench, cx| {
-                                sign_in_in_settings(bench, provider, window, cx)
-                            });
+                } else {
+                    match account {
+                        Some(account) => {
+                            let (menu, provider) = (this.clone(), provider.to_owned());
+                            ui::Button::new(
+                                "model-welcome-sign-in",
+                                t!("Continue with {agent}", agent = label),
+                                ui::Variant::Primary,
+                            )
+                            .wide()
+                            .on_click(move |_, window, cx| {
+                                menu.update(cx, |menu, cx| {
+                                    menu.add_account(&provider, Some(&account), window, cx)
+                                })
+                            })
                         }
-                    })),
+                        None => ui::Button::new(
+                            "model-welcome-sign-in",
+                            t!("Sign in"),
+                            ui::Variant::Primary,
+                        )
+                        .wide()
+                        .on_click(on(|menu, provider, window, cx| {
+                            (menu.close)(window, cx);
+                            if let Some(bench) = menu.bench.upgrade() {
+                                bench.update(cx, |bench, cx| {
+                                    sign_in_in_settings(bench, provider, window, cx)
+                                });
+                            }
+                        })),
+                    }
                 };
                 screen
                     .when(installed, |screen| {
@@ -1814,5 +1916,131 @@ fn sign_in_in_settings(
     match sheet {
         Some(sheet) => setup::run(bench, sheet, cx),
         None => bench.open_settings(crate::settings::Page::Agents, window, cx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_need, Need, NeedInput};
+    use crate::agents::setup::Installing;
+    use sikemux_agents::agent_accounts::status::AgentStatus;
+
+    fn base_input<'a>() -> NeedInput<'a> {
+        NeedInput {
+            own: false,
+            locked: false,
+            has_models: false,
+            installing: None,
+            install_detail: None,
+            status: None,
+            has_agent: false,
+            has_view: true,
+            signed_out: None,
+            account: None,
+            unread_sign_in: None,
+        }
+    }
+
+    #[test]
+    fn remote_host_offers_install_for_missing_agent_and_keeps_installed_agent_ready() {
+        // Clicking uninstalled Antigravity on a remote host offers Install both before and after
+        // agentSetup arrives from that host.
+        assert_eq!(
+            resolve_need(NeedInput {
+                has_agent: false,
+                status: None,
+                ..base_input()
+            }),
+            Need::Install { broken: false }
+        );
+        assert_eq!(
+            resolve_need(NeedInput {
+                has_agent: false,
+                status: Some(&AgentStatus::Missing),
+                ..base_input()
+            }),
+            Need::Install { broken: false }
+        );
+
+        // Switching back to installed Claude on that host stays ready.
+        assert_eq!(
+            resolve_need(NeedInput {
+                own: true,
+                has_agent: true,
+                status: Some(&AgentStatus::Ready { account: None }),
+                ..base_input()
+            }),
+            Need::Ready
+        );
+    }
+
+    #[test]
+    fn fresh_chat_already_on_missing_agent_offers_install_instead_of_reading_models() {
+        assert_eq!(
+            resolve_need(NeedInput {
+                own: true,
+                locked: false,
+                has_models: false,
+                has_agent: false,
+                status: Some(&AgentStatus::Missing),
+                ..base_input()
+            }),
+            Need::Install { broken: false }
+        );
+
+        // Once the chat already started or has loaded models, never hijack it with Install.
+        assert_eq!(
+            resolve_need(NeedInput {
+                own: true,
+                locked: true,
+                has_models: false,
+                has_agent: false,
+                status: Some(&AgentStatus::Missing),
+                ..base_input()
+            }),
+            Need::Ready
+        );
+        assert_eq!(
+            resolve_need(NeedInput {
+                own: true,
+                locked: false,
+                has_models: true,
+                has_agent: false,
+                status: Some(&AgentStatus::Missing),
+                ..base_input()
+            }),
+            Need::Ready
+        );
+    }
+
+    #[test]
+    fn remote_install_progress_failure_and_post_install_sign_in_states() {
+        assert_eq!(
+            resolve_need(NeedInput {
+                installing: Some(Installing::Running),
+                install_detail: Some("Downloading agy..."),
+                status: Some(&AgentStatus::Missing),
+                ..base_input()
+            }),
+            Need::Installing(Some("Downloading agy...".to_owned()))
+        );
+        assert_eq!(
+            resolve_need(NeedInput {
+                installing: Some(Installing::Failed),
+                install_detail: Some("curl exited with 6"),
+                status: Some(&AgentStatus::Missing),
+                ..base_input()
+            }),
+            Need::InstallFailed(Some("curl exited with 6".to_owned()))
+        );
+        assert_eq!(
+            resolve_need(NeedInput {
+                has_agent: true,
+                status: Some(&AgentStatus::SignedOut),
+                account: Some("antigravity-default".to_owned()),
+                ..base_input()
+            }),
+            Need::SignIn(Some("antigravity-default".to_owned()))
+        );
     }
 }
