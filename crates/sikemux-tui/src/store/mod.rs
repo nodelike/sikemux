@@ -14,6 +14,7 @@ use sikemux_git::status::GitStatus;
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::AgentShown;
+use sikemux_view::layout::{Pane, PaneKind};
 use sikemux_view::owners::Owners;
 use sikemux_view::theme::{Palette, ThemeSummary};
 use sikemux_view::workspace::{AgentFace, ProjectInfo, SpaceInfo};
@@ -176,6 +177,7 @@ pub struct PlaceState {
     pub device_view: Option<DeviceView>,
     pub active_agent: Option<String>,
     pub active_project: Option<String>,
+    pub project_active_agent: HashMap<String, String>,
     pub chats: HashMap<String, ChatStore>,
     pub git_repo: Option<String>,
     pub git_status: Option<GitStatus>,
@@ -199,6 +201,7 @@ impl Default for PlaceState {
             device_view: None,
             active_agent: None,
             active_project: None,
+            project_active_agent: HashMap::new(),
             chats: HashMap::new(),
             git_repo: None,
             git_status: None,
@@ -743,7 +746,45 @@ impl AppState {
 
     pub fn toggle_all_projects(&mut self) {
         self.all_projects = !self.all_projects;
-        self.agent_selected = 0;
+        self.sync_agent_selected();
+    }
+
+    /// Saves the currently active agent as the remembered agent for its owning project.
+    pub fn remember_active_agent(&mut self) {
+        let Some(agent_id) = self.place().active_agent.clone() else {
+            return;
+        };
+        let project_id = self
+            .agent_shown(&agent_id)
+            .and_then(|a| a.project.clone())
+            .or_else(|| self.place().active_project.clone());
+        if let Some(pid) = project_id {
+            self.place_mut().project_active_agent.insert(pid, agent_id);
+        }
+    }
+
+    /// Picks the agent to focus for `project_id`: remembered in this session, else the core's
+    /// active tab for the project, else `@Chief`, else the project's first open agent.
+    pub fn pick_project_agent(&self, project_id: &str) -> Option<String> {
+        let view = self.device_view()?;
+        let remembered = self
+            .place()
+            .project_active_agent
+            .get(project_id)
+            .map(String::as_str);
+        pick_project_agent_from_view(view, project_id, remembered)
+    }
+
+    /// Moves the right-rail cursor to the currently active agent row when visible.
+    pub fn sync_agent_selected(&mut self) {
+        let Some(active_id) = self.place().active_agent.as_deref() else {
+            self.agent_selected = 0;
+            return;
+        };
+        let pos = self.right_agent_rows().iter().position(
+            |row| matches!(row, RightAgentRow::Agent { agent, .. } if agent.agent_id == active_id),
+        );
+        self.agent_selected = pos.unwrap_or(0);
     }
 
     /// Applies an incoming `DeviceView` snapshot and selects a sensible default project and agent
@@ -752,37 +793,71 @@ impl AppState {
         let auto_selected = {
             let state = self.place_for_mut(&place);
 
-            if state.active_project.is_none() {
-                let first_proj = view
+            let active_proj_missing = state.active_project.as_deref().is_none_or(|pid| {
+                !view
                     .workspace
                     .projects
                     .iter()
-                    .find(|p| !p.space_home && p.agents > 0)
-                    .or_else(|| view.workspace.projects.iter().find(|p| !p.space_home))
-                    .map(|p| p.id.clone());
-                state.active_project = first_proj;
-            }
-            let needs_pick = state.active_agent.as_deref().is_none_or(|id| {
-                !view.inbox.agents.iter().any(|a| a.agent_id == id)
-                    && !view.inbox.kept.iter().any(|a| a.agent_id == id)
+                    .any(|p| !p.space_home && p.id == pid)
             });
-            let picked = if needs_pick {
-                let active_proj = state.active_project.as_deref();
-                let pick = active_proj
-                    .and_then(|pid| {
-                        view.inbox
-                            .agents
+            if active_proj_missing {
+                let first_proj = view
+                    .layout
+                    .active_project
+                    .as_deref()
+                    .filter(|pid| {
+                        view.workspace
+                            .projects
                             .iter()
-                            .chain(view.inbox.kept.iter())
-                            .find(|a| a.project.as_deref() == Some(pid))
+                            .any(|p| !p.space_home && p.id == *pid)
                     })
-                    .or_else(|| view.inbox.agents.first())
-                    .or_else(|| view.inbox.kept.first())
-                    .map(|a| a.agent_id.clone());
-                state.active_agent = pick.clone();
-                pick
-            } else {
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        view.workspace
+                            .projects
+                            .iter()
+                            .find(|p| !p.space_home && p.agents > 0)
+                            .or_else(|| view.workspace.projects.iter().find(|p| !p.space_home))
+                            .map(|p| p.id.clone())
+                    });
+                if first_proj.is_some() || state.active_project.is_none() {
+                    state.active_project = first_proj;
+                }
+            }
+
+            let active_open_agent = state.active_agent.as_deref().and_then(|id| {
+                view.inbox
+                    .agents
+                    .iter()
+                    .chain(view.inbox.kept.iter())
+                    .find(|a| a.agent_id == id)
+            });
+            let picked = if let Some(agent) = active_open_agent {
+                if let Some(pid) = agent.project.clone() {
+                    state
+                        .project_active_agent
+                        .insert(pid, agent.agent_id.clone());
+                }
                 None
+            } else {
+                let active_proj = state.active_project.clone();
+                let pick = match active_proj.as_deref() {
+                    Some(pid) => {
+                        let remembered = state.project_active_agent.get(pid).map(String::as_str);
+                        pick_project_agent_from_view(&view, pid, remembered)
+                    }
+                    None => view
+                        .inbox
+                        .agents
+                        .first()
+                        .or_else(|| view.inbox.kept.first())
+                        .map(|a| a.agent_id.clone()),
+                };
+                state.active_agent = pick.clone();
+                if let (Some(pid), Some(id)) = (active_proj, pick.as_ref()) {
+                    state.project_active_agent.insert(pid, id.clone());
+                }
+                pick
             };
             state.device_view = Some(view);
             picked
@@ -790,6 +865,61 @@ impl AppState {
 
         auto_selected
     }
+}
+
+fn pane_agent_id(pane: &Pane) -> Option<&str> {
+    match pane {
+        Pane::View {
+            kind: PaneKind::Agent,
+            target,
+            ..
+        } => Some(target.as_str()),
+        Pane::View { .. } => None,
+        Pane::Split { panes, .. } => panes.iter().find_map(pane_agent_id),
+    }
+}
+
+fn layout_project_agent<'a>(view: &'a DeviceView, project_id: &str) -> Option<&'a str> {
+    let strip = view.layout.projects.get(project_id)?;
+    let active_tab = strip
+        .active
+        .as_deref()
+        .and_then(|id| strip.tabs.iter().find(|tab| tab.id == id));
+    active_tab
+        .and_then(|tab| pane_agent_id(&tab.pane))
+        .or_else(|| strip.tabs.iter().find_map(|tab| pane_agent_id(&tab.pane)))
+}
+
+fn pick_project_agent_from_view(
+    view: &DeviceView,
+    project_id: &str,
+    remembered: Option<&str>,
+) -> Option<String> {
+    let open_in_project = |id: &str| {
+        view.inbox
+            .agents
+            .iter()
+            .chain(view.inbox.kept.iter())
+            .any(|a| a.agent_id == id && a.project.as_deref() == Some(project_id))
+    };
+
+    if let Some(id) = remembered.filter(|id| open_in_project(id)) {
+        return Some(id.to_owned());
+    }
+    if let Some(id) = layout_project_agent(view, project_id).filter(|id| open_in_project(id)) {
+        return Some(id.to_owned());
+    }
+    let mut in_project = view
+        .inbox
+        .agents
+        .iter()
+        .chain(view.inbox.kept.iter())
+        .filter(|a| a.project.as_deref() == Some(project_id));
+    let first = in_project.clone().next();
+    in_project
+        .find(|a| a.chief)
+        .or(first)
+        .map(|a| a.agent_id.clone())
 }
 
 fn push_agent_tree<'a>(

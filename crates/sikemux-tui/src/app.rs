@@ -61,8 +61,38 @@ pub fn handle_core_update(
             }
         }
         CoreUpdate::DeviceView { place, view } => {
+            let prev_agent = state.place_for_mut(&place).active_agent.clone();
             let picked = state.on_device_view(place.clone(), *view);
-            if let Some(agent_id) = picked {
+            let next_agent = state.place_for_mut(&place).active_agent.clone();
+            if prev_agent != next_agent {
+                if let Some(old) = prev_agent {
+                    let _ = actions.send(ClientAction::DetachChat {
+                        place: place.clone(),
+                        agent_id: old,
+                    });
+                }
+                match next_agent {
+                    Some(agent_id) => {
+                        let _ = actions.send(ClientAction::AttachChat {
+                            place: place.clone(),
+                            agent_id: agent_id.clone(),
+                            since: None,
+                        });
+                        let _ = actions.send(ClientAction::SetOnScreen {
+                            place: place.clone(),
+                            agent_ids: vec![agent_id],
+                            focused: true,
+                        });
+                    }
+                    None => {
+                        let _ = actions.send(ClientAction::SetOnScreen {
+                            place: place.clone(),
+                            agent_ids: Vec::new(),
+                            focused: false,
+                        });
+                    }
+                }
+            } else if let Some(agent_id) = picked {
                 let _ = actions.send(ClientAction::AttachChat {
                     place: place.clone(),
                     agent_id: agent_id.clone(),
@@ -73,6 +103,9 @@ pub fn handle_core_update(
                     agent_ids: vec![agent_id],
                     focused: true,
                 });
+            }
+            if place == state.active_place {
+                state.sync_agent_selected();
             }
             if state.place().git_status.is_none() {
                 if let Some(repo) = state.active_project_path() {
@@ -191,7 +224,24 @@ pub fn handle_core_update(
             state.place_for_mut(&place).project_entries = entries;
         }
         CoreUpdate::ChatStarted { place, agent_id } => {
-            state.place_for_mut(&place).active_agent = Some(agent_id.clone());
+            if place == state.active_place {
+                state.remember_active_agent();
+            }
+            let prev = state.place_for_mut(&place).active_agent.clone();
+            if let Some(old) = prev.filter(|old| old != &agent_id) {
+                let _ = actions.send(ClientAction::DetachChat {
+                    place: place.clone(),
+                    agent_id: old,
+                });
+            }
+            let pstate = state.place_for_mut(&place);
+            pstate.active_agent = Some(agent_id.clone());
+            if let Some(pid) = pstate.active_project.clone() {
+                pstate.project_active_agent.insert(pid, agent_id.clone());
+            }
+            if place == state.active_place {
+                state.sync_agent_selected();
+            }
             state.focus = FocusPane::Composer;
             state.narrow_tab = NarrowTab::Chat;
             let _ = actions.send(ClientAction::AttachChat {
@@ -462,11 +512,11 @@ pub fn handle_mouse(
                 load_active_git_status(state, actions);
             } else if rect_contains(state.ui_rects.scope_project_pill, pos) {
                 state.all_projects = false;
-                state.agent_selected = 0;
+                state.sync_agent_selected();
                 state.focus = FocusPane::RightRail;
             } else if rect_contains(state.ui_rects.scope_all_pill, pos) {
                 state.all_projects = true;
-                state.agent_selected = 0;
+                state.sync_agent_selected();
                 state.focus = FocusPane::RightRail;
             } else if rect_contains(state.ui_rects.left_rail, pos) {
                 state.focus = FocusPane::LeftRail;
@@ -709,6 +759,12 @@ fn handle_left_rail_key(
                 match row {
                     LeftRow::HostsHeader => state.hosts_collapsed = false,
                     LeftRow::ProjectsHeader => state.projects_collapsed = false,
+                    LeftRow::Project { project_id }
+                        if state.place().active_project.as_deref() != Some(project_id.as_str()) =>
+                    {
+                        select_project(state, &project_id, actions, false);
+                        select_left_row(state, &LeftRow::Project { project_id });
+                    }
                     _ => {}
                 }
             }
@@ -745,23 +801,26 @@ fn activate_left_row(state: &mut AppState, actions: &mpsc::UnboundedSender<Clien
             state.projects_collapsed = !state.projects_collapsed;
         }
         LeftRow::Project { project_id } => {
-            select_project(state, &project_id, actions);
+            select_project(state, &project_id, actions, true);
             select_left_row(state, &LeftRow::Project { project_id });
         }
         LeftRow::ProjectChild { project_id, kind } => {
-            select_project(state, &project_id, actions);
+            let changed = select_project(state, &project_id, actions, false);
             match kind {
                 ProjectChildKind::Agents => {
                     state.all_projects = false;
                     state.right_tab = RightTab::Agents;
                     state.narrow_tab = NarrowTab::Agents;
                     state.focus = FocusPane::RightRail;
+                    state.sync_agent_selected();
                 }
                 ProjectChildKind::Changes => {
                     state.right_tab = RightTab::Files;
                     state.narrow_tab = NarrowTab::Files;
                     state.focus = FocusPane::RightRail;
-                    load_active_git_status(state, actions);
+                    if !changed {
+                        load_active_git_status(state, actions);
+                    }
                 }
                 ProjectChildKind::Asks => {
                     let ask_agent = state.device_view().and_then(|v| {
@@ -773,6 +832,19 @@ fn activate_left_row(state: &mut AppState, actions: &mpsc::UnboundedSender<Clien
                                     && c.project == project_id
                             })
                             .map(|c| c.asker.agent_id.clone())
+                            .or_else(|| {
+                                v.attentions.iter().find_map(|attn| {
+                                    v.inbox
+                                        .agents
+                                        .iter()
+                                        .chain(v.inbox.kept.iter())
+                                        .find(|a| {
+                                            a.agent_id == attn.agent_id
+                                                && a.project.as_deref() == Some(project_id.as_str())
+                                        })
+                                        .map(|a| a.agent_id.clone())
+                                })
+                            })
                     });
                     if let Some(agent_id) = ask_agent {
                         select_agent(state, agent_id, actions);
@@ -791,38 +863,86 @@ fn select_left_row(state: &mut AppState, row: &LeftRow) {
     }
 }
 
+fn switch_active_project_meta(
+    state: &mut AppState,
+    project_id: &str,
+    path: String,
+    actions: &mpsc::UnboundedSender<ClientAction>,
+) {
+    let pstate = state.place_mut();
+    pstate.active_project = Some(project_id.to_owned());
+    pstate.git_repo = None;
+    pstate.git_status = None;
+    pstate.selected_file = None;
+    pstate.file_diff.clear();
+    pstate.diff_scroll = 0;
+    pstate.change_owners = None;
+    state.file_selected = 0;
+    let _ = actions.send(ClientAction::LoadGitStatus {
+        place: state.active_place.clone(),
+        repo: path.clone(),
+    });
+    let _ = actions.send(ClientAction::LoadProjectEntries {
+        place: state.active_place.clone(),
+        root: path,
+    });
+}
+
 fn select_project(
     state: &mut AppState,
     project_id: &str,
     actions: &mpsc::UnboundedSender<ClientAction>,
-) {
+    focus_chat: bool,
+) -> bool {
     let proj = state
         .visible_projects()
         .into_iter()
         .find(|p| p.id == project_id)
         .map(|p| (p.name.clone(), p.path.to_string_lossy().into_owned()));
     let Some((name, path)) = proj else {
-        return;
+        return false;
     };
+
+    state.remember_active_agent();
+
     let changed = state.place().active_project.as_deref() != Some(project_id);
-    state.place_mut().active_project = Some(project_id.to_owned());
     state.all_projects = false;
-    state.agent_selected = 0;
     if changed {
-        state.place_mut().git_status = None;
-        state.place_mut().selected_file = None;
-        state.place_mut().file_diff.clear();
-        state.file_selected = 0;
-        let _ = actions.send(ClientAction::LoadGitStatus {
-            place: state.active_place.clone(),
-            repo: path.clone(),
-        });
-        let _ = actions.send(ClientAction::LoadProjectEntries {
-            place: state.active_place.clone(),
-            root: path,
-        });
+        switch_active_project_meta(state, project_id, path, actions);
         state.show_toast(format!("Project: {name}"), false);
+    } else {
+        state.place_mut().active_project = Some(project_id.to_owned());
     }
+
+    let current_in_project = state
+        .active_agent_shown()
+        .is_some_and(|a| a.project.as_deref() == Some(project_id));
+    if changed || !current_in_project {
+        let next_agent = state.pick_project_agent(project_id);
+        if let Some(ref agent_id) = next_agent {
+            state
+                .place_mut()
+                .project_active_agent
+                .insert(project_id.to_owned(), agent_id.clone());
+        }
+        apply_active_agent(state, next_agent, actions);
+    } else {
+        state.sync_agent_selected();
+    }
+
+    if focus_chat {
+        if state.place().active_agent.is_some() {
+            state.narrow_tab = NarrowTab::Chat;
+            state.focus = FocusPane::Composer;
+        } else if LayoutTier::of_width(state.last_size.0) == LayoutTier::Narrow {
+            state.narrow_tab = NarrowTab::Chat;
+            state.focus = FocusPane::Transcript;
+        } else if state.focus == FocusPane::Composer {
+            state.focus = FocusPane::Transcript;
+        }
+    }
+
+    changed
 }
 
 fn handle_transcript_key(
@@ -1025,11 +1145,6 @@ fn activate_right_agent_row(state: &mut AppState, actions: &mpsc::UnboundedSende
         match row {
             RightAgentRow::Agent { agent, .. } => {
                 let agent_id = agent.agent_id.clone();
-                if let Some(pid) = agent.project.clone() {
-                    if state.place().active_project.as_deref() != Some(pid.as_str()) {
-                        state.place_mut().active_project = Some(pid);
-                    }
-                }
                 select_agent(state, agent_id, actions);
             }
             RightAgentRow::Pinned { recent } | RightAgentRow::Recent { recent } => {
@@ -1225,37 +1340,85 @@ fn handle_overlay_key(
     }
 }
 
-fn select_agent(
+fn apply_active_agent(
     state: &mut AppState,
-    agent_id: String,
+    next: Option<String>,
     actions: &mpsc::UnboundedSender<ClientAction>,
 ) {
     let place = state.active_place.clone();
     let prev = state.place().active_agent.clone();
-    if prev.as_deref() != Some(agent_id.as_str()) {
+    if prev != next {
         if let Some(old) = prev {
             let _ = actions.send(ClientAction::DetachChat {
                 place: place.clone(),
                 agent_id: old,
             });
         }
-        state.place_mut().active_agent = Some(agent_id.clone());
-        let since = state
-            .place()
-            .chats
-            .get(&agent_id)
-            .and_then(|c| c.mark.clone());
-        let _ = actions.send(ClientAction::AttachChat {
-            place: place.clone(),
-            agent_id: agent_id.clone(),
-            since,
-        });
-        let _ = actions.send(ClientAction::SetOnScreen {
-            place,
-            agent_ids: vec![agent_id],
-            focused: true,
-        });
+        state.place_mut().active_agent = next.clone();
+        match next {
+            Some(agent_id) => {
+                let since = state
+                    .place()
+                    .chats
+                    .get(&agent_id)
+                    .and_then(|c| c.mark.clone());
+                let _ = actions.send(ClientAction::AttachChat {
+                    place: place.clone(),
+                    agent_id: agent_id.clone(),
+                    since,
+                });
+                let _ = actions.send(ClientAction::SetOnScreen {
+                    place,
+                    agent_ids: vec![agent_id],
+                    focused: true,
+                });
+            }
+            None => {
+                let _ = actions.send(ClientAction::SetOnScreen {
+                    place,
+                    agent_ids: Vec::new(),
+                    focused: false,
+                });
+            }
+        }
     }
+    state.sync_agent_selected();
+}
+
+fn select_agent(
+    state: &mut AppState,
+    agent_id: String,
+    actions: &mpsc::UnboundedSender<ClientAction>,
+) {
+    state.remember_active_agent();
+
+    let agent_project = state.agent_shown(&agent_id).and_then(|a| a.project.clone());
+    if let Some(pid) = agent_project {
+        state
+            .place_mut()
+            .project_active_agent
+            .insert(pid.clone(), agent_id.clone());
+        if state.place().active_project.as_deref() != Some(pid.as_str()) {
+            let path = state
+                .visible_projects()
+                .into_iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.path.to_string_lossy().into_owned());
+            if let Some(path) = path {
+                switch_active_project_meta(state, &pid, path, actions);
+            } else {
+                state.place_mut().active_project = Some(pid.clone());
+            }
+            select_left_row(state, &LeftRow::Project { project_id: pid });
+        }
+    } else if let Some(pid) = state.place().active_project.clone() {
+        state
+            .place_mut()
+            .project_active_agent
+            .insert(pid, agent_id.clone());
+    }
+
+    apply_active_agent(state, Some(agent_id), actions);
     state.narrow_tab = NarrowTab::Chat;
     state.focus = FocusPane::Composer;
 }
@@ -1335,5 +1498,234 @@ fn copy_latest_reply(state: &mut AppState) {
             }
         }
         None => state.show_toast("Nothing to copy yet", true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::demo_state;
+    use crate::place::Place;
+    use sikemux_view::layout::{Pane, PaneKind, ProjectLayout, Tab};
+
+    fn drain_actions(rx: &mut mpsc::UnboundedReceiver<ClientAction>) -> Vec<ClientAction> {
+        let mut out = Vec::new();
+        while let Ok(action) = rx.try_recv() {
+            out.push(action);
+        }
+        out
+    }
+
+    fn press_enter(state: &mut AppState, tx: &mpsc::UnboundedSender<ClientAction>) {
+        handle_key(state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), tx);
+    }
+
+    fn select_project_via_left_rail(
+        state: &mut AppState,
+        project_id: &str,
+        tx: &mpsc::UnboundedSender<ClientAction>,
+    ) {
+        state.focus = FocusPane::LeftRail;
+        let idx = state
+            .left_rows()
+            .iter()
+            .position(
+                |row| matches!(row, LeftRow::Project { project_id: pid } if pid == project_id),
+            )
+            .expect("project row exists in left rail");
+        state.left_selected = idx;
+        press_enter(state, tx);
+    }
+
+    #[test]
+    fn switching_projects_focuses_project_agent_and_restores_previous() {
+        let mut state = demo_state();
+        state.sync_agent_selected();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Start on proj-sikemux viewing non-chief agent-cli.
+        assert_eq!(
+            state.place().active_project.as_deref(),
+            Some("proj-sikemux")
+        );
+        assert_eq!(state.place().active_agent.as_deref(), Some("agent-cli"));
+
+        // Switch to proj-front: should focus agent-web, detach agent-cli, attach agent-web, and focus composer.
+        select_project_via_left_rail(&mut state, "proj-front", &tx);
+        assert_eq!(state.place().active_project.as_deref(), Some("proj-front"));
+        assert_eq!(state.place().active_agent.as_deref(), Some("agent-web"));
+        assert_eq!(state.focus, FocusPane::Composer);
+        assert_eq!(state.narrow_tab, NarrowTab::Chat);
+
+        let right_rows = state.right_agent_rows();
+        assert!(matches!(
+            right_rows.get(state.agent_selected),
+            Some(RightAgentRow::Agent { agent, .. }) if agent.agent_id == "agent-web"
+        ));
+
+        let actions = drain_actions(&mut rx);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ClientAction::DetachChat { agent_id, .. } if agent_id == "agent-cli"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ClientAction::AttachChat { agent_id, .. } if agent_id == "agent-web"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ClientAction::SetOnScreen { agent_ids, focused: true, .. }
+                if agent_ids.as_slice() == ["agent-web"]
+        )));
+
+        // Switch back to proj-sikemux: should restore remembered agent-cli (not @Chief).
+        select_project_via_left_rail(&mut state, "proj-sikemux", &tx);
+        assert_eq!(
+            state.place().active_project.as_deref(),
+            Some("proj-sikemux")
+        );
+        assert_eq!(state.place().active_agent.as_deref(), Some("agent-cli"));
+        assert_eq!(state.focus, FocusPane::Composer);
+
+        let right_rows = state.right_agent_rows();
+        assert!(matches!(
+            right_rows.get(state.agent_selected),
+            Some(RightAgentRow::Agent { agent, .. }) if agent.agent_id == "agent-cli"
+        ));
+
+        let actions = drain_actions(&mut rx);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ClientAction::DetachChat { agent_id, .. } if agent_id == "agent-web"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ClientAction::AttachChat { agent_id, .. } if agent_id == "agent-cli"
+        )));
+    }
+
+    #[test]
+    fn switching_project_prefers_layout_tab_then_chief() {
+        let mut state = demo_state();
+        // Start on proj-front so proj-sikemux has not been remembered in this session yet.
+        state.place_mut().active_project = Some("proj-front".into());
+        state.place_mut().active_agent = Some("agent-web".into());
+        state.place_mut().project_active_agent.clear();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Without a layout tab on proj-sikemux, falls back to @Chief.
+        select_project_via_left_rail(&mut state, "proj-sikemux", &tx);
+        assert_eq!(state.place().active_agent.as_deref(), Some("agent-chief"));
+        drain_actions(&mut rx);
+
+        // Reset memory and set core GUI active tab on proj-sikemux to agent-audit.
+        state.place_mut().active_project = Some("proj-front".into());
+        state.place_mut().active_agent = Some("agent-web".into());
+        state.place_mut().project_active_agent.clear();
+        if let Some(view) = state.place_mut().device_view.as_mut() {
+            view.layout.projects.insert(
+                "proj-sikemux".into(),
+                ProjectLayout {
+                    active: Some("tab-audit".into()),
+                    tabs: vec![Tab {
+                        id: "tab-audit".into(),
+                        title: None,
+                        pane: Pane::View {
+                            id: "pane-audit".into(),
+                            kind: PaneKind::Agent,
+                            target: "agent-audit".into(),
+                        },
+                        preview: false,
+                    }],
+                },
+            );
+        }
+
+        select_project_via_left_rail(&mut state, "proj-sikemux", &tx);
+        assert_eq!(state.place().active_agent.as_deref(), Some("agent-audit"));
+    }
+
+    #[test]
+    fn switching_to_empty_project_clears_agent_and_stays_clear_on_device_view() {
+        let mut state = demo_state();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // proj-bench has zero open agents.
+        select_project_via_left_rail(&mut state, "proj-bench", &tx);
+        assert_eq!(state.place().active_project.as_deref(), Some("proj-bench"));
+        assert_eq!(state.place().active_agent, None);
+        // Focus stays out of Composer so `n` can immediately open NewChat for proj-bench.
+        assert_ne!(state.focus, FocusPane::Composer);
+
+        let actions = drain_actions(&mut rx);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ClientAction::DetachChat { agent_id, .. } if agent_id == "agent-cli"
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ClientAction::SetOnScreen { agent_ids, focused: false, .. } if agent_ids.is_empty()
+        )));
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a, ClientAction::AttachChat { .. })));
+
+        // A subsequent DeviceView refresh must not hijack active_agent back to another project.
+        let view = state
+            .device_view()
+            .cloned()
+            .expect("demo device view present");
+        handle_core_update(
+            &mut state,
+            CoreUpdate::DeviceView {
+                place: Place::This,
+                view: Box::new(view),
+            },
+            &tx,
+        );
+        assert_eq!(state.place().active_project.as_deref(), Some("proj-bench"));
+        assert_eq!(state.place().active_agent, None);
+    }
+
+    #[test]
+    fn quick_switch_cross_project_updates_project_and_remembers_both() {
+        let mut state = demo_state();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Open QuickSwitch (^K), search "Briar" (agent-web in proj-front), press Enter.
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        for ch in "Briar".chars() {
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &tx,
+            );
+        }
+        press_enter(&mut state, &tx);
+        drain_actions(&mut rx);
+
+        assert_eq!(state.place().active_project.as_deref(), Some("proj-front"));
+        assert_eq!(state.place().active_agent.as_deref(), Some("agent-web"));
+        assert_eq!(state.focus, FocusPane::Composer);
+        assert_eq!(
+            state
+                .place()
+                .project_active_agent
+                .get("proj-sikemux")
+                .map(String::as_str),
+            Some("agent-cli")
+        );
+        assert_eq!(
+            state
+                .place()
+                .project_active_agent
+                .get("proj-front")
+                .map(String::as_str),
+            Some("agent-web")
+        );
     }
 }
