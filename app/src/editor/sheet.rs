@@ -74,6 +74,10 @@ pub(crate) struct Sheet {
     editing: Option<Editing>,
     /// A written cell's text, drawn until the file is read again with it.
     written: Option<(usize, usize, String)>,
+    /// Whether the grid is older than the file's text, which is being read again.
+    stale: bool,
+    /// The cell asked to be edited while the grid was stale, edited once it is read.
+    waiting: Option<(usize, usize)>,
 }
 
 struct Editing {
@@ -119,27 +123,56 @@ pub(crate) fn show_text(
     let extension = extension(path);
     let read = cx.background_spawn(async move {
         let delimiter = delimited::delimiter(&extension, &text);
-        delimited::parse(text, delimiter)
+        delimited::parse(text, delimiter, None)
     });
     show(table, read, cx);
 }
 
 /// Shows the grid `read` makes in `table` once it is made, in place of any read before it.
+/// A cell being edited is dropped, since the rows it was counted among may have moved.
 pub(crate) fn show(table: &Entity<TableState<Sheet>>, read: Task<Grid>, cx: &mut App) {
-    table.update(cx, |table, cx| reading(table, read, cx));
+    table.update(cx, |table, cx| {
+        let sheet = table.delegate_mut();
+        sheet.editing = None;
+        sheet.waiting = None;
+        sheet.stale = true;
+        let reading = cx.spawn(async move |table, cx| {
+            let grid = read.await;
+            let _ = table.update(cx, |table, cx| landed(table, grid, cx));
+        });
+        table.delegate_mut().reading = Some(reading);
+        cx.notify();
+    });
 }
 
-fn reading(table: &mut TableState<Sheet>, read: Task<Grid>, cx: &mut Context<TableState<Sheet>>) {
-    let reading = cx.spawn(async move |table, cx| {
+/// Reads the file again after the table wrote a cell into it, then edits the cell asked
+/// for meanwhile.
+fn reread(
+    table: &mut TableState<Sheet>,
+    read: Task<Grid>,
+    window: &mut Window,
+    cx: &mut Context<TableState<Sheet>>,
+) {
+    table.delegate_mut().stale = true;
+    let reading = cx.spawn_in(window, async move |table, cx| {
         let grid = read.await;
-        let _ = table.update(cx, |table, cx| {
-            let sheet = table.delegate_mut();
-            sheet.grid = Some(grid);
-            sheet.written = None;
-            table.refresh(cx);
+        let _ = table.update_in(cx, |table, window, cx| {
+            landed(table, grid, cx);
+            if let Some((row, column)) = table.delegate_mut().waiting.take() {
+                edit(table, row, column, window, cx);
+            }
         });
     });
     table.delegate_mut().reading = Some(reading);
+}
+
+fn landed(table: &mut TableState<Sheet>, grid: Grid, cx: &mut Context<TableState<Sheet>>) {
+    let sheet = table.delegate_mut();
+    sheet.grid = Some(grid);
+    sheet.written = None;
+    sheet.stale = false;
+    table.refresh(cx);
+    cx.notify();
 }
 
 /// Lets the table's cells be edited, each change put into the file's text by `writes`.
@@ -156,6 +189,19 @@ pub(crate) fn edit(
     window: &mut Window,
     cx: &mut Context<TableState<Sheet>>,
 ) -> bool {
+    let editing = table.delegate().editing.as_ref();
+    match editing.map(|editing| (editing.row, editing.column)) {
+        Some(cell) if cell == (row, column) => return true,
+        Some(_) => {
+            keep(table, Step::Stay, window, cx);
+        }
+        None => {}
+    }
+    let sheet = table.delegate_mut();
+    if sheet.stale && sheet.writes.is_some() {
+        sheet.waiting = Some((row, column));
+        return true;
+    }
     let Some(text) = table.delegate().editable(row, column) else {
         return false;
     };
@@ -165,8 +211,12 @@ pub(crate) fn edit(
         input.set_selected_range(0..text.len(), cx);
     });
     let events = cx.subscribe_in(&input, window, |table, _, event, window, cx| match event {
-        InputEvent::PressEnter { .. } => keep(table, Step::Down, window, cx),
-        InputEvent::Blur => keep(table, Step::Stay, window, cx),
+        InputEvent::PressEnter { .. } => {
+            keep(table, Step::Down, window, cx);
+        }
+        InputEvent::Blur => {
+            keep(table, Step::Stay, window, cx);
+        }
         _ => {}
     });
     table.delegate_mut().editing = Some(Editing {
@@ -180,23 +230,25 @@ pub(crate) fn edit(
     true
 }
 
-/// Puts the edited cell's text into the file and reads the file again, then moves on by `step`.
+/// Puts the edited cell's text into the file and reads the file again, then moves on by
+/// `step`; says whether the file changed.
 fn keep(
     table: &mut TableState<Sheet>,
     step: Step,
     window: &mut Window,
     cx: &mut Context<TableState<Sheet>>,
-) {
+) -> bool {
     let Some(editing) = table.delegate_mut().editing.take() else {
-        return;
+        return false;
     };
     let value = editing.input.read(cx).value().to_string();
-    if let Some(read) = table
+    let read = table
         .delegate_mut()
-        .write(editing.row, editing.column, value, window, cx)
-    {
+        .write(editing.row, editing.column, value, window, cx);
+    let written = read.is_some();
+    if let Some(read) = read {
         let read = cx.background_spawn(read);
-        reading(table, read, cx);
+        reread(table, read, window, cx);
     }
     let (row, column) = (editing.row, editing.column);
     let moved = match step {
@@ -216,6 +268,19 @@ fn keep(
         table.focus_handle(cx).focus(window, cx);
     }
     cx.notify();
+    written
+}
+
+/// Keeps the change to the cell being edited, as when saving; says whether the file changed.
+pub(crate) fn commit(table: &Entity<TableState<Sheet>>, window: &mut Window, cx: &mut App) -> bool {
+    table.update(cx, |table, cx| {
+        if table.delegate().editing.is_none() {
+            return false;
+        }
+        let written = keep(table, Step::Stay, window, cx);
+        table.focus_handle(cx).focus(window, cx);
+        written
+    })
 }
 
 fn cancel(table: &mut TableState<Sheet>, window: &mut Window, cx: &mut Context<TableState<Sheet>>) {
@@ -378,10 +443,10 @@ impl Sheet {
     ) -> Option<impl std::future::Future<Output = Grid> + 'static> {
         let (grid, row) = self.grid_row(row_ix)?;
         let edit = delimited::edit(grid, row, col_ix - 1, &value)?;
-        let delimiter = grid.delimiter?;
+        let (delimiter, names) = (grid.delimiter?, grid.names());
         let text = (self.writes.clone()?)(&edit, window, cx)?;
         self.written = Some((row_ix, col_ix, value));
-        Some(async move { delimited::parse(text, delimiter) })
+        Some(async move { delimited::parse(text, delimiter, Some(names)) })
     }
 
     fn selected_text(&self, selection: TableSelection) -> Option<String> {
@@ -527,10 +592,10 @@ impl TableDelegate for Sheet {
                     cx.listener(|table, _: &CancelCell, window, cx| cancel(table, window, cx)),
                 )
                 .on_action(cx.listener(|table, _: &CommitRight, window, cx| {
-                    keep(table, Step::Right, window, cx)
+                    keep(table, Step::Right, window, cx);
                 }))
                 .on_action(cx.listener(|table, _: &CommitLeft, window, cx| {
-                    keep(table, Step::Left, window, cx)
+                    keep(table, Step::Left, window, cx);
                 }))
                 .child(
                     Input::new(&editing.input)
