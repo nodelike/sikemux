@@ -50,6 +50,7 @@ static WAITING_FOR_IDLE: AtomicBool = AtomicBool::new(false);
 /// Starts the app again, once however many times it is asked.
 pub(crate) fn restart_once(cx: &mut App) {
     if !RESTARTING.swap(true, Ordering::SeqCst) {
+        crate::window_bounds::flush(cx);
         cx.restart();
     }
 }
@@ -97,6 +98,7 @@ pub(crate) fn restart_into_update(asks: &UnboundedSender<Ask>, cx: &mut App) {
     if RESTARTING.swap(true, Ordering::SeqCst) {
         return;
     }
+    crate::window_bounds::flush(cx);
     if let Some(launcher) = restart_launcher() {
         cx.set_restart_path(launcher);
     }

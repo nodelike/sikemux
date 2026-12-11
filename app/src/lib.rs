@@ -104,6 +104,7 @@ mod updates;
 pub(crate) mod vault_ui;
 mod visits;
 mod voice;
+pub mod window_bounds;
 pub mod workbench;
 mod worktrees;
 #[cfg(target_os = "linux")]

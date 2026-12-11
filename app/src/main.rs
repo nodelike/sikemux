@@ -1,11 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use gpui_kit::{
-    px, size, AppContext, Bounds, Styled, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions,
-};
+use gpui_kit::{px, size, AppContext, Styled, TitlebarOptions, WindowDecorations, WindowOptions};
 use sikemux_gpui::{
-    console, core, icons, memory, theme, window_buttons_at, workbench, WINDOW_SIZE,
+    console, core, icons, memory, theme, window_bounds, window_buttons_at, workbench,
 };
 use sikemux_hostkit::crash_reports::{self, Process};
 
@@ -47,10 +44,14 @@ fn main() {
         let behind = std::env::var_os(sikemux_process::vars::LAUNCH_BEHIND).is_some();
         #[cfg(feature = "drive")]
         let behind = behind || sikemux_gpui::drive::stays_behind();
-        let bounds = initial_window_bounds(cx);
+        let initial = window_bounds::initial_window(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(860.), px(540.))),
+            window_bounds: Some(initial.bounds),
+            display_id: initial.display_id,
+            window_min_size: Some(size(
+                px(window_bounds::MIN_WINDOW_SIZE.0),
+                px(window_bounds::MIN_WINDOW_SIZE.1),
+            )),
             titlebar: Some(TitlebarOptions {
                 title: Some("Sikemux".into()),
                 appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
@@ -67,6 +68,7 @@ fn main() {
             cx.new(|cx| workbench::Workbench::new(link, window, cx))
         })
         .expect("window opens");
+        window_bounds::follow(window, &bench, initial.saved, cx);
         // GPUI Kit's root fills the window with its theme's background, over the ground
         // that the panes' grain and picture paint on. The shell sets that ground itself.
         if let Some(root) = window.downcast::<gpui_kit::base::Root>() {
@@ -104,30 +106,6 @@ fn x11_session() -> gpui_kit::GraphicalEnvironment {
         session.wayland_display = None;
     }
     session
-}
-
-fn initial_window_bounds(cx: &gpui_kit::App) -> Bounds<gpui_kit::Pixels> {
-    let desired = size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1));
-    let desired = if cfg!(target_os = "macos") {
-        desired
-    } else {
-        cx.primary_display().map_or(desired, |display| {
-            // Reserve room for window borders (and Linux server-side titlebars) so GPUI's
-            // client-to-window expansion does not push the top above y = 0 on small or 150% DPI displays.
-            let frame = if cfg!(target_os = "windows") {
-                size(px(24.), px(16.))
-            } else {
-                size(px(24.), px(48.))
-            };
-            let visible = display.visible_bounds().size;
-            let max_client = size(
-                (visible.width - frame.width).max(px(1.)),
-                (visible.height - frame.height).max(px(1.)),
-            );
-            desired.min(&max_client)
-        })
-    };
-    Bounds::centered(None, desired, cx)
 }
 
 /// Windows' Run entry starts the app, not the core, so a console window does not open at

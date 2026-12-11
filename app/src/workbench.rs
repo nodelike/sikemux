@@ -249,12 +249,17 @@ impl Workbench {
         crate::motion::keep_time_by(cx.background_executor().clone());
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         cx.set_decoded_image_budget(PICTURE_BUDGET);
-        // The window's close button hides the app as ⌘H does, so the Dock, a link or
-        // `sikemux open` brings the window back as it was.
-        #[cfg(target_os = "macos")]
-        window.on_window_should_close(cx, |_, cx| {
-            cx.hide();
-            false
+        window.on_window_should_close(cx, |window, cx| {
+            crate::window_bounds::flush_window(window, cx);
+            #[cfg(target_os = "macos")]
+            {
+                // The window's close button hides the app as ⌘H does, so the Dock, a link or
+                // `sikemux open` brings the window back as it was.
+                cx.hide();
+                false
+            }
+            #[cfg(not(target_os = "macos"))]
+            true
         });
         actions::install(asks.clone(), cx);
         #[cfg(target_os = "macos")]

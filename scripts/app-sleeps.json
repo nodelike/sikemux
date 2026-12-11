@@ -47,5 +47,6 @@
   "app/src/ui/welcome_dots.rs": 1,
   "app/src/updates.rs": 2,
   "app/src/voice.rs": 1,
+  "app/src/window_bounds.rs": 1,
   "app/src/workbench.rs": 3
 }
