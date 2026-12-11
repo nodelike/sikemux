@@ -11,19 +11,22 @@ use std::sync::Arc;
 
 use base64::Engine;
 use gpui::{PinchEvent, ScrollEvent};
+use gpui_kit::component::table::TableState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, img, point, px, size, uniform_list, AnyElement, App, Bounds, Context, Entity,
     FontWeight, ImgResourceLoader, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    Pixels, Point, RenderOnce, Resource, SharedString, Size, Styled, StyledImage, Window,
+    Pixels, Point, RenderOnce, Resource, SharedString, Size, StatefulInteractiveElement, Styled,
+    StyledImage, Window,
 };
 
+use super::sheet::{self, Sheet};
 use super::{copies, Editors, FileKey};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_SM, TEXT_XS,
+    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_SM, TEXT_XS,
 };
 use crate::ui;
 use crate::workbench::Workbench;
@@ -39,9 +42,9 @@ const BYTES_PER_ROW: usize = 16;
 const NOT_TEXT: &[&str] = &[
     "psd", "pdf", "ttf", "otf", "woff", "woff2", "mp4", "m4v", "mov", "webm", "mkv", "avi", "mp3",
     "m4a", "aac", "wav", "flac", "aif", "aiff", "ogg", "oga", "opus", "doc", "docx", "xls", "xlsx",
-    "ppt", "pptx", "rtf", "odt", "ods", "odp", "pages", "numbers", "epub", "zip", "gz", "tgz",
-    "bz2", "xz", "7z", "rar", "tar", "jar", "dmg", "iso", "exe", "dll", "so", "dylib", "o", "a",
-    "class", "pyc", "wasm", "sqlite", "sqlite3",
+    "ppt", "pptx", "rtf", "odt", "ods", "odp", "xlsb", "xlsm", "pages", "numbers", "epub", "zip",
+    "gz", "tgz", "bz2", "xz", "7z", "rar", "tar", "jar", "dmg", "iso", "exe", "dll", "so", "dylib",
+    "o", "a", "class", "pyc", "wasm", "sqlite", "sqlite3",
 ];
 
 /// Whether a file is shown in a viewer without being read as text first.
@@ -69,6 +72,10 @@ pub(super) struct Viewer {
     /// the copy of another host's.
     local: Option<PathBuf>,
     failed: Option<SharedString>,
+    /// A workbook's sheets drawn as a table, once there is a window to make it in.
+    sheet: Option<Entity<TableState<Sheet>>>,
+    /// Whether a workbook is shown in macOS's viewer rather than as a table.
+    quick_look: bool,
     /// A document's viewer, which macOS draws under the window's overlays; none inside
     /// once macOS would not make one.
     #[cfg(target_os = "macos")]
@@ -151,9 +158,11 @@ fn clamp_pan(pan: Point<Pixels>, shown: Size<Pixels>, room: Size<Pixels>) -> Poi
     )
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Image,
+    /// A spreadsheet workbook, drawn as a table of one sheet at a time.
+    Sheet,
     /// A document, video or sound macOS's PDF or Quick Look viewer shows, and elsewhere a
     /// card opens.
     Document,
@@ -163,6 +172,13 @@ enum Kind {
 }
 
 fn kind_of(mime: &str) -> Kind {
+    let sheets = mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        || mime == "application/vnd.oasis.opendocument.spreadsheet"
+        || mime == "application/vnd.ms-excel"
+        || mime.starts_with("application/vnd.ms-excel.");
+    if sheets {
+        return Kind::Sheet;
+    }
     let documents = mime == "application/pdf"
         || mime.starts_with("application/vnd.openxmlformats-")
         || mime.starts_with("application/vnd.oasis.opendocument.")
@@ -231,7 +247,7 @@ pub(super) fn load(bench: &mut Workbench, key: FileKey, cx: &mut Context<Workben
             }
         };
         let kind = kind_of(&about.mime);
-        let shown_here = matches!(kind, Kind::Image | Kind::Document);
+        let shown_here = matches!(kind, Kind::Image | Kind::Document | Kind::Sheet);
         let local = match &key.place {
             _ if !shown_here => None,
             Place::This => Some(key.path.clone()),
@@ -272,6 +288,7 @@ pub(super) fn load(bench: &mut Workbench, key: FileKey, cx: &mut Context<Workben
             _ => None,
         };
         let document = kind == Kind::Document;
+        let workbook = kind == Kind::Sheet;
         let _ = editors.update(cx, |editors, cx| {
             if let Some(viewer) = editors.viewers.get_mut(&key) {
                 viewer.about = Some(about);
@@ -281,6 +298,9 @@ pub(super) fn load(bench: &mut Workbench, key: FileKey, cx: &mut Context<Workben
             }
             if document {
                 show_document(editors, key.clone(), cx);
+            }
+            if workbook {
+                show_workbook(editors, key.clone(), cx);
             }
             cx.notify();
         });
@@ -321,6 +341,50 @@ fn show_document(editors: &mut Editors, key: FileKey, cx: &mut Context<Editors>)
     let _ = (editors, key, cx);
 }
 
+/// Reads the workbook into its table, which needs the window to be made in, or shows it in
+/// macOS's viewer when it cannot be read.
+fn show_workbook(editors: &mut Editors, key: FileKey, cx: &mut Context<Editors>) {
+    let Some(handle) = editors.window else {
+        return;
+    };
+    cx.spawn(async move |this, cx| {
+        let opened = handle.update(cx, |_, window, cx| {
+            this.update(cx, |editors, cx| {
+                let viewer = editors.viewers.get_mut(&key)?;
+                let local = viewer.local.clone()?;
+                let table = (viewer.sheet)
+                    .get_or_insert_with(|| sheet::table(window, cx))
+                    .clone();
+                cx.notify();
+                Some(sheet::show_book(&table, local, cx))
+            })
+        });
+        let Ok(Ok(Some(opened))) = opened else {
+            return;
+        };
+        if opened.await.is_err() {
+            let _ = this.update(cx, |editors, cx| show_quick_look(editors, &key, true, cx));
+        }
+    })
+    .detach();
+}
+
+/// Shows the workbook in macOS's viewer, or back as a table.
+fn show_quick_look(editors: &mut Editors, key: &FileKey, shown: bool, cx: &mut Context<Editors>) {
+    let Some(viewer) = editors.viewers.get_mut(key) else {
+        return;
+    };
+    viewer.quick_look = shown;
+    #[cfg(target_os = "macos")]
+    let opened = viewer.document.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let opened = true;
+    if shown && !opened {
+        show_document(editors, key.clone(), cx);
+    }
+    cx.notify();
+}
+
 /// Shows a picture or document again after its file changed on its host's disk,
 /// bringing another host's over again.
 pub(super) fn reopen(bench: &mut Workbench, keys: &[FileKey], cx: &mut Context<Workbench>) {
@@ -345,6 +409,13 @@ pub(super) fn reopen(bench: &mut Workbench, keys: &[FileKey], cx: &mut Context<W
     }
     if !pictures.is_empty() {
         bench.editors.update(cx, |_, cx| cx.notify());
+    }
+    for key in keys.iter().filter(|key| key.place == Place::This) {
+        let table =
+            (bench.editors.read(cx).viewers.get(key)).and_then(|viewer| viewer.sheet.clone());
+        if let Some(table) = table {
+            sheet::show_book(&table, key.path.clone(), cx).detach();
+        }
     }
     #[cfg(target_os = "macos")]
     for key in keys.iter().filter(|key| key.place == Place::This) {
@@ -444,6 +515,11 @@ pub(super) fn pane(
                 .into_any_element()
         }
         (None, Some(Kind::Document)) => document(viewer, key, &t),
+        (None, Some(Kind::Sheet)) => match &viewer.sheet {
+            _ if viewer.quick_look => document(viewer, key, &t),
+            Some(table) => sheet::view(table),
+            None => message(t!("Opening…").into(), &t),
+        },
         (None, Some(Kind::Elsewhere)) => card(viewer, key, &t),
         (None, Some(Kind::Bytes)) => bytes(viewer.bytes.clone().unwrap_or_default(), &t),
     };
@@ -452,7 +528,11 @@ pub(super) fn pane(
         .flex()
         .flex_col()
         .child(bar(this, key, viewer, cx))
-        .child(div().flex_1().min_h_0().child(body))
+        .when(
+            kind == Some(Kind::Sheet) && viewer.failed.is_none(),
+            |pane| pane.child(sheets_bar(this, key, viewer, cx)),
+        )
+        .child(div().flex_1().min_h_0().flex().flex_col().child(body))
         .into_any_element()
 }
 
@@ -666,6 +746,84 @@ fn bytes(bytes: Vec<u8>, t: &Tokens) -> AnyElement {
     .font_family(theme::mono_font())
     .text_size(crate::theme::ui_text(TEXT_XS))
     .into_any_element()
+}
+
+/// The bar under a workbook's: its sheets on the left, and whether it is shown as a table or
+/// in macOS's viewer on the right.
+fn sheets_bar(this: &Entity<Workbench>, key: &FileKey, viewer: &Viewer, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let tab = |id: (&'static str, usize), chosen: bool| {
+        div()
+            .id(id)
+            .flex_none()
+            .px(SPACE_2)
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .rounded(theme::radius_2())
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_color(if chosen {
+                t.text_primary
+            } else {
+                t.text_tertiary
+            })
+            .when(chosen, |tab| tab.bg(t.surface_chosen))
+    };
+    let sheets = (viewer.sheet.as_ref())
+        .filter(|_| !viewer.quick_look)
+        .and_then(|table| {
+            let (names, shown) = sheet::sheets(table.read(cx))?;
+            Some((table.clone(), names.to_vec(), shown))
+        });
+    let tabs = sheets.map(|(table, names, shown)| {
+        div()
+            .id("viewer-sheets")
+            .flex()
+            .items_center()
+            .gap(SPACE_0)
+            .min_w_0()
+            .overflow_x_scroll()
+            .children(names.into_iter().enumerate().map(|(ix, name)| {
+                let table = table.clone();
+                tab(("viewer-sheet", ix), ix == shown)
+                    .clicks(move |_, _, cx| sheet::show_sheet(&table, ix, cx))
+                    .child(name)
+            }))
+    });
+    let look = |id: &'static str, label: &'static str, quick_look: bool| {
+        let (this, key) = (this.clone(), key.clone());
+        tab((id, 0), viewer.quick_look == quick_look)
+            .clicks(move |_, _, cx| {
+                this.update(cx, |bench, cx| {
+                    bench.editors.update(cx, |editors, cx| {
+                        show_quick_look(editors, &key, quick_look, cx)
+                    })
+                })
+            })
+            .child(label)
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .h(px(28.))
+        .px(SPACE_2)
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .children(tabs)
+        .child(div().flex_1())
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(SPACE_0)
+                .child(look("viewer-table", t!("Table"), false))
+                .child(look("viewer-quick-look", t!("Quick Look"), true)),
+        )
+        .into_any_element()
 }
 
 /// The bar over a viewer: the file's name, size and type, the picture's
