@@ -263,8 +263,8 @@ fn pushes_shared_branch(
     let options = args
         .get(..args.len() - subcommand.len())
         .unwrap_or_default();
-    let checkout = checkout(git(), options)?;
-    if checkout.linked {
+    let target = repo_target(git(), options)?;
+    if target.linked {
         return None;
     }
     let push = parse_push_args(rest);
@@ -281,7 +281,9 @@ fn pushes_shared_branch(
     if !targets_default_branch(&push, &remote, &current_branch, options, git) {
         return None;
     }
-    if in_project(&checkout.dir) == Some(false) || pushes_to_git_dependency(&remote, options, git) {
+    if in_project(&target.common_dir) == Some(false)
+        || pushes_to_git_dependency(&remote, options, git)
+    {
         return None;
     }
     Some(format!(
@@ -612,11 +614,44 @@ fn shots_cache_roots() -> Vec<PathBuf> {
     roots
 }
 
+fn canonical_path(path: &Path) -> PathBuf {
+    sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned())
+}
+
 fn is_under_any(dir: &Path, roots: &[PathBuf]) -> bool {
-    let canonical =
-        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
-    let dir = canonical(dir);
-    roots.iter().any(|root| dir.starts_with(canonical(root)))
+    let dir = canonical_path(dir);
+    roots
+        .iter()
+        .any(|root| dir.starts_with(canonical_path(root)))
+}
+
+struct RepoTarget {
+    common_dir: PathBuf,
+    linked: bool,
+}
+
+fn repo_target(mut git: Command, options: &[String]) -> Option<RepoTarget> {
+    let output = git
+        .args(options)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let own = canonical_path(Path::new(lines.next()?));
+    let common = canonical_path(Path::new(lines.next()?));
+    Some(RepoTarget {
+        linked: own != common,
+        common_dir: common,
+    })
 }
 
 fn checkout(mut git: Command, options: &[String]) -> Option<Checkout> {
@@ -638,6 +673,8 @@ fn checkout(mut git: Command, options: &[String]) -> Option<Checkout> {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut lines = text.lines();
     let (own, common, top) = (lines.next()?, lines.next()?, lines.next()?);
+    let own = canonical_path(Path::new(own));
+    let common = canonical_path(Path::new(common));
     Some(Checkout {
         dir: Path::new(top).join(lines.next().unwrap_or_default()),
         linked: own != common,
@@ -1916,6 +1953,177 @@ mod tests {
             let symlinked = shots_root.join("escape");
             std::os::unix::fs::symlink(&shared_project, &symlinked).unwrap();
             assert!(check(&symlinked, &unsure).is_some());
+        }
+    }
+
+    #[test]
+    fn push_guard_checks_target_common_dir_for_external_nested_and_git_dir_pushes() {
+        let top = tempfile::tempdir().unwrap();
+        let root = canonical_path(top.path());
+        let git = |dir: &Path, args: &[&str]| {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut git = sikemux_process::user_environment::command("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+            let output = git.args(args).current_dir(dir).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let make_repo = |name: &str, dest: &Path| {
+            let upstream = root.join("upstreams").join(name);
+            git(&upstream, &["init", "-q", "--bare", "-b", "main"]);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            git(
+                dest.parent().unwrap(),
+                &[
+                    "clone",
+                    "-q",
+                    upstream.to_str().unwrap(),
+                    dest.to_str().unwrap(),
+                ],
+            );
+            git(dest, &["checkout", "-qb", "main"]);
+            git(dest, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            git(dest, &["push", "-q", "-u", "origin", "main"]);
+            git(dest, &["remote", "set-head", "origin", "main"]);
+        };
+
+        let project = root.join("proj/sikemux");
+        let nested = project.join("marketing");
+        let external = root.join("projects/sikemux-front");
+        let other_project = root.join("proj/eqrs");
+        let non_git = root.join("scratch");
+        std::fs::create_dir_all(&non_git).unwrap();
+
+        make_repo("sikemux", &project);
+        make_repo("marketing", &nested);
+        make_repo("sikemux-front", &external);
+        make_repo("eqrs", &other_project);
+
+        let worktree = root.join("proj/sikemux.worktrees/feat");
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        git(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/worktree",
+                worktree.to_str().unwrap(),
+            ],
+        );
+
+        let managed = [
+            canonical_path(&project.join(".git")),
+            canonical_path(&other_project.join(".git")),
+        ];
+        let others = |_: &Path, _: &[String]| Some(Vec::new());
+        let in_project = |dir: &Path| Some(managed.contains(&canonical_path(dir)));
+
+        assert!(refusal("git push origin main", &project, &others, &in_project).is_some());
+        assert!(refusal("git push origin main", &other_project, &others, &in_project).is_some());
+        assert!(refusal(
+            &format!("git -C {} push origin main", other_project.display()),
+            &project,
+            &others,
+            &in_project,
+        )
+        .is_some());
+
+        assert_eq!(
+            refusal("git push origin main", &external, &others, &in_project),
+            None
+        );
+        assert_eq!(
+            refusal(
+                &format!("git -C {} push origin main", external.display()),
+                &project,
+                &others,
+                &in_project,
+            ),
+            None
+        );
+        assert_eq!(
+            refusal("git push origin main", &nested, &others, &in_project),
+            None
+        );
+        assert_eq!(
+            refusal(
+                &format!("git -C {} push origin main", nested.display()),
+                &project,
+                &others,
+                &in_project,
+            ),
+            None
+        );
+
+        for from in [&non_git, &external] {
+            assert!(refusal(
+                &format!("git -C {} push origin main", project.display()),
+                from,
+                &others,
+                &in_project,
+            )
+            .is_some());
+            assert!(refusal(
+                &format!(
+                    "git --git-dir={} push origin main",
+                    project.join(".git").display()
+                ),
+                from,
+                &others,
+                &in_project,
+            )
+            .is_some());
+            assert!(refusal(
+                &format!(
+                    "git --git-dir {} push origin main",
+                    project.join(".git").display()
+                ),
+                from,
+                &others,
+                &in_project,
+            )
+            .is_some());
+        }
+
+        assert_eq!(
+            refusal(
+                "git push origin HEAD:refs/heads/main",
+                &worktree,
+                &others,
+                &in_project,
+            ),
+            None
+        );
+        assert_eq!(
+            refusal(
+                &format!(
+                    "git -C {} push origin HEAD:refs/heads/main",
+                    worktree.display()
+                ),
+                &non_git,
+                &others,
+                &in_project,
+            ),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let symlinked = root.join("link-to-sikemux");
+            std::os::unix::fs::symlink(&project, &symlinked).unwrap();
+            assert!(refusal(
+                &format!("git -C {} push origin main", symlinked.display()),
+                &non_git,
+                &others,
+                &in_project,
+            )
+            .is_some());
         }
     }
 }

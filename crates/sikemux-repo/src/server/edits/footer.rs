@@ -45,34 +45,53 @@ pub fn attributed(dir: &Path) -> bool {
     git_bool_config(dir, "sikemux.attribution").unwrap_or(true)
 }
 
-/// Whether the git checkout rooted at `top` belongs to one of `projects`
-/// (a project's main checkout, a linked worktree, a child repository inside it,
-/// or a monorepo containing a project registered at a subfolder).
-pub(crate) fn is_managed_checkout(top: &Path, projects: &[PathBuf]) -> bool {
-    let canonical =
-        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
-    let top = canonical(top);
-    let main_top = crate::git::main_checkout(&top)
-        .map(|main| canonical(&main))
-        .unwrap_or(top);
+fn canonical(path: &Path) -> PathBuf {
+    sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned())
+}
+
+pub(crate) fn repo_common_dir(path: &Path) -> Option<PathBuf> {
+    let common = git(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    let common = common.trim();
+    (!common.is_empty()).then(|| canonical(Path::new(common)))
+}
+
+fn repo_main_checkout(dir: &Path, common_dir: &Path) -> Option<PathBuf> {
+    if let Some(main) = crate::git::main_checkout(dir) {
+        return Some(canonical(&main));
+    }
+    if common_dir.file_name().is_some_and(|name| name == ".git") {
+        return common_dir.parent().map(canonical);
+    }
+    None
+}
+
+pub(crate) fn is_managed_repo(dir: &Path, target_common: &Path, projects: &[PathBuf]) -> bool {
+    let main_top = std::cell::OnceCell::new();
     projects.iter().any(|project| {
         let project = canonical(project);
-        main_top.starts_with(&project)
-            || (project.starts_with(&main_top)
-                && crate::git::main_checkout(&project)
-                    .map(|main| canonical(&main))
-                    .is_some_and(|main| main == main_top))
+        if let Some(project_common) = repo_common_dir(&project) {
+            return target_common == project_common;
+        }
+        main_top
+            .get_or_init(|| repo_main_checkout(dir, target_common))
+            .as_deref()
+            .is_some_and(|main| main.parent() == Some(project.as_path()))
     })
 }
 
-/// Whether the git checkout `dir` lies in belongs to a Sikemux-managed project
-/// (its main checkout, a linked worktree, a child repository inside it, or a
-/// monorepo containing a project registered at a subfolder).
-pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
-    let Ok(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
+pub(crate) fn is_managed_checkout(dir: &Path, projects: &[PathBuf]) -> bool {
+    let Some(target_common) = repo_common_dir(dir) else {
         return false;
     };
-    is_managed_checkout(Path::new(top.trim()), &core.workspaces().project_paths())
+    is_managed_repo(dir, &target_common, projects)
+}
+
+pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
+    is_managed_checkout(dir, &core.workspaces().project_paths())
 }
 
 /// The footer of a commit the core makes by itself for `signers`, such as a land check's fix

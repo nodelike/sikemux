@@ -181,3 +181,103 @@ async fn agent_started_task_session_registers_caller_for_git_guard() {
         crate::server::session::kill(&core, &target);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_project_matching_uses_common_dir_and_direct_polyrepo_children() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(root.path()).unwrap();
+
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    add_project(&core, AddProjectParams::at(home.clone()))
+        .await
+        .unwrap();
+
+    let project_repo = home.join("proj/pers/sikemux");
+    init_repo(&project_repo);
+    add_project(&core, AddProjectParams::at(project_repo.clone()))
+        .await
+        .unwrap();
+
+    let other_project = home.join("proj/pers/eqrs");
+    init_repo(&other_project);
+    add_project(&core, AddProjectParams::at(other_project.clone()))
+        .await
+        .unwrap();
+
+    let monorepo = home.join("proj/pers/monorepo");
+    init_repo(&monorepo);
+    let monorepo_sub = monorepo.join("packages/web");
+    std::fs::create_dir_all(&monorepo_sub).unwrap();
+    add_project(&core, AddProjectParams::at(monorepo_sub.clone()))
+        .await
+        .unwrap();
+
+    let direct_child = home.join("direct-repo");
+    init_repo(&direct_child);
+    let direct_worktree = home.join("direct-repo.worktrees/feat");
+    std::fs::create_dir_all(direct_worktree.parent().unwrap()).unwrap();
+    git_in(
+        &direct_child,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/direct",
+            direct_worktree.to_str().unwrap(),
+        ],
+    );
+
+    let project_worktree = home.join("proj/pers/sikemux.worktrees/feat");
+    std::fs::create_dir_all(project_worktree.parent().unwrap()).unwrap();
+    git_in(
+        &project_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/sikemux",
+            project_worktree.to_str().unwrap(),
+        ],
+    );
+
+    let external_front = home.join("projects/personal/sikemux-front");
+    init_repo(&external_front);
+
+    let shots_checkout = home.join("Library/Caches/com.nodelike.sikemux/shots/checkout");
+    init_repo(&shots_checkout);
+
+    let nested_marketing = project_repo.join("marketing");
+    init_repo(&nested_marketing);
+
+    let non_git = home.join("scratch");
+    std::fs::create_dir_all(&non_git).unwrap();
+
+    assert!(guard::in_project(&core, &project_repo).unwrap());
+    assert!(guard::in_project(&core, &project_repo.join(".git")).unwrap());
+    assert!(guard::in_project(&core, &project_worktree).unwrap());
+    assert!(guard::in_project(&core, &other_project).unwrap());
+    assert!(guard::in_project(&core, &other_project.join(".git")).unwrap());
+    assert!(guard::in_project(&core, &monorepo).unwrap());
+    assert!(guard::in_project(&core, &direct_child).unwrap());
+    assert!(guard::in_project(&core, &direct_child.join(".git")).unwrap());
+    assert!(guard::in_project(&core, &direct_worktree).unwrap());
+
+    assert!(!guard::in_project(&core, &external_front).unwrap());
+    assert!(!guard::in_project(&core, &external_front.join(".git")).unwrap());
+    assert!(!guard::in_project(&core, &shots_checkout).unwrap());
+    assert!(!guard::in_project(&core, &shots_checkout.join(".git")).unwrap());
+    assert!(!guard::in_project(&core, &nested_marketing).unwrap());
+    assert!(!guard::in_project(&core, &nested_marketing.join(".git")).unwrap());
+    assert!(guard::in_project(&core, &non_git).is_err());
+
+    #[cfg(unix)]
+    {
+        let symlinked = home.join("projects/personal/sikemux");
+        std::os::unix::fs::symlink(&project_repo, &symlinked).unwrap();
+        assert!(guard::in_project(&core, &symlinked).unwrap());
+    }
+}

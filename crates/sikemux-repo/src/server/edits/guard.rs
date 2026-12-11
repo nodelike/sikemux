@@ -83,12 +83,12 @@ fn recorded(
         .collect())
 }
 
-/// Whether the checkout `dir` is in is one of the project checkouts Sikemux manages, rather
-/// than a clone of an outside repository.
 pub fn in_project(core: &Core, dir: &Path) -> Result<bool, String> {
-    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
-    Ok(super::footer::is_managed_checkout(
-        Path::new(top.trim()),
+    let target_common = super::footer::repo_common_dir(dir)
+        .ok_or_else(|| format!("{} is not a git repository", dir.display()))?;
+    Ok(super::footer::is_managed_repo(
+        dir,
+        &target_common,
         &core.workspaces().project_paths(),
     ))
 }
