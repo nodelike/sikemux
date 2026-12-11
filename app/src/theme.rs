@@ -560,6 +560,14 @@ fn install_tokens(palette: &Palette, cx: &mut App) {
     highlight.style.editor_line_number = Some(color(&tokens.editor.gutter));
     highlight.style.editor_active_line_number = Some(color(&tokens.editor.gutter_active));
     kit.highlight_theme = std::sync::Arc::new(highlight);
+    kit.table = tokens.surface;
+    kit.table_head = tokens.surface;
+    kit.table_head_foreground = tokens.text_tertiary;
+    kit.table_even = tokens.surface;
+    kit.table_hover = tokens.surface_hover;
+    kit.table_active = tokens.surface_chosen;
+    kit.table_active_border = tokens.border_selected;
+    kit.table_row_border = tokens.line_soft;
     kit.tokens = ThemeTokens::from(&kit.colors);
     cx.set_global(tokens);
     crate::ui::grain::welcome_theme_changed(cx);

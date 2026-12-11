@@ -1,0 +1,344 @@
+//! A delimited text file, or a workbook's sheet, drawn as a read-only table.
+
+mod delimited;
+mod grid;
+
+use std::borrow::Cow;
+use std::path::Path;
+
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableSelection, TableState};
+use gpui_kit::component::theme::Theme as KitTheme;
+use gpui_kit::component::{h_flex, Sizable, Size};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    actions, div, px, AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Stateful, Styled, Task,
+    Window,
+};
+
+use crate::theme::{self, Tokens};
+pub(crate) use grid::Grid;
+use grid::{Row, RowKind};
+
+actions!(sheet, [CopyCells]);
+
+const CONTEXT: &str = "SheetTable";
+const NARROWEST: f32 = 48.;
+const WIDEST: f32 = 320.;
+/// A cell's padding on both sides, with room for a column's resize handle.
+const CELL_PADDING: f32 = 14.;
+
+pub fn install(cx: &mut App) {
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    cx.bind_keys([KeyBinding::new(copy, CopyCells, Some(CONTEXT))]);
+}
+
+fn extension(path: &Path) -> String {
+    (path.extension())
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+pub(crate) struct Sheet {
+    grid: Option<Grid>,
+    reading: Option<Task<()>>,
+}
+
+pub(crate) fn table(window: &mut Window, cx: &mut App) -> Entity<TableState<Sheet>> {
+    cx.new(|cx| {
+        TableState::new(Sheet::default(), window, cx)
+            .cell_selectable(true)
+            .row_header(false)
+            .col_movable(false)
+            .sortable(false)
+    })
+}
+
+/// Reads the delimited `text` away from the window and shows it in `table` once read.
+pub(crate) fn show_text(
+    table: &Entity<TableState<Sheet>>,
+    path: &Path,
+    text: String,
+    cx: &mut App,
+) {
+    let extension = extension(path);
+    let read = cx.background_spawn(async move {
+        let delimiter = delimited::delimiter(&extension, &text);
+        delimited::parse(text, delimiter)
+    });
+    show(table, read, cx);
+}
+
+/// Shows the grid `read` makes in `table` once it is made, in place of any read before it.
+pub(crate) fn show(table: &Entity<TableState<Sheet>>, read: Task<Grid>, cx: &mut App) {
+    let weak = table.downgrade();
+    let reading = cx.spawn(async move |cx| {
+        let grid = read.await;
+        let _ = weak.update(cx, |table, cx| {
+            table.delegate_mut().grid = Some(grid);
+            table.refresh(cx);
+        });
+    });
+    table.update(cx, |table, _| table.delegate_mut().reading = Some(reading));
+}
+
+pub(crate) fn view(table: &Entity<TableState<Sheet>>) -> AnyElement {
+    let copied = table.clone();
+    div()
+        .key_context(CONTEXT)
+        .flex_1()
+        .min_h_0()
+        .font_family(theme::mono_font())
+        .on_action(move |_: &CopyCells, _, cx| {
+            if let Some(text) = copied
+                .read(cx)
+                .delegate()
+                .selected_text(copied.read(cx).selection())
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        })
+        .child(
+            DataTable::new(table)
+                .bordered(false)
+                .stripe(false)
+                .with_size(Size::XSmall),
+        )
+        .into_any_element()
+}
+
+/// The line and character in the file where the table's cell starts, both counted from 0.
+pub(crate) fn place(
+    table: &TableState<Sheet>,
+    row: usize,
+    column: usize,
+) -> Option<(u32, Option<u32>)> {
+    let grid = table.delegate().grid.as_ref()?;
+    let row = grid.row(row)?;
+    Some(match column {
+        0 => (row.line, None),
+        column => grid.place(row, column - 1),
+    })
+}
+
+/// The name of the `ix`th column, counted from 0, as spreadsheets letter them: A to Z, then AA.
+fn letter(mut ix: usize) -> String {
+    let mut letters = Vec::new();
+    loop {
+        letters.push(b'A' + (ix % 26) as u8);
+        if ix < 26 {
+            break;
+        }
+        ix = ix / 26 - 1;
+    }
+    letters.reverse();
+    String::from_utf8(letters).unwrap_or_default()
+}
+
+impl Sheet {
+    fn grid_row(&self, row_ix: usize) -> Option<(&Grid, Row)> {
+        let grid = self.grid.as_ref()?;
+        Some((grid, grid.row(row_ix)?))
+    }
+
+    fn text_of(&self, row_ix: usize, col_ix: usize) -> Option<Cow<'_, str>> {
+        let (grid, row) = self.grid_row(row_ix)?;
+        match (col_ix, row.kind) {
+            (0, _) => Some(Cow::Owned((row.line + 1).to_string())),
+            (1, RowKind::Comment) => Some(Cow::Borrowed(grid.comment(row))),
+            (_, RowKind::Comment | RowKind::Blank) => None,
+            (column, _) => grid.text_of(row, column - 1),
+        }
+    }
+
+    fn selected_text(&self, selection: TableSelection) -> Option<String> {
+        let grid = self.grid.as_ref()?;
+        match selection {
+            TableSelection::Cell(row, column) => Some(self.text_of(row, column)?.into_owned()),
+            TableSelection::Row(row) => Some(grid.row_as_tsv(grid.row(row)?)),
+            TableSelection::Column(column) => Some(
+                (0..grid.body_len())
+                    .map(|row| self.text_of(row, column).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            TableSelection::None => None,
+        }
+    }
+
+    /// How wide a character of a cell's text is.
+    fn advance(cx: &App) -> f32 {
+        f32::from(KitTheme::global(cx).font_size) * 0.75 * 0.6
+    }
+
+    fn numbers_width(&self, cx: &App) -> Pixels {
+        let last = (self.grid.as_ref())
+            .and_then(|grid| grid.row(grid.body_len().checked_sub(1)?))
+            .map_or(1, |row| row.line + 1);
+        px(last.to_string().len() as f32 * Self::advance(cx) + CELL_PADDING)
+    }
+}
+
+impl TableDelegate for Sheet {
+    fn columns_count(&self, _: &App) -> usize {
+        1 + self.grid.as_ref().map_or(0, |grid| grid.columns)
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.grid.as_ref().map_or(0, Grid::body_len)
+    }
+
+    fn column(&self, col_ix: usize, cx: &App) -> Column {
+        if col_ix == 0 {
+            return Column::new("line", "")
+                .width(self.numbers_width(cx))
+                .fixed_left()
+                .text_right()
+                .resizable(false)
+                .movable(false)
+                .selectable(false);
+        }
+        let Some(grid) = &self.grid else {
+            return Column::new("empty", "");
+        };
+        let column = col_ix - 1;
+        let chars = grid.widths.get(column).copied().unwrap_or(0).max(1) as f32;
+        let width = (chars * Self::advance(cx) + CELL_PADDING).clamp(NARROWEST, WIDEST);
+        let letter = letter(grid.first_column + column);
+        Column::new(letter.clone(), letter)
+            .width(px(width))
+            .min_width(px(NARROWEST / 2.))
+            .movable(false)
+            .when(grid.header_numeric(column), Column::text_right)
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let tokens = Tokens::get(cx);
+        let name = (self.grid.as_ref())
+            .filter(|_| col_ix > 0)
+            .and_then(|grid| grid.name(col_ix - 1).map(Cow::into_owned));
+        let letter = (col_ix > 0).then(|| self.column(col_ix, cx).name);
+        h_flex()
+            .size_full()
+            .gap_1p5()
+            .overflow_hidden()
+            .font_family(theme::ui_font())
+            .children(letter.map(|letter| div().text_color(tokens.text_tertiary).child(letter)))
+            .children(name.map(|name| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_primary)
+                    .child(name)
+            }))
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let tr = div().id(("row", row_ix));
+        let Some((grid, row)) = self.grid_row(row_ix) else {
+            return tr;
+        };
+        if row.kind != RowKind::Comment {
+            return tr;
+        }
+        let comment = grid.comment(row).to_owned();
+        let tokens = Tokens::get(cx);
+        tr.relative().child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .left(self.numbers_width(cx))
+                .px_2()
+                .flex()
+                .items_center()
+                .italic()
+                .text_xs()
+                .text_color(tokens.text_tertiary)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(comment),
+        )
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let tokens = Tokens::get(cx);
+        let Some((grid, row)) = self.grid_row(row_ix) else {
+            return div();
+        };
+        if col_ix == 0 {
+            return div()
+                .text_color(tokens.ink_faint)
+                .child((row.line + 1).to_string());
+        }
+        let Some(drawn) = (match row.kind {
+            RowKind::Cells | RowKind::Names => grid.drawn(row, col_ix - 1),
+            RowKind::Comment | RowKind::Blank => None,
+        }) else {
+            return div();
+        };
+        div()
+            .w_full()
+            .truncate()
+            .when(grid.numeric(row, col_ix - 1), |cell| cell.text_right())
+            .text_color(tokens.text_primary)
+            .when(row.kind == RowKind::Names, |cell| {
+                cell.font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            })
+            .child(drawn)
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<gpui_kit::SharedString> {
+        Some(self.text_of(row_ix, col_ix)?.into_owned().into())
+    }
+
+    fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
+        self.text_of(row_ix, col_ix)
+            .unwrap_or_default()
+            .into_owned()
+    }
+
+    fn loading(&self, _: &App) -> bool {
+        self.grid.is_none()
+    }
+
+    fn render_loading(
+        &mut self,
+        _: Size,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+    }
+}
