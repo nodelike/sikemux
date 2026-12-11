@@ -521,7 +521,7 @@ fn render_right_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let pre = u_start.min(rule_w);
     let mid = u_len.min(rule_w.saturating_sub(pre));
     let post = rule_w.saturating_sub(pre + mid);
-    let bar_fg = if focused { t.accent } else { t.border_strong };
+    let bar_fg = if focused { t.accent } else { t.outline };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("─".repeat(pre), t.hairline()),

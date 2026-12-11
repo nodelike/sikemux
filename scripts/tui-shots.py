@@ -4,13 +4,14 @@
 # ///
 """Draws the cell grids `cargo run -p sikemux-tui --example capture` writes as PNGs.
 
-    uv run scripts/tui-shots.py GRIDS_DIR OUT_DIR [--bg 15141b] [--backdrop] [--only NAME]
+    uv run scripts/tui-shots.py GRIDS_DIR OUT_DIR [--bg 15141b] [--backdrop [PICTURE]] [--only NAME]
     uv run scripts/tui-shots.py GRIDS_DIR OUT_DIR --only NAME --crop C0,R0,C1,R1 --suffix left
 
 Cells are drawn the way a terminal does: text in JetBrains Mono (Menlo when it is not
 installed) on a fixed grid, and box-drawing and block characters as shapes that fill their
 cell, so lines join. `--backdrop` puts a picture behind every cell that has no fill of its
-own, which is what a see-through terminal over a wallpaper shows.
+own, which is what a see-through terminal over a wallpaper shows: PICTURE when given (a
+screenshot of the real terminal with its text blurred away is the truest), else a stand-in.
 """
 
 from __future__ import annotations
@@ -171,25 +172,36 @@ def draw_shape(draw: ImageDraw.ImageDraw, ch: str, x: int, y: int, fg) -> bool:
     return False
 
 
-def backdrop(width: int, height: int) -> Image.Image:
-    """A stand-in for a wallpaper seen through the terminal: dark, purple, uneven."""
+# What a painted lavender wallpaper measured through a see-through Ghostty, darkest to lightest.
+WALLPAPER_TONES = [(17, 14, 26), (28, 26, 54), (52, 39, 71), (83, 56, 74), (84, 73, 104), (92, 86, 105), (99, 96, 105)]
+
+
+def backdrop(width: int, height: int, picture: Path | None) -> Image.Image:
+    """The wallpaper seen through the terminal: `picture` cropped to fit, else a busy stand-in."""
+    if picture:
+        img = Image.open(picture).convert("RGB")
+        scale = max(width / img.width, height / img.height)
+        img = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
+        left, top = (img.width - width) // 2, (img.height - height) // 2
+        return img.crop((left, top, left + width, top + height))
     rng = random.Random(7)
-    img = Image.new("RGB", (width, height), (24, 16, 44))
+    img = Image.new("RGB", (width, height), WALLPAPER_TONES[2])
     draw = ImageDraw.Draw(img)
-    for _ in range(46):
-        r = rng.randint(width // 18, width // 5)
+    for _ in range(420):
+        r = rng.randint(width // 90, width // 14)
         cx, cy = rng.randint(0, width), rng.randint(0, height)
-        tone = rng.choice([(96, 58, 168), (58, 36, 112), (132, 84, 196), (30, 22, 60), (70, 40, 120), (14, 10, 26)])
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=tone)
-    img = img.filter(ImageFilter.GaussianBlur(width // 40))
-    return Image.blend(img, Image.new("RGB", (width, height), (11, 11, 14)), 0.5)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=rng.choice(WALLPAPER_TONES))
+    return img.filter(ImageFilter.GaussianBlur(width // 160))
 
 
-def render(data: dict, faces, bg, with_backdrop: bool) -> Image.Image:
+def render(data: dict, faces, bg, wallpaper: Path | bool | None) -> Image.Image:
     main, fallbacks = faces
     cols, rows = data["cols"], data["rows"]
     width, height = cols * CELL_W + PAD * 2, rows * CELL_H + PAD * 2
-    img = backdrop(width, height) if with_backdrop else Image.new("RGB", (width, height), bg)
+    if wallpaper:
+        img = backdrop(width, height, wallpaper if isinstance(wallpaper, Path) else None)
+    else:
+        img = Image.new("RGB", (width, height), bg)
     draw = ImageDraw.Draw(img)
     regular = main[(False, False)]
     ascent, descent = regular.font.getmetrics()
@@ -248,7 +260,7 @@ def main():
     ap.add_argument("grids", type=Path)
     ap.add_argument("out", type=Path)
     ap.add_argument("--bg", default="15141b", help="the terminal's own background, as hex")
-    ap.add_argument("--backdrop", action="store_true")
+    ap.add_argument("--backdrop", nargs="?", const=True, type=Path)
     ap.add_argument("--only", action="append")
     ap.add_argument("--crop", help="C0,R0,C1,R1 in cells")
     ap.add_argument("--suffix", default="")

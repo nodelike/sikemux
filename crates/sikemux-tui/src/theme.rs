@@ -78,14 +78,19 @@ impl TuiTheme {
             _ => fallback,
         };
         let ink = rgb(&tokens.ink, (236, 236, 240));
-        let tertiary = rgb(&tokens.tertiary, (116, 116, 128));
         let accent = match parse_color(&tokens.accent, bg_base)
             .or_else(|| parse_color(&chrome.acc, bg_base))
         {
             Some(Color::Rgb(r, g, b)) => (r, g, b),
             _ => (124, 158, 255),
         };
-        let lavender = mix(accent, ink, 0.25);
+        // A see-through terminal puts a wallpaper behind every cell that has no fill, often far
+        // lighter than the palette's ground. The quiet inks and the lines sit nearer the ink than
+        // the Mac app's so they hold over it, and stop short of glaring on a solid dark terminal.
+        let secondary = mix(rgb(&tokens.secondary, (176, 176, 186)), ink, SECONDARY_LIFT);
+        let tertiary = mix(rgb(&tokens.tertiary, (116, 116, 128)), ink, TERTIARY_LIFT);
+        let disabled = mix(rgb(&tokens.disabled, (82, 82, 92)), ink, DISABLED_LIFT);
+        let line = mix(ink, accent, 0.2);
 
         Self {
             no_color: false,
@@ -93,15 +98,15 @@ impl TuiTheme {
             theme_name: palette.theme.name.clone(),
             // The terminal's own background is unknown and often lighter than the palette's
             // ground, so these sit a step higher than the Mac app's surfaces to still read as lifted.
-            bubble_line: over(bg_base, lavender, 0.42),
+            bubble_line: over(bg_base, mix(accent, ink, 0.4), 0.78),
             surface_code: over(bg_base, ink, 0.085),
             surface_chip: over(bg_base, ink, 0.15),
-            accent_line: over(bg_base, accent, 0.6),
-            rule: over(bg_base, ink, 0.17),
-            outline: over(bg_base, ink, 0.3),
+            accent_line: over(bg_base, mix(accent, ink, 0.15), 0.85),
+            rule: over(bg_base, line, RULE_ALPHA),
+            outline: over(bg_base, line, OUTLINE_ALPHA),
             tint_add: over(bg_base, rgb(&tokens.git_added, (74, 222, 128)), 0.14),
             tint_del: over(bg_base, rgb(&tokens.git_deleted, (248, 113, 113)), 0.14),
-            guide: over(bg_base, tertiary, 0.78),
+            guide: over(bg_base, tertiary, 0.92),
             code_ink: tint(mix(accent, ink, 0.2)),
             code_tint: over(bg_base, accent, 0.16),
             link: tint(mix(accent, ink, 0.5)),
@@ -113,11 +118,9 @@ impl TuiTheme {
             surface_overlay: over(bg_base, ink, 0.07),
             surface_chosen: over(bg_base, ink, 0.13),
             text_primary: parse_color(&tokens.ink, bg_base).unwrap_or(Color::Rgb(236, 236, 240)),
-            text_secondary: parse_color(&tokens.secondary, bg_base)
-                .unwrap_or(Color::Rgb(176, 176, 186)),
-            text_tertiary: parse_color(&tokens.tertiary, bg_base)
-                .unwrap_or(Color::Rgb(116, 116, 128)),
-            text_disabled: parse_color(&tokens.disabled, bg_base).unwrap_or(Color::Rgb(82, 82, 92)),
+            text_secondary: tint(secondary),
+            text_tertiary: tint(tertiary),
+            text_disabled: tint(disabled),
             border: parse_color(&tokens.border, bg_base).unwrap_or(Color::Rgb(34, 34, 40)),
             border_strong: parse_color(&tokens.border_strong, bg_base)
                 .unwrap_or(Color::Rgb(58, 58, 68)),
@@ -329,6 +332,12 @@ impl TuiTheme {
         parse_color(hex, (11, 11, 13)).unwrap_or(self.text_primary)
     }
 }
+
+const SECONDARY_LIFT: f64 = 0.32;
+const TERTIARY_LIFT: f64 = 0.4;
+const DISABLED_LIFT: f64 = 0.55;
+const RULE_ALPHA: f64 = 0.5;
+const OUTLINE_ALPHA: f64 = 0.66;
 
 fn mix(a: (u8, u8, u8), b: (u8, u8, u8), toward_b: f64) -> (u8, u8, u8) {
     let channel = |a: u8, b: u8| -> u8 {
