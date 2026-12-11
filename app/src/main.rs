@@ -9,6 +9,8 @@ use sikemux_hostkit::crash_reports::{self, Process};
 fn main() {
     #[cfg(target_os = "linux")]
     hand_cli_to_core();
+    #[cfg(target_os = "linux")]
+    forget_stale_appimage_runtime();
     #[cfg(windows)]
     start_core_at_sign_in();
     let began = std::time::SystemTime::now();
@@ -141,4 +143,40 @@ fn hand_cli_to_core() {
     let error = std::process::Command::new(core).args(args).exec();
     eprintln!("sikemux: could not run the core: {error}");
     std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
+fn forget_stale_appimage_runtime() {
+    let Ok(appdir) = std::env::var("APPDIR") else {
+        return;
+    };
+    if appdir.is_empty() {
+        return;
+    }
+    let appdir_path = std::path::Path::new(&appdir);
+    let inside_appdir = std::env::current_exe().ok().is_some_and(|exe| {
+        let exe_str = exe.to_string_lossy();
+        let clean = std::path::Path::new(exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str));
+        clean.starts_with(appdir_path)
+            || std::fs::canonicalize(appdir_path)
+                .ok()
+                .is_some_and(|canon| clean.starts_with(canon))
+    });
+    if inside_appdir {
+        return;
+    }
+    let added = format!("{appdir}/usr/share:/usr/share:");
+    if let Some(theirs) = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .and_then(|dirs| dirs.strip_prefix(&added).map(str::to_owned))
+    {
+        if theirs.is_empty() {
+            std::env::remove_var("XDG_DATA_DIRS");
+        } else {
+            std::env::set_var("XDG_DATA_DIRS", theirs);
+        }
+    }
+    for name in sikemux_process::vars::APPIMAGE_RUNTIME {
+        std::env::remove_var(name);
+    }
 }

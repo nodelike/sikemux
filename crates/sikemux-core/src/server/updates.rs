@@ -54,6 +54,10 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How long a host's core waits after `sikemux update` hears what root put in
 /// place, so the answer reaches it before the core hands itself over.
 const ANSWER_GRACE: Duration = Duration::from_secs(1);
+/// How long a host's core gives an open desktop window to receive `Ready` and start
+/// restarting on a user-initiated update before handing itself over.
+const WINDOW_RESTART_GRACE: Duration = Duration::from_secs(6);
+const WINDOW_RESTART_POLL: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const UPDATES_OFF: &str = "updates are off for this host; turn them on in Sikemux";
 #[cfg(not(windows))]
@@ -688,6 +692,26 @@ fn on_read_only_disk(bundle: &Path) -> bool {
     })
 }
 
+fn escalate_in_flight(held: &mut Held, force: bool, by_itself: bool) -> bool {
+    let mut changed = false;
+    if !by_itself && held.status.by_itself {
+        held.status.by_itself = false;
+        changed = true;
+    }
+    if force && !held.status.forced {
+        held.status.forced = true;
+        changed = true;
+    }
+    changed
+}
+
+async fn wait_for_window_restart(core: &Core) {
+    let deadline = Instant::now() + WINDOW_RESTART_GRACE;
+    while core.window().is_open() && Instant::now() < deadline {
+        tokio::time::sleep(WINDOW_RESTART_POLL).await;
+    }
+}
+
 /// `by_itself` is an update a desktop app began on its own, which restarts the windows only once
 /// the person is idle.
 fn begin_install(core: &Arc<Core>, force: bool, by_itself: bool) -> CoreResult<UpdateStatus> {
@@ -705,7 +729,16 @@ fn begin_install(core: &Arc<Core>, force: bool, by_itself: bool) -> CoreResult<U
             held.status.state,
             UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
         ) {
-            return Ok(held.status.clone());
+            let changed = escalate_in_flight(&mut held, force, by_itself);
+            let status = held.status.clone();
+            drop(held);
+            if changed {
+                core.changed(What::Read(Topic::Update));
+                if is_host() {
+                    core.changed(What::View);
+                }
+            }
+            return Ok(status);
         }
         let found = held
             .found
@@ -750,8 +783,9 @@ fn begin_install(core: &Arc<Core>, force: bool, by_itself: bool) -> CoreResult<U
                 held.status.state = UpdateState::Ready;
             });
             if matches!(app, OwnApp::Host) {
+                let by_itself = core.updates().status().by_itself;
                 if core.window().is_open() && !by_itself {
-                    tokio::time::sleep(ANSWER_GRACE).await;
+                    wait_for_window_restart(&core).await;
                 }
                 restart_into_installed(&core).await;
             }
@@ -1052,6 +1086,7 @@ pub(crate) async fn update_host(core: &Arc<Core>) -> CoreResult<HostUpdate> {
     core.updates().edit(core, |held| {
         begin_update(held);
         held.status.forced = false;
+        held.status.by_itself = false;
         held.status.state = UpdateState::Installing;
         held.status.error = None;
     });
@@ -1070,6 +1105,9 @@ pub(crate) async fn update_host(core: &Arc<Core>) -> CoreResult<HostUpdate> {
         let core = core.clone();
         tokio::spawn(async move {
             tokio::time::sleep(ANSWER_GRACE).await;
+            if core.window().is_open() {
+                wait_for_window_restart(&core).await;
+            }
             if core.updates().status().state == UpdateState::Ready {
                 restart_into_installed(&core).await;
             }
@@ -1380,5 +1418,24 @@ mod tests {
         assert!(headless
             .url
             .ends_with("sikemux-host-0.6.4-linux-x86_64.tar.gz"));
+    }
+
+    #[test]
+    fn user_install_escalates_in_flight_background_update() {
+        let mut held = Held::default();
+        held.status.state = UpdateState::Downloading;
+        held.status.by_itself = true;
+        held.status.forced = false;
+
+        assert!(!escalate_in_flight(&mut held, false, true));
+        assert!(held.status.by_itself);
+
+        assert!(escalate_in_flight(&mut held, false, false));
+        assert!(!held.status.by_itself);
+        assert!(!held.status.forced);
+
+        assert!(!escalate_in_flight(&mut held, false, false));
+        assert!(escalate_in_flight(&mut held, true, false));
+        assert!(held.status.forced);
     }
 }

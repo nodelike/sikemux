@@ -415,12 +415,25 @@ impl Workbench {
                         && crate::updates::is_pending_for(status, env!("CARGO_PKG_VERSION"))
                 };
                 let already = self.reads.update.as_ref().is_some_and(ready);
+                let was_by_itself = self
+                    .reads
+                    .update
+                    .as_ref()
+                    .is_some_and(|update| update.by_itself);
                 let was_put_back =
                     (self.reads.update.as_ref()).is_some_and(crate::updates::put_back_from_here);
                 if !keep_decoded(&mut self.reads.update, value, "update status") {
                     return;
                 }
+                if let Some(status) = self.reads.update.as_ref() {
+                    crate::updates::observe_status(status);
+                }
                 let now = self.reads.update.as_ref().is_some_and(ready);
+                let now_by_itself = self
+                    .reads
+                    .update
+                    .as_ref()
+                    .is_some_and(|update| update.by_itself);
                 crate::screens::whats_new::follow_update(self, cx);
                 if self.over_shown() {
                     self.parts.redraw(&self.parts.over, cx);
@@ -432,7 +445,7 @@ impl Workbench {
                     return;
                 }
                 crate::updates::tell_put_back(self, cx);
-                if now && !already {
+                if now && (!already || (was_by_itself && !now_by_itself)) {
                     // The core put the update in place of this app; opening the app again starts it.
                     // An AppImage runs from a mount that goes with this process, and a Linux
                     // package or overlay from a versioned folder, so each restarts via its launcher.
@@ -448,7 +461,7 @@ impl Workbench {
                         crate::core::force_next_core_update();
                     }
                     // Restarting runs the restart hooks, which update this workbench.
-                    if (self.reads.update.as_ref()).is_some_and(|update| update.by_itself) {
+                    if now_by_itself {
                         crate::updates::restart_when_idle(cx);
                     } else {
                         let asks = self.asks.clone();
