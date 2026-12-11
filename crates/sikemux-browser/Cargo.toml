@@ -90,6 +90,10 @@ harness = false
 name = "full_page_mask_image"
 harness = false
 
+[[test]]
+name = "pdf_export"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", features = ["v3_24"] }
 raw-window-handle = "0.6"
