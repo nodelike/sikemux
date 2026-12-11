@@ -29,10 +29,12 @@ pub(crate) use crate::strip::{TabPage, TabStrip};
 use crate::tab_events::{OpenedBy, TabListener};
 #[cfg(windows)]
 use crate::windows::page;
+#[cfg(not(target_os = "linux"))]
+use crate::PARKED_ORIGIN;
 use crate::{
     address, burst, documents, downloads, favicon, history, local_files, viewport, BrowserBounds,
     BrowserDownload, BrowserSnapshot, DownloadState, PageDialog, ProfileStore, ProjectedTab, Tab,
-    TabProfile, TabSpec, TabStall, BLANK_URL, PARKED_ORIGIN,
+    TabProfile, TabSpec, TabStall, BLANK_URL,
 };
 pub(crate) use page::introduce_as;
 
