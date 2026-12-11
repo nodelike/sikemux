@@ -304,6 +304,27 @@ fn project_of_chief(core: &Core, chief: &str) -> Option<ProjectInfo> {
         .find(|project| project.chief.as_deref() == Some(chief))
 }
 
+pub(crate) fn is_project_chief_of(
+    core: &Core,
+    caller: &str,
+    target_agent_id: &str,
+    target_project: &str,
+) -> bool {
+    let Some(project) = project_of_chief(core, caller) else {
+        return false;
+    };
+    if let Some(agent) = core.workspaces().agent(target_agent_id) {
+        return agent.project == project.id;
+    }
+    if target_project.is_empty() {
+        return false;
+    }
+    let canon = |path: &Path| {
+        sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    canon(Path::new(target_project)) == canon(&project.path)
+}
+
 pub(crate) fn chief_at(core: &Core, path: &str) -> Option<String> {
     (core.workspaces().projects().into_iter())
         .find(|project| project.path.to_string_lossy() == path)
