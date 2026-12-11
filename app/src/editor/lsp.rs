@@ -1,10 +1,11 @@
 //! Language servers for the editor's files, run by the core: a file opens
-//! with its language's server once the person trusts its project, stays in
+//! with its language's server automatically unless disabled for its project, stays in
 //! step as it is edited, and answers where a symbol is defined, implemented
 //! and used.
 
 use sikemux_view::prefs::PreferenceChange;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::str::FromStr;
@@ -31,7 +32,7 @@ use sikemux_calls::params::NoParams;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::FileKey;
-use super::{Document, Notice, OpenAt};
+use super::{Document, OpenAt};
 use crate::core::{typed_call, Ask, CallError, Target};
 use crate::hosts::Place;
 use crate::toast;
@@ -96,56 +97,62 @@ pub(super) fn project_of(bench: &Workbench, path: &Path) -> Option<String> {
         .map(|project| project.path.to_string_lossy().into_owned())
 }
 
-/// Opens the file with its language's server when the core has one and the
-/// person trusts the project, asking them first when they have not said.
+/// Opens the file with its language's server when the core has one and language
+/// servers are enabled for its project.
 pub(super) fn attach(
     bench: &mut Workbench,
     path: PathBuf,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    let trust = project_of(bench, &path).and_then(|project| {
-        bench
-            .preferences()
-            .language_server_trust
-            .get(&project)
-            .copied()
-    });
-    attach_trusted(bench, path, trust, window, cx);
+    let Some(project) = project_of(bench, &path) else {
+        return;
+    };
+    if !allowed(bench, &project) {
+        return;
+    }
+    attach_in_project(bench, path, project, window, cx);
 }
 
-/// Opens the file with its language's server as [`attach`] does, with the person's answer
-/// for the project as `trust` rather than read from preferences that may not have caught up.
-fn attach_trusted(
+fn attach_in_project(
     bench: &mut Workbench,
     path: PathBuf,
-    trust: Option<bool>,
+    project: String,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    let (Some((language, language_id)), Some(project)) =
-        (languages(&path, cx), project_of(bench, &path))
-    else {
+    let Some((language, language_id)) = languages(&path, cx) else {
         return;
     };
+    let cached_languages = {
+        let editors = bench.editors.read(cx);
+        if editors.lsp_missing.contains(&language) {
+            return;
+        }
+        editors.lsp_languages.clone()
+    };
+    if let Some(langs) = &cached_languages {
+        if !langs.contains(&language) {
+            return;
+        }
+    }
     let asks = bench.asks.clone();
     cx.spawn_in(window, async move |bench, cx| {
         let here = Target::here(&asks);
-        let served = (here.request_typed::<call::LspLanguages>(NoParams {}).await)
-            .is_ok_and(|served| served.contains(&language));
-        match trust {
-            _ if !served => return,
-            Some(false) => return,
-            None => {
-                let _ = bench.update(cx, |bench, cx| {
-                    let key = FileKey::new(Place::This, path.clone());
-                    super::change(&bench.editors, &key, cx, |document, _| {
-                        document.notice = Some(Notice::Trust(project))
-                    });
+        if cached_languages.is_none() {
+            let Ok(list) = here.request_typed::<call::LspLanguages>(NoParams {}).await else {
+                return;
+            };
+            let langs: HashSet<String> = list.into_iter().collect();
+            let served = langs.contains(&language);
+            let _ = bench.update(cx, |bench, cx| {
+                bench.editors.update(cx, |editors, _| {
+                    editors.lsp_languages = Some(langs);
                 });
+            });
+            if !served {
                 return;
             }
-            Some(true) => {}
         }
         let started = here.try_request_typed::<call::LspStart>(LspServer {
             project: project.clone(),
@@ -156,9 +163,12 @@ fn attach_trusted(
             return;
         }
         let Ok(Some(content)) = bench.update(cx, |bench, cx| {
-            (bench.editors.read(cx).open)
-                .get(&FileKey::new(Place::This, path.clone()))
-                .map(|document| document.state.read(cx).value().to_string())
+            let editors = bench.editors.read(cx);
+            let document = editors.open.get(&FileKey::new(Place::This, path.clone()))?;
+            if document.served.is_some() {
+                return None;
+            }
+            Some(document.state.read(cx).value().to_string())
         }) else {
             return;
         };
@@ -232,8 +242,9 @@ fn attach_trusted(
     .detach();
 }
 
-/// Says once why the file at `path` did not open with its language server, as the Mac does,
-/// offering to install a missing server the core knows how to.
+/// Says once why the file at `path` did not open with its language server,
+/// offering to install a missing server the core knows how to and staying quiet
+/// for servers that simply are not installed.
 fn report(
     bench: &mut Workbench,
     language: &str,
@@ -244,18 +255,11 @@ fn report(
     if error.gone {
         return;
     }
-    let said = format!("{language}:{error}");
-    if !bench
-        .editors
-        .update(cx, |editors, _| editors.lsp_said.insert(said))
-    {
-        return;
-    }
-    let missing = error
-        .detail
-        .as_ref()
-        .filter(|_| error.kind == Some(ErrorKind::LanguageServerMissing))
-        .and_then(|detail| {
+    if error.kind == Some(ErrorKind::LanguageServerMissing) {
+        bench.editors.update(cx, |editors, _| {
+            editors.lsp_missing.insert(language.to_owned());
+        });
+        let missing = error.detail.as_ref().and_then(|detail| {
             let install = &detail["install"];
             Some((
                 detail["bin"].as_str()?.to_owned(),
@@ -263,33 +267,47 @@ fn report(
                 install["byBrew"].as_bool()?,
             ))
         });
-    let Some((bin, label, by_brew)) = missing else {
-        bench.notify(
-            toast::error(t!(
-                "LSP {language} open: {error}",
-                language = language,
-                error = error
-            )),
-            cx,
-        );
+        let Some((bin, label, by_brew)) = missing else {
+            return;
+        };
+        let said = format!("{language}:{error}");
+        if !bench
+            .editors
+            .update(cx, |editors, _| editors.lsp_said.insert(said))
+        {
+            return;
+        }
+        if !by_brew {
+            return offer_install(bench, language, &bin, &label, path, cx);
+        }
+        let (asks, language) = (bench.asks.clone(), language.to_owned());
+        cx.spawn(async move |bench, cx| {
+            let tools = Target::here(&asks).request_typed::<call::HostTools>(NoParams {});
+            let brew = tools.await.is_ok_and(|tools| tools.brew);
+            if brew {
+                let _ = bench.update(cx, |bench, cx| {
+                    offer_install(bench, &language, &bin, &label, path, cx);
+                });
+            }
+        })
+        .detach();
         return;
-    };
-    if !by_brew {
-        return offer_install(bench, language, &bin, &label, path, cx);
     }
-    let (asks, language) = (bench.asks.clone(), language.to_owned());
-    cx.spawn(async move |bench, cx| {
-        let tools = Target::here(&asks).request_typed::<call::HostTools>(NoParams {});
-        let brew = tools.await.is_ok_and(|tools| tools.brew);
-        let _ = bench.update(cx, |bench, cx| match brew {
-            true => offer_install(bench, &language, &bin, &label, path, cx),
-            false => bench.notify(
-                toast::error(t!("{label} needs {bin}. Install the {bin} package with your system's package manager to enable go-to-definition and references.", label = label, bin = bin)),
-                cx,
-            ),
-        });
-    })
-    .detach();
+    let said = format!("{language}:{error}");
+    if !bench
+        .editors
+        .update(cx, |editors, _| editors.lsp_said.insert(said))
+    {
+        return;
+    }
+    bench.notify(
+        toast::error(t!(
+            "LSP {language} open: {error}",
+            language = language,
+            error = error
+        )),
+        cx,
+    );
 }
 
 fn offer_install(
@@ -301,7 +319,7 @@ fn offer_install(
     cx: &mut Context<Workbench>,
 ) {
     let (this, language, bin) = (cx.weak_entity(), language.to_owned(), bin.to_owned());
-    let note = toast::error(t!(
+    let note = toast::info(t!(
         "{label} needs {bin}. Install it to enable go-to-definition and references.",
         label = label,
         bin = bin
@@ -358,6 +376,7 @@ fn install(
             bench.editors.update(cx, |editors, _| {
                 editors.lsp_installing.remove(&language);
                 if landed {
+                    editors.lsp_missing.remove(&language);
                     editors.lsp_said.clear();
                 }
             });
@@ -386,6 +405,10 @@ fn install(
 /// Claims back the files this window had open with language servers, as the core lets go
 /// of those not claimed soon after a connection drops, and opens again any it no longer has.
 pub(super) fn claim(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    bench.editors.update(cx, |editors, _| {
+        editors.lsp_languages = None;
+        editors.lsp_missing.clear();
+    });
     let handles: Vec<String> = (bench.editors.read(cx).open.values())
         .filter_map(|document| Some(document.served.as_ref()?.handle.clone()))
         .collect();
@@ -463,52 +486,69 @@ pub(super) fn closed(document: &Document, asks: &UnboundedSender<Ask>) {
     }
 }
 
-/// Remembers whether the project's language servers may run, then opens the
-/// file with its server when they may.
-pub(super) fn trust(
-    bench: &mut Workbench,
-    path: PathBuf,
-    project: String,
-    allowed: bool,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) {
-    remember_trust(bench, project, allowed);
-    let key = FileKey::new(Place::This, path.clone());
-    bench.editors.update(cx, |editors, _| {
-        if let Some(document) = editors.open.get_mut(&key) {
-            document.notice = None;
-        }
-    });
-    if allowed {
-        attach_trusted(bench, path, Some(true), window, cx);
-    }
-}
-
 fn remember_trust(bench: &Workbench, project: String, allowed: bool) {
     let mut trusted = bench.preferences().language_server_trust.clone();
     trusted.insert(project, allowed);
     crate::settings::set(bench, PreferenceChange::LanguageServerTrust(trusted));
 }
 
-/// Whether the person let `project`'s language servers run.
+/// Whether `project`'s language servers may run (on by default unless turned off).
 pub(crate) fn allowed(bench: &Workbench, project: &str) -> bool {
     bench
         .preferences()
         .language_server_trust
         .get(project)
-        .is_some_and(|allowed| *allowed)
+        .copied()
+        .unwrap_or(true)
 }
 
-/// Lets `project`'s language servers start when a file there opens, or stops them now and
+/// Enables `project`'s language servers for open and future files, or stops them now and
 /// keeps them stopped.
-pub(crate) fn allow(bench: &Workbench, project: String, allowed: bool) {
+pub(crate) fn allow(
+    bench: &mut Workbench,
+    project: String,
+    allowed: bool,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    remember_trust(bench, project.clone(), allowed);
     if !allowed {
         let _ = bench.asks.send(typed_call::<call::LspStop>(LspProject {
             project: project.clone(),
         }));
+        bench.editors.update(cx, |editors, cx| {
+            for document in editors.open.values_mut() {
+                if document
+                    .served
+                    .as_ref()
+                    .is_some_and(|served| served.project == project)
+                {
+                    document.served = None;
+                    document.state.update(cx, |state, _| {
+                        let lsp = state.lsp_mut();
+                        lsp.definition_provider = None;
+                        lsp.show_document = None;
+                    });
+                }
+            }
+        });
+        return;
     }
-    remember_trust(bench, project, allowed);
+    let paths: Vec<PathBuf> = bench
+        .editors
+        .read(cx)
+        .open
+        .iter()
+        .filter(|(key, document)| {
+            key.place == Place::This
+                && document.served.is_none()
+                && project_of(bench, &key.path).as_deref() == Some(project.as_str())
+        })
+        .map(|(key, _)| key.path.clone())
+        .collect();
+    for path in paths {
+        attach_in_project(bench, path, project.clone(), window, cx);
+    }
 }
 
 /// Opens a definition through editor.openAt, so ⌘[ comes back from it.

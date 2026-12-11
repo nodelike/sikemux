@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::diagnostics::handle_server_notification;
-use super::discovery::{server_command, server_env};
+use super::discovery::server_env;
 use super::protocol::path_to_uri;
 use super::server::{lsp_tick, shutdown_server, Server, ServerHandle};
 use super::transport::{
@@ -29,11 +29,15 @@ impl Drop for SpawnedProcessGuard {
     }
 }
 
-pub fn spawn_server(project: &str, language: &str, publish: Publish) -> LspResult<ServerHandle> {
-    let (bin, args) = server_command(language)
-        .ok_or_else(|| LspError::new(format!("no language server configured for `{language}`")))?;
-    let mut child = sikemux_process::user_environment::command(&bin)
-        .args(&args)
+pub fn spawn_server(
+    project: &str,
+    language: &str,
+    bin: &str,
+    args: &[String],
+    publish: Publish,
+) -> LspResult<ServerHandle> {
+    let mut child = sikemux_process::user_environment::command(bin)
+        .args(args)
         .envs(server_env(language))
         .current_dir(project)
         .stdin(Stdio::piped())
@@ -42,7 +46,7 @@ pub fn spawn_server(project: &str, language: &str, publish: Publish) -> LspResul
         .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                LspError::missing(language, &bin)
+                LspError::missing(language, bin)
             } else {
                 LspError::new(format!("spawn {bin}: {e}"))
             }

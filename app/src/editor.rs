@@ -158,6 +158,10 @@ pub struct Editors {
     viewers: HashMap<FileKey, viewer::Viewer>,
     /// What language servers failed with that the person was told, so each is said once.
     lsp_said: HashSet<String>,
+    /// Languages the core knows how to serve, read once per connection.
+    lsp_languages: Option<HashSet<String>>,
+    /// Languages whose server binary is not installed on this host.
+    lsp_missing: HashSet<String>,
     /// Languages whose server the core is installing.
     lsp_installing: HashSet<String>,
     copies: copies::Copies,
@@ -232,8 +236,6 @@ enum Notice {
     Failed(String),
     /// The disk moved on under unsaved edits; reloading drops them.
     Conflict(String),
-    /// Whether the language servers of the project, by its folder, may run.
-    Trust(String),
 }
 
 impl Editors {
@@ -985,17 +987,6 @@ fn notice_bar(
             error = error
         )
         .into(),
-        Notice::Trust(project) => {
-            let folder = Path::new(project).file_name().map_or_else(
-                || project.clone(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            t!(
-                "Start language servers for {folder}? They can run code from this project, such as its build scripts and installed tools. Only allow this for projects you trust.",
-                folder = folder
-            )
-            .into()
-        }
     };
     let button = |id: &'static str, label: &'static str, variant, run: Rc<Run>| {
         let this = this.clone();
@@ -1014,48 +1005,10 @@ fn notice_bar(
         )
     };
     let answers = match &notice {
-        Notice::Trust(project) => {
-            let answer = |allowed: bool| {
-                let (key, project) = (key.clone(), project.clone());
-                Rc::new(
-                    move |bench: &mut Workbench,
-                          window: &mut Window,
-                          cx: &mut Context<Workbench>| {
-                        lsp::trust(
-                            bench,
-                            key.path.clone(),
-                            project.clone(),
-                            allowed,
-                            window,
-                            cx,
-                        )
-                    },
-                )
-                    as Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>
-            };
-            vec![
-                button(
-                    "editor-trust",
-                    t!("Allow"),
-                    ui::Variant::Primary,
-                    answer(true),
-                ),
-                button(
-                    "editor-distrust",
-                    t!("Don't allow"),
-                    ui::Variant::Outline,
-                    answer(false),
-                ),
-            ]
-        }
         Notice::Conflict(_) => vec![reload],
         Notice::Failed(_) => Vec::new(),
     };
-    let tone = match notice {
-        Notice::Trust(_) => t.text_primary,
-        _ => t.warn,
-    };
-    ui::notice_bar(text, tone, answers, cx)
+    ui::notice_bar(text, t.warn, answers, cx)
 }
 
 /// Makes the editor for the file `key` and reads the file into it.

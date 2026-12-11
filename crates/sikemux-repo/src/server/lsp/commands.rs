@@ -4,7 +4,7 @@ use serde_json::json;
 use sikemux_process::sync::Locked;
 use tokio::task;
 
-use super::discovery::{install_by_brew, install_gopls};
+use super::discovery::{command_available, install_by_brew, install_gopls, server_command};
 use super::documents::{
     change_document, change_document_incremental, open_document, restore_last_change,
 };
@@ -51,44 +51,56 @@ pub async fn lsp_install_server(language: String) -> LspResult<String> {
 pub async fn lsp_start(publish: Publish, project: String, language: String) -> LspResult<()> {
     validate_server_identity(&project, &language)?;
     let server_key = ServerKey::new(&project, &language);
+    let idle_key = server_key.clone();
     // The initialize handshake blocks up to 20 s on slow servers, so it runs off the
     // async threads. The start lock spans admission, process initialization, and registry
     // insertion, making the cap a hard pre-spawn admission limit rather than an eventual backstop.
-    task::spawn_blocking(move || -> LspResult<()> {
-        let _guard = start_lock().locked();
-        if live_server_exists(&server_key) {
-            let existing = registry()
-                .locked()
-                .get(&server_key)
-                .filter(|server| !server.shutdown.load(Ordering::Acquire))
-                .cloned();
-            if let Some(server) = existing {
-                server.idle_generation.fetch_add(1, Ordering::AcqRel);
-                return Ok(());
+    let spawned =
+        task::spawn_blocking(move || -> LspResult<Option<super::server::ServerHandle>> {
+            let _guard = start_lock().locked();
+            if live_server_exists(&server_key) {
+                let existing = registry()
+                    .locked()
+                    .get(&server_key)
+                    .filter(|server| !server.shutdown.load(Ordering::Acquire))
+                    .cloned();
+                if let Some(server) = existing {
+                    server.idle_generation.fetch_add(1, Ordering::AcqRel);
+                    return Ok(None);
+                }
             }
-        }
-        if prepare_server_start(&server_key)? == PreparedServerStart::Existing {
-            return Ok(());
-        }
+            let (bin, args) = server_command(&language).ok_or_else(|| {
+                LspError::new(format!("no language server configured for `{language}`"))
+            })?;
+            if !command_available(&bin) {
+                return Err(LspError::missing(&language, &bin));
+            }
+            if prepare_server_start(&server_key)? == PreparedServerStart::Existing {
+                return Ok(None);
+            }
 
-        let server = spawn_server(&project, &language, publish)?;
-        let insertion = {
-            let mut registry = registry().locked();
-            if registry.len() >= MAX_LSP_SERVERS {
-                Err(server_limit_error())
-            } else {
-                registry.insert(server_key, server.clone());
-                Ok(())
+            let server = spawn_server(&project, &language, &bin, &args, publish)?;
+            let insertion = {
+                let mut registry = registry().locked();
+                if registry.len() >= MAX_LSP_SERVERS {
+                    Err(server_limit_error())
+                } else {
+                    registry.insert(server_key, server.clone());
+                    Ok(())
+                }
+            };
+            if let Err(error) = insertion {
+                shutdown_server(server);
+                return Err(error);
             }
-        };
-        if let Err(error) = insertion {
-            shutdown_server(server);
-            return Err(error);
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| LspError::new(format!("join: {e}")))?
+            Ok(Some(server))
+        })
+        .await
+        .map_err(|e| LspError::new(format!("join: {e}")))??;
+    if let Some(server) = spawned {
+        schedule_idle_shutdown(idle_key, server);
+    }
+    Ok(())
 }
 
 /// Shut every server owned by this project down. Called from the close-

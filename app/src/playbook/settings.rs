@@ -698,22 +698,22 @@ fn general_group(
         ));
     }
 
-    if match_row(query, "language servers lsp trust") {
+    if match_row(query, "language servers lsp") {
         let on = crate::editor::language_servers_allowed(bench, folder);
         let (this_lsp, folder_lsp) = (this.clone(), folder.to_owned());
         let sw = Switch::new("home-set-lsp")
             .checked(on)
-            .on_change(move |checked, _, cx| {
+            .on_change(move |checked, window, cx| {
                 let folder = folder_lsp.clone();
                 let allowed = *checked;
-                this_lsp.update(cx, |bench, _| {
-                    crate::editor::allow_language_servers(bench, folder, allowed);
+                this_lsp.update(cx, |bench, cx| {
+                    crate::editor::allow_language_servers(bench, folder, allowed, window, cx);
                 });
             })
             .into_any_element();
         rows.push(setting_row(
             t!("Language servers"),
-            Some(t!("Runs project code. Only allow for projects you trust.").into()),
+            Some(t!("Diagnostics, outline, and go-to-definition for open files.").into()),
             true,
             narrow,
             sw,

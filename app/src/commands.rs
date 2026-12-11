@@ -81,10 +81,15 @@ fn language_servers_allowed(bench: &Workbench) -> Option<bool> {
     Some(crate::editor::language_servers_allowed(bench, &path))
 }
 
-fn allow_language_servers(bench: &mut Workbench, allow: bool) {
+fn allow_language_servers(
+    bench: &mut Workbench,
+    allow: bool,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
     if let Some(project) = bench.project() {
         let path = project.path.to_string_lossy().into_owned();
-        crate::editor::allow_language_servers(bench, path, allow);
+        crate::editor::allow_language_servers(bench, path, allow, window, cx);
     }
 }
 
@@ -95,7 +100,7 @@ const STANDALONE: [Standalone; 8] = [
         detail: n!("Stop them now and do not start them again"),
         category: n!("Project · Language servers"),
         offered: |bench| language_servers_allowed(bench) == Some(true),
-        run: |bench, _, _| allow_language_servers(bench, false),
+        run: |bench, window, cx| allow_language_servers(bench, false, window, cx),
     },
     Standalone {
         id: "project.language-servers.allow",
@@ -103,7 +108,7 @@ const STANDALONE: [Standalone; 8] = [
         detail: n!("Start them when you open a file here"),
         category: n!("Project · Language servers"),
         offered: |bench| language_servers_allowed(bench) == Some(false),
-        run: |bench, _, _| allow_language_servers(bench, true),
+        run: |bench, window, cx| allow_language_servers(bench, true, window, cx),
     },
     Standalone {
         id: "support.diagnostics",
