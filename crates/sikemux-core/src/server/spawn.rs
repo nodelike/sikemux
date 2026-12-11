@@ -801,16 +801,16 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
-    let mut placed_local: Option<(String, super::hosts::place::PendingGuard)> = None;
+    let mut placed_local: Option<(Option<String>, super::hosts::place::PendingGuard)> = None;
     let explicit_host = text_param(&request.params, "host", 200)?;
-    let auto_burst = explicit_host.is_none()
+    let auto_omitted = explicit_host.is_none()
         && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_none()
         && text_param(&request.params, "mode", 32)? != Some("terminal")
         && text_param(&request.params, "provider", 64)?.is_none()
         && text_param(&request.params, "repo", MAX_REPO_BYTES)?.is_none()
         && text_param(&request.params, "project", MAX_REPO_BYTES)?.is_none()
-        && super::hosts::place::should_auto_burst(core);
-    if let Some(host) = explicit_host.or(auto_burst.then_some("auto")) {
+        && super::hosts::place::has_connected_peer(core);
+    if let Some(host) = explicit_host.or(auto_omitted.then_some("auto")) {
         if explicit_host.is_some()
             && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some()
         {
@@ -820,41 +820,43 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             .agent_id
             .clone()
             .ok_or("agent_spawn needs the calling agent's id")?;
-        let (cli, cwd, has_git_head) = {
-            let (core, request) = (core.clone(), request.clone());
+        let (plan, cwd, has_git_head) = {
+            let (core, request, lead_id) = (core.clone(), request.clone(), lead_id.clone());
             let cli_param = text_param(&request.params, "cli", 64)?.map(|cli| cli.to_lowercase());
+            let model_param = text_param(&request.params, "model", 128)?.map(str::to_owned);
+            let effort_param = text_param(&request.params, "effort", 64)?.map(str::to_owned);
             let role_param = text_param(&request.params, "role", 64)?.map(str::to_owned);
             blocking(move || {
                 let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
-                let cli = match (cli_param, role_param) {
-                    (Some(cli), _) => cli,
-                    (None, Some(role)) => {
-                        let project = super::caller::project_of(&core, &request);
-                        super::role_routing::primary_for_remote(
-                            &core,
-                            super::role_routing::RoleRequest {
-                                project: &project,
-                                cwd: &cwd,
-                                role: &role,
-                                lead_cli: lead.cli(),
-                                explicit_cli: None,
-                                explicit_model: None,
-                                explicit_effort: None,
-                                explicit_provider: None,
-                            },
-                        )?
-                        .cli
-                    }
-                    (None, None) => lead
-                        .cli()
-                        .map(str::to_owned)
-                        .ok_or("cli must name the agent to start, such as claude or codex")?,
+                let project = super::caller::project_of(&core, &request);
+                let plan = match role_param {
+                    Some(role) => super::role_routing::candidates_for_placement(
+                        &core,
+                        super::role_routing::RoleRequest {
+                            project: &project,
+                            cwd: &cwd,
+                            role: &role,
+                            lead_cli: lead.cli(),
+                            explicit_cli: cli_param.as_deref(),
+                            explicit_model: model_param.as_deref(),
+                            explicit_effort: effort_param.as_deref(),
+                            explicit_provider: None,
+                        },
+                    )?,
+                    None => super::role_routing::default_placement_plan(
+                        &core,
+                        &project,
+                        lead.cli(),
+                        cli_param.as_deref(),
+                        model_param.as_deref(),
+                        effort_param.as_deref(),
+                    )?,
                 };
-                let has_git_head = !auto_burst
+                let has_git_head = !auto_omitted
                     || crate::git::Git::quick(&cwd)
                         .trimmed(&["rev-parse", "--verify", "HEAD"])
                         .is_ok();
-                Ok((cli, cwd, has_git_head))
+                Ok((plan, cwd, has_git_head))
             })
             .await
             .map_err(|error| error.to_string())?
@@ -862,16 +864,30 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         if has_git_head {
             let title = text_param(&request.params, "title", MAX_TITLE_CHARS * 4)?;
             let resolved = {
-                let (core, host, prompt) = (core.clone(), host.to_owned(), prompt.clone());
+                let (core, host, prompt, lead_id) = (
+                    core.clone(),
+                    host.to_owned(),
+                    prompt.clone(),
+                    lead_id.clone(),
+                );
                 let title = title.map(str::to_owned);
+                let mode = if auto_omitted {
+                    super::hosts::place::AutoMode::Omitted
+                } else {
+                    super::hosts::place::AutoMode::Explicit
+                };
                 blocking(move || {
                     super::hosts::place::resolve(
                         &core,
-                        &host,
-                        &cli,
-                        &cwd,
-                        &prompt,
-                        title.as_deref(),
+                        super::hosts::place::PlaceRequest {
+                            host: &host,
+                            mode,
+                            plan: &plan,
+                            caller_id: Some(&lead_id),
+                            cwd: &cwd,
+                            prompt: &prompt,
+                            title: title.as_deref(),
+                        },
                     )
                     .map_err(Into::into)
                 })
@@ -879,30 +895,32 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             };
             match resolved {
                 Ok(super::hosts::place::Target::ExplicitRemote { link, _guard }) => {
-                    return elsewhere::spawn_on(core, request, link, prompt, None).await;
+                    return elsewhere::spawn_on(core, request, link, prompt, None, None).await;
                 }
                 Ok(super::hosts::place::Target::PlacedRemote {
                     link,
                     placed_because,
+                    chosen,
                     _guard,
                 }) => {
-                    let reason = if auto_burst {
-                        format!("auto-burst off elevated local pressure ({placed_because})")
-                    } else {
-                        placed_because
-                    };
-                    return elsewhere::spawn_on(core, request, link, prompt, Some(reason)).await;
+                    return elsewhere::spawn_on(
+                        core,
+                        request,
+                        link,
+                        prompt,
+                        Some(placed_because),
+                        Some(*chosen),
+                    )
+                    .await;
                 }
                 Ok(super::hosts::place::Target::PlacedLocal {
                     placed_because,
                     _guard,
                 }) => {
-                    if !auto_burst {
-                        placed_local = Some((placed_because, _guard));
-                    }
+                    placed_local = Some(((!auto_omitted).then_some(placed_because), _guard));
                 }
                 Err(error) => {
-                    if !auto_burst {
+                    if !auto_omitted {
                         return Err(error.to_string());
                     }
                 }
@@ -1143,9 +1161,9 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         if let Some(from) = &started.failover_from {
             fields.insert("failoverFrom".into(), from.clone().into());
         }
-        if let Some((placed_because, _guard)) = placed_local {
+        if let Some((Some(reason), _)) = &placed_local {
             fields.insert("host".into(), "this".into());
-            fields.insert("placedBecause".into(), placed_because.into());
+            fields.insert("placedBecause".into(), reason.clone().into());
         }
     }
     let core = core.clone();

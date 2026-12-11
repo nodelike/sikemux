@@ -26,6 +26,7 @@ pub(crate) struct RoleRequest<'a> {
     pub explicit_provider: Option<&'a str>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedRole {
     pub role: String,
     pub cli: String,
@@ -34,6 +35,13 @@ pub(crate) struct ResolvedRole {
     pub provider: Option<String>,
     pub routed_because: String,
     pub failover_from: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementPlan {
+    pub role: Option<String>,
+    pub candidates: Vec<RoleCandidate>,
+    pub strict_cli: bool,
 }
 
 pub(crate) fn canonical_role(raw: &str) -> String {
@@ -346,11 +354,30 @@ pub(crate) fn resolve(core: &Core, req: RoleRequest<'_>) -> Result<ResolvedRole,
     ))
 }
 
-/// Resolves a role for remote placement where the target host runs on its own sign-ins.
-pub(crate) fn primary_for_remote(
+fn candidate_recognizes_model(core: &Core, cli: &str, model: &str) -> bool {
+    let bare = model.split_once('[').map_or(model, |(bare, _)| bare);
+    if let Some(picker) = super::chat::models_of(core, cli) {
+        if picker.choices.iter().any(|choice| choice.value == bare) {
+            return true;
+        }
+    }
+    let catalog = crate::agent_catalog::agent(cli);
+    let in_since = catalog.is_some_and(|agent| {
+        agent
+            .models_since
+            .iter()
+            .any(|since| since.model == bare || since.model == model)
+    });
+    let in_aliases = catalog.is_some_and(|agent| {
+        agent.commit_models.contains(&model) || agent.commit_models.contains(&bare)
+    });
+    in_since || in_aliases
+}
+
+pub(crate) fn candidates_for_placement(
     core: &Core,
     req: RoleRequest<'_>,
-) -> Result<ResolvedRole, String> {
+) -> Result<PlacementPlan, String> {
     let role = canonical_role(req.role);
     let routes = routes_for(core, req.project, req.lead_cli);
     let route = routes
@@ -364,41 +391,227 @@ pub(crate) fn primary_for_remote(
                 known.join(", ")
             )
         })?;
-    let picked = if let Some(cli) = req.explicit_cli {
-        route
+
+    if let Some(cli) = req.explicit_cli {
+        let matched = route
             .chain
             .iter()
-            .find(|candidate| candidate.cli.eq_ignore_ascii_case(cli))
+            .find(|candidate| candidate.cli.eq_ignore_ascii_case(cli));
+        let candidate = RoleCandidate {
+            cli: cli.to_owned(),
+            model: req
+                .explicit_model
+                .map(str::to_owned)
+                .or_else(|| matched.and_then(|item| item.model.clone())),
+            effort: req
+                .explicit_effort
+                .map(str::to_owned)
+                .or_else(|| matched.and_then(|item| item.effort.clone())),
+            provider: req
+                .explicit_provider
+                .map(str::to_owned)
+                .or_else(|| matched.and_then(|item| item.provider.clone())),
+        };
+        return Ok(PlacementPlan {
+            role: Some(route.role.clone()),
+            candidates: vec![candidate],
+            strict_cli: true,
+        });
+    }
+
+    if route.chain.is_empty() {
+        return Err(format!(
+            "role \"{}\" has no candidates configured",
+            route.role
+        ));
+    }
+
+    let mut candidates: Vec<RoleCandidate> = route
+        .chain
+        .iter()
+        .map(|item| {
+            let mut effective = item.clone();
+            if let Some(model) = req.explicit_model {
+                effective.model = Some(model.to_owned());
+            }
+            if let Some(effort) = req.explicit_effort {
+                effective.effort = Some(effort.to_owned());
+            }
+            if let Some(provider) = req.explicit_provider {
+                effective.provider = Some(provider.to_owned());
+            }
+            effective
+        })
+        .collect();
+
+    if let Some(model) = req.explicit_model {
+        let recognized: Vec<RoleCandidate> = candidates
+            .iter()
+            .filter(|item| candidate_recognizes_model(core, &item.cli, model))
             .cloned()
-            .unwrap_or_else(|| RoleCandidate {
-                cli: cli.to_owned(),
-                ..RoleCandidate::default()
-            })
-    } else {
-        route
-            .chain
-            .first()
-            .cloned()
-            .ok_or_else(|| format!("role \"{}\" has no candidates configured", route.role))?
-    };
-    let cli = req.explicit_cli.map(str::to_owned).unwrap_or(picked.cli);
-    let model = req.explicit_model.map(str::to_owned).or(picked.model);
-    let effort = req.explicit_effort.map(str::to_owned).or(picked.effort);
-    let chosen_label = format_candidate(&RoleCandidate {
-        cli: cli.clone(),
-        model: model.clone(),
-        effort: effort.clone(),
-        provider: None,
-    });
-    Ok(ResolvedRole {
-        role: route.role.clone(),
-        cli,
-        model,
-        effort,
-        provider: None,
-        routed_because: format!("role {} -> {chosen_label}", route.role),
-        failover_from: None,
+            .collect();
+        if !recognized.is_empty() {
+            candidates = recognized;
+        } else {
+            let compatible: Vec<RoleCandidate> = candidates
+                .iter()
+                .filter(|item| model_available(core, &item.cli, Some(model)))
+                .cloned()
+                .collect();
+            if !compatible.is_empty() {
+                candidates = compatible;
+            }
+        }
+    }
+
+    Ok(PlacementPlan {
+        role: Some(route.role.clone()),
+        candidates,
+        strict_cli: false,
     })
+}
+
+pub(crate) fn default_placement_plan(
+    core: &Core,
+    project: &str,
+    lead_cli: Option<&str>,
+    explicit_cli: Option<&str>,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> Result<PlacementPlan, String> {
+    if let Some(cli) = explicit_cli {
+        return Ok(PlacementPlan {
+            role: None,
+            candidates: vec![RoleCandidate {
+                cli: cli.to_owned(),
+                model: explicit_model.map(str::to_owned),
+                effort: explicit_effort.map(str::to_owned),
+                provider: None,
+            }],
+            strict_cli: true,
+        });
+    }
+    let primary_cli = lead_cli
+        .ok_or_else(|| "cli must name the agent to start, such as claude or codex".to_owned())?;
+    let primary = RoleCandidate {
+        cli: primary_cli.to_owned(),
+        model: explicit_model.map(str::to_owned),
+        effort: explicit_effort.map(str::to_owned),
+        provider: None,
+    };
+    if explicit_model.is_some() {
+        return Ok(PlacementPlan {
+            role: None,
+            candidates: vec![primary],
+            strict_cli: true,
+        });
+    }
+    let mut candidates = vec![primary];
+    let routes = routes_for(core, project, lead_cli);
+    if let Some(eng) = routes.into_iter().find(|route| route.role == "engineering") {
+        for mut item in eng.chain {
+            if item.provider.is_some() {
+                continue;
+            }
+            if candidates
+                .iter()
+                .any(|seen| seen.cli.eq_ignore_ascii_case(&item.cli))
+            {
+                continue;
+            }
+            if let Some(effort) = explicit_effort {
+                item.effort = Some(effort.to_owned());
+            }
+            candidates.push(item);
+        }
+    }
+    Ok(PlacementPlan {
+        role: None,
+        candidates,
+        strict_cli: false,
+    })
+}
+
+pub(crate) fn resolved_for_host(
+    plan: &PlacementPlan,
+    host_name: &str,
+    picked_index: usize,
+    skipped_primary_reason: Option<&str>,
+) -> Option<ResolvedRole> {
+    let role = plan.role.as_ref()?;
+    let picked = plan.candidates.get(picked_index)?;
+    let chosen_label = format_candidate(picked);
+    let (routed_because, failover_from) = if plan.strict_cli {
+        (
+            format!("role {role} with explicit cli {}", picked.cli),
+            None,
+        )
+    } else if picked_index == 0 {
+        (format!("role {role} -> {chosen_label}"), None)
+    } else if let Some(primary) = plan.candidates.first() {
+        let primary_label = format_candidate(primary);
+        let reason = skipped_primary_reason.unwrap_or("unavailable");
+        (
+            format!(
+                "role {role} failed over from {primary_label} ({reason} on {host_name}) -> {chosen_label}"
+            ),
+            Some(primary_label),
+        )
+    } else {
+        (format!("role {role} -> {chosen_label}"), None)
+    };
+    Some(ResolvedRole {
+        role: role.clone(),
+        cli: picked.cli.clone(),
+        model: picked.model.clone(),
+        effort: picked.effort.clone(),
+        provider: picked.provider.clone(),
+        routed_because,
+        failover_from,
+    })
+}
+
+/// Resolves a role for remote placement where the target host runs on its own sign-ins.
+pub(crate) fn resolve_for_remote_status(
+    core: &Core,
+    req: RoleRequest<'_>,
+    host_name: &str,
+    status: Option<&super::hosts::machine::HostStatus>,
+) -> Result<ResolvedRole, String> {
+    let plan = candidates_for_placement(core, req)?;
+    if let Some(status) = status {
+        let mut first_skip: Option<String> = None;
+        for (index, candidate) in plan.candidates.iter().enumerate() {
+            if candidate.provider.is_some() {
+                if first_skip.is_none() {
+                    first_skip = Some("custom provider is local-only".into());
+                }
+                continue;
+            }
+            match status.cli_room(&candidate.cli) {
+                Some(room) if room > 0 => {
+                    if let Some(resolved) =
+                        resolved_for_host(&plan, host_name, index, first_skip.as_deref())
+                    {
+                        return Ok(resolved);
+                    }
+                }
+                Some(0) => {
+                    if first_skip.is_none() {
+                        first_skip = Some("0% room".into());
+                    }
+                }
+                None => {
+                    if first_skip.is_none() {
+                        first_skip = Some("not signed in".into());
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    resolved_for_host(&plan, host_name, 0, None)
+        .ok_or_else(|| "role has no candidates configured".to_owned())
 }
 
 pub(crate) fn chain_clis_for(

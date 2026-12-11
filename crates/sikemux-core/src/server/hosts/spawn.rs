@@ -60,7 +60,7 @@ pub(crate) async fn spawn(
         return super::reopen::reopen(core, request, Some(host), wanted, prompt).await;
     }
     let link = find(core, host)?;
-    spawn_on(core, request, link, prompt, None).await
+    spawn_on(core, request, link, prompt, None, None).await
 }
 
 pub(crate) async fn spawn_on(
@@ -69,6 +69,7 @@ pub(crate) async fn spawn_on(
     link: StoredLink,
     prompt: String,
     placed_because: Option<String>,
+    chosen: Option<super::place::ChosenCli>,
 ) -> Result<Value, String> {
     let lead_id = request
         .agent_id
@@ -98,13 +99,21 @@ pub(crate) async fn spawn_on(
             explicit_effort.clone(),
             role_param.clone(),
         );
+        let (link_id, link_name) = (link.id.clone(), link.name.clone());
         blocking(move || {
             let (lead, cwd) = local::lead_of(&core, &lead_id, &request.project)?;
-            let resolved_role = role_param
-                .as_deref()
-                .map(|role| {
-                    let project = super::super::caller::project_of(&core, &request);
-                    super::super::role_routing::primary_for_remote(
+            let (provider, model, effort, resolved_role) = if let Some(chosen) = chosen {
+                (
+                    chosen.cli,
+                    explicit_model.or(chosen.model),
+                    explicit_effort.or(chosen.effort),
+                    chosen.resolved_role,
+                )
+            } else {
+                let peer_status = core.hosts().machines.get(&link_id);
+                let project = super::super::caller::project_of(&core, &request);
+                if let Some(role) = role_param.as_deref() {
+                    let resolved = super::super::role_routing::resolve_for_remote_status(
                         &core,
                         super::super::role_routing::RoleRequest {
                             project: &project,
@@ -116,17 +125,45 @@ pub(crate) async fn spawn_on(
                             explicit_effort: explicit_effort.as_deref(),
                             explicit_provider: None,
                         },
+                        &link_name,
+                        peer_status.as_ref(),
+                    )?;
+                    let provider = cli.unwrap_or_else(|| resolved.cli.clone());
+                    let model = explicit_model.or_else(|| resolved.model.clone());
+                    let effort = explicit_effort.or_else(|| resolved.effort.clone());
+                    (provider, model, effort, Some(resolved))
+                } else if cli.is_none() && explicit_model.is_none() {
+                    let plan = super::super::role_routing::default_placement_plan(
+                        &core,
+                        &project,
+                        lead.cli(),
+                        None,
+                        None,
+                        explicit_effort.as_deref(),
+                    )?;
+                    let picked = peer_status
+                        .as_ref()
+                        .and_then(|status| {
+                            plan.candidates.iter().find(|candidate| {
+                                candidate.provider.is_none()
+                                    && status.cli_room(&candidate.cli).is_some_and(|room| room > 0)
+                            })
+                        })
+                        .or_else(|| plan.candidates.first())
+                        .ok_or("cli must name the agent to start, such as claude or codex")?;
+                    (
+                        picked.cli.clone(),
+                        picked.model.clone(),
+                        explicit_effort.or_else(|| picked.effort.clone()),
+                        None,
                     )
-                })
-                .transpose()?;
-            let provider = cli
-                .or_else(|| resolved_role.as_ref().map(|role| role.cli.clone()))
-                .or_else(|| lead.cli().map(str::to_owned))
-                .ok_or("cli must name the agent to start, such as claude or codex")?;
-            let model = explicit_model
-                .or_else(|| resolved_role.as_ref().and_then(|role| role.model.clone()));
-            let effort = explicit_effort
-                .or_else(|| resolved_role.as_ref().and_then(|role| role.effort.clone()));
+                } else {
+                    let provider = cli
+                        .or_else(|| lead.cli().map(str::to_owned))
+                        .ok_or("cli must name the agent to start, such as claude or codex")?;
+                    (provider, explicit_model, explicit_effort, None)
+                }
+            };
             let named = local::hire(
                 &core,
                 Worker {
@@ -218,6 +255,9 @@ pub(crate) async fn spawn_on(
             if let Some(role) = &resolved_role {
                 fields.insert("role".into(), role.role.clone().into());
                 fields.insert("routedBecause".into(), role.routed_because.clone().into());
+                if let Some(from) = &role.failover_from {
+                    fields.insert("failoverFrom".into(), from.clone().into());
+                }
             }
             if let Some(reason) = placed_because {
                 fields.insert("placedBecause".into(), reason.into());
@@ -247,6 +287,9 @@ pub(crate) async fn spawn_on(
         if let Some(role) = &resolved_role {
             fields.insert("role".into(), role.role.clone().into());
             fields.insert("routedBecause".into(), role.routed_because.clone().into());
+            if let Some(from) = &role.failover_from {
+                fields.insert("failoverFrom".into(), from.clone().into());
+            }
         }
         if let Some(reason) = placed_because {
             fields.insert("placedBecause".into(), reason.into());

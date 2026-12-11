@@ -13,7 +13,7 @@ use sikemux_process::memory_pressure::Pressure;
 use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
 use sikemux_view::device::HostKind;
-use sikemux_wire::protocol::AgentStatus;
+use sikemux_wire::protocol::{AgentState, ChatState};
 
 use crate::agent_accounts::status::AgentStatus as AccountStatus;
 use crate::agent_accounts::usage;
@@ -519,15 +519,40 @@ fn pressure_here(core: &Core, input: PressureInput) -> HostPressure {
     }
 }
 
+fn is_chat_active(chat: &crate::server::chat::Chat) -> bool {
+    let info = chat.info();
+    info.running
+        || matches!(info.state, ChatState::Starting)
+        || matches!(chat.state_now(), AgentState::Working | AgentState::Blocked)
+}
+
 fn active_agents_here(core: &Core) -> u32 {
     core.chats()
         .all()
         .into_iter()
+        .filter(|chat| is_chat_active(chat))
+        .count() as u32
+}
+
+pub(crate) fn active_workers_here(core: &Core, caller: Option<&str>) -> u32 {
+    core.chats()
+        .all()
+        .into_iter()
         .filter(|chat| {
-            matches!(
-                chat.info().status,
-                AgentStatus::Working | AgentStatus::Starting | AgentStatus::Blocked
-            )
+            if !is_chat_active(chat) {
+                return false;
+            }
+            let id = chat.agent_id();
+            if crate::server::chief::is_chief(core, id) {
+                return false;
+            }
+            let is_top_level_caller = caller == Some(id)
+                && core
+                    .names()
+                    .get(id)
+                    .and_then(|named| named.parent)
+                    .is_none();
+            !is_top_level_caller
         })
         .count() as u32
 }
