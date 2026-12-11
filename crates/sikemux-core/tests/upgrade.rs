@@ -1709,3 +1709,23 @@ async fn a_core_takes_over_from_the_oldest_hand_over_a_stable_release_wrote() {
     let frame = client.attach(shell).await.expect("attach").frame;
     assert!(screen_of(&frame).text().contains("older-9"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upgrade_refuses_a_symlink_to_the_running_core() {
+    let core = CoreProcess::start("first");
+    let link = core.dir.path().join("current-sikemux-core");
+    std::os::unix::fs::symlink(CORE, &link).expect("symlink");
+
+    let reply = core
+        .frozen(FrozenRequest::Upgrade {
+            binary: link,
+            force: false,
+        })
+        .await;
+    match reply {
+        FrozenReply::Refused { message } => {
+            assert!(message.contains("already runs"), "{message}");
+        }
+        other => panic!("expected Refused for symlink to running core, got {other:?}"),
+    }
+}
