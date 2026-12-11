@@ -324,7 +324,7 @@ struct DeviceAgents: View {
                                 fold: fold, teamNeedsYou: shutNeedsYou)
                         } else {
                             TerminalAgentRow(
-                                shown: agent, now: now, onHold: onHold, lead: lead,
+                                core: core, shown: agent, now: now, onHold: onHold, lead: lead,
                                 projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
                         }
                     }
@@ -384,6 +384,7 @@ struct ChatRow: View {
 
 /// An agent running in a terminal, listed with the chats as the host's rail lists it.
 struct TerminalAgentRow: View {
+    let core: String
     let shown: AgentShown
     let now: Date
     let onHold: (() -> Void)?
@@ -405,6 +406,10 @@ struct TerminalAgentRow: View {
         let dim = away || shown.settledAt != nil
         return Row(
             title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag, dim: dim,
+            onPress: {
+                guard let session = shown.session else { return }
+                Router.shared.push(.terminal(core: core, session: UInt64(session), title: shown.title))
+            },
             onLongPress: onHold,
             mark: {
                 AskerMark(

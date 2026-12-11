@@ -390,7 +390,7 @@ struct UnifiedHome: View {
                                 projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
                         } else {
                             TerminalAgentRow(
-                                shown: agent, now: now,
+                                core: item.host.core, shown: agent, now: now,
                                 onHold: onHold, lead: lead, projectTag: projectTag,
                                 fold: fold, teamNeedsYou: shutNeedsYou)
                         }

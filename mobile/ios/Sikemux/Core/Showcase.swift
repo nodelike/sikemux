@@ -130,6 +130,8 @@
         override func steer(agentId: String, text: String, paths: [String]) async throws -> Bool { true }
         override func stopChat(agentId: String) async throws {}
         override func stopTask(agentId: String, taskId: String) async throws {}
+        override func terminalText(session: UInt64) async throws -> String { throw unknown("a terminal") }
+        override func typeInTerminal(session: UInt64, text: String, enter: Bool) async throws {}
         override func unpair() async throws {}
         override func wakeChat(agentId: String) async throws {}
     }
