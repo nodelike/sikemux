@@ -12,11 +12,12 @@ pub mod rail;
 pub mod transcript;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use crate::graphics::BrandMark;
 use crate::store::{
     AppState, ConnectionState, FocusPane, LayoutTier, NarrowTab, RightTab, UiRects,
 };
@@ -168,16 +169,22 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, tier: Lay
         return;
     }
 
-    let mut left = vec![
-        Span::raw(" "),
-        Span::styled("◆ ", Style::default().fg(t.accent)),
-        Span::styled(
-            "sikemux",
-            Style::default()
-                .fg(t.text_primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let mut left = vec![Span::raw(" ")];
+    if let Some(icon) = state
+        .graphics
+        .brand_span(BrandMark::Sikemux, t.dark, Color::Reset)
+    {
+        left.push(icon);
+        left.push(Span::raw(" "));
+    } else {
+        left.push(Span::styled("◆ ", Style::default().fg(t.accent)));
+    }
+    left.push(Span::styled(
+        "sikemux",
+        Style::default()
+            .fg(t.text_primary)
+            .add_modifier(Modifier::BOLD),
+    ));
 
     if let Some(proj) = state.active_project_info() {
         left.push(Span::styled("  ·  ", t.hairline()));
@@ -413,32 +420,52 @@ fn render_chat_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         t.text_tertiary
     };
 
+    let gfx_icon = state.graphics.agent_span(
+        agent,
+        state.agent_face(agent),
+        state.face_style_on(),
+        t.dark,
+        Color::Reset,
+    );
+    let prefix_w = if gfx_icon.is_some() {
+        usize::from(state.graphics.icon_cols()) + 2
+    } else {
+        3
+    };
+
     let right_str = format!("{model_info} · {status_text} ");
     let right_w = display_width(&right_str);
-    let title_budget = width.saturating_sub(display_width(&handle) + right_w + 8);
+    let title_budget = width.saturating_sub(prefix_w + display_width(&handle) + right_w + 5);
     let subtitle = if agent.titled && title_budget >= 8 && agent.title != handle {
         format!("  {}", truncate_ellipsis(&agent.title, title_budget))
     } else {
         String::new()
     };
 
-    let left_w = 3 + display_width(&handle) + display_width(&subtitle);
+    let left_w = prefix_w + display_width(&handle) + display_width(&subtitle);
     let gap = width.saturating_sub(left_w + right_w);
 
-    let line = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(format!("{mark} "), Style::default().fg(brand)),
-        Span::styled(
-            handle,
-            Style::default()
-                .fg(t.text_primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(subtitle, t.muted()),
-        Span::raw(" ".repeat(gap)),
-        Span::styled(format!("{model_info} · "), t.muted()),
-        Span::styled(format!("{status_text} "), Style::default().fg(status_fg)),
-    ]);
+    let mut spans = vec![Span::raw(" ")];
+    if let Some(icon) = gfx_icon {
+        spans.push(icon);
+        spans.push(Span::raw(" "));
+    } else {
+        spans.push(Span::styled(format!("{mark} "), Style::default().fg(brand)));
+    }
+    spans.push(Span::styled(
+        handle,
+        Style::default()
+            .fg(t.text_primary)
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::styled(subtitle, t.muted()));
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(Span::styled(format!("{model_info} · "), t.muted()));
+    spans.push(Span::styled(
+        format!("{status_text} "),
+        Style::default().fg(status_fg),
+    ));
+    let line = Line::from(spans);
     frame.render_widget(Paragraph::new(line), area);
 }
 

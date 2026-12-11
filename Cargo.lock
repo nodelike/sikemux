@@ -11486,10 +11486,12 @@ version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
+ "flate2",
  "futures-util",
  "insta",
  "libc",
  "ratatui",
+ "resvg 0.46.0",
  "serde_json",
  "sikemux-calls",
  "sikemux-client",
@@ -11503,6 +11505,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "vt100",
+ "zstd",
 ]
 
 [[package]]

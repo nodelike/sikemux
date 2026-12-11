@@ -5,6 +5,7 @@ pub mod backend;
 pub mod client;
 pub mod composer;
 pub mod demo;
+pub mod graphics;
 pub mod markdown;
 pub mod place;
 pub mod store;

@@ -30,13 +30,7 @@ use crate::store::{AppState, ConnectionState};
 use crate::terminal::TerminalCaps;
 
 pub fn demo_state() -> AppState {
-    let caps = TerminalCaps {
-        dumb: false,
-        no_color: false,
-        kitty_keyboard: true,
-        in_tmux: false,
-        dark_background: true,
-    };
+    let caps = TerminalCaps::for_tests();
     let mut state = AppState::new(caps);
     state.now_override_ms = Some(1_796_946_000_000);
     state.clock_utc = true;

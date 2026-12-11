@@ -16,10 +16,11 @@ use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::AgentShown;
 use sikemux_view::owners::Owners;
 use sikemux_view::theme::{Palette, ThemeSummary};
-use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
+use sikemux_view::workspace::{AgentFace, ProjectInfo, SpaceInfo};
 use sikemux_wire::protocol::{Attention, ChatInfo};
 
 use crate::composer::{Composer, MentionCandidate, MentionKind};
+use crate::graphics::GraphicsEngine;
 use crate::place::Place;
 use crate::store::chat::ChatStore;
 use crate::terminal::TerminalCaps;
@@ -217,6 +218,7 @@ impl Default for PlaceState {
 pub struct AppState {
     pub caps: TerminalCaps,
     pub theme: TuiTheme,
+    pub graphics: GraphicsEngine,
     pub places: BTreeMap<Place, PlaceState>,
     pub active_place: Place,
     pub focus: FocusPane,
@@ -245,11 +247,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(caps: TerminalCaps) -> Self {
         let theme = TuiTheme::default_aura_noir(caps.no_color, caps.dark_background);
+        let graphics = GraphicsEngine::new(caps.kitty_graphics, caps.cell_metrics);
         let mut places = BTreeMap::new();
         places.insert(Place::This, PlaceState::default());
         Self {
             caps,
             theme,
+            graphics,
             places,
             active_place: Place::This,
             focus: FocusPane::Composer,
@@ -308,6 +312,22 @@ impl AppState {
 
     pub fn device_view(&self) -> Option<&DeviceView> {
         self.place().device_view.as_ref()
+    }
+
+    pub fn face_style_on(&self) -> bool {
+        self.device_view().is_none_or(|v| v.face_style.on)
+    }
+
+    pub fn agent_face<'a>(&'a self, agent: &'a AgentShown) -> Option<&'a AgentFace> {
+        if let Some(face) = agent.face.as_ref() {
+            return Some(face);
+        }
+        self.device_view()?
+            .workspace
+            .agents
+            .iter()
+            .find(|a| a.id == agent.agent_id)
+            .and_then(|a| a.face.as_ref())
     }
 
     pub fn active_chat(&self) -> Option<&ChatStore> {

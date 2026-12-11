@@ -14,6 +14,7 @@ base64.workspace = true
 crossterm = { version = "0.29.0", features = ["bracketed-paste", "event-stream", "osc52", "use-dev-tty"] }
 futures-util = { version = "0.3", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-widget-ref"] }
+resvg = { version = "0.46", default-features = false }
 serde_json = { version = "1", features = ["preserve_order"] }
 sikemux-calls = { path = "../sikemux-calls" }
 sikemux-client = { path = "../sikemux-client" }
@@ -26,6 +27,11 @@ textmate-highlight = { path = "../../app/crates/textmate-highlight" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
+zstd = { version = "0.14.3", default-features = false }
+
+[build-dependencies]
+flate2 = "1"
+zstd = { version = "0.14.3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

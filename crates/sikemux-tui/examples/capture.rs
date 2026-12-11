@@ -175,13 +175,7 @@ fn demo_scenes(out: &Path) {
 }
 
 async fn live_scene(args: &Args, name: &str) {
-    let caps = TerminalCaps {
-        dumb: false,
-        no_color: false,
-        kitty_keyboard: true,
-        in_tmux: false,
-        dark_background: true,
-    };
+    let caps = TerminalCaps::for_tests();
     let mut state = AppState::new(caps);
     let (updates_tx, mut updates_rx) = mpsc::unbounded_channel::<CoreUpdate>();
     let candidates = client::resolve_socket_candidates(None).expect("core socket");

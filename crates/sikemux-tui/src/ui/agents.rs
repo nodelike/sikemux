@@ -4,12 +4,13 @@
 //! `PINNED` chats, and `RECENT` chats with relative ages (`39m`, `1h`, `1d`).
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
+use crate::graphics::BrandMark;
 use crate::store::{AppState, FocusPane, RightAgentRow};
 use crate::text::{display_width, truncate_ellipsis};
 use crate::theme::TuiTheme;
@@ -149,6 +150,19 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 };
 
                 let indent = tree_guides(&rows, idx, *depth);
+                let row_bg = row_style.bg.unwrap_or(Color::Reset);
+                let gfx_icon = state.graphics.agent_span(
+                    agent,
+                    state.agent_face(agent),
+                    state.face_style_on(),
+                    t.dark,
+                    row_bg,
+                );
+                let mark_w = if gfx_icon.is_some() {
+                    usize::from(state.graphics.icon_cols()) + 1
+                } else {
+                    2
+                };
 
                 let (mark, mark_fg) = if agent.chief {
                     ("◆", t.accent)
@@ -221,7 +235,7 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 };
 
                 let status_w = if status_opt.is_some() { 2 } else { 0 };
-                let left_fixed = display_width(&indent) + 2 + status_w;
+                let left_fixed = display_width(&indent) + mark_w + status_w;
                 let right_w = display_width(&meta) + badge_w + 1;
                 let primary_budget = width.saturating_sub(left_fixed + right_w).max(5);
                 let clipped_primary = truncate_ellipsis(&primary, primary_budget);
@@ -241,10 +255,13 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     row_style.fg(t.text_tertiary)
                 };
 
-                let mut spans = vec![
-                    Span::styled(indent, row_style.patch(t.guide())),
-                    Span::styled(format!("{mark} "), row_style.fg(mark_fg)),
-                ];
+                let mut spans = vec![Span::styled(indent, row_style.patch(t.guide()))];
+                if let Some(icon) = gfx_icon {
+                    spans.push(icon);
+                    spans.push(Span::styled(" ", row_style));
+                } else {
+                    spans.push(Span::styled(format!("{mark} "), row_style.fg(mark_fg)));
+                }
                 if let Some((sg, sc)) = status_opt {
                     spans.push(Span::styled(format!("{sg} "), row_style.fg(sc)));
                 }
@@ -274,28 +291,43 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 } else {
                     Style::default()
                 };
+                let row_bg = row_style.bg.unwrap_or(Color::Reset);
+                let gfx_icon = state.graphics.brand_span(
+                    BrandMark::from_provider(&recent.provider),
+                    t.dark,
+                    row_bg,
+                );
+                let prefix_w = if gfx_icon.is_some() {
+                    usize::from(state.graphics.icon_cols()) + 2
+                } else {
+                    3
+                };
                 let mark = provider_mark(&recent.provider);
                 let brand_fg = t.brand_color(&recent.provider);
                 let right = " ★ ".to_owned();
                 let right_w = display_width(&right);
-                let title_budget = width.saturating_sub(3 + right_w).max(5);
+                let title_budget = width.saturating_sub(prefix_w + right_w).max(5);
                 let title = truncate_ellipsis(&recent.title, title_budget);
-                let gap = width.saturating_sub(3 + display_width(&title) + right_w);
+                let gap = width.saturating_sub(prefix_w + display_width(&title) + right_w);
 
-                visual_lines.push(Line::from(vec![
-                    Span::styled(" ", row_style),
-                    Span::styled(format!("{mark} "), row_style.fg(brand_fg)),
-                    Span::styled(
-                        title,
-                        row_style.fg(if is_selected {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        }),
-                    ),
-                    Span::styled(" ".repeat(gap), row_style),
-                    Span::styled(right, row_style.fg(t.text_tertiary)),
-                ]));
+                let mut spans = vec![Span::styled(" ", row_style)];
+                if let Some(icon) = gfx_icon {
+                    spans.push(icon);
+                    spans.push(Span::styled(" ", row_style));
+                } else {
+                    spans.push(Span::styled(format!("{mark} "), row_style.fg(brand_fg)));
+                }
+                spans.push(Span::styled(
+                    title,
+                    row_style.fg(if is_selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    }),
+                ));
+                spans.push(Span::styled(" ".repeat(gap), row_style));
+                spans.push(Span::styled(right, row_style.fg(t.text_tertiary)));
+                visual_lines.push(Line::from(spans));
                 visual_row_map.push(Some(idx));
             }
             RightAgentRow::Recent { recent } => {
@@ -316,28 +348,43 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 } else {
                     Style::default()
                 };
+                let row_bg = row_style.bg.unwrap_or(Color::Reset);
+                let gfx_icon = state.graphics.brand_span(
+                    BrandMark::from_provider(&recent.provider),
+                    t.dark,
+                    row_bg,
+                );
+                let prefix_w = if gfx_icon.is_some() {
+                    usize::from(state.graphics.icon_cols()) + 2
+                } else {
+                    3
+                };
                 let mark = provider_mark(&recent.provider);
                 let brand_fg = t.brand_color(&recent.provider);
                 let age = format!(" {} ", state.format_age(recent.active_at));
                 let right_w = display_width(&age);
-                let title_budget = width.saturating_sub(3 + right_w).max(5);
+                let title_budget = width.saturating_sub(prefix_w + right_w).max(5);
                 let title = truncate_ellipsis(&recent.title, title_budget);
-                let gap = width.saturating_sub(3 + display_width(&title) + right_w);
+                let gap = width.saturating_sub(prefix_w + display_width(&title) + right_w);
 
-                visual_lines.push(Line::from(vec![
-                    Span::styled(" ", row_style),
-                    Span::styled(format!("{mark} "), row_style.fg(brand_fg)),
-                    Span::styled(
-                        title,
-                        row_style.fg(if is_selected {
-                            t.text_primary
-                        } else {
-                            t.text_tertiary
-                        }),
-                    ),
-                    Span::styled(" ".repeat(gap), row_style),
-                    Span::styled(age, row_style.fg(t.text_tertiary)),
-                ]));
+                let mut spans = vec![Span::styled(" ", row_style)];
+                if let Some(icon) = gfx_icon {
+                    spans.push(icon);
+                    spans.push(Span::styled(" ", row_style));
+                } else {
+                    spans.push(Span::styled(format!("{mark} "), row_style.fg(brand_fg)));
+                }
+                spans.push(Span::styled(
+                    title,
+                    row_style.fg(if is_selected {
+                        t.text_primary
+                    } else {
+                        t.text_tertiary
+                    }),
+                ));
+                spans.push(Span::styled(" ".repeat(gap), row_style));
+                spans.push(Span::styled(age, row_style.fg(t.text_tertiary)));
+                visual_lines.push(Line::from(spans));
                 visual_row_map.push(Some(idx));
             }
         }

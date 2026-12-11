@@ -1,7 +1,7 @@
 //! `sikemux-tui` binary entrypoint.
 //! Connects to the local Sikemux core over its socket, runs a synchronized alt-screen
-//! Ratatui event loop with ~16ms coalesced resizes, and restores terminal state on exit,
-//! panic, or SIGTSTP/SIGCONT.
+//! Ratatui event loop with ~16ms coalesced resizes, 0-wakeup idle sleep, and restores
+//! terminal state (including Kitty Graphics GPU images) on exit, panic, or SIGTSTP/SIGCONT.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use sikemux_tui::app::{self, LoopSignal};
 use sikemux_tui::client::{self, CoreUpdate};
+use sikemux_tui::graphics::{GraphicsEngine, GraphicsMode};
 use sikemux_tui::store::{AppState, ConnectionState};
 use sikemux_tui::terminal::{TerminalCaps, TerminalSession, ThemeMode};
 use sikemux_tui::ui;
@@ -19,6 +20,7 @@ use sikemux_tui::ui;
 struct CliArgs {
     socket: Option<PathBuf>,
     theme_mode: ThemeMode,
+    graphics: GraphicsMode,
     no_color: bool,
     demo: bool,
     probe: bool,
@@ -29,11 +31,26 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut parsed = CliArgs {
         socket: None,
         theme_mode: ThemeMode::Auto,
+        graphics: GraphicsMode::Auto,
         no_color: false,
         demo: false,
         probe: false,
     };
     while let Some(arg) = args.next() {
+        if let Some(mode) = arg.strip_prefix("--graphics=") {
+            parsed.graphics = GraphicsMode::parse(mode)
+                .ok_or_else(|| format!("invalid --graphics: {mode} (use auto, kitty, off)"))?;
+            continue;
+        }
+        if let Some(mode) = arg.strip_prefix("--theme-mode=") {
+            parsed.theme_mode = ThemeMode::parse(mode)
+                .ok_or_else(|| format!("invalid --theme-mode: {mode} (use auto, dark, light)"))?;
+            continue;
+        }
+        if let Some(path) = arg.strip_prefix("--socket=") {
+            parsed.socket = Some(PathBuf::from(path));
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => {
                 print_help();
@@ -53,6 +70,11 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     format!("invalid --theme-mode: {mode} (use auto, dark, light)")
                 })?;
             }
+            "--graphics" => {
+                let mode = args.next().ok_or("--graphics requires auto|kitty|off")?;
+                parsed.graphics = GraphicsMode::parse(&mode)
+                    .ok_or_else(|| format!("invalid --graphics: {mode} (use auto, kitty, off)"))?;
+            }
             "--no-color" => parsed.no_color = true,
             "--demo" => parsed.demo = true,
             "--probe" => parsed.probe = true,
@@ -64,7 +86,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
 
 fn print_help() {
     println!(
-        "sikemux-tui {}\n\nUsage: sikemux-tui [options]\n\nOptions:\n  --socket PATH              Connect to a specific Sikemux core socket\n  --theme-mode auto|dark|light  Override terminal background detection\n  --no-color                 Disable ANSI colors (also honors NO_COLOR)\n  --demo                     Run with local demo fixture data\n  --probe                    Run a read-only core connection check and exit\n  -h, --help                 Show this help\n  -V, --version              Show version",
+        "sikemux-tui {}\n\nUsage: sikemux-tui [options]\n\nOptions:\n  --socket PATH                 Connect to a specific Sikemux core socket\n  --theme-mode auto|dark|light  Override terminal background detection\n  --graphics auto|kitty|off     Control Kitty Graphics icons and buddies (default: auto)\n  --no-color                    Disable ANSI colors (also honors NO_COLOR)\n  --demo                        Run with local demo fixture data\n  --probe                       Run a read-only core and terminal probe and exit\n  -h, --help                    Show this help\n  -V, --version                 Show version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -87,14 +109,22 @@ async fn main() {
 }
 
 async fn run(args: CliArgs) -> Result<(), String> {
+    let caps = TerminalCaps::detect(args.theme_mode, args.no_color, args.graphics);
+
     if args.probe {
         let candidates = client::resolve_socket_candidates(args.socket)?;
-        let report = client::probe_local_core(&candidates).await?;
+        let report = tokio::time::timeout(
+            Duration::from_secs(8),
+            client::probe_local_core(&candidates),
+        )
+        .await
+        .map_err(|_| "core probe timed out after 8s".to_owned())??;
         println!("socket: {}", report.socket.display());
         println!(
             "core: v{} (pid {}, protocol {})",
             report.core_version, report.core_pid, report.protocol
         );
+        println!("graphics: {}", caps.graphics_summary());
         println!(
             "workspace: {} projects, {} active agents, {} recent chats, {} open asks",
             report.projects, report.active_agents, report.recent_chats, report.open_asks
@@ -112,7 +142,6 @@ async fn run(args: CliArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let caps = TerminalCaps::detect(args.theme_mode, args.no_color);
     let mut session = TerminalSession::enter(caps.clone())
         .map_err(|e| format!("failed to enter terminal: {e}"))?;
 
@@ -131,6 +160,7 @@ async fn run(args: CliArgs) -> Result<(), String> {
 
     let mut state = if args.demo {
         let mut s = sikemux_tui::demo::demo_state();
+        s.graphics = GraphicsEngine::new(caps.kitty_graphics, caps.cell_metrics);
         s.caps = caps.clone();
         s.theme =
             sikemux_tui::theme::TuiTheme::default_aura_noir(caps.no_color, caps.dark_background);
@@ -142,6 +172,7 @@ async fn run(args: CliArgs) -> Result<(), String> {
         };
         s
     };
+    state.graphics.attach_sink(session.graphics_sink());
 
     let mut term_events = EventStream::new();
     let mut dirty = true;
@@ -157,14 +188,29 @@ async fn run(args: CliArgs) -> Result<(), String> {
             dirty = false;
         }
 
-        let sleep_dur = match pending_resize_deadline {
-            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-            None => Duration::from_millis(250),
+        let next_deadline = [
+            pending_resize_deadline,
+            state.toast.as_ref().map(|t| t.until),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+
+        let timer = async {
+            match next_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => std::future::pending::<()>().await,
+            }
         };
 
         tokio::select! {
-            _ = tokio::time::sleep(sleep_dur) => {
-                if pending_resize_deadline.is_some() || state.toast.is_some() {
+            _ = timer => {
+                let now = Instant::now();
+                if state.toast.as_ref().is_some_and(|t| now >= t.until) {
+                    state.toast = None;
+                    dirty = true;
+                }
+                if pending_resize_deadline.is_some() {
                     dirty = true;
                 }
             }
@@ -187,6 +233,7 @@ async fn run(args: CliArgs) -> Result<(), String> {
                                 session
                                     .suspend()
                                     .map_err(|e| format!("suspend/resume failed: {e}"))?;
+                                state.graphics.invalidate_uploads();
                                 dirty = true;
                             }
                             LoopSignal::Quit => break,
