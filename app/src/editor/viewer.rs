@@ -15,7 +15,7 @@ use gpui_kit::component::table::TableState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, img, point, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, Context,
-    Entity, FontWeight, ImgResourceLoader, InteractiveElement, IntoElement, ObjectFit,
+    Entity, Focusable, FontWeight, ImgResourceLoader, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, Pixels, Point, RenderOnce, Resource, SharedString, Size,
     StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window,
 };
@@ -80,6 +80,23 @@ pub(super) struct Viewer {
     /// once macOS would not make one.
     #[cfg(target_os = "macos")]
     document: Option<Option<Opened>>,
+}
+
+impl Viewer {
+    pub(super) fn has_keys(&self, window: &Window, cx: &App) -> bool {
+        if (self.sheet.as_ref())
+            .is_some_and(|table| table.focus_handle(cx).contains_focused(window, cx))
+        {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if (self.document.as_ref().and_then(Option::as_ref))
+            .is_some_and(|(_, _, focus)| focus.contains_focused(window, cx))
+        {
+            return true;
+        }
+        false
+    }
 }
 
 struct About {
@@ -351,6 +368,9 @@ fn show_workbook(editors: &mut Editors, key: FileKey, cx: &mut Context<Editors>)
             this.update(cx, |editors, cx| {
                 let viewer = editors.viewers.get_mut(&key)?;
                 let local = viewer.local.clone()?;
+                if viewer.sheet.is_none() {
+                    viewer.quick_look = false;
+                }
                 let table = (viewer.sheet)
                     .get_or_insert_with(|| sheet::table(window, cx))
                     .clone();
@@ -376,7 +396,12 @@ async fn read_workbook(
     let read = opened.await;
     let _ = editors.update(cx, |editors, cx| match read {
         Ok(()) => cx.notify(),
-        Err(_) => show_quick_look(editors, &key, true, cx),
+        Err(_) => {
+            if let Some(viewer) = editors.viewers.get_mut(&key) {
+                viewer.sheet = None;
+            }
+            show_quick_look(editors, &key, true, cx);
+        }
     });
 }
 
@@ -542,9 +567,10 @@ pub(super) fn pane(
         .flex()
         .flex_col()
         .child(bar(this, key, viewer, cx))
-        .when(
-            kind == Some(Kind::Sheet) && viewer.failed.is_none(),
-            |pane| pane.child(sheets_bar(this, key, viewer, cx)),
+        .children(
+            (kind == Some(Kind::Sheet) && viewer.failed.is_none())
+                .then(|| sheets_bar(this, key, viewer, cx))
+                .flatten(),
         )
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
         .into_any_element()
@@ -764,7 +790,12 @@ fn bytes(bytes: Vec<u8>, t: &Tokens) -> AnyElement {
 
 /// The bar under a workbook's: its sheets on the left, and whether it is shown as a table or
 /// in macOS's viewer on the right.
-fn sheets_bar(this: &Entity<Workbench>, key: &FileKey, viewer: &Viewer, cx: &App) -> AnyElement {
+fn sheets_bar(
+    this: &Entity<Workbench>,
+    key: &FileKey,
+    viewer: &Viewer,
+    cx: &App,
+) -> Option<AnyElement> {
     let t = Tokens::get(cx).clone();
     let tab = |id: (&'static str, usize), chosen: bool| {
         div()
@@ -813,39 +844,51 @@ fn sheets_bar(this: &Entity<Workbench>, key: &FileKey, viewer: &Viewer, cx: &App
                     .child(name)
             }))
     });
-    let look = |id: &'static str, label: &'static str, quick_look: bool| {
-        let (this, key) = (this.clone(), key.clone());
-        tab((id, 0), viewer.quick_look == quick_look)
-            .clicks(move |_, _, cx| {
-                this.update(cx, |bench, cx| {
-                    bench.editors.update(cx, |editors, cx| {
-                        show_quick_look(editors, &key, quick_look, cx)
+    #[cfg(target_os = "macos")]
+    let toggle = viewer.sheet.is_some().then(|| {
+        let look = |id: &'static str, label: &'static str, quick_look: bool| {
+            let (this, key) = (this.clone(), key.clone());
+            tab((id, 0), viewer.quick_look == quick_look)
+                .clicks(move |_, _, cx| {
+                    this.update(cx, |bench, cx| {
+                        bench.editors.update(cx, |editors, cx| {
+                            show_quick_look(editors, &key, quick_look, cx)
+                        })
                     })
                 })
-            })
-            .child(label)
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(SPACE_0)
+            .child(look("viewer-table", t!("Table"), false))
+            .child(look("viewer-quick-look", t!("Quick Look"), true))
+    });
+    #[cfg(not(target_os = "macos"))]
+    let toggle: Option<gpui_kit::Div> = {
+        let _ = key;
+        None
     };
-    div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .h(px(28.))
-        .px(SPACE_2)
-        .border_b(crate::theme::border())
-        .border_color(t.border)
-        .text_size(crate::theme::ui_text(TEXT_XS))
-        .children(tabs)
-        .child(div().flex_1())
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(SPACE_0)
-                .child(look("viewer-table", t!("Table"), false))
-                .child(look("viewer-quick-look", t!("Quick Look"), true)),
-        )
-        .into_any_element()
+    if tabs.is_none() && toggle.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .h(px(28.))
+            .px(SPACE_2)
+            .border_b(crate::theme::border())
+            .border_color(t.border)
+            .text_size(crate::theme::ui_text(TEXT_XS))
+            .children(tabs)
+            .child(div().flex_1())
+            .children(toggle)
+            .into_any_element(),
+    )
 }
 
 /// The bar over a viewer: the file's name, size and type, the picture's

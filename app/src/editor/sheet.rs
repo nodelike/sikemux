@@ -18,8 +18,8 @@ use gpui_kit::component::{h_flex, Sizable, Size};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, div, px, AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Stateful, Styled,
-    Subscription, Task, Window,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Stateful,
+    Styled, Subscription, Task, Window,
 };
 
 use crate::theme::{self, Tokens};
@@ -69,6 +69,7 @@ pub(crate) type Writes = Rc<dyn Fn(&Edit, &mut Window, &mut App) -> Option<Strin
 pub(crate) struct Sheet {
     grid: Option<Grid>,
     reading: Option<Task<()>>,
+    generation: u64,
     book: Option<Book>,
     writes: Option<Writes>,
     editing: Option<Editing>,
@@ -133,12 +134,19 @@ pub(crate) fn show_text(
 pub(crate) fn show(table: &Entity<TableState<Sheet>>, read: Task<Grid>, cx: &mut App) {
     table.update(cx, |table, cx| {
         let sheet = table.delegate_mut();
+        sheet.generation = sheet.generation.wrapping_add(1);
+        let generation = sheet.generation;
         sheet.editing = None;
         sheet.waiting = None;
         sheet.stale = true;
         let reading = cx.spawn(async move |table, cx| {
             let grid = read.await;
-            let _ = table.update(cx, |table, cx| landed(table, grid, cx));
+            let _ = table.update(cx, |table, cx| {
+                if table.delegate().generation != generation {
+                    return;
+                }
+                landed(table, grid, cx);
+            });
         });
         table.delegate_mut().reading = Some(reading);
         cx.notify();
@@ -153,10 +161,16 @@ fn reread(
     window: &mut Window,
     cx: &mut Context<TableState<Sheet>>,
 ) {
-    table.delegate_mut().stale = true;
+    let sheet = table.delegate_mut();
+    sheet.generation = sheet.generation.wrapping_add(1);
+    let generation = sheet.generation;
+    sheet.stale = true;
     let reading = cx.spawn_in(window, async move |table, cx| {
         let grid = read.await;
         let _ = table.update_in(cx, |table, window, cx| {
+            if table.delegate().generation != generation {
+                return;
+            }
             landed(table, grid, cx);
             if let Some((row, column)) = table.delegate_mut().waiting.take() {
                 edit(table, row, column, window, cx);
@@ -172,7 +186,24 @@ fn landed(table: &mut TableState<Sheet>, grid: Grid, cx: &mut Context<TableState
     sheet.written = None;
     sheet.stale = false;
     table.refresh(cx);
+    clear_out_of_bounds(table, cx);
     cx.notify();
+}
+
+fn clear_out_of_bounds(table: &mut TableState<Sheet>, cx: &mut Context<TableState<Sheet>>) {
+    let (rows, columns) = (
+        table.delegate().rows_count(cx),
+        table.delegate().columns_count(cx),
+    );
+    let out = match table.selection() {
+        TableSelection::None => false,
+        TableSelection::Row(row) => row >= rows,
+        TableSelection::Column(column) => column >= columns,
+        TableSelection::Cell(row, column) => row >= rows || column >= columns,
+    };
+    if out {
+        table.clear_selection(cx);
+    }
 }
 
 /// Lets the table's cells be edited, each change put into the file's text by `writes`.
@@ -271,6 +302,18 @@ fn keep(
     written
 }
 
+pub(crate) fn has_unsaved_edit(table: &TableState<Sheet>, cx: &App) -> bool {
+    let sheet = table.delegate();
+    let Some(editing) = &sheet.editing else {
+        return false;
+    };
+    let value = editing.input.read(cx).value();
+    sheet
+        .text_of(editing.row, editing.column)
+        .unwrap_or_default()
+        != value.as_str()
+}
+
 /// Keeps the change to the cell being edited, as when saving; says whether the file changed.
 pub(crate) fn commit(table: &Entity<TableState<Sheet>>, window: &mut Window, cx: &mut App) -> bool {
     table.update(cx, |table, cx| {
@@ -297,12 +340,22 @@ pub(crate) fn show_book(
     path: PathBuf,
     cx: &mut App,
 ) -> Task<Result<(), String>> {
-    let shown = (table.read(cx).delegate().book.as_ref()).map_or(0, |book| book.shown);
+    let (shown, generation) = table.update(cx, |table, _| {
+        let sheet = table.delegate_mut();
+        sheet.generation = sheet.generation.wrapping_add(1);
+        sheet.reading = None;
+        let shown = sheet.book.as_ref().map_or(0, |book| book.shown);
+        (shown, sheet.generation)
+    });
     let open = cx.background_spawn(async move { workbook::open(&path, shown) });
     let weak = table.downgrade();
     cx.spawn(async move |cx| {
-        let opened = open.await?;
+        let opened = open.await;
         weak.update(cx, |table, cx| {
+            if table.delegate().generation != generation {
+                return Ok(());
+            }
+            let opened = opened?;
             let sheet = table.delegate_mut();
             sheet.reading = None;
             sheet.grid = Some(opened.grid);
@@ -312,9 +365,11 @@ pub(crate) fn show_book(
                 shown: opened.shown,
             });
             table.refresh(cx);
+            clear_out_of_bounds(table, cx);
             cx.notify();
+            Ok(())
         })
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?
     })
 }
 
@@ -325,7 +380,9 @@ pub(crate) fn show_sheet(table: &Entity<TableState<Sheet>>, ix: usize, cx: &mut 
         let name = book.names.get(ix)?.clone();
         book.shown = ix;
         let open = book.open.clone();
+        sheet.generation = sheet.generation.wrapping_add(1);
         sheet.grid = None;
+        table.clear_selection(cx);
         table.refresh(cx);
         cx.notify();
         Some((open, name))
@@ -591,6 +648,8 @@ impl TableDelegate for Sheet {
             return div()
                 .key_context(CELL_CONTEXT)
                 .w_full()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_action(
                     cx.listener(|table, _: &CancelCell, window, cx| cancel(table, window, cx)),
                 )

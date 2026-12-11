@@ -217,6 +217,14 @@ impl Document {
             _ => None,
         }
     }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.dirty
+            || matches!(
+                &self.rendered,
+                Some(Rendered::Table { table, .. }) if sheet::has_unsaved_edit(table.read(cx), cx)
+            )
+    }
 }
 
 #[derive(Clone)]
@@ -235,7 +243,7 @@ impl Editors {
         (self.open.iter())
             .map(|(key, document)| {
                 let line = document.state.read(cx).cursor_position().line + 1;
-                (key.path.clone(), line, document.dirty)
+                (key.path.clone(), line, document.is_dirty(cx))
             })
             .collect()
     }
@@ -248,11 +256,14 @@ impl Editors {
                     || document.preview_focus.contains_focused(window, cx)
                     || matches!(&document.rendered, Some(Rendered::Table { table, .. })
                         if table.focus_handle(cx).contains_focused(window, cx)))
-        })
+        }) || (self.viewers.iter())
+            .any(|(key, viewer)| key.path == path && viewer.has_keys(window, cx))
     }
 
-    pub fn is_dirty(&self, key: &FileKey) -> bool {
-        self.open.get(key).is_some_and(|document| document.dirty)
+    pub fn is_dirty(&self, key: &FileKey, cx: &App) -> bool {
+        self.open
+            .get(key)
+            .is_some_and(|document| document.is_dirty(cx))
     }
 
     /// The files under `root` on `place` with changes not saved.
@@ -260,10 +271,11 @@ impl Editors {
         &'a self,
         place: &'a Place,
         root: &'a Path,
+        cx: &'a App,
     ) -> impl Iterator<Item = &'a Path> + 'a {
         (self.open.iter())
             .filter(move |(key, document)| {
-                document.dirty && key.place == *place && key.path.starts_with(root)
+                document.is_dirty(cx) && key.place == *place && key.path.starts_with(root)
             })
             .map(|(key, _)| key.path.as_path())
     }
@@ -1531,7 +1543,8 @@ pub fn close_unsaved(
     }
     let mut lost: Vec<FileKey> = Vec::new();
     for key in closing {
-        if bench.editors.read(cx).is_dirty(&key) && !left.contains(&key) && !lost.contains(&key) {
+        if bench.editors.read(cx).is_dirty(&key, cx) && !left.contains(&key) && !lost.contains(&key)
+        {
             lost.push(key);
         }
     }
@@ -1727,6 +1740,9 @@ fn show_mode(
 ) {
     let (asks, this) = (bench.asks.clone(), cx.weak_entity());
     change(&bench.editors, key, cx, |document, cx| {
+        if document.mode == mode {
+            return;
+        }
         document.mode = mode;
         match mode {
             preview::Mode::Preview => {
