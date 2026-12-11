@@ -554,6 +554,8 @@ calls! { core, client, method, params;
     "typeWhenReady": Full => super::session::type_when_asked(&core, client, parse(params)?),
     "promptDraft": Full => super::session::draft_at_prompt(&core, parse(params)?),
     "reconnectSsh" = ReconnectSsh: Full => super::session::reconnect(&core, params).await?,
+    "terminalText" = TerminalText: Watch => super::session::terminal_text(&core, params).await?,
+    "typeInTerminal" = TypeInTerminal: Full => super::requests::type_in_terminal(&core, client, params).await?,
     "newTerminal" = NewTerminal: Full => super::spare::new_terminal(&core, params).await?,
     "showTerminals" = ShowTerminals: Full => super::spare::show_terminals(&core).await?,
     "stripShell" = StripShell: Full => super::spare::strip_shell(&core, params).await?,

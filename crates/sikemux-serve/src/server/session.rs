@@ -4,7 +4,9 @@ use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
 use serde::Deserialize;
 use serde_json::{json, Value};
-pub use sikemux_calls::session::SessionParams;
+pub use sikemux_calls::session::{
+    SessionParams, TerminalTextAnswer, TerminalTextParams, TypeInTerminalParams,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -1367,7 +1369,7 @@ pub fn trim_if_idle(session: &Session, now: u64, idle: Duration) {
     }
 }
 
-const NOT_HERE: &str = "that terminal is not on this host";
+pub const NOT_HERE: &str = "that terminal is not on this host";
 
 /// A draft to paste into a terminal once it is ready, left at the prompt for
 /// the person to send.
@@ -1396,6 +1398,34 @@ pub fn type_when_asked(
 pub fn draft_at_prompt(core: &Core, params: SessionParams) -> CoreResult<Value> {
     let session = core.session(params.id).ok_or(NOT_HERE)?;
     Ok(json!({ "draft": prompt_draft(&session) }))
+}
+
+const DEFAULT_TERMINAL_TEXT_LINES: usize = 500;
+const MAX_TERMINAL_TEXT_LINES: usize = 2_000;
+
+pub async fn terminal_text(
+    core: &Core,
+    params: TerminalTextParams,
+) -> CoreResult<TerminalTextAnswer> {
+    let session = core.session(params.session).ok_or(NOT_HERE)?;
+    let since_version = params.since_version;
+    let limit = params
+        .max_lines
+        .map(|n| usize::try_from(n).unwrap_or(MAX_TERMINAL_TEXT_LINES))
+        .unwrap_or(DEFAULT_TERMINAL_TEXT_LINES)
+        .clamp(1, MAX_TERMINAL_TEXT_LINES);
+    blocking(move || {
+        let running = session.is_running();
+        let screen = session.screen.locked();
+        let version = screen.terminal.version();
+        let text = (since_version != Some(version)).then(|| screen.terminal.tail_text(limit));
+        Ok(TerminalTextAnswer {
+            version,
+            text,
+            running,
+        })
+    })
+    .await
 }
 
 /// Starts the terminal's ssh again, off the async threads.

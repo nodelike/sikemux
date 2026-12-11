@@ -61,6 +61,8 @@ crate::calls! {
     "deleteRecent" DeleteRecent (crate::saved_sessions::RecentChat) -> ();
     "onScreen" OnScreen (crate::seen::OnScreenParams) -> ();
     "reconnectSsh" ReconnectSsh (crate::session::SessionParams) -> serde_json::Value;
+    "terminalText" TerminalText (crate::session::TerminalTextParams) -> crate::session::TerminalTextAnswer;
+    "typeInTerminal" TypeInTerminal (crate::session::TypeInTerminalParams) -> ();
     "snoozeAgents" SnoozeAgents (crate::settling::SnoozeParams) -> ();
     "settleAgents" SettleAgents (crate::settling::SettleParams) -> ();
     "sendGuestMessage" SendGuestMessage (crate::share::GuestMessageParams) -> ();
