@@ -2,6 +2,7 @@
 //! column reads, which columns hold numbers, and which rows name the columns below them.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// How many rows of each section the column widths and number columns are judged from.
 const SAMPLED_ROWS: usize = 500;
@@ -27,7 +28,7 @@ pub(crate) struct Row {
     /// Where the row starts in the text.
     at: u32,
     first: u32,
-    count: u32,
+    pub count: u32,
     pub kind: RowKind,
     /// Which block of rows it belongs to; each row of names starts a new one.
     section: u32,
@@ -56,6 +57,8 @@ pub(crate) struct Grid {
     numeric: Vec<Vec<bool>>,
     /// Whether the first row names every column, and so is drawn as the table's header.
     pub named: bool,
+    /// What separates the fields of the text the grid was read from; a workbook's sheet has none.
+    pub delimiter: Option<u8>,
 }
 
 #[derive(Default)]
@@ -215,6 +218,22 @@ impl Grid {
             .map(|column| self.text_of(row, column).unwrap_or_default())
             .collect::<Vec<_>>()
             .join("\t")
+    }
+
+    /// Where the cell's field lies in the text, with its quotes when it has them.
+    pub fn field(&self, row: Row, column: usize) -> Option<Range<usize>> {
+        let span = self.span(row, column)?;
+        let (start, end) = (span.start as usize, span.end as usize);
+        let bytes = self.text.as_bytes();
+        let quoted = start > row.at as usize && bytes.get(start - 1) == Some(&b'"');
+        if !quoted {
+            return Some(start..end);
+        }
+        Some(start - 1..end + usize::from(bytes.get(end) == Some(&b'"')))
+    }
+
+    pub fn raw(&self, range: Range<usize>) -> Option<&str> {
+        self.text.get(range)
     }
 
     fn span(&self, row: Row, column: usize) -> Option<Span> {

@@ -1,4 +1,5 @@
-//! A delimited text file, or a workbook's sheet, drawn as a read-only table.
+//! A delimited text file drawn as a table whose cells edit the file's text, or a workbook's
+//! sheet drawn as a read-only one.
 
 mod delimited;
 mod grid;
@@ -6,24 +7,33 @@ mod workbook;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableSelection, TableState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::table::{
+    Column, DataTable, TableDelegate, TableEvent, TableSelection, TableState,
+};
 use gpui_kit::component::theme::Theme as KitTheme;
 use gpui_kit::component::{h_flex, Sizable, Size};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    actions, div, px, AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Stateful, Styled, Task,
-    Window,
+    actions, div, px, AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, Focusable,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Stateful, Styled,
+    Subscription, Task, Window,
 };
 
 use crate::theme::{self, Tokens};
+pub(crate) use delimited::Edit;
 pub(crate) use grid::Grid;
 use grid::{Row, RowKind};
 
-actions!(sheet, [CopyCells]);
+actions!(
+    sheet,
+    [CopyCells, EditCell, CancelCell, CommitRight, CommitLeft]
+);
 
 const CONTEXT: &str = "SheetTable";
+const CELL_CONTEXT: &str = "SheetCell";
 const NARROWEST: f32 = 48.;
 const WIDEST: f32 = 320.;
 /// A cell's padding on both sides, with room for a column's resize handle.
@@ -35,7 +45,14 @@ pub fn install(cx: &mut App) {
     } else {
         "ctrl-c"
     };
-    cx.bind_keys([KeyBinding::new(copy, CopyCells, Some(CONTEXT))]);
+    let cell = Some("SheetCell > Input");
+    cx.bind_keys([
+        KeyBinding::new(copy, CopyCells, Some(CONTEXT)),
+        KeyBinding::new("enter", EditCell, Some(CONTEXT)),
+        KeyBinding::new("escape", CancelCell, cell),
+        KeyBinding::new("tab", CommitRight, cell),
+        KeyBinding::new("shift-tab", CommitLeft, cell),
+    ]);
 }
 
 fn extension(path: &Path) -> String {
@@ -44,11 +61,35 @@ fn extension(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Puts a cell's change into the file's text, and gives back the text it makes; none when
+/// the text moved on from what the table was read from.
+pub(crate) type Writes = Rc<dyn Fn(&Edit, &mut Window, &mut App) -> Option<String>>;
+
 #[derive(Default)]
 pub(crate) struct Sheet {
     grid: Option<Grid>,
     reading: Option<Task<()>>,
     book: Option<Book>,
+    writes: Option<Writes>,
+    editing: Option<Editing>,
+    /// A written cell's text, drawn until the file is read again with it.
+    written: Option<(usize, usize, String)>,
+}
+
+struct Editing {
+    row: usize,
+    column: usize,
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
+/// Where the chosen cell moves once an edit is kept.
+#[derive(Clone, Copy)]
+enum Step {
+    Stay,
+    Down,
+    Right,
+    Left,
 }
 
 /// The workbook a table shows one sheet of.
@@ -85,15 +126,103 @@ pub(crate) fn show_text(
 
 /// Shows the grid `read` makes in `table` once it is made, in place of any read before it.
 pub(crate) fn show(table: &Entity<TableState<Sheet>>, read: Task<Grid>, cx: &mut App) {
-    let weak = table.downgrade();
-    let reading = cx.spawn(async move |cx| {
+    table.update(cx, |table, cx| reading(table, read, cx));
+}
+
+fn reading(table: &mut TableState<Sheet>, read: Task<Grid>, cx: &mut Context<TableState<Sheet>>) {
+    let reading = cx.spawn(async move |table, cx| {
         let grid = read.await;
-        let _ = weak.update(cx, |table, cx| {
-            table.delegate_mut().grid = Some(grid);
+        let _ = table.update(cx, |table, cx| {
+            let sheet = table.delegate_mut();
+            sheet.grid = Some(grid);
+            sheet.written = None;
             table.refresh(cx);
         });
     });
-    table.update(cx, |table, _| table.delegate_mut().reading = Some(reading));
+    table.delegate_mut().reading = Some(reading);
+}
+
+/// Lets the table's cells be edited, each change put into the file's text by `writes`.
+pub(crate) fn set_writes(table: &Entity<TableState<Sheet>>, writes: Writes, cx: &mut App) {
+    table.update(cx, |table, _| table.delegate_mut().writes = Some(writes));
+}
+
+/// Starts editing the cell, and says whether it can be: comments, line numbers, a workbook's
+/// cells and a cell over several lines are edited as the file's text instead.
+pub(crate) fn edit(
+    table: &mut TableState<Sheet>,
+    row: usize,
+    column: usize,
+    window: &mut Window,
+    cx: &mut Context<TableState<Sheet>>,
+) -> bool {
+    let Some(text) = table.delegate().editable(row, column) else {
+        return false;
+    };
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(text.clone()));
+    input.update(cx, |input, cx| {
+        input.focus(window, cx);
+        input.set_selected_range(0..text.len(), cx);
+    });
+    let events = cx.subscribe_in(&input, window, |table, _, event, window, cx| match event {
+        InputEvent::PressEnter { .. } => keep(table, Step::Down, window, cx),
+        InputEvent::Blur => keep(table, Step::Stay, window, cx),
+        _ => {}
+    });
+    table.delegate_mut().editing = Some(Editing {
+        row,
+        column,
+        input,
+        _events: events,
+    });
+    table.set_selected_cell(row, column, cx);
+    cx.notify();
+    true
+}
+
+/// Puts the edited cell's text into the file and reads the file again, then moves on by `step`.
+fn keep(
+    table: &mut TableState<Sheet>,
+    step: Step,
+    window: &mut Window,
+    cx: &mut Context<TableState<Sheet>>,
+) {
+    let Some(editing) = table.delegate_mut().editing.take() else {
+        return;
+    };
+    let value = editing.input.read(cx).value().to_string();
+    if let Some(read) = table
+        .delegate_mut()
+        .write(editing.row, editing.column, value, window, cx)
+    {
+        let read = cx.background_spawn(read);
+        reading(table, read, cx);
+    }
+    let (row, column) = (editing.row, editing.column);
+    let moved = match step {
+        Step::Stay => None,
+        Step::Down => Some((row + 1, column)),
+        Step::Right => Some((row, column + 1)),
+        Step::Left => Some((row, column.saturating_sub(1))),
+    };
+    if let Some((row, column)) = moved {
+        let (rows, columns) = (
+            table.delegate().rows_count(cx),
+            table.delegate().columns_count(cx),
+        );
+        if row < rows && (1..columns).contains(&column) {
+            table.set_selected_cell(row, column, cx);
+        }
+        table.focus_handle(cx).focus(window, cx);
+    }
+    cx.notify();
+}
+
+fn cancel(table: &mut TableState<Sheet>, window: &mut Window, cx: &mut Context<TableState<Sheet>>) {
+    if table.delegate_mut().editing.take().is_some() {
+        table.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
 }
 
 /// Reads the workbook at `path` away from the window and shows the sheet shown before, or its
@@ -150,6 +279,7 @@ pub(crate) fn sheets(table: &TableState<Sheet>) -> Option<(&[String], usize)> {
 
 pub(crate) fn view(table: &Entity<TableState<Sheet>>) -> AnyElement {
     let copied = table.clone();
+    let edited = table.clone();
     div()
         .key_context(CONTEXT)
         .flex_1()
@@ -163,6 +293,15 @@ pub(crate) fn view(table: &Entity<TableState<Sheet>>) -> AnyElement {
             {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+        })
+        .on_action(move |_: &EditCell, _, cx| {
+            edited.update(cx, |table, cx| {
+                if let (None, Some((row, column))) =
+                    (&table.delegate().editing, table.selected_cell())
+                {
+                    cx.emit(TableEvent::DoubleClickedCell(row, column));
+                }
+            })
         })
         .child(
             DataTable::new(table)
@@ -215,6 +354,34 @@ impl Sheet {
             (_, RowKind::Comment | RowKind::Blank) => None,
             (column, _) => grid.text_of(row, column - 1),
         }
+    }
+
+    /// The cell's text to edit, when it can be edited in the table.
+    fn editable(&self, row_ix: usize, col_ix: usize) -> Option<String> {
+        let (grid, row) = self.grid_row(row_ix)?;
+        let editable = self.writes.is_some()
+            && grid.delimiter.is_some()
+            && col_ix > 0
+            && matches!(row.kind, RowKind::Cells | RowKind::Names);
+        let text = editable.then(|| grid.text_of(row, col_ix - 1).unwrap_or_default())?;
+        (!text.contains('\n')).then(|| text.into_owned())
+    }
+
+    /// Writes the cell's new text into the file, and gives back the reading of the text it makes.
+    fn write(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        value: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<impl std::future::Future<Output = Grid> + 'static> {
+        let (grid, row) = self.grid_row(row_ix)?;
+        let edit = delimited::edit(grid, row, col_ix - 1, &value)?;
+        let delimiter = grid.delimiter?;
+        let text = (self.writes.clone()?)(&edit, window, cx)?;
+        self.written = Some((row_ix, col_ix, value));
+        Some(async move { delimited::parse(text, delimiter) })
     }
 
     fn selected_text(&self, selection: TableSelection) -> Option<String> {
@@ -350,12 +517,38 @@ impl TableDelegate for Sheet {
         let Some((grid, row)) = self.grid_row(row_ix) else {
             return div();
         };
+        if let Some(editing) = (self.editing.as_ref())
+            .filter(|editing| (editing.row, editing.column) == (row_ix, col_ix))
+        {
+            return div()
+                .key_context(CELL_CONTEXT)
+                .w_full()
+                .on_action(
+                    cx.listener(|table, _: &CancelCell, window, cx| cancel(table, window, cx)),
+                )
+                .on_action(cx.listener(|table, _: &CommitRight, window, cx| {
+                    keep(table, Step::Right, window, cx)
+                }))
+                .on_action(cx.listener(|table, _: &CommitLeft, window, cx| {
+                    keep(table, Step::Left, window, cx)
+                }))
+                .child(
+                    Input::new(&editing.input)
+                        .appearance(false)
+                        .p_0()
+                        .h_full()
+                        .text_color(tokens.text_primary),
+                );
+        }
         if col_ix == 0 {
             return div()
                 .text_color(tokens.ink_faint)
                 .child((row.line + 1).to_string());
         }
-        let Some(drawn) = (match row.kind {
+        let written = (self.written.as_ref())
+            .filter(|(row, column, _)| (*row, *column) == (row_ix, col_ix))
+            .map(|(_, _, text)| text.clone());
+        let Some(drawn) = written.or_else(|| match row.kind {
             RowKind::Cells | RowKind::Names => grid.drawn(row, col_ix - 1),
             RowKind::Comment | RowKind::Blank => None,
         }) else {
