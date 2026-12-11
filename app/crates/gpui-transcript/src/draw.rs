@@ -75,7 +75,8 @@ pub struct Reply {
     pub on_hover: OnPartHover,
     pub on_point: OnButtonHover,
     pub button: PartButton,
-    /// Draws the Copy button a quote shows in the gutter while the pointer is over it.
+    /// Draws the Copy button a quote's part shows under its reply button while the pointer is
+    /// over it, which copies the whole quote.
     pub copy: CopyButton,
 }
 
@@ -83,8 +84,10 @@ pub struct Reply {
 pub type OnPartHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 /// Hears the pointer come onto a part's reply button, or leave it.
 pub type OnButtonHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
-/// Draws a part's button from its place, its words as markdown, and whether it is chosen.
-pub type PartButton = Rc<dyn Fn(usize, String, bool, &mut Window, &mut App) -> AnyElement>;
+/// Draws a part's button from its place, its words as markdown, whether it is chosen, and
+/// whether it is in a quote. There a Copy button stands under it, and on a part of one line
+/// the two are only as far apart as they are tall.
+pub type PartButton = Rc<dyn Fn(usize, String, bool, bool, &mut Window, &mut App) -> AnyElement>;
 /// Draws a Copy button from its id and whether it has just copied; a click on it copies.
 pub type CopyButton = Rc<dyn Fn(ElementId, bool, &mut Window, &mut App) -> AnyElement>;
 /// Styled runs over a code block's text, in bytes from its start.
@@ -141,9 +144,6 @@ pub struct Chip {
     pub width: Pixels,
     pub draw: DrawChip,
 }
-
-/// The room a quote keeps right of its parts' reply gutter for its Copy button.
-const QUOTE_COPY: Pixels = px(28.);
 
 /// A file's icon beside its name, in ems of the text it sits in, and the space after it.
 const FILE_ICON_EMS: f32 = 0.95;
@@ -512,6 +512,7 @@ impl Blocks {
             parts,
             underlined: false,
             quoting: false,
+            quote: None,
             align: TextAlign::Left,
             aside: false,
             text_scale: 1.,
@@ -939,6 +940,8 @@ struct Draw<'a> {
     underlined: bool,
     /// The text being drawn is inside a part a reply quotes, so nothing in it is a part of its own.
     quoting: bool,
+    /// The words of the quote being drawn, which each of its parts offers to copy.
+    quote: Option<SharedString>,
     /// The side the blocks being drawn line up to.
     align: TextAlign,
     /// The text is a heading whose code and closing italic words are drawn at regular weight,
@@ -1044,7 +1047,12 @@ impl Draw<'_> {
                     .into_any_element()
             }
             Kind::Quote => {
+                let reply = style.reply.as_ref().filter(|_| !self.quoting);
                 let first_part = self.parts;
+                let outer = self.quote.clone();
+                if reply.is_some() {
+                    self.quote = Some(node.plain().into());
+                }
                 let quote = div()
                     .pl(px(if style.editorial { 16. } else { 12. }))
                     .border_l_2()
@@ -1053,13 +1061,10 @@ impl Draw<'_> {
                         false => quote.border_color(style.line).text_color(style.ink_dim),
                     })
                     .child(self.flow(node, window, cx));
-                match &style.reply {
-                    Some(reply) if !self.quoting => {
-                        let parts = first_part..self.parts;
-                        let held = reply.hovered.is_some_and(|place| parts.contains(&place));
-                        self.copyable_quote(node, quote, reply, held, window, cx)
-                    }
-                    _ => quote.into_any_element(),
+                self.quote = outer;
+                match reply {
+                    Some(reply) => self.held_quote(quote, first_part..self.parts, reply),
+                    None => quote.into_any_element(),
                 }
             }
             Kind::Bullets | Kind::Numbers(_) => self.list(node, window, cx),
@@ -1133,6 +1138,8 @@ impl Draw<'_> {
 
     /// A paragraph or a list item's own words, with a reply button in the gutter while the pointer
     /// is over it or the reader chose it, and its words underlined while the pointer is on that button.
+    /// In a quote the quote's Copy button stands under the reply button: a line apart where the
+    /// part has the lines, and about the part's one line where it has not.
     fn quotable(
         &mut self,
         quote: impl FnOnce() -> String,
@@ -1153,90 +1160,101 @@ impl Draw<'_> {
         let drawn = draw(self, window, cx);
         self.quoting = false;
         self.underlined = outer;
-        let button =
-            (hovered || chosen).then(|| (reply.button)(place, quote(), chosen, window, cx));
+        let words = self.quote.clone();
+        let in_quote = words.is_some();
+        let button = (hovered || chosen)
+            .then(|| (reply.button)(place, quote(), chosen, in_quote, window, cx));
         let line = self.on.style.text_size * self.on.style.line_height;
         let on_hover = reply.on_hover.clone();
         let on_point = reply.on_point.clone();
         let outset = reply.outset.clamp(px(0.), reply.gutter);
         let part_id = self.id("part");
         let reply_id = self.id("reply");
+        let copy_ids =
+            in_quote.then(|| (self.id("copy"), self.id("copy-look"), self.id("on-copy")));
+        let copy = (words.zip(copy_ids)).filter(|_| button.is_some()).map(
+            |(words, (id, look_id, slot_id))| {
+                let draw = reply.copy.clone();
+                let copy = self.copy_as(id, words, window, cx, |_, id, copied, window, cx| {
+                    div()
+                        .id(id)
+                        .when(!hovered, |copy| copy.invisible())
+                        .child(draw(look_id, copied, window, cx))
+                });
+                let on_hover = on_hover.clone();
+                button_slot()
+                    .id(slot_id)
+                    .on_hover(move |over, window, cx| {
+                        if *over {
+                            on_hover(place, true, window, cx)
+                        }
+                    })
+                    .child(copy)
+            },
+        );
+        let slots = if copy.is_some() { 2. } else { 1. };
         div()
             .id(part_id)
             .relative()
             .min_w_0()
             .mr(-outset)
             .pr(reply.gutter)
-            .on_hover(move |hovered, window, cx| on_hover(place, *hovered, window, cx))
+            .on_hover(move |over, window, cx| {
+                if *over || !in_quote {
+                    on_hover(place, *over, window, cx)
+                }
+            })
             .child(drawn)
             .children(button.map(|button| {
                 div()
                     .absolute()
                     .top_0()
                     .right_0()
-                    .h(line)
+                    .h_full()
+                    .max_h(line * slots)
                     .flex()
-                    .items_center()
-                    .justify_end()
+                    .flex_col()
+                    .justify_center()
                     .child(
-                        div()
+                        button_slot()
                             .id(reply_id)
                             .block_mouse_except_scroll()
                             .on_hover(move |over, window, cx| on_point(place, *over, window, cx))
                             .min_w(reply.gutter)
-                            .flex()
-                            .justify_end()
                             .child(button),
                     )
+                    .children(copy)
             }))
             .into_any_element()
     }
 
-    /// A quote with a Copy button at its first line's right, beside the gutter its parts' reply
-    /// buttons sit in, shown while the pointer is over the quote, or `held` over one of its parts.
-    fn copyable_quote(
-        &mut self,
-        node: &Node,
-        quote: Div,
-        reply: &Reply,
-        held: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
+    /// A quote whose parts stay hovered until the pointer leaves the quote and the gaps above and
+    /// below it. The pointer can then cross from a part's words to either of its buttons by any
+    /// path, even where the two stand taller than a part of one line.
+    fn held_quote(&mut self, quote: Div, parts: Range<usize>, reply: &Reply) -> AnyElement {
         let outset = reply.outset.clamp(px(0.), reply.gutter);
-        let line = self.on.style.text_size * self.on.style.line_height;
-        let look_id = self.id("quote-copy");
-        let draw = reply.copy.clone();
-        let copy = self.copy(
-            node.plain().into(),
-            window,
-            cx,
-            |_, id, copied, window, cx| {
-                div()
-                    .id(id)
-                    .block_mouse_except_scroll()
-                    .when(!copied && !held, |copy| copy.invisible())
-                    .group_hover("quote", |copy| copy.visible())
-                    .child(draw(look_id, copied, window, cx))
-            },
-        );
+        let reach = self.on.style.gap;
+        let on_hover = reply.on_hover.clone();
         div()
-            .group("quote")
             .relative()
             .min_w_0()
-            .mr(-outset)
-            .pr(outset + QUOTE_COPY)
-            .child(quote)
             .child(
                 div()
+                    .id(self.id("quote"))
                     .absolute()
-                    .top_0()
-                    .right_0()
-                    .h(line)
-                    .flex()
-                    .items_center()
-                    .child(copy),
+                    .top(-reach)
+                    .bottom(-reach)
+                    .left_0()
+                    .right(-outset)
+                    .on_hover(move |over, window, cx| {
+                        if !*over {
+                            for place in parts.clone() {
+                                on_hover(place, false, window, cx)
+                            }
+                        }
+                    }),
             )
+            .child(quote)
             .into_any_element()
     }
 
@@ -2148,6 +2166,18 @@ impl Draw<'_> {
         button: impl FnOnce(&Self, ElementId, bool, &mut Window, &mut App) -> Stateful<Div>,
     ) -> Stateful<Div> {
         let id = self.id("copy");
+        self.copy_as(id, text, window, cx, button)
+    }
+
+    /// The same under an id taken beforehand, for a button that is not drawn every time.
+    fn copy_as(
+        &self,
+        id: ElementId,
+        text: SharedString,
+        window: &mut Window,
+        cx: &mut App,
+        button: impl FnOnce(&Self, ElementId, bool, &mut Window, &mut App) -> Stateful<Div>,
+    ) -> Stateful<Div> {
         let copied = window.use_keyed_state(id.clone(), cx, |_, _| false);
         let shown = *copied.read(cx);
         button(self, id, shown, window, cx).clicks(move |_, _, cx| {
@@ -3239,6 +3269,12 @@ impl Element for Strip {
             tile.paint(window, cx);
         }
     }
+}
+
+/// The room one of a part's buttons takes in the gutter: a share of the column's height, the
+/// button in its middle at the gutter's right.
+fn button_slot() -> Div {
+    div().flex_1().flex().items_center().justify_end()
 }
 
 /// A list item's content beside its marker, or set in under the marker of the stretch above.

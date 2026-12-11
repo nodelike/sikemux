@@ -22,6 +22,7 @@ const ROW_SIDE: f32 = 22.;
 const SCROLLBAR: f32 = 16.;
 const REPLY_GUTTER: f32 = 32.;
 const REPLY_BUTTON: f32 = 24.;
+const STACKED_BUTTON: f32 = 18.;
 
 fn reply_outset(width: Option<Pixels>) -> Pixels {
     let Some(width) = width else {
@@ -144,13 +145,18 @@ fn build_harness(
         let button = {
             let hover = draw_hover.clone();
             Rc::new(
-                move |place: usize, quote: String, _: bool, _: &mut Window, _: &mut App| {
+                move |place: usize,
+                      quote: String,
+                      _: bool,
+                      in_quote: bool,
+                      _: &mut Window,
+                      _: &mut App| {
                     let hover = hover.clone();
                     div()
                         .id(("reply-btn", place))
                         .debug_selector(|| "reply-btn".into())
                         .w(px(REPLY_BUTTON))
-                        .h(px(26.))
+                        .h(px(if in_quote { STACKED_BUTTON } else { 26. }))
                         .clicks(move |_, _, cx| {
                             let quote = quote.clone();
                             hover.update(cx, |state, _| {
@@ -172,7 +178,14 @@ fn build_harness(
                 on_hover,
                 on_point,
                 button,
-                copy: Rc::new(|id, _, _, _| div().id(id).size(px(24.)).into_any_element()),
+                copy: Rc::new(|id, _, _, _| {
+                    div()
+                        .id(id)
+                        .debug_selector(|| "copy-btn".into())
+                        .w(px(REPLY_BUTTON))
+                        .h(px(STACKED_BUTTON))
+                        .into_any_element()
+                }),
             }),
             ..(*pen.style()).clone()
         });
@@ -505,5 +518,85 @@ fn nested_list_items_reply_one_at_a_time(cx: &mut TestAppContext) {
             "Nothing expires",
             "Said after the list.",
         ]
+    );
+}
+
+/// Reported: moving the pointer from a quote onto its Copy button hid both buttons before a click.
+#[gpui::test]
+fn quote_copy_stays_under_the_pointer(cx: &mut TestAppContext) {
+    let doc = Markdown::new(
+        &json!([
+            {"t": "quote", "c": [{"t": "p", "c": ["A drafted post"]}]},
+            {"t": "p", "c": ["Said after the quote."]},
+        ]),
+        0,
+    );
+
+    let width = px(960.);
+    let (hover, transcript) = build_harness(cx, width, doc);
+    let (_, cx) = cx.add_window_view(|_, _| Shell {
+        width,
+        transcript,
+        _hover: hover.clone(),
+    });
+    cx.run_until_parked();
+
+    let col = cx.debug_bounds("col-0").expect("column is drawn");
+    let text_point = col.origin + point(px(ROW_SIDE + 60.), px(10.));
+    cx.simulate_mouse_move(text_point, None, Modifiers::none());
+    cx.run_until_parked();
+    let reply = cx
+        .debug_bounds("reply-btn")
+        .expect("hovering a quote shows its reply button");
+    let copy = cx
+        .debug_bounds("copy-btn")
+        .expect("hovering a quote shows its Copy button");
+    assert_eq!(
+        (copy.left(), copy.top()),
+        (reply.left(), reply.bottom()),
+        "Copy stands straight under the reply button"
+    );
+
+    // Straight from the words to Copy's bottom edge, which hangs under the quote's one line.
+    let low = point(copy.center().x, copy.bottom() - px(1.));
+    for step in 1..=20 {
+        let at = text_point + (low - text_point) * (step as f32 / 20.);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("copy-btn").is_some(),
+            "Copy stays shown on the way to it, at {at:?}"
+        );
+    }
+    for _ in 0..5 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    assert!(
+        cx.debug_bounds("copy-btn").is_some() && cx.debug_bounds("reply-btn").is_some(),
+        "both buttons stay shown with the pointer on Copy"
+    );
+    assert_eq!(
+        cx.read(|cx| hover.read(cx).button),
+        None,
+        "pointing at Copy underlines nothing, as it takes the whole quote"
+    );
+    cx.simulate_click(low, Modifiers::none());
+    cx.run_until_parked();
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("A drafted post"));
+
+    // Up to the reply button's top edge, which stands over the line.
+    let high = point(reply.center().x, reply.top() + px(1.));
+    cx.simulate_mouse_move(high, None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("copy-btn").is_some());
+    assert_eq!(cx.read(|cx| hover.read(cx).button), Some(0));
+
+    cx.simulate_mouse_move(point(px(4.), px(4.)), None, Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("reply-btn").is_none(),
+        "leaving the quote hides both"
     );
 }

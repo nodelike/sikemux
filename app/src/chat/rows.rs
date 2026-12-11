@@ -1983,7 +1983,12 @@ fn with_reply(
         );
         let accent = looks.accent;
         Rc::new(
-            move |place: usize, quote: String, chosen: bool, _: &mut Window, _: &mut App| {
+            move |place: usize,
+                  quote: String,
+                  chosen: bool,
+                  in_quote: bool,
+                  _: &mut Window,
+                  _: &mut App| {
                 let (bench, agent, reader, message) = (
                     bench.clone(),
                     agent.clone(),
@@ -2002,6 +2007,8 @@ fn with_reply(
                 )
                 .glyph(13.)
                 .width(REPLY_BUTTON)
+                .when(in_quote, |button| button.height(QUOTE_BUTTON))
+                .tip_beside()
                 .pressed(chosen)
                 .when(chosen, |button| button.tint(accent))
                 .on_click(move |_, window, cx| {
@@ -2034,6 +2041,8 @@ fn with_reply(
                 IconButton::new(id, icon, label)
                     .glyph(13.)
                     .width(REPLY_BUTTON)
+                    .height(QUOTE_BUTTON)
+                    .tip_beside()
                     .into_any_element()
             }),
         }),
@@ -2046,6 +2055,9 @@ const REPLY_GUTTER: f32 = 32.;
 /// The room at each side of a row.
 const ROW_SIDE: f32 = 22.;
 const REPLY_BUTTON: f32 = 24.;
+/// How tall a quote's reply and Copy buttons are. One over the other about a part of one line,
+/// they stay clear of the blocks above and below.
+const QUOTE_BUTTON: f32 = 18.;
 
 /// How much of `REPLY_GUTTER` fits beside the column without touching the scrollbar. Any remainder
 /// comes out of the paragraph's right side so the button never overlaps its text.

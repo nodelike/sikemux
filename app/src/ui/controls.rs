@@ -45,6 +45,7 @@ pub struct IconButton {
     thumb: bool,
     radius: Option<Pixels>,
     label: SharedString,
+    tip_beside: bool,
     on_click: Option<OnClick>,
 }
 
@@ -66,8 +67,16 @@ impl IconButton {
             thumb: false,
             radius: None,
             label: label.into(),
+            tip_beside: false,
             on_click: None,
         }
+    }
+
+    /// Its tooltip opens to the pointer's left rather than under it, as for one of a column of
+    /// buttons at a pane's right edge.
+    pub fn tip_beside(mut self) -> Self {
+        self.tip_beside = true;
+        self
     }
 
     /// Drawn in `tint` on a wash of it, as the mic while it listens.
@@ -198,7 +207,7 @@ impl RenderOnce for IconButton {
         let glyph = icon(self.icon, self.glyph).text_color(ink);
         BaseButton::new(self.id.clone())
             .group(GROUP)
-            .tooltip(super::tooltip(self.label.clone()))
+            .tooltip(super::tooltip_placed(self.label.clone(), self.tip_beside))
             .accessibility_label(self.label)
             .size(px(self.size))
             .when_some(self.width, |button, width| button.w(px(width)))
