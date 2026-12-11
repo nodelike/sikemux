@@ -202,7 +202,6 @@ impl Grid {
                 .is_some_and(|&row| self.numeric(row, column))
     }
 
-    /// A comment row's text.
     pub fn comment(&self, row: Row) -> &str {
         self.span(row, 0).map_or("", |span| self.slice(span))
     }

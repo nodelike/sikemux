@@ -245,7 +245,9 @@ impl Editors {
         (self.open.iter()).any(|(key, document)| {
             key.path == path
                 && (document.state.read(cx).focus_handle(cx).is_focused(window)
-                    || document.preview_focus.contains_focused(window, cx))
+                    || document.preview_focus.contains_focused(window, cx)
+                    || matches!(&document.rendered, Some(Rendered::Table { table, .. })
+                        if table.focus_handle(cx).contains_focused(window, cx)))
         })
     }
 
