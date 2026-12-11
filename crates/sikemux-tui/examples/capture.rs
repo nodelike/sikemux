@@ -1,6 +1,7 @@
 //! Writes what the TUI draws as cell grids for `scripts/tui-shots.py` to turn into pictures.
 //!
 //! `cargo run -p sikemux-tui --example capture -- --out DIR` draws the demo scenes.
+//! `--size 217x62` draws the wide demo scenes at that size as well.
 //! `--live @Name --size 200x52` draws the running core's chat with that agent instead; it only
 //! reads, and never tells the core the chat is on screen.
 //! `--cell-px 16x34` draws marks and buddies as the pictures a Kitty-graphics terminal with
@@ -225,7 +226,7 @@ fn marks_scene(mut state: AppState) -> AppState {
     state
 }
 
-fn demo_scenes(out: &Path, cell_px: Option<(u16, u16)>) {
+fn demo_scenes(out: &Path, cell_px: Option<(u16, u16)>, sizes: &[(u16, u16)]) {
     let scene = |right: RightTab, focus: FocusPane| {
         let mut state = with_pictures(demo_state(), cell_px);
         state.right_tab = right;
@@ -240,6 +241,14 @@ fn demo_scenes(out: &Path, cell_px: Option<(u16, u16)>) {
     write_grid(out, "wide_200x52", &mut wide, 200, 52);
     write_grid(out, "wide_160x48", &mut wide, 160, 48);
     write_grid(out, "medium_100x36", &mut wide, 100, 36);
+
+    for &(cols, rows) in sizes {
+        let mut changes = scene(RightTab::Files, FocusPane::RightRail);
+        write_grid(out, &format!("marks_{cols}x{rows}"), &mut marks, cols, rows);
+        write_grid(out, &format!("wide_{cols}x{rows}"), &mut wide, cols, rows);
+        let name = format!("wide_{cols}x{rows}_files");
+        write_grid(out, &name, &mut changes, cols, rows);
+    }
 
     let mut unfolded = scene(RightTab::Agents, FocusPane::Transcript);
     if let Some(chat) = unfolded.active_chat_mut() {
@@ -418,6 +427,6 @@ async fn main() {
     let args = parse_args();
     match &args.live {
         Some(name) => live_scene(&args, name).await,
-        None => demo_scenes(&args.out, args.cell_px),
+        None => demo_scenes(&args.out, args.cell_px, &args.sizes),
     }
 }

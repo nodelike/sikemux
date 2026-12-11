@@ -6,30 +6,30 @@ expression: text
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ◆ @CLI  Sikemux TUI                     Gemini 4 Neon · Working │ AGENTS (3)   FILES (4)
 ─────────────────────────────────────────────────────────────────│─━━━━━━━━━━───────────────────────
-     rust                                                        │  sikemux   All projects 4
-     fn tui_identity(pid: u32) -> LocalIdentity {                │
-         let from_agent = callers::agent_of(pid).is_some();      │ ◆ @Chief          Chief of staff
-         LocalIdentity { peer: if from_agent { Peer::Local       │ ├ ◆ ! Sikemux TUI        @CLI ?1
-         } else { Peer::App }, sikemux_binary: true }            │ └ ◈ Process GitHub…   @Velzard •
-     }                                                           │
-   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   │ PINNED ─────────────────────────
-                                                                 │ ✦ Release notes and DMG size   ★
-   │ Clippy next, then the snapshot pass at four terminal        │ ◆ Mobile Story Deck sync       ★
+     rust                                                        │
+     fn tui_identity(pid: u32) -> LocalIdentity {                │  sikemux   All projects 4
+         let from_agent = callers::agent_of(pid).is_some();      │
+         LocalIdentity { peer: if from_agent { Peer::Local       │ ◆ @Chief          Chief of staff
+         } else { Peer::App }, sikemux_binary: true }            │ │
+     }                                                           │ ├ ◆ ! Sikemux TUI        @CLI ?1
+   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   │ │
+                                                                 │ └ ◈ Process GitHub…   @Velzard •
+   │ Clippy next, then the snapshot pass at four terminal        │
    │ sizes.                                                      │
-                                                                 │ RECENT ─────────────────────────
-   ● 2 tool calls ›                                              │ ✦ Story Deck Round 2 polish  39m
-                                                                 │ ◈ Audit local_peer PID check  1h
-   ◆ Run cargo clippy -p sikemux-tui --all-targets               │ ◆ Compare terminal composers  4h
-                                                                ┃│
+                                                                 │ PINNED ─────────────────────────
+   ● 2 tool calls ›                                              │
+                                                                 │ ✦ Release notes and DMG size   ★
+   ◆ Run cargo clippy -p sikemux-tui --all-targets               │
+                                                                ┃│ ◆ Mobile Story Deck sync       ★
  ╭─────────────────────────────────────────────────────────────╮ │
  │ ? @CLI TUI auth policy                                      │ │
- │   Confirm trusting signed sikemux-tui as Peer::App          │ │
+ │   Confirm trusting signed sikemux-tui as Peer::App          │ │ RECENT ─────────────────────────
  │   outside agent shells? Pick: Approve it behind the         │ │
- │   PID-tree guard, so a shell an agent started still gets…   │ │
+ │   PID-tree guard, so a shell an agent started still gets…   │ │ ✦ Story Deck Round 2 polish  39m
  │   [1] Approve PID-tree guarded Peer::App (recommended)      │ │
- │   [2] Keep local socket read-only                           │ │
+ │   [2] Keep local socket read-only                           │ │ ◈ Audit local_peer PID check  1h
  │   Against: Requires signed identifier on release macOS      │ │
- │            builds.                                          │ │
+ │            builds.                                          │ │ ◆ Compare terminal composers  4h
  │   1-4 pick  s snooze 30m  x hand back                       │ │
  ╰─────────────────────────────────────────────────────────────╯ │
  ╭─────────────────────────────────────────────────────────────╮ │

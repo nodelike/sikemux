@@ -9,6 +9,7 @@ pub mod composer;
 pub mod files;
 pub mod overlays;
 pub mod rail;
+pub(crate) mod rhythm;
 pub mod transcript;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -283,9 +284,21 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, tier: Lay
     frame.render_widget(Paragraph::new(Line::from(full)), area);
 }
 
+/// The rails' widths in the wide layout, left then right, and the room each keeps clear beside
+/// the line that parts it from the chat. They take the Mac app's widths and its room once the
+/// chat keeps its whole reading column between them.
+fn wide_rails(width: u16) -> (u16, u16, u16) {
+    const LEFT: u16 = 32;
+    const RIGHT: u16 = 42;
+    if width >= LEFT + RIGHT + READING_COLS + 4 {
+        (LEFT, RIGHT, 1)
+    } else {
+        (28, 40.min(width / 3), 0)
+    }
+}
+
 fn render_wide_body(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    let left_w: u16 = 28;
-    let right_w: u16 = 40.min(area.width / 3);
+    let (left_w, right_w, clear) = wide_rails(area.width);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -303,11 +316,15 @@ fn render_wide_body(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         cols.get(3),
         cols.get(4),
     ) {
+        let left = Rect {
+            width: left.width.saturating_sub(clear),
+            ..left
+        };
         rail::render_workspace_rail(frame, left, state);
         render_vertical_hairline(frame, d1, state);
         render_center_stage(frame, center, state);
         render_vertical_hairline(frame, d2, state);
-        render_right_rail(frame, right, state);
+        render_right_rail(frame, right, state, clear);
     }
 }
 
@@ -340,7 +357,7 @@ fn render_medium_body(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         if let (Some(&center), Some(&d1), Some(&right)) = (cols.first(), cols.get(1), cols.get(2)) {
             render_center_stage(frame, center, state);
             render_vertical_hairline(frame, d1, state);
-            render_right_rail(frame, right, state);
+            render_right_rail(frame, right, state, 0);
         }
     }
 }
@@ -488,7 +505,9 @@ fn render_chat_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_right_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+/// The right rail: its tabs over a rule the full width of `area`, then the chosen tab's list,
+/// the tabs and the list keeping `clear` cells free on their left.
+fn render_right_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState, clear: u16) {
     state.ui_rects.right_rail = area;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -503,6 +522,12 @@ fn render_right_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     else {
         return;
     };
+    let inset = |row: Rect| Rect {
+        x: row.x.saturating_add(clear),
+        width: row.width.saturating_sub(clear),
+        ..row
+    };
+    let (tab_bar, content) = (inset(tab_bar), inset(content));
 
     let agent_count = state.scoped_agent_count();
     let file_count = state
@@ -560,9 +585,10 @@ fn render_right_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     // Subtle Aura Noir active-tab underline integrated into the hairline rule
     let rule_w = tab_rule.width as usize;
+    let tabs_at = 1 + clear as usize;
     let (u_start, u_len) = match state.right_tab {
-        RightTab::Agents => (1usize, agents_w),
-        RightTab::Files => (1 + agents_w + sep_w, files_w),
+        RightTab::Agents => (tabs_at, agents_w),
+        RightTab::Files => (tabs_at + agents_w + sep_w, files_w),
     };
     let pre = u_start.min(rule_w);
     let mid = u_len.min(rule_w.saturating_sub(pre));

@@ -14,6 +14,7 @@ use crate::graphics::{BrandMark, Slot};
 use crate::store::{AppState, FocusPane, RightAgentRow};
 use crate::text::{display_width, truncate_ellipsis};
 use crate::theme::TuiTheme;
+use crate::ui::rhythm::{LineKind, RailLine, Rhythm};
 use crate::ui::{agent_mark, brand_mark};
 
 pub fn render_agents_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -26,21 +27,41 @@ pub fn render_agents_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         return;
     }
 
+    let lines = agent_lines(state, area.width as usize);
+    let height = area.height as usize;
+    let rhythm = Rhythm::roomiest(|rhythm| {
+        rhythm.lead() as usize + SCOPE_LINES + rhythm.height(&lines) <= height
+    });
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(rhythm.lead()),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(2),
         ])
         .split(area);
-    let (Some(&scope_area), Some(&list_area)) = (chunks.first(), chunks.get(2)) else {
+    let (Some(&scope_area), Some(&list_area)) = (chunks.get(1), chunks.get(3)) else {
         return;
     };
 
     render_scope_pills(frame, scope_area, state);
-    render_agents_list(frame, list_area, state);
+    state.ui_rects.agents_list_area = list_area;
+    if lines.is_empty() {
+        let empty = Line::from(vec![
+            Span::raw(" "),
+            Span::styled("No agents in this scope (press n)", state.theme.muted()),
+        ]);
+        frame.render_widget(Paragraph::new(empty), list_area);
+        return;
+    }
+    let laid = rhythm.lay(lines, 0, list_area.height as usize, state.agent_selected);
+    state.ui_rects.agents_row_indices = laid.rows;
+    frame.render_widget(Paragraph::new(laid.lines), list_area);
 }
+
+/// The scope pills and the blank line under them.
+const SCOPE_LINES: usize = 2;
 
 fn render_scope_pills(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let t = &state.theme;
@@ -100,32 +121,17 @@ fn render_scope_pills(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    state.ui_rects.agents_list_area = area;
+/// The list's lines in order: the agents with the ones they lead nested under them, then the
+/// pinned chats and the recent ones under their labels.
+fn agent_lines(state: &AppState, width: usize) -> Vec<RailLine> {
     let focused = state.focus == FocusPane::RightRail;
-    let width = area.width as usize;
     let rows = state.right_agent_rows();
-    let max_lines = area.height as usize;
-
     let t = &state.theme;
-    if rows.is_empty() {
-        let lines = vec![
-            Line::default(),
-            Line::from(vec![
-                Span::raw(" "),
-                Span::styled("No agents in this scope (press n)", t.muted()),
-            ]),
-        ];
-        frame.render_widget(Paragraph::new(lines), area);
-        return;
-    }
 
     let active_id = state.place().active_agent.as_deref();
     let show_project = state.all_projects;
 
-    let mut visual_lines: Vec<Line<'static>> = Vec::with_capacity(rows.len() + 6);
-    let mut visual_row_map: Vec<Option<usize>> = Vec::with_capacity(rows.len() + 6);
-    let mut selected_visual_line: usize = 0;
+    let mut lines: Vec<RailLine> = Vec::with_capacity(rows.len() + 2);
 
     let mut printed_pinned_header = false;
     let mut printed_recent_header = false;
@@ -139,9 +145,6 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 depth,
                 ask_count,
             } => {
-                if idx == state.agent_selected {
-                    selected_visual_line = visual_lines.len();
-                }
                 let is_active = active_id == Some(agent.agent_id.as_str());
                 let row_style = if is_selected || is_active {
                     t.chosen_row()
@@ -238,6 +241,17 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     row_style.fg(t.text_tertiary)
                 };
 
+                let leads = matches!(
+                    rows.get(idx + 1),
+                    Some(RightAgentRow::Agent { depth: below, .. }) if below > depth
+                );
+                let kind = match (*depth, leads) {
+                    (0, true) => LineKind::Parent,
+                    (0, false) => LineKind::Row,
+                    _ => LineKind::Nested,
+                };
+                let stem = Line::from(Span::styled(guides.replace(['├', '└'], "│"), t.guide()));
+
                 let mut spans = vec![Span::styled(guides, row_style.patch(t.guide())), mark];
                 if let Some((sg, sc)) = status_opt {
                     spans.push(Span::styled(format!("{sg} "), row_style.fg(sc)));
@@ -247,21 +261,13 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 spans.push(Span::styled(meta, row_style.fg(t.text_tertiary)));
                 spans.push(Span::styled(format!("{badge} "), badge_style));
 
-                visual_lines.push(Line::from(spans));
-                visual_row_map.push(Some(idx));
+                lines.push(RailLine::new(Line::from(spans), kind, Some(idx)).hanging_from(stem));
             }
             RightAgentRow::Pinned { recent } => {
                 if !printed_pinned_header {
                     printed_pinned_header = true;
-                    if !visual_lines.is_empty() {
-                        visual_lines.push(Line::default());
-                        visual_row_map.push(None);
-                    }
-                    visual_lines.push(subsection_header("PINNED", width, t));
-                    visual_row_map.push(None);
-                }
-                if idx == state.agent_selected {
-                    selected_visual_line = visual_lines.len();
+                    let label = subsection_header("PINNED", width, t);
+                    lines.push(RailLine::new(label, LineKind::Label, None));
                 }
                 let row_style = if is_selected {
                     t.chosen_row()
@@ -292,21 +298,13 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ));
                 spans.push(Span::styled(" ".repeat(gap), row_style));
                 spans.push(Span::styled(right, row_style.fg(t.text_tertiary)));
-                visual_lines.push(Line::from(spans));
-                visual_row_map.push(Some(idx));
+                lines.push(RailLine::new(Line::from(spans), LineKind::Row, Some(idx)));
             }
             RightAgentRow::Recent { recent } => {
                 if !printed_recent_header {
                     printed_recent_header = true;
-                    if !visual_lines.is_empty() {
-                        visual_lines.push(Line::default());
-                        visual_row_map.push(None);
-                    }
-                    visual_lines.push(subsection_header("RECENT", width, t));
-                    visual_row_map.push(None);
-                }
-                if idx == state.agent_selected {
-                    selected_visual_line = visual_lines.len();
+                    let label = subsection_header("RECENT", width, t);
+                    lines.push(RailLine::new(label, LineKind::Label, None));
                 }
                 let row_style = if is_selected {
                     t.chosen_row()
@@ -337,29 +335,12 @@ fn render_agents_list(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ));
                 spans.push(Span::styled(" ".repeat(gap), row_style));
                 spans.push(Span::styled(age, row_style.fg(t.text_tertiary)));
-                visual_lines.push(Line::from(spans));
-                visual_row_map.push(Some(idx));
+                lines.push(RailLine::new(Line::from(spans), LineKind::Row, Some(idx)));
             }
         }
     }
 
-    let scroll = if selected_visual_line >= max_lines {
-        selected_visual_line.saturating_sub(max_lines.saturating_sub(1))
-    } else {
-        0
-    };
-    let visible: Vec<Line<'static>> = visual_lines
-        .into_iter()
-        .skip(scroll)
-        .take(max_lines)
-        .collect();
-    state.ui_rects.agents_row_indices = visual_row_map
-        .into_iter()
-        .skip(scroll)
-        .take(max_lines)
-        .collect();
-
-    frame.render_widget(Paragraph::new(visible), area);
+    lines
 }
 
 /// The cells before an agent's mark: each level's guide sits in the column its parent's mark

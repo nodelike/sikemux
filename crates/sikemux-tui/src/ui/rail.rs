@@ -13,6 +13,7 @@ use sikemux_view::workspace::ProjectStanding;
 use crate::store::{AppState, FocusPane, LeftRow, ProjectChildKind};
 use crate::text::{display_width, truncate_ellipsis};
 use crate::theme::TuiTheme;
+use crate::ui::rhythm::{LineKind, RailLine, Rhythm};
 
 pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     state.ui_rects.left_rail = area;
@@ -24,13 +25,7 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     let focused = state.focus == FocusPane::LeftRail;
     let width = area.width as usize;
     let rows = state.left_rows();
-    let max_lines = area.height as usize;
-
-    // Build visual lines alongside a parallel selectable-row index map so clicks & scrolling
-    // stay 1:1 even when spacers or quiet status lines are inserted.
-    let mut visual_lines: Vec<Line<'static>> = Vec::with_capacity(rows.len() + 4);
-    let mut visual_row_map: Vec<Option<usize>> = Vec::with_capacity(rows.len() + 4);
-    let mut selected_visual_line: usize = 0;
+    let mut lines: Vec<RailLine> = Vec::with_capacity(rows.len() + 2);
 
     let t = &state.theme;
     let active_proj = state.place().active_project.as_deref();
@@ -40,9 +35,6 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
 
     for (idx, row) in rows.iter().enumerate() {
         let is_selected = focused && idx == state.left_selected;
-        if idx == state.left_selected {
-            selected_visual_line = visual_lines.len();
-        }
         let row_bg = if is_selected {
             t.chosen_row()
         } else {
@@ -52,15 +44,8 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         match row {
             LeftRow::HostsHeader => {
                 let chevron = if state.hosts_collapsed { "▸" } else { "▾" };
-                visual_lines.push(collapsible_header(
-                    chevron,
-                    "HOSTS",
-                    width,
-                    is_selected,
-                    focused,
-                    t,
-                ));
-                visual_row_map.push(Some(idx));
+                let header = collapsible_header(chevron, "HOSTS", width, is_selected, focused, t);
+                lines.push(RailLine::new(header, LineKind::Label, Some(idx)));
             }
             LeftRow::ThisHost => {
                 let count_label = if total_agents == 1 {
@@ -72,7 +57,7 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                 let name_budget = width.saturating_sub(4 + right_w).max(4);
                 let label = truncate_ellipsis("This host", name_budget);
                 let gap = width.saturating_sub(3 + display_width(&label) + right_w);
-                visual_lines.push(Line::from(vec![
+                let host = Line::from(vec![
                     Span::styled(" ", row_bg),
                     Span::styled("● ", row_bg.fg(t.live)),
                     Span::styled(
@@ -81,18 +66,18 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     ),
                     Span::styled(" ".repeat(gap), row_bg),
                     Span::styled(count_label, row_bg.fg(t.text_tertiary)),
-                ]));
-                visual_row_map.push(Some(idx));
+                ]);
+                lines.push(RailLine::new(host, LineKind::Row, Some(idx)));
 
                 if hosts.is_empty() && hosts_error.is_some() {
-                    visual_lines.push(Line::from(vec![
+                    let note = Line::from(vec![
                         Span::raw("   "),
                         Span::styled(
                             truncate_ellipsis("Linked hosts read-only", width.saturating_sub(4)),
                             t.muted(),
                         ),
-                    ]));
-                    visual_row_map.push(None);
+                    ]);
+                    lines.push(RailLine::new(note, LineKind::Nested, None));
                 }
             }
             LeftRow::LinkedHost { index } => {
@@ -108,45 +93,32 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     let name_budget = width.saturating_sub(4 + right_w).max(4);
                     let name = truncate_ellipsis(&host.name, name_budget);
                     let gap = width.saturating_sub(3 + display_width(&name) + right_w);
-                    visual_lines.push(Line::from(vec![
+                    let linked = Line::from(vec![
                         Span::styled(" ", row_bg),
                         Span::styled(format!("{dot} "), row_bg.fg(dot_fg)),
                         Span::styled(name, row_bg.fg(t.text_secondary)),
                         Span::styled(" ".repeat(gap), row_bg),
                         Span::styled(right, row_bg.fg(t.text_tertiary)),
-                    ]));
-                    visual_row_map.push(Some(idx));
+                    ]);
+                    lines.push(RailLine::new(linked, LineKind::Row, Some(idx)));
                 }
             }
             LeftRow::ProjectsHeader => {
-                if !visual_lines.is_empty() {
-                    visual_lines.push(Line::default());
-                    visual_row_map.push(None);
-                    if idx == state.left_selected {
-                        selected_visual_line = visual_lines.len();
-                    }
-                }
                 let chevron = if state.projects_collapsed {
                     "▸"
                 } else {
                     "▾"
                 };
-                visual_lines.push(collapsible_header(
-                    chevron,
-                    "PROJECTS",
-                    width,
-                    is_selected,
-                    focused,
-                    t,
-                ));
-                visual_row_map.push(Some(idx));
+                let header =
+                    collapsible_header(chevron, "PROJECTS", width, is_selected, focused, t);
+                lines.push(RailLine::new(header, LineKind::Label, Some(idx)));
 
                 if !state.projects_collapsed && state.visible_projects().is_empty() {
-                    visual_lines.push(Line::from(vec![
-                        Span::raw("  "),
+                    let note = Line::from(vec![
+                        Span::raw("   "),
                         Span::styled("No projects yet", t.muted()),
-                    ]));
-                    visual_row_map.push(None);
+                    ]);
+                    lines.push(RailLine::new(note, LineKind::Nested, None));
                 }
             }
             LeftRow::Project { project_id } => {
@@ -194,13 +166,19 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                         row_bg.fg(t.text_tertiary)
                     };
 
-                    visual_lines.push(Line::from(vec![
+                    let opened = matches!(rows.get(idx + 1), Some(LeftRow::ProjectChild { .. }));
+                    let kind = if opened {
+                        LineKind::Parent
+                    } else {
+                        LineKind::Row
+                    };
+                    let line = Line::from(vec![
                         Span::styled(format!(" {dot} "), row_bg.fg(dot_fg)),
                         Span::styled(name, name_style),
                         Span::styled(" ".repeat(gap), row_bg),
                         Span::styled(right_meta, meta_style),
-                    ]));
-                    visual_row_map.push(Some(idx));
+                    ]);
+                    lines.push(RailLine::new(line, kind, Some(idx)));
                 }
             }
             LeftRow::ProjectChild { project_id, kind } => {
@@ -283,35 +261,31 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     t.text_tertiary
                 };
 
-                visual_lines.push(Line::from(vec![
+                let line = Line::from(vec![
                     Span::styled(format!(" {branch_glyph} "), row_bg.patch(t.guide())),
                     Span::styled(format!("{icon} "), row_bg.fg(icon_fg)),
                     Span::styled(shown, text_style),
                     Span::styled(" ".repeat(gap), row_bg),
                     Span::styled(badge, row_bg.fg(badge_fg)),
-                ]));
-                visual_row_map.push(Some(idx));
+                ]);
+                let stem = Line::from(Span::styled(" │", t.guide()));
+                lines.push(RailLine::new(line, LineKind::Nested, Some(idx)).hanging_from(stem));
             }
         }
     }
 
-    let scroll = if selected_visual_line >= max_lines {
-        selected_visual_line.saturating_sub(max_lines.saturating_sub(1))
-    } else {
-        0
-    };
-    let visible: Vec<Line<'static>> = visual_lines
-        .into_iter()
-        .skip(scroll)
-        .take(max_lines)
-        .collect();
-    state.ui_rects.left_row_indices = visual_row_map
-        .into_iter()
-        .skip(scroll)
-        .take(max_lines)
-        .collect();
+    let height = area.height as usize;
+    let rhythm =
+        Rhythm::roomiest(|rhythm| rhythm.lead() as usize + rhythm.height(&lines) <= height);
+    let lead = rhythm.lead() as usize;
+    let laid = rhythm.lay(lines, 0, height - lead.min(height), state.left_selected);
 
-    frame.render_widget(Paragraph::new(visible), area);
+    let mut shown = vec![Line::default(); lead];
+    shown.extend(laid.lines);
+    state.ui_rects.left_row_indices = vec![None; lead];
+    state.ui_rects.left_row_indices.extend(laid.rows);
+
+    frame.render_widget(Paragraph::new(shown), area);
 }
 
 fn collapsible_header(

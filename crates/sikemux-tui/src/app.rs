@@ -535,18 +535,9 @@ pub fn handle_mouse(
             } else if rect_contains(state.ui_rects.files_list_area, pos) {
                 state.focus = FocusPane::RightRail;
                 let rel_y = pos.y.saturating_sub(state.ui_rects.files_list_area.y) as usize;
-                if rel_y > 0 {
-                    let idx = state.ui_rects.files_row_offset.saturating_add(rel_y - 1);
-                    let len = state
-                        .place()
-                        .git_status
-                        .as_ref()
-                        .map(|s| s.files.len())
-                        .unwrap_or(0);
-                    if idx < len {
-                        state.file_selected = idx;
-                        request_selected_diff(state, actions);
-                    }
+                if let Some(Some(row_idx)) = state.ui_rects.files_row_indices.get(rel_y).copied() {
+                    state.file_selected = row_idx;
+                    request_selected_diff(state, actions);
                 }
             } else if rect_contains(state.ui_rects.composer_area, pos) {
                 state.focus = FocusPane::Composer;

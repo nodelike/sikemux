@@ -4,32 +4,32 @@ expression: text
 ---
  ◆ sikemux  ·  sikemux (main*)   ! 1 waiting                                                                                  CPU 24%  ● local v0.6.7-nightly.3
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ▾ HOSTS ───────────────────│ ◆ @CLI  Sikemux TUI                                              Gemini 4 Neon · Working │ AGENTS (3)   FILES (4)
- ● This host       4 agents │──────────────────────────────────────────────────────────────────────────────────────────│─━━━━━━━━━━─────────────────────────────
- ● Mac Studio            on │   • Single Unicode width oracle (unicode-segmentation + unicode-width) verified on       │  sikemux   All projects 4
- ● gpu-runner-01         on │     日本語 and https://docs.sikemux.com/cli-tui                                          │
- ○ MacBook Air         away │                                                                                          │ ◆ @Chief                Chief of staff
-                            │   Rule           Where         Check                                                     │ ├ ◆ ! Sikemux TUI              @CLI ?1
- ▾ PROJECTS ────────────────│   ────────────────────────────────────────────────────────────────────────────────────   │ └ ◈ Process GitHub PR Event @Velzard •
- ● sikemux               !1 │   Sync frames    terminal.rs   Every draw sits inside one synchronized update, so a      │
- ├ ◎ Agents               3 │                                slow terminal never shows half a frame                    │ PINNED ───────────────────────────────
- ├ ± Changes           4 ↑2 │   ────────────────────────────────────────────────────────────────────────────────────   │ ✦ Release notes and DMG size         ★
- └ ! Asks                 1 │   Width oracle   text.rs       One function measures every cell, CJK and emoji           │ ◆ Mobile Story Deck sync             ★
- ● sikemux-front          1 │                                included                                                  │
- ◦ benchnode                │   ────────────────────────────────────────────────────────────────────────────────────   │ RECENT ───────────────────────────────
-                            │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │ ✦ Story Deck Round 2 polish        39m
+                            │ ◆ @CLI  Sikemux TUI                                              Gemini 4 Neon · Working │ AGENTS (3)   FILES (4)
+ ▾ HOSTS ───────────────────│──────────────────────────────────────────────────────────────────────────────────────────│─━━━━━━━━━━─────────────────────────────
+                            │   • Single Unicode width oracle (unicode-segmentation + unicode-width) verified on       │
+ ● This host       4 agents │     日本語 and https://docs.sikemux.com/cli-tui                                          │  sikemux   All projects 4
+                            │                                                                                          │
+ ● Mac Studio            on │   Rule           Where         Check                                                     │ ◆ @Chief                Chief of staff
+                            │   ────────────────────────────────────────────────────────────────────────────────────   │ │
+ ● gpu-runner-01         on │   Sync frames    terminal.rs   Every draw sits inside one synchronized update, so a      │ ├ ◆ ! Sikemux TUI              @CLI ?1
+                            │                                slow terminal never shows half a frame                    │ │
+ ○ MacBook Air         away │   ────────────────────────────────────────────────────────────────────────────────────   │ └ ◈ Process GitHub PR Event @Velzard •
+                            │   Width oracle   text.rs       One function measures every cell, CJK and emoji           │
+                            │                                included                                                  │
+ ▾ PROJECTS ────────────────│   ────────────────────────────────────────────────────────────────────────────────────   │ PINNED ───────────────────────────────
+                            │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │
+ ● sikemux               !1 │                                                                                          │ ✦ Release notes and DMG size         ★
+ │                          │   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   │
+ ├ ◎ Agents               3 │     rust                                                                                 │ ◆ Mobile Story Deck sync             ★
+ │                          │     fn tui_identity(pid: u32) -> LocalIdentity {                                         │
+ ├ ± Changes           4 ↑2 │         let from_agent = callers::agent_of(pid).is_some();                               │
+ │                          │         LocalIdentity { peer: if from_agent { Peer::Local } else { Peer::App },          │ RECENT ───────────────────────────────
+ └ ! Asks                 1 │         sikemux_binary: true }                                                           │
+                            │     }                                                                                    │ ✦ Story Deck Round 2 polish        39m
+ ● sikemux-front          1 │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   │
                             │                                                                                          │ ◈ Audit local_peer PID check        1h
-                            │   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   │ ◆ Compare terminal composers        4h
-                            │     rust                                                                                 │
-                            │     fn tui_identity(pid: u32) -> LocalIdentity {                                         │
-                            │         let from_agent = callers::agent_of(pid).is_some();                               │
-                            │         LocalIdentity { peer: if from_agent { Peer::Local } else { Peer::App },          │
-                            │         sikemux_binary: true }                                                           │
-                            │     }                                                                                    │
-                            │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   │
-                            │                                                                                          │
-                            │   │ Clippy next, then the snapshot pass at four terminal sizes.                          │
-                            │                                                                                          │
+ ◦ benchnode                │   │ Clippy next, then the snapshot pass at four terminal sizes.                          │
+                            │                                                                                          │ ◆ Compare terminal composers        4h
                             │   ● 2 tool calls ›                                                                       │
                             │                                                                                          │
                             │   ◆ Run cargo clippy -p sikemux-tui --all-targets                                        │

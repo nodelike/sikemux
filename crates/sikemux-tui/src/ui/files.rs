@@ -11,9 +11,11 @@ use sikemux_git::status::GitChange;
 
 use crate::store::{AppState, FocusPane};
 use crate::text::{display_width, truncate_ellipsis, truncate_start};
+use crate::ui::rhythm::{LineKind, RailLine, Rhythm};
 
 pub fn render_files(frame: &mut Frame<'_>, area: Rect, state: &mut AppState, show_title: bool) {
     state.ui_rects.files_list_area = Rect::default();
+    state.ui_rects.files_row_indices.clear();
     if area.width < 12 || area.height < 4 {
         return;
     }
@@ -34,13 +36,19 @@ pub fn render_files(frame: &mut Frame<'_>, area: Rect, state: &mut AppState, sho
         return;
     }
 
-    let list_h = ((area.height as usize) * 38 / 100)
-        .clamp(4, 12)
-        .min(area.height.saturating_sub(3) as usize) as u16;
+    let lines = file_lines(state, width, focused, show_title);
+    let most = ((area.height as usize) * 38 / 100)
+        .clamp(4, 16)
+        .min(area.height.saturating_sub(3) as usize);
+    let needs =
+        |rhythm: Rhythm| rhythm.lead() as usize + rhythm.height(&lines) + rhythm.above_label();
+    let rhythm = Rhythm::roomiest(|rhythm| needs(rhythm) <= most);
+    let lead = rhythm.lead() as usize;
+    let list_h = needs(rhythm).min(most);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(list_h),
+            Constraint::Length(list_h as u16),
             Constraint::Length(1),
             Constraint::Min(3),
         ])
@@ -52,95 +60,15 @@ pub fn render_files(frame: &mut Frame<'_>, area: Rect, state: &mut AppState, sho
         return;
     };
 
-    // Changed files list
-    let list_max_rows = list_area.height.saturating_sub(1) as usize;
-    let list_offset = state
-        .file_selected
-        .saturating_sub(list_max_rows.saturating_sub(1));
+    let laid = rhythm.lay(lines, 1, list_h - lead.min(list_h), state.file_selected);
+    let mut shown = vec![Line::default(); lead];
+    shown.extend(laid.lines);
     state.ui_rects.files_list_area = list_area;
-    state.ui_rects.files_row_offset = list_offset;
-
-    let Some(status) = &state.place().git_status else {
-        return;
-    };
+    state.ui_rects.files_row_indices = vec![None; lead];
+    state.ui_rects.files_row_indices.extend(laid.rows);
+    frame.render_widget(Paragraph::new(shown), list_area);
 
     let t = &state.theme;
-    let mut lines = Vec::new();
-    let count = status.files.len();
-    let ahead_str = if status.ahead > 0 {
-        format!(" ↑{}", status.ahead)
-    } else {
-        String::new()
-    };
-    let branch_label = if show_title {
-        format!(
-            "FILES ({}{ahead_str} · {count})",
-            truncate_ellipsis(&status.branch, 14)
-        )
-    } else {
-        format!(
-            "{}{ahead_str} · {count} changed",
-            truncate_ellipsis(&status.branch, 16)
-        )
-    };
-    lines.push(header_line(&branch_label, width, focused, t));
-
-    if status.files.is_empty() {
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled("Working tree clean", Style::default().fg(t.live)),
-        ]));
-    } else {
-        let owners = state.place().change_owners.as_ref();
-
-        for (idx, file) in status
-            .files
-            .iter()
-            .enumerate()
-            .skip(list_offset)
-            .take(list_max_rows)
-        {
-            let is_sel = idx == state.file_selected;
-            let row_style = if is_sel {
-                t.chosen_row()
-            } else {
-                Style::default()
-            };
-            let (badge, badge_color) = file_change_badge(file.index, file.worktree, t);
-            let owner_tag = owners
-                .and_then(|o| {
-                    let fo = o.files.iter().find(|f| f.path == file.path)?;
-                    let first_author = fo.lines.first().map(|r| r.author)?;
-                    o.authors.get(first_author).map(|a| format!(" @{}", a.name))
-                })
-                .unwrap_or_default();
-
-            let owner_w = display_width(&owner_tag);
-            let path_budget = width.saturating_sub(5 + owner_w).max(6);
-            let shown_path = truncate_start(&file.path, path_budget);
-            let pad = width.saturating_sub(4 + display_width(&shown_path) + owner_w);
-
-            lines.push(Line::from(vec![
-                Span::styled(" ", row_style),
-                Span::styled(
-                    format!("{badge} "),
-                    row_style.fg(badge_color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    shown_path,
-                    row_style.fg(if is_sel {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    }),
-                ),
-                Span::styled(" ".repeat(pad), row_style),
-                Span::styled(owner_tag, row_style.fg(t.accent)),
-            ]));
-        }
-    }
-    frame.render_widget(Paragraph::new(lines), list_area);
-
     // Hairline separator with selected file name
     let diff_title = state.place().selected_file.as_deref().unwrap_or("Diff");
     frame.render_widget(
@@ -192,6 +120,85 @@ pub fn render_files(frame: &mut Frame<'_>, area: Rect, state: &mut AppState, sho
         }
     }
     frame.render_widget(Paragraph::new(dlines), diff_area);
+}
+
+/// The changed files under the label that says which branch they are on.
+fn file_lines(state: &AppState, width: usize, focused: bool, show_title: bool) -> Vec<RailLine> {
+    let Some(status) = &state.place().git_status else {
+        return Vec::new();
+    };
+    let t = &state.theme;
+    let count = status.files.len();
+    let ahead_str = if status.ahead > 0 {
+        format!(" ↑{}", status.ahead)
+    } else {
+        String::new()
+    };
+    let branch_label = if show_title {
+        format!(
+            "FILES ({}{ahead_str} · {count})",
+            truncate_ellipsis(&status.branch, 14)
+        )
+    } else {
+        format!(
+            "{}{ahead_str} · {count} changed",
+            truncate_ellipsis(&status.branch, 16)
+        )
+    };
+    let label = header_line(&branch_label, width, focused, t);
+    let mut lines = vec![RailLine::new(label, LineKind::Label, None)];
+
+    if status.files.is_empty() {
+        let clean = Line::from(vec![
+            Span::raw(" "),
+            Span::styled("Working tree clean", Style::default().fg(t.live)),
+        ]);
+        lines.push(RailLine::new(clean, LineKind::Nested, None));
+        return lines;
+    }
+
+    let owners = state.place().change_owners.as_ref();
+    for (idx, file) in status.files.iter().enumerate() {
+        let is_sel = idx == state.file_selected;
+        let row_style = if is_sel {
+            t.chosen_row()
+        } else {
+            Style::default()
+        };
+        let (badge, badge_color) = file_change_badge(file.index, file.worktree, t);
+        let owner_tag = owners
+            .and_then(|o| {
+                let fo = o.files.iter().find(|f| f.path == file.path)?;
+                let first_author = fo.lines.first().map(|r| r.author)?;
+                o.authors.get(first_author).map(|a| format!(" @{}", a.name))
+            })
+            .unwrap_or_default();
+
+        let owner_w = display_width(&owner_tag);
+        let path_budget = width.saturating_sub(5 + owner_w).max(6);
+        let shown_path = truncate_start(&file.path, path_budget);
+        let pad = width.saturating_sub(4 + display_width(&shown_path) + owner_w);
+
+        let line = Line::from(vec![
+            Span::styled(" ", row_style),
+            Span::styled(
+                format!("{badge} "),
+                row_style.fg(badge_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                shown_path,
+                row_style.fg(if is_sel {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                }),
+            ),
+            Span::styled(" ".repeat(pad), row_style),
+            Span::styled(owner_tag, row_style.fg(t.accent)),
+        ]);
+        lines.push(RailLine::new(line, LineKind::Row, Some(idx)));
+    }
+    lines
 }
 
 fn file_change_badge(

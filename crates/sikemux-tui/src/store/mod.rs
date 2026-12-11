@@ -130,7 +130,7 @@ pub struct UiRects {
     pub agents_list_area: Rect,
     pub agents_row_indices: Vec<Option<usize>>,
     pub files_list_area: Rect,
-    pub files_row_offset: usize,
+    pub files_row_indices: Vec<Option<usize>>,
     pub center_transcript: Rect,
     pub composer_area: Rect,
 }
