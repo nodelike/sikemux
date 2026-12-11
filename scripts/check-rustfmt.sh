@@ -10,18 +10,26 @@ rustfmt="$(rustup which rustfmt 2>/dev/null || command -v rustfmt || true)"
 [ -n "$rustfmt" ] || [ "${1:-}" != --stdin ] || exec cat
 [ -n "$rustfmt" ] || { echo "! rustfmt is not installed; Rust formatting is left to CI" >&2; exit 0; }
 
-edition_of() {
+crate_dir_of() {
   local dir
   dir="$(dirname "$1")"
   while :; do
     if [ -f "$dir/Cargo.toml" ] && grep -q '^\[package\]' "$dir/Cargo.toml"; then
-      sed -n 's/^edition *= *"\([0-9]*\)".*/\1/p' "$dir/Cargo.toml" | head -1 | grep . || echo 2015
-      return
+      printf '%s\n' "$dir"
+      return 0
     fi
-    [ "$dir" = . ] || [ "$dir" = / ] && break
+    [ "$dir" = . ] || [ "$dir" = / ] && return 1
     dir="$(dirname "$dir")"
   done
-  echo 2021
+}
+
+edition_of() {
+  local dir
+  if dir="$(crate_dir_of "$1")"; then
+    sed -n 's/^edition *= *"\([0-9]*\)".*/\1/p' "$dir/Cargo.toml" | head -1 | grep . || echo 2015
+  else
+    echo 2021
+  fi
 }
 
 # Formats or checks the files in the current folder; prints each file rustfmt would change.
@@ -63,6 +71,7 @@ if [ "${1:-}" = --files ]; then
   exit 0
 fi
 
+cd "$(git rev-parse --show-toplevel)"
 tip="$(git rev-list -1 "$@")" || exit 0
 [ -n "$tip" ] || exit 0
 files=()
@@ -73,11 +82,21 @@ done < <(git log --format= --name-only --diff-filter=AMR "$@" -- '*.rs' | sort -
 
 dir="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$dir"' EXIT
-# rustfmt follows a file's `mod` lines into its folder, so each file comes with the folder that holds it.
+if [ -n "$(git ls-tree -r --name-only "$tip" | grep -E '(^|/)Cargo\.toml$' || true)" ]; then
+  git archive "$tip" -- ':(glob)**/Cargo.toml' | tar -x -C "$dir"
+fi
+# rustfmt follows `mod` and `#[path]` declarations across a crate, so archive each file's crate.
 folders=()
-while IFS= read -r folder; do folders+=("$folder"); done < <(for file in "${files[@]}"; do
-  folder="$(dirname "$file")"
-  if [ "$folder" = . ]; then echo "$file"; else echo "$folder"; fi
-done | sort -u)
-git archive "$tip" -- "${folders[@]}" ':(glob)**/Cargo.toml' | tar -x -C "$dir"
+while IFS= read -r folder; do folders+=("$folder"); done < <(
+  cd "$dir"
+  for file in "${files[@]}"; do
+    if crate_dir="$(crate_dir_of "$file")"; then
+      printf '%s\n' "$crate_dir"
+    else
+      folder="$(dirname "$file")"
+      if [ "$folder" = . ]; then printf '%s\n' "$file"; else printf '%s\n' "$folder"; fi
+    fi
+  done | sort -u
+)
+git archive "$tip" -- "${folders[@]}" | tar -x -C "$dir"
 report="$(cd "$dir" && format 0 "${files[@]}")" || refuse "$dir" <<<"$report"
