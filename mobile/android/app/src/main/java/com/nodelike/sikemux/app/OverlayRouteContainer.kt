@@ -36,6 +36,7 @@ import com.nodelike.sikemux.auth.HostSignInScreen
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.home.PairingScreen
+import com.nodelike.sikemux.home.TerminalScreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -164,6 +165,7 @@ internal fun OverlayRoute(
     val hostCore =
         when (currentRoute) {
             is Route.Chat -> currentRoute.core
+            is Route.Terminal -> currentRoute.core
             is Route.Call -> currentRoute.core
             is Route.Artifact -> currentRoute.core
             is Route.Pairing -> currentRoute.core
@@ -173,6 +175,14 @@ internal fun OverlayRoute(
         key(routeKey(currentRoute)) {
             when (currentRoute) {
                 is Route.Chat -> ChatHostScreen(currentRoute, container, goBack)
+                is Route.Terminal ->
+                    TerminalScreen(
+                        core = currentRoute.core,
+                        session = currentRoute.session,
+                        title = currentRoute.title,
+                        hub = container.hub,
+                        onBack = goBack,
+                    )
                 is Route.NewChat -> NewChatHostScreen(currentRoute, container, goBack)
                 is Route.Call ->
                     CallScreen(
@@ -227,6 +237,7 @@ internal fun OverlayRoute(
 internal fun routeKey(route: Route): Any =
     when (route) {
         is Route.Chat -> "chat:${route.core}:${route.agentId}"
+        is Route.Terminal -> "terminal:${route.core}:${route.session}"
         is Route.Call -> "call:${route.core}:${route.callId}"
         is Route.Artifact -> "artifact:${route.core}:${route.pageId}"
         is Route.Pairing -> "pairing:${route.core}"

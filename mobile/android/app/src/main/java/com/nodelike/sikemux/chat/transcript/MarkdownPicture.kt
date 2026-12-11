@@ -1,19 +1,24 @@
 package com.nodelike.sikemux.chat.transcript
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -31,6 +36,7 @@ import com.nodelike.sikemux.core.WhyChip
 import com.nodelike.sikemux.design.ShimmerBlock
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxTheme
+import kotlin.math.max
 
 /** The host a reply came from, which fetches the pictures its markdown shows. */
 @Immutable
@@ -44,16 +50,36 @@ private const val PICTURE_EDGE_PX = 1_280
 
 /** Pictures are drawn as the Mac's retina screenshots are, two pixels to a point. */
 private const val PIXELS_PER_DP = 2f
-private val PICTURE_MAX_HEIGHT = 420.dp
-private val PICTURE_LOADING_HEIGHT = 180.dp
+
+@Immutable
+private data class StripPicture(
+    val img: MdElement.Img,
+    val picture: HostPicture,
+    val link: String?,
+) {
+    val label: String
+        get() =
+            img.alt.ifBlank {
+                when (picture) {
+                    is HostPicture.OnHost -> picture.path.substringAfterLast('/')
+                    is HostPicture.OnWeb -> picture.url.substringAfterLast('/').substringBefore('?')
+                }
+            }
+
+    fun cacheKey(core: String): String =
+        when (picture) {
+            is HostPicture.OnHost -> "$core|host:${picture.path}"
+            is HostPicture.OnWeb -> "$core|web:${picture.url}"
+        }
+}
 
 private sealed interface ProsePiece {
     data class Words(val nodes: List<MdNode>, val skipFindChars: Int) : ProsePiece
 
-    data class Picture(val img: MdElement.Img, val picture: HostPicture) : ProsePiece
+    data class Strip(val items: List<StripPicture>) : ProsePiece
 }
 
-/** A paragraph whose pictures are drawn where they sit, between the runs of text around them. */
+/** A paragraph whose pictures are drawn as strips where they sit, between the runs of text around them. */
 @Composable
 internal fun ProseWithPictures(
     nodes: List<MdNode>,
@@ -64,7 +90,11 @@ internal fun ProseWithPictures(
     callbacks: MarkdownCallbacks,
 ) {
     val pictures = callbacks.pictures
-    val pieces = remember(nodes, pictures != null) { if (pictures != null) prosePieces(nodes) else null }
+    val isLight = SikemuxTheme.palette.isLight
+    val pieces =
+        remember(nodes, pictures != null, isLight) {
+            if (pictures != null) prosePieces(nodes, isLight) else null
+        }
     if (pictures == null || pieces == null) {
         RichProseText(nodes, style, crew, whyChips, marks, callbacks)
         return
@@ -82,28 +112,38 @@ internal fun ProseWithPictures(
                         callbacks = callbacks,
                         skipFindChars = piece.skipFindChars,
                     )
-                is ProsePiece.Picture -> MarkdownPictureView(piece.img, piece.picture, pictures, callbacks)
+                is ProsePiece.Strip -> PictureStripView(piece.items, pictures, callbacks)
             }
         }
     }
 }
 
-private fun pictureIn(node: MdNode): Pair<MdElement.Img, HostPicture>? {
+private fun pictureIn(
+    node: MdNode,
+    isLight: Boolean,
+): StripPicture? {
+    var link: String? = null
     val img =
         when (val el = (node as? MdNode.Element)?.value) {
             is MdElement.Img -> el
-            is MdElement.A -> el.c.singleOrNull()?.let { (it as? MdNode.Element)?.value as? MdElement.Img }
+            is MdElement.A -> {
+                link = HostFileRules.openableUrl(el.href)
+                el.c.singleOrNull()?.let { (it as? MdNode.Element)?.value as? MdElement.Img }
+            }
             else -> null
         } ?: return null
-    val src = img.dark ?: img.src
+    val src = (if (isLight) img.light else img.dark) ?: img.src
     val web = HostFileRules.openableUrl(src)?.takeIf { it.startsWith("http", ignoreCase = true) }
     val picture = web?.let(HostPicture::OnWeb) ?: HostFileRules.imagePath(src)?.let(HostPicture::OnHost)
-    return picture?.let { img to it }
+    return picture?.let { StripPicture(img = img, picture = it, link = link) }
 }
 
-/** Splits a paragraph at its pictures, or null when it has none; the blank runs between pictures are dropped. */
-private fun prosePieces(nodes: List<MdNode>): List<ProsePiece>? {
-    val found = nodes.map(::pictureIn)
+/** Splits a paragraph around its picture strips, collapsing consecutive pictures with only blank gaps into one strip. */
+private fun prosePieces(
+    nodes: List<MdNode>,
+    isLight: Boolean,
+): List<ProsePiece>? {
+    val found = nodes.map { pictureIn(it, isLight) }
     if (found.all { it == null }) return null
     val pieces = ArrayList<ProsePiece>()
     var runStart = 0
@@ -120,10 +160,16 @@ private fun prosePieces(nodes: List<MdNode>): List<ProsePiece>? {
         }
         counted += chars.length
     }
+
     found.forEachIndexed { index, hit ->
         if (hit != null) {
             closeRun(index)
-            pieces.add(ProsePiece.Picture(hit.first, hit.second))
+            val previous = pieces.lastOrNull()
+            if (previous is ProsePiece.Strip) {
+                pieces[pieces.lastIndex] = ProsePiece.Strip(previous.items + hit)
+            } else {
+                pieces.add(ProsePiece.Strip(listOf(hit)))
+            }
             runStart = index + 1
         }
     }
@@ -138,69 +184,164 @@ private fun isBlank(node: MdNode): Boolean =
     }
 
 @Composable
-private fun MarkdownPictureView(
-    img: MdElement.Img,
-    picture: HostPicture,
+private fun PictureStripView(
+    items: List<StripPicture>,
     pictures: MarkdownPictures,
     callbacks: MarkdownCallbacks,
 ) {
-    val name =
-        img.alt.ifBlank {
-            when (picture) {
-                is HostPicture.OnHost -> picture.path.substringAfterLast('/')
-                is HostPicture.OnWeb -> picture.url.substringAfterLast('/').substringBefore('?')
+    val measured = remember(items, pictures.core) { mutableStateMapOf<String, PictureSize>() }
+    var singleFailed by remember(items, pictures.core) { mutableStateOf(false) }
+
+    if (items.size == 1 && singleFailed) {
+        val only = items[0]
+        ResourceChipView(
+            name = only.label,
+            isImage = true,
+            modifier =
+                Modifier
+                    .padding(vertical = 4.dp)
+                    .clickable { openStripPicture(only, null, callbacks) },
+        )
+        return
+    }
+
+    val naturals =
+        items.map { item ->
+            val key = item.cacheKey(pictures.core)
+            measured[key]
+                ?: PictureNaturalSizes.get(key)
+                ?: explicitSize(item.img)
+                ?: pictures.files.cachedPicture(pictures.core, item.picture, PICTURE_EDGE_PX)?.let { bitmap ->
+                    bitmapNaturalSize(bitmap).also { PictureNaturalSizes.put(key, it) }
+                }
+                ?: UNSIZED_PICTURE
+        }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        val rows = computeStripRows(naturals, maxWidth.value)
+        Column(
+            verticalArrangement = Arrangement.spacedBy(STRIP_GAP_DP.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            for (row in rows) {
+                Row(horizontalArrangement = Arrangement.spacedBy(STRIP_GAP_DP.dp)) {
+                    for (tile in row) {
+                        val item = items[tile.index]
+                        val key = item.cacheKey(pictures.core)
+                        StripPictureTile(
+                            item = item,
+                            pictures = pictures,
+                            callbacks = callbacks,
+                            modifier = Modifier.size(tile.widthDp.dp, tile.heightDp.dp),
+                            onMeasured = { size ->
+                                PictureNaturalSizes.put(key, size)
+                                if (measured[key] != size) measured[key] = size
+                            },
+                            onFailed = {
+                                if (items.size == 1) singleFailed = true
+                            },
+                        )
+                    }
+                }
             }
         }
-    var image by remember(pictures, picture) {
-        mutableStateOf(pictures.files.cachedPicture(pictures.core, picture, PICTURE_EDGE_PX))
-    }
-    var failed by remember(pictures, picture) { mutableStateOf(false) }
-    LaunchedEffect(pictures, picture) {
-        if (image == null) {
-            image = pictures.files.readPicture(pictures.core, picture, PICTURE_EDGE_PX)
-            failed = image == null
-        }
-    }
-    val open = {
-        when (picture) {
-            is HostPicture.OnHost -> callbacks.onOpenHostImage(picture.path)
-            is HostPicture.OnWeb -> image?.let { callbacks.onOpenImage(it, name) } ?: callbacks.onOpenUrl(picture.url)
-        }
-    }
-    val shown = image
-    when {
-        shown != null -> PictureFrame(shown, name, open)
-        failed -> ResourceChipView(name = name, isImage = true, modifier = Modifier.clickable(onClick = open))
-        else ->
-            ShimmerBlock(
-                cornerRadius = SikemuxRadius.row,
-                modifier = Modifier.fillMaxWidth().height(PICTURE_LOADING_HEIGHT),
-            )
     }
 }
 
 @Composable
-private fun PictureFrame(
-    image: ImageBitmap,
-    name: String,
-    onClick: () -> Unit,
+private fun StripPictureTile(
+    item: StripPicture,
+    pictures: MarkdownPictures,
+    callbacks: MarkdownCallbacks,
+    modifier: Modifier,
+    onMeasured: (PictureSize) -> Unit,
+    onFailed: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val shape = RoundedCornerShape(SikemuxRadius.row)
-    BoxWithConstraints(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth()) {
-        val aspect = image.width.coerceAtLeast(1).toFloat() / image.height.coerceAtLeast(1)
-        var width = minOf((image.width / PIXELS_PER_DP).dp, maxWidth)
-        if (width / aspect > PICTURE_MAX_HEIGHT) width = PICTURE_MAX_HEIGHT * aspect
-        Image(
-            bitmap = image,
-            contentDescription = name,
-            contentScale = ContentScale.Fit,
-            modifier =
-                Modifier
-                    .size(width, width / aspect)
-                    .clip(shape)
-                    .border(1.dp, palette.border, shape)
-                    .clickable(onClickLabel = "Open $name", onClick = onClick),
-        )
+    var image by remember(pictures, item.picture) {
+        mutableStateOf(pictures.files.cachedPicture(pictures.core, item.picture, PICTURE_EDGE_PX))
+    }
+    var failed by remember(pictures, item.picture) { mutableStateOf(false) }
+
+    LaunchedEffect(pictures, item.picture) {
+        val existing = image
+        if (existing != null) {
+            onMeasured(bitmapNaturalSize(existing))
+            return@LaunchedEffect
+        }
+        val decoded = pictures.files.readPicture(pictures.core, item.picture, PICTURE_EDGE_PX)
+        if (decoded != null) {
+            image = decoded
+            onMeasured(bitmapNaturalSize(decoded))
+        } else {
+            failed = true
+            onFailed()
+        }
+    }
+
+    val shown = image
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier =
+            modifier
+                .clip(shape)
+                .background(palette.raised)
+                .border(1.dp, palette.border, shape)
+                .clickable(onClickLabel = "Open ${item.label}") {
+                    openStripPicture(item, shown, callbacks)
+                },
+    ) {
+        when {
+            shown != null ->
+                Image(
+                    bitmap = shown,
+                    contentDescription = item.label,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            failed ->
+                ResourceChipView(
+                    name = item.label,
+                    isImage = true,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                )
+            else ->
+                ShimmerBlock(
+                    cornerRadius = SikemuxRadius.row,
+                    modifier = Modifier.fillMaxSize(),
+                )
+        }
+    }
+}
+
+private fun explicitSize(img: MdElement.Img): PictureSize? {
+    val w = img.width?.toFloat() ?: return null
+    val h = img.height?.toFloat() ?: return null
+    if (w <= 0f || h <= 0f) return null
+    return PictureSize(widthDp = w, heightDp = h)
+}
+
+private fun bitmapNaturalSize(bitmap: ImageBitmap): PictureSize =
+    PictureSize(
+        widthDp = max(bitmap.width / PIXELS_PER_DP, 1f),
+        heightDp = max(bitmap.height / PIXELS_PER_DP, 1f),
+    )
+
+private fun openStripPicture(
+    item: StripPicture,
+    loaded: ImageBitmap?,
+    callbacks: MarkdownCallbacks,
+) {
+    val link = item.link
+    if (link != null) {
+        callbacks.onOpenUrl(link)
+        return
+    }
+    when (val picture = item.picture) {
+        is HostPicture.OnHost -> callbacks.onOpenHostImage(picture.path)
+        is HostPicture.OnWeb ->
+            loaded?.let { callbacks.onOpenImage(it, item.label) } ?: callbacks.onOpenUrl(picture.url)
     }
 }

@@ -159,6 +159,7 @@ private fun HostBodyLoaded(
                     refreshing = refreshing,
                     onRefresh = ::triggerRefresh,
                     onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
+                    onOpenTerminal = callbacks.onOpenTerminal,
                 )
             HomeTab.Asks ->
                 if (asksTabContent != null) {

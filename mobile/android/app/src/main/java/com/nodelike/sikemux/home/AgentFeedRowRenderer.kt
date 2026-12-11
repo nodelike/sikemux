@@ -40,6 +40,7 @@ internal fun RenderFeedRow(
     toast: AwayToastController,
     nowMs: Long,
     onOpenChat: (core: String, agentId: String) -> Unit,
+    onOpenTerminal: (core: String, session: Long, title: String) -> Unit,
     onHoldAgent: (core: String, shown: AgentShown) -> Unit,
     revealedCloseKey: String?,
     onRevealCloseChange: (rowKey: String, revealed: Boolean) -> Unit,
@@ -61,6 +62,7 @@ internal fun RenderFeedRow(
                 foldedStore,
                 nowMs,
                 onOpenChat,
+                onOpenTerminal,
                 onHoldAgent,
                 revealedCloseKey,
                 onRevealCloseChange,
@@ -129,6 +131,7 @@ private fun TreeAgentFeedRow(
     foldedStore: FoldedGroupsStore,
     nowMs: Long,
     onOpenChat: (core: String, agentId: String) -> Unit,
+    onOpenTerminal: (core: String, session: Long, title: String) -> Unit,
     onHoldAgent: (core: String, shown: AgentShown) -> Unit,
     revealedCloseKey: String?,
     onRevealCloseChange: (rowKey: String, revealed: Boolean) -> Unit,
@@ -184,9 +187,14 @@ private fun TreeAgentFeedRow(
                         )
                     }
                     entry.agent != null -> {
+                        val session = entry.agent.session
                         TerminalAgentRow(
                             shown = entry.agent,
                             nowMs = nowMs,
+                            onOpen =
+                                session?.let { id ->
+                                    { onOpenTerminal(entry.host.core, id, entry.agent.title) }
+                                },
                             onHold = if (entry.host.full) ({ onHoldAgent(entry.host.core, entry.agent) }) else null,
                             leadName = leadName,
                             projectTag = row.projectTag,

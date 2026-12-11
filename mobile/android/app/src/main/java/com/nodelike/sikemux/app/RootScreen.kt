@@ -313,6 +313,9 @@ private fun HomeRoute(
         remember(container, activity) {
             HomeCallbacks(
                 onOpenChat = { core, agentId, find -> container.router.push(Route.Chat(core, agentId, find)) },
+                onOpenTerminal = { core, session, title ->
+                    container.router.push(Route.Terminal(core, session, title))
+                },
                 onOpenNewChat = { core, projectId -> container.router.push(Route.NewChat(core, projectId)) },
                 onOpenAsk = { core, callId -> container.router.push(Route.Call(core, callId)) },
                 onOpenArtifact = { core, pageId -> container.router.push(Route.Artifact(core, pageId)) },

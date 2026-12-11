@@ -110,6 +110,7 @@ fun TerminalAgentRow(
     shown: AgentShown,
     nowMs: Long,
     modifier: Modifier = Modifier,
+    onOpen: (() -> Unit)? = null,
     onHold: (() -> Unit)? = null,
     leadName: String? = null,
     projectTag: String? = null,
@@ -129,7 +130,7 @@ fun TerminalAgentRow(
         leadName = leadName,
         place = projectTag,
         dim = snoozed || settled,
-        onClick = null,
+        onClick = onOpen,
         onLongClick =
             onHold?.let {
                 {

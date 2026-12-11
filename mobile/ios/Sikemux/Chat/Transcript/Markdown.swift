@@ -349,14 +349,14 @@ struct BlockView: View, Equatable {
             let words = Inline(
                 palette: palette, style: set, marks: marks, cursor: marks.map { FindCursor($0.base) }, why: why,
                 crew: crew)
-            if let pieces = paragraphPieces(paragraph.c) {
+            if let pieces = paragraphPieces(paragraph.c, isLight: palette.isLight) {
                 PictureParagraph(pieces: pieces, inline: words, style: set, fading: fading)
             } else {
                 Prose(text: words.string(paragraph.c).fading(fading, color: set.color), style: set)
             }
         case .img(let image):
-            if let source = PictureSource(image) {
-                MarkdownPicture(image: image, source: source)
+            if let source = PictureSource(image, isLight: palette.isLight) {
+                PictureStrip(items: [StripPicture(image: image, source: source, link: nil)])
             } else {
                 Prose(text: inline.string(block), style: style)
             }
@@ -551,7 +551,7 @@ struct Contents: View {
                     let words = Inline(
                         palette: palette, style: style, marks: marks?.from(start),
                         cursor: marks.map { _ in FindCursor(start) }, why: why, crew: crew)
-                    if let pieces = paragraphPieces(run) {
+                    if let pieces = paragraphPieces(run, isLight: palette.isLight) {
                         PictureParagraph(pieces: pieces, inline: words, style: style)
                     } else {
                         Prose(text: words.string(run), style: style)
