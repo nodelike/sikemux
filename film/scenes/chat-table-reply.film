@@ -1,0 +1,33 @@
+# Two tables in an answer, one of short cells and one whose notes wrap. The first is hovered so
+# its reply button shows with Copy under it, each is pointed at, and a click on the reply button
+# puts the table in the draft, on Aura Noir.
+stage 1440 900
+window 1440 900
+replies chat-table-reply.json
+project storefront shop
+prefer themeId aura-noir
+chat Wren
+title "Compare the plans"
+say "Compare the plans and the last checkout run."
+settle 8
+front Wren
+settle 2
+snap tables
+move 700,280 0.3
+wait 0.8
+snap table-hover
+move 1074,241 0.3
+wait 1.5
+snap reply-pointed
+move 1074,265 0.3
+wait 1.5
+snap copy-pointed
+click 1074,265
+wait 0.5
+snap copied
+click 1074,241
+wait 0.8
+snap replied
+move 700,500 0.3
+wait 0.8
+snap second-hover

@@ -148,7 +148,7 @@ fn build_harness(
                 move |place: usize,
                       quote: String,
                       _: bool,
-                      in_quote: bool,
+                      with_copy: bool,
                       _: &mut Window,
                       _: &mut App| {
                     let hover = hover.clone();
@@ -156,7 +156,7 @@ fn build_harness(
                         .id(("reply-btn", place))
                         .debug_selector(|| "reply-btn".into())
                         .w(px(REPLY_BUTTON))
-                        .h(px(if in_quote { STACKED_BUTTON } else { 26. }))
+                        .h(px(if with_copy { STACKED_BUTTON } else { 26. }))
                         .clicks(move |_, _, cx| {
                             let quote = quote.clone();
                             hover.update(cx, |state, _| {

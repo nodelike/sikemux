@@ -1902,8 +1902,8 @@ pub(super) fn subagent(
         .into_any_element()
 }
 
-/// `look` with a reply button beside each paragraph and list item of the text `text`, which
-/// puts that part in the draft's reply.
+/// `look` with a reply button beside each paragraph, list item and table of the text `text`,
+/// which puts that part in the draft's reply.
 fn with_reply(
     look: Rc<Style>,
     row: &ChatRow,
@@ -1986,7 +1986,7 @@ fn with_reply(
             move |place: usize,
                   quote: String,
                   chosen: bool,
-                  in_quote: bool,
+                  with_copy: bool,
                   _: &mut Window,
                   _: &mut App| {
                 let (bench, agent, reader, message) = (
@@ -2007,7 +2007,7 @@ fn with_reply(
                 )
                 .glyph(13.)
                 .width(REPLY_BUTTON)
-                .when(in_quote, |button| button.height(QUOTE_BUTTON))
+                .when(with_copy, |button| button.height(STACKED_BUTTON))
                 .tip_beside()
                 .pressed(chosen)
                 .when(chosen, |button| button.tint(accent))
@@ -2041,7 +2041,7 @@ fn with_reply(
                 IconButton::new(id, icon, label)
                     .glyph(13.)
                     .width(REPLY_BUTTON)
-                    .height(QUOTE_BUTTON)
+                    .height(STACKED_BUTTON)
                     .tip_beside()
                     .into_any_element()
             }),
@@ -2055,9 +2055,9 @@ const REPLY_GUTTER: f32 = 32.;
 /// The room at each side of a row.
 const ROW_SIDE: f32 = 22.;
 const REPLY_BUTTON: f32 = 24.;
-/// How tall a quote's reply and Copy buttons are. One over the other about a part of one line,
-/// they stay clear of the blocks above and below.
-const QUOTE_BUTTON: f32 = 18.;
+/// How tall a reply button and the Copy button under it are, beside a quote's part or a table.
+/// One over the other about a part of one line, they stay clear of the blocks above and below.
+const STACKED_BUTTON: f32 = 18.;
 
 /// How much of `REPLY_GUTTER` fits beside the column without touching the scrollbar. Any remainder
 /// comes out of the paragraph's right side so the button never overlaps its text.

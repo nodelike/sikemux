@@ -59,7 +59,7 @@ pub type OnLink = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 pub type OnTask = Rc<dyn Fn(usize, &str, bool, &mut Window, &mut App)>;
 pub type DrawFence = Rc<dyn Fn(Fence, &mut Window, &mut App) -> AnyElement>;
 
-/// Lets the reader reply to one paragraph or top-level list item of a text. Each such part is
+/// Lets the reader reply to one paragraph, list item or table of a text. Each such part is
 /// known by its place among them, in reading order.
 #[derive(Clone)]
 pub struct Reply {
@@ -75,8 +75,8 @@ pub struct Reply {
     pub on_hover: OnPartHover,
     pub on_point: OnButtonHover,
     pub button: PartButton,
-    /// Draws the Copy button a quote's part shows under its reply button while the pointer is
-    /// over it, which copies the whole quote.
+    /// Draws the Copy button under the reply button of a quote's part, which copies the whole
+    /// quote, and of a table, which copies it as markdown.
     pub copy: CopyButton,
 }
 
@@ -85,8 +85,8 @@ pub type OnPartHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 /// Hears the pointer come onto a part's reply button, or leave it.
 pub type OnButtonHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 /// Draws a part's button from its place, its words as markdown, whether it is chosen, and
-/// whether it is in a quote. There a Copy button stands under it, and on a part of one line
-/// the two are only as far apart as they are tall.
+/// whether a Copy button stands under it, as in a quote and beside a table. On a part of one
+/// line the two are only as far apart as they are tall.
 pub type PartButton = Rc<dyn Fn(usize, String, bool, bool, &mut Window, &mut App) -> AnyElement>;
 /// Draws a Copy button from its id and whether it has just copied; a click on it copies.
 pub type CopyButton = Rc<dyn Fn(ElementId, bool, &mut Window, &mut App) -> AnyElement>;
@@ -512,7 +512,7 @@ impl Blocks {
             parts,
             underlined: false,
             quoting: false,
-            quote: None,
+            to_copy: None,
             align: TextAlign::Left,
             aside: false,
             text_scale: 1.,
@@ -940,8 +940,9 @@ struct Draw<'a> {
     underlined: bool,
     /// The text being drawn is inside a part a reply quotes, so nothing in it is a part of its own.
     quoting: bool,
-    /// The words of the quote being drawn, which each of its parts offers to copy.
-    quote: Option<SharedString>,
+    /// What the Copy button under a part's reply button copies: the words of the quote being
+    /// drawn, or a table as markdown.
+    to_copy: Option<SharedString>,
     /// The side the blocks being drawn line up to.
     align: TextAlign,
     /// The text is a heading whose code and closing italic words are drawn at regular weight,
@@ -1049,9 +1050,9 @@ impl Draw<'_> {
             Kind::Quote => {
                 let reply = style.reply.as_ref().filter(|_| !self.quoting);
                 let first_part = self.parts;
-                let outer = self.quote.clone();
+                let outer = self.to_copy.clone();
                 if reply.is_some() {
-                    self.quote = Some(node.plain().into());
+                    self.to_copy = Some(node.plain().into());
                 }
                 let quote = div()
                     .pl(px(if style.editorial { 16. } else { 12. }))
@@ -1061,9 +1062,9 @@ impl Draw<'_> {
                         false => quote.border_color(style.line).text_color(style.ink_dim),
                     })
                     .child(self.flow(node, window, cx));
-                self.quote = outer;
+                self.to_copy = outer;
                 match reply {
-                    Some(reply) => self.held_quote(quote, first_part..self.parts, reply),
+                    Some(reply) => self.held(quote, first_part..self.parts, reply),
                     None => quote.into_any_element(),
                 }
             }
@@ -1136,10 +1137,11 @@ impl Draw<'_> {
         }
     }
 
-    /// A paragraph or a list item's own words, with a reply button in the gutter while the pointer
-    /// is over it or the reader chose it, and its words underlined while the pointer is on that button.
-    /// In a quote the quote's Copy button stands under the reply button: a line apart where the
-    /// part has the lines, and about the part's one line where it has not.
+    /// A paragraph, a list item's own words or a table, with a reply button in the gutter while the
+    /// pointer is over it or the reader chose it, and its words underlined, or its table edged,
+    /// while the pointer is on that button. A quote's or a table's Copy button stands under the
+    /// reply button: a line apart where the part has the lines, and about the part's one line
+    /// where it has not.
     fn quotable(
         &mut self,
         quote: impl FnOnce() -> String,
@@ -1160,10 +1162,10 @@ impl Draw<'_> {
         let drawn = draw(self, window, cx);
         self.quoting = false;
         self.underlined = outer;
-        let words = self.quote.clone();
-        let in_quote = words.is_some();
+        let words = self.to_copy.clone();
+        let with_copy = words.is_some();
         let button = (hovered || chosen)
-            .then(|| (reply.button)(place, quote(), chosen, in_quote, window, cx));
+            .then(|| (reply.button)(place, quote(), chosen, with_copy, window, cx));
         let line = self.on.style.text_size * self.on.style.line_height;
         let on_hover = reply.on_hover.clone();
         let on_point = reply.on_point.clone();
@@ -1171,7 +1173,7 @@ impl Draw<'_> {
         let part_id = self.id("part");
         let reply_id = self.id("reply");
         let copy_ids =
-            in_quote.then(|| (self.id("copy"), self.id("copy-look"), self.id("on-copy")));
+            with_copy.then(|| (self.id("copy"), self.id("copy-look"), self.id("on-copy")));
         let copy = (words.zip(copy_ids)).filter(|_| button.is_some()).map(
             |(words, (id, look_id, slot_id))| {
                 let draw = reply.copy.clone();
@@ -1200,7 +1202,7 @@ impl Draw<'_> {
             .mr(-outset)
             .pr(reply.gutter)
             .on_hover(move |over, window, cx| {
-                if *over || !in_quote {
+                if *over || !with_copy {
                     on_hover(place, *over, window, cx)
                 }
             })
@@ -1228,10 +1230,10 @@ impl Draw<'_> {
             .into_any_element()
     }
 
-    /// A quote whose parts stay hovered until the pointer leaves the quote and the gaps above and
-    /// below it. The pointer can then cross from a part's words to either of its buttons by any
-    /// path, even where the two stand taller than a part of one line.
-    fn held_quote(&mut self, quote: Div, parts: Range<usize>, reply: &Reply) -> AnyElement {
+    /// A quote or a table whose parts stay hovered until the pointer leaves it and the gaps above
+    /// and below it. The pointer can then cross from a part's words to either of its buttons by
+    /// any path, even where the two stand taller than a part of one line.
+    fn held(&mut self, block: impl IntoElement, parts: Range<usize>, reply: &Reply) -> AnyElement {
         let outset = reply.outset.clamp(px(0.), reply.gutter);
         let reach = self.on.style.gap;
         let on_hover = reply.on_hover.clone();
@@ -1240,7 +1242,7 @@ impl Draw<'_> {
             .min_w_0()
             .child(
                 div()
-                    .id(self.id("quote"))
+                    .id(self.id("held"))
                     .absolute()
                     .top(-reach)
                     .bottom(-reach)
@@ -1254,7 +1256,7 @@ impl Draw<'_> {
                         }
                     }),
             )
-            .child(quote)
+            .child(block)
             .into_any_element()
     }
 
@@ -2276,9 +2278,36 @@ impl Draw<'_> {
             )
     }
 
-    /// A table as rows of cells. A column is as wide as its longest text,
-    /// shared out when they do not all fit, so long cells wrap and every row lines up.
+    /// A table, which a reply quotes whole: its reply button stands beside it with its Copy
+    /// button under that. Where there is no replying it keeps a Copy of its own in its corner.
     fn table(&mut self, node: &Node, window: &mut Window, cx: &mut App) -> AnyElement {
+        let source: SharedString = node.table_source().unwrap_or_default().into();
+        let Some(reply) = (self.on.style.reply.clone()).filter(|_| !self.quoting) else {
+            return self.rows(node, Some(source), window, cx);
+        };
+        let place = self.parts;
+        let outer = self.to_copy.replace(source.clone());
+        let part = self.quotable(
+            || source.to_string(),
+            window,
+            cx,
+            |draw, window, cx| draw.rows(node, None, window, cx),
+        );
+        self.to_copy = outer;
+        self.held(part, place..place + 1, &reply)
+    }
+
+    /// A table's rows of cells. A column is as wide as its longest text, shared out when they
+    /// do not all fit, so long cells wrap and every row lines up. A Copy of `source` shows in
+    /// its corner under the pointer. Where its words would be underlined, as the part a reply
+    /// button points at, its edge takes the accent instead.
+    fn rows(
+        &mut self,
+        node: &Node,
+        source: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let style = &*self.on.style;
         let Kind::Table(table) = &node.kind else {
             return div().into_any_element();
@@ -2308,10 +2337,9 @@ impl Draw<'_> {
                     .unwrap_or(0) as f32
             })
             .collect();
-        let source = node.table_source().unwrap_or_default().into();
         let ink = style.ink;
-        let copy = self
-            .copy(source, window, cx, |_, id, copied, _, _| {
+        let copy = source.map(|source| {
+            self.copy(source, window, cx, |_, id, copied, _, _| {
                 div()
                     .id(id)
                     .cursor_pointer()
@@ -2321,17 +2349,19 @@ impl Draw<'_> {
             })
             .absolute()
             .top(px(4.))
-            .right(px(8.));
-        let copy = copy
+            .right(px(8.))
             .text_size(px(10.))
             .text_color(style.ink_faint)
-            .invisible();
+            .invisible()
+            .group_hover("table", |copy| copy.visible())
+        });
         let table_scale = if style.text_size > px(0.) {
             f32::from(style.table_size) / f32::from(style.text_size)
         } else {
             1.
         };
         let outer_scale = std::mem::replace(&mut self.text_scale, table_scale);
+        let pointed = std::mem::take(&mut self.underlined);
         let rows: Vec<_> = rows
             .into_iter()
             .enumerate()
@@ -2372,17 +2402,18 @@ impl Draw<'_> {
             })
             .collect();
         self.text_scale = outer_scale;
+        self.underlined = pointed;
         div()
             .id(self.id("table"))
             .group("table")
             .relative()
             .rounded(style.radius)
             .border_1()
-            .border_color(style.line)
+            .border_color(if pointed { style.accent } else { style.line })
             .bg(style.table_ground)
             .text_size(style.table_size)
             .children(rows)
-            .child(copy.group_hover("table", |copy| copy.visible()))
+            .children(copy)
             .into_any_element()
     }
 

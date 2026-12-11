@@ -318,7 +318,7 @@ impl Node {
         self.written(true)
     }
 
-    /// A paragraph or list item written back as markdown, as a reply quotes it.
+    /// A paragraph, list item or table written back as markdown, as a reply quotes it.
     pub fn quoted(&self) -> String {
         match &self.kind {
             Kind::Bullets | Kind::Numbers(_) => (self.children.iter())
@@ -326,6 +326,7 @@ impl Node {
                 .collect::<Vec<_>>()
                 .join("\n"),
             Kind::Paragraph | Kind::Item(_) | Kind::Quote => Self::quoted_all(&self.children),
+            Kind::Table(_) => self.table_source().unwrap_or_default(),
             _ => self.written(false),
         }
     }
@@ -569,6 +570,7 @@ impl Node {
     pub(crate) fn parts_count(&self) -> usize {
         match self.kind {
             Kind::Paragraph => usize::from(!self.is_only_pictures()),
+            Kind::Table(_) => 1,
             Kind::Bullets | Kind::Numbers(_) => (self.children.iter())
                 .flat_map(|item| {
                     item.stretches().into_iter().map(|stretch| match stretch {
@@ -751,6 +753,7 @@ impl Node {
         into: &mut Vec<Passage>,
     ) {
         match &self.kind {
+            Kind::Table(_) => into.push(self.passage(block, texts, open)),
             Kind::Paragraph if !self.is_only_pictures() => {
                 into.push(self.passage(block, texts, open));
             }
@@ -759,7 +762,7 @@ impl Node {
                     into.push(item.passage(block, texts, open));
                 }
             }
-            Kind::Paragraph | Kind::Table(_) => self.walk(texts, open),
+            Kind::Paragraph => self.walk(texts, open),
             Kind::Details { open: written, .. } if !open(*written) => {
                 let mut held = Vec::new();
                 for child in &self.children {

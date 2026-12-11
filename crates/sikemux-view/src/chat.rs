@@ -1101,8 +1101,8 @@ pub fn tracked_at(uri: &str) -> Option<(TrackedKind, &str)> {
     })
 }
 
-/// The first words of `quote`, without its markdown, as a reply's chip shows them: a few, then
-/// more, for a message whose replies open with the same few.
+/// The first words of `quote`, without its markdown or a table's bars and rule, as a reply's
+/// chip shows them: a few, then more, for a message whose replies open with the same few.
 pub fn openings(quote: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
     [28, 56, 112, 224]
         .into_iter()
@@ -1120,7 +1120,10 @@ fn opening_words(quote: &str, most: usize) -> String {
         .filter(|letter| !matches!(letter, '*' | '_' | '`' | '#' | '>' | '[' | ']'))
         .collect();
     let mut opening = String::new();
-    for word in plain.split_whitespace().filter(|word| *word != "-") {
+    let table = quote.starts_with('|');
+    let rule = |word: &str| word.trim_matches(':').bytes().all(|dash| dash == b'-');
+    let words = plain.split_whitespace().filter(|word| *word != "-");
+    for word in words.filter(|word| !table || *word != "|" && !rule(word)) {
         if !opening.is_empty() && opening.chars().count() + 1 + word.chars().count() > most {
             return format!("{opening}…");
         }
