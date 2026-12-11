@@ -370,6 +370,7 @@ crate::calls! {
     "answerQuestion" AnswerQuestion (crate::questions::AnswerParams) -> ();
     "answerQuestions" AnswerQuestions (crate::questions::AnswersParams) -> ();
     "takeoverTabClosed" TakeoverTabClosed (crate::questions::TakeoverTabClosedParams) -> ();
+    "handBrowserTab" HandBrowserTab (crate::questions::HandBrowserTabParams) -> ();
     "setLandedMeans" SetLandedMeans (crate::landing::SetLandedMeansParams) -> sikemux_view::turn::LandedMeans;
     "changeOwners" ChangeOwners (sikemux_view::owners::CheckoutParams) -> sikemux_view::owners::Owners;
     "taskStart" TaskStart (crate::tasks::TaskStartParams) -> crate::tasks::TaskStarted;

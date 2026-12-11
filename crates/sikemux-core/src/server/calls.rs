@@ -605,6 +605,7 @@ calls! { core, client, method, params;
     },
     "answerQuestions" = AnswerQuestions: Full, counted => questions::answer_from_client(&core, &client.peer, params).await?,
     "takeoverTabClosed" = TakeoverTabClosed: Owner => questions::takeover_tab_closed(&core, params.agent_id, params.tab_id).await,
+    "handBrowserTab" = HandBrowserTab: Owner => questions::hand_browser_tab(&core, &client.peer, params).await?,
     "answerCall" = AnswerCall: Full, counted => person_calls::answer(&core, &client.peer, params).await?,
     "snoozeCall" = SnoozeCall: Full, counted => {
         person_calls::snooze(&core, &client.peer, params)?;

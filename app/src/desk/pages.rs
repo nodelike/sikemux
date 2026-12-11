@@ -952,11 +952,16 @@ impl Workbench {
             };
             self.notify(toast::success(msg), cx);
         } else {
+            let tab = self
+                .desks
+                .read(cx)
+                .live_tab(owner_agent_id, tab_id)
+                .cloned();
             let msg = match who {
                 Some(who) => t!("Returned to @{who}", who = who),
                 None => t!("Returned to the agent").to_owned(),
             };
-            self.notify(toast::info(msg), cx);
+            self.notify_tab_handed(owner_agent_id, tab_id, tab.as_ref(), None, msg, cx);
         }
     }
 
@@ -989,7 +994,7 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
-    /// Releases the person lock on a live tab so its desk's agent can drive it immediately.
+    /// Releases the person lock on a live tab and notifies its desk's agent to drive it.
     pub(crate) fn hand_tab_to_agent(
         &mut self,
         agent_id: &str,
@@ -997,15 +1002,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(engine) = self.desks.read(cx).engine.clone() {
-            engine.release_person_lock(tab_id);
+            let _ = engine.release_takeover(tab_id);
         }
         self.read_strips(cx);
         self.parts.redraw_stage(cx);
+        let tab = self.desks.read(cx).live_tab(agent_id, tab_id).cloned();
         let msg = match self.agent_handle(agent_id) {
             Some(who) => t!("Handed to @{who} · ready to drive", who = who),
             None => t!("Handed to agent · ready to drive").to_owned(),
         };
-        self.notify(toast::success(msg), cx);
+        self.notify_tab_handed(agent_id, tab_id, tab.as_ref(), None, msg, cx);
     }
 
     /// Transfers a live tab to another agent's desk without reloading or stealing focus.
@@ -1025,20 +1031,63 @@ impl Workbench {
             note: Some("Handed over by you".to_owned()),
             at_ms: sikemux_process::clock::epoch_ms(),
         };
-        if let Some(engine) = self.desks.read(cx).engine.clone() {
-            engine.release_person_lock(tab_id);
-            if let Err(error) = engine.transfer_tab(tab_id, to_agent_id, false, Some(handoff)) {
-                self.notify(toast::error(error.to_string()), cx);
-                return;
+        let transferred = if let Some(engine) = self.desks.read(cx).engine.clone() {
+            let _ = engine.release_takeover(tab_id);
+            match engine.transfer_tab(tab_id, to_agent_id, false, Some(handoff)) {
+                Ok(tab) => Some(tab),
+                Err(error) => {
+                    self.notify(toast::error(error.to_string()), cx);
+                    return;
+                }
             }
-        }
+        } else {
+            None
+        };
         self.read_strips(cx);
         self.parts.redraw_stage(cx);
+        let tab =
+            transferred.or_else(|| self.desks.read(cx).live_tab(to_agent_id, tab_id).cloned());
         let msg = match self.agent_handle(to_agent_id) {
             Some(who) => t!("Handed tab to @{who}", who = who),
             None => t!("Handed tab to agent").to_owned(),
         };
-        self.notify(toast::success(msg), cx);
+        self.notify_tab_handed(
+            to_agent_id,
+            tab_id,
+            tab.as_ref(),
+            Some(from_agent_id),
+            msg,
+            cx,
+        );
+    }
+
+    fn notify_tab_handed(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        tab: Option<&sikemux_browser::BrowserTab>,
+        from_agent_id: Option<&str>,
+        success_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let params = sikemux_calls::questions::HandBrowserTabParams {
+            agent_id: agent_id.to_owned(),
+            tab_id: tab_id.to_owned(),
+            url: tab.map(|tab| tab.url.clone()).unwrap_or_default(),
+            title: tab.map(|tab| tab.title.clone()).unwrap_or_default(),
+            profile_id: tab.and_then(|tab| tab.profile_id.clone()),
+            from_agent_id: from_agent_id.map(str::to_owned),
+        };
+        let told =
+            crate::core::Target::here(&self.asks).request_typed::<call::HandBrowserTab>(params);
+        cx.spawn(async move |bench, cx| {
+            let result = told.await;
+            let _ = bench.update(cx, |bench, cx| match result {
+                Ok(()) => bench.notify(toast::success(success_msg), cx),
+                Err(error) => bench.notify(toast::error(error), cx),
+            });
+        })
+        .detach();
     }
 
     /// Opens what was typed in a new page, for a desk whose pages are all closed.

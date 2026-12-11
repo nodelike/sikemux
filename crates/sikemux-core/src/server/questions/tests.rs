@@ -1497,3 +1497,374 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hand_browser_tab_wakes_agent_for_takeover_ask_idle_working_and_transfer() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::browser_profiles;
+    use crate::server::goals::set_desks;
+    use crate::server::parts::Parts;
+    use crate::server::person_calls;
+    use crate::server::repo_state::RepoParts;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_calls::browser_profiles::BrowserProfileUpsertParams;
+    use sikemux_calls::questions::HandBrowserTabParams;
+    use sikemux_chat::server::chat::{ChatCommand, Delivery, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_view::calls::CallState;
+    use sikemux_view::goals::{AgentDesk, DeskPage, DesksParams};
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::{Arc, Mutex};
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+
+    let created_profile = browser_profiles::upsert(
+        &core,
+        BrowserProfileUpsertParams {
+            id: None,
+            name: "SwishX".into(),
+            slug: Some("profile-2".into()),
+            description: None,
+            access: None,
+            link_space_id: None,
+        },
+    )
+    .expect("profile created");
+    let profile_id = created_profile.profile.id.clone();
+    let profile_slug = created_profile.profile.slug.clone();
+
+    let spawn_mock_chat = |core: &Arc<Core>,
+                           agent_id: &str,
+                           name: &str,
+                           mode: Arc<Mutex<Delivery>>|
+     -> Arc<Mutex<Vec<(String, bool)>>> {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent_id,
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": project.path,
+                "title": name,
+                "permissionMode": "auto",
+                "asleep": false,
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+        let adopted = crate::server::names::Adopted {
+            agent_id,
+            name,
+            project: path.clone(),
+            parent: None,
+            provider: "antigravity",
+            reports: false,
+            task: None,
+        };
+        core.names()
+            .adopt(adopted, [agent_id.to_owned()].into_iter().collect());
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "antigravity".into(),
+            cwd: project.path.clone(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let mut inserted = core
+            .chats()
+            .insert(core, launch, ChatOrigin::default(), None)
+            .expect("chat inserted");
+        inserted.chat.mark_ready(ChatStart {
+            session_id: format!("ses-{agent_id}"),
+            capabilities: serde_json::Value::Null,
+            setup: serde_json::Value::Null,
+        });
+        let received: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = received.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = inserted.queue.recv().await {
+                if let ChatCommand::Letter {
+                    text,
+                    person,
+                    reply,
+                    ..
+                } = cmd
+                {
+                    let outcome = *mode.lock().unwrap();
+                    if outcome != Delivery::Refused {
+                        seen.lock().unwrap().push((text, person));
+                    }
+                    let _ = reply.send(outcome);
+                }
+            }
+        });
+        received
+    };
+
+    let awasaka_mode = Arc::new(Mutex::new(Delivery::NewTurn));
+    let awasaka_letters = spawn_mock_chat(&core, "awasaka", "Awasaka", awasaka_mode.clone());
+    let chief_mode = Arc::new(Mutex::new(Delivery::NewTurn));
+    let chief_letters = spawn_mock_chat(&core, "chief", "Chief", chief_mode);
+
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [(
+                "awasaka".to_owned(),
+                AgentDesk {
+                    pages: vec![
+                        DeskPage {
+                            id: "tab-login".into(),
+                            title: "Sign in".into(),
+                            url: "https://app.example.com/login".into(),
+                            artifact: false,
+                        },
+                        DeskPage {
+                            id: "tab-other".into(),
+                            title: "Billing".into(),
+                            url: "https://billing.example.com".into(),
+                            artifact: false,
+                        },
+                    ],
+                    front: Some("tab-login".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+
+    let ask_login = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-login".into(),
+            project: path.clone(),
+            agent_id: Some("awasaka".into()),
+            method: "ask".into(),
+            params: serde_json::json!({
+                "title": "Sign in",
+                "question": "Please sign into the account.",
+                "tabId": "tab-login",
+            }),
+        },
+    )
+    .await
+    .expect("login ask");
+    let login_ask_id = ask_login["questionId"].as_str().unwrap().to_owned();
+
+    let ask_other = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-other".into(),
+            project: path.clone(),
+            agent_id: Some("awasaka".into()),
+            method: "ask".into(),
+            params: serde_json::json!({
+                "title": "Confirm billing",
+                "question": "Confirm billing tab.",
+                "tabId": "tab-other",
+            }),
+        },
+    )
+    .await
+    .expect("other ask");
+    let other_ask_id = ask_other["questionId"].as_str().unwrap().to_owned();
+    super::settle(&core);
+
+    assert!(core.person_calls().of_agent("awasaka").is_some());
+
+    // (a) Handing tab-login back resolves only the matching takeover ask + PersonCall and wakes
+    // @Awasaka once with the live URL, title, and profile.
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "awasaka".into(),
+            tab_id: "tab-login".into(),
+            url: "https://app.example.com/dashboard".into(),
+            title: "Dashboard".into(),
+            profile_id: Some(profile_id.clone()),
+            from_agent_id: None,
+        },
+    )
+    .await
+    .expect("hand back login tab");
+
+    {
+        let state = core.harness().questions.state.locked();
+        assert!(!state.open.iter().any(|q| q.id == login_ask_id));
+        assert!(
+            state.open.iter().any(|q| q.id == other_ask_id),
+            "unrelated takeover ask on another tab must remain open"
+        );
+    }
+    let login_call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == login_ask_id)
+        .expect("login call recorded");
+    assert_eq!(login_call.state, CallState::Answered);
+    {
+        let letters = awasaka_letters.lock().unwrap();
+        assert_eq!(letters.len(), 1, "must wake @Awasaka exactly once");
+        let (text, is_person) = &letters[0];
+        assert!(is_person);
+        assert!(text.contains("tab-login"), "missing tabId: {text}");
+        assert!(
+            text.contains("https://app.example.com/dashboard"),
+            "missing live URL: {text}"
+        );
+        assert!(text.contains("Dashboard"), "missing title: {text}");
+        assert!(
+            text.contains(&format!("{profile_slug} (SwishX)")),
+            "missing profile label: {text}"
+        );
+    }
+
+    // (b) Handing a tab with no matching open ask wakes idle @Awasaka directly without closing
+    // the unrelated open ask on tab-other.
+    awasaka_letters.lock().unwrap().clear();
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "awasaka".into(),
+            tab_id: "tab-fresh".into(),
+            url: "https://portal.example.org/home".into(),
+            title: "Portal Home".into(),
+            profile_id: Some("default".into()),
+            from_agent_id: None,
+        },
+    )
+    .await
+    .expect("hand fresh tab to idle agent");
+
+    assert!(
+        core.harness()
+            .questions
+            .state
+            .locked()
+            .open
+            .iter()
+            .any(|q| q.id == other_ask_id),
+        "unrelated open ask must stay open"
+    );
+    {
+        let letters = awasaka_letters.lock().unwrap();
+        assert_eq!(letters.len(), 1);
+        let (text, is_person) = &letters[0];
+        assert!(!is_person);
+        assert!(text.contains("tab-fresh"), "missing tabId: {text}");
+        assert!(
+            text.contains("https://portal.example.org/home"),
+            "missing URL: {text}"
+        );
+        assert!(text.contains("Portal Home"), "missing title: {text}");
+        assert!(text.contains("profile: default"), "missing profile: {text}");
+    }
+
+    // (c1) Working agent that accepts steering receives the handoff mid-turn.
+    awasaka_letters.lock().unwrap().clear();
+    *awasaka_mode.lock().unwrap() = Delivery::Steered;
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "awasaka".into(),
+            tab_id: "tab-steered".into(),
+            url: "https://docs.example.org/guide".into(),
+            title: "Guide".into(),
+            profile_id: None,
+            from_agent_id: None,
+        },
+    )
+    .await
+    .expect("steer working agent");
+    {
+        let letters = awasaka_letters.lock().unwrap();
+        assert_eq!(letters.len(), 1);
+        assert!(letters[0].0.contains("tab-steered"));
+        assert!(letters[0].0.contains("https://docs.example.org/guide"));
+    }
+
+    // (c2) Working agent that refuses mid-turn steering queues the handoff in the mailbox
+    // without losing the tabId or URL.
+    awasaka_letters.lock().unwrap().clear();
+    *awasaka_mode.lock().unwrap() = Delivery::Refused;
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "awasaka".into(),
+            tab_id: "tab-queued".into(),
+            url: "https://console.example.org/keys".into(),
+            title: "API Keys".into(),
+            profile_id: None,
+            from_agent_id: None,
+        },
+    )
+    .await
+    .expect("queue handoff for busy agent");
+    assert!(
+        core.harness().mailbox.has_waiting("awasaka"),
+        "handoff must wait in mailbox when mid-turn steer is refused"
+    );
+    let queued = crate::server::messages::waiting_texts(&core, "awasaka");
+    assert!(
+        queued
+            .iter()
+            .any(|text| text.contains("tab-queued")
+                && text.contains("https://console.example.org/keys")),
+        "queued handoff lost tabId/URL: {queued:?}"
+    );
+
+    // (d) Cross-desk transfer wakes the target agent and names the source agent.
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "chief".into(),
+            tab_id: "tab-transfer".into(),
+            url: "https://billing.example.com/invoices".into(),
+            title: "Invoices".into(),
+            profile_id: Some(profile_id),
+            from_agent_id: Some("awasaka".into()),
+        },
+    )
+    .await
+    .expect("transfer tab to chief");
+    {
+        let letters = chief_letters.lock().unwrap();
+        assert_eq!(letters.len(), 1);
+        let text = &letters[0].0;
+        assert!(text.contains("@Awasaka"), "missing source agent: {text}");
+        assert!(text.contains("tab-transfer"), "missing tabId: {text}");
+        assert!(
+            text.contains("https://billing.example.com/invoices"),
+            "missing URL: {text}"
+        );
+        assert!(text.contains("Invoices"), "missing title: {text}");
+        assert!(
+            text.contains("without reloading"),
+            "missing transfer phrasing: {text}"
+        );
+    }
+}

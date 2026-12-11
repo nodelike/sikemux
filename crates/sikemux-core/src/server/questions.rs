@@ -1291,3 +1291,155 @@ pub(crate) async fn takeover_tab_closed(core: &Arc<Core>, agent_id: String, tab_
         .await;
     }
 }
+
+pub(crate) async fn hand_browser_tab(
+    core: &Arc<Core>,
+    peer: &crate::server::access::Peer,
+    params: sikemux_calls::questions::HandBrowserTabParams,
+) -> crate::server::CoreResult<()> {
+    let agent_id = params.agent_id.trim();
+    let tab_id = params.tab_id.trim();
+    if agent_id.is_empty() || tab_id.is_empty() {
+        return Err("handBrowserTab requires agentId and tabId".into());
+    }
+    let from_agent_id = params
+        .from_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|from| !from.is_empty() && *from != agent_id);
+    let profile = browser_profile_label(core, params.profile_id.as_deref());
+    let context = browser_tab_context(&params.url, &params.title, profile.as_deref());
+
+    let (takeover_ids, wakes_target) =
+        matching_takeover_asks(core, agent_id, tab_id, from_agent_id);
+    if !takeover_ids.is_empty() {
+        let text = format!(
+            "Done. Handed browser tab {tab_id} back to you{context}. You can resume driving it now."
+        );
+        let mut seen_calls = HashSet::new();
+        let answers = takeover_ids
+            .into_iter()
+            .filter(|id| {
+                super::person_calls::asked_by(core, id)
+                    .is_none_or(|call| seen_calls.insert(call.id))
+            })
+            .map(|id| AnswerParams {
+                id,
+                answer: Some(text.clone()),
+                ..AnswerParams::default()
+            })
+            .collect();
+        answer_from_client(core, peer, AnswersParams { answers }).await?;
+        if wakes_target {
+            return Ok(());
+        }
+    }
+
+    if !params.url.trim().is_empty() {
+        core.space()
+            .taint()
+            .allow_origins_in_text(agent_id, params.url.trim());
+    }
+    let text = match from_agent_id {
+        Some(from_id) => {
+            let from_label = super::names::at_name_now(core, from_id);
+            format!(
+                "The person handed live browser tab {tab_id} from {from_label} to your desk without reloading{context}. The tab is unlocked and ready to drive."
+            )
+        }
+        None => format!(
+            "The person handed live browser tab {tab_id} to you{context}. The tab is unlocked and ready to drive."
+        ),
+    };
+    messages::browser_handoff_from_person(core, agent_id.to_owned(), text).await?;
+    Ok(())
+}
+
+fn matching_takeover_asks(
+    core: &Core,
+    agent_id: &str,
+    tab_id: &str,
+    transferred_from: Option<&str>,
+) -> (Vec<String>, bool) {
+    let state = core.harness().questions.state.locked();
+    let direct: Vec<&Question> = state
+        .open
+        .iter()
+        .filter(|question| {
+            question.dialog.is_none()
+                && question.approval.is_none()
+                && question.tab.as_ref().is_some_and(|tab| {
+                    tab.tab_id == tab_id
+                        && (question.agent_id == agent_id
+                            || (transferred_from.is_none() && tab.agent_id == agent_id))
+                })
+        })
+        .collect();
+    if direct.is_empty() {
+        return (Vec::new(), false);
+    }
+    let direct_ids: HashSet<&str> = direct.iter().map(|q| q.id.as_str()).collect();
+    let holders: Vec<&Question> = state
+        .open
+        .iter()
+        .filter(|q| {
+            q.dialog.is_none()
+                && q.approval.is_none()
+                && q.holds
+                    .iter()
+                    .any(|held| direct_ids.contains(held.as_str()))
+        })
+        .collect();
+    let held_ids: HashSet<&str> = direct
+        .iter()
+        .chain(holders.iter())
+        .flat_map(|q| q.holds.iter().map(String::as_str))
+        .collect();
+    let wakes_target = direct.iter().any(|q| q.agent_id == agent_id)
+        || state
+            .open
+            .iter()
+            .any(|q| held_ids.contains(q.id.as_str()) && q.agent_id == agent_id);
+    let mut ids = Vec::new();
+    for question in holders.into_iter().chain(direct) {
+        if !held_ids.contains(question.id.as_str()) && !ids.iter().any(|id| id == &question.id) {
+            ids.push(question.id.clone());
+        }
+    }
+    (ids, wakes_target)
+}
+
+fn browser_profile_label(core: &Core, profile_id: Option<&str>) -> Option<String> {
+    let id = profile_id.map(str::trim).filter(|id| !id.is_empty())?;
+    let list = super::browser_profiles::list(core);
+    let Some(profile) = list
+        .profiles
+        .into_iter()
+        .find(|profile| profile.id == id || profile.slug == id)
+    else {
+        return Some(id.to_owned());
+    };
+    if profile.name.trim().is_empty() || profile.name.eq_ignore_ascii_case(&profile.slug) {
+        Some(profile.slug)
+    } else {
+        Some(format!("{} ({})", profile.slug, profile.name))
+    }
+}
+
+fn browser_tab_context(url: &str, title: &str, profile: Option<&str>) -> String {
+    let url = url.trim();
+    let title = title.trim();
+    let mut meta = Vec::new();
+    if !title.is_empty() && title != url {
+        meta.push(format!("\"{title}\""));
+    }
+    if let Some(profile) = profile.map(str::trim).filter(|profile| !profile.is_empty()) {
+        meta.push(format!("profile: {profile}"));
+    }
+    match (url.is_empty(), meta.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!(" ({})", meta.join(", ")),
+        (false, true) => format!(" at {url}"),
+        (false, false) => format!(" at {url} ({})", meta.join(", ")),
+    }
+}

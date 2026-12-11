@@ -1126,6 +1126,38 @@ pub(crate) async fn step_from_person(
     deliver(core, &target, letter).await
 }
 
+pub(crate) async fn browser_handoff_from_person(
+    core: &Arc<Core>,
+    to: String,
+    text: String,
+) -> Result<Value, String> {
+    let target = {
+        let core = core.clone();
+        blocking(move || {
+            listed(&core)
+                .into_iter()
+                .find(|agent| agent.agent_id == to)
+                .ok_or_else(|| "that agent is gone".into())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    person_wrote(core, &target.agent_id);
+    core.workspaces().woke(&target.agent_id);
+    let mut letter = Letter::from_sender(
+        Sender::Sikemux,
+        MessageKind::Message,
+        text,
+        Some(
+            "Sent by Sikemux because the person handed this live browser tab to you from the desk."
+                .to_owned(),
+        ),
+    );
+    letter.awaited = true;
+    letter.waits = true;
+    deliver(core, &target, letter).await
+}
+
 /// Sends an agent back to work its turn ended on, saying `why`. It starts a turn when the agent is
 /// at rest, where a notice would be dropped. Fails when the agent has stopped or is gone.
 pub(crate) async fn send_back(
