@@ -1139,7 +1139,7 @@ impl Workbench {
             !self
                 .editors
                 .read(cx)
-                .is_dirty(&crate::editor::FileKey::new(self.place(), target))
+                .is_dirty(&crate::editor::FileKey::new(self.place(), target), cx)
         };
         match crate::pane_kind::of(*kind).separable {
             Separable::Always => Some((view, *kind)),

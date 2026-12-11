@@ -15,29 +15,57 @@ pub(crate) fn delimiter(extension: &str, text: &str) -> u8 {
     if matches!(extension, "tsv" | "tab") {
         return b'\t';
     }
+    let bytes = text
+        .as_bytes()
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(text.as_bytes());
     let mut rows: Vec<[usize; 3]> = Vec::new();
     let mut counts = [0usize; 3];
-    let (mut quoted, mut first) = (false, None);
-    for &byte in text.as_bytes().iter().chain(b"\n") {
+    let (mut quoted, mut at_field_start, mut comment, mut first) = (false, true, false, None);
+    let mut i = 0;
+    while i <= bytes.len() {
+        let byte = bytes.get(i).copied().unwrap_or(b'\n');
+        i += 1;
         if byte == b'\n' && !quoted {
-            if first.is_some_and(|first| first != b'#') {
+            if !comment && first.is_some() {
                 rows.push(counts);
                 if rows.len() == GUESSED_LINES {
                     break;
                 }
             }
-            (counts, first) = ([0; 3], None);
+            (counts, at_field_start, comment, first) = ([0; 3], true, false, None);
             continue;
         }
-        if first.is_none() && !byte.is_ascii_whitespace() {
-            first = Some(byte);
+        if comment {
+            continue;
         }
-        if byte == b'"' {
-            quoted = !quoted;
+        if quoted {
+            if byte == b'"' {
+                if bytes.get(i) == Some(&b'"') {
+                    i += 1;
+                } else {
+                    quoted = false;
+                }
+            }
+            continue;
+        }
+        if first.is_none() && (byte == b'\t' || !byte.is_ascii_whitespace()) {
+            first = Some(byte);
+            if byte == b'#' {
+                comment = true;
+                continue;
+            }
+        }
+        if byte == b'"' && at_field_start {
+            quoted = true;
+            at_field_start = false;
         } else if let Some(ix) = CANDIDATES.iter().position(|&candidate| candidate == byte) {
             if let Some(count) = counts.get_mut(ix) {
-                *count += usize::from(!quoted);
+                *count += 1;
             }
+            at_field_start = true;
+        } else if byte != b'\r' {
+            at_field_start = false;
         }
     }
     let mut best = (b',', (0, 0));

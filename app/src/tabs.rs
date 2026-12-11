@@ -609,7 +609,7 @@ fn strip_tab(
                 && bench
                     .editors
                     .read(cx)
-                    .is_dirty(&crate::editor::FileKey::new(bench.place(), target));
+                    .is_dirty(&crate::editor::FileKey::new(bench.place(), target), cx);
             let file_icon = (kind == PaneKind::Files)
                 .then(|| Path::new(target).file_name())
                 .flatten()
@@ -792,7 +792,7 @@ impl TabMenu {
                         !bench
                             .editors
                             .read(cx)
-                            .is_dirty(&crate::editor::FileKey::new(bench.place(), path)),
+                            .is_dirty(&crate::editor::FileKey::new(bench.place(), path), cx),
                     )),
                     _ => None,
                 })

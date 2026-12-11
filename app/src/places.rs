@@ -87,7 +87,7 @@ impl Workbench {
         let unsaved = self
             .editors
             .read(cx)
-            .unsaved_under(&place, &project.path)
+            .unsaved_under(&place, &project.path, cx)
             .count();
         let path = project.path.clone();
         let close = move |bench: &mut Workbench| {
