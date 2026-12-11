@@ -561,7 +561,7 @@ calls! { core, client, method, params;
     "stripShell" = StripShell: Full => super::spare::strip_shell(&core, params).await?,
     "openSshTerminal" = OpenSshTerminal: Full, counted => super::spare::open_ssh_terminal(&core, params).await?,
     "takeSpareShell": NoDevice => answer(super::spare::take(&core, parse(params)?)),
-    "themes" = Themes: Watch => super::themes::listed(&core),
+    "themes" = Themes: Watch, any_program => super::themes::listed(&core),
     "themePalette" = ThemePalette: Watch => super::themes::palette_of(params.theme, core.preferences().get().contrast),
     "saveTheme" = SaveTheme: Owner => super::themes::save(&core, params.theme)?,
     "deleteTheme" = DeleteTheme: Owner => super::themes::delete(&core, &params.id)?,
@@ -577,7 +577,7 @@ calls! { core, client, method, params;
     "outsideAccess" = OutsideAccess: NoDevice => core.outside().view(),
     "answerOutside" = AnswerOutside: NoDevice, signs("Let a program outside Sikemux drive your chats."), counted => super::outside::answer(&core, params)?,
     "changeOutside" = ChangeOutside: NoDevice, signs("Change what a program outside Sikemux may do with your chats."), counted => super::outside::change(&core, params)?,
-    "hosts" = Hosts: Watch => super::hosts::rows(&core),
+    "hosts" = Hosts: Watch, any_program => super::hosts::rows_for_peer(&core, &client.peer),
     "hostStats" = HostStats: Watch => super::host_stats::read(&core, params),
     "hostDiagnosis" = HostDiagnosis: Watch => super::diagnosis::diagnose(&core, params),
     "appIcon" = AppIcon: Watch => super::host_stats::apps::icon(&core, params).await?,
@@ -1038,6 +1038,53 @@ mod tests {
             assert!(
                 permit(&peer, owner_full, needs).is_ok(),
                 "{method} must permit owner full devices"
+            );
+        }
+    }
+
+    #[test]
+    fn hosts_and_themes_allow_local_read_while_mutations_stay_app_only() {
+        let setup = crate::server::access::Setup {
+            signed_in: true,
+            paired: true,
+            app_signed: true,
+        };
+        let unpaired = Peer::Device {
+            id: "unpaired".into(),
+        };
+        for method in ["hosts", "themes"] {
+            let entry = row(method);
+            let rule = crate::server::access::Rule::new(entry.needs, entry.program, entry.signs);
+            assert!(
+                !rule.only_the_app(setup),
+                "{method} must be readable by Peer::Local (TUI/CLI) without APP_ONLY refusal"
+            );
+            assert!(
+                matches!(rule.needs, Needs::Watch),
+                "{method} must still require Needs::Watch for remote devices"
+            );
+            assert!(
+                permit(&unpaired, None, rule.needs).is_err(),
+                "{method} must reject unpaired devices"
+            );
+        }
+        for method in [
+            "hostInstalledFrom",
+            "installHost",
+            "hostSetup",
+            "dismissHostSetup",
+            "linkHost",
+            "openOnHost",
+            "moveChatToHost",
+            "sendSession",
+            "saveTheme",
+            "deleteTheme",
+        ] {
+            let entry = row(method);
+            let rule = crate::server::access::Rule::new(entry.needs, entry.program, entry.signs);
+            assert!(
+                rule.only_the_app(setup),
+                "{method} must remain app-only for Peer::Local"
             );
         }
     }

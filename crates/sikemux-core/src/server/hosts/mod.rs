@@ -69,7 +69,7 @@ use calls::HostAsk;
 pub use install::{AliasParams as HostAliasParams, SetUpWork, SetupEnded, SetupRow};
 pub(crate) use join::link_host;
 pub(crate) use link::{Failed, LINK_ALPN};
-pub(crate) use listed::{installed_from, rows};
+pub(crate) use listed::{installed_from, rows, rows_for_peer};
 pub use listed::{HostRow, Reach as HostReach};
 pub(crate) use outbox::Sending;
 pub use probe::{Found as HostFound, Unanswered as HostUnanswered};
