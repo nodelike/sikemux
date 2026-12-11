@@ -11,10 +11,15 @@ settle 3
 snap table
 dclick 1011,294
 settle 1
-type "Leave with neighbour" 60
+type "Leave with neighbour, side door" 60
 settle 1
 snap editing
-key escape
+key enter
+settle 2
+snap edited
+click 1034,60
+settle 2
+snap edited-text
 open budget.xlsx
 settle 4
 snap workbook

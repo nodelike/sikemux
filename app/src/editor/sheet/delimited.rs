@@ -1,7 +1,9 @@
 //! Comma and tab separated text read as a grid. A quoted field keeps its delimiters and
 //! line breaks, a line starting with `#` is a comment, and rows hold any number of fields.
 
-use super::grid::{Builder, Grid, RowKind};
+use std::ops::Range;
+
+use super::grid::{Builder, Grid, Row, RowKind};
 
 /// How many lines a `.csv` file's delimiter is guessed from.
 const GUESSED_LINES: usize = 20;
@@ -40,7 +42,52 @@ pub(crate) fn parse(text: String, delimiter: u8) -> Grid {
     let mut built = Builder::default();
     read(text.as_bytes(), delimiter, &mut built);
     built.text = text;
-    built.finish()
+    let mut grid = built.finish();
+    grid.delimiter = Some(delimiter);
+    grid
+}
+
+/// A change to a delimited text: what lies over `range` now, and what to put there.
+pub(crate) struct Edit {
+    pub range: Range<usize>,
+    pub was: String,
+    pub with: String,
+}
+
+/// The change to the grid's text that makes the cell read `value`, adding fields to a row
+/// too short to hold it; none when nothing changes or the grid isn't delimited text.
+pub(crate) fn edit(grid: &Grid, row: Row, column: usize, value: &str) -> Option<Edit> {
+    let delimiter = grid.delimiter?;
+    if !matches!(row.kind, RowKind::Cells | RowKind::Names) {
+        return None;
+    }
+    let field = field(value, delimiter, column == 0);
+    let (range, with) = match grid.field(row, column) {
+        Some(range) => (range, field),
+        None if value.is_empty() => return None,
+        None => {
+            let end = grid.field(row, (row.count as usize).checked_sub(1)?)?.end;
+            let missing = column + 1 - row.count as usize;
+            let delimiters = char::from(delimiter).to_string().repeat(missing);
+            (end..end, delimiters + &field)
+        }
+    };
+    let was = grid.raw(range.clone())?.to_owned();
+    (was != with).then_some(Edit { range, was, with })
+}
+
+/// The value written as a field, quoted as RFC 4180 has it when it holds the delimiter, a
+/// quote or a line break, and when it would otherwise start a row read as a comment.
+fn field(value: &str, delimiter: u8, first: bool) -> String {
+    let needs_quotes = value
+        .bytes()
+        .any(|byte| byte == delimiter || matches!(byte, b'"' | b'\n' | b'\r'))
+        || (first && value.trim_start().starts_with('#'));
+    if needs_quotes {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
 }
 
 fn read(bytes: &[u8], delimiter: u8, built: &mut Builder) {

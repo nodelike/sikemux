@@ -1784,12 +1784,31 @@ fn show_rendered(
                 return;
             }
             let table = sheet::table(window, cx);
+            let (written, writer) = (key.clone(), bench.clone());
+            let writes: sheet::Writes = Rc::new(move |edit, window, cx| {
+                let editors = writer.upgrade()?.read(cx).editors.clone();
+                let state = editors.read(cx).open.get(&written)?.state.clone();
+                state.update(cx, |state, cx| {
+                    if state.value().get(edit.range.clone()) != Some(edit.was.as_str()) {
+                        return None;
+                    }
+                    state.set_selected_range(edit.range.clone(), cx);
+                    state.replace(edit.with.clone(), window, cx);
+                    Some(state.value().to_string())
+                })
+            });
+            sheet::set_writes(&table, writes, cx);
             let opened = key.clone();
             let events = window.subscribe(&table, cx, move |table, event, window, cx| {
                 let gpui_kit::component::table::TableEvent::DoubleClickedCell(row, column) = event
                 else {
                     return;
                 };
+                if table.update(cx, |table, cx| {
+                    sheet::edit(table, *row, *column, window, cx)
+                }) {
+                    return;
+                }
                 let Some((line, column)) = sheet::place(table.read(cx), *row, *column) else {
                     return;
                 };
