@@ -212,6 +212,7 @@ pub enum ChatCommand {
         text: String,
         paths: Vec<String>,
         context: Vec<ChatContext>,
+        shown: bool,
         whose: Whose,
         reply: oneshot::Sender<Result<native::Steered, String>>,
     },

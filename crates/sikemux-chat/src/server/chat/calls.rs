@@ -54,7 +54,16 @@ pub async fn steer_chat(
     core.workspaces().person_said(agent_id);
     (core.chat_above().chief_person_wrote)(core, agent_id);
     super::wake_for_message(core, agent_id, &mut context).await?;
-    let steered = super::steer(core, agent_id, text, paths, context, super::Whose::PERSON).await?;
+    let steered = super::steer(
+        core,
+        agent_id,
+        text,
+        paths,
+        context,
+        super::Whose::PERSON,
+        false,
+    )
+    .await?;
     Ok(steered.word().to_owned())
 }
 

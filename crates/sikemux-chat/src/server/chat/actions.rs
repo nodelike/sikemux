@@ -343,6 +343,7 @@ pub async fn steer(
     paths: Vec<String>,
     mut context: Vec<ChatContext>,
     whose: super::Whose,
+    shown: bool,
 ) -> CoreResult<native::Steered> {
     mentions::fill(core, agent_id, &mut context);
     (core.chat_above().messages_person_wrote)(core, agent_id);
@@ -351,6 +352,7 @@ pub async fn steer(
         text,
         paths,
         context,
+        shown,
         whose,
         reply,
     })?;

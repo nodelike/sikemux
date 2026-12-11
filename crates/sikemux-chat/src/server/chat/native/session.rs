@@ -1513,9 +1513,10 @@ impl<B: Backend> Running<'_, B> {
                 text,
                 paths,
                 context,
+                shown,
                 whose,
                 reply,
-            } => self.steer(text, paths, context, whose, reply),
+            } => self.steer(text, paths, context, shown, whose, reply),
             ChatCommand::StopTask { task_id } => {
                 if let Err(error) = self.backend.stop_task(&task_id).await {
                     self.chat.error(error_message(error));
@@ -1847,6 +1848,7 @@ impl<B: Backend> Running<'_, B> {
         text: String,
         paths: Vec<String>,
         context: Vec<ChatContext>,
+        shown: bool,
         whose: Whose,
         reply: tokio::sync::oneshot::Sender<Result<Steered, String>>,
     ) {
@@ -1866,7 +1868,7 @@ impl<B: Backend> Running<'_, B> {
         let chat = self.chat.clone();
         tokio::spawn(async move {
             let result = steering.await;
-            if result == Ok(Steered::Injected) {
+            if !shown && result == Ok(Steered::Injected) {
                 chat.record_prompt(None, &prompt.text, &prompt.paths, &prompt.context, whose);
             }
             let _ = reply.send(result);
@@ -2610,5 +2612,228 @@ mod tests {
             online_rebind.replay.as_ref().map(|r| r.text.as_str()),
             Some("wake trigger while offline")
         );
+    }
+
+    struct SlowSteerBackend {
+        sink: Sink,
+        steer_gate: Arc<tokio::sync::Notify>,
+    }
+
+    impl Backend for SlowSteerBackend {
+        type Reply = Value;
+
+        async fn start(
+            launch: &ChatLaunch,
+            _brief: Option<&str>,
+            sink: Sink,
+        ) -> Result<(Self, Opened), String> {
+            Ok((
+                Self {
+                    sink,
+                    steer_gate: Arc::new(tokio::sync::Notify::new()),
+                },
+                Opened {
+                    session_id: launch
+                        .resume_id
+                        .clone()
+                        .unwrap_or_else(|| "ses-steer".to_owned()),
+                    capabilities: json!({ "steering": true }),
+                    setup: json!({}),
+                },
+            ))
+        }
+
+        async fn prompt(&mut self, _turn: u64, _prompt: Prompt) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn steer(
+            &mut self,
+            _prompt: Prompt,
+        ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+            let gate = self.steer_gate.clone();
+            async move {
+                gate.notified().await;
+                Ok(Steered::Injected)
+            }
+        }
+
+        async fn cancel(&mut self) -> Result<(), String> {
+            self.steer_gate.notify_one();
+            self.sink
+                .end_turn(1, TurnEnd::Completed(json!({ "stopReason": "end_turn" })));
+            Ok(())
+        }
+
+        async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+
+        async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        async fn closed(&self) -> String {
+            std::future::pending().await
+        }
+
+        fn pid(&self) -> u32 {
+            1
+        }
+
+        async fn release(self) -> Result<(Value, Released), String> {
+            Err("unused".into())
+        }
+
+        fn adopt(
+            _launch: &ChatLaunch,
+            _sink: Sink,
+            _state: Value,
+            _agent: (Process, Writer, Lines),
+        ) -> Result<Self, String> {
+            Err("unused".into())
+        }
+
+        fn responder(&self, _reply: Self::Reply) -> Respond {
+            Box::new(|_| {})
+        }
+    }
+
+    #[tokio::test]
+    async fn steered_second_message_with_shown_stays_visible_in_order_without_duplicates() {
+        let launch = ChatLaunch {
+            agent_id: "agent-steer".to_owned(),
+            provider: "antigravity".to_owned(),
+            program: std::path::PathBuf::from("agy"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            permission_mode: PermissionMode::Bypass,
+            model: None,
+            model_provider: None,
+            effort: None,
+            resume_id: None,
+            mcp_servers: Vec::new(),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+        let chat_run = chat.clone();
+        let handle = tokio::spawn(async move {
+            run::<SlowSteerBackend>(
+                chat_run,
+                launch,
+                &mut rx,
+                Begin::Start {
+                    rebind: None,
+                    notice: None,
+                },
+            )
+            .await
+        });
+
+        let _ = chat.send(ChatCommand::Prompt {
+            message_id: Some("m1".to_owned()),
+            text: "first message".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::PERSON,
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if chat.prompted() && chat.can_steer() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first turn active and steerable");
+
+        chat.record_prompt(None, "second message", &[], &[], Whose::PERSON);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::Steer {
+            text: "second message".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: true,
+            whose: Whose::PERSON,
+            reply: reply_tx,
+        });
+
+        let prompt_texts = |chat: &Chat| -> Vec<String> { chat.feed.persons_words(10_000, 1_000) };
+        assert_eq!(prompt_texts(&chat), vec!["first message", "second message"]);
+
+        let _ = chat.send(ChatCommand::Cancel);
+        let steered = tokio::time::timeout(std::time::Duration::from_secs(2), reply_rx)
+            .await
+            .expect("steer replied")
+            .expect("oneshot ok")
+            .expect("steer ok");
+        assert_eq!(steered, Steered::Injected);
+        assert_eq!(prompt_texts(&chat), vec!["first message", "second message"]);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !chat.prompted() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first turn ended");
+
+        chat.record_prompt(None, "third after turn end", &[], &[], Whose::PERSON);
+        let (reply2_tx, reply2_rx) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::Steer {
+            text: "third after turn end".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: true,
+            whose: Whose::PERSON,
+            reply: reply2_tx,
+        });
+        let steered2 = tokio::time::timeout(std::time::Duration::from_secs(2), reply2_rx)
+            .await
+            .expect("second steer replied")
+            .expect("oneshot ok")
+            .expect("steer ok");
+        assert_eq!(steered2, Steered::PromptRequired);
+
+        let _ = chat.send(ChatCommand::Prompt {
+            message_id: Some("m3".to_owned()),
+            text: "third after turn end".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: true,
+            whose: Whose::PERSON,
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if chat.prompted() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fallback prompt started new turn");
+        assert_eq!(
+            prompt_texts(&chat),
+            vec!["first message", "second message", "third after turn end"]
+        );
+
+        handle.abort();
     }
 }

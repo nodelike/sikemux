@@ -51,6 +51,8 @@ pub struct Asked {
 }
 
 const COMPACT: &str = "compact";
+const IDLE_COMPACT_WAIT: Duration = Duration::from_secs(60);
+const COMPACT_CANCEL_SETTLE: Duration = Duration::from_secs(2);
 const MID_TURN_BOUNDARY_DEBOUNCE: Duration = Duration::from_millis(250);
 const MID_TURN_CONTINUE: &str = "Context was automatically compacted near its window limit. Continue your task from where you left off without repeating completed work.";
 
@@ -338,6 +340,57 @@ fn combine_buffered_steers(
     (texts.join("\n\n"), paths, context)
 }
 
+fn is_command_request(request: &Value) -> bool {
+    request
+        .get("prompt")
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.first())
+        .and_then(|block| block.get("text"))
+        .and_then(Value::as_str)
+        .is_some_and(|text| command_parts(text).is_some())
+}
+
+fn append_steered_blocks(
+    request: &mut Value,
+    steered: Vec<BufferedSteer>,
+    embedded_context: bool,
+    images: bool,
+) -> Result<(), String> {
+    let (text, paths, context) = combine_buffered_steers(Vec::new(), steered, None);
+    if text.is_empty() && paths.is_empty() && context.is_empty() {
+        return Ok(());
+    }
+    let blocks = with_pictures(
+        prompt_blocks(text, paths, context, embedded_context)?,
+        images,
+    );
+    let mut extra = serde_json::to_value(blocks)
+        .map_err(|error| error.to_string())?
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(prompt) = request.get_mut("prompt").and_then(Value::as_array_mut) {
+        if prompt
+            .last()
+            .and_then(|block| block.get("type"))
+            .and_then(Value::as_str)
+            == Some("text")
+        {
+            if let Some(text) = extra
+                .first_mut()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|block| block.get_mut("text"))
+            {
+                if let Some(s) = text.as_str() {
+                    *text = Value::String(format!("\n\n{s}"));
+                }
+            }
+        }
+        prompt.extend(extra);
+    }
+    Ok(())
+}
+
 /// The turn last prompted, the last one asked to stop while it ran, and
 /// whether the agent's output has closed.
 #[derive(Default, Serialize, Deserialize)]
@@ -401,6 +454,10 @@ struct Turns {
     mid_turn_compactions: u32,
     #[serde(default)]
     steered_during_compact: Vec<BufferedSteer>,
+    #[serde(skip)]
+    prompt_waiting: Option<u64>,
+    #[serde(skip)]
+    cancel_retrying: u32,
     #[serde(skip)]
     embedded_context: bool,
     #[serde(skip)]
@@ -585,6 +642,14 @@ struct Driver {
     asked_questions: Arc<antigravity::AskedQuestions>,
 }
 
+struct PromptTarget {
+    session_id: String,
+    embedded_context: bool,
+    images: bool,
+    ready_at: Option<tokio::time::Instant>,
+    compact_wait: Duration,
+}
+
 impl Driver {
     async fn call(
         &self,
@@ -593,6 +658,283 @@ impl Driver {
         wait: Option<Duration>,
     ) -> Result<Value, String> {
         call(&self.rpc, method, message, wait).await
+    }
+
+    fn begin_prompt(&self, turn: u64, target: PromptTarget, prompt: Prompt) -> Result<(), String> {
+        let PromptTarget {
+            session_id,
+            embedded_context,
+            images,
+            ready_at,
+            compact_wait,
+        } = target;
+        let manual_compact = command_parts(&prompt.text).is_some_and(|(name, _)| {
+            name.eq_ignore_ascii_case(COMPACT) || name.eq_ignore_ascii_case(self.compact)
+        });
+        let is_command = command_parts(&prompt.text).is_some();
+        let blocks = prompt_blocks(
+            in_own_words(prompt.text, self.compact),
+            prompt.paths,
+            prompt.context,
+            embedded_context,
+        )?;
+        let blocks = with_pictures(blocks, images);
+        let request = params(PromptRequest::new(session_id.clone(), blocks))?;
+        let (compact_done, defer) = {
+            let mut turns = self.turns.locked();
+            turns.prompted = turn;
+            turns.unanswered = 1;
+            turns.unprompted = false;
+            turns.manual_compact_turn = manual_compact.then_some(turn);
+            turns.session_id = session_id.clone();
+            turns.embedded_context = embedded_context;
+            turns.images = images;
+            turns.in_flight_tools.clear();
+            turns.turn_had_tools = false;
+            turns.started_tool_ids.clear();
+            turns.missing_mcp_tool_ids.clear();
+            turns.missing_sikemux_tools = false;
+            turns.pending_permissions = 0;
+            turns.mid_turn_compact = MidTurnCompact::Idle;
+            turns.mid_turn_compact_continued = false;
+            turns.next_compact_at = turns.compact_threshold();
+            turns.mid_turn_compactions = 0;
+            turns.steered_during_compact.clear();
+            turns.cancel_retrying = 0;
+            turns.boundary_token = turns.boundary_token.wrapping_add(1);
+            turns.log = None;
+            let compact_done = turns
+                .compacting
+                .then(|| turns.compact_done.clone().notified_owned());
+            let wait_ready = ready_at.is_some_and(|at| {
+                !at.saturating_duration_since(tokio::time::Instant::now())
+                    .is_zero()
+            });
+            let defer = compact_done.is_some() || wait_ready || self.antigravity;
+            turns.prompt_waiting = defer.then_some(turn);
+            (compact_done, defer)
+        };
+        if !defer {
+            return self.send_prompt(turn, request);
+        }
+        let driver = self.clone();
+        tokio::spawn(async move {
+            driver
+                .dispatch_prompt(
+                    turn,
+                    session_id,
+                    ready_at,
+                    compact_done.map(|done| (done, compact_wait)),
+                    is_command,
+                    request,
+                )
+                .await;
+        });
+        Ok(())
+    }
+
+    fn cancel_waiting_prompt(&self, turn: u64) {
+        let gone = {
+            let mut turns = self.turns.locked();
+            if turns.prompt_waiting != Some(turn) {
+                return;
+            }
+            turns.prompt_waiting = None;
+            turns.unanswered = 0;
+            turns.log = None;
+            turns.steered_during_compact.clear();
+            turns.gone
+        };
+        if !gone {
+            self.sink.end_turn(
+                turn,
+                TurnEnd::Completed(json!({ "stopReason": "cancelled" })),
+            );
+        }
+    }
+
+    fn fail_waiting_prompt(&self, turn: u64, error: String) {
+        let gone = {
+            let mut turns = self.turns.locked();
+            if turns.prompt_waiting != Some(turn) {
+                return;
+            }
+            turns.prompt_waiting = None;
+            turns.unanswered = 0;
+            turns.log = None;
+            turns.steered_during_compact.clear();
+            turns.gone
+        };
+        if !gone {
+            self.sink.end_turn(turn, TurnEnd::Refused(error));
+        }
+    }
+
+    async fn dispatch_prompt(
+        &self,
+        turn: u64,
+        session_id: String,
+        ready_at: Option<tokio::time::Instant>,
+        compacting: Option<(tokio::sync::futures::OwnedNotified, Duration)>,
+        is_command: bool,
+        mut request: Value,
+    ) {
+        if let Some(ready_at) = ready_at {
+            loop {
+                let remaining = ready_at.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let settled = {
+                    let turns = self.turns.locked();
+                    if turns.gone || turns.prompted != turn {
+                        return;
+                    }
+                    if turns.cancelled == turn {
+                        drop(turns);
+                        self.cancel_waiting_prompt(turn);
+                        return;
+                    }
+                    turns.prompt_settled.clone().notified_owned()
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(remaining) => break,
+                    () = settled => {}
+                }
+            }
+        }
+        if let Some((done, compact_wait)) = compacting {
+            let deadline = tokio::time::Instant::now() + compact_wait;
+            tokio::pin!(done);
+            let mut timed_out = false;
+            loop {
+                let settled = {
+                    let turns = self.turns.locked();
+                    if turns.gone || turns.prompted != turn {
+                        return;
+                    }
+                    if turns.cancelled == turn {
+                        drop(turns);
+                        self.cancel_waiting_prompt(turn);
+                        return;
+                    }
+                    if !turns.compacting {
+                        break;
+                    }
+                    turns.prompt_settled.clone().notified_owned()
+                };
+                tokio::select! {
+                    () = &mut done => break,
+                    () = tokio::time::sleep_until(deadline) => {
+                        timed_out = true;
+                        break;
+                    }
+                    () = settled => {}
+                }
+            }
+            if timed_out {
+                let compact_settled = {
+                    let mut turns = self.turns.locked();
+                    let was = std::mem::take(&mut turns.compacting);
+                    if was {
+                        turns.compact_done.notify_waiters();
+                        Some(turns.prompt_settled.clone().notified_owned())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(compact_settled) = compact_settled {
+                    if let Ok(cancel) = params(CancelNotification::new(session_id.clone())) {
+                        let _ = self.rpc.notify(AGENT_METHOD_NAMES.session_cancel, cancel);
+                    }
+                    self.sink.compaction_over();
+                    let _ = tokio::time::timeout(COMPACT_CANCEL_SETTLE, compact_settled).await;
+                }
+            }
+        }
+        {
+            let turns = self.turns.locked();
+            if turns.gone || turns.prompted != turn {
+                return;
+            }
+            if turns.cancelled == turn {
+                drop(turns);
+                self.cancel_waiting_prompt(turn);
+                return;
+            }
+        }
+        let log = if self.antigravity {
+            let lookup = session_id.clone();
+            let last =
+                tokio::task::spawn_blocking(move || sessions::antigravity::last_step(&lookup))
+                    .await
+                    .unwrap_or(-1);
+            Some((session_id.clone(), last))
+        } else {
+            None
+        };
+        let (steered, embedded_context, images) = {
+            let mut turns = self.turns.locked();
+            if turns.gone || turns.prompted != turn {
+                return;
+            }
+            if turns.cancelled == turn {
+                drop(turns);
+                self.cancel_waiting_prompt(turn);
+                return;
+            }
+            turns.log = log;
+            let steered = if !is_command {
+                std::mem::take(&mut turns.steered_during_compact)
+            } else {
+                Vec::new()
+            };
+            (steered, turns.embedded_context, turns.images)
+        };
+        if !steered.is_empty() {
+            if let Err(error) =
+                append_steered_blocks(&mut request, steered, embedded_context, images)
+            {
+                self.fail_waiting_prompt(turn, error);
+                return;
+            }
+        }
+        if let Err(error) = self.send_prompt(turn, request) {
+            self.fail_waiting_prompt(turn, error);
+            return;
+        }
+        let late_steered = {
+            let mut turns = self.turns.locked();
+            if turns.prompt_waiting == Some(turn) {
+                turns.prompt_waiting = None;
+            }
+            if !is_command
+                && turns.prompted == turn
+                && turns.unanswered > 0
+                && turns.cancelled != turn
+                && !turns.gone
+                && turns.mid_turn_compact == MidTurnCompact::Idle
+                && !turns.compacting
+                && turns.cancel_retrying == 0
+                && !turns.steered_during_compact.is_empty()
+            {
+                let steered = std::mem::take(&mut turns.steered_during_compact);
+                turns.unanswered += 1;
+                Some((steered, turns.embedded_context, turns.images))
+            } else {
+                None
+            }
+        };
+        if let Some((steered, embedded_context, images)) = late_steered {
+            let (text, paths, context) = combine_buffered_steers(Vec::new(), steered, None);
+            let sent = prompt_blocks(text, paths, context, embedded_context)
+                .map(|blocks| with_pictures(blocks, images))
+                .and_then(|blocks| params(PromptRequest::new(session_id, blocks)))
+                .and_then(|req| self.send_prompt(turn, req));
+            if sent.is_err() {
+                self.turns.locked().carried_on(turn);
+            }
+        }
     }
 
     fn send_prompt(&self, turn: u64, request: Value) -> Result<(), String> {
@@ -618,7 +960,7 @@ impl Driver {
         Ok(())
     }
 
-    async fn drive_prompt(&self, turn: u64, request: Value, mut sent: Sent) {
+    async fn drive_prompt(&self, turn: u64, mut request: Value, mut sent: Sent) {
         let mut attempt = 0;
         loop {
             let answer = sent.answer(None).await;
@@ -636,7 +978,7 @@ impl Driver {
             };
             attempt += 1;
             let settled = {
-                let turns = self.turns.locked();
+                let mut turns = self.turns.locked();
                 if turns.gone || turns.prompted != turn {
                     return;
                 }
@@ -645,20 +987,41 @@ impl Driver {
                     self.answered(turn, Ok(json!({ "stopReason": "cancelled" })));
                     return;
                 }
+                turns.cancel_retrying += 1;
                 turns.prompt_settled.clone().notified_owned()
             };
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 () = settled => {}
             }
-            {
-                let turns = self.turns.locked();
+            let (steered, embedded_context, images) = {
+                let mut turns = self.turns.locked();
+                turns.cancel_retrying = turns.cancel_retrying.saturating_sub(1);
                 if turns.gone || turns.prompted != turn {
                     return;
                 }
                 if turns.cancelled == turn {
                     drop(turns);
                     self.answered(turn, Ok(json!({ "stopReason": "cancelled" })));
+                    return;
+                }
+                let merge = !is_command_request(&request)
+                    && turns.manual_compact_turn != Some(turn)
+                    && turns.mid_turn_compact == MidTurnCompact::Idle
+                    && !turns.compacting
+                    && turns.prompt_waiting.is_none();
+                let steered = if merge {
+                    std::mem::take(&mut turns.steered_during_compact)
+                } else {
+                    Vec::new()
+                };
+                (steered, turns.embedded_context, turns.images)
+            };
+            if !steered.is_empty() {
+                if let Err(error) =
+                    append_steered_blocks(&mut request, steered, embedded_context, images)
+                {
+                    self.answered(turn, Err(json!({ "message": error })));
                     return;
                 }
             }
@@ -845,8 +1208,16 @@ impl Driver {
             let mut turns = self.turns.locked();
             turns.embedded_context = embedded_context;
             turns.images = images;
-            if turns.mid_turn_compact != MidTurnCompact::Idle || turns.compacting {
-                if turns.mid_turn_compacting() && turns.mid_turn_compact_continued {
+            let waiting_or_retrying =
+                turns.prompt_waiting == Some(turns.prompted) || turns.cancel_retrying > 0;
+            if turns.mid_turn_compact != MidTurnCompact::Idle
+                || turns.compacting
+                || waiting_or_retrying
+            {
+                if !waiting_or_retrying
+                    && turns.mid_turn_compacting()
+                    && turns.mid_turn_compact_continued
+                {
                     buffered = turns.steered_during_compact.clone();
                     if !buffered.is_empty() {
                         let (text, paths, context) = combine_buffered_steers(
@@ -1446,6 +1817,7 @@ impl Driver {
             Purpose::Compact(_) => {
                 let (was_compacting, used) = {
                     let mut turns = self.turns.locked();
+                    turns.prompt_settled.notify_waiters();
                     let was = std::mem::take(&mut turns.compacting);
                     if was {
                         turns.compact_done.notify_waiters();
@@ -2393,88 +2765,17 @@ impl Backend for Acp {
     }
 
     async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
-        if let Some(ready_at) = self.mcp_ready_after.take() {
-            let remaining = ready_at.saturating_duration_since(tokio::time::Instant::now());
-            if !remaining.is_zero() {
-                tokio::time::sleep(remaining).await;
-            }
-        }
-        let compacting = {
-            let turns = self.driver.turns.locked();
-            turns
-                .compacting
-                .then(|| turns.compact_done.clone().notified_owned())
-        };
-        if let Some(done) = compacting {
-            if tokio::time::timeout(Duration::from_secs(60), done)
-                .await
-                .is_err()
-            {
-                let was_compacting = {
-                    let mut turns = self.driver.turns.locked();
-                    let was = std::mem::take(&mut turns.compacting);
-                    if was {
-                        turns.compact_done.notify_waiters();
-                    }
-                    was
-                };
-                if was_compacting {
-                    if let Ok(cancel) =
-                        params(CancelNotification::new(self.kept.session_id.clone()))
-                    {
-                        let _ = self
-                            .driver
-                            .rpc
-                            .notify(AGENT_METHOD_NAMES.session_cancel, cancel);
-                    }
-                    self.driver.sink.compaction_over();
-                }
-            }
-        }
-        let manual_compact = command_parts(&prompt.text).is_some_and(|(name, _)| {
-            name.eq_ignore_ascii_case(COMPACT) || name.eq_ignore_ascii_case(self.driver.compact)
-        });
-        let blocks = prompt_blocks(
-            in_own_words(prompt.text, self.driver.compact),
-            prompt.paths,
-            prompt.context,
-            self.kept.embedded_context,
-        )?;
-        let blocks = with_pictures(blocks, self.kept.images);
-        let request = params(PromptRequest::new(self.kept.session_id.clone(), blocks))?;
-        let log = if self.driver.antigravity {
-            let session = self.kept.session_id.clone();
-            let lookup = session.clone();
-            let last =
-                tokio::task::spawn_blocking(move || sessions::antigravity::last_step(&lookup))
-                    .await
-                    .unwrap_or(-1);
-            Some((session, last))
-        } else {
-            None
-        };
-        {
-            let mut turns = self.driver.turns.locked();
-            turns.prompted = turn;
-            turns.unanswered = 1;
-            turns.unprompted = false;
-            turns.manual_compact_turn = manual_compact.then_some(turn);
-            turns.session_id = self.kept.session_id.clone();
-            turns.in_flight_tools.clear();
-            turns.turn_had_tools = false;
-            turns.started_tool_ids.clear();
-            turns.missing_mcp_tool_ids.clear();
-            turns.missing_sikemux_tools = false;
-            turns.pending_permissions = 0;
-            turns.mid_turn_compact = MidTurnCompact::Idle;
-            turns.mid_turn_compact_continued = false;
-            turns.next_compact_at = turns.compact_threshold();
-            turns.mid_turn_compactions = 0;
-            turns.steered_during_compact.clear();
-            turns.boundary_token = turns.boundary_token.wrapping_add(1);
-            turns.log = log;
-        }
-        self.driver.send_prompt(turn, request)
+        self.driver.begin_prompt(
+            turn,
+            PromptTarget {
+                session_id: self.kept.session_id.clone(),
+                embedded_context: self.kept.embedded_context,
+                images: self.kept.images,
+                ready_at: self.mcp_ready_after.take(),
+                compact_wait: IDLE_COMPACT_WAIT,
+            },
+            prompt,
+        )
     }
 
     async fn compact(&mut self) -> Result<(), String> {
@@ -4615,6 +4916,191 @@ mod tests {
             .await
             .expect("mixed-tool turn finishes normally without replay");
         assert_eq!(turn, 21);
+        assert!(matches!(end, TurnEnd::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn antigravity_prompt_during_idle_compact_does_not_block_and_preserves_steer_order() {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.native_compact = true;
+            turns.compacting = true;
+            turns.session_id = "ses-idle-compact".to_owned();
+        }
+        driver
+            .rpc
+            .send_for(
+                AGENT_METHOD_NAMES.session_prompt,
+                json!({ "sessionId": "ses-idle-compact", "prompt": [{ "type": "text", "text": "/compact" }] }),
+                Purpose::Compact(0),
+            )
+            .expect("idle compact sent");
+        let compact_req = rx.recv().await.expect("compact rpc");
+
+        driver
+            .begin_prompt(
+                1,
+                PromptTarget {
+                    session_id: "ses-idle-compact".to_owned(),
+                    embedded_context: true,
+                    images: false,
+                    ready_at: None,
+                    compact_wait: Duration::from_millis(60),
+                },
+                Prompt {
+                    message_id: Some("m1".to_owned()),
+                    text: "first message during idle compact".to_owned(),
+                    paths: Vec::new(),
+                    context: Vec::new(),
+                    letter: false,
+                    resent: false,
+                },
+            )
+            .expect("begin_prompt returns immediately");
+
+        let steered = driver
+            .steer_into_turn(
+                "ses-idle-compact",
+                true,
+                false,
+                Prompt {
+                    message_id: None,
+                    text: "second steered message".to_owned(),
+                    paths: Vec::new(),
+                    context: Vec::new(),
+                    letter: false,
+                    resent: false,
+                },
+            )
+            .expect("steer_into_turn succeeds immediately");
+        assert_eq!(steered, Steered::Injected);
+
+        let cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("idle compact timeout cancels compact")
+            .expect("cancel notification");
+        assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": compact_req["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+
+        let delivered = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("combined prompt sent after compact settles")
+            .expect("prompt payload");
+        assert_eq!(delivered["method"], AGENT_METHOD_NAMES.session_prompt);
+        let serialized = delivered["params"]["prompt"].to_string();
+        let first_pos = serialized
+            .find("first message during idle compact")
+            .expect("first message present");
+        let second_pos = serialized
+            .find("second steered message")
+            .expect("second message present");
+        assert!(
+            first_pos < second_pos,
+            "first message must precede steered message: {serialized}"
+        );
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": delivered["id"],
+            "result": { "stopReason": "end_turn" }
+        }));
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("turn completes");
+        assert_eq!(turn, 1);
+        assert!(matches!(end, TurnEnd::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn antigravity_steer_during_cancel_retry_preserves_send_order() {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 5;
+            turns.unanswered = 1;
+            turns.session_id = "ses-retry-order".to_owned();
+            turns.embedded_context = true;
+            turns.images = false;
+        }
+        driver
+            .send_prompt(
+                5,
+                json!({
+                    "sessionId": "ses-retry-order",
+                    "prompt": [{ "type": "text", "text": "first prompt" }]
+                }),
+            )
+            .expect("first prompt");
+        let first = rx.recv().await.expect("first rpc");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": first["id"],
+            "error": {
+                "code": -32000,
+                "message": "Can't add this prompt to session ses-retry-order: the running prompt is being cancelled; wait for it to finish, then send this prompt again"
+            }
+        }));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if driver.turns.locked().cancel_retrying > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first prompt entered cancel retry");
+
+        let steered = driver
+            .steer_into_turn(
+                "ses-retry-order",
+                true,
+                false,
+                Prompt {
+                    message_id: None,
+                    text: "second steer".to_owned(),
+                    paths: Vec::new(),
+                    context: Vec::new(),
+                    letter: false,
+                    resent: false,
+                },
+            )
+            .expect("steer buffers while first prompt retries");
+        assert_eq!(steered, Steered::Injected);
+
+        let retried = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("retried prompt sent")
+            .expect("retried payload");
+        let serialized = retried["params"]["prompt"].to_string();
+        let first_pos = serialized
+            .find("first prompt")
+            .expect("first prompt present");
+        let second_pos = serialized
+            .find("second steer")
+            .expect("second steer present");
+        assert!(
+            first_pos < second_pos,
+            "first prompt must precede steered message: {serialized}"
+        );
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": retried["id"],
+            "result": { "stopReason": "end_turn" }
+        }));
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("turn finishes");
+        assert_eq!(turn, 5);
         assert!(matches!(end, TurnEnd::Completed(_)));
     }
 }
