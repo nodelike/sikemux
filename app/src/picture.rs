@@ -921,7 +921,12 @@ impl Workbench {
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
                         this.update(cx, |bench, cx| {
-                            bench.add_received_screenshot_to_chat(PathBuf::from(&path), window, cx);
+                            bench.add_file_to_chat(
+                                PathBuf::from(&path),
+                                t!("Added screenshot to chat").into(),
+                                window,
+                                cx,
+                            );
                         })
                         .ok();
                     })

@@ -10825,6 +10825,7 @@ dependencies = [
  "objc2-web-kit",
  "percent-encoding",
  "qrcodegen",
+ "quick-xml 0.42.0",
  "raw-window-handle",
  "resvg 0.46.0",
  "rustls",
@@ -10863,6 +10864,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "zbus",
+ "zip",
  "zstd",
 ]
 

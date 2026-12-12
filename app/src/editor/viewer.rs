@@ -1,7 +1,9 @@
-//! Files that are not text, shown for what they are: a picture to zoom, a document
-//! in macOS's own viewer, and anything else as the first of its bytes. A bar over
-//! each names the file and opens or reveals it. Another host's pictures and documents
-//! are shown from a read-only copy brought over to this disk.
+//! Files that are not text, shown for what they are: a picture to zoom, a workbook's
+//! sheets as a table, a deck's slides, a document in macOS's own viewer, and anything else
+//! as the first of its bytes. A bar over each opens or reveals it; a workbook's also says
+//! what the chosen cell holds, finds text in the sheet and shares it, and a deck's shows its
+//! speaker's notes and presents it. Another host's pictures and documents are shown from a
+//! read-only copy brought over to this disk.
 
 use crate::ui::Clicks;
 use std::cell::Cell;
@@ -14,21 +16,25 @@ use gpui::{PinchEvent, ScrollEvent};
 use gpui_kit::component::table::TableState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, div, img, point, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, Context,
-    Entity, Focusable, FontWeight, ImgResourceLoader, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Pixels, Point, RenderOnce, Resource, SharedString, Size,
-    StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window,
+    canvas, div, img, point, px, size, uniform_list, Anchor, AnyElement, App, AsyncApp, Bounds,
+    ClipboardItem, Context, Div, Entity, Focusable, FontWeight, HighlightStyle, ImgResourceLoader,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Point, RenderOnce, Resource,
+    SharedString, Size, StatefulInteractiveElement, Styled, StyledImage, StyledText, Task,
+    WeakEntity, Window,
 };
 
+use super::deck::{self, Slides};
 use super::sheet::{self, Sheet};
 use super::{copies, Editors, FileKey};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_SM, TEXT_XS,
+    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS_H,
+    TEXT_SM, TEXT_XS, TEXT_XS_H,
 };
-use crate::ui;
+use crate::toast;
+use crate::ui::{self, MenuRow};
 use crate::workbench::Workbench;
 use sikemux_calls::call;
 use sikemux_git::files::FileBytesParams;
@@ -74,7 +80,9 @@ pub(super) struct Viewer {
     failed: Option<SharedString>,
     /// A workbook's sheets drawn as a table, once there is a window to make it in.
     sheet: Option<Entity<TableState<Sheet>>>,
-    /// Whether a workbook is shown in macOS's viewer rather than as a table.
+    /// A deck's slides and where its reader is in them.
+    deck: Option<Entity<Slides>>,
+    /// Whether a workbook or deck that cannot be read here is shown in macOS's viewer.
     quick_look: bool,
     /// A document's viewer, which macOS draws under the window's overlays; none inside
     /// once macOS would not make one.
@@ -86,6 +94,11 @@ impl Viewer {
     pub(super) fn has_keys(&self, window: &Window, cx: &App) -> bool {
         if (self.sheet.as_ref())
             .is_some_and(|table| table.focus_handle(cx).contains_focused(window, cx))
+        {
+            return true;
+        }
+        if (self.deck.as_ref())
+            .is_some_and(|slides| slides.focus_handle(cx).contains_focused(window, cx))
         {
             return true;
         }
@@ -180,6 +193,8 @@ enum Kind {
     Image,
     /// A spreadsheet workbook, drawn as a table of one sheet at a time.
     Sheet,
+    /// A deck of slides, drawn one at a time beside all of them small.
+    Deck,
     /// A document, video or sound macOS's PDF or Quick Look viewer shows, and elsewhere a
     /// card opens.
     Document,
@@ -195,6 +210,9 @@ fn kind_of(mime: &str) -> Kind {
         || mime.starts_with("application/vnd.ms-excel.");
     if sheets {
         return Kind::Sheet;
+    }
+    if mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation" {
+        return Kind::Deck;
     }
     let documents = mime == "application/pdf"
         || mime.starts_with("application/vnd.openxmlformats-")
@@ -263,7 +281,10 @@ pub(super) fn load(bench: &mut Workbench, key: FileKey, cx: &mut Context<Workben
             }
         };
         let kind = kind_of(&about.mime);
-        let shown_here = matches!(kind, Kind::Image | Kind::Document | Kind::Sheet);
+        let shown_here = matches!(
+            kind,
+            Kind::Image | Kind::Document | Kind::Sheet | Kind::Deck
+        );
         let local = match &key.place {
             _ if !shown_here => None,
             Place::This => Some(key.path.clone()),
@@ -318,6 +339,9 @@ pub(super) fn load(bench: &mut Workbench, key: FileKey, cx: &mut Context<Workben
             if workbook {
                 show_workbook(editors, key.clone(), cx);
             }
+            if kind == Kind::Deck {
+                show_deck(editors, key.clone(), cx);
+            }
             cx.notify();
         });
     })
@@ -368,9 +392,6 @@ fn show_workbook(editors: &mut Editors, key: FileKey, cx: &mut Context<Editors>)
             this.update(cx, |editors, cx| {
                 let viewer = editors.viewers.get_mut(&key)?;
                 let local = viewer.local.clone()?;
-                if viewer.sheet.is_none() {
-                    viewer.quick_look = false;
-                }
                 let table = (viewer.sheet)
                     .get_or_insert_with(|| sheet::table(window, cx))
                     .clone();
@@ -386,39 +407,57 @@ fn show_workbook(editors: &mut Editors, key: FileKey, cx: &mut Context<Editors>)
     .detach();
 }
 
-/// Shows the workbook's sheet tabs once it is read, or macOS's viewer when it cannot be.
+/// Reads the deck's slides, or shows it in macOS's viewer when they cannot be read.
+fn show_deck(editors: &mut Editors, key: FileKey, cx: &mut Context<Editors>) {
+    let Some(viewer) = editors.viewers.get_mut(&key) else {
+        return;
+    };
+    let Some(local) = viewer.local.clone() else {
+        return;
+    };
+    let slides = (viewer.deck).get_or_insert_with(|| deck::open(cx)).clone();
+    let read = deck::read(&slides, local, cx);
+    cx.spawn(async move |this, cx| read_here(this, key, read, cx).await)
+        .detach();
+}
+
+/// Shows the workbook's sheet once it is read, or macOS's viewer when it cannot be.
 async fn read_workbook(
     editors: WeakEntity<Editors>,
     key: FileKey,
     opened: Task<Result<(), String>>,
     cx: &mut AsyncApp,
 ) {
-    let read = opened.await;
-    let _ = editors.update(cx, |editors, cx| match read {
-        Ok(()) => cx.notify(),
-        Err(_) => {
-            if let Some(viewer) = editors.viewers.get_mut(&key) {
-                viewer.sheet = None;
-            }
-            show_quick_look(editors, &key, true, cx);
-        }
-    });
+    read_here(editors, key, async { opened.await.is_ok() }, cx).await
 }
 
-/// Shows the workbook in macOS's viewer, or back as a table.
-fn show_quick_look(editors: &mut Editors, key: &FileKey, shown: bool, cx: &mut Context<Editors>) {
-    let Some(viewer) = editors.viewers.get_mut(key) else {
-        return;
-    };
-    viewer.quick_look = shown;
-    #[cfg(target_os = "macos")]
-    let opened = viewer.document.is_some();
-    #[cfg(not(target_os = "macos"))]
-    let opened = true;
-    if shown && !opened {
-        show_document(editors, key.clone(), cx);
-    }
-    cx.notify();
+/// Waits for a workbook or deck to say whether it was `read`, and shows the file in macOS's
+/// viewer when it was not.
+async fn read_here(
+    editors: WeakEntity<Editors>,
+    key: FileKey,
+    read: impl std::future::Future<Output = bool>,
+    cx: &mut AsyncApp,
+) {
+    let read = read.await;
+    let _ = editors.update(cx, |editors, cx| {
+        let Some(viewer) = editors.viewers.get_mut(&key) else {
+            return;
+        };
+        viewer.quick_look = !read;
+        if !read {
+            viewer.sheet = None;
+            viewer.deck = None;
+            #[cfg(target_os = "macos")]
+            let opened = viewer.document.is_some();
+            #[cfg(not(target_os = "macos"))]
+            let opened = true;
+            if !opened {
+                show_document(editors, key.clone(), cx);
+            }
+        }
+        cx.notify();
+    });
 }
 
 /// Shows a picture or document again after its file changed on its host's disk,
@@ -453,6 +492,14 @@ pub(super) fn reopen(bench: &mut Workbench, keys: &[FileKey], cx: &mut Context<W
             let opened = sheet::show_book(&table, key.path.clone(), cx);
             let (editors, key) = (bench.editors.downgrade(), key.clone());
             cx.spawn(async move |_, cx| read_workbook(editors, key, opened, cx).await)
+                .detach();
+        }
+        let slides =
+            (bench.editors.read(cx).viewers.get(key)).and_then(|viewer| viewer.deck.clone());
+        if let Some(slides) = slides {
+            let read = deck::read(&slides, key.path.clone(), cx);
+            let (editors, key) = (bench.editors.downgrade(), key.clone());
+            cx.spawn(async move |_, cx| read_here(editors, key, read, cx).await)
                 .detach();
         }
     }
@@ -511,6 +558,14 @@ pub(super) fn pane(
         return div().size_full().into_any_element();
     };
     let kind = viewer.about.as_ref().map(|about| kind_of(&about.mime));
+    let table = (viewer.sheet.as_ref())
+        .filter(|_| kind == Some(Kind::Sheet) && viewer.failed.is_none() && !viewer.quick_look);
+    let slides = (viewer.deck.as_ref())
+        .filter(|_| kind == Some(Kind::Deck) && viewer.failed.is_none() && !viewer.quick_look)
+        .filter(|slides| slides.read(cx).place().is_some());
+    if let Some(slides) = slides.filter(|slides| slides.read(cx).is_showing()) {
+        return deck::view(slides, cx);
+    }
     let body: AnyElement = match (&viewer.failed, kind) {
         (Some(error), _) => message(error.clone(), &t),
         (None, None) => message(t!("Reading…").into(), &t),
@@ -554,9 +609,14 @@ pub(super) fn pane(
                 .into_any_element()
         }
         (None, Some(Kind::Document)) => document(viewer, key, &t),
-        (None, Some(Kind::Sheet)) => match &viewer.sheet {
+        (None, Some(Kind::Sheet)) => match table {
             _ if viewer.quick_look => document(viewer, key, &t),
             Some(table) => sheet::view(table),
+            None => message(t!("Opening…").into(), &t),
+        },
+        (None, Some(Kind::Deck)) => match slides {
+            _ if viewer.quick_look => document(viewer, key, &t),
+            Some(slides) => deck::view(slides, cx),
             None => message(t!("Opening…").into(), &t),
         },
         (None, Some(Kind::Elsewhere)) => card(viewer, key, &t),
@@ -566,13 +626,18 @@ pub(super) fn pane(
         .size_full()
         .flex()
         .flex_col()
-        .child(bar(this, key, viewer, cx))
-        .children(
-            (kind == Some(Kind::Sheet) && viewer.failed.is_none())
-                .then(|| sheets_bar(this, key, viewer, cx))
-                .flatten(),
-        )
+        .when_some(table.cloned(), |pane, table| {
+            pane.on_action(move |_: &sheet::FindInSheet, window, cx| {
+                sheet::open_find(&table, window, cx)
+            })
+        })
+        .child(match (table, slides) {
+            (Some(table), _) => sheet_bar(this, key, viewer, table, cx),
+            (None, Some(slides)) => deck_bar(this, key, viewer, slides, cx),
+            (None, None) => bar(this, key, viewer, cx).into_any_element(),
+        })
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+        .children(table.map(|table| status_bar(this, table, cx)))
         .into_any_element()
 }
 
@@ -788,40 +853,325 @@ fn bytes(bytes: Vec<u8>, t: &Tokens) -> AnyElement {
     .into_any_element()
 }
 
-/// The bar under a workbook's: its sheets on the left, and whether it is shown as a table or
-/// in macOS's viewer on the right.
-fn sheets_bar(
+/// How tall the bar over a viewer is.
+const BAR_HEIGHT: f32 = 32.;
+
+/// The strip a workbook's or a deck's bar is laid out in. Its hairline is a child and not a
+/// border, which is drawn over what the bar holds and would hide a find field's underline.
+fn ledger_bar(t: &Tokens) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(BAR_HEIGHT))
+        .pr(SPACE_2)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(crate::theme::border())
+                .bg(t.border),
+        )
+}
+
+/// A 24px button of a workbook's or a deck's bar.
+fn bar_button(id: &'static str, icon: Icon, label: impl Into<SharedString>) -> ui::IconButton {
+    ui::IconButton::new(id, icon, label).compact().glyph(14.)
+}
+
+/// The end of a workbook's or a deck's bar: what shares the file, opens it in its own app
+/// and shows it in Finder, after a hairline.
+fn file_actions(share: AnyElement, key: &FileKey, viewer: &Viewer, t: &Tokens) -> Div {
+    let open = openable(viewer, key);
+    let reveal = (key.place == Place::This).then(|| key.path.clone());
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(t.border))
+        .child(share)
+        .children(open.map(|open| {
+            bar_button("viewer-open", Icon::ExternalLink, t!("Open in its own app"))
+                .on_click(move |_, _, cx| cx.open_with_system(&open))
+        }))
+        .children(reveal.map(|reveal| {
+            bar_button(
+                "viewer-reveal",
+                Icon::Folder,
+                crate::i18n::tr(ui::SHOW_IN_FILES),
+            )
+            .on_click(move |_, _, cx| cx.reveal_path(&reveal))
+        }))
+}
+
+/// The bar over a workbook's sheet: the chosen cells' name, what the chosen cell holds,
+/// the field that finds text in the sheet, and the file's actions.
+fn sheet_bar(
     this: &Entity<Workbench>,
     key: &FileKey,
     viewer: &Viewer,
+    table: &Entity<TableState<Sheet>>,
     cx: &App,
-) -> Option<AnyElement> {
+) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let tab = |id: (&'static str, usize), chosen: bool| {
-        div()
-            .id(id)
-            .flex_none()
-            .px(SPACE_2)
-            .h(px(20.))
-            .flex()
-            .items_center()
-            .rounded(theme::radius_2())
-            .cursor_pointer()
-            .whitespace_nowrap()
-            .text_color(if chosen {
-                t.text_primary
-            } else {
-                t.text_tertiary
-            })
-            .when(chosen, |tab| tab.bg(t.surface_chosen))
+    let chosen = sheet::chosen(table.read(cx));
+    let name = chosen.as_ref().map(|chosen| chosen.name.clone());
+    let holds = div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .font_family(theme::mono_font())
+        .text_size(crate::theme::ui_text(TEXT_2XS_H))
+        .text_color(t.text_primary);
+    let holds = match chosen.map(|chosen| chosen.holds) {
+        Some(sheet::Holds::Formula(formula)) => holds.child(formula_text(formula, &t)),
+        Some(sheet::Holds::Value(value)) => holds.child(value),
+        Some(sheet::Holds::Nothing) => holds.text_color(t.text_tertiary).child(t!("empty")),
+        Some(sheet::Holds::Many) | None => holds,
     };
-    let sheets = (viewer.sheet.as_ref())
-        .filter(|_| !viewer.quick_look)
-        .and_then(|table| {
-            let (names, shown) = sheet::sheets(table.read(cx))?;
-            Some((table.clone(), names.to_vec(), shown))
+    let find = match sheet::finding(table.read(cx), cx) {
+        Some((input, found)) => {
+            let (stepped, closed) = (table.clone(), table.clone());
+            div()
+                .h_full()
+                .mr(px(6.))
+                .child(
+                    ui::FindField::new(&input, found)
+                        .on_step(move |forward, _, cx| sheet::step_find(&stepped, forward, cx))
+                        .on_close(move |window, cx| sheet::close_find(&closed, window, cx)),
+                )
+                .into_any_element()
+        }
+        None => {
+            let table = table.clone();
+            bar_button("viewer-find", Icon::Search, t!("Find in sheet"))
+                .on_click(move |_, window, cx| sheet::open_find(&table, window, cx))
+                .into_any_element()
+        }
+    };
+    ledger_bar(&t)
+        .child(
+            div()
+                .w(px(76.))
+                .h_full()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .border_r(crate::theme::border())
+                .border_color(t.border)
+                .font_family(theme::mono_font())
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                .text_color(t.text_primary)
+                .children(name),
+        )
+        .child(
+            div()
+                .flex_none()
+                .pl(px(12.))
+                .pr(px(10.))
+                .italic()
+                .text_size(crate::theme::ui_text(TEXT_XS_H))
+                .text_color(t.text_tertiary)
+                .child("fx"),
+        )
+        .child(holds)
+        .child(find)
+        .child(file_actions(
+            sheet_share(this, key, viewer, table),
+            key,
+            viewer,
+            &t,
+        ))
+        .into_any_element()
+}
+
+/// A formula with its functions, the cells it reads and its numbers each in a colour of
+/// their own.
+fn formula_text(formula: String, t: &Tokens) -> StyledText {
+    let ink = |color| HighlightStyle {
+        color: Some(color),
+        ..HighlightStyle::default()
+    };
+    let mut marks = Vec::new();
+    let mut rest = formula.char_indices().peekable();
+    while let Some((start, first)) = rest.next() {
+        let mut end = start + first.len_utf8();
+        let mut take = |rest: &mut std::iter::Peekable<std::str::CharIndices>,
+                        holds: fn(char) -> bool| {
+            while let Some((at, next)) = rest.next_if(|(_, next)| holds(*next)) {
+                end = at + next.len_utf8();
+            }
+        };
+        match first {
+            '"' | '\'' => {
+                take(&mut rest, |next| next != '"' && next != '\'');
+                rest.next();
+            }
+            first if first.is_ascii_alphabetic() || first == '$' => {
+                take(&mut rest, |next| {
+                    next.is_ascii_alphanumeric() || matches!(next, '$' | '_' | '.')
+                });
+                let word = formula.get(start..end).unwrap_or_default();
+                let letters = word.trim_start_matches('$');
+                let digits = letters.trim_start_matches(|letter: char| letter.is_ascii_uppercase());
+                let digits = digits.trim_start_matches('$');
+                let is_cell = (1..=3).contains(&(letters.len() - digits.len()))
+                    && !digits.is_empty()
+                    && digits.bytes().all(|digit| digit.is_ascii_digit());
+                if matches!(rest.peek(), Some((_, '('))) {
+                    marks.push((start..end, ink(t.accent)));
+                } else if is_cell {
+                    marks.push((start..end, ink(t.live)));
+                }
+            }
+            first if first.is_ascii_digit() => {
+                take(&mut rest, |next| next.is_ascii_digit() || next == '.');
+                marks.push((start..end, ink(t.warn)));
+            }
+            _ => {}
+        }
+    }
+    StyledText::new(formula).with_highlights(marks)
+}
+
+/// What shares a workbook's shown sheet: as Markdown, as comma separated text, or with
+/// the chat in front.
+fn sheet_share(
+    this: &Entity<Workbench>,
+    key: &FileKey,
+    viewer: &Viewer,
+    table: &Entity<TableState<Sheet>>,
+) -> AnyElement {
+    let (this, table) = (this.clone(), table.clone());
+    let stem = (key.path.file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let file = openable(viewer, key);
+    ui::menu_button(
+        "viewer-share",
+        Anchor::TopRight,
+        bar_button("viewer-share-face", Icon::Share, t!("Share")),
+        move |popup, _, cx| {
+            let copying = table.clone();
+            let (saved, saving, stem) = (this.clone(), table.clone(), stem.clone());
+            let (added, file) = (this.clone(), file.clone());
+            popup
+                .min_w(px(232.))
+                .item(copy_row(
+                    t!("Copy sheet as Markdown"),
+                    t!("Copied the sheet as Markdown"),
+                    &this,
+                    move |cx| sheet::as_markdown(copying.read(cx)),
+                    cx,
+                ))
+                .item(
+                    MenuRow::new(t!("Save sheet as CSV"))
+                        .icon(Icon::Download)
+                        .item(cx)
+                        .on_click(move |_, _, cx| {
+                            let shown = saving.read(cx);
+                            let Some(text) = sheet::as_csv(shown) else {
+                                return;
+                            };
+                            let name = sheet::sheets(shown)
+                                .and_then(|(names, shown)| names.get(shown))
+                                .map_or_else(|| stem.clone(), |sheet| format!("{stem} {sheet}"));
+                            save_as(&saved, format!("{name}.csv"), text.into_bytes(), cx);
+                        }),
+                )
+                .separator()
+                .item(add_to_chat(&added, file.clone(), cx))
+        },
+    )
+    .into_any_element()
+}
+
+/// A menu row that copies what `text` gives, and says `said` once it has.
+fn copy_row(
+    label: &'static str,
+    said: &'static str,
+    this: &Entity<Workbench>,
+    text: impl Fn(&App) -> Option<String> + 'static,
+    cx: &App,
+) -> gpui_kit::component::menu::PopupMenuItem {
+    let this = this.clone();
+    MenuRow::new(label)
+        .icon(Icon::Copy)
+        .item(cx)
+        .on_click(move |_, _, cx| {
+            let Some(text) = text(cx) else {
+                return;
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            let note = toast::success(said);
+            this.update(cx, |bench, cx| bench.notify(note, cx));
+        })
+}
+
+/// The menu row that hands the file to the chat in front.
+fn add_to_chat(
+    this: &Entity<Workbench>,
+    file: Option<PathBuf>,
+    cx: &App,
+) -> gpui_kit::component::menu::PopupMenuItem {
+    let this = this.clone();
+    MenuRow::new(t!("Add to chat"))
+        .icon(Icon::Message)
+        .item(cx)
+        .disabled(file.is_none())
+        .on_click(move |_, window, cx| {
+            let Some(file) = file.clone() else {
+                return;
+            };
+            let said = t!("Added {name} to chat", name = ui::path::file_name(&file));
+            this.update(cx, |bench, cx| {
+                bench.add_file_to_chat(file, said.into(), window, cx)
+            });
+        })
+}
+
+/// Asks where to save `bytes`, offering `suggested` as the name, and writes them there.
+fn save_as(this: &Entity<Workbench>, suggested: String, bytes: Vec<u8>, cx: &mut App) {
+    let folder = ui::path::export_folder();
+    let picked = cx.prompt_for_new_path(&folder, Some(&suggested));
+    let bench = this.downgrade();
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(path))) = picked.await else {
+            return;
+        };
+        let name = ui::path::file_name(&path);
+        let written = cx
+            .background_executor()
+            .spawn(async move { std::fs::write(&path, bytes) })
+            .await;
+        cx.update(|cx| {
+            let note = match written {
+                Ok(()) => toast::success(t!("Saved {name}", name = name)),
+                Err(error) => toast::error(t!(
+                    "Could not save {name}: {error}",
+                    name = name,
+                    error = error
+                )),
+            };
+            toast::show(&bench, note, cx);
         });
-    let tabs = sheets.map(|(table, names, shown)| {
+    })
+    .detach();
+}
+
+/// The bar under a workbook's sheet: its sheets on the left, and on the right what the
+/// chosen cells add up to, or how large the sheet is.
+fn status_bar(this: &Entity<Workbench>, table: &Entity<TableState<Sheet>>, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let shown = table.read(cx);
+    let tabs = sheet::sheets(shown).map(|(names, chosen)| {
         div()
             .id("viewer-sheets")
             .flex()
@@ -829,66 +1179,185 @@ fn sheets_bar(
             .gap(SPACE_0)
             .min_w_0()
             .overflow_x_scroll()
-            .children(names.into_iter().enumerate().map(|(ix, name)| {
-                let table = table.clone();
-                tab(("viewer-sheet", ix), ix == shown)
-                    .clicks({
-                        let this = this.clone();
-                        move |_, _, cx| {
-                            sheet::show_sheet(&table, ix, cx);
-                            this.update(cx, |bench, cx| {
-                                bench.editors.update(cx, |_, cx| cx.notify())
-                            });
-                        }
+            .children(names.iter().enumerate().map(|(ix, name)| {
+                let (this, table) = (this.clone(), table.clone());
+                div()
+                    .id(("viewer-sheet", ix))
+                    .flex_none()
+                    .px(SPACE_2)
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .rounded(theme::radius_2())
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_color(if ix == chosen {
+                        t.text_primary
+                    } else {
+                        t.text_tertiary
                     })
-                    .child(name)
+                    .when(ix == chosen, |tab| tab.bg(t.surface_chosen))
+                    .when(ix != chosen, |tab| {
+                        tab.hover(|tab| tab.text_color(t.text_secondary))
+                    })
+                    .clicks(move |_, _, cx| {
+                        sheet::show_sheet(&table, ix, cx);
+                        this.update(cx, |bench, cx| {
+                            bench.editors.update(cx, |_, cx| cx.notify())
+                        });
+                    })
+                    .child(name.clone())
             }))
     });
-    #[cfg(target_os = "macos")]
-    let toggle = viewer.sheet.is_some().then(|| {
-        let look = |id: &'static str, label: &'static str, quick_look: bool| {
-            let (this, key) = (this.clone(), key.clone());
-            tab((id, 0), viewer.quick_look == quick_look)
-                .clicks(move |_, _, cx| {
-                    this.update(cx, |bench, cx| {
-                        bench.editors.update(cx, |editors, cx| {
-                            show_quick_look(editors, &key, quick_look, cx)
-                        })
-                    })
-                })
-                .child(label)
-        };
+    let stat = |label: String, value: String| {
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(SPACE_0)
-            .child(look("viewer-table", t!("Table"), false))
-            .child(look("viewer-quick-look", t!("Quick Look"), true))
-    });
-    #[cfg(not(target_os = "macos"))]
-    let toggle: Option<gpui_kit::Div> = {
-        let _ = key;
-        None
+            .gap(px(5.))
+            .text_color(t.text_tertiary)
+            .child(label)
+            .child(
+                div()
+                    .font_family(theme::mono_font())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                    .text_color(t.text_primary)
+                    .child(value),
+            )
     };
-    if tabs.is_none() && toggle.is_none() {
-        return None;
-    }
-    Some(
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_2)
-            .h(px(28.))
-            .px(SPACE_2)
-            .border_b(crate::theme::border())
-            .border_color(t.border)
-            .text_size(crate::theme::ui_text(TEXT_XS))
-            .children(tabs)
-            .child(div().flex_1())
-            .children(toggle)
-            .into_any_element(),
+    let counted = div().flex().flex_none().items_center().gap(px(14.));
+    let counted = match (sheet::sums(shown), sheet::size(shown)) {
+        (Some(sums), _) => counted
+            .child(stat(t!("Sum").into(), sheet::tidy(sums.sum)))
+            .child(stat(
+                t!("Avg").into(),
+                sheet::tidy(sums.sum / sums.count as f64),
+            ))
+            .child(stat(t!("Count").into(), sheet::tidy(sums.count as f64))),
+        (None, Some((rows, columns))) => counted.text_color(t.text_tertiary).child(format!(
+            "{} · {}",
+            match rows {
+                1 => t!("1 row").to_string(),
+                rows => t!("{count} rows", count = sheet::tidy(rows as f64)).to_string(),
+            },
+            match columns {
+                1 => t!("1 column").to_string(),
+                columns => t!("{count} columns", count = columns).to_string(),
+            },
+        )),
+        (None, None) => counted,
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(SPACE_2)
+        .h(px(28.))
+        .px(SPACE_2)
+        .border_t(crate::theme::border())
+        .border_color(t.border)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .children(tabs)
+        .child(div().flex_1())
+        .child(counted)
+        .into_any_element()
+}
+
+/// The bar over a deck: which slide is shown and what it is called, what shows the
+/// speaker's notes and presents the slides, and the file's actions.
+fn deck_bar(
+    this: &Entity<Workbench>,
+    key: &FileKey,
+    viewer: &Viewer,
+    slides: &Entity<Slides>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let shown = slides.read(cx);
+    let place = (shown.place()).map(|(at, count)| format!("{at} / {count}"));
+    let (noted, presented) = (slides.clone(), slides.clone());
+    ledger_bar(&t)
+        .pl(SPACE_3)
+        .gap(SPACE_2H)
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .children(place),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(t.text_secondary)
+                .children(shown.title()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    bar_button("viewer-notes", Icon::PanelBottom, t!("Speaker notes"))
+                        .pressed(shown.shows_notes())
+                        .on_click(move |_, _, cx| deck::toggle_notes(&noted, cx)),
+                )
+                .child(
+                    bar_button("viewer-present", Icon::Run, t!("Present"))
+                        .on_click(move |_, window, cx| deck::present(&presented, window, cx)),
+                ),
+        )
+        .child(file_actions(
+            deck_share(this, key, viewer, slides),
+            key,
+            viewer,
+            &t,
+        ))
+        .into_any_element()
+}
+
+/// What shares a deck: the shown slide's text, all of it as Markdown, or the file with the
+/// chat in front.
+fn deck_share(
+    this: &Entity<Workbench>,
+    key: &FileKey,
+    viewer: &Viewer,
+    slides: &Entity<Slides>,
+) -> AnyElement {
+    let (this, slides) = (this.clone(), slides.clone());
+    let name = ui::path::file_name(&key.path);
+    let file = openable(viewer, key);
+    ui::menu_button(
+        "viewer-share",
+        Anchor::TopRight,
+        bar_button("viewer-share-face", Icon::Share, t!("Share")),
+        move |popup, _, cx| {
+            let (shown, whole, name) = (slides.clone(), slides.clone(), name.clone());
+            popup
+                .min_w(px(232.))
+                .item(copy_row(
+                    t!("Copy slide text"),
+                    t!("Copied the slide's text"),
+                    &this,
+                    move |cx| shown.read(cx).words(),
+                    cx,
+                ))
+                .item(copy_row(
+                    t!("Copy deck as Markdown"),
+                    t!("Copied the deck as Markdown"),
+                    &this,
+                    move |cx| whole.read(cx).markdown(&name),
+                    cx,
+                ))
+                .separator()
+                .item(add_to_chat(&this, file.clone(), cx))
+        },
     )
+    .into_any_element()
 }
 
 /// The bar over a viewer: the file's name, size and type, the picture's
@@ -918,7 +1387,7 @@ fn bar(this: &Entity<Workbench>, key: &FileKey, viewer: &Viewer, cx: &App) -> im
         .flex()
         .items_center()
         .gap(SPACE_2H)
-        .h(px(32.))
+        .h(px(BAR_HEIGHT))
         .px(SPACE_3)
         .border_b(crate::theme::border())
         .border_color(t.border)

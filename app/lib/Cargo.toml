@@ -26,6 +26,9 @@ jpeg-decoder = { version = "0.3", default-features = false }
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 calamine = { version = "0.40", features = ["dates"] }
+# Both are already in the build through calamine, which reads workbooks with them.
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
 libc = "0.2"
 # The same GPUI as GPUI Kit's, named `gpui` for the macros that expand to it.
 gpui = { package = "gpui-pre", version = "=0.3.10" }

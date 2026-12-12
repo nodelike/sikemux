@@ -7,6 +7,7 @@ pub(crate) mod dialog;
 mod dock;
 mod file_card;
 pub mod find_bar;
+mod find_field;
 mod floats;
 pub mod grain;
 pub mod keyed;
@@ -36,6 +37,7 @@ pub use dialog::{Cheatsheet, Choice, Choices, Confirm, Prompt, Section};
 pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};
 pub use file_card::{file_head, Opens};
 pub use find_bar::FindBar;
+pub use find_field::FindField;
 pub use floats::{
     card_tooltip, float, icon_gutter, marked_item, menu, menu_button, menu_label, tooltip,
     tooltip_placed, MenuRow, FLOAT_INSET, PANEL_INSET,

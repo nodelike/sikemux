@@ -497,6 +497,12 @@ export const IconPanelRight = makeSvgIcon(
         <path d="M15 3v18" />
     </>,
 );
+export const IconPanelBottom = makeSvgIcon(
+    <>
+        <rect x="3" y="3" width="18" height="18" rx="2" />
+        <path d="M3 15h18" />
+    </>,
+);
 export const IconMic = makeSvgIcon(
     <>
         <path d="M12 19v3" />

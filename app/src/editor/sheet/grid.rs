@@ -40,6 +40,45 @@ struct Span {
     end: u32,
     /// Whether the cell was quoted and holds `""` for each quote in it.
     doubled_quotes: bool,
+    look: Look,
+}
+
+/// How a workbook draws a cell beyond its text.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Look(u16);
+
+impl Look {
+    pub const BOLD: Look = Look(1);
+    pub const ITALIC: Look = Look(1 << 1);
+    /// A rule over the cell, as over a total.
+    pub const RULE_ABOVE: Look = Look(1 << 2);
+    pub const RULE_BELOW: Look = Look(1 << 3);
+    /// A number or a date, drawn at the right in digits of one width.
+    pub const NUMBER: Look = Look(1 << 4);
+    pub const NEGATIVE: Look = Look(1 << 5);
+    pub const LEFT: Look = Look(1 << 6);
+    pub const CENTER: Look = Look(1 << 7);
+    pub const RIGHT: Look = Look(1 << 8);
+    /// Filled with a colour of the workbook's, drawn as a raised band.
+    pub const FILLED: Look = Look(1 << 9);
+    const INDENT_SHIFT: u16 = 12;
+
+    pub fn has(self, look: Look) -> bool {
+        self.0 & look.0 != 0
+    }
+
+    pub fn with(self, look: Look) -> Look {
+        Look(self.0 | look.0)
+    }
+
+    /// Set in from the left by so many of the workbook's steps, at most 15.
+    pub fn indented(self, steps: u8) -> Look {
+        Look(self.0 | (u16::from(steps.min(15)) << Self::INDENT_SHIFT))
+    }
+
+    pub fn indent(self) -> u16 {
+        self.0 >> Self::INDENT_SHIFT
+    }
 }
 
 #[derive(Default)]
@@ -59,6 +98,10 @@ pub(crate) struct Grid {
     pub named: bool,
     /// What separates the fields of the text the grid was read from; a workbook's sheet has none.
     pub delimiter: Option<u8>,
+    /// The numbers a workbook's cells hold, each with which cell it is, in the cells' order.
+    values: Vec<(u32, f64)>,
+    /// What a workbook's cells are worked out from, each with which cell it is, in the cells' order.
+    formulas: Vec<(u32, Box<str>)>,
 }
 
 #[derive(Default)]
@@ -70,6 +113,8 @@ pub(crate) struct Builder {
     spans: Vec<Span>,
     rows: Vec<Row>,
     first_of_row: u32,
+    values: Vec<(u32, f64)>,
+    formulas: Vec<(u32, Box<str>)>,
 }
 
 impl Builder {
@@ -78,7 +123,29 @@ impl Builder {
             start: start as u32,
             end: end as u32,
             doubled_quotes,
+            look: Look::default(),
         });
+    }
+
+    /// Draws the cell just added as the workbook does.
+    pub fn look(&mut self, look: Look) {
+        if let Some(span) = self.spans.last_mut() {
+            span.look = look;
+        }
+    }
+
+    /// Keeps the number the cell just added holds, which its text may round.
+    pub fn value(&mut self, value: f64) {
+        if let Some(last) = self.spans.len().checked_sub(1) {
+            self.values.push((last as u32, value));
+        }
+    }
+
+    /// Keeps what the cell just added is worked out from.
+    pub fn formula(&mut self, formula: &str) {
+        if let Some(last) = self.spans.len().checked_sub(1) {
+            self.formulas.push((last as u32, formula.into()));
+        }
     }
 
     /// Ends a row holding the cells added since the last one.
@@ -100,6 +167,8 @@ impl Builder {
             text: self.text,
             spans: self.spans,
             rows: self.rows,
+            values: self.values,
+            formulas: self.formulas,
             ..Grid::default()
         };
         grid.columns = (grid.rows.iter())
@@ -138,6 +207,15 @@ impl Builder {
 }
 
 impl Grid {
+    /// Every row of the sheet, with the one drawn as the table's header.
+    pub fn rows_len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = Row> + '_ {
+        self.rows.iter().copied()
+    }
+
     /// The rows the table draws under its header.
     pub fn body_len(&self) -> usize {
         self.rows.len() - usize::from(self.named)
@@ -186,11 +264,64 @@ impl Grid {
         Some(drawn)
     }
 
-    /// Whether the cell's column holds numbers in the row's section.
+    /// Whether the cell is drawn as a number: a workbook's own numbers, and in a text file
+    /// the columns that hold numbers in the row's section.
     pub fn numeric(&self, row: Row, column: usize) -> bool {
+        if self.delimiter.is_none() {
+            return self.look(row, column).has(Look::NUMBER);
+        }
         (self.numeric.get(row.section as usize))
             .and_then(|section| section.get(column))
             .is_some_and(|&numeric| numeric)
+    }
+
+    pub fn look(&self, row: Row, column: usize) -> Look {
+        self.span(row, column)
+            .map_or(Look::default(), |span| span.look)
+    }
+
+    /// The number the cell holds: a workbook's own, or the one a text file's cell reads as.
+    pub fn value(&self, row: Row, column: usize) -> Option<f64> {
+        if self.delimiter.is_some() {
+            return number(&self.text_of(row, column)?);
+        }
+        let cell = self.cell_ix(row, column)?;
+        let found = self.values.binary_search_by_key(&cell, |(cell, _)| *cell);
+        Some(self.values.get(found.ok()?)?.1)
+    }
+
+    /// What a workbook's cell is worked out from, without its leading `=`.
+    pub fn formula(&self, row: Row, column: usize) -> Option<&str> {
+        let cell = self.cell_ix(row, column)?;
+        let found = self.formulas.binary_search_by_key(&cell, |(cell, _)| *cell);
+        Some(&*self.formulas.get(found.ok()?)?.1)
+    }
+
+    /// The cells under the header whose text holds `query`, whatever its case, each as its
+    /// row and column, in reading order.
+    pub fn find(&self, query: &str) -> Vec<(u32, u32)> {
+        let query = query.to_lowercase();
+        let mut found = Vec::new();
+        if query.is_empty() {
+            return found;
+        }
+        for body_ix in 0..self.body_len() {
+            let Some(row) = self.row(body_ix) else {
+                continue;
+            };
+            if !matches!(row.kind, RowKind::Cells | RowKind::Names) {
+                continue;
+            }
+            for column in 0..row.count as usize {
+                let holds = self
+                    .text_of(row, column)
+                    .is_some_and(|text| holds(&text, &query));
+                if holds {
+                    found.push((body_ix as u32, column as u32));
+                }
+            }
+        }
+        found
     }
 
     /// Whether the header's column holds numbers in the rows it names.
@@ -258,11 +389,12 @@ impl Grid {
             .collect()
     }
 
+    fn cell_ix(&self, row: Row, column: usize) -> Option<u32> {
+        (column < row.count as usize).then(|| row.first + column as u32)
+    }
+
     fn span(&self, row: Row, column: usize) -> Option<Span> {
-        if column >= row.count as usize {
-            return None;
-        }
-        self.spans.get(row.first as usize + column).copied()
+        self.spans.get(self.cell_ix(row, column)? as usize).copied()
     }
 
     fn slice(&self, span: Span) -> &str {
@@ -331,12 +463,32 @@ impl Grid {
 
 /// Whether a cell reads as a number: an amount, a percentage or a price.
 fn is_number(text: &str) -> bool {
+    number(text).is_some()
+}
+
+/// The number a cell reads as, without its sign of money or per cent.
+fn number(text: &str) -> Option<f64> {
     let text = text.trim();
     let text = text.strip_suffix('%').unwrap_or(text);
     let text = text.trim_start_matches(['$', '€', '£', '¥']);
     if !text.bytes().any(|byte| byte.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    text.parse::<f64>().is_ok()
-        || (text.contains(',') && text.replace(',', "").parse::<f64>().is_ok())
+    if let Ok(number) = text.parse() {
+        return Some(number);
+    }
+    text.contains(',')
+        .then(|| text.replace(',', ""))
+        .and_then(|plain| plain.parse().ok())
+}
+
+/// Whether `text` holds `query`, which is in lower case, whatever the text's case.
+fn holds(text: &str, query: &str) -> bool {
+    if text.is_ascii() {
+        let (text, query) = (text.as_bytes(), query.as_bytes());
+        return text
+            .windows(query.len())
+            .any(|window| window.eq_ignore_ascii_case(query));
+    }
+    text.to_lowercase().contains(query)
 }

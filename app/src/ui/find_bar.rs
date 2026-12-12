@@ -16,7 +16,7 @@ use crate::theme::{self, Tokens, TEXT_3XS};
 
 actions!(find_bar, [FindNext, FindPrevious, CloseFind]);
 
-const CONTEXT: &str = "FindBar";
+pub(super) const CONTEXT: &str = "FindBar";
 
 pub fn install(cx: &mut App) {
     let input = Some("FindBar > Input");
@@ -27,8 +27,8 @@ pub fn install(cx: &mut App) {
     ]);
 }
 
-type Act = Rc<dyn Fn(&mut Window, &mut App)>;
-type Step = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub(super) type Act = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(super) type Step = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 pub struct FindBar {

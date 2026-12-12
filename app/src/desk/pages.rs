@@ -207,7 +207,7 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return;
         };
-        let folder = default_export_folder();
+        let folder = crate::ui::path::export_folder();
         let suggested = format!("{}.png", safe_export_stem(title));
         let picked = cx.prompt_for_new_path(&folder, Some(&suggested));
         let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
@@ -278,7 +278,7 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return;
         };
-        let folder = default_export_folder();
+        let folder = crate::ui::path::export_folder();
         let suggested = format!("{}.pdf", safe_export_stem(title));
         let picked = cx.prompt_for_new_path(&folder, Some(&suggested));
         let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
@@ -1195,17 +1195,6 @@ pub(super) fn redacted_url(raw: &str) -> String {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host = authority.rsplit('@').next().unwrap_or_default();
     format!("{scheme}://{host}")
-}
-
-fn default_export_folder() -> PathBuf {
-    if let Some(home) = crate::ui::path::this_home() {
-        let desktop = PathBuf::from(&home).join("Desktop");
-        if desktop.is_dir() {
-            return desktop;
-        }
-        return PathBuf::from(home);
-    }
-    PathBuf::from(".")
 }
 
 fn safe_export_stem(title: &str) -> String {

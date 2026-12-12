@@ -661,16 +661,19 @@ impl Workbench {
         .detach();
     }
 
-    pub(crate) fn add_received_screenshot_to_chat(
+    /// Attaches the file to the chat in front, or to the first one there is to send to,
+    /// and says `said` once it is there.
+    pub(crate) fn add_file_to_chat(
         &mut self,
         path: PathBuf,
+        said: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some((_, _, agent)) = self.front_agent() {
             self.attach(&agent, vec![path], window, cx);
             self.open_agent(&agent, cx);
-            self.notify(toast::success(t!("Added screenshot to chat")), cx);
+            self.notify(toast::success(said.clone()), cx);
             return;
         }
         if let Some(choice) = choices(self).into_iter().next() {
@@ -678,7 +681,7 @@ impl Workbench {
                 Recipient::Agent(agent) => {
                     self.attach(&agent, vec![path], window, cx);
                     self.open_agent(&agent, cx);
-                    self.notify(toast::success(t!("Added screenshot to chat")), cx);
+                    self.notify(toast::success(said.clone()), cx);
                 }
                 Recipient::NewChat { launcher, project } => {
                     let (started, agent_rx) = oneshot::channel();
@@ -689,7 +692,7 @@ impl Workbench {
                             let _ = bench.update_in(cx, |bench, window, cx| {
                                 bench.attach(&agent, vec![path], window, cx);
                                 bench.open_agent(&agent, cx);
-                                bench.notify(toast::success(t!("Added screenshot to chat")), cx);
+                                bench.notify(toast::success(said), cx);
                             });
                         }
                     })

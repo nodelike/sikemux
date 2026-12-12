@@ -36,6 +36,7 @@ use sikemux_wire::protocol::ErrorKind;
 
 mod blame;
 mod copies;
+mod deck;
 mod gutter;
 mod insights;
 mod lsp;
@@ -82,6 +83,7 @@ const MAX_PEEKED: usize = 300;
 pub fn install(cx: &mut App) {
     preview::install(cx);
     sheet::install(cx);
+    deck::install(cx);
     crate::ui::find_bar::install(cx);
     let save = if cfg!(target_os = "macos") {
         "cmd-s"

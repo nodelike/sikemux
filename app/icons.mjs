@@ -23,6 +23,7 @@ const DRAWN = {
   folder: [ICONS, "IconFolder"],
   "panel-left": [ICONS, "IconPanelLeft"],
   "panel-right": [ICONS, "IconPanelRight"],
+  "panel-bottom": [ICONS, "IconPanelBottom"],
   search: [ICONS, "IconSearch"],
   terminal: [ICONS, "IconTerminal"],
   globe: [ICONS, "IconGlobe"],

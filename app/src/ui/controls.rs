@@ -43,6 +43,7 @@ pub struct IconButton {
     turned: f32,
     tint: Option<Hsla>,
     thumb: bool,
+    bare: bool,
     radius: Option<Pixels>,
     label: SharedString,
     tip_beside: bool,
@@ -65,6 +66,7 @@ impl IconButton {
             turned: 0.,
             tint: None,
             thumb: false,
+            bare: false,
             radius: None,
             label: label.into(),
             tip_beside: false,
@@ -112,6 +114,12 @@ impl IconButton {
     /// Drawn in the text's tertiary ink rather than the quieter icon ink, to match words beside it.
     pub fn quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    /// A glyph alone that brightens under the pointer, with no wash behind it.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 
@@ -197,6 +205,7 @@ impl RenderOnce for IconButton {
         let on_click = self.on_click.filter(|_| !self.disabled);
         let (over, keep_over) = motion::hovered(&self.id, window, cx);
         let wash = match (over, self.pressed) {
+            _ if self.bare => hover.opacity(0.),
             (true, _) => hover,
             (false, true) => chosen,
             (false, false) => hover.opacity(0.),

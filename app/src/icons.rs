@@ -155,6 +155,7 @@ icons!(
     Panel => "panel",
     PanelLeft => "panel-left",
     PanelRight => "panel-right",
+    PanelBottom => "panel-bottom",
     Pencil => "pencil",
     Android => "android",
     Phone => "phone",
