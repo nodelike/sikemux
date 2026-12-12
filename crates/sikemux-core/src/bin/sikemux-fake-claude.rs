@@ -33,7 +33,7 @@
 //! `{ "ask": {...} }`, which asks the AskUserQuestion input given and waits for the answer. A tool step
 //! with `"call": "browser.navigate"` makes that call to Sikemux's own tools with
 //! its input, as the agent's tools server would, and answers with what they said; a relative
-//! `path` in it is the project's, and `"$page"` is the id of the page the session last showed, or
+//! `path` in it, or one of its `paths`, is the project's, and `"$page"` is the id of the page the session last showed, or
 //! found first with `page.list`, `"$worker"` of the agent it last started. While
 //! `FAKE_CLAUDE_CLOCK` names a file holding a time in milliseconds, those
 //! pauses follow that time rather than the real one, so a recording that
@@ -769,12 +769,18 @@ fn sikemux_tool(method: &str, params: &Value) -> String {
         .map(|cwd| cwd.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut params = params.clone();
-    if let Some(path) = params
-        .get_mut("path")
-        .filter(|path| (path.as_str()).is_some_and(|path| Path::new(path).is_relative()))
-    {
-        *path = json!(Path::new(&project).join(path.as_str().unwrap_or_default()));
+    let in_project = |path: &mut Value| {
+        if (path.as_str()).is_some_and(|path| Path::new(path).is_relative()) {
+            *path = json!(Path::new(&project).join(path.as_str().unwrap_or_default()));
+        }
+    };
+    if let Some(path) = params.get_mut("path") {
+        in_project(path);
     }
+    (params.get_mut("paths").and_then(Value::as_array_mut))
+        .into_iter()
+        .flatten()
+        .for_each(in_project);
     let agent = std::env::var(vars::TOOLS_AGENT_ID).ok();
     match sikemux_core::cli::client::attempt(
         Path::new(&endpoint),
