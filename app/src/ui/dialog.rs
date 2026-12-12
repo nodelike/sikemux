@@ -79,18 +79,16 @@ pub(crate) fn sheet_of(
     framed(width, head, body, foot, yes, no, cx)
 }
 
-/// The mark beside a sheet's title, in the danger colour for a sheet whose yes cannot be undone.
+/// The mark beside a sheet's title, in a colour of its own where it says something: danger
+/// for a sheet whose yes cannot be undone, green for one saying it went through.
 pub(crate) struct Tile {
     pub icon: Icon,
-    pub danger: bool,
+    pub tint: Option<Hsla>,
 }
 
 impl From<Icon> for Tile {
     fn from(icon: Icon) -> Self {
-        Tile {
-            icon,
-            danger: false,
-        }
+        Tile { icon, tint: None }
     }
 }
 
@@ -181,7 +179,8 @@ pub(crate) fn prose(words: impl Into<SharedString>, t: &Tokens) -> Div {
         .child(words.into())
 }
 
-fn head(tile: Option<Tile>, title: SharedString, cx: &App) -> Div {
+/// A sheet's head: its title, after `tile` when it has one.
+pub(crate) fn head(tile: Option<Tile>, title: SharedString, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex()
@@ -190,9 +189,9 @@ fn head(tile: Option<Tile>, title: SharedString, cx: &App) -> Div {
         .px(SPACE_5)
         .pt(SPACE_4)
         .children(tile.map(|tile| {
-            let (ink, ground) = match tile.danger {
-                true => (t.danger, t.danger.opacity(0.14)),
-                false => (t.text_primary, t.surface_chosen),
+            let (ink, ground) = match tile.tint {
+                Some(tint) => (tint, tint.opacity(0.14)),
+                None => (t.text_primary, t.surface_chosen),
             };
             div()
                 .size(px(26.))
@@ -207,7 +206,8 @@ fn head(tile: Option<Tile>, title: SharedString, cx: &App) -> Div {
         .child(text(title, TEXT_MD, FontWeight::SEMIBOLD).text_color(t.text_primary))
 }
 
-fn framed(
+/// A sheet of `head`, `body` and `foot`, the foot sunk under a line as every sheet's is.
+pub(crate) fn framed(
     width: Pixels,
     head: Div,
     body: AnyElement,
@@ -383,9 +383,16 @@ pub(crate) struct DialogButton {
     answer: Answer,
     disabled: bool,
     busy: bool,
+    mark: Option<Icon>,
 }
 
 impl DialogButton {
+    /// A mark before its label, as the brand of where its yes goes.
+    pub(crate) fn mark(mut self, mark: Icon) -> Self {
+        self.mark = Some(mark);
+        self
+    }
+
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -446,6 +453,7 @@ impl RenderOnce for DialogButton {
                     }),
             })
             .children(self.busy.then(|| super::working(12., ink)))
+            .children((self.mark.filter(|_| !self.busy)).map(|mark| super::picture(mark, 13., ink)))
             .child(self.label)
     }
 }
@@ -464,6 +472,7 @@ pub(crate) fn button(
         answer,
         disabled: false,
         busy: false,
+        mark: None,
     }
 }
 
@@ -570,7 +579,7 @@ impl RenderOnce for Confirm {
                 } else {
                     Icon::InfoCircle
                 },
-                danger: self.destructive,
+                tint: self.destructive.then_some(t.danger),
             };
             return marked_sheet(tile, self.title, body, foot, on_yes, on_no, cx)
                 .focus_handle(held.focus);

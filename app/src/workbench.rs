@@ -192,6 +192,7 @@ pub struct Workbench {
     /// Where the person's teammates stand, for the bar's faces and the rail's team row.
     pub(crate) team: Entity<crate::team_presence::Team>,
     pub(crate) vault_cards: crate::chat::vault_cards::VaultCards,
+    pub(crate) bug_cards: crate::chat::bug_cards::BugCards,
     pub(crate) _older: Option<Task<()>>,
 }
 
@@ -398,6 +399,7 @@ impl Workbench {
         let desktop = Arc::new(sikemux_desktop::DesktopManager::new(Arc::new(DesktopHost)));
         let desks = cx.new(|cx| crate::desk::Desks::new(window, cx));
         let calls = cx.new(|_| crate::calls::Cards::default());
+        let vault_cards = crate::chat::vault_cards::VaultCards::new(cx);
         let mut bench = Self {
             connection: crate::boot::Connection::default(),
             reads: Reads::default(),
@@ -482,7 +484,8 @@ impl Workbench {
             }),
             calls,
             team: cx.new(|_| crate::team_presence::Team::default()),
-            vault_cards: crate::chat::vault_cards::VaultCards::new(cx),
+            bug_cards: crate::chat::bug_cards::BugCards::new(vault_cards.signal().clone()),
+            vault_cards,
             _older: None,
         };
         bench.parts.stage_follows(&bench.sims, cx);
@@ -1081,6 +1084,7 @@ impl Render for Workbench {
         self.settle_limits();
         self.follow_question_drafts(window, cx);
         crate::chat::vault_cards::sync(self, window, cx);
+        crate::chat::bug_cards::sync(self, window, cx);
         let asked = self.asked(window, cx);
         #[cfg(feature = "drive")]
         if asked.is_some() {

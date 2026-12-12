@@ -2210,17 +2210,37 @@ pub(super) fn part(
             },
             ..
         } => week_count(week, looks),
-        ChatPart::AgentNotice { notice, .. } => {
+        ChatPart::AgentNotice { id, notice } => {
             let t = Tokens::get(cx);
             let (icon, tint, state) = match notice.severity {
                 NoticeSeverity::Info => (Icon::InfoCircle, looks.quiet, looks.quiet),
                 NoticeSeverity::Warning => (Icon::Warning, t.warn, looks.quiet),
                 NoticeSeverity::Error => (Icon::Warning, t.danger, t.danger),
             };
+            let report = (notice.severity == NoticeSeverity::Error).then(|| {
+                let start = crate::screens::bug_report::Start::about(
+                    &looks.agent,
+                    &notice.title,
+                    notice.description.clone(),
+                );
+                let bench = looks.bench.clone();
+                notice_action(
+                    SharedString::from(format!("report-{id}")),
+                    t!("Report this"),
+                    looks,
+                    move |_, window, cx| {
+                        let start = start.clone();
+                        let _ = bench.update(cx, |bench, cx| {
+                            crate::screens::bug_report::open(bench, start, window, cx)
+                        });
+                    },
+                )
+            });
             notice_box(looks)
                 .child(ui::icon(icon, 12.).text_color(tint))
                 .child(notice_summary(notice.title.clone()).text_color(state))
                 .children(notice.description.clone().map(notice_summary))
+                .children(notice_actions(report.into_iter().collect()))
                 .into_any_element()
         }
         ChatPart::Account { moved, .. } => {

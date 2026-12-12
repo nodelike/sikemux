@@ -97,6 +97,9 @@ pub type CodeRuns = Rc<[(Range<usize>, HighlightStyle)]>;
 /// A fenced code block's colours from its language and text, once the host has them.
 pub type CodeColours =
     Rc<dyn Fn(Option<&SharedString>, &SharedString, &mut App) -> Option<CodeRuns>>;
+/// The words of a text drawn in a look of their own, prose and code alike: where each is, in
+/// bytes and in order, and its look.
+pub type Tints = Rc<dyn Fn(&str) -> Vec<(Range<usize>, HighlightStyle)>>;
 /// The icon a code block heads itself with, by its language and its text, `size` square.
 pub type CodeIcon = Rc<dyn Fn(Option<&str>, &str, Pixels, &mut App) -> Option<AnyElement>>;
 /// What a code block without a file name is called, from its language and code, and whether
@@ -237,6 +240,8 @@ pub struct Style {
     pub link_icon: Option<LinkIcon>,
     pub fences: Option<Fences>,
     pub code: Option<CodeColours>,
+    /// Gives the words it knows their own look over every other, as a scrubbed value's stand-in.
+    pub tints: Option<Tints>,
     pub image: Option<DrawImage>,
     pub picture_size: Option<PictureSize>,
     pub chips: Rc<[Chip]>,
@@ -304,6 +309,7 @@ impl Default for Style {
             link_icon: None,
             fences: None,
             code: None,
+            tints: None,
             image: None,
             picture_size: None,
             chips: Rc::from(Vec::new()),

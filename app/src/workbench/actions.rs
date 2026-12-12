@@ -249,6 +249,10 @@ commands! {
     QuitAndStopEverything = "app.quitAndStopEverything" acts |bench, _, _| {
         let _ = bench.asks.send(Ask::Shutdown);
     };
+    /// The sheet a bug report is written in, before it is filed on the public tracker.
+    ReportBug = "support.reportBug" opens |bench, window, cx| {
+        crate::screens::bug_report::open(bench, Default::default(), window, cx)
+    };
 }
 
 /// What the window runs that takes more than its name, or needs only the window.

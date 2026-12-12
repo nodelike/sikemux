@@ -835,6 +835,7 @@ impl Workbench {
                     value,
                     "pending bug reports",
                 ) {
+                    self.bug_cards.notify(cx);
                     self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
                 }
             }

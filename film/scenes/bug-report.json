@@ -1,0 +1,16 @@
+[
+  {
+    "when": "lost its scrollback",
+    "steps": [
+      { "say": "That one is Sikemux's own, so I've drafted a report for you to read over.", "perSecond": 60 },
+      { "tool": "mcp__sikemux-tools__bug_report", "call": "bug.report", "input": { "title": "Split terminal loses its scrollback after a resize", "body": "The right half of a split terminal drops its scrollback when the divider is dragged while output is still streaming.\n\n**Steps**\n1. Open two terminals side by side in the storefront project.\n2. Run `pnpm dev` in the right one, then drag the divider while it prints.\n3. Scroll up: everything from before the resize is gone.\n\n**Expected:** the scrollback stays, as it does in a single pane.\n\nSeen with `cd ~/storefront && pnpm dev`, signed in as dana@example.com.", "area": "terminal", "includeDiagnostics": true, "waitMs": 0 }, "ms": 800 },
+      { "say": "It is waiting above the composer. Nothing is public until you submit it.", "perSecond": 60 }
+    ]
+  },
+  {
+    "when": "cancelled the bug report",
+    "steps": [
+      { "say": "Understood. I've left it unfiled.", "perSecond": 60 }
+    ]
+  }
+]

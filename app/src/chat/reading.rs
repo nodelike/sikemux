@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use sikemux_view::chat::ChatPart;
 
-use super::{edit, status, tools, vault_cards, ChatRow};
+use super::{bug_cards, edit, status, tools, vault_cards, ChatRow};
 use crate::workbench::Workbench;
 
 #[derive(Default)]
@@ -141,7 +141,14 @@ impl Render for Footer {
             (calls.settled(cx), calls.open(self.calls.downgrade(), cx))
         };
         let vault = self.bench.upgrade().and_then(|bench| {
-            let cards = vault_cards::cards_for(bench.read(cx), &self.agent, bench.downgrade(), cx);
+            let mut cards =
+                vault_cards::cards_for(bench.read(cx), &self.agent, bench.downgrade(), cx);
+            cards.extend(bug_cards::cards_for(
+                bench.read(cx),
+                &self.agent,
+                bench.downgrade(),
+                cx,
+            ));
             (!cards.is_empty()).then(|| {
                 div()
                     .w_full()

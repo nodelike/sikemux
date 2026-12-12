@@ -8,6 +8,7 @@ import { join, relative, resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 
 const ALLOWED_TEXTAREA_FILES = new Set([
+  "app/src/bug_ui.rs",
   "app/src/chat/composer.rs",
   "app/src/chat/edit.rs",
   "app/src/chat/cards.rs",

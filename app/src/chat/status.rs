@@ -679,9 +679,10 @@ pub(super) fn trouble(
             return Some(centred(failed(parts, buttons, cx), cx).into_any_element());
         }
         let why = ended.and_then(|ended| ended.message.clone());
+        let report = report_this(&agent.id, t!("The session dropped"), why.clone(), &this);
         let mut parts = vec![t!("the session dropped").to_owned()];
         parts.extend(why);
-        let buttons = vec![reconnect, start_over];
+        let buttons = vec![reconnect, start_over, report];
         return Some(centred(failed(parts, buttons, cx), cx).into_any_element());
     }
     let error = head.error.clone()?;
@@ -711,6 +712,11 @@ pub(super) fn trouble(
         }));
     }
     let kind = failure.map(|failure| failure.kind);
+    // A failure with no known cause may be Sikemux's own.
+    if matches!(kind, None | Some(FailureKind::Other | FailureKind::Unknown)) && verify_at.is_none()
+    {
+        buttons.push(report_this(&agent.id, &parts.join(": "), None, &this));
+    }
     if matches!(kind, Some(FailureKind::Limit | FailureKind::Payment)) {
         let can = (head.turn.as_ref())
             .and_then(|turn| turn.failed.as_ref())
@@ -1005,6 +1011,17 @@ fn carry_on_with(
             .into_any_element()
         })
         .collect()
+}
+
+/// Opens a bug report about what went wrong in `agent`'s chat, said as `said`.
+fn report_this(
+    agent: &str,
+    said: &str,
+    more: Option<String>,
+    this: &WeakEntity<Workbench>,
+) -> AnyElement {
+    let start = crate::screens::bug_report::Start::about(agent, said, more);
+    crate::bug_ui::report_button("chat-report-this", start, this).into_any_element()
 }
 
 fn action(

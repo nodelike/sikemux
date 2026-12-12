@@ -64,6 +64,7 @@ icons!(
     Check => "check",
     Grip => "grip",
     Checkout => "checkout",
+    Bug => "bug",
     Chevron => "chevron",
     ChevronDown => "chevron-down",
     Claude => "claude",

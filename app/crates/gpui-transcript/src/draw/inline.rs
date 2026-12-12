@@ -47,7 +47,12 @@ impl Draw<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        (place, highlights(rich, selected, &found, &on.style))
+        let own = highlights(rich, selected, &found, &on.style);
+        let looks = match &on.style.tints {
+            Some(tints) => combine_highlights(own, tints(&rich.text)).collect(),
+            None => own,
+        };
+        (place, looks)
     }
 
     /// A code block's place among the texts drawn, and its looks: `colours` beneath the selection.

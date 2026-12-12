@@ -93,7 +93,7 @@ fn allow_language_servers(
     }
 }
 
-const STANDALONE: [Standalone; 8] = [
+const STANDALONE: [Standalone; 9] = [
     Standalone {
         id: "project.language-servers.stop",
         title: n!("Stop language servers for this project"),
@@ -117,6 +117,16 @@ const STANDALONE: [Standalone; 8] = [
         category: n!("Support"),
         offered: |_| true,
         run: |bench, _, cx| crate::screens::experience::open_diagnostics(bench, cx),
+    },
+    Standalone {
+        id: "support.report-bug",
+        title: n!("Report a bug"),
+        detail: n!("Write it, read it over as GitHub will show it, then file it"),
+        category: n!("Support"),
+        offered: |_| true,
+        run: |bench, window, cx| {
+            crate::screens::bug_report::open(bench, Default::default(), window, cx)
+        },
     },
     Standalone {
         id: "support.whats-new",

@@ -3,9 +3,10 @@
 
 use crate::core::Target;
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_accounts as accounts;
 use sikemux_calls::call;
@@ -68,6 +69,12 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "Help",
         "Runtime diagnostics",
         "troubleshooting diagnostics doctor",
+    ),
+    row(
+        About,
+        "Help",
+        "Report a bug",
+        "bug report issue feedback problem github",
     ),
 ];
 
@@ -348,7 +355,7 @@ pub fn render(
             "help-whats-new",
             t!("What’s new"),
             None,
-            crate::screens::experience::open_whats_new,
+            |bench, _, cx| crate::screens::experience::open_whats_new(bench, cx),
             this,
             cx,
         ))
@@ -356,7 +363,7 @@ pub fn render(
             "help-welcome",
             t!("Welcome tour"),
             None,
-            crate::screens::experience::open_welcome,
+            |bench, _, cx| crate::screens::experience::open_welcome(bench, cx),
             this,
             cx,
         ))
@@ -366,7 +373,19 @@ pub fn render(
             Some(t!(
                 "What Sikemux found on this host: agents, shells and tools."
             )),
-            crate::screens::experience::open_diagnostics,
+            |bench, _, cx| crate::screens::experience::open_diagnostics(bench, cx),
+            this,
+            cx,
+        ))
+        .child(help_link(
+            "help-report-bug",
+            t!("Report a bug"),
+            Some(t!(
+                "Read it over as GitHub will show it. Nothing is public until you submit."
+            )),
+            |bench, window, cx| {
+                crate::screens::bug_report::open(bench, Default::default(), window, cx)
+            },
             this,
             cx,
         ));
@@ -464,7 +483,7 @@ fn help_link(
     id: &'static str,
     label: &'static str,
     about: Option<&'static str>,
-    open: fn(&mut Workbench, &mut Context<Workbench>),
+    open: fn(&mut Workbench, &mut Window, &mut Context<Workbench>),
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
@@ -477,12 +496,14 @@ fn help_link(
         cx,
     )
     .id(id)
+    .aria_label(label)
+    .test_support()
     .cursor_pointer()
     .hover(|style| style.bg(t.surface_hover))
     .clicks(move |_, window, cx| {
         this.update(cx, |bench, cx| {
             crate::settings::close(bench, window, cx);
-            open(bench, cx);
+            open(bench, window, cx);
         })
     })
     .into_any_element()

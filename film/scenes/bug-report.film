@@ -1,0 +1,36 @@
+# A bug report an agent drafted waits over its chat's composer as GitHub will show it: what the
+# host scrubbed in green, its diagnostics unfolded, its words open to edit. Then the sheet a
+# person writes their own in, from About. Nothing is submitted: that would file a real issue.
+stage 1440 900
+window 1440 900
+replies bug-report.json
+prefer themeId aura-noir
+prefer starAsked true
+project storefront line-shop
+chat Wren
+title "Fix the split terminal"
+say "The split terminal lost its scrollback again. Report it to Sikemux."
+settle 12
+front Wren
+settle 7
+snap bug-report-card
+click "Diagnostics"
+settle 2
+snap bug-report-diagnostics
+click "Edit"
+settle 2
+snap bug-report-edit
+click "Preview"
+settle 1
+click "Cancel"
+settle 3
+snap bug-report-discarded
+settle 5
+settings about
+settle 2
+snap bug-report-about
+click "Report a bug"
+settle 3
+type "Rail badge keeps counting a chat I closed"
+settle 1
+snap bug-report-sheet
