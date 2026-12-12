@@ -24,8 +24,8 @@
     },
     {
       "label": "MCP tool schemas stay lean",
-      "command": "PATH=\"$PWD/scripts/bin:$PATH\" cargo test -p sikemux-host --bin sikemux-host tools_mcp::tests::schemas_stay_lean",
-      "when": ["tools/**", "crates/sikemux-host/src/tools_mcp/**"]
+      "command": "node scripts/check-mcp-schemas.mjs",
+      "when": ["tools/**", "scripts/check-mcp-schemas.mjs"]
     },
     {
       "label": "the phone's Rust never links the core",
