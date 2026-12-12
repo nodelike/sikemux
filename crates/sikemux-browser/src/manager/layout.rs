@@ -1,0 +1,694 @@
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use sikemux_process::sync::Locked;
+
+use super::{page, validate_agent_id, BrowserManager, ACTING_LINGER, PARKED_SIZE, RENDER_LINGER};
+use crate::host::{BrowserResult, Error};
+#[cfg(target_os = "macos")]
+use crate::macos;
+#[cfg(not(target_os = "linux"))]
+use crate::PARKED_ORIGIN;
+use crate::{viewport, BrowserBounds, Tab};
+
+impl BrowserManager {
+    /// `None` parks every tab of the agent off screen: the pane is hidden,
+    /// showing its blank page, or an app overlay needs to paint over it. A
+    /// pane squeezed to a sliver parks them too, and is never remembered as
+    /// the size a parked page lays out at.
+    pub fn set_bounds(&self, agent_id: &str, bounds: Option<BrowserBounds>) -> BrowserResult<()> {
+        validate_agent_id(agent_id)?;
+        if let Some(bounds) = &bounds {
+            validate_bounds(bounds)?;
+        }
+        let collapsed = bounds.as_ref().is_some_and(viewport::collapsed);
+        let bounds = bounds.filter(|area| !viewport::collapsed(area));
+        {
+            let mut agents = self.agents.locked();
+            let agent = match agents.get_mut(agent_id) {
+                Some(agent) => agent,
+                None if bounds.is_some() => agents.entry(agent_id.to_owned()).or_default(),
+                None => return Ok(()),
+            };
+            if let Some(area) = &bounds {
+                agent.seen = Some((area.width, area.height));
+            }
+            agent.bounds = bounds;
+            if !collapsed {
+                agent.desk_coming = false;
+            }
+        }
+        self.relayout(agent_id);
+        if !collapsed {
+            self.desk_answers.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// Keeps the end of the agent's artifact scrolling clear of the bottom `height` of its pane,
+    /// which the app draws over.
+    pub fn set_foot(&self, agent_id: &str, height: f64) {
+        let moved = (self.agents.locked().get_mut(agent_id))
+            .is_some_and(|agent| std::mem::replace(&mut agent.foot, height) != height);
+        if moved {
+            self.clear_foot(agent_id);
+        }
+    }
+
+    /// Gives the artifact shown room at its end for what is drawn over it, once per change.
+    pub(crate) fn clear_foot(&self, agent_id: &str) {
+        let due = (self.agents.locked().get(agent_id)).and_then(|agent| {
+            let (tab, url, covered) = agent.covered()?;
+            let cleared =
+                (agent.cleared.as_ref()).is_some_and(|(id, at)| (id, *at) == (&tab, covered));
+            (!cleared).then_some((tab, url, covered))
+        });
+        let Some((tab, _, covered)) = due.filter(|(_, url, _)| self.shows_page(url)) else {
+            return;
+        };
+        let Some(view) = self.agents.locked().get_mut(agent_id).and_then(|agent| {
+            agent.cleared = Some((tab.clone(), covered));
+            agent.views.get(&tab).cloned()
+        }) else {
+            return;
+        };
+        let script = format!("{}({covered})", crate::PAGE_FOOT_SCRIPT);
+        crate::spawn(async move {
+            let _ = view.eval(&script).await;
+        });
+    }
+
+    /// Whether the person can see this tab's page in its pane right now.
+    pub fn shown(&self, agent_id: &str, tab_id: &str) -> bool {
+        let projected = self.projected_to(tab_id);
+        self.agents.locked().get(agent_id).is_some_and(|agent| {
+            let visible_bounds = agent
+                .bounds
+                .as_ref()
+                .is_some_and(|area| area.clip_left + area.clip_right < area.width);
+            if !visible_bounds {
+                return false;
+            }
+            match projected.as_deref() {
+                Some(target) => {
+                    target == agent_id && agent.active_projected.as_deref() == Some(tab_id)
+                }
+                None => {
+                    agent.active_projected.is_none()
+                        && agent.strip.active.as_deref() == Some(tab_id)
+                }
+            }
+        })
+    }
+
+    /// Holds the tab at `fixed`, or with `None` lets it follow the pane again.
+    pub fn set_viewport(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        fixed: Option<viewport::Viewport>,
+    ) -> BrowserResult<()> {
+        let view = self.lay_out_at(agent_id, tab_id, fixed)?;
+        let agent = fixed
+            .and_then(|fixed| fixed.user_agent())
+            .unwrap_or_else(crate::user_agent);
+        view.run(move |webview| page::introduce_as(webview, agent));
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
+        self.relayout(&layout_desk);
+        Ok(())
+    }
+
+    /// Lays the tab out at `fixed`, keeping the agent string its page was loaded with, so
+    /// nothing reloads: the page as it is, at another size.
+    pub fn resize_viewport(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        fixed: viewport::Viewport,
+    ) -> BrowserResult<()> {
+        self.lay_out_at(agent_id, tab_id, Some(fixed))?;
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
+        self.relayout(&layout_desk);
+        Ok(())
+    }
+
+    pub(super) fn lay_out_at(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        fixed: Option<viewport::Viewport>,
+    ) -> BrowserResult<Tab> {
+        let view = {
+            let mut agents = self.agents.locked();
+            let agent = agents
+                .get_mut(agent_id)
+                .ok_or(Error::BadArg("unknown browser tab"))?;
+            let view = agent
+                .views
+                .get(tab_id)
+                .cloned()
+                .ok_or(Error::BadArg("unknown browser tab"))?;
+            match fixed {
+                Some(fixed) => agent.viewports.insert(tab_id.to_owned(), fixed),
+                None => agent.viewports.remove(tab_id),
+            };
+            agent.zooms.remove(tab_id);
+            view
+        };
+        view.set_zoom(1.0);
+        Ok(view)
+    }
+
+    /// Shows the tab with pictures of its page at the other widths beside it, or without.
+    pub fn set_all_widths(&self, agent_id: &str, tab_id: &str, all: bool) {
+        if let Some(agent) = self.agents.locked().get_mut(agent_id) {
+            match all {
+                true => agent.all_widths.insert(tab_id.to_owned()),
+                false => agent.all_widths.remove(tab_id),
+            };
+        }
+    }
+
+    pub fn all_widths(&self, agent_id: &str, tab_id: &str) -> bool {
+        self.agents
+            .locked()
+            .get(agent_id)
+            .is_some_and(|agent| agent.all_widths.contains(tab_id))
+    }
+
+    pub fn viewport(&self, agent_id: &str, tab_id: &str) -> Option<viewport::Viewport> {
+        self.agents
+            .locked()
+            .get(agent_id)
+            .and_then(|agent| agent.viewports.get(tab_id).copied())
+    }
+
+    pub fn zoom(&self, agent_id: &str, tab_id: &str) -> f64 {
+        self.agents
+            .locked()
+            .get(agent_id)
+            .and_then(|agent| agent.zooms.get(tab_id).copied())
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_zoom(&self, agent_id: &str, tab_id: &str, zoom: f64) -> f64 {
+        let clamped = (zoom.clamp(0.25, 3.0) * 100.0).round() / 100.0;
+        let view = {
+            let mut agents = self.agents.locked();
+            let Some(agent) = agents.get_mut(agent_id) else {
+                return clamped;
+            };
+            if (clamped - 1.0).abs() < 0.005 {
+                agent.zooms.remove(tab_id);
+            } else {
+                agent.zooms.insert(tab_id.to_owned(), clamped);
+            }
+            agent.views.get(tab_id).cloned()
+        };
+        if let Some(view) = view {
+            view.set_zoom(clamped);
+        }
+        clamped
+    }
+
+    pub(crate) fn relayout(&self, agent_id: &str) {
+        let (projected_here, projected_away): (Vec<String>, HashSet<String>) = {
+            let map = self
+                .tab_display_desk
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut here = Vec::new();
+            let mut away = HashSet::new();
+            for (tab_id, target) in map.iter() {
+                if target == agent_id {
+                    here.push(tab_id.clone());
+                } else {
+                    away.insert(tab_id.clone());
+                }
+            }
+            (here, away)
+        };
+        let needed = self
+            .agents
+            .locked()
+            .get(agent_id)
+            .map(|agent| {
+                agent
+                    .needed_back()
+                    .into_iter()
+                    .filter(|id| !projected_away.contains(id))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for tab_id in needed {
+            self.restore(agent_id, &tab_id);
+        }
+        if !projected_here.is_empty() {
+            let restore_projected: Option<(String, String)> = {
+                let agents = self.agents.locked();
+                agents.get(agent_id).and_then(|desk| {
+                    let active = desk.active_projected.as_deref()?;
+                    desk.bounds.as_ref()?;
+                    agents.iter().find_map(|(owner, agent)| {
+                        agent
+                            .strip
+                            .unloaded
+                            .contains(active)
+                            .then(|| (owner.clone(), active.to_owned()))
+                    })
+                })
+            };
+            if let Some((owner, tab_id)) = restore_projected {
+                self.restore(&owner, &tab_id);
+            }
+        }
+        let now = Instant::now();
+        let plan: Vec<(Tab, viewport::Layout, bool, bool)> = {
+            let mut agents = self.agents.locked();
+            let (desk_bounds, desk_seen, active_projected) = match agents.get(agent_id) {
+                Some(desk) => (
+                    desk.bounds.clone(),
+                    desk.seen.unwrap_or(PARKED_SIZE),
+                    desk.active_projected.clone(),
+                ),
+                None if projected_here.is_empty() => return,
+                None => (None, PARKED_SIZE, None),
+            };
+            let mut plan = Vec::new();
+            if let Some(agent) = agents.get_mut(agent_id) {
+                let wanted: Vec<(String, Tab, viewport::Layout, bool, bool)> = agent
+                    .views
+                    .iter()
+                    .filter(|(id, _)| !projected_away.contains(*id))
+                    .map(|(id, view)| {
+                        let layout = agent.layout_of(id);
+                        let allow_history_swipe = agent
+                            .strip
+                            .pages
+                            .get(id)
+                            .is_none_or(|page| self.allow_history_swipe_for_page(page));
+                        (
+                            id.clone(),
+                            view.clone(),
+                            layout,
+                            agent.strip.awake(id),
+                            allow_history_swipe,
+                        )
+                    })
+                    .collect();
+                for (id, _, layout, awake, _) in &wanted {
+                    if *awake || matches!(layout, viewport::Layout::Shown { .. }) {
+                        agent.strip.hidden_since.remove(id);
+                    } else {
+                        agent.strip.hidden_since.entry(id.clone()).or_insert(now);
+                    }
+                }
+                let views = &agent.views;
+                agent.applied.retain(|id, _| views.contains_key(id));
+                for (id, view, layout, awake, allow_history_swipe) in wanted {
+                    let next = (layout.clone(), awake, allow_history_swipe);
+                    if agent.applied.get(&id) == Some(&next) {
+                        continue;
+                    }
+                    agent.applied.insert(id, next);
+                    plan.push((view, layout, awake, allow_history_swipe));
+                }
+            }
+            for tab_id in &projected_here {
+                let Some(owner) = agents
+                    .values_mut()
+                    .find(|agent| agent.views.contains_key(tab_id))
+                else {
+                    continue;
+                };
+                let Some(view) = owner.views.get(tab_id).cloned() else {
+                    continue;
+                };
+                let shown = active_projected.as_deref() == Some(tab_id.as_str())
+                    && !owner.strip.revealing.contains_key(tab_id);
+                let layout = viewport::layout(
+                    desk_bounds.as_ref().filter(|_| shown),
+                    owner.viewports.get(tab_id).copied(),
+                    desk_seen,
+                );
+                let awake = owner.strip.awake(tab_id);
+                let allow_history_swipe = owner
+                    .strip
+                    .pages
+                    .get(tab_id)
+                    .is_none_or(|page| self.allow_history_swipe_for_page(page));
+                if awake || matches!(layout, viewport::Layout::Shown { .. }) {
+                    owner.strip.hidden_since.remove(tab_id);
+                } else {
+                    owner
+                        .strip
+                        .hidden_since
+                        .entry(tab_id.clone())
+                        .or_insert(now);
+                }
+                let next = (layout.clone(), awake, allow_history_swipe);
+                if owner.applied.get(tab_id) != Some(&next) {
+                    owner.applied.insert(tab_id.clone(), next);
+                    plan.push((view, layout, awake, allow_history_swipe));
+                }
+            }
+            plan
+        };
+        for (view, layout, awake, allow_history_swipe) in plan {
+            let shown = matches!(layout, viewport::Layout::Shown { .. });
+            place(&view, layout, awake, allow_history_swipe);
+            if shown || awake {
+                view.show();
+            } else {
+                view.hide();
+            }
+        }
+        self.clear_foot(agent_id);
+        self.steer_page_focus(agent_id);
+    }
+
+    /// WebKit gives a page focus only by taking the person's keyboard and only while the
+    /// window is in front, so each page an agent works in is told it has focus by script.
+    pub(crate) fn steer_page_focus(&self, agent_id: &str) {
+        let (left, taken): (Vec<Tab>, Vec<Tab>) = {
+            let mut agents = self.agents.locked();
+            let Some(agent) = agents.get_mut(agent_id) else {
+                return;
+            };
+            let wanted: HashSet<String> = agent
+                .strip
+                .page_focus()
+                .into_iter()
+                .filter(|id| agent.views.contains_key(id))
+                .collect();
+            if agent.focus_lent == wanted {
+                return;
+            }
+            let prev = std::mem::replace(&mut agent.focus_lent, wanted.clone());
+            let left = prev
+                .difference(&wanted)
+                .filter_map(|id| agent.views.get(id).cloned())
+                .collect();
+            let taken = wanted
+                .difference(&prev)
+                .filter_map(|id| agent.views.get(id).cloned())
+                .collect();
+            (left, taken)
+        };
+        for view in left {
+            lend_page_focus(view, false);
+        }
+        for view in taken {
+            lend_page_focus(view, true);
+        }
+    }
+
+    /// Tells the app which agent took the wheel, so its browser can come on
+    /// screen even before it has a tab.
+    pub fn announce_acting(&self, agent_id: &str) {
+        {
+            let mut agents = self.agents.locked();
+            let agent = agents.entry(agent_id.to_owned()).or_default();
+            agent.desk_coming = agent.bounds.is_none();
+        }
+        self.host().acting(agent_id);
+    }
+
+    /// Marks the tab the agent's tools are on, so the strip can show it working there.
+    pub fn mark_acting(&self, agent_id: &str) -> Option<(String, u64)> {
+        self.mark_acting_tab(agent_id, None)
+    }
+
+    pub fn mark_acting_tab(&self, agent_id: &str, tab_id: Option<&str>) -> Option<(String, u64)> {
+        let mark = self.next_mark.fetch_add(1, Ordering::AcqRel);
+        let (tab, woke) = {
+            let mut agents = self.agents.locked();
+            let strip = &mut agents.get_mut(agent_id)?.strip;
+            let target = tab_id.map(str::to_owned).or_else(|| strip.active.clone())?;
+            if strip
+                .pages
+                .get(&target)
+                .is_some_and(|page| self.is_artifact_page(page))
+            {
+                return None;
+            }
+            let was_awake = strip.awake(&target);
+            (strip.mark_acting(Some(&target), mark)?, !was_awake)
+        };
+        self.sync_activity_assertion();
+        self.announce();
+        if woke {
+            let layout_desk = self
+                .display_desk(&tab)
+                .unwrap_or_else(|| agent_id.to_owned());
+            self.relayout(&layout_desk);
+        } else {
+            self.steer_page_focus(agent_id);
+        }
+        Some((tab, mark))
+    }
+
+    /// The highlight lingers a moment after the last action, so a run of quick
+    /// tool calls reads as one stretch of work rather than a flicker. Parked tabs
+    /// stay rendering slightly longer so rAF and CSS transitions do not freeze
+    /// while the agent thinks between browser calls.
+    pub fn release_acting(&self, agent_id: &str, marks: Vec<(String, u64)>) {
+        if marks.is_empty() {
+            return;
+        }
+        let Some(manager) = self.me.upgrade() else {
+            return;
+        };
+        let agent_id = agent_id.to_owned();
+        crate::spawn(async move {
+            tokio::time::sleep(ACTING_LINGER).await;
+            let mut released_acting = false;
+            let mut asleep_after_acting = Vec::new();
+            if let Some(agent) = manager.agents.locked().get_mut(&agent_id) {
+                for (tab, mark) in &marks {
+                    if agent.strip.release_acting(tab, *mark) {
+                        released_acting = true;
+                        if !agent.strip.awake(tab) {
+                            asleep_after_acting.push(tab.clone());
+                        }
+                    }
+                }
+            }
+            if released_acting {
+                manager.sync_activity_assertion();
+                manager.announce();
+                if !asleep_after_acting.is_empty() {
+                    let mut desks = HashSet::new();
+                    for tab_id in &asleep_after_acting {
+                        desks.insert(
+                            manager
+                                .display_desk(tab_id)
+                                .unwrap_or_else(|| agent_id.clone()),
+                        );
+                    }
+                    for desk in desks {
+                        manager.relayout(&desk);
+                    }
+                }
+            }
+            tokio::time::sleep(RENDER_LINGER.saturating_sub(ACTING_LINGER)).await;
+            let mut slept_tabs = Vec::new();
+            if let Some(agent) = manager.agents.locked().get_mut(&agent_id) {
+                for (tab, mark) in &marks {
+                    if agent.strip.release_rendering(tab, *mark) {
+                        slept_tabs.push(tab.clone());
+                    }
+                }
+            }
+            if !slept_tabs.is_empty() {
+                let mut desks = HashSet::new();
+                for tab_id in &slept_tabs {
+                    desks.insert(
+                        manager
+                            .display_desk(tab_id)
+                            .unwrap_or_else(|| agent_id.clone()),
+                    );
+                }
+                for desk in desks {
+                    manager.relayout(&desk);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn retain_stream_tab(&self, agent_id: &str, tab_id: &str) -> Option<bool> {
+        let woke = {
+            let mut agents = self.agents.locked();
+            let strip = &mut agents.get_mut(agent_id)?.strip;
+            let was_awake = strip.awake(tab_id);
+            if !strip.retain_stream(tab_id) {
+                return None;
+            }
+            !was_awake
+        };
+        self.sync_activity_assertion();
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
+        self.relayout(&layout_desk);
+        Some(woke)
+    }
+
+    pub(crate) fn release_stream_tab(&self, agent_id: &str, tab_id: &str) {
+        let released = self
+            .agents
+            .locked()
+            .get_mut(agent_id)
+            .is_some_and(|agent| agent.strip.release_stream(tab_id));
+        if released {
+            self.sync_activity_assertion();
+            let layout_desk = self
+                .display_desk(tab_id)
+                .unwrap_or_else(|| agent_id.to_owned());
+            self.relayout(&layout_desk);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn place(view: &Tab, layout: viewport::Layout, awake: bool, allow_history_swipe: bool) {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    view.run(move |tab| {
+        macos::keep_running_when_covered(tab, awake);
+        macos::swipe_through_history(
+            tab,
+            allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }),
+        );
+        match layout {
+            viewport::Layout::Shown { frame, page } => {
+                macos::place(
+                    tab,
+                    NSRect::new(
+                        NSPoint::new(frame.x, frame.y),
+                        NSSize::new(frame.width, frame.height),
+                    ),
+                    page.map(|(width, height)| NSSize::new(width, height)),
+                );
+                let holes = frame
+                    .holes
+                    .iter()
+                    .map(|hole| {
+                        (
+                            NSRect::new(
+                                NSPoint::new(hole.x, hole.y),
+                                NSSize::new(hole.width, hole.height),
+                            ),
+                            hole.radius,
+                        )
+                    })
+                    .collect();
+                macos::clip(tab, frame.clip_left, frame.clip_right, holes);
+                macos::round_bottom(tab, frame.bottom_radius);
+                macos::dim(tab, frame.dim);
+                // A video's controls blur what is behind them, and that blur
+                // draws through the mask even when it cuts the whole page away.
+                let page_width = page.map_or(frame.width, |(width, _)| width);
+                let nothing_shows = frame.clip_left + frame.clip_right >= page_width;
+                macos::fade(tab, if nothing_shows { 0.0 } else { frame.opacity });
+            }
+            viewport::Layout::Parked {
+                page: (width, height),
+            } => macos::place(
+                tab,
+                NSRect::new(
+                    NSPoint::new(PARKED_ORIGIN, PARKED_ORIGIN),
+                    NSSize::new(width, height),
+                ),
+                None,
+            ),
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool, allow_history_swipe: bool) {
+    view.set_history_swipe(allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }));
+    match layout {
+        viewport::Layout::Shown { frame, page } => view.place_shown(
+            (frame.x, frame.y, frame.width, frame.height),
+            (frame.clip_left, frame.clip_right),
+            frame.scale,
+            page.map(|(page_width, _)| page_width),
+        ),
+        viewport::Layout::Parked { page } => view.place_parked(page),
+    }
+}
+
+/// Elsewhere a fixed viewport can only be had by zooming the page.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool, allow_history_swipe: bool) {
+    view.set_history_swipe(allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }));
+    let (frame, sides, zoom) = match layout {
+        viewport::Layout::Shown { frame, page } => (
+            (frame.x, frame.y, frame.width, frame.height),
+            (frame.clip_left, frame.clip_right),
+            page.map_or(1.0, |(page_width, _)| frame.width / page_width),
+        ),
+        viewport::Layout::Parked {
+            page: (width, height),
+        } => ((PARKED_ORIGIN, PARKED_ORIGIN, width, height), (0., 0.), 1.0),
+    };
+    view.set_zoom(zoom);
+    view.set_bounds(frame, sides);
+}
+
+pub(crate) fn lend_page_focus(view: Tab, lend: bool) {
+    let script = format!("{}({lend})", crate::PAGE_FOCUS_SCRIPT);
+    crate::spawn(async move {
+        let _ = view.eval(&script).await;
+    });
+}
+
+const MAX_HOLES: usize = 32;
+
+pub(crate) fn validate_bounds(bounds: &BrowserBounds) -> BrowserResult<()> {
+    let finite = [
+        bounds.dim,
+        bounds.opacity,
+        bounds.bottom_radius,
+        bounds.scale,
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        bounds.clip_left,
+        bounds.clip_right,
+    ]
+    .into_iter()
+    .chain(
+        bounds
+            .holes
+            .iter()
+            .flat_map(|hole| [hole.x, hole.y, hole.width, hole.height, hole.radius]),
+    )
+    .all(|value| value.is_finite() && value.abs() < 1.0e6);
+    if !finite
+        || bounds.holes.len() > MAX_HOLES
+        || bounds
+            .holes
+            .iter()
+            .any(|hole| hole.width <= 0.0 || hole.height <= 0.0 || hole.radius < 0.0)
+        || bounds.width < 1.0
+        || bounds.height < 1.0
+        || bounds.clip_left < 0.0
+        || bounds.clip_right < 0.0
+        || bounds.clip_left + bounds.clip_right > bounds.width
+        || !(0.0..=1.0).contains(&bounds.dim)
+        || !(0.0..=1.0).contains(&bounds.opacity)
+        || bounds.bottom_radius < 0.0
+        || bounds.scale <= 0.0
+    {
+        return Err(Error::BadArg("invalid browser bounds"));
+    }
+    Ok(())
+}

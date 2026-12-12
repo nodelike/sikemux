@@ -1,0 +1,464 @@
+//! Each agent owns a strip of browser tabs, shown in its pane and driven by its
+//! browser tools. A tab is a page the engine adds to the host's window, so
+//! pages get real input, real pixels, and the system cookie jar. Whoever hosts
+//! the engine draws the chrome around it and says where the page area is.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::time::Duration;
+
+use sikemux_process::sync::Locked;
+use url::Url;
+
+use crate::host::{BrowserResult, Error, Host};
+#[cfg(target_os = "linux")]
+use crate::linux::page;
+#[cfg(target_os = "macos")]
+use crate::macos;
+#[cfg(target_os = "macos")]
+use crate::macos as page;
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+use crate::no_engine::page;
+use crate::recording;
+pub(crate) use crate::strip::{TabPage, TabStrip};
+#[cfg(windows)]
+use crate::windows::page;
+use crate::{
+    documents, downloads, favicon, history, local_files, viewport, BrowserBounds, PageDialog, Tab,
+    TabStall, BLANK_URL,
+};
+pub(crate) use page::introduce_as;
+
+mod artifacts;
+mod layout;
+mod lifecycle;
+mod page_state;
+mod projection;
+mod tabs;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+use layout::validate_bounds;
+pub(crate) use layout::{lend_page_focus, place};
+
+const MAX_URL_LEN: usize = 8192;
+/// A page opening more tabs than this in `POPUP_WINDOW` is in a loop.
+pub(crate) const POPUP_LIMIT: usize = 4;
+pub(crate) const POPUP_WINDOW: Duration = Duration::from_secs(10);
+/// A page saving more files than this in `DOWNLOAD_WINDOW` is filling the disk.
+pub(crate) const DOWNLOAD_LIMIT: usize = 8;
+pub(crate) const DOWNLOAD_WINDOW: Duration = Duration::from_secs(30);
+/// Files the person never kept are cleared from the holding folder after this long.
+const HELD_DOWNLOAD_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
+/// What a parked page lays out at before its pane has ever shown one.
+const PARKED_SIZE: (f64, f64) = (1200.0, 800.0);
+/// The longest a new tab waits for the app to bring its agent's desk on screen while the window
+/// draws no frames, so the desk cannot be placed until it is seen again.
+const DESK_WAIT: Duration = Duration::from_millis(300);
+/// A window that draws places its desk within a frame or two, however slow those are, so a
+/// wait this long means the desk was lost.
+const DESK_GUARD: Duration = Duration::from_secs(10);
+
+/// How many of its own tabs an agent keeps before opening one closes its longest unused.
+pub(crate) const AGENT_TAB_LIMIT: usize = 6;
+/// How many closed tabs each desk remembers to open again.
+const CLOSED_MEMORY: usize = 20;
+const GONE_MEMORY: usize = 200;
+
+const ACTING_LINGER: Duration = Duration::from_secs(3);
+/// Keeps a parked tab rendering across normal think time between tool calls
+/// without keeping idle tabs awake indefinitely if the agent moves on mid-turn.
+const RENDER_LINGER: Duration = Duration::from_secs(30);
+/// A hidden page runs no animation frames, and React reveals streamed content
+/// on one, so a parked tab stays shown this long after it finishes loading.
+const LOAD_SETTLE: Duration = Duration::from_secs(2);
+/// The longest a reloaded tab waits off screen for its page before showing
+/// whatever it has so far.
+const REVEAL_LIMIT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(crate) struct AgentBrowser {
+    pub(crate) strip: TabStrip,
+    pub(crate) views: HashMap<String, Tab>,
+    pub(crate) bounds: Option<BrowserBounds>,
+    /// The size of the page area the last time it showed a page.
+    pub(crate) seen: Option<(f64, f64)>,
+    /// The app was told the agent took the wheel and has not yet said where its desk shows,
+    /// or that it will not.
+    pub(crate) desk_coming: bool,
+    pub(crate) viewports: HashMap<String, viewport::Viewport>,
+    /// Per-tab page zoom factor (default 1.0).
+    pub(crate) zooms: HashMap<String, f64>,
+    /// The tabs shown with pictures of their page at the other widths beside them.
+    pub(crate) all_widths: HashSet<String>,
+    /// What each tab's view was last given, so a swipe moving one page every
+    /// frame does not also re-place every tab parked behind it.
+    pub(crate) applied: HashMap<String, (viewport::Layout, bool, bool)>,
+    pub(crate) downloads: downloads::DownloadLog,
+    /// Tabs whose pages were told they have focus.
+    pub(crate) focus_lent: HashSet<String>,
+    /// How far up from the bottom of the page area the app draws over an artifact.
+    pub(crate) foot: f64,
+    /// The tab whose page last made room at its end, and how much.
+    pub(crate) cleared: Option<(String, f64)>,
+    /// Last scroll offset captured before an idle artifact view was unloaded.
+    pub(crate) scroll_y: HashMap<String, f64>,
+    /// Projected tab from another agent currently shown in front on this desk.
+    pub(crate) active_projected: Option<String>,
+}
+
+pub struct ArtifactOpen<'a> {
+    pub url: &'a str,
+    pub title: &'a str,
+    pub group: Option<(String, String)>,
+    pub front: bool,
+    pub pin: bool,
+    pub update_existing_only: bool,
+    pub reuse_preview: bool,
+    pub preserve_tab_id: Option<&'a str>,
+    /// The tab to load it into while that tab is open, ahead of its artifact's own.
+    pub into_tab: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArtifactOutcome {
+    Shown { tab_id: String, replaced: bool },
+    Skipped,
+}
+
+impl AgentBrowser {
+    /// Unloaded tabs that must have their page back: the one the pane shows,
+    /// and any an agent is working in.
+    pub(crate) fn needed_back(&self) -> Vec<String> {
+        self.strip
+            .unloaded
+            .iter()
+            .filter(|id| {
+                (self.active_projected.is_none()
+                    && self.bounds.is_some()
+                    && self.strip.active.as_deref() == Some(id.as_str()))
+                    || self.strip.acting.contains_key(id.as_str())
+                    || self.strip.streaming.contains_key(id.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The tab shown, its page's address, and how much of the page's end the app draws over, in
+    /// the page's own pixels.
+    pub(super) fn covered(&self) -> Option<(String, String, f64)> {
+        if self.active_projected.is_some() {
+            return None;
+        }
+        let tab = self.strip.active.clone()?;
+        let area = self.bounds.as_ref()?;
+        let viewport::Layout::Shown { frame, page } = self.layout_of(&tab) else {
+            return None;
+        };
+        let scale = page.map_or(1., |(width, _)| frame.width / width);
+        let below = (area.y + area.height) - (frame.y + frame.height);
+        let covered = ((self.foot - below).max(0.) / scale).round();
+        let url = self.strip.pages.get(&tab)?.url.clone();
+        Some((tab, url, covered))
+    }
+
+    pub(crate) fn layout_of(&self, tab_id: &str) -> viewport::Layout {
+        let shown = self.active_projected.is_none()
+            && self.strip.active.as_deref() == Some(tab_id)
+            && !self.strip.revealing.contains_key(tab_id);
+        viewport::layout(
+            self.bounds.as_ref().filter(|_| shown),
+            self.viewports.get(tab_id).copied(),
+            self.seen.unwrap_or(PARKED_SIZE),
+        )
+    }
+}
+
+pub(crate) const STAGED_UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_RETAINED_STAGED_UPLOADS_PER_TAB: usize = 32;
+
+pub(crate) fn remove_staged_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+pub(crate) struct StagedFilesGuard(pub(crate) Vec<PathBuf>);
+
+impl StagedFilesGuard {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, path: PathBuf) {
+        self.0.push(path);
+    }
+}
+
+impl Drop for StagedFilesGuard {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            remove_staged_file(path);
+        }
+    }
+}
+
+pub(crate) struct RetainedStagedUpload {
+    pub(crate) id: u64,
+    pub(crate) load_seq: u64,
+    _files: StagedFilesGuard,
+}
+
+pub(crate) struct UploadOffer {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) taken: bool,
+    pub(crate) cross_origin_frame: bool,
+}
+
+/// What the engine has told about one tab, which goes when the tab closes.
+#[derive(Default)]
+pub(crate) struct TabFacts {
+    pub(crate) dialog: Option<PageDialog>,
+    /// Files offered to the tab's file choosers, and whether one took them yet.
+    pub(crate) upload: Option<UploadOffer>,
+    pub(crate) documents: documents::DocumentLog,
+    pub(crate) stall: Option<TabStall>,
+    /// Incremented whenever a top-level provisional navigation starts in this tab.
+    pub(crate) nav_seq: u64,
+    pub(crate) load_seq: u64,
+    pub(crate) next_staged_upload: u64,
+    pub(crate) staged_uploads: Vec<RetainedStagedUpload>,
+    /// Sensitive strings blind-filled from Vault into this tab; scrubbed from all agent readbacks.
+    pub(crate) blind_secrets: Vec<String>,
+}
+
+pub struct BrowserManager {
+    pub(crate) agents: Mutex<HashMap<String, AgentBrowser>>,
+    /// Maps a projected tab's id to the desk currently displaying it when that differs from its owner.
+    pub(crate) tab_display_desk: RwLock<HashMap<String, String>>,
+    /// Tabs pinned by an open human takeover ask; exempt from turn-end cleanup, eviction, and memory unloads.
+    pub(crate) takeover_pins: Mutex<HashSet<String>>,
+    /// Rung, under `agents`, whenever an agent's download starts, finishes or fails.
+    downloads_moved: Condvar,
+    pub(crate) next_tab: AtomicU64,
+    pub(crate) next_mark: AtomicU64,
+    pub(crate) shortcuts_installed: AtomicBool,
+    pub(crate) downloads: Mutex<HashMap<(String, String), PathBuf>>,
+    pub(crate) icons: Mutex<favicon::IconCache>,
+    pub(crate) history: history::History,
+    pub(crate) tabs: Mutex<HashMap<String, TabFacts>>,
+    pub(crate) local_files: local_files::LocalFiles,
+    pub(crate) recordings: Mutex<HashMap<String, recording::Session>>,
+    pub(crate) streams: crate::stream::StreamRegistry,
+    /// The addresses of each agent's closed tabs, latest last.
+    pub(crate) closed: Mutex<HashMap<String, Vec<String>>>,
+    /// Why each recently closed tab went, latest last, for an agent that names one again.
+    gone: Mutex<VecDeque<(String, &'static str)>>,
+    pub(crate) relieving: AtomicBool,
+    /// Rung whenever the app says where an agent's desk shows, or that it does not.
+    pub(crate) desk_answers: tokio::sync::Notify,
+    /// Rung whenever any tab starts or finishes a navigation or closes.
+    pub(crate) load_changed: tokio::sync::Notify,
+    /// Rung whenever any tab opens or closes a JS alert/confirm/prompt dialog.
+    pub(crate) dialog_changed: tokio::sync::Notify,
+    /// Whether the window's frames are seen, so a desk it brings out gets placed.
+    window_draws: AtomicBool,
+    pub(crate) host: Arc<dyn Host>,
+    pub(crate) me: Weak<BrowserManager>,
+    /// The view off screen that pictures of pages at other widths are taken in, made once.
+    pub(crate) picturer: tokio::sync::Mutex<Option<crate::preview::Preview>>,
+    /// The view the core's own pictures are taken in, which shares nothing with the desk.
+    pub(crate) private_picturer: tokio::sync::Mutex<Option<crate::preview::Preview>>,
+}
+
+impl BrowserManager {
+    /// The engine for `host`'s window. It starts watching for memory running short.
+    pub fn new(host: Arc<dyn Host>) -> Arc<Self> {
+        let manager = Arc::new_cyclic(|me| BrowserManager {
+            agents: Mutex::default(),
+            tab_display_desk: RwLock::default(),
+            takeover_pins: Mutex::default(),
+            downloads_moved: Condvar::new(),
+            next_tab: AtomicU64::default(),
+            next_mark: AtomicU64::default(),
+            shortcuts_installed: AtomicBool::default(),
+            downloads: Mutex::default(),
+            icons: Mutex::default(),
+            history: history::History::default(),
+            tabs: Mutex::default(),
+            local_files: local_files::LocalFiles::default(),
+            recordings: Mutex::default(),
+            streams: crate::stream::StreamRegistry::default(),
+            closed: Mutex::default(),
+            gone: Mutex::default(),
+            relieving: AtomicBool::default(),
+            desk_answers: tokio::sync::Notify::new(),
+            load_changed: tokio::sync::Notify::new(),
+            dialog_changed: tokio::sync::Notify::new(),
+            window_draws: AtomicBool::default(),
+            host,
+            me: me.clone(),
+            picturer: tokio::sync::Mutex::new(None),
+            private_picturer: tokio::sync::Mutex::new(None),
+        });
+        crate::discard::watch_pressure(Arc::downgrade(&manager));
+        crate::discard::watch_idle_artifacts(Arc::downgrade(&manager));
+        manager
+    }
+
+    pub(crate) fn host(&self) -> &dyn Host {
+        self.host.as_ref()
+    }
+
+    /// The manager itself, for work that outlives the call that starts it.
+    pub(crate) fn this(&self) -> Option<Arc<Self>> {
+        self.me.upgrade()
+    }
+
+    pub(crate) fn record_blind_secrets(&self, tab_id: &str, tokens: &[String]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let mut tabs = self.tabs.locked();
+        let secrets = &mut tabs.entry(tab_id.to_owned()).or_default().blind_secrets;
+        for token in tokens {
+            let trimmed = token.trim();
+            if trimmed.chars().count() >= 3 && !secrets.iter().any(|existing| existing == trimmed) {
+                secrets.push(trimmed.to_owned());
+            }
+        }
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    }
+
+    pub(crate) fn blind_secrets_for(&self, agent_id: &str, tab_id: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        let tab_ids: Vec<String> = match tab_id {
+            Some(id) => vec![id.to_owned()],
+            None => self
+                .agents
+                .locked()
+                .get(agent_id)
+                .map(|agent| agent.strip.pages.keys().cloned().collect())
+                .unwrap_or_default(),
+        };
+        let tabs = self.tabs.locked();
+        for id in tab_ids {
+            if let Some(facts) = tabs.get(&id) {
+                out.extend(facts.blind_secrets.iter().cloned());
+            }
+        }
+        out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        out.dedup();
+        out
+    }
+
+    /// Tells the engine whether the window's frames are seen. A window that is covered,
+    /// minimized or on a sleeping display draws none, so its desks are not placed meanwhile.
+    pub fn set_window_draws(&self, draws: bool) {
+        self.window_draws.store(draws, Ordering::Release);
+        self.desk_answers.notify_waiters();
+    }
+
+    pub(super) fn sync_activity_assertion(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let active =
+                self.agents.locked().values().any(|agent| {
+                    !agent.strip.acting.is_empty() || !agent.strip.streaming.is_empty()
+                });
+            macos::set_background_activity(active);
+        }
+    }
+
+    pub(crate) fn announce(&self) {
+        self.host().tabs_changed();
+    }
+
+    pub(crate) fn install_shortcuts(&self) {
+        if self.shortcuts_installed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let host = self.host.clone();
+        #[cfg(target_os = "macos")]
+        dispatch2::DispatchQueue::main()
+            .exec_async(move || page::install_shortcuts(move |shortcut| host.shortcut(shortcut)));
+        #[cfg(not(target_os = "macos"))]
+        page::install_shortcuts(move |shortcut| host.shortcut(shortcut));
+    }
+
+    pub fn drain(&self, why: &str) {
+        self.tab_display_desk
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.takeover_pins.locked().clear();
+        let views: Vec<Tab> = self
+            .agents
+            .locked()
+            .drain()
+            .flat_map(|(_, agent)| agent.views.into_values())
+            .collect();
+        if !views.is_empty() {
+            eprintln!("Sikemux closed {} browser tab(s): {why}", views.len());
+        }
+        for view in views {
+            view.close();
+        }
+    }
+}
+
+pub(crate) fn validate_agent_id(agent_id: &str) -> BrowserResult<()> {
+    if !sikemux_base::cli::protocol::is_tool_agent_id(agent_id) {
+        return Err(Error::BadArg("invalid browser agent id"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_url(url: &str) -> BrowserResult<()> {
+    if url.is_empty() || url.len() > MAX_URL_LEN {
+        return Err(Error::BadArg("browser url is empty or too long"));
+    }
+    let parsed = Url::parse(url).map_err(|_| Error::BadArg("invalid browser url"))?;
+    let opens = matches!(parsed.scheme(), "http" | "https") || parsed.as_str() == BLANK_URL;
+    if !opens {
+        return Err(Error::BadArg(
+            "browser url scheme is not allowed; to show a local file, pass its path or file:// url to browser_navigate",
+        ));
+    }
+    Ok(())
+}
+
+/// What a tab's page or any frame inside it may load. Frames also build
+/// `about:srcdoc`, `blob:` and `data:` documents, which take the page's origin
+/// or none at all, never the app's.
+pub(crate) fn tab_may_load(url: &Url) -> bool {
+    match url.scheme() {
+        "http" | "https" | "data" => true,
+        "about" => matches!(url.path(), "blank" | "srcdoc"),
+        "blob" => {
+            Url::parse(url.path()).is_ok_and(|inner| matches!(inner.scheme(), "http" | "https"))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn label_safe(agent_id: &str) -> String {
+    agent_id
+        .chars()
+        .map(|char| {
+            if char.is_ascii_alphanumeric() {
+                char
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
