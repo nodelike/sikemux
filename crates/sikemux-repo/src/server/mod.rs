@@ -21,7 +21,6 @@ pub mod repo_events;
 pub mod repo_state;
 pub mod shown_cache;
 pub mod skill_library;
-pub mod trust_ask;
 pub mod who_wrote;
 pub mod worktree;
 

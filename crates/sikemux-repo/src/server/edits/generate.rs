@@ -7,7 +7,6 @@
 //! agents' work in progress.
 
 use crate::server::remote_state::RemoteParts;
-use crate::server::repo_state::RepoParts;
 use std::path::Path;
 use std::time::Duration;
 use uuid::Uuid;
@@ -16,7 +15,6 @@ use super::footer::known;
 use super::land::{apply, steps};
 use super::owners::{git, run};
 use super::push::line;
-use crate::server::trust_ask::TrustAsk;
 use crate::server::Core;
 use crate::tasks::config::{self, ConfigLoad, GenerateConfig};
 use crate::trailers::{self, Agent, Commit};
@@ -26,52 +24,6 @@ const GENERATE_OUTPUT_LIMIT: usize = 256 * 1024;
 
 /// How the subject of a commit that brings generated files up to date starts.
 pub const GENERATED_SUBJECT: &str = "build(gen): ";
-
-pub const UNTRUSTED: &str = "sikemux.json is not trusted yet, so its generate command did not run";
-
-/// What the person must trust before the `generate` command `checkout`'s `sikemux.json` names
-/// runs, or none. They trust a project's file, never the integration checkout's, so the grant is
-/// looked up by the project's path and the content of the file at this commit: a commit that
-/// changes the file asks again.
-pub fn trust_needed(core: &Core, project: &Path, checkout: &Path) -> Option<TrustAsk> {
-    trust_needed_for(core, project, checkout, |config| config.generate.is_some())
-}
-
-/// What the person must trust before what `checkout`'s `sikemux.json` names runs, when `uses`
-/// says that runs anything.
-pub fn trust_needed_for(
-    core: &Core,
-    project: &Path,
-    checkout: &Path,
-    uses: impl Fn(&config::ProjectConfig) -> bool,
-) -> Option<TrustAsk> {
-    let ConfigLoad::Valid {
-        config,
-        fingerprint,
-        trust,
-        warnings,
-        ..
-    } = config::load(checkout)
-    else {
-        return None;
-    };
-    if !uses(&config) {
-        return None;
-    }
-    (core.repo_above().tasks_config_needs)(
-        core,
-        &ConfigLoad::Valid {
-            path: project
-                .join(config::CONFIG_FILE)
-                .to_string_lossy()
-                .into_owned(),
-            config,
-            fingerprint,
-            trust,
-            warnings,
-        },
-    )
-}
 
 /// Runs the project's `generate` command in `checkout`, the integration
 /// checkout at `commit` of the branch `project`'s checkout is on, and commits
@@ -84,9 +36,6 @@ pub fn regenerate(
     commit: &str,
     agents: &[String],
 ) -> Result<Option<String>, String> {
-    if trust_needed(core, project, checkout).is_some() {
-        return Err(UNTRUSTED.to_owned());
-    }
     let ConfigLoad::Valid { config: found, .. } = config::load(checkout) else {
         return Ok(None);
     };
@@ -103,10 +52,7 @@ pub fn regenerate(
 
 /// Brings the files the project generates up to date in `checkout`, committing nothing, for
 /// checking a commit that may have left them stale.
-pub fn refresh(core: &Core, project: &Path, checkout: &Path) -> Result<(), String> {
-    if trust_needed(core, project, checkout).is_some() {
-        return Err(UNTRUSTED.to_owned());
-    }
+pub fn refresh(checkout: &Path) -> Result<(), String> {
     let ConfigLoad::Valid { config: found, .. } = config::load(checkout) else {
         return Ok(());
     };

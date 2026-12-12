@@ -765,16 +765,12 @@ async fn fixed(
     let signers: Vec<_> = super::footer::known(core, &key.0, &laid.waiting.agent)
         .into_iter()
         .collect();
-    let (owner, project, tip) = (core.clone(), key.0.clone(), laid.tip.clone());
+    let tip = laid.tip.clone();
     let host_key = Signing::of(core).key;
     let result = blocking(move || {
         let mut ran = Vec::new();
         let mut failed = false;
-        let trusted = super::generate::trust_needed_for(&owner, &project, &checkout, |config| {
-            !config.land_checks.is_empty()
-        })
-        .is_none();
-        for (check, files) in fixes.iter().filter(|_| trusted) {
+        for (check, files) in &fixes {
             let fix = check.fix.as_deref().unwrap_or_default();
             if shell(&checkout, fix, &check.label, files, None, LAND_CHECK_LIMIT).is_ok() {
                 ran.push(format!("the fix of {}", check.label));
@@ -943,7 +939,7 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
         }
     };
     let front = first.waiting.agent.clone();
-    let ran = checks::run_in_queue(core, &key.0, path, &command, &front).await;
+    let ran = checks::run_in_queue(path, &command, &front).await;
     let ran = match ran {
         Ok(ran) if ran.passed => {
             record_land_receipt(
@@ -1406,7 +1402,7 @@ async fn check_from(
     let command = rust_check_at(core, repo, from, head, &mut checkout).await?;
     if let Some((label, command)) = command {
         let path = checkout.at(core, repo, head).await?;
-        let ran = checks::run_in_queue(core, repo, path, &command, agent).await?;
+        let ran = checks::run_in_queue(path, &command, agent).await?;
         if !ran.passed {
             core.activity_log().core_used("check.blocked_pre_land");
             record_land_receipt(
@@ -1557,37 +1553,31 @@ async fn land_checks_at(
     let (owner, project, commit_owned) = (core.clone(), key.0.clone(), commit.to_owned());
     let record_ctx = receipt_for.map(|(agents, tier)| (agents.to_vec(), tier));
     blocking(move || {
-        let untrusted = super::generate::trust_needed_for(&owner, &project, &checkout, |config| {
-            !config.land_checks.is_empty()
-        });
-        Ok(match untrusted {
-            Some(_) => None,
-            None => due.into_iter().find_map(|(check, files)| {
-                let started = std::time::Instant::now();
-                let outcome = run_land_check(&checkout, &check, &files);
-                let took_ms = started.elapsed().as_millis() as u64;
-                if let Some((agents, tier)) = &record_ctx {
-                    let (exit_code, excerpt) = match &outcome {
-                        None => (0, None),
-                        Some(why) => (1, Some(why.clone())),
-                    };
-                    record_land_receipt(
-                        &owner,
-                        &project,
-                        ProofKind::LandCheck,
-                        *tier,
-                        check.label.clone(),
-                        exit_code,
-                        &commit_owned,
-                        agents.clone(),
-                        took_ms,
-                        excerpt,
-                    );
-                }
-                let why = outcome?;
-                Some((check, files, why))
-            }),
-        })
+        Ok(due.into_iter().find_map(|(check, files)| {
+            let started = std::time::Instant::now();
+            let outcome = run_land_check(&checkout, &check, &files);
+            let took_ms = started.elapsed().as_millis() as u64;
+            if let Some((agents, tier)) = &record_ctx {
+                let (exit_code, excerpt) = match &outcome {
+                    None => (0, None),
+                    Some(why) => (1, Some(why.clone())),
+                };
+                record_land_receipt(
+                    &owner,
+                    &project,
+                    ProofKind::LandCheck,
+                    *tier,
+                    check.label.clone(),
+                    exit_code,
+                    &commit_owned,
+                    agents.clone(),
+                    took_ms,
+                    excerpt,
+                );
+            }
+            let why = outcome?;
+            Some((check, files, why))
+        }))
     })
     .await
     .ok()

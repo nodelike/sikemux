@@ -1646,9 +1646,7 @@ async fn hand_task(core: &Arc<Core>, started: Started, prompt: String) {
     let lead_id = chat.origin.started_by.clone().unwrap_or_default();
     if let Some(checkout) = checkout {
         let cwd = chat.launch.cwd.clone();
-        if let Some(error) =
-            worktree::agent::set_up(core, &checkout.repo, Some(&agent_id), &cwd).await
-        {
+        if let Some(error) = worktree::agent::set_up(core, &checkout.repo, &cwd).await {
             messages::report_as(
                 core,
                 agent_id.clone(),

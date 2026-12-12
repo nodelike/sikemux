@@ -353,7 +353,7 @@ async fn hand_task(
         .and_then(|board| board.card(card).ok())
         .map(|held| held.title.clone());
     workspace::retitle(core, agent, title, true);
-    let set_up = agent::set_up(core, &checkout.repo, Some(agent), &cwd).await;
+    let set_up = agent::set_up(core, &checkout.repo, &cwd).await;
     let base = checkout.base.as_deref().unwrap_or("the project's branch");
     let mut message = format!(
         "This is card #{card} on the project's board, which you hold. You work on it alone, in a checkout of your own on branch {} cut from {base}, and nobody watches this chat: if you need me, ask with ask.",

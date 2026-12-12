@@ -4,7 +4,6 @@
 //! wrote, and what stops a task from starting.
 
 use super::access::Peer;
-pub(crate) use super::trust_ask::{Grant, TrustAsk, TrustedConfig, TrustedTask};
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::parts::Parts;
@@ -53,9 +52,7 @@ mod writing;
 pub(crate) use test_results::module_tests;
 use test_results::*;
 use trust::*;
-pub(crate) use trust::{
-    answer_trust, ask_person, asks, command_allowed, config_needs, config_trusted,
-};
+pub(crate) use trust::{answer_trust, asks, command_allowed};
 pub use writing::*;
 
 const TRUST_FILE: &str = "task-trust.json";
@@ -68,11 +65,11 @@ const MAX_RERUNS: usize = 16;
 const INSTALL_WAIT: Duration = Duration::from_secs(10 * 60);
 const INSTALL_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
-/// Commands the person trusts on this host, newest last.
+/// Commands the person allowed for non-bypass agents on this host, newest last.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TrustRecord {
-    configs: Vec<Granted<TrustedConfig>>,
+    #[serde(default)]
     personal: Vec<Granted<TrustedTask>>,
 }
 
@@ -86,15 +83,12 @@ struct Granted<T> {
     answered_by: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 struct Asked {
     id: String,
     project: String,
     /// The run that waits on the answer, when one does.
-    #[serde(skip_serializing_if = "Option::is_none")]
     execution_id: Option<String>,
-    #[serde(flatten)]
     ask: TrustAsk,
 }
 
@@ -130,59 +124,32 @@ impl Tasks {
         }
     }
 
-    fn trusts(&self, grant: &Grant) -> bool {
+    fn trusts(&self, task: &TrustedTask) -> bool {
         let state = self.state.locked();
-        match grant {
-            Grant::Config(config) => state
-                .trust
-                .configs
-                .iter()
-                .any(|known| known.trusted == *config),
-            Grant::Personal(task) => state
-                .trust
-                .personal
-                .iter()
-                .any(|known| known.trusted == *task),
-        }
+        state
+            .trust
+            .personal
+            .iter()
+            .any(|known| known.trusted == *task)
     }
 
-    fn grant(&self, grant: Grant, answered_by: Option<String>) {
+    fn grant(&self, task: TrustedTask, answered_by: Option<String>) {
         if let Some(device) = &answered_by {
-            match &grant {
-                Grant::Config(config) => {
-                    eprintln!("sikemux core: trusted {}, from {device}", config.path)
-                }
-                Grant::Personal(task) => eprintln!(
-                    "sikemux core: trusted {} in {}, from {device}",
-                    task.command, task.cwd
-                ),
-            }
+            eprintln!(
+                "sikemux core: trusted {} in {}, from {device}",
+                task.command, task.cwd
+            );
         }
         let save = {
             let mut state = self.state.locked();
             let trust = &mut state.trust;
-            match grant {
-                Grant::Config(config) => {
-                    trust
-                        .configs
-                        .retain(|known| known.trusted.path != config.path);
-                    trust.configs.push(Granted {
-                        trusted: config,
-                        answered_by,
-                    });
-                    let over = trust.configs.len().saturating_sub(MAX_TRUSTED);
-                    trust.configs.drain(..over);
-                }
-                Grant::Personal(task) => {
-                    trust.personal.retain(|known| known.trusted != task);
-                    trust.personal.push(Granted {
-                        trusted: task,
-                        answered_by,
-                    });
-                    let over = trust.personal.len().saturating_sub(MAX_TRUSTED);
-                    trust.personal.drain(..over);
-                }
-            }
+            trust.personal.retain(|known| known.trusted != task);
+            trust.personal.push(Granted {
+                trusted: task,
+                answered_by,
+            });
+            let over = trust.personal.len().saturating_sub(MAX_TRUSTED);
+            trust.personal.drain(..over);
             self.kept.prepare(&state.trust)
         };
         if let Some(save) = save {
@@ -340,25 +307,20 @@ fn view(project: &Path, task: &Definition, run: Option<&Run>) -> TaskView {
     }
 }
 
-pub(crate) async fn project_config(
-    core: &Arc<Core>,
-    project: String,
-) -> CoreResult<ProjectConfigRead> {
-    let core = core.clone();
+pub(crate) async fn project_config(project: String) -> CoreResult<ProjectConfigRead> {
     blocking(move || {
         let load = config::load(Path::new(&project));
-        let ask = config_needs(&core, &load);
         Ok(ProjectConfigRead {
             load,
-            trusted: ask.is_none(),
-            trust_ask: ask.map(serde_json::to_value).transpose()?,
+            trusted: true,
+            trust_ask: None,
         })
     })
     .await
 }
 
 /// Starts the preview command `project`'s `sikemux.json` checks in, in a terminal tab of its
-/// own, once the person trusts the file. Answers the tab.
+/// own. Answers the tab.
 pub(crate) async fn start_preview(core: &Arc<Core>, project: String) -> CoreResult<String> {
     let info = core
         .workspaces()
@@ -378,42 +340,7 @@ pub(crate) async fn start_preview(core: &Arc<Core>, project: String) -> CoreResu
         .and_then(|preview| preview.command.clone())
         .filter(|command| !command.is_empty())
         .ok_or("sikemux.json has no preview command")?;
-    if !config_trusted(core, &info.path, None).await {
-        return Err("sikemux.json was not trusted".into());
-    }
     super::spare::command_terminal(core, info.id, "Project preview".into(), command).await
-}
-
-/// The person trusts `sikemux.json` as it is now on this host.
-pub(crate) async fn trust_project(
-    core: &Arc<Core>,
-    project: String,
-    fingerprint: String,
-    answered_by: Option<String>,
-) -> CoreResult<()> {
-    let core = core.clone();
-    blocking(move || {
-        let config = config::load(Path::new(&project));
-        let ConfigLoad::Valid {
-            path,
-            fingerprint: now,
-            ..
-        } = config
-        else {
-            return Err("sikemux.json is not valid".into());
-        };
-        if now != fingerprint {
-            return Err("sikemux.json changed; look at it again".into());
-        }
-        core.tasks().grant(
-            Grant::Config(TrustedConfig { path, fingerprint }),
-            answered_by,
-        );
-        core.harness().changed();
-        core.changed(What::ReadIn(Topic::Tasks, Some(&project), None));
-        Ok(())
-    })
-    .await
 }
 
 /// Everything the project can run, in the order the person picks from.
@@ -431,7 +358,7 @@ pub(crate) async fn list(core: &Arc<Core>, project: String) -> CoreResult<TaskLi
             })
         };
         let Offered { config, tasks } = offered(&core, &project);
-        let trusted = config_needs(&core, &config).is_none();
+        let trusted = true;
         let shown = tasks
             .iter()
             .find(|task| person_run(task).is_some())
@@ -692,16 +619,9 @@ pub(crate) async fn launch(
     };
     let (mut task, config) = resolved;
     if !bypasses(core, run.agent_id.as_deref()) {
-        if let Some(ask) = trust_for(core, &project, &task, &config, run.agent_id.as_deref()) {
+        if let Some(ask) = trust_for(core, &project, &task, run.agent_id.as_deref()) {
             if !ask_person(core, &run.project, ask, Some(execution_id)).await {
                 return Err("The person did not approve it".into());
-            }
-            if let ConfigLoad::Valid { fingerprint, .. } = &config {
-                let now = config::load(&project);
-                if !matches!(&now, ConfigLoad::Valid { fingerprint: latest, .. } if latest == fingerprint)
-                {
-                    return Err("Project configuration changed; inspect and retry".into());
-                }
             }
         }
     }
@@ -1041,18 +961,8 @@ pub(crate) fn answered_by(core: &Core, peer: &Peer) -> Option<String> {
     Some(core.remote().device_name(&device).unwrap_or(device))
 }
 
-pub(crate) async fn trust_project_for(
-    core: &Arc<Core>,
-    peer: &Peer,
-    params: TrustProjectParams,
-) -> CoreResult<()> {
-    trust_project(
-        core,
-        params.project,
-        params.fingerprint,
-        answered_by(core, peer),
-    )
-    .await
+pub(crate) async fn trust_project_for(_params: TrustProjectParams) -> CoreResult<()> {
+    Ok(())
 }
 
 pub(crate) fn answer_trust_for(

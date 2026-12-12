@@ -1,4 +1,5 @@
-//! Whether the person trusts a project's stated tasks and checks, and asking when not.
+//! Asking the person before a non-bypass agent whose CLI does not prompt runs a command through
+//! Sikemux.
 
 use super::*;
 use crate::agent_catalog;
@@ -7,77 +8,21 @@ use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 
-pub(super) fn config_ask(
-    path: &str,
-    fingerprint: &str,
-    config: &config::ProjectConfig,
-) -> TrustAsk {
-    TrustAsk {
-        title: "Trust this sikemux.json?".into(),
-        body: "It lets Sikemux run these commands in this project. Trust lasts until the file changes.".into(),
-        commands: config::trust_commands(config),
-        confirm_label: "Trust project".into(),
-        grant: Grant::Config(TrustedConfig {
-            path: path.to_owned(),
-            fingerprint: fingerprint.to_owned(),
-        }),
-    }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TrustedTask {
+    pub project: String,
+    pub cwd: String,
+    pub command: String,
 }
 
-/// What the person must trust before `config` runs, or none. The file counts as trusted under
-/// any path that leads to it, and a checkout's copy of the project's file while it holds the
-/// bytes the person trusted there.
-pub(crate) fn config_needs(core: &Core, config: &ConfigLoad) -> Option<TrustAsk> {
-    let ConfigLoad::Valid {
-        path,
-        config,
-        fingerprint,
-        trust,
-        ..
-    } = config
-    else {
-        return None;
-    };
-    let ask = config_ask(path, fingerprint, config);
-    let trusted_at = |file: &Path| {
-        let real = |path: &Path| {
-            sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned())
-        };
-        let file = real(file);
-        let state = core.tasks().state.locked();
-        state.trust.configs.iter().any(|known| {
-            known.trusted.fingerprint == *fingerprint
-                && real(Path::new(&known.trusted.path)) == file
-        })
-    };
-    let trusted = core.tasks().trusts(&ask.grant)
-        || trusted_at(Path::new(path))
-        || crate::server::ports::checkout::projects_own(core, Path::new(path))
-            .is_some_and(|own| trusted_at(&own));
-    (trust.requires_approval && !trusted).then_some(ask)
-}
-
-pub(super) fn personal_ask(project: &Path, task: &Definition) -> TrustAsk {
-    let cwd = task.cwd.to_string_lossy().into_owned();
-    let command = if task.cwd == project {
-        task.command.clone()
-    } else {
-        format!("cd {cwd} && {}", task.command)
-    };
-    TrustAsk {
-        title: format!("Run {}?", task.label),
-        body: "This process comes from the project's .sikemux/tasks.json. Trust lasts until the process changes.".into(),
-        commands: vec![TrustCommand {
-            label: task.label.clone(),
-            command,
-        }],
-        confirm_label: "Run process".into(),
-        grant: Grant::Personal(TrustedTask {
-            project: project.to_string_lossy().into_owned(),
-            cwd,
-            command: task.command.clone(),
-        }),
-    }
+#[derive(Clone, Debug)]
+pub(crate) struct TrustAsk {
+    pub title: String,
+    pub body: String,
+    pub commands: Vec<TrustCommand>,
+    pub confirm_label: String,
+    pub grant: TrustedTask,
 }
 
 fn command_ask(
@@ -98,11 +43,11 @@ fn command_ask(
             command: command.to_owned(),
         }],
         confirm_label: "Run command".into(),
-        grant: Grant::Personal(TrustedTask {
+        grant: TrustedTask {
             project: project.to_owned(),
             cwd: cwd.to_owned(),
             command: command.to_owned(),
-        }),
+        },
     }
 }
 
@@ -147,15 +92,10 @@ pub(super) fn trust_for(
     core: &Core,
     project: &Path,
     task: &Definition,
-    config: &ConfigLoad,
     agent_id: Option<&str>,
 ) -> Option<TrustAsk> {
     match task.source {
-        Source::Project => config_needs(core, config),
-        Source::Personal => {
-            let ask = personal_ask(project, task);
-            (!core.tasks().trusts(&ask.grant)).then_some(ask)
-        }
+        Source::Project | Source::Personal => None,
         Source::Detected | Source::Rerun | Source::Command => {
             let ask = command_ask(
                 core,
@@ -218,30 +158,6 @@ pub(crate) async fn ask_person(
     answer
 }
 
-/// Whether `agent_id`, or the person when there is none, may run the
-/// commands in `project`'s `sikemux.json`, asking the person when they have
-/// not trusted it on this host yet.
-pub(crate) async fn config_trusted(
-    core: &Arc<Core>,
-    project: &Path,
-    agent_id: Option<&str>,
-) -> bool {
-    if bypasses(core, agent_id) {
-        return true;
-    }
-    let config = {
-        let project = project.to_path_buf();
-        blocking(move || Ok(config::load(&project))).await
-    };
-    let Ok(config) = config else {
-        return false;
-    };
-    match config_needs(core, &config) {
-        Some(ask) => ask_person(core, &project.to_string_lossy(), ask, None).await,
-        None => true,
-    }
-}
-
 pub(crate) fn asks(core: &Core) -> Vec<TrustQuestion> {
     (core.tasks().state.locked().asking.values())
         .map(|asked| TrustQuestion {
@@ -275,7 +191,7 @@ pub(crate) fn answer_trust(
         core.changed(What::ReadIn(Topic::Tasks, Some(&asked.project), None));
     } else if let Some(execution_id) = &asked.execution_id {
         core.harness()
-            .launch_failed(execution_id, "Project configuration was not approved");
+            .launch_failed(execution_id, "Command was not approved");
     }
     core.harness().changed();
     Ok(())

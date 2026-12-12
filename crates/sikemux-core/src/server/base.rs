@@ -512,9 +512,6 @@ pub(super) fn repo_above() -> RepoAbove {
             board::agent_card(core, agent).and_then(|card| card.result)
         },
         tasks_module_tests: |core, project| Box::pin(tasks::module_tests(core, project)),
-        tasks_config_trusted: |core, project, agent| {
-            Box::pin(tasks::config_trusted(core, project, agent))
-        },
         launching_start_agent: |core, agent| {
             Box::pin(async move {
                 launching::start_agent(core, None, agent, false)
@@ -525,10 +522,6 @@ pub(super) fn repo_above() -> RepoAbove {
         harness_running_in: |core, folder| core.harness().running_in(folder),
         host_note: |core, what| core.host_watch().note(what),
         running_sessions: |core| core.running_sessions(),
-        tasks_config_needs: tasks::config_needs,
-        tasks_ask_person: |core, project, ask, execution_id| {
-            Box::pin(tasks::ask_person(core, project, ask, execution_id))
-        },
         saved_locate: saved::locate,
         triggers_waiting_on_ci: triggers::waiting_on_ci,
         triggers_ci_moved: triggers::ci_moved,

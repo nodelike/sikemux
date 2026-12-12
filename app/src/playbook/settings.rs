@@ -1014,25 +1014,6 @@ fn checkouts_setup_group(
 
     if let Some(cfg) = &settings.config {
         match &cfg.load {
-            ConfigLoad::Valid { .. } if !cfg.trusted => {
-                if match_row(query, "sikemux.json trust not trusted") {
-                    let (this_tr, folder_tr) = (this.clone(), folder.to_owned());
-                    rows.push(setting_row(
-                        "sikemux.json",
-                        Some(t!("Sikemux asks before it runs any of its commands.").into()),
-                        true,
-                        narrow,
-                        Button::new("home-set-trust", t!("Trust"), Variant::Outline)
-                            .sized(24., 9., TEXT_XS)
-                            .on_click(move |_, _, cx| {
-                                let folder = folder_tr.clone();
-                                this_tr.update(cx, |bench, cx| bench.trust_config(&folder, cx));
-                            })
-                            .into_any_element(),
-                        cx,
-                    ));
-                }
-            }
             ConfigLoad::Invalid { errors, .. }
                 if match_row(query, "sikemux.json mistakes invalid errors") =>
             {

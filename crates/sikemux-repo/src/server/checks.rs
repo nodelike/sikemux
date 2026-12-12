@@ -99,8 +99,6 @@ struct Checks {
     shown: HashSet<String>,
     /// Each project's CI check that waits, by project.
     ci: HashMap<String, CiWait>,
-    /// The commits whose check waits for the person to trust the project's `sikemux.json`.
-    awaiting_trust: HashMap<String, Vec<Commit>>,
     /// How each project's checks have gone, which decides what runs next.
     standing: HashMap<String, Standing>,
     /// The projects searching for the commit that broke them, which take none of the slots.
@@ -483,9 +481,6 @@ async fn run_batch(
         .flat_map(|commit| commit.agents.iter().cloned())
         .collect();
     let outcome = match crate::server::worktree::agent::integration(&core, &dir, &newest).await {
-        Ok(checkout) if needs_trust(&core, &project, &dir, &checkout, &commits).await => {
-            Err("sikemux.json is not trusted yet, so the check did not run. The person is asked to trust it, and the check runs again if they do".to_owned())
-        }
         Ok(checkout) => {
             let (owner, command, newest, dir) =
                 (core.clone(), command.clone(), newest.clone(), dir.clone());
@@ -494,8 +489,7 @@ async fn run_batch(
                 use crate::server::edits::generate::regenerate;
                 match regenerate(&owner, &dir, &checkout, &newest, &agents) {
                     Ok(Some(generated)) => Ok(BatchRun::Generated(generated)),
-                    Ok(None) => run_check(&checkout, &command, seed, RUN_LIMIT)
-                        .map(BatchRun::Ran),
+                    Ok(None) => run_check(&checkout, &command, seed, RUN_LIMIT).map(BatchRun::Ran),
                     Err(error) => Err(format!(
                         "the files the project generates could not be brought up to date: {error}"
                     )),
@@ -639,50 +633,6 @@ async fn run_batch(
         state.hunting.remove(&project);
     }
     core.checks().wake.now();
-}
-
-/// Whether the check of `commits` stops at a `sikemux.json` the person has not trusted: the
-/// project's, for the check it names, or `checkout`'s, for its generate command. They are
-/// asked, once at a time, and those commits are checked again if they trust it.
-async fn needs_trust(
-    core: &Arc<Core>,
-    project: &str,
-    dir: &Path,
-    checkout: &Path,
-    commits: &[Commit],
-) -> bool {
-    let reading = {
-        let (owner, dir, checkout) = (core.clone(), dir.to_owned(), checkout.to_owned());
-        tokio::task::spawn_blocking(move || {
-            let load = crate::tasks::config::load(&dir);
-            let check = (owner.repo_above().tasks_config_needs)(&owner, &load);
-            check.or_else(|| crate::server::edits::generate::trust_needed(&owner, &dir, &checkout))
-        })
-        .await
-    };
-    let Ok(Some(ask)) = reading else {
-        return false;
-    };
-    let first = {
-        let mut state = core.checks().state.locked();
-        let waiting = state.awaiting_trust.entry(project.to_owned()).or_default();
-        waiting.extend_from_slice(commits);
-        waiting.len() == commits.len()
-    };
-    if first {
-        let (core, project, dir) = (core.clone(), project.to_owned(), dir.to_owned());
-        tokio::spawn(async move {
-            let trusted = (core.repo_above().tasks_ask_person)(&core, &project, ask, None).await;
-            let mut state = core.checks().state.locked();
-            let commits = state.awaiting_trust.remove(&project).unwrap_or_default();
-            if trusted {
-                state.wait_again(project, dir, commits);
-            }
-            drop(state);
-            core.checks().wake.now();
-        });
-    }
-    true
 }
 
 /// What git says of the commits a CI check waits on.
@@ -1568,18 +1518,16 @@ pub struct QueueRun {
 /// Runs `command` in the already-checked-out merge queue `checkout`, the way the
 /// project's own check runs.
 pub async fn run_in_queue(
-    core: &Arc<Core>,
-    dir: &Path,
     checkout: PathBuf,
     command: &str,
     agent: &str,
 ) -> Result<QueueRun, NotRun> {
     use crate::server::edits::generate::refresh;
-    let (owner, dir, command) = (core.clone(), dir.to_owned(), command.to_owned());
+    let command = command.to_owned();
     let seed = sample_seed(agent);
     let env = before_commit(agent);
     let ran = tokio::task::spawn_blocking(move || {
-        refresh(&owner, &dir, &checkout)?;
+        refresh(&checkout)?;
         drop_old_builds(&checkout);
         let ran = run_timed(&checkout, &command, seed, RUN_LIMIT, env.clone())?;
         if ran.passed || !compiler_cache_failed(&ran.text) {

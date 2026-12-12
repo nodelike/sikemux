@@ -64,9 +64,8 @@ pub(crate) async fn run(params: CommandParams) -> CoreResult<CommandResult> {
     .await
 }
 
-/// The project's `sikemux.json` action `id` as a command to run, once the person trusts the
-/// file, asked as a task's start asks.
-async fn project_action(core: &Arc<Core>, project: &Path, id: &str) -> CoreResult<CustomCommand> {
+/// The project's `sikemux.json` action `id` as a command to run.
+async fn project_action(project: &Path, id: &str) -> CoreResult<CustomCommand> {
     let config = {
         let project = project.to_path_buf();
         blocking(move || Ok(config::load(&project))).await?
@@ -79,9 +78,6 @@ async fn project_action(core: &Arc<Core>, project: &Path, id: &str) -> CoreResul
         .into_iter()
         .find(|action| action.id == id)
         .ok_or("sikemux.json has no such action")?;
-    if !super::tasks::config_trusted(core, project, None).await {
-        return Err("sikemux.json was not trusted".into());
-    }
     Ok(CustomCommand {
         id: format!("project.{}", action.id),
         title: action.label,
@@ -147,7 +143,7 @@ pub(crate) async fn run_custom(
                 .project
                 .as_deref()
                 .ok_or("a sikemux.json action runs in its project")?;
-            project_action(core, project, action).await?
+            project_action(project, action).await?
         }
         (None, Some(id)) => core
             .preferences()

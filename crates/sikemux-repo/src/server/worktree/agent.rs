@@ -219,7 +219,7 @@ pub fn set_up_made_again(core: &Arc<Core>, agent_id: &str, resumed: &ResumedIn) 
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
     let (repo, cwd) = (tree.repo.clone(), resumed.cwd.clone());
     tokio::spawn(async move {
-        if let Some(error) = set_up(&core, &repo, Some(&agent_id), &cwd).await {
+        if let Some(error) = set_up(&core, &repo, &cwd).await {
             eprintln!(
                 "sikemux core: {agent_id}'s worktree made again is not fully set up: {error}"
             );
@@ -362,7 +362,7 @@ pub async fn for_agent(
         .into_iter()
         .find(|project| project.id == agent.project)
         .map_or(agent.cwd, |project| project.path);
-    let setup_error = set_up(core, &project, Some(&params.agent_id), &tree_cwd).await;
+    let setup_error = set_up(core, &project, &tree_cwd).await;
     core.workspaces().edit_agent(&params.agent_id, |agent| {
         agent.worktree = Some(worktree.clone());
         agent.cwd = tree_cwd.clone();
@@ -443,7 +443,7 @@ async fn clean_at(
         .await
         .map_err(|error| error.to_string())?;
     if fresh {
-        if let Some(error) = set_up(core, &top, None, &path).await {
+        if let Some(error) = set_up(core, &top, &path).await {
             return Err(error);
         }
     }
@@ -495,16 +495,9 @@ const MERGE_QUEUE: &str = ".merge-queue";
 const RESERVOIR: &str = ".reservoir";
 pub(super) const INTERNAL_CHECKOUTS: [&str; 4] = [INTEGRATION, GATES, MERGE_QUEUE, RESERVOIR];
 
-/// Runs `project`'s `worktree.onCreate` commands in the new checkout at `cwd`
-/// once the person trusts its `sikemux.json`, asked on behalf of `agent_id`
-/// when an agent wants the checkout. Why they did not all finish, when they
-/// did not.
-pub async fn set_up(
-    core: &Arc<Core>,
-    project: &Path,
-    agent_id: Option<&str>,
-    cwd: &Path,
-) -> Option<String> {
+/// Runs `project`'s `worktree.onCreate` commands in the new checkout at `cwd`.
+/// Why they did not all finish, when they did not.
+pub async fn set_up(core: &Arc<Core>, project: &Path, cwd: &Path) -> Option<String> {
     let load = {
         let project = project.to_path_buf();
         blocking(move || Ok(config::load(&project))).await.ok()?
@@ -527,19 +520,13 @@ pub async fn set_up(
     if hooks.is_empty() {
         return None;
     }
-    if !(core.repo_above().tasks_config_trusted)(core, project, agent_id).await {
-        return Some(
-            "The worktree setup in sikemux.json was not trusted, so it did not run".into(),
-        );
-    }
     run_hooks(hooks, cwd, environment(core, cwd).await)
         .await
         .map(|failed| format!("{} failed: {}", failed.label, failed.output))
 }
 
 /// Runs `project`'s `worktree.onSettle` commands in the agent worktree at `tree` once nothing
-/// works there any more. They run only when the person already trusts its `sikemux.json`, as no
-/// one is there to ask.
+/// works there any more.
 pub async fn settle(core: Arc<Core>, project: PathBuf, tree: PathBuf) {
     let load = {
         let project = project.clone();
@@ -548,9 +535,6 @@ pub async fn settle(core: Arc<Core>, project: PathBuf, tree: PathBuf) {
     let Ok(load) = load else {
         return;
     };
-    if (core.repo_above().tasks_config_needs)(&core, &load).is_some() {
-        return;
-    }
     let ConfigLoad::Valid { config, .. } = load else {
         return;
     };

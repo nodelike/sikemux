@@ -439,39 +439,6 @@ impl Workbench {
         );
     }
 
-    pub(super) fn trust_config(&mut self, folder: &str, cx: &mut Context<Self>) {
-        let fingerprint = self
-            .project_settings
-            .get(folder)
-            .and_then(|s| s.config.as_ref())
-            .and_then(|c| match &c.load {
-                ConfigLoad::Valid { fingerprint, .. } => Some(fingerprint.clone()),
-                _ => None,
-            });
-        let Some(fingerprint) = fingerprint else {
-            return;
-        };
-        let asked = self.target().request_typed::<call::TrustProject>(
-            sikemux_calls::tasks::TrustProjectParams {
-                project: folder.to_owned(),
-                fingerprint,
-            },
-        );
-        let folder = folder.to_owned();
-        self.report(
-            asked,
-            t!("Could not trust sikemux.json"),
-            move |bench, _, cx| {
-                if let Some(cfg) = bench.settings_of(&folder).and_then(|s| s.config.as_mut()) {
-                    cfg.trusted = true;
-                }
-                bench.notify(toast::success(t!("sikemux.json trusted")), cx);
-                bench.parts.redraw_stage(cx);
-            },
-            cx,
-        );
-    }
-
     fn reload_repos(&self, folder: &str, cx: &mut Context<Self>) {
         let asked =
             self.target()

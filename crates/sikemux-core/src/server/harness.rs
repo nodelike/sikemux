@@ -96,7 +96,7 @@ pub(crate) const AGENT_EVENT: &str = "agent.";
 const LAYOUT_FIELDS: [&str; 4] = ["sessionId", "active", "activeWindowId", "windows"];
 const NO_WINDOW_NOTE: &str =
     "No Sikemux window is open on this host; any tabs listed are the ones it shows when it opens.";
-const AWAITING_TRUST_NOTE: &str = "Waiting for the person to trust this project's sikemux.json in Sikemux. Call process_start again with the same idempotencyKey, or events_wait with this executionId, to see when it starts.";
+const AWAITING_TRUST_NOTE: &str = "Waiting for the person to approve this command in Sikemux. Call process_start again with the same idempotencyKey, or events_wait with this executionId, to see when it starts.";
 const STARTING_NOTE: &str = "Still starting. Call process_start again with the same idempotencyKey, or events_wait with this executionId, to see when it runs.";
 const NOT_READY_NOTE: &str = "The process is running but readyWhen has not appeared yet. Wait with events_wait on this executionId and until ready.";
 
@@ -810,10 +810,9 @@ async fn dispatch(
         "process.restart" => process_start(core, &request, true).await,
         "workspace.inspect" => inspect(core, request).await,
         "setup.check" => {
-            let ran =
-                super::setup_check::check(core, &request.project, request.agent_id.as_deref())
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let ran = super::setup_check::check(core, &request.project)
+                .await
+                .map_err(|error| error.to_string())?;
             Ok(serde_json::to_value(ran).unwrap_or_default())
         }
         "page.show" => show_page(core, request).await,

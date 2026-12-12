@@ -25,7 +25,6 @@ use crate::server::repo_events::{commit_made, CommitMade};
 use crate::server::Core;
 use crate::tasks::config::{self, ConfigLoad};
 use crate::trailers::Commit;
-use sikemux_wire::protocol::PermissionMode;
 
 const ATTEMPTS: usize = 4;
 /// Files a commit's answer lists as left out; the rest are counted.
@@ -891,7 +890,7 @@ pub fn commit(
         if changes.is_empty() {
             return Err(Refusal::NothingYours(nothing_yours(&left)));
         }
-        let unformatted = format(core, agent_id, &diff.top, &mut changes)?;
+        let unformatted = format(&diff.top, &mut changes)?;
         let lacking = unresolved(&diff, &changes)?;
         let warning = (!lacking.is_empty()).then(|| {
             format!(
@@ -984,25 +983,17 @@ pub fn commit(
 }
 
 /// Runs each change through the `format` of the land checks its path matches, giving back what
-/// each change held before when that changed it. A format that fails refuses the commit. Like
-/// a task, it runs unasked for an agent the person let run anything.
-fn format(
-    core: &Core,
-    agent_id: &str,
-    top: &Path,
-    changes: &mut [Change],
-) -> Result<Vec<Option<Vec<u8>>>, Refusal> {
+/// each change held before when that changed it. A format that fails refuses the commit.
+fn format(top: &Path, changes: &mut [Change]) -> Result<Vec<Option<Vec<u8>>>, Refusal> {
     let mut before = vec![None; changes.len()];
-    let formats = |config: &config::ProjectConfig| {
-        (config.land_checks.iter()).any(|check| check.format.is_some())
-    };
     let ConfigLoad::Valid { config, .. } = config::load(top) else {
         return Ok(before);
     };
-    let bypass = (core.workspaces().run_of(agent_id))
-        .is_some_and(|run| run.permission_mode == PermissionMode::Bypass);
-    let trusted = || bypass || super::generate::trust_needed_for(core, top, top, formats).is_none();
-    if !formats(&config) || !trusted() {
+    if !config
+        .land_checks
+        .iter()
+        .any(|check| check.format.is_some())
+    {
         return Ok(before);
     }
     for (change, before) in changes.iter_mut().zip(&mut before) {
