@@ -14,7 +14,8 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, AnyElement, App, AppContext, ClipboardItem, Global, Image, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, SharedString, Styled, StyledImage, WeakEntity, Window,
+    IntoElement, ObjectFit, ParentElement, Pixels, SharedString, Styled, StyledImage, WeakEntity,
+    Window,
 };
 use gpui_transcript::{FileKind, FilePress};
 use sikemux_calls::harness::{
@@ -38,6 +39,9 @@ use crate::ui::{self, IconButton};
 const HEADER_HEIGHT: f32 = 30.;
 /// How far a deck's first slide stays from the edges of its tile's picture frame.
 const SLIDE_INSET: f32 = 5.;
+/// The narrowest frame whose tiles keep Open and Open in its own app beside the name. A click
+/// on a narrower tile still opens it, and its viewer opens it in its own app.
+const ROOMY: f32 = 480.;
 
 /// Every set of deliverables the window has drawn, and the pictures of their files.
 #[derive(Default)]
@@ -228,11 +232,16 @@ fn ask(key: &str, window: &mut Window, cx: &mut App) {
 pub(super) fn tiles(
     part: &str,
     folded: &DeliverableSet,
+    width: Option<Pixels>,
     looks: &Looks,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let key = format!("{}:{part}", looks.agent);
+    let roomy = width.is_none_or(|width| {
+        let frame = width.min(super::column::rows(cx)) - px(2. * super::rows::ROW_SIDE);
+        frame >= px(ROOMY)
+    });
     let Some((set, busy, here)) = live(&key, folded, looks, window, cx) else {
         return div().into_any_element();
     };
@@ -249,6 +258,7 @@ pub(super) fn tiles(
             several,
             busy: busy.contains(&Slot::Item(at)),
             here,
+            roomy,
         };
         rows.push(tile.render(looks, window, cx));
     }
@@ -290,6 +300,7 @@ struct Tile<'a> {
     several: bool,
     busy: bool,
     here: bool,
+    roomy: bool,
 }
 
 impl Tile<'_> {
@@ -299,7 +310,7 @@ impl Tile<'_> {
         let shared = item.shared.is_some();
         let thumb = self.thumb(looks, window, cx);
         let (open, open_pinned, glyph) = self.opens(looks);
-        let own_app = (item.path.clone().filter(|_| self.here)).map(|path| {
+        let own_app = (item.path.clone().filter(|_| self.here && self.roomy)).map(|path| {
             let label = t!("Open in its own app");
             IconButton::new(format!("{id}-own-app"), Icon::ExternalLink, label)
                 .compact()
@@ -332,7 +343,7 @@ impl Tile<'_> {
             meta: item.summary.clone().into(),
             status,
             actions: Some(actions),
-            button: open.is_some().then(|| (t!("Open").into(), glyph)),
+            button: (open.is_some() && self.roomy).then(|| (t!("Open").into(), glyph)),
             below_another: at > 0,
             open,
             open_pinned,
@@ -467,8 +478,9 @@ fn share_controls(key: &str, slot: Slot, shared: bool, busy: bool, cx: &App) -> 
                 .justify_center()
                 .child(ui::working(12., t.text_tertiary))
         }))
-        .child(share)
+        // Share stays where it was pressed, so a second press copies the link again.
         .children(stop)
+        .child(share)
         .into_any_element()
 }
 

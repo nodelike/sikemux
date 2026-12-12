@@ -178,7 +178,9 @@ pub(super) fn row(
                     sent_letter(row, part.id(), call, pen, looks, window, cx)
                 }
                 Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
-                Shown::Files(part, set) => self::deliverable::tiles(part, set, looks, window, cx),
+                Shown::Files(part, set) => {
+                    self::deliverable::tiles(part, set, pen.width(), looks, window, cx)
+                }
             });
         }
         if !tucked_away || whole_row_tucked {
@@ -1868,7 +1870,7 @@ pub(super) fn subagent(
                     }
                     Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
                     Shown::Files(part, set) => {
-                        self::deliverable::tiles(part, set, looks, window, cx)
+                        self::deliverable::tiles(part, set, pen.width(), looks, window, cx)
                     }
                     Shown::Run(calls) => tools::run(
                         &calls,
@@ -2066,7 +2068,7 @@ fn with_reply(
 /// The room right of an answer's text that holds a paragraph's reply button.
 const REPLY_GUTTER: f32 = 32.;
 /// The room at each side of a row.
-const ROW_SIDE: f32 = 22.;
+pub(super) const ROW_SIDE: f32 = 22.;
 const REPLY_BUTTON: f32 = 24.;
 /// How tall a reply button and the Copy button under it are, beside a quote's part or a table.
 /// One over the other about a part of one line, they stay clear of the blocks above and below.
