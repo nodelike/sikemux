@@ -83,6 +83,7 @@ overlays! {
     sending_teammate: crate::send_to::SendToTeammate => SendToTeammate, Dialog, true, crate::send_to::view;
     installing_mod: crate::mod_install::Installing => InstallingMod, Dialog, true, crate::mod_install::view;
     installing_theme: crate::theme_install::Installing => InstallingTheme, Dialog, true, crate::theme_install::view;
+    renaming_folder: crate::rename_folder::Renaming => RenamingFolder, Dialog, true, crate::rename_folder::view;
     /// A task its checks held back, waiting on the person. Its card hangs under the top bar and
     /// asks nothing of the keys.
     run_check: crate::tasks::run_check::RunCheck => RunCheck, InPlace, false;

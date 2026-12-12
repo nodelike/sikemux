@@ -143,7 +143,7 @@ impl Workbench {
                 tab.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
                 self.parts.redraw_stage(cx);
             }
-            None => self.playbook_opens_on_memory = Some(folder.to_owned()),
+            None => self.playbook_opens_on = Some((folder.to_owned(), Tab::Memory)),
         }
     }
 
@@ -177,6 +177,18 @@ impl Workbench {
         let folders: Vec<String> = self.playbooks.keys().cloned().collect();
         for folder in folders {
             self.reload_playbook(&folder, cx);
+        }
+    }
+
+    /// Takes the Playbook of the project whose folder moved from `old` to `new` along: what
+    /// was read of it shows until it is read again, and its tab opens on the page it was on.
+    pub(crate) fn playbook_moved(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        if let Some(read) = self.playbooks.remove(old) {
+            self.playbooks.insert(new.to_owned(), read);
+            self.reload_playbook(new, cx);
+        }
+        if let Some(tab) = self.project_settings.remove(old) {
+            self.playbook_opens_on = Some((new.to_owned(), tab.tab));
         }
     }
 
@@ -494,10 +506,12 @@ impl Workbench {
         ];
 
         let (space, spaces) = space_choice(self, folder, window, cx);
+        let tab = (self.playbook_opens_on.take_if(|(opens, _)| opens == folder))
+            .map_or(Tab::Overview, |(_, tab)| tab);
         self.project_settings.insert(
             folder.to_owned(),
             PlaybookTab {
-                tab: Tab::Overview,
+                tab,
                 pane_width: Rc::new(Cell::new(960.)),
                 scroll: ScrollHandle::new(),
                 filter,
@@ -527,12 +541,6 @@ impl Workbench {
                 _inputs: subs,
             },
         );
-        if self.playbook_opens_on_memory.as_deref() == Some(folder) {
-            self.playbook_opens_on_memory = None;
-            if let Some(tab) = self.project_settings.get_mut(folder) {
-                tab.tab = Tab::Memory;
-            }
-        }
         self.want_playbook(folder, cx);
         self.reload_config(folder, window, cx);
         self.reload_setup(folder, cx);

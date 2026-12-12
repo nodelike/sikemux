@@ -395,6 +395,9 @@ impl Workbench {
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
         }
+        let moved = self.view_at(&place).map_or_else(Vec::new, |shown| {
+            crate::rename_folder::moved_folders(&shown.workspace, &view.workspace)
+        });
         match &place {
             Place::This => {
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
@@ -411,6 +414,9 @@ impl Workbench {
             Place::Account(host) => {
                 self.feeds.host_mut(host).view = Some(view);
             }
+        }
+        if !moved.is_empty() {
+            self.follow_folders(&place, &moved, cx);
         }
         let agents: Vec<_> = (self.shown().into_iter())
             .flat_map(|view| &view.inbox.agents)

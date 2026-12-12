@@ -25,6 +25,7 @@ use super::new_trigger;
 use super::said;
 use super::{inherited_profile_name, section_head, PlaybookTab};
 use crate::core::Target;
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::send_to::Recipient;
 use crate::theme::{
@@ -611,6 +612,11 @@ fn general_group(
         let copied = folder.to_owned();
         let copy_this = this.clone();
         let reveal_path = PathBuf::from(folder);
+        let renamed = project
+            .filter(|held| {
+                bench.place() == Place::This && !held.space_home && held.cloning.is_none()
+            })
+            .map(|held| held.id.clone());
         let controls = div()
             .min_w_0()
             .max_w_full()
@@ -638,6 +644,16 @@ fn general_group(
                         .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
                 ),
             )
+            .children(renamed.map(|id| {
+                let this = this.clone();
+                div().flex_none().child(
+                    IconButton::new("home-set-rename-folder", Icon::Pencil, t!("Rename folder…"))
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            this.update(cx, |bench, cx| bench.rename_folder(&id, window, cx))
+                        }),
+                )
+            }))
             .into_any_element();
         rows.push(value_row(t!("Folder"), None, narrow, controls, cx));
     }

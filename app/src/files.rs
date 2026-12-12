@@ -41,6 +41,7 @@ use sikemux_git::files::FileCreateParams;
 use sikemux_git::files::FileListing;
 use sikemux_git::files::FilePathParams;
 use sikemux_git::files::FileRenameParams;
+use sikemux_process::files::rebase_path;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -141,6 +142,31 @@ impl FileTree {
         if let Some(root) = root {
             self.relist(vec![root], core);
         }
+    }
+
+    /// Follows the project's folder from `from` to `to`, keeping the folders the person opened,
+    /// and lists them again.
+    pub fn follow(&mut self, from: &Path, to: &Path, core: &Target) {
+        if self.root.as_deref() != Some(from) || core.place() != &self.place {
+            return;
+        }
+        let at = |path: PathBuf| rebase_path(&path, from, to).unwrap_or(path);
+        self.root = Some(to.to_owned());
+        self.listed = (std::mem::take(&mut self.listed).into_iter())
+            .map(|(dir, entries)| (at(dir), entries))
+            .collect();
+        self.marks = (std::mem::take(&mut self.marks).into_iter())
+            .map(|(path, mark)| (at(path), mark))
+            .collect();
+        self.expanded = self.expanded.drain().map(at).collect();
+        self.selected_dir = self.selected_dir.take().map(at);
+        self.keyed = self.keyed.take().map(at);
+        self.revealed = self.revealed.take().map(at);
+        self.menu_row = None;
+        self.naming = None;
+        self.behind.clear();
+        self.rows.take();
+        self.relist_shown(core);
     }
 
     /// Lists every shown folder again from scratch, for when answers on their way were lost.

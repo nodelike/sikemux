@@ -66,6 +66,7 @@ mod playbook;
 mod rail;
 mod reading;
 mod reads;
+mod rename_folder;
 mod retry;
 mod screens;
 #[cfg(target_os = "linux")]

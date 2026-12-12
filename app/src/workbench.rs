@@ -90,8 +90,8 @@ pub struct Workbench {
     pub(crate) open_waits: Vec<(sikemux_wire::protocol::CallId, HashMap<String, bool>)>,
     /// Each open Playbook tab's state, by the project's folder.
     pub project_settings: HashMap<String, crate::playbook::PlaybookTab>,
-    /// A Playbook folder to open on Memory once its tab is first made.
-    pub(crate) playbook_opens_on_memory: Option<String>,
+    /// A Playbook folder and the page its tab opens on once it is first made.
+    pub(crate) playbook_opens_on: Option<(String, crate::playbook::Tab)>,
     /// What the core last said each project's Playbook holds, by the project's folder, for its
     /// Playbook tab and its chats; none while the first read is out.
     pub(crate) playbooks: HashMap<String, Option<sikemux_view::playbook::Playbook>>,
@@ -414,7 +414,7 @@ impl Workbench {
             connector_sign_in: None,
             overlays: Overlays::default(),
             project_settings: HashMap::new(),
-            playbook_opens_on_memory: None,
+            playbook_opens_on: None,
             playbooks: HashMap::new(),
             pages: crate::pages::Pages::new(window, cx),
             mod_search: crate::agents::searched::Search::new(t!("Find a mod"), window, cx),
