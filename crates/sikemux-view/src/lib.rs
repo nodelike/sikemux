@@ -8,7 +8,6 @@ pub mod calls;
 pub mod catalog;
 pub mod changed;
 pub mod chat;
-pub mod checkpoints;
 pub mod custom_agents;
 pub mod detection;
 pub mod device;

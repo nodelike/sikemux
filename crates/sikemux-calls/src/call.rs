@@ -416,8 +416,6 @@ crate::calls! {
     "bugReportsPending" BugReportsPending (Option<crate::bug_reports::BugReportsPendingParams>) -> Vec<crate::bug_reports::BugReportPendingApproval>;
     "bugReportSubmit" BugReportSubmit (crate::bug_reports::BugReportSubmitParams) -> crate::bug_reports::BugReportSubmitResult;
     "bugReportCancel" BugReportCancel (crate::bug_reports::BugReportCancelParams) -> ();
-    "checkpointList" CheckpointList (Option<crate::checkpoints::CheckpointListParams>) -> Vec<sikemux_view::checkpoints::TurnCheckpoint>;
-    "checkpointRestore" CheckpointRestore (crate::checkpoints::CheckpointRestoreParams) -> sikemux_view::checkpoints::CheckpointRestoreResult;
     "syncAllWorktrees" SyncAllWorktrees (crate::worktree::SyncAllWorktreesParams) -> sikemux_view::worktree::SyncAllWorktreesResult;
     "swarmSafety" SwarmSafety (crate::params::NoParams) -> sikemux_view::swarm_safety::SwarmSafetyView;
     "freezeAll" FreezeAll (Option<crate::swarm_safety::FreezeAllParams>) -> crate::swarm_safety::FreezeAllResult;

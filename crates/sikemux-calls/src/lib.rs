@@ -30,7 +30,6 @@ pub mod bug_reports;
 pub mod call;
 pub mod chat;
 pub mod chat_find;
-pub mod checkpoints;
 pub mod chief;
 pub mod cli_install;
 pub mod codehost;

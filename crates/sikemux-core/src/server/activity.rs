@@ -54,7 +54,6 @@ impl ActivityCore for Core {
             Activity::Started => {
                 self.journal_agent(agent_id, Happened::Working);
                 self.edits().working(agent_id);
-                self.checkpoints().turn_started(agent_id);
                 if let Some(place) = super::activity_log::place(self, agent_id) {
                     self.activity_log().turn_started(agent_id, place.cwd);
                 }
@@ -159,7 +158,6 @@ impl ActivityCore for Core {
     }
 
     fn came_to_rest(&self, agent_id: &str) {
-        self.checkpoints().turn_ended(agent_id);
         self.seen().turn_ended(agent_id);
         self.line().turn_ended(self, agent_id);
         super::swarm_safety::recheck(self);

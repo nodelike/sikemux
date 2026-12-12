@@ -531,8 +531,6 @@ calls! { core, client, method, params;
     "bugReportsPending" = BugReportsPending: Full, any_program => super::bug_reports::list_pending(&core, params.unwrap_or_default()),
     "bugReportSubmit" = BugReportSubmit: Owner, counted => super::bug_reports::submit(&core, params).await?,
     "bugReportCancel" = BugReportCancel: Owner => super::bug_reports::cancel(&core, params).await?,
-    "checkpointList" = CheckpointList: Watch, any_program => super::checkpoints::list(&core, params.unwrap_or_default()).await?,
-    "checkpointRestore" = CheckpointRestore: Owner, counted => super::checkpoints::restore(&core, params).await?,
     "swarmSafety" = SwarmSafety: Watch, any_program => super::swarm_safety::view(&core),
     "freezeAll" = FreezeAll: Full => super::swarm_safety::freeze_all(&core, params.unwrap_or_default()).await,
     "unfreezeAll" = UnfreezeAll: Full => super::swarm_safety::unfreeze_all(&core, params.unwrap_or_default()).await?,

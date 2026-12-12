@@ -36,7 +36,7 @@ const MAX_SINGLE_ASSET_COPY_BYTES: u64 = 64 * 1024 * 1024;
 const STREAM_HASH_LIMIT: u64 = 16 * 1024 * 1024;
 const FINGERPRINT_SAMPLE_BYTES: usize = 64 * 1024;
 
-pub(crate) const SKIP_DIRS: [&str; 10] = [
+const SKIP_DIRS: [&str; 10] = [
     ".git",
     ".sikemux",
     ".sikemux-snapshots",
@@ -214,7 +214,7 @@ fn save_meta(root: &Path, meta: &SnapshotMeta) -> Result<(), String> {
 
 /// Computes a streaming SHA-256 for files up to 16 MiB, or a fast size+mtime+head+tail
 /// fingerprint for larger binary assets so multi-GB files never allocate full buffers or stall.
-pub(crate) fn fingerprint_file(path: &Path) -> Result<String, String> {
+fn fingerprint_file(path: &Path) -> Result<String, String> {
     let mut file =
         File::open(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
     let meta = file

@@ -18,7 +18,6 @@ use crate::cli_paths::endpoint_to_read;
 
 mod bug;
 mod chat;
-mod checkpoint;
 mod doctor;
 mod endpoint;
 mod open;
@@ -72,7 +71,6 @@ fn run_inner() -> Result<i32, String> {
         }
         "tool" => return execute_tool(rest),
         "chat" => return chat::chat(rest),
-        "checkpoint" => return checkpoint::checkpoint(rest),
         "worktree" => return worktree::worktree(rest),
         "doctor" => return doctor(),
         "bug" => return bug::bug(rest),
@@ -113,8 +111,6 @@ This host
 Files and projects
   open         Open files, or folders as projects, in the app
                (the same as `sikemux <path>`)
-  checkpoint   List or restore turn-level workspace checkpoints
-               [list|restore]
   worktree     Sync parallel worker worktrees in a project
                [sync-all]
 
@@ -156,7 +152,6 @@ fn command_help(command: &str) -> Option<&'static str> {
         "open" => "Usage: sikemux open [--wait] [--project DIR] <path[:line[:column]]>...\n       sikemux <path[:line[:column]]>...\n\nOpens files, or folders as projects, in the app, starting it when needed.\nLINE and COLUMN are one-based.\n\n  -w, --wait         Wait until every opened file tab is closed\n  -p, --project DIR  Open files that belong to no project in this one\n",
         "doctor" => "Usage: sikemux doctor\n\nShows the latest reports Sikemux wrote when its window stopped answering or a\nprocess panicked, and where the rest of them are. It reads them from disk, so it\nworks while the app is stuck or gone.\n",
         "bug" => "Usage: sikemux bug diagnose [--previous]\n       sikemux bug pending\n       sikemux bug submit (--approval ID | --title TEXT --body TEXT) [--area AREA] [--no-diagnostics] [--credit HANDLE]\n       sikemux bug cancel ID [--reason TEXT]\n\nCollects pre-scrubbed Sikemux diagnostics or manages pending bug reports.\n",
-        "checkpoint" => "Usage: sikemux checkpoint list [--project DIR] [--agent ID] [--limit N]\n       sikemux checkpoint restore ID [--project DIR] [--path REL]...\n\nLists or restores turn-level workspace checkpoints (creating a redo safety backup first).\n",
         "worktree" => "Usage: sikemux worktree sync-all [PROJECT] [--skip-dirty] [--include-busy] [--fetch]\n\nSyncs all active worker worktrees in a project onto the latest base branch or snapshot source.\n",
         "safety" => "Usage: sikemux safety status\n       sikemux safety freeze [--local-only] [--keep-queued] [--reason TEXT]\n       sikemux safety unfreeze [--local-only] [--reset-spend] [--raise-limit USD]\n       sikemux safety config [--max-workers N] [--warn USD] [--limit USD]\n       sikemux safety force QUEUED_ID\n       sikemux safety cancel QUEUED_ID\n\nInspects the RAM spawn governor and live burn rate, freezes or resumes all\nrunning agents across projects and linked hosts, and adjusts safety caps.\n",
         "chat" => "Usage: sikemux chat list [--all]\n       sikemux chat start PROJECT MESSAGE [--title TASK] [--agent NAME] [--model NAME] [--wait]\n       sikemux chat send CHAT MESSAGE [--wait]\n       sikemux chat read CHAT\n       sikemux chat stop CHAT\n\nDrives Sikemux's chats from a terminal or a script. PROJECT is a project's name\nor folder, or . for the one that holds this folder. CHAT is a chat's name or id.\nA MESSAGE of - is read from stdin. A busy chat gets a message as its next turn.\n\nThe first time, outside an agent's terminal, it asks you to allow this terminal in\nSikemux, with read-only or full access, and keeps the sign-in for 30 days. In an\nagent's terminal it acts as that agent instead.\n\n  --all         List chats in every project, not only this folder's\n  --agent NAME  Start this agent, such as claude or codex\n  --model NAME  Start it on this model\n  --title TASK  Name the task in a few words; an agent's terminal needs it\n  -w, --wait    Wait for the chat's turn to end, then print what it said\n  --json        Print the answer as JSON\n\nExits with 1 when the chat stopped.\n",

@@ -231,8 +231,6 @@ fn tool_updated(core: &Core, chat: &Chat, update: &Value) {
     }
     let noted = (chat.edits.downcast_ref::<edits::Open>()).and_then(|open| open.note(update));
     if let Some((tool_call_id, changes)) = noted {
-        core.checkpoints()
-            .note_tool_changes(chat.agent_id(), &chat.launch.cwd, &changes);
         core.edits().record(chat, tool_call_id, changes);
         super::peer::changed(core);
     }
