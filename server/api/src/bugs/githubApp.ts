@@ -35,6 +35,31 @@ export const BUG_REPORT_AREAS: readonly BugReportArea[] = [
 const ALLOWLISTED_AREAS = new Set<string>(BUG_REPORT_AREAS);
 const ALLOWLISTED_CHANNELS = new Set<string>(["dev", "nightly", "stable"]);
 
+/**
+ * Exact `<...>` redaction tokens emitted by `crates/sikemux-core/src/server/bug_scrub.rs`
+ * and `crates/sikemux-core/src/server/pii_scrub.rs`.
+ */
+export const SCRUBBER_TOKENS = [
+  "<branch>",
+  "<email>",
+  "<home>",
+  "<host>",
+  "<phone>",
+  "<pii-redacted>",
+  "<private-key>",
+  "<redacted>",
+  "<repo>",
+  "<token>",
+  "<user>",
+  "<workspace>",
+] as const;
+
+const CANONICAL_SCRUBBER_TOKENS = new Set<string>(SCRUBBER_TOKENS);
+const CANONICAL_SCRUBBER_TOKEN_RUN = new RegExp(
+  `(?:${SCRUBBER_TOKENS.join("|")})+`,
+  "g",
+);
+
 export interface BugBotSettings {
   appId: string;
   installationId: string;
@@ -318,8 +343,11 @@ function stripHtmlAndTrackingImages(prose: string): string {
   out = out.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
   // Drop HTML comments.
   out = out.replace(/<!--[\s\S]*?-->/g, "");
-  // Drop raw HTML tags (including <img>, <a>, <iframe>, <svg>, <details>, etc.).
-  out = out.replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g, "");
+  // Drop raw HTML tags (including <img>, <a>, <iframe>, <svg>, <details>, etc.),
+  // preserving exact canonical scrubber tokens for GFM-safe inline-code wrapping.
+  out = out.replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g, (tag) =>
+    CANONICAL_SCRUBBER_TOKENS.has(tag) ? tag : "",
+  );
   // Drop unclosed HTML image/embed/script tag starts.
   out = out.replace(
     /<(?:img|svg|iframe|script|style|object|embed)\b[^\n]*/gi,
@@ -355,11 +383,33 @@ function escapeMentionsInProse(
   );
 }
 
+function wrapScrubberTokensInProse(
+  prose: string,
+  adjacent: { precededByBacktick: boolean; followedByBacktick: boolean },
+): string {
+  // GFM parses bare <word> outside code spans as raw HTML and strips it; wrap canonical
+  // tokens in inline code so they render visibly on GitHub Issues without merging backticks.
+  return prose.replace(
+    CANONICAL_SCRUBBER_TOKEN_RUN,
+    (run, offset: number, source: string) => {
+      const touchesBacktickBefore =
+        offset > 0 ? source[offset - 1] === "`" : adjacent.precededByBacktick;
+      const end = offset + run.length;
+      const touchesBacktickAfter =
+        end < source.length ? source[end] === "`" : adjacent.followedByBacktick;
+      const left = touchesBacktickBefore ? " `" : "`";
+      const right = touchesBacktickAfter ? "` " : "`";
+      return `${left}${run}${right}`;
+    },
+  );
+}
+
 /**
  * Sanitizes markdown body text before posting to GitHub:
  * - Scrubs common secret patterns everywhere (including inside code blocks).
  * - Outside code blocks/spans: strips raw HTML, strips external tracking images,
- *   and wraps bare `@mentions` in backticks unless matching `verifiedCreditHandle`.
+ *   wraps bare `@mentions` in backticks unless matching `verifiedCreditHandle`,
+ *   and wraps canonical scrubber tokens in inline code so GFM renders them visibly.
  */
 export function sanitizeBugMarkdown(
   markdown: string,
@@ -373,7 +423,11 @@ export function sanitizeBugMarkdown(
     .map((segment, index) => {
       if (index % 2 === 1) return segment;
       const cleaned = stripHtmlAndTrackingImages(segment);
-      return escapeMentionsInProse(cleaned, allowed);
+      const escaped = escapeMentionsInProse(cleaned, allowed);
+      return wrapScrubberTokensInProse(escaped, {
+        precededByBacktick: segments[index - 1]?.endsWith("`") ?? false,
+        followedByBacktick: segments[index + 1]?.startsWith("`") ?? false,
+      });
     })
     .join("")
     .trim();
@@ -381,7 +435,10 @@ export function sanitizeBugMarkdown(
 
 export function sanitizeBugTitle(title: string): string {
   let out = scrubSecrets(title);
-  out = out.replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g, "");
+  out = out.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+  out = out.replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g, (tag) =>
+    CANONICAL_SCRUBBER_TOKENS.has(tag) ? tag : "",
+  );
   out = out
     .replace(/[\r\n\t]+/g, " ")
     .replace(/\s{2,}/g, " ")

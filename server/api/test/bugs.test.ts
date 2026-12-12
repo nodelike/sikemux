@@ -8,7 +8,9 @@ import {
   formatGitHubIssue,
   GitHubBugBot,
   readBugBotSettings,
+  SCRUBBER_TOKENS,
   sanitizeBugMarkdown,
+  sanitizeBugTitle,
   scrubSecrets,
   type BugBot,
 } from "../src/bugs/githubApp.ts";
@@ -136,6 +138,86 @@ describe("bug report sanitizer", () => {
       { verifiedCreditHandle: "@kishore" },
     );
     expect(verified.body).toContain("**Reported by:** @kishore");
+  });
+
+  it("preserves canonical scrubber tokens in titles and GFM prose while still stripping HTML", () => {
+    const title = sanitizeBugTitle(
+      "Crash in <workspace>/src/main.rs (<home>, <repo>, <branch>, <host>, <user>, <redacted>) <script>alert(1)</script><b>bold</b><img src=x><custom-evil>x</custom-evil>",
+    );
+    expect(title).toBe(
+      "Crash in <workspace>/src/main.rs (<home>, <repo>, <branch>, <host>, <user>, <redacted>) boldx",
+    );
+    expect(
+      sanitizeBugTitle(
+        "Tokens: <email> <phone> <token> <private-key> <pii-redacted> <workspace onclick=alert(1)></workspace><workspace/>",
+      ),
+    ).toBe("Tokens: <email> <phone> <token> <private-key> <pii-redacted>");
+
+    const markdown = [
+      "Failed in <workspace>/src/main.rs on <host> for <user> (home <home>/.config)",
+      "Remote <repo> on <branch>; email <email>, phone <phone>, key <token>",
+      "Secrets: <redacted>, <private-key>, <pii-redacted>",
+      "Adjacent mention <user>@alice and code `run`<workspace>",
+      "Already inline: `<workspace>` and `<home>/.config`",
+      "```text",
+      "<workspace>/src/main.rs <redacted> <token>",
+      "```",
+      "~~~",
+      "<home> <pii-redacted>",
+      "~~~",
+      '<script>alert(1)</script><img src="https://evil.test/x.gif" /><details><summary>drop</summary><a href="https://evil.test">link</a><svg onload=alert(1)></svg><iframe src="https://evil.test"></iframe><custom-evil>bad</custom-evil></details>',
+      '<workspace onclick="alert(1)">spoof</workspace><workspace/>',
+    ].join("\n");
+
+    const sanitized = sanitizeBugMarkdown(markdown);
+    for (const token of SCRUBBER_TOKENS) {
+      expect(sanitized).toContain(`\`${token}\``);
+    }
+    expect(sanitized).toContain("Failed in `<workspace>`/src/main.rs");
+    expect(sanitized).toContain("`<home>`/.config");
+    expect(sanitized).toContain("Adjacent mention `<user>` `@alice`");
+    expect(sanitized).toContain("and code `run` `<workspace>`");
+
+    // Existing inline code spans and fenced blocks must not be double-wrapped.
+    expect(sanitized).toContain(
+      "Already inline: `<workspace>` and `<home>/.config`",
+    );
+    expect(sanitized).not.toContain("``<workspace>``");
+    expect(sanitized).toContain(
+      "```text\n<workspace>/src/main.rs <redacted> <token>\n```",
+    );
+    expect(sanitized).toContain("~~~\n<home> <pii-redacted>\n~~~");
+
+    // Non-allowlisted HTML and spoofed tag variants stay strictly stripped.
+    for (const forbidden of [
+      "<script>",
+      "alert(1)",
+      "<img",
+      "<details>",
+      "<summary>",
+      "<a ",
+      "<svg",
+      "<iframe",
+      "<custom-evil>",
+      "</custom-evil>",
+      "<workspace onclick",
+      "</workspace>",
+      "<workspace/>",
+    ]) {
+      expect(sanitized).not.toContain(forbidden);
+    }
+    expect(sanitized).toContain("spoof");
+
+    const formatted = formatGitHubIssue({
+      title: "Hang opening <workspace>/src/main.rs",
+      body: "Repro in <home>/.config on <branch>",
+      diagnostics: "path=<workspace>/src/main.rs token=<redacted>",
+    });
+    expect(formatted.title).toBe("Hang opening <workspace>/src/main.rs");
+    expect(formatted.body).toContain("Repro in `<home>`/.config on `<branch>`");
+    expect(formatted.body).toContain(
+      "```text\npath=<workspace>/src/main.rs token=<redacted>\n```",
+    );
   });
 });
 
