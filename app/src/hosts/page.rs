@@ -134,7 +134,9 @@ pub fn pane(
             div()
                 .key_context(CONTEXT)
                 .track_focus(&bench.hosts_page.focus)
-                .on_action(cx.listener(|bench, _: &Leave, _, cx| bench.leave_hosts_page(cx)))
+                .on_action(
+                    cx.listener(|bench, _: &Leave, window, cx| bench.leave_hosts_page(window, cx)),
+                )
                 .size_full()
                 .relative()
                 .flex()
@@ -199,12 +201,18 @@ impl Workbench {
         }
     }
 
-    /// What Escape does on the page: closes the host's detail while one floats, else the page.
-    fn leave_hosts_page(&mut self, cx: &mut Context<Self>) {
-        match chosen_key(self, &model::hosts(self)) {
-            Some(_) => self.close_on_page(cx),
-            None => self.close_hosts_page(),
+    /// What Escape does on the page: closes the host's detail while one floats, then empties
+    /// the search, then closes the page.
+    fn leave_hosts_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if chosen_key(self, &model::hosts(self)).is_some() {
+            return self.close_on_page(cx);
         }
+        let search = self.hosts_page.search.clone();
+        if search.read(cx).value().is_empty() {
+            return self.close_hosts_page();
+        }
+        search.update(cx, |search, cx| search.set_value("", window, cx));
+        self.parts.redraw_stage(cx);
     }
 
     pub fn hosts_page_in_front(&self) -> bool {
