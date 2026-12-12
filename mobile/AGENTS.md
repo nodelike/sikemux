@@ -23,8 +23,7 @@ The root `AGENTS.md` applies here too.
   `pnpm install`). All generated files live under `app/build/generated/` inside `mobile/android`
   and are never committed.
 - `shared/` holds TypeScript shared with the web share page (`server/app`), imported as
-  `@shared/*`. `mobile/scripts/check-shared-imports.mjs` (run by the root `pnpm lint`) checks
-  that it stays free of DOM-only packages outside `shared/` and `server/protocol`.
+  `@shared/*`.
 - Phone contract tests live in `mobile/test/*.node-test.mjs` and run with `node --test` in both
   root `pnpm check` and `Mobile CI`.
 - Phone builds need rustup's Rust first on `PATH` as well; Homebrew's has no phone

@@ -65,7 +65,7 @@ cd mobile/android
 
 Use `--profile mobile` when building release binaries (`./gradlew :app:assembleProdRelease`), and `node mobile/android/scripts/check-apk-size.mjs` enforces the 15 MiB size and 16 KB ELF alignment gates. To pair a phone with your Mac, turn on Settings, Devices in a dev build of Sikemux.
 
-Mobile contract tests live in `mobile/test/*.node-test.mjs` (`pnpm mobile-contracts:test`), and the root `pnpm lint` runs `mobile/scripts/check-shared-imports.mjs` to ensure `shared/` stays free of DOM-only packages. The glyphs the phone draws itself live in `shared/ui/drawnIcons.ts`, which `scripts/generate-notch-icons.mjs` and `scripts/generate-android-icons.mjs` turn into native iPhone and Android icons.
+Mobile contract tests live in `mobile/test/*.node-test.mjs` (`pnpm mobile-contracts:test`). The glyphs the phone draws itself live in `shared/ui/drawnIcons.ts`, which `scripts/generate-notch-icons.mjs` and `scripts/generate-android-icons.mjs` turn into native iPhone and Android icons.
 
 ### The accounts server
 

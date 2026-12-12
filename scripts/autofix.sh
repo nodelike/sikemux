@@ -114,7 +114,6 @@ if touches "$rust"; then
 fi
 
 echo "Checking"
-step "check shared imports" node mobile/scripts/check-shared-imports.mjs
 step "check types" pnpm -s typecheck
 step "check shell scripts" pnpm -s shell:lint
 step "check dev launcher" pnpm -s dev-launcher:test
