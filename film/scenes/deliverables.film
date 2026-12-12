@@ -1,0 +1,31 @@
+# Files an agent hands over in its reply, as tiles: four in a set and one alone, a tile under the
+# pointer, the lone file and then the whole set shared by a public link, and a deck opened on the desk.
+stage 1440 900
+window 1440 900
+signed-in
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies deliverables.json
+project storefront deliverables
+chat Wren
+title "Close out the Q3 review"
+say "Wrap up the Q3 review and hand me the files."
+settle 12
+front Wren
+settle 3
+snap deliverables
+move 655,271
+hold 1
+snap hover
+click 943,533
+move 760,560
+hold 1.2
+snap shared
+click 1061,147
+move 760,160
+hold 1.2
+snap set-shared
+click 655,271
+settle 4
+snap viewer
