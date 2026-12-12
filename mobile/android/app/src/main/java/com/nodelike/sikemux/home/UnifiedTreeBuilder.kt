@@ -301,7 +301,7 @@ private fun appendRemoteAgents(
     for (host in hosts) {
         val workers = host.view?.inbox?.remoteAgents ?: continue
         for (worker in workers) {
-            if (!seen.add(worker.agentId)) continue
+            if (!worker.reachable || !seen.add(worker.agentId)) continue
             val rawLead = worker.lead
             val groupKey = worker.project?.let { copyToGroupKey["${host.core}:$it"] }
             val resolvedName =

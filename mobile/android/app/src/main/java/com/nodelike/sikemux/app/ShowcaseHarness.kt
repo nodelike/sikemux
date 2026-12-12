@@ -95,6 +95,7 @@ internal object ShowcaseHarness {
                     "agentCatalog" to ShowcaseFixtures.CATALOG_JSON,
                     "pages" to ShowcaseFixtures.pagesJson(now),
                     "page" to ShowcaseFixtures.pageHtmlJson(now),
+                    "pageVersions" to ShowcaseFixtures.pageVersionsJson(now),
                     "answerCall" to "null",
                     "askSnoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
                     "callSeen" to "null",

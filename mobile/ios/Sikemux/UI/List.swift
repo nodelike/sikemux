@@ -56,8 +56,6 @@ struct Row<Mark: View, End: View, After: View>: View {
     var name: String?
     /// The agent it works under, named before its own name when the row does not hang under that agent's row.
     var lead: String?
-    /// Quiet note when a linked host is out of reach (`"<host> away"`), matching Mac and Notch rows.
-    var hostAway: String?
     /// Quiet words after the title on its line, such as what a chief's chat is on.
     var aside: String?
     var detail: String?
@@ -160,7 +158,7 @@ struct Row<Mark: View, End: View, After: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if inlinePlace != nil || named != nil || lead != nil || hostAway != nil || End.self != EmptyView.self {
+            if inlinePlace != nil || named != nil || lead != nil || End.self != EmptyView.self {
                 HStack(spacing: 6) {
                     if let inlinePlace {
                         Text(inlinePlace)
@@ -168,13 +166,6 @@ struct Row<Mark: View, End: View, After: View>: View {
                             .foregroundStyle(palette.inkFaint)
                             .lineLimit(1)
                             .frame(maxWidth: 72, alignment: .trailing)
-                    }
-                    if let hostAway {
-                        Text(hostAway)
-                            .font(Theme.ui(11.5))
-                            .foregroundStyle(palette.tertiary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
                     }
                     if let lead {
                         Text(verbatim: "@\(lead) ›")
@@ -203,7 +194,7 @@ struct Row<Mark: View, End: View, After: View>: View {
 
 extension Row where After == EmptyView {
     init(
-        title: String? = nil, folder: Bool = false, name: String? = nil, lead: String? = nil, hostAway: String? = nil,
+        title: String? = nil, folder: Bool = false, name: String? = nil, lead: String? = nil,
         aside: String? = nil, detail: String? = nil,
         detailText: Text? = nil, place: String? = nil, inlinePlace: String? = nil, under: String? = nil,
         underText: Text? = nil, dim: Bool = false,
@@ -211,7 +202,7 @@ extension Row where After == EmptyView {
         @ViewBuilder mark: () -> Mark, @ViewBuilder end: () -> End
     ) {
         self.init(
-            title: title, folder: folder, name: name, lead: lead, hostAway: hostAway, aside: aside,
+            title: title, folder: folder, name: name, lead: lead, aside: aside,
             detail: detail, detailText: detailText, place: place, inlinePlace: inlinePlace,
             under: under,
             underText: underText, dim: dim,

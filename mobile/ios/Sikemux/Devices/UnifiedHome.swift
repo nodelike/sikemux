@@ -596,7 +596,7 @@ struct UnifiedHome: View {
 
         for host in hosts {
             guard let view = host.view else { continue }
-            for worker in view.inbox.remoteAgents where !seen.contains(worker.agentId) {
+            for worker in view.inbox.remoteAgents where worker.reachable && !seen.contains(worker.agentId) {
                 seen.insert(worker.agentId)
                 let rawLead = worker.lead
                 let isChiefLed = rawLead.map { chiefs.contains($0) } == true

@@ -93,6 +93,13 @@
                 let params = (try? JSONSerialization.jsonObject(with: Data(paramsJson.utf8))) as? [String: String]
                 return world.details[params?["agentId"] ?? ""]?[params?["toolCallId"] ?? ""] ?? "{}"
             }
+            if method == "page",
+                let params = (try? JSONSerialization.jsonObject(with: Data(paramsJson.utf8))) as? [String: Any],
+                let id = params["id"] as? String,
+                let keyed = world.calls["page:\(id)"]
+            {
+                return keyed
+            }
             if method == "browserStreamNext" { try await Task.sleep(for: .seconds(1)) }
             if let answer = world.calls[method] { return answer }
             throw unknown(method)

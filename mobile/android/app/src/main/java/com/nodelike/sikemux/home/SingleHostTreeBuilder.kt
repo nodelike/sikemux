@@ -127,7 +127,7 @@ private fun collectRemoteHostItems(
     seen: Set<String>,
 ): List<UnifiedItem> =
     view.inbox.remoteAgents
-        .filter { it.agentId !in seen && listedInScope(null, provider, null, it.cli) }
+        .filter { it.reachable && it.agentId !in seen && listedInScope(null, provider, null, it.cli) }
         .map { worker ->
             UnifiedItem(
                 id = worker.agentId,

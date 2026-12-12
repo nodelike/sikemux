@@ -92,6 +92,7 @@ fun ArtifactComposerBar(
     item: ArtifactItem,
     desk: String?,
     onOpenChat: ((core: String, agentId: String) -> Unit)? = null,
+    olderVersion: Long? = null,
     modifier: Modifier = Modifier,
 ) {
     DisposableEffect(hub, item.core) {
@@ -181,6 +182,7 @@ fun ArtifactComposerBar(
         sending = sending,
         problem = activeProblem,
         sentBanner = sentBanner,
+        olderVersion = olderVersion,
         onProblem = recordProblem,
         onSend = send,
         onOpenChat = onOpenChat,
@@ -198,6 +200,7 @@ private fun ArtifactComposerContent(
     sending: Boolean,
     problem: String?,
     sentBanner: SentBanner?,
+    olderVersion: Long?,
     onProblem: (String) -> Unit,
     onSend: () -> Unit,
     onOpenChat: ((core: String, agentId: String) -> Unit)?,
@@ -226,7 +229,7 @@ private fun ArtifactComposerContent(
             busy = sending,
             enabled = isOpen,
             floating = false,
-            topStrip = { ArtifactContextChip(hasLinkedCall = target.linkedCall != null) },
+            topStrip = { ArtifactContextChip(hasLinkedCall = target.linkedCall != null, olderVersion = olderVersion) },
             modifier = Modifier.padding(horizontal = SikemuxSpace.s2h, vertical = SikemuxSpace.s2),
         )
     }

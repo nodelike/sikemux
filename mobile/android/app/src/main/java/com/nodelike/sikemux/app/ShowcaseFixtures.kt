@@ -91,7 +91,9 @@ internal object ShowcaseFixtures {
             "project": "sikemux",
             "agent": "Lynx",
             "shownAt": ${now - 360_000},
+            "version": 2,
             "versions": 2,
+            "latestId": "$PAGE_PERF_REPORT",
             "pinned": true,
             "life": "goes",
             "at": ${now + 7 * 86_400_000L}
@@ -133,7 +135,9 @@ internal object ShowcaseFixtures {
                 "project": "sikemux",
                 "agent": "Lynx",
                 "shownAt": ${now - 360_000},
+                "version": 2,
                 "versions": 2,
+                "latestId": "$PAGE_PERF_REPORT",
                 "pinned": true,
                 "life": "goes",
                 "at": ${now + 7 * 86_400_000L}
@@ -141,6 +145,39 @@ internal object ShowcaseFixtures {
             }
             """.trimIndent()
     }
+
+    fun pageVersionsJson(now: Long): String =
+        """
+        {
+          "latestId": "$PAGE_PERF_REPORT",
+          "versions": [
+            {
+              "id": "$PAGE_PERF_REPORT",
+              "version": 2,
+              "title": "Startup latency report",
+              "createdAt": ${now - 360_000},
+              "agent": "Lynx",
+              "agentId": "$CHAT_PAGE_SHOWN",
+              "pinned": true,
+              "life": "goes",
+              "at": ${now + 7 * 86_400_000L},
+              "isLatest": true
+            },
+            {
+              "id": "$PAGE_PERF_REPORT-v1",
+              "version": 1,
+              "title": "Startup latency report",
+              "createdAt": ${now - 2_400_000},
+              "agent": "Lynx",
+              "agentId": "$CHAT_PAGE_SHOWN",
+              "pinned": false,
+              "life": "goes",
+              "at": ${now + 7 * 86_400_000L},
+              "isLatest": false
+            }
+          ]
+        }
+        """.trimIndent()
 
     fun snoozePresetsJson(now: Long): String =
         """[{"label":"In 1 hour","until":${now + 3_600_000}},""" +

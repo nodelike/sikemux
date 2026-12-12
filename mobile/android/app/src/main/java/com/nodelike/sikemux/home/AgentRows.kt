@@ -183,7 +183,6 @@ fun WorkerAgentRow(
     var told by remember(worker.agentId) { mutableStateOf(false) }
 
     val who = worker.name?.let(::atHandle) ?: worker.title
-    val awayHost = if (worker.reachable) null else "${worker.host} away"
 
     Column(modifier = modifier.fillMaxWidth()) {
         AgentRowFrame(
@@ -191,8 +190,7 @@ fun WorkerAgentRow(
             agentName = worker.name,
             leadName = leadName,
             place = projectTag,
-            awayHost = awayHost,
-            dim = !worker.reachable,
+            dim = false,
             onClick = {
                 haptics.tabSwitch()
                 if (paired) {
@@ -206,7 +204,7 @@ fun WorkerAgentRow(
                 AgentFaceMark(
                     provider = worker.cli,
                     chief = worker.chief == true,
-                    faded = !worker.reachable,
+                    faded = false,
                     face = worker.face,
                     turn = worker.turn,
                     group = worker.group,
@@ -214,11 +212,9 @@ fun WorkerAgentRow(
                 )
             },
             end = {
-                if (worker.reachable) {
-                    if (worker.subagents > 0L) SubagentCount(count = worker.subagents.toInt())
-                    if (worker.tasks > 0L) ShellCount(count = worker.tasks.toInt())
-                    TurnMark(turn = worker.turn, nowMs = nowMs)
-                }
+                if (worker.subagents > 0L) SubagentCount(count = worker.subagents.toInt())
+                if (worker.tasks > 0L) ShellCount(count = worker.tasks.toInt())
+                TurnMark(turn = worker.turn, nowMs = nowMs)
             },
             after = foldAfter(foldCount, foldOpen, onToggleFold),
         )
@@ -246,7 +242,6 @@ private fun AgentRowFrame(
     end: @Composable () -> Unit,
     modifier: Modifier = Modifier,
     place: String? = null,
-    awayHost: String? = null,
     after: (@Composable () -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
@@ -310,16 +305,6 @@ private fun AgentRowFrame(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = 72.dp),
-                    )
-                }
-                if (awayHost != null) {
-                    Text(
-                        text = awayHost,
-                        style = typography.ui(11.5f),
-                        color = palette.tertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 108.dp),
                     )
                 }
                 if (leadName != null) {

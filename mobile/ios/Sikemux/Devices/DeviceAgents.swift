@@ -140,7 +140,7 @@ struct DeviceAgents: View {
             }
         let seen = Set(here.map(\.id))
         let workers = view.inbox.remoteAgents
-            .filter { !seen.contains($0.agentId) && listed(nil, provider, project: nil, type: $0.cli) }
+            .filter { $0.reachable && !seen.contains($0.agentId) && listed(nil, provider, project: nil, type: $0.cli) }
             .map {
                 Item(
                     id: $0.agentId, lead: leadOf($0.lead), project: $0.project,
@@ -495,12 +495,9 @@ struct WorkerRow: View {
     }
 
     private func row<After: View>(paired: Bool, @ViewBuilder after: () -> After) -> some View {
-        let reachable = worker.reachable
-        return Row(
+        Row(
             title: worker.titled == true ? worker.title : nil, name: worker.name, lead: lead,
-            hostAway: reachable ? nil : String(localized: "\(worker.host) away"),
             inlinePlace: projectTag,
-            dim: !reachable,
             onPress: {
                 if paired {
                     Router.shared.push(.chat(core: worker.hostId, agent: worker.agentId))
@@ -510,14 +507,11 @@ struct WorkerRow: View {
             },
             mark: {
                 AskerMark(agentId: worker.agentId, provider: worker.cli, turn: worker.turn)
-                    .opacity(reachable ? 1 : 0.55)
             },
             end: {
-                if reachable {
-                    if worker.subagents > 0 { SubagentCount(count: worker.subagents) }
-                    if worker.tasks > 0 { ShellCount(count: worker.tasks) }
-                    TurnMark(turn: worker.turn, now: now)
-                }
+                if worker.subagents > 0 { SubagentCount(count: worker.subagents) }
+                if worker.tasks > 0 { ShellCount(count: worker.tasks) }
+                TurnMark(turn: worker.turn, now: now)
             },
             after: after)
     }

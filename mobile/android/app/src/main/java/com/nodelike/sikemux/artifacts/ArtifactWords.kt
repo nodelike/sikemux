@@ -38,6 +38,35 @@ object ArtifactWords {
             "Link previews show its title and your name — never your email."
     const val STAYS_SHARED = "Stays shared until you stop sharing"
     const val WITH_ASK = "with its ask"
+    const val VERSIONS = "Versions"
+    const val LOADING_VERSIONS = "Loading versions…"
+    const val NO_OTHER_VERSIONS = "No other versions saved."
+    const val LATEST = "Latest"
+    const val RETURN_TO_LATEST = "Return to latest"
+
+    fun viewingVersion(
+        version: Long,
+        total: Long,
+    ): String = "Viewing v$version of $total"
+
+    fun versionLabel(
+        version: Long,
+        total: Long,
+    ): String = "Version $version of $total"
+
+    fun agoShort(
+        atMs: Long,
+        nowMs: Long,
+    ): String {
+        val elapsedMs = (nowMs - atMs).coerceAtLeast(0L)
+        if (elapsedMs < MINUTE_MS) return "now"
+        val minutes = (elapsedMs.toDouble() / MINUTE_MS).roundToLong()
+        if (minutes < MINUTES_PER_HOUR) return "${minutes}m ago"
+        val hours = (minutes.toDouble() / MINUTES_PER_HOUR).roundToLong()
+        if (hours < HOURS_AS_HOURS) return "${hours}h ago"
+        val days = (hours.toDouble() / HOURS_PER_DAY).roundToLong()
+        return "${days}d ago"
+    }
 
     fun noneIn(project: String): String = "No artifacts in $project."
 

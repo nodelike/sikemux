@@ -34,6 +34,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.core.PageVersions
+import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
@@ -57,18 +59,26 @@ fun ArtifactScreen(
     onOpenChat: ((core: String, agentId: String) -> Unit)? = null,
 ) {
     val lists by store.lists.collectAsStateWithLifecycle()
-    val live =
-        remember(lists, item.key) {
-            lists.values.firstNotNullOfOrNull {
-                    list ->
-                list.items.find { it.key == item.key }
-            }
+    val byId by store.byId.collectAsStateWithLifecycle()
+    var activeId by remember(item.key) { mutableStateOf(item.id) }
+    var versionHistory by remember(item.key) { mutableStateOf<PageVersions?>(null) }
+    var pickingVersions by remember(item.key) { mutableStateOf(false) }
+    var loadingVersions by remember(item.key) { mutableStateOf(false) }
+    var versionsProblem by remember(item.key) { mutableStateOf<String?>(null) }
+
+    val activeKey = "${item.core}/$activeId"
+    val shown =
+        remember(byId, lists, activeKey, activeId, item, versionHistory) {
+            resolveShownItem(byId, lists, activeKey, activeId, item, versionHistory)
         }
-    val shown = live ?: item
-    val page by remember(item.key) { store.page(item.core, item.id) }.collectAsStateWithLifecycle()
+    val standing =
+        remember(activeId, shown, versionHistory) {
+            ArtifactVersionStanding.resolve(activeId, shown, versionHistory)
+        }
+    val page by remember(activeKey) { store.page(item.core, activeId) }.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val reduced = SikemuxTheme.reducedMotion
-    var revealed by remember(item.key) { mutableStateOf(false) }
+    var revealed by remember(activeKey) { mutableStateOf(false) }
     var sharing by remember { mutableStateOf(false) }
     val revealAlpha =
         animateFloatAsState(
@@ -76,13 +86,39 @@ fun ArtifactScreen(
             animationSpec = if (reduced) SikemuxMotion.snappy(true) else tween(SikemuxMotion.DUR_2_MS),
             label = "artifactReveal",
         )
-    LaunchedEffect(item.key) { store.open(item.core, item.id, item.versions) }
+    LaunchedEffect(activeKey) {
+        val expectedVersions = if (activeId == item.id) shown.versions else null
+        store.open(item.core, activeId, expectedVersions)
+    }
     LaunchedEffect(page) {
         if (page is ArtifactPage.Ready && !revealed) {
             delay(REVEAL_FALLBACK_MS)
             revealed = true
         }
     }
+
+    val loadVersions: () -> Unit = {
+        val targetId = activeId
+        loadingVersions = true
+        versionsProblem = null
+        scope.launch {
+            store.versions(item.core, targetId)
+                .onSuccess { fetched ->
+                    versionHistory = fetched
+                    loadingVersions = false
+                }.onFailure { error ->
+                    loadingVersions = false
+                    versionsProblem = problemOf(error)
+                }
+        }
+    }
+
+    val switchVersion: (String) -> Unit = { targetId ->
+        if (targetId.isNotBlank() && targetId != activeId) {
+            activeId = targetId
+        }
+    }
+
     val palette = SikemuxTheme.palette
     Column(
         modifier =
@@ -93,47 +129,162 @@ fun ArtifactScreen(
                 .navigationBarsPadding()
                 .imePadding(),
     ) {
-        ArtifactHeader(store, shown, onBack, onShare = { sharing = true })
+        ArtifactHeader(
+            store = store,
+            item = shown,
+            standing = standing,
+            onBack = onBack,
+            onVersions = {
+                pickingVersions = true
+                loadVersions()
+            },
+            onShare = { sharing = true },
+        )
         Hairline(color = palette.border.copy(alpha = 0.7f))
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (val current = page) {
-                is ArtifactPage.Ready ->
-                    ArtifactWebView(
-                        pageId = item.id,
-                        page = current,
-                        onLoadAsset = { asset, range -> store.serveAsset(item.core, item.id, asset, range) },
-                        onShown = { revealed = true },
-                        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = revealAlpha.value },
-                    )
-                is ArtifactPage.Failed ->
-                    PageProblem(current.problem) { scope.launch { store.open(item.core, item.id, null) } }
-                ArtifactPage.Loading -> Unit
-            }
-            if (page is ArtifactPage.Loading || (page is ArtifactPage.Ready && !revealed)) {
-                ShimmerText(
-                    text = ArtifactWords.LOADING_PAGE,
-                    style = SikemuxTheme.typography.body,
-                    modifier = Modifier.align(Alignment.Center),
-                )
-            }
+        if (standing.older) {
+            ArtifactOlderVersionBar(
+                standing = standing,
+                onReturnToLatest = { switchVersion(standing.latestId) },
+            )
         }
+        ArtifactPageBody(
+            store = store,
+            core = item.core,
+            activeId = activeId,
+            page = page,
+            revealed = revealed,
+            revealAlpha = revealAlpha.value,
+            onShown = { revealed = true },
+            onRetry = { scope.launch { store.open(item.core, activeId, null) } },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
         if (hub != null) {
             ArtifactComposerBar(
                 hub = hub,
                 item = shown,
                 desk = (page as? ArtifactPage.Ready)?.desk,
                 onOpenChat = onOpenChat,
+                olderVersion = standing.version.takeIf { standing.older },
             )
         }
     }
-    if (sharing) ArtifactShareSheet(store, shown, onDismiss = { sharing = false })
+    ArtifactOverlays(
+        store = store,
+        shown = shown,
+        activeId = activeId,
+        sharing = sharing,
+        pickingVersions = pickingVersions,
+        versionHistory = versionHistory,
+        loadingVersions = loadingVersions,
+        versionsProblem = versionsProblem,
+        onDismissShare = { sharing = false },
+        onRetryVersions = loadVersions,
+        onPickVersion = { pickedId ->
+            pickingVersions = false
+            switchVersion(pickedId)
+        },
+        onDismissVersions = { pickingVersions = false },
+    )
+}
+
+@Composable
+private fun ArtifactPageBody(
+    store: ArtifactStore,
+    core: String,
+    activeId: String,
+    page: ArtifactPage,
+    revealed: Boolean,
+    revealAlpha: Float,
+    onShown: () -> Unit,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier) {
+        when (page) {
+            is ArtifactPage.Ready ->
+                ArtifactWebView(
+                    pageId = activeId,
+                    page = page,
+                    onLoadAsset = { asset, range -> store.serveAsset(core, activeId, asset, range) },
+                    onShown = onShown,
+                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = revealAlpha },
+                )
+            is ArtifactPage.Failed -> PageProblem(page.problem, onRetry)
+            ArtifactPage.Loading -> Unit
+        }
+        if (page is ArtifactPage.Loading || (page is ArtifactPage.Ready && !revealed)) {
+            ShimmerText(
+                text = ArtifactWords.LOADING_PAGE,
+                style = SikemuxTheme.typography.body,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArtifactOverlays(
+    store: ArtifactStore,
+    shown: ArtifactItem,
+    activeId: String,
+    sharing: Boolean,
+    pickingVersions: Boolean,
+    versionHistory: PageVersions?,
+    loadingVersions: Boolean,
+    versionsProblem: String?,
+    onDismissShare: () -> Unit,
+    onRetryVersions: () -> Unit,
+    onPickVersion: (String) -> Unit,
+    onDismissVersions: () -> Unit,
+) {
+    if (sharing) ArtifactShareSheet(store, shown, onDismiss = onDismissShare)
+    if (pickingVersions) {
+        ArtifactVersionsSheet(
+            title = shown.title.ifBlank { ArtifactWords.ARTIFACT },
+            activeId = activeId,
+            history = versionHistory,
+            loading = loadingVersions,
+            problem = versionsProblem,
+            onRetry = onRetryVersions,
+            onPick = { picked -> onPickVersion(picked.id) },
+            onDismiss = onDismissVersions,
+        )
+    }
+}
+
+private fun resolveShownItem(
+    byId: Map<String, ArtifactItem>,
+    lists: Map<ArtifactListKey, ArtifactList>,
+    activeKey: String,
+    activeId: String,
+    initial: ArtifactItem,
+    history: PageVersions?,
+): ArtifactItem {
+    byId[activeKey]?.let { return it }
+    lists.values.firstNotNullOfOrNull { list -> list.items.find { it.key == activeKey } }?.let { return it }
+    if (activeId == initial.id) return initial
+    val entry = history?.versions?.firstOrNull { it.id == activeId }
+    return initial.copy(
+        id = activeId,
+        title = entry?.title?.takeIf { it.isNotBlank() } ?: initial.title,
+        agent = entry?.agent?.takeIf { it.isNotBlank() } ?: initial.agent,
+        agentId = entry?.agentId?.takeIf { it.isNotBlank() } ?: initial.agentId,
+        shownAtMs = entry?.createdAt ?: initial.shownAtMs,
+        version = entry?.version ?: 0L,
+        versions = maxOf(initial.versions, history?.versions?.size?.toLong() ?: 0L),
+        latestId = history?.latestId?.takeIf { it.isNotBlank() } ?: initial.latestId ?: initial.id,
+        pinned = entry?.pinned == true,
+        shared = null,
+    )
 }
 
 @Composable
 private fun ArtifactHeader(
     store: ArtifactStore,
     item: ArtifactItem,
+    standing: ArtifactVersionStanding,
     onBack: () -> Unit,
+    onVersions: () -> Unit,
     onShare: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
@@ -154,6 +305,9 @@ private fun ArtifactHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (standing.showChip) {
+            ArtifactVersionChip(standing = standing, onClick = onVersions)
+        }
         PinButton(store, item)
         IconActionButton(
             onClick = {

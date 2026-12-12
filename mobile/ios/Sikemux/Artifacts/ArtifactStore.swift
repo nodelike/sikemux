@@ -22,18 +22,21 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
     let agent: String?
     let agentId: String?
     let shownAt: Int
+    let version: Int
     let versions: Int
+    let latestId: String?
     var pinned: Bool
     var life: ArtifactLife
     var shared: ArtifactShare?
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, project, agent, agentId, shownAt, versions, pinned, life, at, shared
+        case id, title, project, agent, agentId, shownAt, version, versions, latestId, pinned, life, at, shared
     }
 
     init(
         id: String, title: String, project: String?, agent: String?, agentId: String? = nil, shownAt: Int,
-        versions: Int = 1, pinned: Bool = false, life: ArtifactLife, shared: ArtifactShare? = nil
+        version: Int = 0, versions: Int = 1, latestId: String? = nil, pinned: Bool = false, life: ArtifactLife,
+        shared: ArtifactShare? = nil
     ) {
         self.id = id
         self.title = title
@@ -41,7 +44,9 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
         self.agent = agent?.isEmpty == false ? agent : nil
         self.agentId = agentId?.isEmpty == false ? agentId : nil
         self.shownAt = shownAt
+        self.version = version
         self.versions = versions
+        self.latestId = latestId?.isEmpty == false ? latestId : nil
         self.pinned = pinned
         self.life = life
         self.shared = shared
@@ -58,7 +63,10 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
         let rawAgentId = try container.decodeIfPresent(String.self, forKey: .agentId)
         agentId = rawAgentId?.isEmpty == false ? rawAgentId : nil
         shownAt = try container.decode(Int.self, forKey: .shownAt)
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 0
         versions = try container.decodeIfPresent(Int.self, forKey: .versions) ?? 1
+        let rawLatestId = try container.decodeIfPresent(String.self, forKey: .latestId)
+        latestId = rawLatestId?.isEmpty == false ? rawLatestId : nil
         pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         shared = try container.decodeIfPresent(ArtifactShare.self, forKey: .shared)
         let rawLife = try container.decodeIfPresent(String.self, forKey: .life)
@@ -81,7 +89,9 @@ struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
         try container.encodeIfPresent(agent, forKey: .agent)
         try container.encodeIfPresent(agentId, forKey: .agentId)
         try container.encode(shownAt, forKey: .shownAt)
+        if version > 0 { try container.encode(version, forKey: .version) }
         try container.encode(versions, forKey: .versions)
+        try container.encodeIfPresent(latestId, forKey: .latestId)
         if pinned {
             try container.encode(pinned, forKey: .pinned)
         }
@@ -232,7 +242,7 @@ enum ArtifactAPI {
         return try await connection.call(method: method, paramsJson: sent)
     }
 
-    private static func request<P: Encodable, A: Decodable>(
+    static func request<P: Encodable, A: Decodable>(
         _ connection: Connection, method: String, params: P
     ) async throws -> A {
         let answer = try await send(connection, method: method, params: params)
@@ -648,24 +658,4 @@ enum ArtifactWords {
     static func pinAccessibility(_ item: ArtifactItem?) -> String {
         item?.pinned == true ? String(localized: "Unpin") : String(localized: "Pin to top")
     }
-}
-
-enum ArtifactIcons {
-    private static let pinHead =
-        "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
-
-    static let pin = IconDef(
-        viewBox: ViewBox(x: 0, y: 0, width: 24, height: 24),
-        shapes: [
-            IconShape(d: "M12 17v5", style: .stroke, opacity: 1, evenOdd: false, translate: (0, 0), lineWidth: 2),
-            IconShape(d: pinHead, style: .stroke, opacity: 1, evenOdd: false, translate: (0, 0), lineWidth: 2),
-        ])
-
-    static let pinFilled = IconDef(
-        viewBox: ViewBox(x: 0, y: 0, width: 24, height: 24),
-        shapes: [
-            IconShape(d: "M12 17v5", style: .stroke, opacity: 1, evenOdd: false, translate: (0, 0), lineWidth: 2),
-            IconShape(d: pinHead, style: .fill(.current), opacity: 1, evenOdd: false, translate: (0, 0), lineWidth: 2),
-            IconShape(d: pinHead, style: .stroke, opacity: 1, evenOdd: false, translate: (0, 0), lineWidth: 2),
-        ])
 }
