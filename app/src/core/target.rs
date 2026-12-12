@@ -355,4 +355,12 @@ impl Target {
     {
         self.request_typed::<call::DeliverableShares>(params)
     }
+
+    pub fn send_work_request(
+        &self,
+        params: sikemux_calls::send_teammate::SendWorkRequestParams,
+    ) -> impl Future<Output = Result<sikemux_calls::send_teammate::SendDeliveryResult, String>> + use<>
+    {
+        self.request_typed::<call::SendWorkRequest>(params)
+    }
 }
