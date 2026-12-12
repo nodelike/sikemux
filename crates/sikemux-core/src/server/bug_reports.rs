@@ -817,7 +817,7 @@ pub(crate) async fn cancel(core: &Arc<Core>, params: BugReportCancelParams) -> C
             .map(|r| format!(" ({r})"))
             .unwrap_or_default();
         let note = format!(
-            "The person cancelled the bug report '{}' {why}. Nothing was sent.",
+            "The person cancelled the bug report '{}'{why}. Nothing was sent.",
             open.view.title
         );
         let _ = crate::server::messages::for_person_waiting(core, open.view.agent_id, note).await;
