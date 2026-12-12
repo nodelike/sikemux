@@ -35,5 +35,16 @@ if [ "${1:-}" = --files ]; then
   exec xcrun swift-format lint --strict --configuration "$config" "${files[@]}"
 fi
 
-echo "usage: $0 --files [--write] <file>... | --stdin <file>" >&2
+if [ "${1:-}" = --all ]; then
+  has_swift_format || {
+    echo "swift-format not found" >&2
+    exit 1
+  }
+  find mobile/ios/Sikemux mobile/ios/Share mobile/ios/Shared mobile/ios/Notifications mobile/ios/Tests \
+    -name '*.swift' ! -name '*.generated.swift' -print0 |
+    xargs -0 xcrun swift-format lint --strict --configuration "$config"
+  exit 0
+fi
+
+echo "usage: $0 --all | --files [--write] <file>... | --stdin <file>" >&2
 exit 2

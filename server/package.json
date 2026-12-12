@@ -15,9 +15,10 @@
     "format:check": "prettier --check .",
     "protocol:generate": "pnpm --filter @sikemux/protocol generate",
     "protocol:check": "pnpm --filter @sikemux/protocol check",
+    "protocol:compat": "node protocol/scripts/check-server-compat.mjs",
     "schema:generate": "pnpm --filter @sikemux/api schema:generate",
     "test": "pnpm -r test",
-    "check": "pnpm protocol:check && pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "check": "pnpm protocol:check && pnpm protocol:compat && pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build",
     "pack:release": "node deploy/pack.mjs"
   },
   "devDependencies": {

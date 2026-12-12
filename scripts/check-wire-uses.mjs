@@ -25,14 +25,40 @@ const GENERATOR_INPUTS = [
 
 const git = (...args) =>
   execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-const at = process.argv.indexOf("--base");
-const base =
-  at === -1
-    ? git("merge-base", "HEAD", "refs/heads/main")
-    : process.argv[at + 1];
+
+function tryGit(...args) {
+  try {
+    return execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function resolveBase() {
+  const at = process.argv.indexOf("--base");
+  if (at !== -1) {
+    const ref = process.argv[at + 1];
+    if (!ref) return null;
+    if (tryGit("rev-parse", "--verify", `${ref}^{commit}`)) return ref;
+    tryGit("fetch", "-q", "--depth=1", "origin", ref);
+    return tryGit("rev-parse", "--verify", `${ref}^{commit}`) ? ref : null;
+  }
+  return (
+    tryGit("merge-base", "HEAD", "refs/heads/main") ??
+    tryGit("merge-base", "HEAD", "refs/remotes/origin/main") ??
+    tryGit("rev-parse", "--verify", "HEAD~1")
+  );
+}
+
+const base = resolveBase();
 execFileSync("node", [join(root, "scripts/generate-wire-types.mjs")], {
   stdio: "inherit",
 });
+if (!base) process.exit(0);
 const hasUncommitted =
   git("status", "--porcelain", "--", ...GENERATOR_INPUTS).length > 0;
 if (base === git("rev-parse", "HEAD") && !hasUncommitted) process.exit(0);

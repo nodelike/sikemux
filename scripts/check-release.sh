@@ -52,8 +52,19 @@ const promised = JSON.parse(fs.readFileSync("server/protocol/src/release.json", 
 const prunedHours = Number(/^prune_older_than=(\d+)h$/m.exec(backups)?.[1]);
 if (Math.ceil(prunedHours / 24) !== promised) fail(`backups are deleted after ${prunedHours}h, but the app promises ${promised} days`);
 
-for (const gate of ["fmt", "hakari", "clippy", "no-plugins", "gpui-clippy", "gpui-test"]) {
+for (const gate of ["fmt", "hakari", "workspace-lints", "clippy", "no-plugins", "gpui-clippy", "gpui-test"]) {
   if (!ciWorkflow.includes(`run: scripts/check-rust.sh ${gate}\n`)) fail(`CI does not run the ${gate} gate pnpm check runs`);
+}
+if (pkg.workspaces) fail("root package.json must not declare workspaces linking server/");
+for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+  for (const [name, spec] of Object.entries(pkg[field] ?? {})) {
+    if (name.startsWith("@sikemux/") || /(?:^|[:/])server(?:\/|$)/.test(String(spec)) || String(spec).startsWith("workspace:")) {
+      fail(`root package.json ${field}.${name} links into server/ (${spec}); keep server/ isolated`);
+    }
+  }
+}
+if (fs.existsSync("pnpm-workspace.yaml") && /\bserver\b/.test(fs.readFileSync("pnpm-workspace.yaml", "utf8"))) {
+  fail("root pnpm-workspace.yaml must not link server/");
 }
 for (const half of ["core-unit-tests", "other-tests"]) {
   if (!ciWorkflow.includes(`run: scripts/check-rust.sh ${half}\n`)) fail(`CI does not run the ${half} half of the Rust tests`);

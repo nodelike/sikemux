@@ -32,6 +32,8 @@ runs:
         PACKAGES: ${{ inputs.packages }}
       run: |
         mkdir -p ~/apt-archives/partial
+        sudo grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
         sudo apt-get update
         read -ra packages <<<"$(cat packaging/linux/build-packages.txt - <<<"$PACKAGES" | tr -s ' \n' ' ')"
         sudo apt-get install -y -o Acquire::Retries=3 -o Dir::Cache::Archives="$HOME/apt-archives" "${packages[@]}"

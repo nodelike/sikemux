@@ -72,6 +72,48 @@ jobs:
           fetch-depth: 0
           filter: blob:none
 
+      - name: Reject merging release/* into main
+        if: (github.event_name == 'pull_request' && github.base_ref == 'main') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = pull_request ] && [[ "$HEAD_REF" == release/* ]]; then
+            echo "Never merge a release/* branch into main; cherry-pick fixes instead." >&2
+            exit 1
+          fi
+          base=""
+          if [ "$EVENT" = pull_request ]; then
+            base="$PR_BASE"
+          elif [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base="$PUSH_BEFORE"
+          fi
+          range="HEAD"
+          if [ -n "$base" ] && git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+            range="${base}..HEAD"
+          fi
+          while IFS= read -r commit; do
+            [ -n "$commit" ] || continue
+            subject="$(git log -1 --format=%s "$commit")"
+            if printf '%s\n' "$subject" | grep -qE "^Merge (branch |remote-tracking branch |pull request #[0-9]+ from [^ ]+/)?['\"]?(origin/)?release/"; then
+              echo "Commit $commit merges a release/* branch into main ($subject); cherry-pick fixes instead." >&2
+              exit 1
+            fi
+            read -ra parents <<<"$(git rev-list --parents -n 1 "$commit")"
+            first_parent="${parents[1]:-}"
+            for parent in "${parents[@]:2}"; do
+              if [ -n "$first_parent" ] && git merge-base --is-ancestor "$parent" "$first_parent" 2>/dev/null; then
+                continue
+              fi
+              if [ -n "$(git for-each-ref --contains "$parent" 'refs/heads/release/*' 'refs/remotes/*/release/*')" ]; then
+                echo "Merge commit $commit brings in release/* parent $parent into main; cherry-pick fixes instead." >&2
+                exit 1
+              fi
+            done
+          done < <(git rev-list --merges "$range")
+
       - name: Pick the jobs this change needs
         id: areas
         env:
@@ -195,6 +237,21 @@ jobs:
       - name: Check the core still serves the phone builds in the stores
         run: node scripts/check-phone-compat.mjs
 
+      - name: Check Kotlin and Swift wire symbols still fit the phone apps
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base="${PR_BASE:-}"
+          if [ -z "$base" ] && [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base="$PUSH_BEFORE"
+          fi
+          if [ -n "$base" ]; then
+            node scripts/check-wire-uses.mjs --base "$base"
+          else
+            node scripts/check-wire-uses.mjs
+          fi
+
   # None needs the app built or a Mac: hakari.toml names the platforms workspace-hack is made for.
   rust-format:
     name: Rust formatting and workspace-hack
@@ -245,6 +302,9 @@ jobs:
 
       - name: Check the phone's Rust never links the core
         run: scripts/check-rust.sh phone-deps
+
+      - name: Check every workspace crate inherits workspace lints
+        run: scripts/check-rust.sh workspace-lints
 
   rust-lint:
     name: Rust lint

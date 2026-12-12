@@ -1197,6 +1197,7 @@
         }
       }
     },
+    "1 column": {},
     "1 command": {
       "localizations": {
         "fr": {
@@ -1769,6 +1770,7 @@
         }
       }
     },
+    "1 match": {},
     "1 message": {
       "localizations": {
         "fr": {
@@ -2705,6 +2707,7 @@
         }
       }
     },
+    "1 row": {},
     "1 sentence with no source left out": {
       "localizations": {
         "fr": {
@@ -10505,6 +10508,7 @@
         }
       }
     },
+    "Added {name} to chat": {},
     "Added {name} · connect to enable tools": {
       "localizations": {
         "fr": {
@@ -19033,6 +19037,7 @@
         }
       }
     },
+    "Avg": {},
     "Away, nothing shared right now": {
       "localizations": {
         "de": {
@@ -23921,6 +23926,7 @@
         }
       }
     },
+    "Chart": {},
     "Chat width": {
       "localizations": {
         "fr": {
@@ -33437,6 +33443,7 @@
         }
       }
     },
+    "Copied the deck as Markdown": {},
     "Copied the share link": {
       "localizations": {
         "fr": {
@@ -33489,6 +33496,8 @@
         }
       }
     },
+    "Copied the sheet as Markdown": {},
+    "Copied the slide's text": {},
     "Copied the week's picture": {
       "localizations": {
         "fr": {
@@ -34425,6 +34434,7 @@
         }
       }
     },
+    "Copy deck as Markdown": {},
     "Copy diagnosis": {
       "localizations": {
         "fr": {
@@ -34997,6 +35007,8 @@
         }
       }
     },
+    "Copy sheet as Markdown": {},
+    "Copy slide text": {},
     "Copy the address of trigger {title}": {
       "localizations": {
         "fr": {
@@ -36765,6 +36777,7 @@
         }
       }
     },
+    "Could not save {name}: {error}": {},
     "Could not show it: {failed}": {
       "localizations": {
         "fr": {
@@ -36865,58 +36878,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Não foi possível mostrar este app: {failed}"
-          }
-        }
-      }
-    },
-    "Could not trust sikemux.json": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible d'approuver sikemux.json"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudo confiar en sikemux.json"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json konnte nicht vertraut werden"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法信任 sikemux.json"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json を信頼できませんでした"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json을 신뢰할 수 없음"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Не удалось доверять sikemux.json"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Não foi possível confiar no sikemux.json"
           }
         }
       }
@@ -37493,6 +37454,7 @@
         }
       }
     },
+    "Count": {},
     "Covers": {
       "localizations": {
         "fr": {
@@ -41601,6 +41563,7 @@
         }
       }
     },
+    "Diagnostics, outline, and go-to-definition for open files.": {},
     "Diagram": {
       "localizations": {
         "fr": {
@@ -42845,58 +42808,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Documentos"
-          }
-        }
-      }
-    },
-    "Don't allow": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ne pas autoriser"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No permitir"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nicht erlauben"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "不允许"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "許可しない"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "허용 안 함"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Не разрешать"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Não permitir"
           }
         }
       }
@@ -46749,6 +46660,7 @@
         }
       }
     },
+    "Esc to leave": {},
     "Even dots.": {
       "localizations": {
         "fr": {
@@ -50597,6 +50509,7 @@
         }
       }
     },
+    "Find in sheet": {},
     "Find in terminal": {
       "localizations": {
         "fr": {
@@ -52209,6 +52122,7 @@
         }
       }
     },
+    "Folder name": {},
     "Folder of 1 repository": {
       "localizations": {
         "fr": {
@@ -52313,6 +52227,7 @@
         }
       }
     },
+    "Folder relocated to {path}": {},
     "Folders": {
       "localizations": {
         "fr": {
@@ -88661,6 +88576,7 @@
         }
       }
     },
+    "Object": {},
     "Observability": {
       "localizations": {
         "fr": {
@@ -102129,6 +102045,7 @@
         }
       }
     },
+    "Present": {},
     "Press": {
       "localizations": {
         "fr": {
@@ -105505,58 +105422,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Entra na fila depois deste turno — ⌘↵ direciona para ele"
-          }
-        }
-      }
-    },
-    "Quick Look": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Coup d’œil"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vista rápida"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Übersicht"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "快速查看"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "クイックルック"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "훑어보기"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Быстрый просмотр"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Visualização Rápida"
           }
         }
       }
@@ -109305,6 +109170,8 @@
         }
       }
     },
+    "Relocate": {},
+    "Relocate folder…": {},
     "Remote MCP endpoint": {
       "localizations": {
         "fr": {
@@ -111333,6 +111200,7 @@
         }
       }
     },
+    "Rename": {},
     "Rename agent": {
       "localizations": {
         "fr": {
@@ -111437,6 +111305,8 @@
         }
       }
     },
+    "Rename folder": {},
+    "Rename folder…": {},
     "Rename tab": {
       "localizations": {
         "fr": {
@@ -111593,6 +111463,8 @@
         }
       }
     },
+    "Renamed folder to {name}": {},
+    "Renames the folder on disk. Chats, memory, tasks and worktrees stay with it.": {},
     "Rename…": {
       "localizations": {
         "fr": {
@@ -111645,6 +111517,7 @@
         }
       }
     },
+    "Renaming…": {},
     "Reopen chats at startup": {
       "localizations": {
         "fr": {
@@ -117625,58 +117498,6 @@
         }
       }
     },
-    "Runs on {host}, out of reach": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tourne sur {host}, injoignable"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Se ejecuta en {host}, fuera de alcance"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Läuft auf {host}, nicht erreichbar"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "运行于 {host}，无法访问"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} で実行、接続不可"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host}에서 실행, 연결할 수 없음"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Работает на {host}, недоступен"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Roda em {host}, fora de alcance"
-          }
-        }
-      }
-    },
     "Runs on {host}, out of reach since {at}": {
       "localizations": {
         "fr": {
@@ -117725,58 +117546,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Roda em {host}, fora de alcance desde {at}"
-          }
-        }
-      }
-    },
-    "Runs project code. Only allow for projects you trust.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Exécute le code du projet. N'autorisez que pour les projets de confiance."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ejecuta código del proyecto. Permítelo solo en proyectos de confianza."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Führt Projektcode aus. Nur für Projekte erlauben, denen du vertraust."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "会运行项目代码。仅对你信任的项目允许。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "プロジェクトのコードを実行します。信頼できるプロジェクトでのみ許可してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "프로젝트 코드를 실행합니다. 신뢰하는 프로젝트에만 허용하세요."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Запускает код проекта. Разрешайте только для проектов, которым доверяете."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Executa código do projeto. Permita apenas em projetos confiáveis."
           }
         }
       }
@@ -117885,6 +117654,7 @@
         }
       }
     },
+    "Runs {agent}'s own installer on {host}.": {},
     "Runs {agent}'s own login.": {
       "localizations": {
         "fr": {
@@ -119081,6 +118851,7 @@
         }
       }
     },
+    "Save sheet as CSV": {},
     "Save the recovery key somewhere only you can reach. Sikemux shows it in a window of its own, out of reach of your other programs.": {
       "localizations": {
         "fr": {
@@ -130417,58 +130188,6 @@
         }
       }
     },
-    "Sikemux asks before it runs any of its commands.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sikemux demande avant d'exécuter l'une de ses commandes."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sikemux pregunta antes de ejecutar cualquiera de sus comandos."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sikemux fragt, bevor es einen seiner Befehle ausführt."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sikemux 运行其任何命令前都会先询问。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sikemux はコマンドを実行する前に確認します。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sikemux는 명령을 실행하기 전에 묻습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sikemux спрашивает, прежде чем запускать любую из его команд."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O Sikemux pergunta antes de executar qualquer um dos comandos dele."
-          }
-        }
-      }
-    },
     "Sikemux asks you before any app signs in. A sign-in lasts 30 days; removing an app cuts it off at once.": {
       "localizations": {
         "fr": {
@@ -133745,6 +133464,7 @@
         }
       }
     },
+    "Speaker notes": {},
     "Speed": {
       "localizations": {
         "fr": {
@@ -135093,58 +134813,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Iniciar chats, enviar mensagens a eles, parar os turnos deles"
-          }
-        }
-      }
-    },
-    "Start language servers for {folder}? They can run code from this project, such as its build scripts and installed tools. Only allow this for projects you trust.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Démarrer les serveurs de langage pour {folder} ? Ils peuvent exécuter du code de ce projet, comme ses scripts de build et ses outils installés. N'autorisez ceci que pour les projets de confiance."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "¿Iniciar servidores de lenguaje para {folder}? Pueden ejecutar código de este proyecto, como sus scripts de compilación y herramientas instaladas. Permítelo solo en proyectos de confianza."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Language Server für {folder} starten? Sie können Code aus diesem Projekt ausführen, etwa seine Build-Skripte und installierten Tools. Erlaube das nur für Projekte, denen du vertraust."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "为 {folder} 启动语言服务器？它们可以运行此项目中的代码，例如构建脚本和已安装的工具。仅对你信任的项目允许。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{folder} の言語サーバを開始しますか？言語サーバはビルドスクリプトやインストール済みのツールなど、このプロジェクトのコードを実行できます。信頼できるプロジェクトでのみ許可してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{folder}의 언어 서버를 시작하시겠습니까? 빌드 스크립트나 설치된 도구처럼 이 프로젝트의 코드를 실행할 수 있습니다. 신뢰하는 프로젝트에서만 허용하세요."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Запустить языковые серверы для {folder}? Они могут выполнять код из этого проекта, например его скрипты сборки и установленные инструменты. Разрешайте это только для проектов, которым доверяете."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Iniciar servidores de linguagem para {folder}? Eles podem executar código deste projeto, como os scripts de compilação e as ferramentas instaladas. Só permita isso em projetos em que você confia."
           }
         }
       }
@@ -138217,6 +137885,7 @@
         }
       }
     },
+    "Sum": {},
     "Summarise the chat before your next message": {
       "localizations": {
         "fr": {
@@ -142897,6 +142566,8 @@
         }
       }
     },
+    "The folder was not relocated: {error}": {},
+    "The folder was not renamed: {error}": {},
     "The grain, as every theme draws it unless it names another.": {
       "localizations": {
         "fr": {
@@ -168949,6 +168620,7 @@
         }
       }
     },
+    "empty": {},
     "entries": {
       "localizations": {
         "fr": {
@@ -180285,58 +179957,6 @@
         }
       }
     },
-    "sikemux.json trusted": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json approuvé"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json de confianza"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json vertraut"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已信任 sikemux.json"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json を信頼しました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json 신뢰함"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json доверенный"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sikemux.json confiável"
-          }
-        }
-      }
-    },
     "simulator": {
       "localizations": {
         "fr": {
@@ -188553,6 +188173,7 @@
         }
       }
     },
+    "{at} of {count}": {},
     "{at} · took {took}": {
       "localizations": {
         "fr": {
@@ -190217,6 +189838,7 @@
         }
       }
     },
+    "{count} columns": {},
     "{count} commands": {
       "localizations": {
         "fr": {
@@ -191205,6 +190827,7 @@
         }
       }
     },
+    "{count} matches": {},
     "{count} min": {
       "localizations": {
         "fr": {
@@ -192609,6 +192232,7 @@
         }
       }
     },
+    "{count} rows": {},
     "{count} running": {
       "localizations": {
         "fr": {
@@ -195469,58 +195093,6 @@
         }
       }
     },
-    "{host} away": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} absent"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} ausente"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} weg"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} 离线"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} 不在"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} 부재"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} недоступен"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{host} ausente"
-          }
-        }
-      }
-    },
     "{host} has room.": {
       "localizations": {
         "fr": {
@@ -196973,58 +196545,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "{label} precisa de {bin}. Instale-o para ativar ir para a definição e referências."
-          }
-        }
-      }
-    },
-    "{label} needs {bin}. Install the {bin} package with your system's package manager to enable go-to-definition and references.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} a besoin de {bin}. Installez le paquet {bin} avec le gestionnaire de paquets de votre système pour activer l'accès aux définitions et aux références."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} necesita {bin}. Instala el paquete {bin} con el gestor de paquetes de tu sistema para activar ir a la definición y las referencias."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} braucht {bin}. Installiere das Paket {bin} mit dem Paketmanager deines Systems, um „Gehe zu Definition“ und Verweise zu aktivieren."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} 需要 {bin}。用系统的包管理器安装 {bin} 包以启用跳转到定义和引用。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} には {bin} が必要です。定義へ移動と参照を有効にするには、システムのパッケージマネージャで {bin} パッケージをインストールしてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label}에는 {bin}이(가) 필요합니다. 정의로 이동 및 참조를 사용하려면 시스템 패키지 관리자로 {bin} 패키지를 설치하세요."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} нужен {bin}. Установите пакет {bin} системным менеджером пакетов, чтобы включить переход к определению и поиск ссылок."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} precisa de {bin}. Instale o pacote {bin} com o gerenciador de pacotes do seu sistema para ativar ir para a definição e referências."
           }
         }
       }

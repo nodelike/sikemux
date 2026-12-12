@@ -66,12 +66,20 @@ for (const key of [...used].sort()) {
   }
 }
 
-if (!checkOnly && !listMissing) {
-  const strings = {};
-  for (const key of [...used].sort()) strings[key] = catalog.strings[key] ?? {};
-  const next = `${JSON.stringify({ ...catalog, strings }, null, 2)}\n`;
-  if (next !== readFileSync(catalogPath, "utf8"))
-    writeFileSync(catalogPath, next);
+const strings = {};
+for (const key of [...used].sort()) strings[key] = catalog.strings[key] ?? {};
+const next = `${JSON.stringify({ ...catalog, strings }, null, 2)}\n`;
+const current = readFileSync(catalogPath, "utf8");
+
+if (checkOnly) {
+  if (next !== current) {
+    console.error(
+      "Generated file is out of date: app/locales/Localizable.xcstrings; run pnpm strings:generate",
+    );
+    process.exit(1);
+  }
+} else if (!listMissing && next !== current) {
+  writeFileSync(catalogPath, next);
 }
 
 if (listMissing) {
