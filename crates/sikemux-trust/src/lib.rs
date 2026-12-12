@@ -10,22 +10,16 @@ mod descriptor;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
-mod pipe;
-#[cfg(windows)]
-pub mod service;
-#[cfg(windows)]
 mod spawn;
 #[cfg(windows)]
 mod token;
-#[cfg(windows)]
-mod update;
 #[cfg(windows)]
 mod window;
 
 #[cfg(windows)]
 pub use child::{child, Child};
 #[cfg(windows)]
-pub use descriptor::Descriptor;
+pub use descriptor::{wide, Descriptor};
 #[cfg(windows)]
 pub use library::{loaded_libraries, pin_library_search};
 #[cfg(windows)]

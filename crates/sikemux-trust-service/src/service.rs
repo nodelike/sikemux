@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -33,10 +33,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOGOFF;
 
-use crate::descriptor::wide;
+use sikemux_trust::{person_environment, spawn, wide, Integrity, Start, Token};
+
 use crate::pipe::{Connection, Listener};
-use crate::spawn::{person_environment, spawn, Start};
-use crate::token::{Integrity, Token};
 
 /// Release and dev builds each install their own service, so a dev build never answers for an
 /// installed Sikemux.
@@ -681,7 +680,10 @@ fn signed_in(session: u32) -> bool {
     if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
         return false;
     }
-    drop(Token::owning(token));
+    // SAFETY: `WTSQueryUserToken` succeeded and returned an owned token handle.
+    drop(Token::from_owned(unsafe {
+        OwnedHandle::from_raw_handle(token)
+    }));
     true
 }
 

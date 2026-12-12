@@ -51,6 +51,7 @@ sikemux-serve
 sikemux-simulator
 sikemux-tasks
 sikemux-trust
+sikemux-trust-service
 sikemux-view
 sikemux-voice
 sikemux-wire

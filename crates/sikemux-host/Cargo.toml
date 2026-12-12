@@ -78,6 +78,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 sikemux-corekit = { path = "../sikemux-corekit" }
 sikemux-trust = { path = "../sikemux-trust" }
+sikemux-trust-service = { path = "../sikemux-trust-service" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 workspace-hack = { version = "0.1", path = "../workspace-hack" }

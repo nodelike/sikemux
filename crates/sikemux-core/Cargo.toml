@@ -69,6 +69,7 @@ trash = "5"
 
 [target.'cfg(windows)'.dependencies]
 sikemux-trust = { path = "../sikemux-trust" }
+sikemux-trust-service = { path = "../sikemux-trust-service" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

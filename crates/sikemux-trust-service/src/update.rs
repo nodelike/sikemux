@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,9 +19,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
 
+use sikemux_trust::{spawn, Integrity, Start, Token};
+
 use crate::service::{quote, system_folder};
-use crate::spawn::{spawn, Start};
-use crate::token::{Integrity, Token};
 
 /// A mark older than this belongs to an install that never started the service again.
 const REOPEN_WITHIN: Duration = Duration::from_secs(10 * 60);
@@ -145,7 +146,8 @@ fn open_app(program: &Path, mark: &Reopen) -> io::Result<()> {
     if unsafe { WTSQueryUserToken(mark.session, &mut handle) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let token = Token::owning(handle);
+    // SAFETY: `WTSQueryUserToken` succeeded and returned an owned token handle.
+    let token = Token::from_owned(unsafe { OwnedHandle::from_raw_handle(handle) });
     if token.user()? != mark.user {
         return Err(io::Error::other(
             "someone else is signed in to that session now",

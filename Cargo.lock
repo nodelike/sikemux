@@ -10652,6 +10652,7 @@ dependencies = [
  "sikemux-serve",
  "sikemux-tasks",
  "sikemux-trust",
+ "sikemux-trust-service",
  "sikemux-view",
  "sikemux-wire",
  "sikemux-workspace",
@@ -10948,6 +10949,7 @@ dependencies = [
  "sikemux-pty",
  "sikemux-release",
  "sikemux-trust",
+ "sikemux-trust-service",
  "sikemux-view",
  "sikemux-wire",
  "tempfile",
@@ -10984,6 +10986,7 @@ dependencies = [
  "sikemux-process",
  "sikemux-pty",
  "sikemux-trust",
+ "sikemux-trust-service",
  "sikemux-wire",
  "tempfile",
  "tokio",
@@ -11543,11 +11546,20 @@ dependencies = [
 name = "sikemux-trust"
 version = "0.6.2"
 dependencies = [
+ "windows-sys 0.61.2",
+ "workspace-hack",
+]
+
+[[package]]
+name = "sikemux-trust-service"
+version = "0.6.2"
+dependencies = [
  "minisign-verify",
  "semver",
  "serde",
  "serde_json",
  "sikemux-release",
+ "sikemux-trust",
  "windows-sys 0.61.2",
  "workspace-hack",
 ]

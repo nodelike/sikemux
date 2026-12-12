@@ -50,6 +50,11 @@ impl Token {
         Ok(Self::owning(token))
     }
 
+    /// Wraps a token handle already owned by `handle`.
+    pub fn from_owned(handle: OwnedHandle) -> Self {
+        Self(handle)
+    }
+
     /// `handle` is a token handle that nothing else will close.
     pub(crate) fn owning(handle: HANDLE) -> Self {
         // SAFETY: the caller hands over the only owner of an open token handle.

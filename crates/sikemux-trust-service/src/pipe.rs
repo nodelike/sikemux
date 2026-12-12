@@ -19,8 +19,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
-use crate::descriptor::{wide, Descriptor};
-use crate::token::Token;
+use sikemux_trust::{wide, Descriptor, Token};
 
 /// The service's pipe. Release and dev builds each run their own service.
 pub fn name() -> String {
@@ -142,7 +141,8 @@ impl Connection {
         if opened == 0 {
             return Err(error);
         }
-        Token::owning(token).primary()
+        // SAFETY: `OpenThreadToken` succeeded and returned an owned token handle.
+        Token::from_owned(unsafe { OwnedHandle::from_raw_handle(token) }).primary()
     }
 
     /// One line of JSON each way.

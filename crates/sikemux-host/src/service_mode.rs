@@ -1,7 +1,7 @@
 //! `sikemux-host --service run|install|stop|remove`: the Windows service that starts each signed-in
 //! person's core at High integrity. Install and remove need an administrator.
 
-use sikemux_trust::service::{self, Core};
+use sikemux_trust_service::service::{self, Core};
 
 pub const SERVICE_ARG: &str = "--service";
 

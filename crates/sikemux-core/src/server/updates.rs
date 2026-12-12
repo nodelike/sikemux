@@ -671,8 +671,12 @@ async fn apply_through_service(core: &Core) -> CoreResult<()> {
     let setup = sikemux_process::paths::update_setup()
         .ok_or_else(|| CoreError::from("there is no cache folder"))?;
     blocking(move || {
-        sikemux_trust::service::apply_update(&setup, &found.asset.signature, &release.version)
-            .map_err(|error| CoreError::from(error.to_string()))
+        sikemux_trust_service::service::apply_update(
+            &setup,
+            &found.asset.signature,
+            &release.version,
+        )
+        .map_err(|error| CoreError::from(error.to_string()))
     })
     .await
 }

@@ -153,20 +153,19 @@ pub fn path(identifier: &str) -> Option<PathBuf> {
 /// be started again, so on macOS the core starts directly when it did not.
 pub fn start_core(identifier: &str, launch: &CoreLaunch) -> Result<CoreHello, ClientError> {
     #[cfg(windows)]
-    if sikemux_trust::service::installed() {
+    if sikemux_trust_service::service::installed() {
         if let Ok(hello) = probe(&launch.socket, SERVICE_PROBE) {
             return Ok(hello);
         }
         if let Some(logs) = launch.log.parent() {
             std::fs::create_dir_all(logs).map_err(|error| ClientError::Core(error.to_string()))?;
         }
-        sikemux_trust::service::start_core(&launch.socket, &launch.log, &launch.args).map_err(
-            |error| {
+        sikemux_trust_service::service::start_core(&launch.socket, &launch.log, &launch.args)
+            .map_err(|error| {
                 ClientError::Core(format!(
                     "the Sikemux service did not start the core: {error}"
                 ))
-            },
-        )?;
+            })?;
         return wait_for_core(&launch.socket, SERVICE_START);
     }
     if path(identifier).is_some_and(|path| path.exists()) {
@@ -580,10 +579,14 @@ mod run_entry {
         if let Some(logs) = saved.log.parent() {
             std::fs::create_dir_all(logs).map_err(|error| error.to_string())?;
         }
-        if sikemux_trust::service::installed() {
-            return sikemux_trust::service::start_core(&saved.socket, &saved.log, &saved.args)
-                .map(drop)
-                .map_err(|error| format!("the Sikemux service did not start the core: {error}"));
+        if sikemux_trust_service::service::installed() {
+            return sikemux_trust_service::service::start_core(
+                &saved.socket,
+                &saved.log,
+                &saved.args,
+            )
+            .map(drop)
+            .map_err(|error| format!("the Sikemux service did not start the core: {error}"));
         }
         let log = OpenOptions::new()
             .create(true)

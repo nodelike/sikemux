@@ -97,6 +97,8 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.sikemux-trust]
 opt-level = "z"
+[profile.release.package.sikemux-trust-service]
+opt-level = "z"
 [profile.release.package.sikemux-keychain]
 opt-level = "z"
 [profile.release.package.toml_edit]
