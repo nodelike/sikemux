@@ -1819,6 +1819,7 @@ async fn run(
                             page: (width as f64, tall),
                         },
                         true,
+                        false,
                     );
                     call_page_settle(view).await;
                     let area =
@@ -1867,6 +1868,7 @@ async fn run(
                         page: (MOBILE_PREVIEW_WIDTH as f64, MOBILE_PREVIEW_HEIGHT as f64),
                     },
                     true,
+                    false,
                 );
                 let script = preview_mobile_check_script(true);
                 native::wait_helper(view, &script, MOBILE_CHECK_TIMEOUT)

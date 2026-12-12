@@ -515,6 +515,10 @@ impl Desks {
         for page in self.call_pages.values() {
             page.update(cx, |_, cx| cx.notify());
         }
+        self.redraw_page_feet(cx);
+    }
+
+    pub(crate) fn redraw_page_feet(&self, cx: &mut Context<Self>) {
         for foot in self.page_feet.values() {
             foot.update(cx, |_, cx| cx.notify());
         }

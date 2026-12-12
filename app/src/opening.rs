@@ -823,9 +823,34 @@ impl Workbench {
             .request_typed::<call::ReadPage>(PageParams::new(&id).without_html().without_picture());
         let picture = request.params.get("picture") == Some(&Value::Bool(true));
         let quiet = request.params.get("quiet") == Some(&Value::Bool(true));
+        let person_turn = request
+            .params
+            .get("personTurn")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let desk_open = self.desk_open_anywhere(&agent);
         let agent_in_front = self.agent_in_front(&agent);
-        let update_existing_only = picture && quiet;
+        let active_page = self.page_on_desk(&agent, cx);
+        let other_artifact_open = active_page
+            .as_deref()
+            .is_some_and(|shown_id| shown_id != id);
+        let composing_busy = self.artifact_composer_busy(&agent, &id, cx);
+        let active_tab_id = self
+            .desks
+            .read(cx)
+            .displayed_page(&agent)
+            .map(|page| page.tab().id.clone());
+        let plan = plan_show_page(ShowPageInput {
+            picture,
+            quiet,
+            person_turn,
+            desk_open,
+            agent_in_front,
+            other_artifact_open,
+            composing_busy,
+        });
+        let preserve_tab_id = plan.preserve_active.then_some(active_tab_id).flatten();
+        let update_existing_only = plan.update_existing_only;
         let shut = update_existing_only && !desk_open;
         let desks = self.desks.read(cx);
         let files = desks.page_files.clone();
@@ -845,7 +870,6 @@ impl Workbench {
                     .then(|| (owner_agent.clone(), resolved_title.clone()));
                 let url = files.kept_url(&id, &page, true)?;
                 let engine = files.engine()?;
-                let front = picture && !update_existing_only && agent_in_front;
                 let outcome = engine
                     .open_artifact(
                         &agent,
@@ -853,19 +877,22 @@ impl Workbench {
                             url: &url,
                             title: &resolved_title,
                             group,
-                            front,
+                            front: plan.front,
                             pin: false,
                             update_existing_only,
+                            reuse_preview: false,
+                            preserve_tab_id: preserve_tab_id.as_deref(),
                         },
                     )
                     .await
                     .map_err(|error| error.to_string())?;
                 if !update_existing_only
                     && matches!(outcome, sikemux_browser::ArtifactOutcome::Shown { .. })
+                    && (plan.turn_to_pages || !desk_open)
                 {
                     let _ = told.send(crate::desk::Heard::ArtifactShown {
                         agent: agent.clone(),
-                        turn_to_pages: !desk_open || front,
+                        turn_to_pages: plan.turn_to_pages,
                     });
                 }
                 let shut = shut || matches!(outcome, sikemux_browser::ArtifactOutcome::Skipped);
@@ -1738,5 +1765,106 @@ mod tests {
                 place: Place::Account("throne".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn show_page_never_steals_focus_when_composing_or_on_non_person_turn_with_open_artifact() {
+        let typing = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: false,
+            person_turn: true,
+            desk_open: true,
+            agent_in_front: true,
+            other_artifact_open: true,
+            composing_busy: true,
+        });
+        assert!(!typing.front);
+        assert!(!typing.turn_to_pages);
+        assert!(typing.preserve_active);
+        assert!(!typing.update_existing_only);
+
+        let worker_woken_over_open_artifact = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: false,
+            person_turn: false,
+            desk_open: true,
+            agent_in_front: true,
+            other_artifact_open: true,
+            composing_busy: false,
+        });
+        assert!(!worker_woken_over_open_artifact.front);
+        assert!(!worker_woken_over_open_artifact.turn_to_pages);
+        assert!(worker_woken_over_open_artifact.preserve_active);
+
+        let worker_woken_shut_desk = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: false,
+            person_turn: false,
+            desk_open: false,
+            agent_in_front: false,
+            other_artifact_open: false,
+            composing_busy: false,
+        });
+        assert!(!worker_woken_shut_desk.front);
+        assert!(worker_woken_shut_desk.turn_to_pages);
+        assert!(!worker_woken_shut_desk.preserve_active);
+
+        let person_turn_free = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: false,
+            person_turn: true,
+            desk_open: true,
+            agent_in_front: true,
+            other_artifact_open: true,
+            composing_busy: false,
+        });
+        assert!(person_turn_free.front);
+        assert!(person_turn_free.turn_to_pages);
+        assert!(!person_turn_free.preserve_active);
+
+        let quiet_worker = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: true,
+            person_turn: false,
+            desk_open: false,
+            agent_in_front: false,
+            other_artifact_open: false,
+            composing_busy: false,
+        });
+        assert!(quiet_worker.update_existing_only);
+        assert!(!quiet_worker.front);
+        assert!(!quiet_worker.turn_to_pages);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShowPageInput {
+    picture: bool,
+    quiet: bool,
+    person_turn: bool,
+    desk_open: bool,
+    agent_in_front: bool,
+    other_artifact_open: bool,
+    composing_busy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShowPagePlan {
+    update_existing_only: bool,
+    front: bool,
+    turn_to_pages: bool,
+    preserve_active: bool,
+}
+
+fn plan_show_page(input: ShowPageInput) -> ShowPagePlan {
+    let update_existing_only = input.picture && input.quiet;
+    let preserve_active = input.composing_busy || (!input.person_turn && input.other_artifact_open);
+    let front = input.picture && !update_existing_only && input.agent_in_front && !preserve_active;
+    let turn_to_pages = !update_existing_only && !preserve_active && (!input.desk_open || front);
+    ShowPagePlan {
+        update_existing_only,
+        front,
+        turn_to_pages,
+        preserve_active,
     }
 }

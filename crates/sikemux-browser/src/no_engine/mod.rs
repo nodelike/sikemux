@@ -71,6 +71,10 @@ impl Tab {
         match self.0 {}
     }
 
+    pub(crate) fn set_history_swipe(&self, _enabled: bool) {
+        match self.0 {}
+    }
+
     pub async fn eval(&self, _script: &str) -> Result<String, String> {
         match self.0 {}
     }

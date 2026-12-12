@@ -612,6 +612,16 @@ impl Tab {
             .with(move |page| page.place_parked(size.0, size.1));
     }
 
+    pub(crate) fn set_history_swipe(&self, enabled: bool) {
+        self.run(move |webview| {
+            if let Some(settings) = webkit2gtk::WebViewExt::settings(webview) {
+                webkit2gtk::SettingsExt::set_enable_back_forward_navigation_gestures(
+                    &settings, enabled,
+                );
+            }
+        });
+    }
+
     /// Runs `script` in the page and hands back its value as JSON, or an empty string when it
     /// has none.
     pub async fn eval(&self, script: &str) -> Result<String, String> {

@@ -112,6 +112,7 @@ pub struct Composing {
     pub menu: Option<mention::Menu>,
     /// Whether the model picker is open, so `/model` can open it.
     pub model_open: bool,
+    pub focused: bool,
     pub mic: Entity<crate::voice::MicButton>,
     /// What the message carries besides its files: earlier chats it names, and issues and
     /// pages put with it, such as a code host's issue to work on.
@@ -1321,6 +1322,16 @@ impl Workbench {
                         bench.offer(&owner, cx);
                         bench.typed_draft(&owner, cx);
                     }
+                    InputEvent::Focus => {
+                        if let Some(composing) = bench.composing_mut(&owner) {
+                            composing.focused = true;
+                        }
+                    }
+                    InputEvent::Blur => {
+                        if let Some(composing) = bench.composing_mut(&owner) {
+                            composing.focused = false;
+                        }
+                    }
                     _ => {}
                 },
             )
@@ -1352,6 +1363,7 @@ impl Workbench {
             fresh: None,
             menu: None,
             model_open: false,
+            focused: false,
             context: Vec::new(),
             tracked: None,
             tracked_context: HashMap::new(),

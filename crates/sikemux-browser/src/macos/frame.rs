@@ -386,11 +386,12 @@ pub(super) fn stage_for_swipe(view: &NSView, event: &NSEvent) -> Option<Retained
             // Fingers moving right ask for the page before; left for the one after.
             // SAFETY: main thread, and `tab` is retained.
             let history = unsafe {
-                if across > 0.0 {
-                    tab.canGoBack()
-                } else {
-                    tab.canGoForward()
-                }
+                tab.allowsBackForwardNavigationGestures()
+                    && if across > 0.0 {
+                        tab.canGoBack()
+                    } else {
+                        tab.canGoForward()
+                    }
             };
             SWIPE_TO_STAGE.with(|cell| cell.set(Some(!history)));
             !history

@@ -327,8 +327,18 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<Entity<ComposerView>> {
         if !self.chats.replies.contains_key(owner) {
-            let made = self.new_composing(owner, 1, window, cx);
+            let mut made = self.new_composing(owner, 1, window, cx);
+            let page_key = match About::of(owner) {
+                Some(About::Page { id, .. }) => Some(sikemux_view::chat::page_draft_key(id)),
+                _ => None,
+            };
+            if let (Some(key), Some(drafts)) = (&page_key, self.feeds.this.drafts.as_ref()) {
+                made.start_from_key(drafts, key, window, cx);
+            }
             self.chats.replies.insert(owner.to_owned(), made);
+            if page_key.is_some() {
+                self.watch_drafts();
+            }
         }
         let composing = self.chats.replies.get_mut(owner)?;
         if composing.hint != hint {

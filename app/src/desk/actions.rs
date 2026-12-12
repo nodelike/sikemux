@@ -431,6 +431,8 @@ impl Workbench {
             self.desks.update(cx, |desks, cx| {
                 if projections_changed {
                     desks.redraw_call_pages(cx);
+                } else {
+                    desks.redraw_page_feet(cx);
                 }
                 cx.notify();
             });

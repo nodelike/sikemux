@@ -2,6 +2,7 @@
 //! is in front, and whose they are, tested without a window.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use url::Url;
@@ -24,6 +25,7 @@ pub struct TabPage {
     pub preview: bool,
     pub pinned: bool,
     pub artifact_group: Option<(String, String)>,
+    pub artifact_file: Option<PathBuf>,
     pub handoff: Option<crate::TabHandoff>,
 }
 
@@ -119,11 +121,9 @@ impl TabStrip {
             Some(_) => return None,
             None => self.active.clone()?,
         };
-        if self
-            .pages
-            .get(&tab)
-            .is_some_and(|page| page.preview || page.artifact_group.is_some())
-        {
+        if self.pages.get(&tab).is_some_and(|page| {
+            page.preview || page.artifact_group.is_some() || page.artifact_file.is_some()
+        }) {
             return None;
         }
         self.acting.insert(tab.clone(), mark);
@@ -299,7 +299,7 @@ impl TabStrip {
                         can_go_forward: page.can_go_forward,
                         favicon: page.favicon.clone(),
                         acting: self.acting.contains_key(id),
-                        local_file: None,
+                        local_file: page.artifact_file.clone(),
                         background: self.background.contains(id),
                         dialog: None,
                         profile_id: page.profile_id.clone(),

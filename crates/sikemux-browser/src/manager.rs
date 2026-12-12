@@ -90,7 +90,7 @@ pub(crate) struct AgentBrowser {
     pub(crate) all_widths: HashSet<String>,
     /// What each tab's view was last given, so a swipe moving one page every
     /// frame does not also re-place every tab parked behind it.
-    pub(crate) applied: HashMap<String, (viewport::Layout, bool)>,
+    pub(crate) applied: HashMap<String, (viewport::Layout, bool, bool)>,
     pub(crate) downloads: downloads::DownloadLog,
     /// Tabs whose pages were told they have focus.
     pub(crate) focus_lent: HashSet<String>,
@@ -111,6 +111,8 @@ pub struct ArtifactOpen<'a> {
     pub front: bool,
     pub pin: bool,
     pub update_existing_only: bool,
+    pub reuse_preview: bool,
+    pub preserve_tab_id: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -402,7 +404,14 @@ impl BrowserManager {
     }
 
     pub fn is_artifact_page(&self, page: &crate::TabPage) -> bool {
-        page.preview || page.artifact_group.is_some() || self.shows_page(&page.url)
+        page.preview
+            || page.artifact_group.is_some()
+            || page.artifact_file.is_some()
+            || self.shows_page(&page.url)
+    }
+
+    pub fn allow_history_swipe_for_page(&self, page: &crate::TabPage) -> bool {
+        !self.is_artifact_page(page)
     }
 
     pub fn is_artifact_tab(&self, agent_id: &str, tab_id: &str) -> bool {
@@ -459,9 +468,18 @@ impl BrowserManager {
             });
         let tabs = self.tabs.locked();
         for tab in &mut snapshot.tabs {
-            tab.local_file = self.local_files.path_of(&tab.url);
+            let kept_artifact = tab.local_file.take();
+            tab.local_file = self.local_files.path_of(&tab.url).or_else(|| {
+                kept_artifact.filter(|_| {
+                    Url::parse(&tab.url)
+                        .ok()
+                        .is_some_and(|parsed| parsed.host_str() == Some("127.0.0.1"))
+                })
+            });
             if tab.is_artifact() {
                 tab.acting = false;
+                tab.can_go_back = false;
+                tab.can_go_forward = false;
             }
             tab.dialog = tabs.get(&tab.id).and_then(|facts| facts.dialog.clone());
         }
@@ -1848,8 +1866,11 @@ impl BrowserManager {
             let called = |tab_id: &String| {
                 (agent.strip.pages.get(tab_id)).is_some_and(|page| called.contains(&page.url))
             };
+            let artifact = |tab_id: &String| {
+                (agent.strip.pages.get(tab_id)).is_some_and(|page| self.is_artifact_page(page))
+            };
             (agent.strip.agents_spare())
-                .filter(|tab_id| !pinned.contains(*tab_id) && !called(tab_id))
+                .filter(|tab_id| !pinned.contains(*tab_id) && !called(tab_id) && !artifact(tab_id))
                 .cloned()
                 .collect()
         };
@@ -2091,16 +2112,11 @@ impl BrowserManager {
 
     pub fn set_pinned(&self, agent_id: &str, tab_id: &str, pinned: bool) -> BrowserResult<()> {
         validate_agent_id(agent_id)?;
-        let (changed, old_preview) = {
+        let changed = {
             let mut agents = self.agents.locked();
             let agent = agents
                 .get_mut(agent_id)
                 .ok_or(Error::BadArg("unknown browser tab"))?;
-            let old_preview = if !pinned {
-                agent.strip.preview_tab().filter(|id| id != tab_id)
-            } else {
-                None
-            };
             let page = agent
                 .strip
                 .pages
@@ -2113,15 +2129,15 @@ impl BrowserManager {
                 agent.strip.kept.insert(tab_id.to_owned());
             } else {
                 agent.strip.kept.remove(tab_id);
-                if page.artifact_group.is_some() || self.shows_page(&page.url) {
+                if page.artifact_group.is_some()
+                    || page.artifact_file.is_some()
+                    || self.shows_page(&page.url)
+                {
                     page.preview = true;
                 }
             }
-            (was != (page.pinned, page.preview), old_preview)
+            was != (page.pinned, page.preview)
         };
-        if let Some(old) = old_preview {
-            let _ = self.close_tab(agent_id, &old);
-        }
         if changed {
             self.announce();
         }
@@ -2205,6 +2221,8 @@ impl BrowserManager {
                 tab_id: String,
                 view: Option<Tab>,
                 same_doc: bool,
+                user_agent: String,
+                store: ProfileStore,
             },
             CreateNew,
             Skipped,
@@ -2225,13 +2243,17 @@ impl BrowserManager {
                     let exact_tab = agent.strip.order.iter().find(|id| {
                         agent.strip.pages.get(*id).is_some_and(|page| {
                             page.url == req.url
-                                || (file.is_some() && self.local_files.path_of(&page.url) == file)
+                                || (file.is_some()
+                                    && (self.local_files.path_of(&page.url) == file
+                                        || page.artifact_file == file))
                         })
                     });
+                    let preserved = |id: &String| req.preserve_tab_id == Some(id.as_str());
                     let group_tab = req
                         .group
                         .as_ref()
-                        .and_then(|group| agent.strip.tab_for_artifact_group(group));
+                        .and_then(|group| agent.strip.tab_for_artifact_group(group))
+                        .filter(|id| !preserved(id));
 
                     let target = if let Some(id) = exact_tab {
                         Some((id.clone(), true))
@@ -2239,8 +2261,12 @@ impl BrowserManager {
                         Some((id, false))
                     } else if req.update_existing_only {
                         None
-                    } else if !req.pin {
-                        agent.strip.preview_tab().map(|id| (id, false))
+                    } else if !req.pin && req.reuse_preview {
+                        agent
+                            .strip
+                            .preview_tab()
+                            .filter(|id| !preserved(id))
+                            .map(|id| (id, false))
                     } else {
                         None
                     };
@@ -2249,8 +2275,13 @@ impl BrowserManager {
                         None if req.update_existing_only => Action::Skipped,
                         None => Action::CreateNew,
                         Some((tab_id, same_doc)) => {
+                            let mut store = ProfileStore::Default;
                             if let Some(page) = agent.strip.pages.get_mut(&tab_id) {
+                                store = page.profile_store;
                                 page.url = req.url.to_owned();
+                                if file.is_some() {
+                                    page.artifact_file = file.clone();
+                                }
                                 if !req.title.is_empty() {
                                     page.title = req.title.to_owned();
                                 }
@@ -2275,11 +2306,24 @@ impl BrowserManager {
                             if req.front && !req.update_existing_only {
                                 agent.strip.activate(&tab_id);
                             }
-                            let view = agent.views.get(&tab_id).cloned();
+                            let user_agent = agent
+                                .viewports
+                                .get(&tab_id)
+                                .and_then(|fixed| fixed.user_agent())
+                                .unwrap_or_else(crate::user_agent)
+                                .to_owned();
+                            let view = if same_doc {
+                                agent.views.get(&tab_id).cloned()
+                            } else {
+                                agent.applied.remove(&tab_id);
+                                agent.views.remove(&tab_id)
+                            };
                             Action::UpdateInPlace {
                                 tab_id,
                                 view,
                                 same_doc,
+                                user_agent,
+                                store,
                             }
                         }
                     }
@@ -2293,12 +2337,28 @@ impl BrowserManager {
                 tab_id,
                 view,
                 same_doc,
+                user_agent,
+                store,
             } => {
                 if let Some(view) = view {
                     if same_doc {
                         view.reload();
                     } else {
-                        view.navigate(req.url);
+                        view.close();
+                        let parsed = Url::parse(req.url)
+                            .map_err(|_| Error::BadArg("invalid browser url"))?;
+                        let fresh =
+                            self.create_view(agent_id, &tab_id, parsed, &user_agent, None, store)?;
+                        let mut agents = self.agents.locked();
+                        if let Some(agent) = agents
+                            .get_mut(agent_id)
+                            .filter(|agent| agent.strip.pages.contains_key(&tab_id))
+                        {
+                            agent.strip.unloaded.remove(&tab_id);
+                            agent.views.insert(tab_id.clone(), fresh);
+                        } else {
+                            fresh.close();
+                        }
                     }
                 }
                 self.release_unused_files();
@@ -2316,7 +2376,7 @@ impl BrowserManager {
                     None,
                     None,
                     req.front,
-                    false,
+                    !req.front,
                     TabProfile::default(),
                 )?;
                 {
@@ -2327,6 +2387,7 @@ impl BrowserManager {
                                 page.title = req.title.to_owned();
                             }
                             page.artifact_group = req.group;
+                            page.artifact_file = file;
                             page.preview = !req.pin;
                             page.pinned = req.pin;
                         }
@@ -2335,6 +2396,7 @@ impl BrowserManager {
                         }
                     }
                 }
+                self.relayout(agent_id);
                 self.announce();
                 if req.front {
                     self.until_desk_answers(agent_id).await;
@@ -2500,10 +2562,16 @@ impl BrowserManager {
         let within_page = self
             .page(agent_id, tab_id)
             .is_some_and(|page| crate::address::same_document(&page.url, &url));
+        let is_page = self.shows_page(&url);
         view.navigate(parsed.as_str());
         self.note_page(agent_id, tab_id, |page| {
             page.url = url.clone();
             page.loading |= !within_page;
+            if !is_page {
+                page.artifact_file = None;
+                page.artifact_group = None;
+                page.preview = false;
+            }
         });
         Ok(url)
     }
@@ -2588,6 +2656,9 @@ impl BrowserManager {
     }
 
     pub fn history_tab(&self, agent_id: &str, tab_id: &str, delta: i32) -> BrowserResult<()> {
+        if self.is_artifact_tab(agent_id, tab_id) {
+            return Ok(());
+        }
         let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
         view.run(move |webview| page::history(webview, delta));
         Ok(())
@@ -2804,7 +2875,7 @@ impl BrowserManager {
             }
         }
         let now = Instant::now();
-        let plan: Vec<(Tab, viewport::Layout, bool)> = {
+        let plan: Vec<(Tab, viewport::Layout, bool, bool)> = {
             let mut agents = self.agents.locked();
             let (desk_bounds, desk_seen, active_projected) = match agents.get(agent_id) {
                 Some(desk) => (
@@ -2817,16 +2888,27 @@ impl BrowserManager {
             };
             let mut plan = Vec::new();
             if let Some(agent) = agents.get_mut(agent_id) {
-                let wanted: Vec<(String, Tab, viewport::Layout, bool)> = agent
+                let wanted: Vec<(String, Tab, viewport::Layout, bool, bool)> = agent
                     .views
                     .iter()
                     .filter(|(id, _)| !projected_away.contains(*id))
                     .map(|(id, view)| {
                         let layout = agent.layout_of(id);
-                        (id.clone(), view.clone(), layout, agent.strip.awake(id))
+                        let allow_history_swipe = agent
+                            .strip
+                            .pages
+                            .get(id)
+                            .is_none_or(|page| self.allow_history_swipe_for_page(page));
+                        (
+                            id.clone(),
+                            view.clone(),
+                            layout,
+                            agent.strip.awake(id),
+                            allow_history_swipe,
+                        )
                     })
                     .collect();
-                for (id, _, layout, awake) in &wanted {
+                for (id, _, layout, awake, _) in &wanted {
                     if *awake || matches!(layout, viewport::Layout::Shown { .. }) {
                         agent.strip.hidden_since.remove(id);
                     } else {
@@ -2835,13 +2917,13 @@ impl BrowserManager {
                 }
                 let views = &agent.views;
                 agent.applied.retain(|id, _| views.contains_key(id));
-                for (id, view, layout, awake) in wanted {
-                    let next = (layout.clone(), awake);
+                for (id, view, layout, awake, allow_history_swipe) in wanted {
+                    let next = (layout.clone(), awake, allow_history_swipe);
                     if agent.applied.get(&id) == Some(&next) {
                         continue;
                     }
                     agent.applied.insert(id, next);
-                    plan.push((view, layout, awake));
+                    plan.push((view, layout, awake, allow_history_swipe));
                 }
             }
             for tab_id in &projected_here {
@@ -2862,6 +2944,11 @@ impl BrowserManager {
                     desk_seen,
                 );
                 let awake = owner.strip.awake(tab_id);
+                let allow_history_swipe = owner
+                    .strip
+                    .pages
+                    .get(tab_id)
+                    .is_none_or(|page| self.allow_history_swipe_for_page(page));
                 if awake || matches!(layout, viewport::Layout::Shown { .. }) {
                     owner.strip.hidden_since.remove(tab_id);
                 } else {
@@ -2871,17 +2958,17 @@ impl BrowserManager {
                         .entry(tab_id.clone())
                         .or_insert(now);
                 }
-                let next = (layout.clone(), awake);
+                let next = (layout.clone(), awake, allow_history_swipe);
                 if owner.applied.get(tab_id) != Some(&next) {
                     owner.applied.insert(tab_id.clone(), next);
-                    plan.push((view, layout, awake));
+                    plan.push((view, layout, awake, allow_history_swipe));
                 }
             }
             plan
         };
-        for (view, layout, awake) in plan {
+        for (view, layout, awake, allow_history_swipe) in plan {
             let shown = matches!(layout, viewport::Layout::Shown { .. });
-            place(&view, layout, awake);
+            place(&view, layout, awake, allow_history_swipe);
             if shown || awake {
                 view.show();
             } else {
@@ -3179,11 +3266,14 @@ pub(crate) fn tab_may_load(url: &Url) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn place(view: &Tab, layout: viewport::Layout, awake: bool) {
+pub(crate) fn place(view: &Tab, layout: viewport::Layout, awake: bool, allow_history_swipe: bool) {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     view.run(move |tab| {
         macos::keep_running_when_covered(tab, awake);
-        macos::swipe_through_history(tab, matches!(layout, viewport::Layout::Shown { .. }));
+        macos::swipe_through_history(
+            tab,
+            allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }),
+        );
         match layout {
             viewport::Layout::Shown { frame, page } => {
                 macos::place(
@@ -3231,7 +3321,8 @@ pub(crate) fn place(view: &Tab, layout: viewport::Layout, awake: bool) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool) {
+pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool, allow_history_swipe: bool) {
+    view.set_history_swipe(allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }));
     match layout {
         viewport::Layout::Shown { frame, page } => view.place_shown(
             (frame.x, frame.y, frame.width, frame.height),
@@ -3245,7 +3336,8 @@ pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool) {
 
 /// Elsewhere a fixed viewport can only be had by zooming the page.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool) {
+pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool, allow_history_swipe: bool) {
+    view.set_history_swipe(allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }));
     let (frame, sides, zoom) = match layout {
         viewport::Layout::Shown { frame, page } => (
             (frame.x, frame.y, frame.width, frame.height),
@@ -3899,5 +3991,280 @@ mod tests {
             assert!(strip.release_acting("tab-colab", colab_mark));
         }
         assert!(acting_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn artifact_tabs_disable_history_swipe_and_preserve_identity() {
+        struct TestHost;
+        impl Host for TestHost {
+            fn window(&self) -> Result<ParentView, String> {
+                Err("headless".into())
+            }
+            fn state_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn cache_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn videos_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn tabs_changed(&self) {}
+            fn downloaded(&self, _: &BrowserDownload) {}
+            fn acting(&self, _: &str) {}
+            fn shortcut(&self, _: BrowserShortcut) {}
+        }
+
+        let manager = BrowserManager::new(Arc::new(TestHost));
+        let agent = "agent-chief";
+        let pages_dir = tempfile::tempdir().unwrap();
+        let artifact_file = pages_dir
+            .path()
+            .join("2ea6ad2134567890abcdef1234567890.html");
+        std::fs::write(&artifact_file, "<!doctype html><title>Multi-Host</title>").unwrap();
+        let artifact_file = sikemux_process::files::real_path(&artifact_file).unwrap();
+        let artifact_url = manager.local_page_url(&artifact_file, None, None).unwrap();
+
+        let web_page = page("https://example.com");
+        let preview_artifact = TabPage {
+            title: "Multi-Host".into(),
+            url: artifact_url.clone(),
+            preview: true,
+            can_go_back: true,
+            can_go_forward: true,
+            artifact_group: Some((agent.to_owned(), "Multi-Host".into())),
+            artifact_file: Some(artifact_file.clone()),
+            ..TabPage::default()
+        };
+        let pinned_artifact = TabPage {
+            title: "Pinned".into(),
+            url: artifact_url.clone(),
+            pinned: true,
+            artifact_file: Some(artifact_file.clone()),
+            ..TabPage::default()
+        };
+
+        assert!(manager.allow_history_swipe_for_page(&web_page));
+        assert!(!manager.allow_history_swipe_for_page(&preview_artifact));
+        assert!(!manager.allow_history_swipe_for_page(&pinned_artifact));
+
+        {
+            let mut agents = manager.agents.locked();
+            let entry = agents.entry(agent.to_owned()).or_default();
+            entry.strip.insert("tab-web".into(), web_page);
+            entry.strip.insert("tab-artifact".into(), preview_artifact);
+        }
+
+        // Back/forward navigation on an artifact tab is a no-op rather than navigating WebView history.
+        assert!(manager.history_tab(agent, "tab-artifact", -1).is_ok());
+        assert!(manager.history_tab(agent, "tab-artifact", 1).is_ok());
+
+        // Even if the loopback share were released, the artifact tab keeps its local_file and clears back/forward.
+        manager.local_files.keep_only(&[]);
+        let snap = manager.snapshot(agent).unwrap();
+        let artifact_tab = snap
+            .tabs
+            .iter()
+            .find(|t| t.id == "tab-artifact")
+            .expect("artifact tab present");
+        assert!(artifact_tab.is_artifact());
+        assert_eq!(
+            artifact_tab.local_file.as_deref(),
+            Some(artifact_file.as_path())
+        );
+        assert!(!artifact_tab.can_go_back);
+        assert!(!artifact_tab.can_go_forward);
+    }
+
+    #[tokio::test]
+    async fn open_artifact_never_overwrites_different_or_preserved_tab_and_survives_end_turn() {
+        struct TestHost;
+        impl Host for TestHost {
+            fn window(&self) -> Result<ParentView, String> {
+                Err("headless".into())
+            }
+            fn state_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn cache_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn videos_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn tabs_changed(&self) {}
+            fn downloaded(&self, _: &BrowserDownload) {}
+            fn acting(&self, _: &str) {}
+            fn shortcut(&self, _: BrowserShortcut) {}
+        }
+
+        let manager = BrowserManager::new(Arc::new(TestHost));
+        let agent = "agent-chief";
+        let pages_dir = tempfile::tempdir().unwrap();
+        let multi_host_file = pages_dir
+            .path()
+            .join("2ea6ad2134567890abcdef1234567890.html");
+        let dmg_file = pages_dir
+            .path()
+            .join("787a928f34567890abcdef1234567890.html");
+        let multi_host_v2_file = pages_dir
+            .path()
+            .join("3ea6ad2134567890abcdef1234567890.html");
+        std::fs::write(&multi_host_file, "<!doctype html><title>Multi-Host</title>").unwrap();
+        std::fs::write(&dmg_file, "<!doctype html><title>DMG Window</title>").unwrap();
+        std::fs::write(
+            &multi_host_v2_file,
+            "<!doctype html><title>Multi-Host</title>",
+        )
+        .unwrap();
+
+        let multi_host_file = sikemux_process::files::real_path(&multi_host_file).unwrap();
+        let dmg_file = sikemux_process::files::real_path(&dmg_file).unwrap();
+        let multi_host_v2_file = sikemux_process::files::real_path(&multi_host_v2_file).unwrap();
+        let multi_host_url = manager
+            .local_page_url(&multi_host_file, None, None)
+            .unwrap();
+        let dmg_url = manager.local_page_url(&dmg_file, None, None).unwrap();
+        let multi_host_v2_url = manager
+            .local_page_url(&multi_host_v2_file, None, None)
+            .unwrap();
+
+        {
+            let mut agents = manager.agents.locked();
+            let entry = agents.entry(agent.to_owned()).or_default();
+            entry.strip.insert(
+                "tab-multihost".into(),
+                TabPage {
+                    title: "Multi-Host Design".into(),
+                    url: multi_host_url.clone(),
+                    preview: true,
+                    artifact_group: Some((agent.to_owned(), "Multi-Host Design".into())),
+                    artifact_file: Some(multi_host_file.clone()),
+                    ..TabPage::default()
+                },
+            );
+        }
+
+        // Same page_id updates in place without creating a second tab or stealing focus.
+        let reloaded = manager
+            .open_artifact(
+                agent,
+                ArtifactOpen {
+                    url: &multi_host_url,
+                    title: "Multi-Host Design",
+                    group: Some((agent.to_owned(), "Multi-Host Design".into())),
+                    front: false,
+                    pin: false,
+                    update_existing_only: false,
+                    reuse_preview: false,
+                    preserve_tab_id: Some("tab-multihost"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded,
+            ArtifactOutcome::Shown {
+                tab_id: "tab-multihost".into(),
+                replaced: true,
+            }
+        );
+
+        // Opening a different artifact with reuse_preview=false does not overwrite Multi-Host
+        // (CreateNew fails in headless TestHost because there is no native window, proving
+        // open_artifact chose CreateNew instead of UpdateInPlace on tab-multihost!).
+        let different = manager
+            .open_artifact(
+                agent,
+                ArtifactOpen {
+                    url: &dmg_url,
+                    title: "DMG Window",
+                    group: Some((agent.to_owned(), "DMG Window".into())),
+                    front: false,
+                    pin: false,
+                    update_existing_only: false,
+                    reuse_preview: false,
+                    preserve_tab_id: Some("tab-multihost"),
+                },
+            )
+            .await;
+        assert!(different.is_err());
+        assert_eq!(
+            manager.page(agent, "tab-multihost").unwrap().url,
+            multi_host_url
+        );
+
+        // A same-group v2 revision while tab-multihost is preserved also refuses to overwrite it.
+        let v2_while_typing = manager
+            .open_artifact(
+                agent,
+                ArtifactOpen {
+                    url: &multi_host_v2_url,
+                    title: "Multi-Host Design",
+                    group: Some((agent.to_owned(), "Multi-Host Design".into())),
+                    front: false,
+                    pin: false,
+                    update_existing_only: false,
+                    reuse_preview: false,
+                    preserve_tab_id: Some("tab-multihost"),
+                },
+            )
+            .await;
+        assert!(v2_while_typing.is_err());
+        assert_eq!(
+            manager.page(agent, "tab-multihost").unwrap().url,
+            multi_host_url
+        );
+
+        // A background artifact tab survives end_turn while a non-front web tab is tidied.
+        {
+            let mut agents = manager.agents.locked();
+            let entry = agents.get_mut(agent).unwrap();
+            entry.strip.insert_tab(
+                "tab-dmg".into(),
+                TabPage {
+                    title: "DMG Window".into(),
+                    url: dmg_url.clone(),
+                    preview: true,
+                    artifact_group: Some((agent.to_owned(), "DMG Window".into())),
+                    artifact_file: Some(dmg_file.clone()),
+                    ..TabPage::default()
+                },
+                false,
+                true,
+            );
+            entry.strip.insert_tab(
+                "tab-web-spare".into(),
+                page("https://docs.test"),
+                false,
+                false,
+            );
+        }
+        manager.end_turn(agent, &[]);
+        assert_eq!(
+            manager.active_tab_id(agent).as_deref(),
+            Some("tab-multihost")
+        );
+        assert!(manager.page(agent, "tab-dmg").is_some());
+        assert!(manager.page(agent, "tab-web-spare").is_none());
+        let snap = manager.snapshot(agent).unwrap();
+        assert_eq!(
+            snap.tabs
+                .iter()
+                .find(|t| t.id == "tab-multihost")
+                .unwrap()
+                .local_file
+                .as_deref(),
+            Some(multi_host_file.as_path())
+        );
+        assert_eq!(
+            snap.tabs
+                .iter()
+                .find(|t| t.id == "tab-dmg")
+                .unwrap()
+                .local_file
+                .as_deref(),
+            Some(dmg_file.as_path())
+        );
     }
 }

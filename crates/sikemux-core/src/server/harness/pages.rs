@@ -185,6 +185,9 @@ pub(crate) async fn show_page(
         && asker
             .as_deref()
             .is_some_and(|agent_id| super::is_quiet_page_agent(core, agent_id));
+    let person_turn = !asker
+        .as_deref()
+        .is_some_and(|agent_id| super::is_background_agent(core, agent_id));
     let mut on_desk = false;
     let mut shut = false;
     if core.window().is_open() {
@@ -194,6 +197,7 @@ pub(crate) async fn show_page(
             "agent": owner_agent,
             "picture": in_chat,
             "quiet": quiet,
+            "personTurn": person_turn,
         });
         let shown = forward(core, request).await;
         on_desk = shown.is_ok();
@@ -1680,7 +1684,8 @@ mod tests {
                     if let WindowCall::Harness { request } = call {
                         let agent = request["agentId"].as_str().unwrap_or_default().to_owned();
                         let quiet = request["params"]["quiet"].as_bool().unwrap();
-                        seen.push((agent, quiet));
+                        let person_turn = request["params"]["personTurn"].as_bool().unwrap();
+                        seen.push((agent, quiet, person_turn));
                         core.window().answer(
                             window_id,
                             call_id,
@@ -1726,10 +1731,10 @@ mod tests {
         assert_eq!(
             forwarded,
             vec![
-                ("agent-chief".to_owned(), false),
-                ("agent-top".to_owned(), false),
-                ("agent-worker".to_owned(), true),
-                ("agent-trigger".to_owned(), true),
+                ("agent-chief".to_owned(), false, false),
+                ("agent-top".to_owned(), false, false),
+                ("agent-worker".to_owned(), true, false),
+                ("agent-trigger".to_owned(), true, false),
             ]
         );
         assert!(chief_res["note"].as_str().unwrap().contains(PAGE_IN_TAB));

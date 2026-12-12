@@ -740,13 +740,26 @@ impl Workbench {
     /// front, and every open chat's.
     pub(crate) fn watch_drafts(&self) {
         let keys = |elsewhere: bool| -> Vec<String> {
-            (self.chats.open.iter())
+            let mut watched: Vec<String> = (self.chats.open.iter())
                 .filter(|(_, chat)| {
                     chat.composer.is_some() && crate::chat::draft::is_elsewhere(chat) == elsewhere
                 })
                 .map(|(agent, _)| agent.as_str())
                 .map(sikemux_view::chat::chat_draft_key)
-                .collect()
+                .collect();
+            if !elsewhere {
+                for owner in self.chats.replies.keys() {
+                    if let Some(crate::calls::reply::About::Page { id, .. }) =
+                        crate::calls::reply::About::of(owner)
+                    {
+                        let key = sikemux_view::chat::page_draft_key(id);
+                        if !watched.contains(&key) {
+                            watched.push(key);
+                        }
+                    }
+                }
+            }
+            watched
         };
         let of_keys = |keys: Vec<String>| Some(DraftsParams { keys: Some(keys) });
         Target::here(&self.asks).watch::<call::Drafts>(Read::Drafts, of_keys(keys(false)));

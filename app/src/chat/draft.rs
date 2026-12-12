@@ -14,7 +14,8 @@ use sikemux_calls::call;
 use sikemux_calls::drafts::SetDraftParams;
 use sikemux_calls::params::AgentParams;
 use sikemux_view::chat::{
-    chat_draft_key, openings, quote_cut, reply_written, DraftExtra, DraftToken, REPLY_URI,
+    chat_draft_key, openings, page_draft_key, quote_cut, reply_written, DraftExtra, DraftToken,
+    REPLY_URI,
 };
 use sikemux_wire::protocol::ChatContext;
 
@@ -99,9 +100,9 @@ pub(super) fn restored(draft: &Kept) -> Sent {
     }
 }
 
-/// What `drafts` holds for `agent`, shaped as `kept` shapes it.
-fn held(drafts: &Drafts, agent: &str) -> Kept {
-    let draft = drafts.get(&chat_draft_key(agent));
+/// What `drafts` holds under `key`, shaped as `kept` shapes it.
+fn held_key(drafts: &Drafts, key: &str) -> Kept {
+    let draft = drafts.get(key);
     Kept {
         text: draft.map_or_else(String::new, |draft| draft.text.clone()),
         extra: draft
@@ -110,11 +111,17 @@ fn held(drafts: &Drafts, agent: &str) -> Kept {
     }
 }
 
-/// The core's revision of `agent`'s draft in `drafts`.
-fn rev(drafts: &Drafts, agent: &str) -> u64 {
-    drafts
-        .get(&chat_draft_key(agent))
-        .map_or(0, |draft| draft.rev)
+/// The core's revision of the draft under `key` in `drafts`.
+fn rev_key(drafts: &Drafts, key: &str) -> u64 {
+    drafts.get(key).map_or(0, |draft| draft.rev)
+}
+
+pub(crate) fn owner_draft_key(owner: &str) -> Option<String> {
+    match crate::calls::reply::About::of(owner) {
+        None => Some(chat_draft_key(owner)),
+        Some(crate::calls::reply::About::Page { id, .. }) => Some(page_draft_key(id)),
+        Some(crate::calls::reply::About::Call(_)) => None,
+    }
 }
 
 /// Saves of a draft the core has not answered yet. A read of the drafts that crossed one on the
@@ -142,8 +149,8 @@ impl Saving {
     }
 }
 
-/// Takes the drafts the core keeps into every chat composer on this host or `elsewhere`, that
-/// has not moved on.
+/// Takes the drafts the core keeps into every open chat composer (and artifact composer on this
+/// host) that has not moved on.
 pub fn take(
     chats: &mut super::Chats,
     drafts: &Drafts,
@@ -153,15 +160,24 @@ pub fn take(
     let mut arrived = false;
     let open = (chats.open.iter_mut())
         .filter(|(_, chat)| is_elsewhere(chat) == elsewhere)
-        .filter_map(|(agent, chat)| Some((agent.as_str(), chat.composer.as_mut()?)));
-    for (owner, composing) in open {
-        arrived |= take_one(owner, composing, drafts, cx);
+        .filter_map(|(agent, chat)| Some((chat_draft_key(agent), chat.composer.as_mut()?)));
+    for (key, composing) in open {
+        arrived |= take_one(&key, composing, drafts, cx);
+    }
+    if !elsewhere {
+        for (owner, composing) in chats.replies.iter_mut() {
+            if let Some(crate::calls::reply::About::Page { id, .. }) =
+                crate::calls::reply::About::of(owner)
+            {
+                arrived |= take_one(&page_draft_key(id), composing, drafts, cx);
+            }
+        }
     }
     arrived
 }
 
 fn take_one(
-    owner: &str,
+    key: &str,
     composing: &mut Composing,
     drafts: &Drafts,
     cx: &mut Context<Workbench>,
@@ -169,9 +185,9 @@ fn take_one(
     if composing.saving.on_its_way() {
         return false;
     }
-    let draft = held(drafts, owner);
+    let draft = held_key(drafts, key);
     if draft == composing.synced {
-        composing.read_rev = rev(drafts, owner);
+        composing.read_rev = rev_key(drafts, key);
         return false;
     }
     let shown = kept(composing, cx);
@@ -181,7 +197,7 @@ fn take_one(
     };
     let mut arrived = false;
     if untouched {
-        composing.arrived = Some((restored(&draft), shown, rev(drafts, owner)));
+        composing.arrived = Some((restored(&draft), shown, rev_key(drafts, key)));
         gpui_kit::App::notify(cx, composing.view.entity_id());
         arrived = true;
     }
@@ -334,12 +350,16 @@ impl Workbench {
         });
     }
 
-    /// Keeps `agent`'s draft with the core.
-    pub fn keep_draft(&mut self, agent: &str, cx: &mut Context<Self>) {
-        if crate::calls::reply::About::of(agent).is_some() {
+    /// Keeps `owner`'s draft with the core (chat drafts and per-artifact composer drafts).
+    pub fn keep_draft(&mut self, owner: &str, cx: &mut Context<Self>) {
+        let Some(key) = owner_draft_key(owner) else {
             return;
-        }
-        let Some(composing) = self.composing_mut(agent) else {
+        };
+        let is_page = matches!(
+            crate::calls::reply::About::of(owner),
+            Some(crate::calls::reply::About::Page { .. })
+        );
+        let Some(composing) = self.composing_mut(owner) else {
             return;
         };
         let draft = kept(composing, cx);
@@ -348,13 +368,18 @@ impl Workbench {
         }
         composing.synced = draft.clone();
         let params = SetDraftParams {
-            key: chat_draft_key(agent),
+            key,
             text: draft.text,
             extra: (!draft.extra.is_empty()).then_some(draft.extra),
             rev: Some(composing.read_rev),
         };
         let saving = composing.saving.clone();
-        saving.save(&self.chat_target(agent), params, cx);
+        let target = if is_page {
+            Target::here(&self.asks)
+        } else {
+            self.chat_target(owner)
+        };
+        saving.save(&target, params, cx);
     }
 }
 
@@ -372,10 +397,21 @@ impl Composing {
 
     /// Starts from the draft the core keeps for `agent`, when the composer is made.
     pub fn start_from(&mut self, drafts: &Drafts, agent: &str, window: &mut Window, cx: &mut App) {
-        let draft = held(drafts, agent);
+        self.start_from_key(drafts, &chat_draft_key(agent), window, cx);
+    }
+
+    /// Starts from the draft the core keeps under `key`, when the composer is made.
+    pub fn start_from_key(
+        &mut self,
+        drafts: &Drafts,
+        key: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let draft = held_key(drafts, key);
         self.put(restored(&draft), window, cx);
         self.synced = draft;
-        self.read_rev = rev(drafts, agent);
+        self.read_rev = rev_key(drafts, key);
     }
 
     pub(crate) fn put(&mut self, draft: Sent, window: &mut Window, cx: &mut App) {
@@ -384,5 +420,61 @@ impl Composing {
             .update(cx, |input, cx| input.set_value(draft.content, window, cx));
         self.context = draft.context;
         self.tracked_context = draft.tracked_context;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calls::reply;
+    use sikemux_calls::drafts::Draft;
+
+    #[test]
+    fn owner_draft_key_maps_chats_and_artifacts_separately_per_page_id() {
+        let multi_host = reply::page_owner("2ea6ad2134567890abcdef1234567890", "agent-chief");
+        let dmg = reply::page_owner("787a928f34567890abcdef1234567890", "agent-chief");
+        let call = reply::owner("call-123");
+
+        assert_eq!(
+            owner_draft_key(&multi_host).as_deref(),
+            Some("page:2ea6ad2134567890abcdef1234567890")
+        );
+        assert_eq!(
+            owner_draft_key(&dmg).as_deref(),
+            Some("page:787a928f34567890abcdef1234567890")
+        );
+        assert_eq!(
+            owner_draft_key("agent-chief").as_deref(),
+            Some("chat:agent-chief")
+        );
+        assert_eq!(owner_draft_key(&call), None);
+
+        let mut drafts = Drafts::default();
+        drafts.insert(
+            page_draft_key("2ea6ad2134567890abcdef1234567890"),
+            Draft {
+                text: "keep multi-host draft intact".into(),
+                extra: None,
+                rev: 7,
+            },
+        );
+        drafts.insert(
+            page_draft_key("787a928f34567890abcdef1234567890"),
+            Draft {
+                text: "dmg feedback".into(),
+                extra: None,
+                rev: 9,
+            },
+        );
+
+        let multi_key = owner_draft_key(&multi_host).unwrap();
+        let dmg_key = owner_draft_key(&dmg).unwrap();
+        assert_eq!(
+            held_key(&drafts, &multi_key).text(),
+            "keep multi-host draft intact"
+        );
+        assert_eq!(rev_key(&drafts, &multi_key), 7);
+        assert_eq!(held_key(&drafts, &dmg_key).text(), "dmg feedback");
+        assert_eq!(rev_key(&drafts, &dmg_key), 9);
     }
 }

@@ -462,12 +462,19 @@ pub struct DraftToken {
 /// Starts the key the core keeps a chat's draft under, before its agent's id.
 pub const CHAT_DRAFT: &str = "chat:";
 
+/// Starts the key the core keeps an artifact composer's draft under, before its page id.
+pub const PAGE_DRAFT: &str = "page:";
+
 /// The composer at the bottom of the goals' Home, which keeps its draft as a chat's does but
 /// belongs to no agent.
 pub const START_COMPOSER: &str = "goals-start";
 
 pub fn chat_draft_key(agent: &str) -> String {
     format!("{CHAT_DRAFT}{agent}")
+}
+
+pub fn page_draft_key(page: &str) -> String {
+    format!("{PAGE_DRAFT}{page}")
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

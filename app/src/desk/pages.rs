@@ -437,13 +437,16 @@ impl Workbench {
     /// Steps the front desk's page back or forward through its history.
     pub fn step_front_page(&self, by: i32, cx: &App) {
         if let Some(agent) = self.front_pages(cx) {
-            let target = self
-                .desks
-                .read(cx)
-                .displayed_page(&agent)
-                .map(|page| (page.owner(&agent).to_owned(), page.tab().id.clone()));
+            let target = self.desks.read(cx).displayed_page(&agent).map(|page| {
+                (
+                    page.owner(&agent).to_owned(),
+                    page.tab().id.clone(),
+                    page.tab().is_artifact(),
+                )
+            });
             match target {
-                Some((owner, tab_id)) => {
+                Some((_, _, true)) => {}
+                Some((owner, tab_id, false)) => {
                     self.with_engine(cx, |engine| engine.history_tab(&owner, &tab_id, by))
                 }
                 None => self.with_engine(cx, |engine| engine.history(&agent, by)),
@@ -527,6 +530,7 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return Task::ready(Err("this window has no browser".to_owned()));
         };
+        let preserve_tab = self.protected_preview_artifact_tab(agent, cx);
         self.bring_pages_forward(agent, cx);
         self.ensure_desk_open(agent, cx);
         cx.notify();
@@ -543,6 +547,8 @@ impl Workbench {
                         front: true,
                         pin,
                         update_existing_only: false,
+                        reuse_preview: preserve_tab.is_none(),
+                        preserve_tab_id: preserve_tab.as_deref(),
                     },
                 )
                 .await
@@ -767,6 +773,55 @@ impl Workbench {
         }
         let file = self.front_page(agent, cx)?.local_file.as_deref()?;
         page_id_of(file).map(str::to_owned)
+    }
+
+    pub(crate) fn page_has_draft(&self, page_id: &str, agent: &str, cx: &App) -> bool {
+        let owner = crate::calls::reply::page_owner(page_id, agent);
+        if self
+            .composing(&owner)
+            .is_some_and(|composing| !composing.is_empty(cx))
+        {
+            return true;
+        }
+        let key = sikemux_view::chat::page_draft_key(page_id);
+        self.feeds
+            .this
+            .drafts
+            .as_ref()
+            .and_then(|drafts| drafts.get(&key))
+            .is_some_and(|draft| {
+                !draft.text.is_empty() || draft.extra.as_ref().is_some_and(|e| !e.is_empty())
+            })
+    }
+
+    pub(crate) fn artifact_composer_busy(&self, agent: &str, incoming_id: &str, cx: &App) -> bool {
+        let focused_other = self.chats.replies.iter().any(|(owner, composing)| {
+            composing.focused
+                && matches!(
+                    crate::calls::reply::About::of(owner),
+                    Some(crate::calls::reply::About::Page { id, agent: a })
+                        if a == agent && id != incoming_id
+                )
+        });
+        if focused_other {
+            return true;
+        }
+        self.page_on_desk(agent, cx).is_some_and(|shown_id| {
+            shown_id != incoming_id && self.page_has_draft(&shown_id, agent, cx)
+        })
+    }
+
+    fn protected_preview_artifact_tab(&self, agent: &str, cx: &App) -> Option<String> {
+        let strip = self.desks.read(cx).strips.get(agent)?;
+        strip.tabs.iter().find_map(|tab| {
+            if !tab.preview || tab.pinned {
+                return None;
+            }
+            let page_id = tab.local_file.as_deref().and_then(page_id_of)?;
+            let owner = crate::calls::reply::page_owner(page_id, agent);
+            let focused = self.composing(&owner).is_some_and(|c| c.focused);
+            (focused || self.page_has_draft(page_id, agent, cx)).then(|| tab.id.clone())
+        })
     }
 
     pub(super) fn front_url<'a>(&self, agent: &str, cx: &'a App) -> Option<&'a str> {
