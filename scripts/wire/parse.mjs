@@ -212,14 +212,17 @@ function typeJson(name, fields) {
 }
 
 export async function loadWireContext(root, { shapesOf } = {}) {
+  const crates = shapesOf
+    ? CRATES.filter((crate) => existsSync(resolve(root, crate)))
+    : CRATES;
   const SOURCES = (
     await Promise.all(
-      CRATES.map((crate) => readdir(resolve(root, crate), { recursive: true })),
+      crates.map((crate) => readdir(resolve(root, crate), { recursive: true })),
     )
   ).flatMap((files, index) =>
     files
       .filter((file) => file.endsWith(".rs"))
-      .map((file) => `${CRATES[index]}/${file}`),
+      .map((file) => `${crates[index]}/${file}`),
   );
 
   const notchWire = JSON.parse(
