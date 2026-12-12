@@ -595,6 +595,7 @@ pub fn checkout_for(
                 &own,
                 worktree.as_deref(),
                 project,
+                workspace_root.as_deref(),
                 &mut changed,
                 &mut holding,
             )
@@ -670,15 +671,79 @@ pub fn checkout_for(
     }
 }
 
+fn clean_join(base: &Path, rel: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in base.join(rel).components() {
+        match part {
+            Component::ParentDir => {
+                clean.pop();
+            }
+            Component::CurDir => {}
+            part => clean.push(part),
+        }
+    }
+    clean
+}
+
+fn real_path_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(real) = sikemux_process::files::real_path(path) {
+        return real;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut real) = sikemux_process::files::real_path(parent) {
+            for part in tail.into_iter().rev() {
+                real.push(part);
+            }
+            return real;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn in_git_tree_or_index(top: &Path, inside_git: &str) -> bool {
+    if inside_git.is_empty() {
+        return false;
+    }
+    let committed = format!("HEAD:{inside_git}");
+    if git(top, &["cat-file", "-e", &committed]).is_ok() {
+        return true;
+    }
+    let literal = format!(":(top,literal){inside_git}");
+    git(top, &["ls-files", "-z", "--", &literal]).is_ok_and(|out| !out.is_empty())
+}
+
+fn exact_in_root(folder: &Path, given: &Path) -> Option<PathBuf> {
+    let candidate = clean_join(folder, given);
+    if candidate.symlink_metadata().is_ok() {
+        return Some(candidate);
+    }
+    let top = candidate
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists())?;
+    let inside = candidate.strip_prefix(top).ok()?;
+    in_git_tree_or_index(top, &super::git_path(inside)).then_some(candidate)
+}
+
 /// Where the relative `path` an agent in `own` named lies: in its folder (or
-/// its git worktree first when `own` is outside git), then the project's, then
-/// the one file it changed whose path ends so, else the single checkout holding
-/// its uncommitted edits. Absolute paths stay as they are.
+/// its git worktree first when `own` is outside git), then the project's
+/// (matching both on-disk files and git HEAD/index paths such as deletions
+/// before falling back to suffix matching), then a unique uncommitted checkout
+/// or child repo, then the one file it changed whose path ends so. Absolute
+/// paths stay as they are.
 fn placed(
     path: &str,
     own: &Path,
     worktree: Option<&Path>,
     project: &Path,
+    workspace_root: Option<&Path>,
     changed: &mut impl FnMut() -> HashSet<String>,
     holding: &mut Option<Vec<PathBuf>>,
 ) -> String {
@@ -686,43 +751,51 @@ fn placed(
     if given.is_absolute() {
         return path.to_owned();
     }
-    let own_in_git = own.ancestors().any(|folder| folder.join(".git").exists());
-    let roots: [Option<&Path>; 3] = if own_in_git {
-        [Some(own), worktree, Some(project)]
+    let own_top = own.ancestors().find(|folder| folder.join(".git").exists());
+    let own_in_git = own_top.is_some();
+    let raw_roots: [Option<&Path>; 4] = if own_in_git {
+        [Some(own), own_top, worktree, Some(project)]
     } else {
-        [worktree, Some(own), Some(project)]
+        [worktree, Some(own), Some(project), None]
     };
-    if let Some(found) = roots
-        .into_iter()
-        .flatten()
-        .map(|folder| folder.join(given))
-        .find(|place| place.symlink_metadata().is_ok())
-    {
-        return found.to_string_lossy().into_owned();
+    let mut seen: Vec<&Path> = Vec::with_capacity(4);
+    for folder in raw_roots.into_iter().flatten() {
+        if seen.contains(&folder) {
+            continue;
+        }
+        seen.push(folder);
+        if let Some(found) = exact_in_root(folder, given) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
+    let files = changed();
+    if !own_in_git && worktree.is_none() {
+        let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
+        if let [top] = tops.as_slice() {
+            if let Some(found) = exact_in_root(top, given) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+        for parent in [Some(project), workspace_root].into_iter().flatten() {
+            match repo_below(parent, given) {
+                Ok(Some(repo)) => {
+                    return clean_join(&repo, given).to_string_lossy().into_owned();
+                }
+                Ok(None) => {}
+                Err(_) => return clean_join(project, given).to_string_lossy().into_owned(),
+            }
+        }
     }
     let normalized = super::git_path(given);
     let ending = format!(
         "/{}",
         normalized.trim_start_matches("./").trim_end_matches('/')
     );
-    let files = changed();
     let mut ends = files
         .iter()
         .filter(|file| super::git_path(Path::new(file)).ends_with(&ending));
     if let (Some(file), None) = (ends.next(), ends.next()) {
         return file.clone();
-    }
-    if !own_in_git && worktree.is_none() {
-        let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
-        if let [top] = tops.as_slice() {
-            let candidate = top.join(given);
-            let committed = format!("HEAD:{normalized}");
-            if candidate.symlink_metadata().is_ok()
-                || git(top, &["cat-file", "-e", &committed]).is_ok()
-            {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
     }
     let folder = if own_in_git {
         own
@@ -780,7 +853,7 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
         return Ok(None);
     }
     let inside_git = super::git_path(inside);
-    let committed = format!("HEAD:{inside_git}");
+    let inside_git = inside_git.trim_start_matches("./").trim_end_matches('/');
     let mut direct: Vec<PathBuf> = Vec::new();
     let mut trees: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -804,10 +877,7 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
             }
         }
     }
-    let has_path = |repo: &PathBuf| {
-        repo.join(inside).symlink_metadata().is_ok()
-            || git(repo, &["cat-file", "-e", &committed]).is_ok()
-    };
+    let has_path = |repo: &PathBuf| exact_in_root(repo, inside).is_some();
     direct.retain(has_path);
     trees.retain(has_path);
     let mut holding: Vec<PathBuf> = direct.iter().chain(&trees).cloned().collect();
@@ -1129,17 +1199,8 @@ fn unresolved(diff: &Diff, changes: &[Change]) -> Result<Vec<String>, String> {
 
 /// `path`, given from `dir` or whole, from the top of the checkout.
 pub fn in_checkout(top: &Path, dir: &Path, path: &str) -> Result<String, String> {
-    let mut clean = PathBuf::new();
-    for part in dir.join(path).components() {
-        match part {
-            Component::ParentDir => {
-                clean.pop();
-            }
-            Component::CurDir => {}
-            part => clean.push(part),
-        }
-    }
-    let real = sikemux_process::files::real_path(&clean).unwrap_or(clean);
+    let clean = clean_join(dir, Path::new(path));
+    let real = real_path_or_ancestor(&clean);
     real.strip_prefix(top)
         .map(super::git_path)
         .map_err(|_| format!("{path} is outside this checkout"))

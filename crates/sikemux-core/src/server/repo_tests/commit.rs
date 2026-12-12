@@ -1225,3 +1225,59 @@ async fn isolated_own_worktree_commits_shell_edits_first_try_while_shared_checko
         "{refused_shared_wt}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_deleted_path_resolves_to_itself_before_suffix_match() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let main_repo = repos.folder.join("web");
+
+    for root in [&main_repo, &tree] {
+        let orig = root.join("a/file.ts");
+        std::fs::create_dir_all(orig.parent().unwrap()).unwrap();
+        std::fs::write(&orig, "export const a = 1;\n").unwrap();
+        git_in(root, &["add", "a/file.ts"]);
+        git_in(root, &["commit", "-qm", "add a/file.ts"]);
+    }
+
+    let moved = tree.join("sub/a/file.ts");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::write(&moved, "export const a = 1;\n").unwrap();
+    repos.core.edits().record_formatted(
+        &repos.core,
+        &tree,
+        "agent",
+        &moved,
+        "",
+        "export const a = 1;\n",
+    );
+    let committed_move = repos
+        .git_commit(serde_json::json!({
+            "message": "add sub/a/file.ts",
+            "paths": ["sub/a/file.ts"],
+        }))
+        .await
+        .unwrap();
+    assert!(committed_move.get("commit").is_some(), "{committed_move}");
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+
+    std::fs::remove_file(tree.join("a/file.ts")).unwrap();
+    std::fs::remove_dir(tree.join("a")).unwrap();
+
+    let committed = repos
+        .git_commit(serde_json::json!({
+            "message": "remove old a/file.ts",
+            "paths": ["a/file.ts"],
+        }))
+        .await
+        .unwrap();
+    let files = committed["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{committed}");
+    assert_eq!(files[0]["path"], "a/file.ts");
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert!(run(&tree, &["cat-file", "-e", "HEAD:a/file.ts"], None, None).is_err());
+    assert_eq!(
+        git_in(&tree, &["show", "HEAD:sub/a/file.ts"]),
+        "export const a = 1;"
+    );
+}
