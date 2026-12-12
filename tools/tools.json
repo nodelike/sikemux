@@ -1725,10 +1725,10 @@
       "name": "page_list",
       "row": {"verb": "list", "kind": "read", "icon": "presentation", "target": ["page {id}", "pages with {words}", "pages"]},
       "method": "page.list",
-      "description": "Search previously shown artifacts, or inspect a specific snapshot by id.",
+      "description": "List shown artifacts or inspect one by id.",
       "properties": {
         "id": {
-          "description": "Inspect one kept snapshot by 32-char page id (returns metadata, version info, and text excerpt)",
+          "description": "32-char page id to inspect",
           "type": "string",
           "minLength": 32,
           "maxLength": 32
