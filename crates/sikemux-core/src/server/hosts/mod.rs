@@ -1290,6 +1290,45 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
 }
 
+pub(crate) async fn freeze_peer(
+    core: &Arc<Core>,
+    host: &str,
+    params: super::swarm_safety::HostFreezeParams,
+    wait: Duration,
+) -> Result<Value, String> {
+    let payload = calls::params_of::<calls::FreezeSwarm>(&params);
+    tokio::time::timeout(
+        wait,
+        ask(core, host, calls::FreezeSwarm::METHOD, payload, None, wait),
+    )
+    .await
+    .map_err(|_| "Timed out waiting for linked host to freeze".to_owned())?
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn unfreeze_peer(
+    core: &Arc<Core>,
+    host: &str,
+    params: super::swarm_safety::HostUnfreezeParams,
+    wait: Duration,
+) -> Result<Value, String> {
+    let payload = calls::params_of::<calls::UnfreezeSwarm>(&params);
+    tokio::time::timeout(
+        wait,
+        ask(
+            core,
+            host,
+            calls::UnfreezeSwarm::METHOD,
+            payload,
+            None,
+            wait,
+        ),
+    )
+    .await
+    .map_err(|_| "Timed out waiting for linked host to unfreeze".to_owned())?
+    .map_err(|error| error.to_string())
+}
+
 /// The JSON a host answers a link ask with, from a core result.
 fn answered<T: Serialize>(result: CoreResult<T>) -> link::Answer {
     result

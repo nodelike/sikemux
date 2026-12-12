@@ -40,7 +40,9 @@ use super::{
     lifecycle, messages, pins, requests, session_watch, ssh, tasks, themes, triggers, upgrade,
     worktree, Core, CoreResult,
 };
-use super::{finished, followed_releases, hooks, inbox, mods, org_routes, shares, stash};
+use super::{
+    finished, followed_releases, hooks, inbox, mods, org_routes, shares, stash, swarm_safety,
+};
 use serde_json::Value;
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -112,6 +114,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             finished::moved(core);
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
+            swarm_safety::forget_agent(core, agent_id);
             launching::clear_temp(core, agent_id);
         },
         worktrees_closed: worktree::build_output::closed,
@@ -183,6 +186,9 @@ fn preference_changed(core: &Core, change: &PreferenceChange) -> CoreResult<()> 
             core.changed(What::Read(Topic::Plugins));
         }
         PreferenceChange::ShareUsageData(_) => core.usage_wake().notify_one(),
+        PreferenceChange::SwarmMaxWorkers(_)
+        | PreferenceChange::SwarmSpendWarnUsd(_)
+        | PreferenceChange::SwarmSpendLimitUsd(_) => swarm_safety::preference_changed(core, change),
         _ => {}
     }
     if change.belongs() == Belongs::Person
@@ -285,6 +291,7 @@ pub(super) fn chat_above() -> ChatAbove {
         note_activity: |core, agent_id, activity| core.note_activity(agent_id, activity),
         note_ending: |core, agent_id, ending| core.note_ending(agent_id, ending),
         note_agent_gone: |core, agent_id| core.note_agent_gone(agent_id),
+        spend_reported: swarm_safety::record_reported_cost,
         chat_infos: |core| core.chat_infos(),
         session_infos: |core| core.session_infos(),
         board_wake: |core| core.boards().wake.now(),

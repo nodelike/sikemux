@@ -1704,7 +1704,7 @@ fn config_options_in(payload: &Value) -> Option<&Value> {
         .filter(|options| options.is_array())
 }
 
-fn reported_cost(payload: &Value) -> Option<f64> {
+pub(crate) fn reported_cost(payload: &Value) -> Option<f64> {
     let cost = payload.get("update")?.get("cost")?;
     (cost.get("currency")?.as_str()? == "USD").then(|| cost.get("amount")?.as_f64())?
 }

@@ -718,6 +718,7 @@ fn sample_device_view() -> DeviceView {
         chief_targets: Vec::new(),
         host_kind: HostKind::Laptop,
         attention: None,
+        swarm_safety: None,
     }
 }
 

@@ -32,7 +32,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -168,6 +168,8 @@ struct OpenTurn {
     head: Option<String>,
 }
 
+type SpendListener = Arc<dyn Fn(&str, &str, f64) + Send + Sync>;
+
 pub struct ActivityLog {
     path: Option<PathBuf>,
     prices_path: Option<PathBuf>,
@@ -178,6 +180,7 @@ pub struct ActivityLog {
     /// The last UTC day whose chats' model calls were added up.
     rolled_day: AtomicI64,
     writes_since_checkpoint: AtomicUsize,
+    on_spend: OnceLock<SpendListener>,
 }
 
 impl ActivityLog {
@@ -192,6 +195,27 @@ impl ActivityLog {
             feed: data_dir.map(Feed::new),
             rolled_day: AtomicI64::new(0),
             writes_since_checkpoint: AtomicUsize::new(0),
+            on_spend: OnceLock::new(),
+        }
+    }
+
+    pub fn set_spend_listener(&self, listener: SpendListener) {
+        let _ = self.on_spend.set(listener);
+    }
+
+    fn price_count(&self, prices: &Prices, model: &str, speed: &str, count: &TokenCount) -> f64 {
+        let Some(rate) = prices.lookup(model) else {
+            return 0.0;
+        };
+        let rates = rate.at(speed);
+        let usd = count.input as f64 * rates.input
+            + count.output as f64 * rates.output
+            + count.cache_read as f64 * rates.cache_read
+            + count.cache_write as f64 * rates.cache_write;
+        if usd.is_finite() && usd > 0.0 {
+            usd
+        } else {
+            0.0
         }
     }
 
@@ -717,6 +741,22 @@ impl ActivityLog {
             }
             Ok(())
         });
+        if let Some(listener) = self.on_spend.get() {
+            if tally.0.iter().any(|entry| !entry.count.is_empty()) {
+                let prices = self.prices();
+                let usd: f64 = tally
+                    .0
+                    .iter()
+                    .filter(|entry| !entry.count.is_empty())
+                    .map(|entry| {
+                        self.price_count(&prices, &entry.model, &entry.speed, &entry.count)
+                    })
+                    .sum();
+                if usd > 0.0 {
+                    listener(&place.chat, project, usd);
+                }
+            }
+        }
     }
 }
 
@@ -785,6 +825,13 @@ impl ActivityLog {
                     ],
                 )
             });
+            if let Some(listener) = log.on_spend.get() {
+                let prices = log.prices();
+                let usd = log.price_count(&prices, &model, "standard", &count);
+                if usd > 0.0 {
+                    listener(&chat, &project, usd);
+                }
+            }
         });
     }
 }

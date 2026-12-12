@@ -86,6 +86,8 @@ host_asks! {
     KeepPage "keepPage" pages::KeepPageParams;
     ListPages "listPages" pages::ListPagesParams;
     PullPage "pullPage" pages::PullPageParams;
+    FreezeSwarm "freezeSwarm" super::super::swarm_safety::HostFreezeParams;
+    UnfreezeSwarm "unfreezeSwarm" super::super::swarm_safety::HostUnfreezeParams;
 }
 
 /// Asks what became of the call `call`.
@@ -269,6 +271,13 @@ async fn dispatch(
         }
         KeepPage::METHOD => pages::keep_here(core, host, read::<KeepPage>(params)?, body).await,
         ListPages::METHOD => pages::list_here(core, read::<ListPages>(params)?).await,
+        FreezeSwarm::METHOD => {
+            super::super::swarm_safety::host_freeze_here(core, read::<FreezeSwarm>(params)?)
+        }
+        UnfreezeSwarm::METHOD => {
+            super::super::swarm_safety::host_unfreeze_here(core, read::<UnfreezeSwarm>(params)?)
+                .await
+        }
         _ => Err(format!("this host does not know {method}")),
     }
 }

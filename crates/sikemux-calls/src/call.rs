@@ -419,4 +419,10 @@ crate::calls! {
     "checkpointList" CheckpointList (Option<crate::checkpoints::CheckpointListParams>) -> Vec<sikemux_view::checkpoints::TurnCheckpoint>;
     "checkpointRestore" CheckpointRestore (crate::checkpoints::CheckpointRestoreParams) -> sikemux_view::checkpoints::CheckpointRestoreResult;
     "syncAllWorktrees" SyncAllWorktrees (crate::worktree::SyncAllWorktreesParams) -> sikemux_view::worktree::SyncAllWorktreesResult;
+    "swarmSafety" SwarmSafety (crate::params::NoParams) -> sikemux_view::swarm_safety::SwarmSafetyView;
+    "freezeAll" FreezeAll (Option<crate::swarm_safety::FreezeAllParams>) -> crate::swarm_safety::FreezeAllResult;
+    "unfreezeAll" UnfreezeAll (Option<crate::swarm_safety::UnfreezeAllParams>) -> sikemux_view::swarm_safety::SwarmSafetyView;
+    "setSwarmSafetyConfig" SetSwarmSafetyConfig (crate::swarm_safety::SwarmSafetyConfigParams) -> sikemux_view::swarm_safety::SwarmSafetyView;
+    "forceQueuedSpawn" ForceQueuedSpawn (crate::swarm_safety::QueuedSpawnParams) -> sikemux_view::swarm_safety::SwarmSafetyView;
+    "cancelQueuedSpawn" CancelQueuedSpawn (crate::swarm_safety::QueuedSpawnParams) -> sikemux_view::swarm_safety::SwarmSafetyView;
 }

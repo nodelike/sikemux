@@ -763,6 +763,21 @@ pub(super) async fn start_here(
     if core.names().get(&params.agent_id).is_some() {
         return Err("that agent already runs here".into());
     }
+    let _governor_permit = super::super::swarm_safety::admit_spawn(
+        core,
+        super::super::swarm_safety::SpawnTicketRequest {
+            lead_id: Some(params.lead.agent_id.clone()),
+            lead_name: Some(super::super::names::at_name(&params.lead.name)),
+            project: params.code.project.clone(),
+            title: params
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| params.name.clone()),
+            cli: Some(params.cli.clone()),
+        },
+    )
+    .await?;
     let host_name = name_of(core, host);
     let launcher = {
         let (core, cli) = (core.clone(), params.cli.trim().to_lowercase());

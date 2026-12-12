@@ -163,6 +163,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
+    super::swarm_safety::check_not_frozen(core)?;
     let mut placed_local: Option<(Option<String>, super::hosts::place::PendingGuard)> = None;
     let explicit_host = text_param(&request.params, "host", 200)?;
     let auto_omitted = explicit_host.is_none()
@@ -323,7 +324,24 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         None | Some(Value::Null) => {}
         Some(Value::String(mode)) if mode == "chat" => {}
         Some(Value::String(mode)) if mode == "terminal" && resume.is_none() => {
-            return spawn_terminal(core, request, prompt).await
+            let lead_name = request
+                .agent_id
+                .as_deref()
+                .map(|id| super::names::at_name(&core.names().name_or_id(id)));
+            let title = task_title(&request.params)?;
+            let cli = text_param(&request.params, "cli", 64)?.map(str::to_owned);
+            let _governor_permit = super::swarm_safety::admit_spawn(
+                core,
+                super::swarm_safety::SpawnTicketRequest {
+                    lead_id: request.agent_id.clone(),
+                    lead_name,
+                    project: super::caller::project_of(core, request),
+                    title,
+                    cli,
+                },
+            )
+            .await?;
+            return spawn_terminal(core, request, prompt).await;
         }
         Some(Value::String(mode)) if mode == "terminal" => {
             return Err("resume reopens the session as a chat; leave mode out".into())
@@ -370,6 +388,24 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         text_param(&request.params, "effort", 32)?.map(|effort| effort.trim().to_owned());
     let explicit_provider =
         text_param(&request.params, "provider", 64)?.map(|id| id.trim().to_owned());
+    let _governor_permit = {
+        let lead_name = request
+            .agent_id
+            .as_deref()
+            .map(|id| super::names::at_name(&core.names().name_or_id(id)));
+        let title = task_title(&request.params)?;
+        super::swarm_safety::admit_spawn(
+            core,
+            super::swarm_safety::SpawnTicketRequest {
+                lead_id: request.agent_id.clone(),
+                lead_name,
+                project: super::caller::project_of(core, request),
+                title,
+                cli: explicit_cli.clone(),
+            },
+        )
+        .await?
+    };
     if saved.is_none() {
         let book = core.workspaces().accounts().unwrap_or_default();
         if let (Some(role), None) = (&role_param, &explicit_cli) {

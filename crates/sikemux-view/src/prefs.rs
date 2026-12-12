@@ -117,6 +117,9 @@ pub struct Preferences {
     pub browser_profiles: Vec<crate::browser_profiles::BrowserProfile>,
     pub default_browser_profile: Option<String>,
     pub project_browser_profiles: BTreeMap<String, String>,
+    pub swarm_max_workers: u32,
+    pub swarm_spend_warn_usd: Option<f64>,
+    pub swarm_spend_limit_usd: Option<f64>,
 }
 
 macro_rules! preference_changes {
@@ -237,6 +240,9 @@ preference_changes! {
     BrowserProfiles browser_profiles: Vec<crate::browser_profiles::BrowserProfile> => Person,
     DefaultBrowserProfile default_browser_profile: Option<String> => Person,
     ProjectBrowserProfiles project_browser_profiles: BTreeMap<String, String> => Host,
+    SwarmMaxWorkers swarm_max_workers: u32 => Host,
+    SwarmSpendWarnUsd swarm_spend_warn_usd: Option<f64> => Person,
+    SwarmSpendLimitUsd swarm_spend_limit_usd: Option<f64> => Person,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +451,9 @@ impl Default for Preferences {
             browser_profiles: Vec::new(),
             default_browser_profile: None,
             project_browser_profiles: BTreeMap::new(),
+            swarm_max_workers: 0,
+            swarm_spend_warn_usd: Some(25.0),
+            swarm_spend_limit_usd: None,
         }
     }
 }

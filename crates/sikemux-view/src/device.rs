@@ -37,6 +37,8 @@ pub struct DeviceView {
     pub host_kind: HostKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<crate::attention::AttentionSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_safety: Option<crate::swarm_safety::SwarmSafetySummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

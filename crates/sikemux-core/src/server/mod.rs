@@ -171,6 +171,7 @@ pub mod ssh;
 mod stalls;
 pub mod stash;
 pub mod streams;
+pub mod swarm_safety;
 mod task_list;
 pub mod tasks;
 mod team_told;
@@ -604,11 +605,19 @@ impl ServerCore for Core {
                     space: space::SharedSpace::new(data_dir),
                     batons: batons::Batons::new(data_dir),
                     project_cards: project_cards::ProjectCards::new(data_dir),
+                    swarm_safety: swarm_safety::SwarmSafety::default(),
                 }) as sikemux_kernel::Parts,
             ]
         });
         from_app::carry(&core, data_dir);
         board::rekey(&core);
+        let weak_core = Arc::downgrade(&core);
+        core.activity_log()
+            .set_spend_listener(Arc::new(move |agent_id, project, usd| {
+                if let Some(core) = weak_core.upgrade() {
+                    swarm_safety::record_estimated_cost(&core, agent_id, project, usd);
+                }
+            }));
         sikemux_repo::server::credential::provide(&core);
         pictures::tidy(&core, false);
         core.theme_changed();

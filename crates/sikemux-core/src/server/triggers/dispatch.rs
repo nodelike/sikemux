@@ -162,6 +162,9 @@ pub(crate) fn settle(core: &Arc<Core>) {
         unhook(core, trigger);
         show(core, trigger);
     }
+    if super::super::swarm_safety::is_frozen(core) {
+        return;
+    }
     let Due {
         firing,
         looking,

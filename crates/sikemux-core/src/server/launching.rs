@@ -691,6 +691,37 @@ pub(crate) async fn start_asked(core: &Arc<Core>, params: StartParams) -> CoreRe
 /// Wakes an agent on its saved session: in its terminal for one that runs there, otherwise
 /// its chat, answering once it is ready.
 pub(crate) async fn wake(core: &Arc<Core>, agent_id: String) -> CoreResult<()> {
+    super::swarm_safety::check_not_frozen(core).map_err(CoreError::from)?;
+    let _governor_permit = if super::chief::is_chief(core, &agent_id) {
+        None
+    } else {
+        let agent = core.workspaces().agent(&agent_id);
+        let project = core
+            .names()
+            .get(&agent_id)
+            .map(|named| named.project)
+            .or_else(|| agent.as_ref().map(|a| a.project.clone()))
+            .unwrap_or_default();
+        let title = format!(
+            "Wake {}",
+            super::names::at_name(&core.names().name_or_id(&agent_id))
+        );
+        let cli = agent.as_ref().map(|a| a.provider.clone());
+        Some(
+            super::swarm_safety::admit_spawn(
+                core,
+                super::swarm_safety::SpawnTicketRequest {
+                    lead_id: None,
+                    lead_name: None,
+                    project,
+                    title,
+                    cli,
+                },
+            )
+            .await
+            .map_err(CoreError::from)?,
+        )
+    };
     if core
         .workspaces()
         .agent(&agent_id)

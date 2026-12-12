@@ -615,6 +615,7 @@ mod tests {
             chief_targets: Vec::new(),
             host_kind: Default::default(),
             attention: None,
+            swarm_safety: None,
         }
     }
 

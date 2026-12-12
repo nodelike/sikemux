@@ -42,6 +42,7 @@ pub enum Topic {
     Catalog,
     Batons,
     BugReports,
+    SwarmSafety,
     #[serde(other)]
     Unknown,
 }

@@ -24,6 +24,8 @@ use sikemux_view::prefs::{
 pub const OMARCHY_THEME: &str = "omarchy";
 /// The most heavy commands the person can let run at once.
 pub const MOST_BUILD_RUNS: u32 = 64;
+/// The most concurrent local swarm workers the person can configure.
+pub const MOST_SWARM_WORKERS: u32 = 64;
 
 const FILE: &str = "preferences.json";
 const OLD_THEMES: &str = "customThemes";
@@ -283,6 +285,14 @@ fn within_limits(mut preferences: Preferences) -> Preferences {
     preferences.pane_dot_size =
         ((preferences.pane_dot_size * 100.0).round() / 100.0).clamp(1.0, 6.0);
     preferences.build_runs = preferences.build_runs.min(MOST_BUILD_RUNS);
+    preferences.swarm_max_workers = preferences.swarm_max_workers.min(MOST_SWARM_WORKERS);
+    let clean_usd = |value: Option<f64>| {
+        value.and_then(|v| {
+            (v.is_finite() && v > 0.0).then(|| ((v * 100.0).round() / 100.0).min(100_000.0))
+        })
+    };
+    preferences.swarm_spend_warn_usd = clean_usd(preferences.swarm_spend_warn_usd);
+    preferences.swarm_spend_limit_usd = clean_usd(preferences.swarm_spend_limit_usd);
     preferences.pane_contrast = hundredths(preferences.pane_contrast, -1.0);
     preferences.pane_brightness = hundredths(preferences.pane_brightness, -1.0);
     preferences.pane_glow = hundredths(preferences.pane_glow, 0.0);

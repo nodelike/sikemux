@@ -421,6 +421,7 @@ fn watch_pressure(core: Weak<Core>) {
             core.changed(What::View);
             core.changed(What::Read(Topic::HostStats));
         }
+        super::swarm_safety::recheck(&core);
     });
 }
 
@@ -488,6 +489,7 @@ async fn run(core: Arc<Core>) {
                 }
                 super::worktree::build_output::sweep_set_aside(&core);
                 super::worktree::build_output::sweep_landed(&core);
+                super::swarm_safety::recheck(&core);
                 if now >= next_shown {
                     next_shown = now + LOAD_SHOWN_EVERY;
                     if core.shows_load() && core.load_moved(&load(&core)) {

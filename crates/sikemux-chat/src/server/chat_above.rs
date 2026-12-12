@@ -181,6 +181,8 @@ pub struct ChatAbove {
     pub note_ending: fn(&Arc<Core>, &str, Ending),
     /// The agent stopped running, whether it ended by itself or was closed.
     pub note_agent_gone: fn(&Core, &str),
+    /// A chat's CLI reported its cumulative USD session cost on a live update.
+    pub spend_reported: fn(&Arc<Core>, &str, f64),
     /// The chats as clients are sent them.
     pub chat_infos: fn(&Core) -> Vec<ChatInfo>,
     /// The terminals as clients are sent them.

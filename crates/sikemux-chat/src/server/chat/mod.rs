@@ -625,7 +625,11 @@ impl Chat {
             }
             _ => {}
         }
+        let cost = feed::reported_cost(&payload);
         let asks = self.feed.emit(kind, payload);
+        if let (Some(cost), Some(core)) = (cost, self.core.upgrade()) {
+            (core.chat_above().spend_reported)(&core, self.agent_id(), cost);
+        }
         self.send_gifs(asks);
         self.finish_held();
     }

@@ -162,6 +162,7 @@ impl ActivityCore for Core {
         self.checkpoints().turn_ended(agent_id);
         self.seen().turn_ended(agent_id);
         self.line().turn_ended(self, agent_id);
+        super::swarm_safety::recheck(self);
         if let Some(place) = super::activity_log::place(self, agent_id) {
             self.activity_log().turn_ended(agent_id, place);
         }
@@ -180,6 +181,7 @@ impl ActivityCore for Core {
 
     fn note_agent_gone(&self, agent_id: &str) {
         self.journal_agent(agent_id, Happened::Gone);
+        super::swarm_safety::forget_agent(self, agent_id);
         super::messages::recheck_calm_for_child(self, agent_id);
         super::pictures::tidy(self, true);
         self.changed(What::Agents);
@@ -193,6 +195,7 @@ impl ActivityCore for Core {
 
     fn note_agent_asleep(&self, agent_id: &str) {
         self.journal_here(agent_id, Happened::Gone);
+        super::swarm_safety::recheck(self);
         super::worktree::build_output::slept(self, agent_id);
         super::hosts::route::asleep(self, agent_id);
         self.changed(What::Agents);

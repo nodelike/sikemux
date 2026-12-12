@@ -137,6 +137,12 @@ async fn handed(
         format!("was stopped by @{by} and starts again only for it, a lead above it or the person")
     });
     match target.reach {
+        Reach::Chat | Reach::Terminal | Reach::Asleep
+            if crate::server::swarm_safety::is_frozen(core)
+                && Sender::of(&letter.from_id) != Some(Sender::Person) =>
+        {
+            held = Some("is frozen while the swarm is paused")
+        }
         Reach::Chat | Reach::Terminal | Reach::Asleep if halted.is_some() => {
             held = halted.as_deref()
         }
@@ -657,6 +663,9 @@ pub(crate) fn settle(core: &Arc<Core>) {
         if core.agent_session(&agent_id).is_none() {
             unpasted(core, &agent_id);
         }
+    }
+    if crate::server::swarm_safety::is_frozen(core) {
+        return;
     }
     let due: Vec<String> = {
         let mut state = mailbox.state.locked();

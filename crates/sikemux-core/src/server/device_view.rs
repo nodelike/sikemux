@@ -458,6 +458,7 @@ impl DeviceViewCore for Core {
             chief_targets,
             host_kind: super::host::kind(),
             attention,
+            swarm_safety: Some(super::swarm_safety::summary(self)),
         };
         (view, moving)
     }
