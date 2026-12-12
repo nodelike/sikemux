@@ -307,6 +307,97 @@ pub enum BillingUnit {
     Unknown,
 }
 
+/// Product area a bug report applies to, mapped to server-allowlisted GitHub labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BugReportArea {
+    #[serde(rename = "chat")]
+    Chat,
+    #[serde(rename = "terminal")]
+    Terminal,
+    #[serde(rename = "browser")]
+    Browser,
+    #[serde(rename = "mobile")]
+    Mobile,
+    #[serde(rename = "updates")]
+    Updates,
+    #[serde(rename = "sync")]
+    Sync,
+    #[serde(rename = "plugins")]
+    Plugins,
+    #[serde(rename = "other")]
+    Other,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Short-lived proof-of-work challenge for signed-out desktop bug reports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BugReportChallenge {
+    /// HMAC-signed opaque challenge token.
+    pub challenge: String,
+    /// Required number of leading zero bits in SHA-256(challenge:installId:nonce).
+    pub difficulty: i64,
+    /// When the challenge stops being accepted.
+    pub expires_at: String,
+}
+
+/// Solved proof-of-work challenge proving CPU work for a signed-out desktop bug report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BugReportPow {
+    pub challenge: String,
+    pub nonce: String,
+}
+
+/// User-reviewed public bug report submitted to file a GitHub issue via sikemux-bot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BugReportRequest {
+    pub title: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<BugReportArea>,
+    /// Optional pre-scrubbed diagnostics text or JSON block attached in a collapsible details section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<String>,
+    /// Optional GitHub handle to credit as reporter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_github_handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sentry_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pow: Option<BugReportPow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turnstile_token: Option<String>,
+}
+
+/// GitHub issue created or reused via dedupe for a submitted bug report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BugReportResponse {
+    pub issue_number: i64,
+    pub issue_url: String,
+    /// True when an existing issue from the last 15 minutes matched dedupeKey.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deduplicated: Option<bool>,
+}
+
 /// A one-time value a device signs to prove it holds its key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2580,6 +2671,11 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "BillingProductId" => through::<BillingProductId>(json),
         "BillingProductKind" => through::<BillingProductKind>(json),
         "BillingUnit" => through::<BillingUnit>(json),
+        "BugReportArea" => through::<BugReportArea>(json),
+        "BugReportChallenge" => through::<BugReportChallenge>(json),
+        "BugReportPow" => through::<BugReportPow>(json),
+        "BugReportRequest" => through::<BugReportRequest>(json),
+        "BugReportResponse" => through::<BugReportResponse>(json),
         "Challenge" => through::<Challenge>(json),
         "ChangePreview" => through::<ChangePreview>(json),
         "ChangeWhen" => through::<ChangeWhen>(json),

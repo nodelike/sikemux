@@ -1,0 +1,19 @@
+{
+  "title": "Terminal scrollback flickers during streaming output",
+  "body": "Steps to reproduce:\n1. Open a split terminal pane.\n2. Run a command with rapid output.",
+  "area": "terminal",
+  "diagnostics": "app_version: 0.6.7-nightly.105\nos: macos\nrecent_errors: none",
+  "creditGithubHandle": "octocat",
+  "channel": "nightly",
+  "os": "macos",
+  "arch": "aarch64",
+  "appVersion": "0.6.7-nightly.105",
+  "harness": "claude",
+  "sentryEventId": "0123456789abcdef0123456789abcdef",
+  "dedupeKey": "report-2026-12-12-abc12345",
+  "installId": "install-0123456789abcdef",
+  "pow": {
+    "challenge": "1765540000000.0123456789abcdef0123456789abcdef.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "nonce": "42109"
+  }
+}

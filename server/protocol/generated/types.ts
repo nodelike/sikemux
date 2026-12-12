@@ -223,6 +223,72 @@ export const billingProductKindValues: readonly BillingProductKind[] = [
 export type BillingUnit = "seat" | "box";
 export const billingUnitValues: readonly BillingUnit[] = ["seat", "box"];
 
+/** Product area a bug report applies to, mapped to server-allowlisted GitHub labels. */
+export type BugReportArea =
+  | "chat"
+  | "terminal"
+  | "browser"
+  | "mobile"
+  | "updates"
+  | "sync"
+  | "plugins"
+  | "other";
+export const bugReportAreaValues: readonly BugReportArea[] = [
+  "chat",
+  "terminal",
+  "browser",
+  "mobile",
+  "updates",
+  "sync",
+  "plugins",
+  "other",
+];
+
+/** Short-lived proof-of-work challenge for signed-out desktop bug reports. */
+export interface BugReportChallenge {
+  /** HMAC-signed opaque challenge token. */
+  challenge: string;
+  /** Required number of leading zero bits in SHA-256(challenge:installId:nonce). */
+  difficulty: number;
+  /** When the challenge stops being accepted. */
+  expiresAt: string;
+}
+
+/** Solved proof-of-work challenge proving CPU work for a signed-out desktop bug report. */
+export interface BugReportPow {
+  challenge: string;
+  nonce: string;
+}
+
+/** User-reviewed public bug report submitted to file a GitHub issue via sikemux-bot. */
+export interface BugReportRequest {
+  title: string;
+  body: string;
+  area?: BugReportArea;
+  /** Optional pre-scrubbed diagnostics text or JSON block attached in a collapsible details section. */
+  diagnostics?: string;
+  /** Optional GitHub handle to credit as reporter. */
+  creditGithubHandle?: string;
+  channel?: Channel;
+  os?: string;
+  arch?: string;
+  appVersion?: string;
+  harness?: string;
+  sentryEventId?: string;
+  dedupeKey?: string;
+  installId?: string;
+  pow?: BugReportPow;
+  turnstileToken?: string;
+}
+
+/** GitHub issue created or reused via dedupe for a submitted bug report. */
+export interface BugReportResponse {
+  issueNumber: number;
+  issueUrl: string;
+  /** True when an existing issue from the last 15 minutes matched dedupeKey. */
+  deduplicated?: boolean;
+}
+
 /** A one-time value a device signs to prove it holds its key. */
 export interface Challenge {
   nonce: string;
@@ -2808,6 +2874,11 @@ export interface Definitions {
   BillingProductId: BillingProductId;
   BillingProductKind: BillingProductKind;
   BillingUnit: BillingUnit;
+  BugReportArea: BugReportArea;
+  BugReportChallenge: BugReportChallenge;
+  BugReportPow: BugReportPow;
+  BugReportRequest: BugReportRequest;
+  BugReportResponse: BugReportResponse;
   Challenge: Challenge;
   ChangePreview: ChangePreview;
   ChangeWhen: ChangeWhen;

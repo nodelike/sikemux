@@ -10,6 +10,9 @@ import type {
   BillingCatalog,
   BillingLink,
   BillingOverview,
+  BugReportChallenge,
+  BugReportRequest,
+  BugReportResponse,
   Challenge,
   ChangePreview,
   Checkout,
@@ -836,6 +839,12 @@ export function apiClient(send: Send) {
         `/v1/oauth/broker/${encodeURIComponent(provider)}/revoke`,
         body,
       ),
+    /** Issue a short-lived proof-of-work challenge for signed-out desktop bug reports. */
+    createBugReportChallenge: () =>
+      send<BugReportChallenge>("POST", `/v1/bug-reports/challenge`),
+    /** File a sanitized public bug report on GitHub through sikemux-bot. */
+    createBugReport: (body: BugReportRequest) =>
+      send<BugReportResponse>("POST", `/v1/bug-reports`, body),
   };
 }
 

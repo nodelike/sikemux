@@ -1,9 +1,11 @@
+import { createHash, randomBytes } from "node:crypto";
 import facts from "@sikemux/protocol/release.json" with { type: "json" };
 import { isAbsolute } from "node:path";
 import type { Network } from "@sikemux/protocol";
 import type { Level } from "pino";
 
 import { readAppleSignIn } from "./account/apple.ts";
+import { readBugBotSettings, type BugBotSettings } from "./bugs/githubApp.ts";
 import {
   readWorkGoogle,
   type WorkGoogleSettings,
@@ -83,6 +85,12 @@ export interface Config extends MigrationConfig {
   resend: ResendSettings | null;
   /** Pre-registered OAuth app credentials for non-DCR Remote MCP providers. */
   oauthBroker: OauthBrokerSettings;
+  /** GitHub App credentials for filing in-app bug reports via sikemux-bot; null when unset. */
+  bugBot: BugBotSettings | null;
+  /** HMAC secret signing short-lived proof-of-work bug report challenges. */
+  bugPowSecret: Buffer;
+  /** Cloudflare Turnstile secret key for web /bug reports; null when TURNSTILE_SECRET_KEY is unset. */
+  turnstileSecretKey: string | null;
   billing: BillingSettings;
   /** Counts a host online only while it is connected, for a film that puts one to sleep. */
   presenceLiveOnly: boolean;
@@ -278,6 +286,14 @@ export function loadConfig(
   );
   const resend = readResend(env, problems);
   const oauthBroker = readOauthBroker(env, problems);
+  const bugBot = readBugBotSettings(env, problems);
+  const rawPowSecret = optional("SIKEMUX_BUG_POW_SECRET");
+  if (rawPowSecret !== undefined && rawPowSecret.length < 16)
+    problems.push("SIKEMUX_BUG_POW_SECRET is shorter than 16 characters");
+  const bugPowSecret = rawPowSecret
+    ? createHash("sha256").update(rawPowSecret).digest()
+    : randomBytes(32);
+  const turnstileSecretKey = optional("TURNSTILE_SECRET_KEY") ?? null;
 
   const provider = oneOf(
     "BILLING_PROVIDER",
@@ -327,6 +343,9 @@ export function loadConfig(
     workGoogle,
     resend,
     oauthBroker,
+    bugBot,
+    bugPowSecret,
+    turnstileSecretKey,
     billing,
     presenceLiveOnly,
     logLevel,

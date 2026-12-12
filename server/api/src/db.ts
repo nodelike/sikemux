@@ -731,6 +731,14 @@ export interface Tables {
     detail: ColumnType<unknown, string | undefined, never>;
     at: CreatedAt;
   };
+  bug_reports: {
+    id: Generated<string>;
+    github_issue_number: number;
+    github_issue_url: string;
+    reporter_hash: string;
+    dedupe_key: string;
+    created_at: CreatedAt;
+  };
 }
 
 export interface Database {

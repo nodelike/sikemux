@@ -564,6 +564,46 @@ export function requireRecentSignIn(): MiddlewareHandler<AuthEnv> {
   };
 }
 
+/**
+ * Authenticates an optional `Authorization` header (Clerk session or Mac OAuth Bearer token, or a
+ * signed `SikemuxHost` / `SikemuxDevice` request). Returns null when no `Authorization` header is
+ * sent, and throws 401 when one is present but invalid.
+ */
+export async function optionalIdentity(
+  c: Context<Env>,
+  verifier: Verifier,
+  db: Kysely<Tables>,
+): Promise<Identity | null> {
+  const header = c.req.header("authorization")?.trim() ?? "";
+  if (!header) return null;
+
+  const signed = SIGNED_SCHEME.exec(header);
+  const bearer = /^Bearer\s+(\S+)$/i.exec(header);
+  let identity: Identity;
+  const scheme = signed?.[1] as keyof typeof SIGNERS | undefined;
+  if (signed && scheme) {
+    ({ identity } = await signedIdentity(
+      c,
+      db,
+      signed.slice(1) as [keyof typeof SIGNERS, string, string, string],
+      false,
+    ));
+  } else if (bearer?.[1]) {
+    identity = await verifier.verify(bearer[1]);
+    await checkStanding(db, identity, { allowDeleted: false });
+  } else {
+    throw unauthorized(
+      "Authorization must be Bearer <token>, SikemuxHost, or SikemuxDevice.",
+    );
+  }
+  c.set(
+    "log",
+    c.get("log").child({ userId: identity.userId, via: identity.via }),
+  );
+  reportAs(identity.userId);
+  return identity;
+}
+
 /** Whether the sign-in is the phone's or the web app's. */
 export function isSession(identity: Identity): boolean {
   return identity.via === "session";

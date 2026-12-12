@@ -3647,6 +3647,57 @@
           "body": "ApiError"
         }
       }
+    },
+    {
+      "method": "post",
+      "path": "/v1/bug-reports/challenge",
+      "operationId": "createBugReportChallenge",
+      "summary": "Issue a short-lived proof-of-work challenge for signed-out desktop bug reports",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "The proof-of-work challenge, valid for five minutes.",
+          "body": "BugReportChallenge"
+        },
+        "429": {
+          "description": "Too many challenge requests from this address.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/bug-reports",
+      "operationId": "createBugReport",
+      "summary": "File a sanitized public bug report on GitHub through sikemux-bot",
+      "auth": "none",
+      "request": "BugReportRequest",
+      "responses": {
+        "200": {
+          "description": "An existing issue filed within the last 15 minutes matched dedupeKey.",
+          "body": "BugReportResponse"
+        },
+        "201": {
+          "description": "The GitHub issue was created.",
+          "body": "BugReportResponse"
+        },
+        "400": {
+          "description": "The request body, proof-of-work solution, or Turnstile token is invalid.",
+          "body": "ApiError"
+        },
+        "401": {
+          "description": "Missing or invalid authentication.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Rate limit exceeded for bug report submissions.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The GitHub bug bot or Turnstile verifier is not configured or unreachable.",
+          "body": "ApiError"
+        }
+      }
     }
   ]
 }

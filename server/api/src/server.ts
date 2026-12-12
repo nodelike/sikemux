@@ -15,6 +15,11 @@ import { sweepDeletedBilling } from "./billing/deleted.ts";
 import { PaddleProvider } from "./billing/paddle.ts";
 import { PaddleApi } from "./billing/paddle-api.ts";
 import { endSandboxPlans } from "./billing/sandbox.ts";
+import { GitHubBugBot } from "./bugs/githubApp.ts";
+import {
+  cloudflareTurnstileVerifier,
+  createPowManager,
+} from "./bugs/routes.ts";
 import { createApp } from "./app.ts";
 import { attachStandingCache, clerkVerifier, StandingCache } from "./auth.ts";
 import type { Config } from "./config.ts";
@@ -153,6 +158,27 @@ export async function startServer(config: Config, log: Logger) {
       "stateless Remote MCP OAuth broker configured",
     );
   const oauthBroker = createOauthBroker(config.oauthBroker, config.apiOrigin);
+  const bugBot = config.bugBot ? new GitHubBugBot(config.bugBot) : null;
+  if (bugBot && config.bugBot)
+    log.info(
+      {
+        appId: config.bugBot.appId,
+        repo: `${config.bugBot.owner}/${config.bugBot.repo}`,
+      },
+      "filing in-app bug reports through GitHub App",
+    );
+  else
+    log.warn(
+      "SIKEMUX_BUG_BOT_* is not set: POST /v1/bug-reports answers unavailable",
+    );
+  const bugPow = createPowManager({ secret: config.bugPowSecret });
+  const turnstile = config.turnstileSecretKey
+    ? cloudflareTurnstileVerifier(config.turnstileSecretKey)
+    : null;
+  if (!turnstile)
+    log.warn(
+      "TURNSTILE_SECRET_KEY is not set: web Turnstile bug reports answer unavailable",
+    );
   const standing = new StandingCache();
   attachStandingCache(database.db, standing);
   const pageViews = new PageViewBatcher(database.db, log);
@@ -190,6 +216,9 @@ export async function startServer(config: Config, log: Logger) {
     addressProofKey: config.addressProofKey,
     workGoogle: config.workGoogle ? workGoogle(config.workGoogle) : null,
     oauthBroker,
+    bugBot,
+    bugPow,
+    turnstile,
     limiter,
     relayAccess,
     clerk,

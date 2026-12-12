@@ -1015,6 +1015,19 @@ Table org_repo_requests {
   Note: '((status = \'pending\') AND (decided_by IS NULL) AND (decided_at IS NULL)) OR ((status <> \'pending\') AND (decided_at IS NOT NULL))'
 }
 
+Table bug_reports {
+  id uuid [pk, default: `gen_random_uuid()`]
+  github_issue_number integer [not null]
+  github_issue_url text [not null]
+  reporter_hash text [not null]
+  dedupe_key text [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (reporter_hash, dedupe_key, created_at) [name: 'bug_reports_dedupe_idx', note: 'created_at desc']
+  }
+}
+
 Ref: devices.user_id > users.id [delete: cascade]
 Ref: update_channels.update_id > updates.id [delete: cascade]
 Ref: events.user_id > users.id [delete: cascade]

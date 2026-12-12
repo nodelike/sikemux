@@ -23,6 +23,12 @@ import type { Database } from "./db.ts";
 import { allowanceRoutes } from "./billing/host.ts";
 import { billingProviderRoutes, billingRoutes } from "./billing/routes.ts";
 import type { BillingProvider } from "./billing/provider.ts";
+import type { BugBot } from "./bugs/githubApp.ts";
+import {
+  bugReportRoutes,
+  type PowManager,
+  type TurnstileVerifier,
+} from "./bugs/routes.ts";
 import { deviceRoutes } from "./devices/routes.ts";
 import { healthRoutes } from "./health/routes.ts";
 import type { HookHosts } from "./hooks/hosts.ts";
@@ -109,6 +115,12 @@ export interface Services {
   inviteMail: InviteMailer | null;
   /** Stateless OAuth broker for non-DCR Remote MCP providers. */
   oauthBroker: OauthBroker;
+  /** GitHub App client for filing bug reports; null when SIKEMUX_BUG_BOT_* is unset. */
+  bugBot: BugBot | null;
+  /** Issues and verifies signed-out desktop bug report PoW challenges. */
+  bugPow: PowManager;
+  /** Verifies Cloudflare Turnstile tokens for web /bug reports; null when unset. */
+  turnstile: TurnstileVerifier | null;
   billing: {
     /** Null when BILLING_PROVIDER is not set, and buying or changing anything answers unavailable. */
     provider: BillingProvider | null;
@@ -200,6 +212,7 @@ export function createApp(services: Services) {
   );
   app.route("/v1/hooks", hookRoutes(services));
   app.route("/v1/billing", billingRoutes(services));
+  app.route("/v1/bug-reports", bugReportRoutes(services));
   app.route("/v1/oauth/broker", oauthBrokerRoutes(services));
   app.route("/updates", updateRoutes(limiter));
 

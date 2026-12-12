@@ -6,13 +6,14 @@ import type { AuthEnv } from "./auth.ts";
 import { ApiFailure, type Env } from "./http.ts";
 
 /**
- * Counts requests per key in one-minute windows, in this process's memory. One API process
- * serves every request, so this is exact; with more processes it becomes a limit per process.
+ * Counts requests per key in fixed windows (one minute by default), in this process's memory.
+ * One API process serves every request, so this is exact; with more processes it becomes a
+ * limit per process.
  */
 export class RateLimiter {
   private readonly windows = new Map<
     string,
-    { started: number; count: number }
+    { until: number; count: number }
   >();
   private readonly now: () => number;
 
@@ -20,31 +21,38 @@ export class RateLimiter {
     this.now = now;
   }
 
-  allow(key: string, perMinute: number): boolean {
+  allow(key: string, max: number, windowMs = 60_000): boolean {
     const now = this.now();
     const window = this.windows.get(key);
-    if (!window || now - window.started >= 60_000) {
+    if (!window || now >= window.until) {
       if (this.windows.size > 50_000) this.sweep(now);
-      this.windows.set(key, { started: now, count: 1 });
-      return true;
+      this.windows.set(key, { until: now + windowMs, count: 1 });
+      return 1 <= max;
     }
     window.count += 1;
-    return window.count <= perMinute;
+    return window.count <= max;
   }
 
   /** Whether `key` is already past its limit, without counting this as another try. */
-  exceeded(key: string, perMinute: number): boolean {
+  exceeded(key: string, max: number): boolean {
     const window = this.windows.get(key);
     return (
-      window !== undefined &&
-      this.now() - window.started < 60_000 &&
-      window.count >= perMinute
+      window !== undefined && this.now() < window.until && window.count >= max
     );
+  }
+
+  /** Remaining seconds until `key`'s active window resets, or `fallbackSeconds` if none. */
+  retryAfterSeconds(key: string, fallbackSeconds = 60): number {
+    const window = this.windows.get(key);
+    if (!window) return fallbackSeconds;
+    const remainingMs = window.until - this.now();
+    if (remainingMs <= 0) return fallbackSeconds;
+    return Math.max(1, Math.ceil(remainingMs / 1000));
   }
 
   private sweep(now: number) {
     for (const [key, window] of this.windows) {
-      if (now - window.started >= 60_000) this.windows.delete(key);
+      if (now >= window.until) this.windows.delete(key);
     }
   }
 }
