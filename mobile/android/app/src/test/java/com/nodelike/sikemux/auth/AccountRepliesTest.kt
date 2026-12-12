@@ -41,9 +41,11 @@ class AccountRepliesTest {
 
     @Test
     fun apiErrorsKeepTheServersCodeAndReverifyWindow() {
-        val body = """{"error":{"code":"reverify","message":"Confirm it's you.","reverifyWithinMinutes":10}}"""
+        val body =
+            """{"error":{"code":"reverify_required","message":"Confirm it's you.",""" +
+                """"requestId":"req_1","reverifyWithinMinutes":10}}"""
         val problem = AccountApi.apiProblem(403, body)
-        assertEquals("reverify", problem.code)
+        assertEquals("reverify_required", problem.code)
         assertEquals(10, problem.reverifyWithinMinutes)
     }
 

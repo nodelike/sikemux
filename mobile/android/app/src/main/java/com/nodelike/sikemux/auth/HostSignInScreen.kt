@@ -145,7 +145,7 @@ private fun CheckHost(
         Prompt(
             PhoneIcons.Laptop,
             "Add ${host.name} to your account?",
-            "${host.platform.label()} · ${host.channel}. Only add a host you are setting up right now.",
+            "${host.platform.label()} · ${host.channel.wire}. Only add a host you are setting up right now.",
         )
         Column(Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s4).padding(top = SikemuxSpace.s6)) {
             ListRow(title = agoOf(host.requestedAt), mark = { RowIcon(PhoneIcons.Clock) })

@@ -418,6 +418,7 @@ android {
     sourceSets {
         getByName("main") {
             java.srcDirs(
+                "src/generated/java",
                 layout.buildDirectory.dir("generated/uniffi"),
                 layout.buildDirectory.dir("generated/wire"),
                 layout.buildDirectory.dir("generated/icons"),

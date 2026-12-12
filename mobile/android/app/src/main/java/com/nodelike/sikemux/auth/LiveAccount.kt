@@ -41,7 +41,7 @@ class LiveAccount(
     private var job: Job? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var attempt = 0
-    private var heartbeatMs = LiveServerMessage.DEFAULT_HEARTBEAT_MS
+    private var heartbeatMs = DEFAULT_LIVE_HEARTBEAT_MS
     private var byeAfterMs: Long? = null
     private var lastClose = 0
 
@@ -107,7 +107,7 @@ class LiveAccount(
             val signal = withTimeoutOrNull(heartbeatMs * 2) { signals.receive() } ?: return Outcome.Reconnect
             when (signal) {
                 is Signal.Closed -> return closed(signal.code)
-                is Signal.Message -> if (handle(socket, LiveServerMessage.parse(signal.text))) return Outcome.Stop
+                is Signal.Message -> if (handle(socket, parseLiveServerMessage(signal.text))) return Outcome.Stop
             }
         }
     }
@@ -130,24 +130,24 @@ class LiveAccount(
     ): Boolean {
         when (message) {
             is LiveServerMessage.Challenge ->
-                socket.send(liveHello(signer.key, signer.signLive(message.nonce), token(), config.appVersion))
+                socket.send(liveHello(signer.key, signer.signLive(message.value.nonce), token(), config.appVersion))
             is LiveServerMessage.Ready -> {
                 attempt = 0
-                heartbeatMs = message.heartbeatMs
+                heartbeatMs = message.value.heartbeatMs
                 listener.ready()
             }
-            is LiveServerMessage.Events -> return read(socket, message.events)
-            LiveServerMessage.Reset -> {
+            is LiveServerMessage.Events -> return read(socket, message.value.events)
+            is LiveServerMessage.Reset -> {
                 listener.hostsChanged()
                 listener.stashChanged()
             }
-            LiveServerMessage.Ping -> socket.send(LIVE_PONG)
-            is LiveServerMessage.Bye -> byeAfterMs = message.reconnectAfterMs
+            is LiveServerMessage.Ping -> socket.send(LIVE_PONG)
+            is LiveServerMessage.Bye -> byeAfterMs = message.value.reconnectAfterMs
             is LiveServerMessage.Revoked -> {
-                end(message.reason)
+                end(message.value.reason)
                 return true
             }
-            LiveServerMessage.Other -> Unit
+            is LiveServerMessage.Pushed, is LiveServerMessage.Presence, LiveServerMessage.Unknown -> Unit
         }
         return false
     }

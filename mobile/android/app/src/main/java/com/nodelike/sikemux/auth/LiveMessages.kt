@@ -2,80 +2,28 @@ package com.nodelike.sikemux.auth
 
 import com.nodelike.sikemux.core.RevokeReason
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
-import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
 import java.time.Instant
 import java.time.format.DateTimeParseException
 import kotlin.math.min
 import kotlin.math.pow
 
-sealed interface LiveServerMessage {
-    data class Challenge(
-        val nonce: String,
-    ) : LiveServerMessage
+const val DEFAULT_LIVE_HEARTBEAT_MS = 25_000L
 
-    data class Ready(
-        val heartbeatMs: Long,
-    ) : LiveServerMessage
+val AccountEventType.isStash: Boolean
+    get() =
+        this == AccountEventType.StashAdded ||
+            this == AccountEventType.StashChanged ||
+            this == AccountEventType.StashRemoved ||
+            this == AccountEventType.StashSeen
 
-    data class Events(
-        val events: List<AccountEvent>,
-    ) : LiveServerMessage
-
-    data object Reset : LiveServerMessage
-
-    data object Ping : LiveServerMessage
-
-    data class Bye(
-        val reconnectAfterMs: Long,
-    ) : LiveServerMessage
-
-    data class Revoked(
-        val reason: RevokeReason,
-    ) : LiveServerMessage
-
-    data object Other : LiveServerMessage
-
-    companion object {
-        fun parse(text: String): LiveServerMessage =
-            try {
-                read(accountJson.parseToJsonElement(text).jsonObject)
-            } catch (ignored: SerializationException) {
-                Other
-            } catch (ignored: IllegalArgumentException) {
-                Other
-            }
-
-        private fun read(message: JsonObject): LiveServerMessage {
-            fun text(name: String) = message[name]?.jsonPrimitive?.contentOrNull
-
-            fun number(name: String) = message[name]?.jsonPrimitive?.longOrNull
-            return when (text("type")) {
-                "challenge" -> text("nonce")?.let(::Challenge)
-                "ready" -> Ready(number("heartbeatMs") ?: DEFAULT_HEARTBEAT_MS)
-                "events" ->
-                    message["events"]?.let {
-                        Events(accountJson.decodeFromJsonElement(ListSerializer(AccountEvent.serializer()), it))
-                    }
-                "reset" -> Reset
-                "ping" -> Ping
-                "bye" -> Bye(number("reconnectAfterMs") ?: 0L)
-                "revoked" ->
-                    message["reason"]?.let { Revoked(accountJson.decodeFromJsonElement(RevokeReason.serializer(), it)) }
-                else -> null
-            } ?: Other
-        }
-
-        const val DEFAULT_HEARTBEAT_MS = 25_000L
+fun parseLiveServerMessage(text: String): LiveServerMessage =
+    try {
+        accountJson.decodeFromString(LiveServerMessage.serializer(), text)
+    } catch (_: SerializationException) {
+        LiveServerMessage.Unknown
+    } catch (_: IllegalArgumentException) {
+        LiveServerMessage.Unknown
     }
-}
 
 data class LiveNews(
     val gone: RevokeReason? = null,
@@ -118,7 +66,7 @@ private fun isRecent(
 ): Boolean =
     try {
         nowMillis - Instant.parse(at).toEpochMilli() <= RECENT_MILLIS
-    } catch (ignored: DateTimeParseException) {
+    } catch (_: DateTimeParseException) {
         false
     }
 
@@ -139,22 +87,17 @@ fun liveHello(
     token: String?,
     version: String,
 ): String =
-    buildJsonObject {
-        put("type", "hello")
-        put("role", "client")
-        put("key", key)
-        put("signature", signature)
-        token?.let { put("token", it) }
-        putJsonObject("app") {
-            put("platform", "android")
-            put("version", version)
-        }
-    }.toString()
+    accountJson.encodeToString(
+        LiveHello.serializer(),
+        LiveHello(
+            role = LiveRole.Client,
+            key = key,
+            signature = signature,
+            token = token,
+            app = LiveApp(platform = DevicePlatform.Android, version = version),
+        ),
+    )
 
-fun liveAck(id: Long): String =
-    buildJsonObject {
-        put("type", "ack")
-        put("id", id)
-    }.toString()
+fun liveAck(id: Long): String = accountJson.encodeToString(LiveAck.serializer(), LiveAck(id = id))
 
-const val LIVE_PONG = """{"type":"pong"}"""
+val LIVE_PONG: String = accountJson.encodeToString(LivePong.serializer(), LivePong())

@@ -30,7 +30,11 @@ class StashApi(
         api.send("POST", "/v1/stash", StashItem.serializer(), AccountApi.encode(StashAdd.serializer(), add))
 
     override suspend fun take(id: String) {
-        api.send("PATCH", "/v1/stash/${encoded(id)}", AccountApi.encode(StashTaken.serializer(), StashTaken(true)))
+        api.send(
+            "PATCH",
+            "/v1/stash/${encoded(id)}",
+            AccountApi.encode(StashUpdate.serializer(), StashUpdate(taken = true)),
+        )
     }
 
     override suspend fun remove(id: String) {

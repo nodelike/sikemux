@@ -54,34 +54,41 @@ class SharedChatLinkTest {
 
     @Test
     fun `decodes share server messages and encodes client frames`() {
-        assertEquals(ShareServerMessage.Challenge, ShareServerMessage.decode("""{"type":"challenge"}"""))
-        assertEquals(ShareServerMessage.Ping, ShareServerMessage.decode("""{"type":"ping"}"""))
+        val challenge =
+            assertInstanceOf(
+                ShareServerMessage.Challenge::class.java,
+                decodeShareServerMessage(
+                    """{"type":"challenge","nonce":"abc","expiresAt":"2026-12-01T00:00:00Z"}""",
+                ),
+            )
+        assertEquals("abc", challenge.value.nonce)
+        assertInstanceOf(ShareServerMessage.Ping::class.java, decodeShareServerMessage("""{"type":"ping"}"""))
 
         val ready =
             assertInstanceOf(
                 ShareServerMessage.Ready::class.java,
-                ShareServerMessage.decode("""{"type":"ready","heartbeatMs":15000,"hostOnline":true}"""),
+                decodeShareServerMessage("""{"type":"ready","heartbeatMs":15000,"hostOnline":true}"""),
             )
-        assertEquals(15_000, ready.heartbeatMs)
-        assertTrue(ready.hostOnline)
+        assertEquals(15_000L, ready.value.heartbeatMs)
+        assertEquals(true, ready.value.hostOnline)
 
         val frames =
             assertInstanceOf(
                 ShareServerMessage.Frames::class.java,
-                ShareServerMessage.decode("""{"type":"frames","frames":[{"seq":1,"snapshot":true,"sealed":"abc"}]}"""),
+                decodeShareServerMessage("""{"type":"frames","frames":[{"seq":1,"snapshot":true,"sealed":"abc"}]}"""),
             )
-        assertEquals(1, frames.frames.size)
-        assertEquals(1, frames.frames[0].seq)
-        assertTrue(frames.frames[0].snapshot)
+        assertEquals(1, frames.value.frames.size)
+        assertEquals(1L, frames.value.frames[0].seq)
+        assertTrue(frames.value.frames[0].snapshot)
 
         val ended =
             assertInstanceOf(
                 ShareServerMessage.Ended::class.java,
-                ShareServerMessage.decode("""{"type":"ended","reason":"expired"}"""),
+                decodeShareServerMessage("""{"type":"ended","share":"$validId","reason":"expired"}"""),
             )
-        assertEquals(ShareEndReason.Expired, ended.reason)
+        assertEquals(ShareEndReason.Expired, ended.value.reason)
 
-        val hello = ShareClientEncoder.hello(token = "tok", shareId = validId, proof = "prf", since = 4)
+        val hello = ShareClientEncoder.hello(token = "tok", shareId = validId, proof = "prf", since = 4L)
         assertTrue(hello.contains(""""type":"hello""""))
         assertTrue(hello.contains(""""role":"viewer""""))
         assertTrue(hello.contains(""""since":4"""))

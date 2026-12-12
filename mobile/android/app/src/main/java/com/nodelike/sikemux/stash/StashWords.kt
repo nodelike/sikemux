@@ -11,14 +11,17 @@ private val WORD_BREAKS = Regex("[\\s&]+")
 private const val CHIP_TITLE_MOST = 80
 private const val KILO = 1024.0
 
+val StashKind.carriesFile: Boolean
+    get() = this == StashKind.Image || this == StashKind.Video || this == StashKind.File
+
 fun siteOf(url: String): String = url.replace(SCHEME, "").split('/', '?', '#').firstOrNull() ?: url
 
 /** What an item is called in a list: a page's title, a text's or prompt's first line, or a file's name. */
 val StashItem.title: String
     get() =
         when (kind) {
-            StashKind.LINK -> preview?.title?.takeIf { it.isNotEmpty() } ?: url.orEmpty().replace(WEB_SCHEME, "")
-            StashKind.TEXT, StashKind.PROMPT -> text.orEmpty().trim().lineSequence().firstOrNull().orEmpty()
+            StashKind.Link -> preview?.title?.takeIf { it.isNotEmpty() } ?: url.orEmpty().replace(WEB_SCHEME, "")
+            StashKind.Text, StashKind.Prompt -> text.orEmpty().trim().lineSequence().firstOrNull().orEmpty()
             else -> name ?: "file"
         }
 
@@ -26,9 +29,9 @@ val StashItem.title: String
 fun StashItem.place(nowMs: Long): String {
     val what =
         when (kind) {
-            StashKind.LINK -> preview?.site?.takeIf { it.isNotEmpty() } ?: siteOf(url.orEmpty())
-            StashKind.TEXT -> "Text"
-            StashKind.PROMPT ->
+            StashKind.Link -> preview?.site?.takeIf { it.isNotEmpty() } ?: siteOf(url.orEmpty())
+            StashKind.Text -> "Text"
+            StashKind.Prompt ->
                 when (val files = attachments.orEmpty().size) {
                     0 -> "Prompt"
                     1 -> "Prompt · 1 file"
@@ -92,7 +95,7 @@ data class ContextChip(
 )
 
 fun StashItem.contextChip(): ContextChip {
-    if (kind == StashKind.LINK) {
+    if (kind == StashKind.Link) {
         val link = url.orEmpty()
         val heading = preview?.title?.takeIf { it.isNotEmpty() } ?: link
         return ContextChip(

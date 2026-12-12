@@ -54,7 +54,7 @@ class AccountApi(
 
     private suspend fun deletingSince(): String? =
         try {
-            account().takeIf { it.status == AccountLife.Deleting }?.deletesAt
+            account().takeIf { it.status == AccountStatus.Deleting }?.deletesAt
         } catch (ignored: AccountProblem) {
             null
         }
@@ -113,7 +113,7 @@ class AccountApi(
             "POST",
             "/v1/account/fold/catch",
             FoldCatch.serializer(),
-            encode(FoldCatchRequest.serializer(), FoldCatchRequest(hint)),
+            encode(FoldCatchRequest.serializer(), FoldCatchRequest(hint = hint?.let(FoldHint::fromWire))),
         )
 
     suspend fun startFold(why: FoldWhy): FoldIntent =
@@ -173,9 +173,9 @@ class AccountApi(
             text: String,
         ): AccountProblem {
             val detail =
-                runCatching { accountJson.decodeFromString(ApiErrorBody.serializer(), text).error }.getOrNull()
+                runCatching { accountJson.decodeFromString(ApiError.serializer(), text).error }.getOrNull()
                     ?: return AccountProblem(status, null, "The accounts server answered $status.")
-            return AccountProblem(status, detail.code, detail.message, detail.reverifyWithinMinutes)
+            return AccountProblem(status, detail.code.wire, detail.message, detail.reverifyWithinMinutes?.toInt())
         }
     }
 }

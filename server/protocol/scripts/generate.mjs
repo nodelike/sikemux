@@ -9,6 +9,7 @@ import {
   client,
   collect,
   HEADER,
+  kotlin,
   reachable,
   rust,
   SchemaError,
@@ -102,6 +103,58 @@ const SWIFT_RENAMED = new Set([
 const SWIFT_FROM_THE_WIRE = new Set(["RevokeReason"]);
 /** What the share extension sends as well as the app, in a file both compile; the app's own file leaves them out. */
 const SHARED_SWIFT = ["StashTarget", "StashAdd", "ApiError"];
+/**
+ * The definitions the native Android app reads and sends, split by feature package so each
+ * package owns its server protocol models without hand-written copies.
+ */
+const ANDROID_AUTH = [
+  "Account",
+  "AccountDeletionRequest",
+  "ApiError",
+  "Challenge",
+  "Device",
+  "DeviceList",
+  "DeviceRegistration",
+  "FoldCatch",
+  "FoldCatchRequest",
+  "FoldIntent",
+  "FoldPreview",
+  "FoldSecret",
+  "FoldStart",
+  "JoinRequest",
+  "JoinTicket",
+  "PendingHost",
+];
+const ANDROID_LIVE = [
+  "LiveAck",
+  "LiveCloseCode",
+  "LiveHello",
+  "LivePong",
+  "LiveServerMessage",
+];
+const ANDROID_SHARE = [
+  "ShareClientMessage",
+  "ShareCloseCode",
+  "ShareServerMessage",
+];
+const ANDROID_STASH = [
+  "StashAdd",
+  "StashItem",
+  "StashList",
+  "StashSeen",
+  "StashTarget",
+  "StashUpdate",
+];
+const ANDROID_RENAMED = {
+  Account: "WireAccount",
+  Channel: "ReleaseChannel",
+  Device: "WireDevice",
+  Platform: "DevicePlatform",
+  ShareAsk: "WireShareAsk",
+  ShareFrame: "WireShareFrame",
+};
+const ANDROID_GEN =
+  "mobile/android/app/src/generated/java/com/nodelike/sikemux";
 const FROM_THE_WIRE = "\nuse sikemux_wire::accounts::protocol::*;\n";
 const CORE_ONLY = new Map([
   ["share.json", { module: "share.rs", imports: FROM_THE_WIRE }],
@@ -156,6 +209,47 @@ try {
       definitions,
       { roots: SHARED_SWIFT },
     ),
+    [join(repo, ANDROID_GEN, "auth/AccountProtocol.generated.kt")]: kotlin(
+      definitions,
+      {
+        packageName: "com.nodelike.sikemux.auth",
+        roots: ANDROID_AUTH,
+        renamed: ANDROID_RENAMED,
+      },
+    ),
+    [join(repo, ANDROID_GEN, "auth/LiveProtocol.generated.kt")]: kotlin(
+      definitions,
+      {
+        packageName: "com.nodelike.sikemux.auth",
+        roots: ANDROID_LIVE,
+        renamed: ANDROID_RENAMED,
+        provided: new Set([
+          ...reachable(definitions, ANDROID_AUTH),
+          "RevokeReason",
+        ]),
+        imports: ["com.nodelike.sikemux.core.RevokeReason"],
+      },
+    ),
+    [join(repo, ANDROID_GEN, "share/ShareProtocol.generated.kt")]: kotlin(
+      definitions,
+      {
+        packageName: "com.nodelike.sikemux.share",
+        roots: ANDROID_SHARE,
+        renamed: ANDROID_RENAMED,
+        provided: new Set(["DeviceKey"]),
+        imports: ["com.nodelike.sikemux.auth.DeviceKey"],
+      },
+    ),
+    [join(repo, ANDROID_GEN, "stash/StashProtocol.generated.kt")]: kotlin(
+      definitions,
+      {
+        packageName: "com.nodelike.sikemux.stash",
+        roots: ANDROID_STASH,
+        renamed: ANDROID_RENAMED,
+        provided: new Set(["DeviceKey"]),
+        imports: ["com.nodelike.sikemux.auth.DeviceKey"],
+      },
+    ),
     [join(repo, "crates/sikemux-wire/src/accounts/protocol.rs")]: rust(
       definitions,
       {
@@ -188,7 +282,7 @@ try {
 
 const stale = [];
 for (const [path, raw] of Object.entries(outputs)) {
-  const text = /\.(rs|swift)$/.test(path) ? raw : await format(raw, path);
+  const text = /\.(rs|swift|kt)$/.test(path) ? raw : await format(raw, path);
   const current = await readFile(path, "utf8").catch(() => null);
   if (current === text) continue;
   stale.push(relative(repo, path));

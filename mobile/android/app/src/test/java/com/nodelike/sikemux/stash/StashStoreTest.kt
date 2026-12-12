@@ -35,7 +35,7 @@ class StashStoreTest {
     private fun item(id: String) =
         StashItem(
             id = id,
-            kind = StashKind.TEXT,
+            kind = StashKind.Text,
             text = id,
             createdAt = "2026-11-30T10:00:00Z",
         )

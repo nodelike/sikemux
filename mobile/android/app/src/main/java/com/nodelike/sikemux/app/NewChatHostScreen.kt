@@ -58,7 +58,7 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.home.hostKindIcon
 import com.nodelike.sikemux.stash.StashAdd
-import com.nodelike.sikemux.stash.StashKind
+import com.nodelike.sikemux.stash.StashAddPrompt
 import com.nodelike.sikemux.stash.StashedToast
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -183,7 +183,7 @@ private fun NewChatHostContent(
         stashedPrompt = null to kept
         scope.launch {
             runCatching {
-                val created = container.stashApi.add(StashAdd(StashKind.PROMPT, text = kept.text.ifBlank { null }))
+                val created = container.stashApi.add(StashAdd.Prompt(StashAddPrompt(text = kept.text)))
                 container.stashStore.changed()
                 stashedPrompt = created.id to kept
             }.onFailure { error ->
