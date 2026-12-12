@@ -28,6 +28,44 @@
       "when": ["tools/**", "scripts/check-mcp-schemas.mjs"]
     },
     {
+      "label": "pnpm agent-tools:check",
+      "command": "node scripts/generate-agent-tools.mjs --check",
+      "fix": "node scripts/generate-agent-tools.mjs",
+      "when": [
+        "tools/tools.json",
+        "plugins/**",
+        "crates/sikemux-base/src/cli/methods.rs",
+        "crates/sikemux-base/src/cli/protocol.rs",
+        "crates/sikemux-browser/src/tools.rs",
+        "crates/sikemux-simulator/src/tools.rs",
+        "crates/sikemux-desktop/src/tools.rs",
+        "crates/sikemux-core/src/server/harness.rs",
+        "crates/sikemux-fold/src/tool_rows.rs",
+        "crates/sikemux-plugin-api/src/codehost/host.rs",
+        "crates/sikemux-plugin-api/src/signin.rs",
+        "crates/sikemux-view/**",
+        "app/src/opening.rs",
+        "shared/chat/toolRows.ts",
+        "evals/tools/lib/answers.mjs",
+        "scripts/generate-agent-tools.mjs",
+        "scripts/generate-wire-types.mjs",
+        "scripts/lib/generated.mjs"
+      ]
+    },
+    {
+      "label": "pnpm docs:reference:check",
+      "command": "node scripts/generate-docs-reference.mjs --check",
+      "fix": "node scripts/generate-docs-reference.mjs",
+      "when": [
+        "tools/tools.json",
+        "crates/sikemux-core/src/assets/keybindings.json",
+        "crates/sikemux-host/src/cli_client/mod.rs",
+        "docs-site/src/content/docs/reference/**",
+        "scripts/generate-docs-reference.mjs",
+        "scripts/lib/generated.mjs"
+      ]
+    },
+    {
       "label": "the phone's Rust never links the core",
       "command": "PATH=\"$PWD/scripts/bin:$PATH\" node scripts/check-phone-deps.mjs",
       "when": ["Cargo.lock", "**/Cargo.toml", "scripts/check-phone-deps.mjs"]
