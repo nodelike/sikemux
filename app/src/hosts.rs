@@ -11,7 +11,6 @@ use std::path::Path;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
 use gpui_kit::{App, Context, SharedString, Styled};
-use sikemux_agents::git::status::{GitStatus, ProjectRepo};
 use sikemux_calls::activity_log::ActivitySummary;
 use sikemux_calls::call;
 use sikemux_calls::hosts::AliasParams as HostAliasParams;
@@ -26,6 +25,7 @@ use sikemux_calls::tasks::TaskList;
 use sikemux_calls::tasks::TrustQuestion;
 use sikemux_plugin_api::codehost::PullList;
 use sikemux_view::device::{DeviceView, HostKind};
+use sikemux_view::git::{GitStatus, ProjectRepo};
 use sikemux_view::host_stats::{AlertLevel, HostAlert, HostAlertKind};
 
 use crate::chat::Question;
@@ -89,7 +89,7 @@ pub struct Feed {
     pub questions: Vec<Question>,
     pub vault_requests: Vec<sikemux_calls::vault::VaultPendingRequest>,
     pub vault_approvals: Vec<sikemux_calls::vault::VaultPendingApproval>,
-    pub skills: Vec<sikemux_agents::skills::Skill>,
+    pub skills: Vec<sikemux_view::skills::Skill>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
     pub sharing: Option<sikemux_view::teammates::ProjectSharing>,

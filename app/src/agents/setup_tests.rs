@@ -1,5 +1,5 @@
 use super::{windows_sheet_startup, within, Found, Setup};
-use sikemux_agents::agent_accounts::status::AgentStatus;
+use sikemux_view::agent_accounts::CliStatus as AgentStatus;
 
 fn sample_found(kind: &str) -> Found {
     Found {

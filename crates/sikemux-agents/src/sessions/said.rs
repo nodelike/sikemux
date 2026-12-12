@@ -11,7 +11,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 
 use super::recent::{provider_hits, Found, Hit, PageScan, RecentProvider};
@@ -43,30 +42,7 @@ const FRESH_FILE_BYTES: u64 = 512 * 1024;
 const COMMIT_BATCH: usize = 16;
 const BACKGROUND_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// A line of a session that holds the words looked for, in runs that alternate between
-/// the words found and what is around them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FoundLine {
-    pub runs: Vec<FoundRun>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FoundRun {
-    pub text: String,
-    /// Whether these are words looked for.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub found: bool,
-}
-
-impl FoundLine {
-    /// The first words that matched, for a find in the chat to look for.
-    pub fn first_found(&self) -> Option<&str> {
-        let run = self.runs.iter().find(|run| run.found)?;
-        Some(&run.text)
-    }
-}
+pub use sikemux_view::sessions::{FoundLine, FoundRun};
 
 struct Heard {
     number: i64,

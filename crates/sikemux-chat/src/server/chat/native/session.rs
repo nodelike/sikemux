@@ -565,7 +565,7 @@ pub async fn run<B: Backend>(
         .and_then(|core| {
             let folder = crate::launch::named_account(&provider, &launch.env);
             let book = core.workspaces().accounts().unwrap_or_default();
-            Some(book.account_in(&provider, folder)?.id)
+            Some(sikemux_agents::agent_accounts::account_in(&book, &provider, folder)?.id)
         })
         .or_else(|| launch.account.as_ref().map(|account| account.id.clone()));
     let tool_instructions = if matches!(

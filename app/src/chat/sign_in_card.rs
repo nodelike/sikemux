@@ -7,10 +7,10 @@ use crate::accounts::{self, SignIn};
 use crate::agents::setup::Found;
 use crate::connector_sign_in::{self, Stand};
 use crate::hosts::Place;
-use sikemux_agents::agent_accounts::status::AgentStatus as CliStatus;
 use sikemux_calls::agent_updates::Updating;
 use sikemux_calls::call;
 use sikemux_calls::plugins::SignInCardParams;
+use sikemux_view::agent_accounts::CliStatus;
 use sikemux_view::chat::{SignInCard, SignInConnector, SignInHarness, SignInState};
 
 use crate::theme::{SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_XS_H};

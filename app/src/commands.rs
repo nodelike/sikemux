@@ -13,8 +13,8 @@ use sikemux_tasks::config::Stated;
 use sikemux_view::layout::PaneKind;
 use tokio::sync::oneshot;
 
-use sikemux_agents::git::worktree::GitWorktree;
 use sikemux_calls::git::call as git_call;
+use sikemux_view::git::GitWorktree;
 
 use crate::core;
 use crate::keymap;

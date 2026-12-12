@@ -93,16 +93,16 @@ fn harnesses(
         .filter(|agent| {
             matches!(
                 agent.status,
-                sikemux_agents::agent_accounts::status::AgentStatus::Ready { .. }
-                    | sikemux_agents::agent_accounts::status::AgentStatus::Unknown
+                sikemux_view::agent_accounts::CliStatus::Ready { .. }
+                    | sikemux_view::agent_accounts::CliStatus::Unknown
             )
         })
         .count();
     let rows: Vec<AnyElement> = found
         .iter()
         .map(|agent| {
-            use sikemux_agents::agent_accounts::status::AgentStatus as CliStatus;
             use sikemux_calls::agent_updates::Updating;
+            use sikemux_view::agent_accounts::CliStatus;
 
             let tone = match agent.status {
                 CliStatus::Ready { .. } | CliStatus::Unknown => ui::Tone::Ok,

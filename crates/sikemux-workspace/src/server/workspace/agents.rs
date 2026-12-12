@@ -104,7 +104,14 @@ impl Workspaces {
             if provider_changed && agent.profile_id.is_none() {
                 if let Some(id) = remembered.get(&agent.provider) {
                     let book = saved.accounts.clone().unwrap_or_default();
-                    if by_hand(&agent.provider) || book.can_keep(&agent.provider, id, &agent.cwd) {
+                    if by_hand(&agent.provider)
+                        || sikemux_agents::agent_accounts::can_keep(
+                            &book,
+                            &agent.provider,
+                            id,
+                            &agent.cwd,
+                        )
+                    {
                         agent.profile_id = Some(id.clone());
                     }
                 }

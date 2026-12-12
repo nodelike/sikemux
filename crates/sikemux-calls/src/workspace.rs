@@ -2,12 +2,12 @@ use crate::params::given;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use serde_json::Value;
-use sikemux_agents::launch::PermissionMode;
-use sikemux_agents::sessions::said::FoundLine;
 use sikemux_view::device::RecentInfo;
+use sikemux_view::sessions::FoundLine;
 use sikemux_view::workspace::AgentBuddy;
 use sikemux_view::workspace::PinnedChat;
 use sikemux_view::workspace::SpaceInfo;
+use sikemux_wire::protocol::PermissionMode;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -194,7 +194,7 @@ pub struct PinnedParams {
 pub struct RecentChatsParams {
     pub project: Option<String>,
     pub query: Option<String>,
-    pub cursor: Option<sikemux_agents::sessions::recent::RecentCursor>,
+    pub cursor: Option<sikemux_view::sessions::RecentCursor>,
     pub limit: Option<usize>,
     #[serde(default)]
     pub quick: bool,
@@ -207,7 +207,7 @@ pub struct RecentChatsParams {
 #[derive(Default, Serialize, Deserialize)]
 pub struct RecentChats {
     pub chats: Vec<RecentInfo>,
-    pub next: Option<sikemux_agents::sessions::recent::RecentCursor>,
+    pub next: Option<sikemux_view::sessions::RecentCursor>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub said: HashMap<String, FoundLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

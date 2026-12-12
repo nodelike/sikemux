@@ -9,12 +9,12 @@ use gpui_kit::{
     App, AppContext, Context, Entity, Focusable, Keystroke, Subscription, Task, Window,
 };
 use gpui_native_view::NativeSurface;
-use sikemux_agents::harness::runs::RunStatus;
 use sikemux_browser::BrowserManager;
 use sikemux_calls::call;
 use sikemux_calls::layout::DeskModParams;
 use sikemux_view::device::DeviceView;
 use sikemux_view::layout::PaneKind;
+use sikemux_view::runs::RunStatus;
 use sikemux_view::turn::TurnPhase;
 use sikemux_wire::protocol::AgentStatus;
 

@@ -1,24 +1,8 @@
 use std::path::{Component, Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+pub use sikemux_view::git::GitWorktree;
 
 use super::{git_ok, open_repo, run_blocking};
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct GitWorktree {
-    pub path: String,
-    pub head: Option<String>,
-    pub branch: Option<String>,
-    pub reference: Option<String>,
-    pub detached: bool,
-    pub locked: bool,
-    pub lock_reason: Option<String>,
-    pub prunable: bool,
-    pub prune_reason: Option<String>,
-    pub bare: bool,
-    pub current: bool,
-    pub is_main: bool,
-}
 
 fn worktree_path(path: &str) -> Result<PathBuf, String> {
     let trimmed = path.trim();

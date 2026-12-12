@@ -20,17 +20,17 @@ use gpui_kit::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     WindowControlArea,
 };
-use sikemux_agents::agent_accounts::status::AgentStatus;
-use sikemux_agents::agent_accounts::status::FREE_MODELS;
-use sikemux_agents::sessions::found_projects::FoundProject;
-use sikemux_agents::sessions::recent::MAX_PROJECTS;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::project_roots::ResolveParams;
 use sikemux_calls::project_roots::Resolved;
 use sikemux_calls::usage::Step;
+use sikemux_view::agent_accounts::CliStatus as AgentStatus;
+use sikemux_view::agent_accounts::FREE_MODELS;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
 use sikemux_view::prefs::PreferenceChange;
+use sikemux_view::sessions::FoundProject;
+use sikemux_view::sessions::MAX_PROJECTS;
 use tokio::sync::oneshot;
 
 use crate::agents::setup::{self, Doing, Found, Sheet};

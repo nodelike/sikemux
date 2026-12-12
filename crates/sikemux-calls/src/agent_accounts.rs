@@ -1,7 +1,7 @@
 use crate::agent_updates::Updating;
 use serde::{Deserialize, Serialize};
-use sikemux_agents::agent_accounts::Book;
-use sikemux_agents::agent_accounts::Profile;
+use sikemux_view::agent_accounts::Book;
+use sikemux_view::agent_accounts::Profile;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
@@ -129,7 +129,7 @@ pub struct UsingReset {
 
 #[derive(Serialize, Deserialize)]
 pub struct UsedReset {
-    pub outcome: sikemux_agents::agent_accounts::usage::ResetOutcome,
+    pub outcome: sikemux_view::agent_accounts::ResetOutcome,
     pub left: Option<u32>,
 }
 
@@ -140,7 +140,7 @@ pub struct AccountUsage {
     pub provider: String,
     pub label: String,
     pub signed_in: bool,
-    pub usage: Option<sikemux_agents::agent_accounts::usage::Usage>,
+    pub usage: Option<sikemux_view::agent_accounts::Usage>,
     pub read_at: Option<u64>,
     pub problem: Option<String>,
     #[serde(default)]
@@ -181,7 +181,7 @@ pub struct Installed {
     pub config_path: Option<String>,
     pub default_model: Option<String>,
     pub default_effort: Option<String>,
-    pub status: sikemux_agents::agent_accounts::status::AgentStatus,
+    pub status: sikemux_view::agent_accounts::CliStatus,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
@@ -199,5 +199,5 @@ pub struct Installed {
 pub struct Availability {
     pub program: Option<PathBuf>,
     pub failures: Vec<String>,
-    pub status: sikemux_agents::agent_accounts::status::AgentStatus,
+    pub status: sikemux_view::agent_accounts::CliStatus,
 }

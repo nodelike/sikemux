@@ -4,132 +4,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use git2::{BranchType, Repository, Status, StatusOptions};
-use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
+pub use sikemux_view::git::{DiscoveredRepo, GitChange, GitFile, GitStatus, ProjectRepo};
 
 use super::{flight_key, git_walk_permit, open_repo, run_blocking, shared, Flights};
-
-/// What changed about a file on one side, as git's status letter says.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GitChange {
-    #[serde(rename = " ")]
-    Unchanged,
-    #[serde(rename = "M")]
-    Modified,
-    #[serde(rename = "A")]
-    Added,
-    #[serde(rename = "D")]
-    Deleted,
-    #[serde(rename = "R")]
-    Renamed,
-    #[serde(rename = "C")]
-    Copied,
-    #[serde(rename = "T")]
-    TypeChanged,
-    #[serde(rename = "U")]
-    Unmerged,
-    #[serde(rename = "?")]
-    Untracked,
-}
-
-impl GitChange {
-    fn of(letter: char) -> Self {
-        match letter {
-            ' ' => Self::Unchanged,
-            'A' => Self::Added,
-            'D' => Self::Deleted,
-            'R' => Self::Renamed,
-            'C' => Self::Copied,
-            'T' => Self::TypeChanged,
-            'U' => Self::Unmerged,
-            '?' => Self::Untracked,
-            _ => Self::Modified,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
-pub struct GitFile {
-    pub path: String,
-    pub index: GitChange,
-    pub worktree: GitChange,
-}
-
-impl GitFile {
-    pub fn is_staged(&self) -> bool {
-        !matches!(self.index, GitChange::Unchanged | GitChange::Untracked)
-    }
-
-    pub fn has_unstaged(&self) -> bool {
-        self.worktree != GitChange::Unchanged
-    }
-
-    /// How the file reads once staged, before git has said so.
-    pub fn staged(&self) -> Self {
-        let mut moved = self.clone();
-        if self.has_unstaged() {
-            if !self.is_staged() {
-                moved.index = match self.worktree {
-                    GitChange::Untracked => GitChange::Added,
-                    change => change,
-                };
-            }
-            moved.worktree = GitChange::Unchanged;
-        }
-        moved
-    }
-
-    /// How the file reads once unstaged, before git has said so.
-    pub fn unstaged(&self) -> Self {
-        let mut moved = self.clone();
-        if self.is_staged() {
-            let worktree = if self.has_unstaged() {
-                self.worktree
-            } else if self.index == GitChange::Added {
-                GitChange::Untracked
-            } else {
-                self.index
-            };
-            moved.index = match worktree {
-                GitChange::Untracked => GitChange::Untracked,
-                _ => GitChange::Unchanged,
-            };
-            moved.worktree = worktree;
-        }
-        moved
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct GitStatus {
-    pub branch: String,
-    pub upstream: Option<String>,
-    pub ahead: i32,
-    pub behind: i32,
-    pub files: Vec<GitFile>,
-}
-
-impl GitStatus {
-    fn clone_head(&self) -> Self {
-        Self {
-            branch: self.branch.clone(),
-            upstream: self.upstream.clone(),
-            ahead: self.ahead,
-            behind: self.behind,
-            files: Vec::new(),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DiscoveredRepo {
-    pub path: String,
-    pub name: String,
-    pub branch: String,
-    pub ahead: i32,
-    pub behind: i32,
-    pub changes: usize,
-}
 
 fn status_chars(s: Status) -> (char, char) {
     // map (index, worktree) to porcelain X / Y chars
@@ -519,15 +397,6 @@ pub async fn git_discover_repos(root: String) -> Result<Vec<DiscoveredRepo>, Str
         Ok(found)
     })
     .await
-}
-
-/// The repository a project's Git views open on, and the repositories inside the project
-/// folder when it is not one itself.
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ProjectRepo {
-    /// None while the person has to pick among several.
-    pub repo: Option<String>,
-    pub repos: Option<Vec<DiscoveredRepo>>,
 }
 
 /// The folder itself when it is in a repository, else the one the person chose among the

@@ -37,8 +37,8 @@ use crate::toast;
 use crate::ui::{self, MenuRow};
 use crate::workbench::Workbench;
 use sikemux_calls::call;
-use sikemux_git::files::FileBytesParams;
-use sikemux_git::files::FilePreviewParams;
+use sikemux_view::files::FileBytesParams;
+use sikemux_view::files::FilePreviewParams;
 
 /// How much of a file the byte view shows.
 const SHOWN_BYTES: u64 = 64 * 1024;

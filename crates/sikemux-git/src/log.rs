@@ -1,32 +1,5 @@
 use git2::{BranchType, Repository};
-use serde::{Deserialize, Serialize};
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct GitCommit {
-    /// Short, human-facing id (`8b075bd`).
-    pub hash: String,
-    /// Full oid — used by the frontend graph to match parents/children.
-    pub full_hash: String,
-    /// Full oids of this commit's parents (>1 == a merge).
-    pub parents: Vec<String>,
-    pub author: String,
-    /// Stable key for the author colour chip (initials avatar).
-    pub author_email: String,
-    pub date: String,
-    #[serde(skip)]
-    pub time: i64,
-    pub subject: String,
-    /// Its message ends in an agent footer, which only the core can check.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub footer: bool,
-    /// Ref decorations pointing at this commit: `HEAD`, local branches,
-    /// `origin/main`, `tag: v0.1.11`. Rendered as lazygit-style badges.
-    pub refs: Vec<String>,
-    /// True when this commit is ahead of the current branch's upstream
-    /// (reachable from HEAD but not from `@{u}`) — i.e. not yet pushed.
-    /// Drives the unpushed-vs-pushed lane colour in the graph.
-    pub unpushed: bool,
-}
+pub use sikemux_view::git::GitCommit;
 
 pub(super) fn relative_time(secs: i64) -> String {
     let now = sikemux_process::clock::epoch_secs() as i64;

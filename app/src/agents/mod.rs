@@ -25,8 +25,8 @@ use gpui_kit::{
     Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, Transformation, Window,
 };
-use sikemux_agents::agent_accounts::status::AgentStatus;
 use sikemux_calls::agent_updates::Updating;
+use sikemux_view::agent_accounts::CliStatus as AgentStatus;
 use sikemux_view::device::RecentInfo;
 use sikemux_view::workspace::{LauncherInfo, ProjectInfo, ProjectStanding};
 

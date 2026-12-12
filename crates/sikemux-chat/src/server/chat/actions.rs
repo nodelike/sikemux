@@ -429,7 +429,7 @@ async fn tell_sleeping(core: &Arc<Core>, agent_id: &str, before: Option<&str>, t
     let book = core.workspaces().accounts().unwrap_or_default();
     let from = before
         .and_then(|id| book.profile(id))
-        .map(|profile| profile.known_name());
+        .map(sikemux_agents::agent_accounts::known_name);
     let notice = rebind::account_notice(from.as_deref(), to, "chosen");
     feed.emit(
         ChatEventKind::SessionUpdate,
@@ -488,7 +488,12 @@ pub fn accounts(core: &Core, agent_id: &str) -> CoreResult<Takers> {
                 .map(|_| book.chosen(&agent.provider))
         });
     if agent.pty_id.is_some() || agent.terminal {
-        let takers = book.takers(&agent.provider, current.as_deref(), true);
+        let takers = sikemux_agents::agent_accounts::takers(
+            &book,
+            &agent.provider,
+            current.as_deref(),
+            true,
+        );
         return Ok(Takers {
             others: Vec::new(),
             none_because: Some("A chat in its own terminal stays on its account".into()),
@@ -499,7 +504,12 @@ pub fn accounts(core: &Core, agent_id: &str) -> CoreResult<Takers> {
         .chats()
         .get(agent_id)
         .is_none_or(|chat| !chat.unstarted());
-    Ok(book.takers(&agent.provider, current.as_deref(), started))
+    Ok(sikemux_agents::agent_accounts::takers(
+        &book,
+        &agent.provider,
+        current.as_deref(),
+        started,
+    ))
 }
 
 pub async fn move_to_account(core: &Arc<Core>, agent_id: &str, account_id: &str) -> CoreResult<()> {

@@ -30,8 +30,8 @@ use crate::workbench::actions::{TextSizeDecrease, TextSizeIncrease, TextSizeRese
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::call;
 use sikemux_calls::open_files::ShowFiles;
-use sikemux_git::files::FileReadParams;
-use sikemux_git::files::FileWriteParams;
+use sikemux_view::files::FileReadParams;
+use sikemux_view::files::FileWriteParams;
 use sikemux_wire::protocol::ErrorKind;
 
 mod blame;

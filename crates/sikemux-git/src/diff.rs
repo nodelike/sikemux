@@ -2,42 +2,9 @@
 // ranges, and the diff panes ask for the rows of a unified diff.
 
 use git2::{DiffOptions, Patch};
-use serde::{Deserialize, Serialize};
-
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum DiffKind {
-    Add,
-    Mod,
-    Del,
-}
-
-#[derive(Serialize)]
-pub struct DiffHunk {
-    pub kind: DiffKind,
-    pub start: u32, // 0-based line in `current`
-    pub end: u32,   // exclusive; for Del equals start
-}
-
-/// A run of deleted lines followed by the lines that replaced them, both
-/// 0-based. A pure insertion deletes nothing and a pure deletion adds nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Change {
-    pub old_start: usize,
-    pub old_len: usize,
-    pub new_start: usize,
-    pub new_len: usize,
-}
-
-impl Change {
-    pub fn kind(&self) -> DiffKind {
-        match (self.old_len, self.new_len) {
-            (_, 0) => DiffKind::Del,
-            (0, _) => DiffKind::Add,
-            _ => DiffKind::Mod,
-        }
-    }
-}
+pub use sikemux_view::git::{
+    Change, DiffHunk, DiffKind, DiffRow, ROW_ADDED, ROW_CONTEXT, ROW_DELETED, ROW_HIDDEN,
+};
 
 pub fn changes(old: &str, new: &str) -> Vec<Change> {
     if old == new {
@@ -93,17 +60,6 @@ pub fn hunks(baseline: &str, current: &str) -> Vec<DiffHunk> {
         })
         .collect()
 }
-
-pub const ROW_CONTEXT: u8 = 0;
-pub const ROW_ADDED: u8 = 1;
-pub const ROW_DELETED: u8 = 2;
-pub const ROW_HIDDEN: u8 = 3;
-
-/// One row of a unified diff: its kind, the line number it shows, and its
-/// text. A hidden row stands for unchanged lines left out, and its number is
-/// how many.
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct DiffRow(pub u8, pub u32, pub String);
 
 /// A code host's unified patch for one file as rows: added and unchanged lines
 /// numbered in the new file, removed ones in the old, and the unchanged lines

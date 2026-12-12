@@ -17,8 +17,8 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, StyledText, Task, Window,
 };
-use sikemux_agents::git::diff::{DiffRow, ROW_ADDED, ROW_DELETED, ROW_HIDDEN};
-use sikemux_agents::git::status::{DiscoveredRepo, GitStatus};
+use sikemux_view::git::{DiffRow, ROW_ADDED, ROW_DELETED, ROW_HIDDEN};
+use sikemux_view::git::{DiscoveredRepo, GitStatus};
 use similar::{DiffOp, TextDiff};
 
 use crate::editor::OpenAt;
@@ -65,7 +65,7 @@ impl GitTab {
 }
 
 pub use pane::GitPane;
-pub use sikemux_agents::git::diff::DiffKind;
+pub use sikemux_view::git::DiffKind;
 
 pub(crate) mod pane;
 pub mod repos;

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
@@ -66,23 +66,7 @@ pub struct SearchRequest {
     pub budget: Duration,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionMatch {
-    pub cli: Cow<'static, str>,
-    pub session_id: String,
-    pub title: String,
-    pub project: String,
-    /// When it was last written to, in Unix milliseconds.
-    pub active_at: u64,
-    /// Lines of the conversation the words were found in.
-    pub snippets: Vec<String>,
-    #[serde(skip)]
-    pub score: f32,
-    /// The account folder of the CLI that saved it, when not the default one.
-    #[serde(skip)]
-    pub config_path: Option<String>,
-}
+pub use sikemux_view::sessions::SessionMatch;
 
 #[derive(Serialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]

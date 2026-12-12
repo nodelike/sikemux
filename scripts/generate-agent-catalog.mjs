@@ -22,6 +22,7 @@ const cssPath = resolve(
   "server/app/src/chat/styles/generated/agent-brands.css",
 );
 const rustPath = resolve(root, "crates/sikemux-agents/src/agent_catalog.rs");
+const viewPath = resolve(root, "crates/sikemux-view/src/agent_catalog.rs");
 const detectionKindPath = resolve(
   root,
   "crates/sikemux-pty/src/agent_detection/agent_kind.rs",
@@ -503,6 +504,57 @@ ${agents.map((agent) => `    (AgentKind::${pascal(agent.type)}, include_str!("ma
 );
 
 await emit(
+  viewPath,
+  rustfmt(`// ${banner}
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+${agents.map((agent) => `    ${pascal(agent.type)},`).join("\n")}
+}
+
+pub struct BuiltInAgent {
+    pub kind: &'static str,
+    pub label: &'static str,
+    pub brand: &'static str,
+    pub accounts: bool,
+    pub accounts_by_hand: bool,
+}
+
+pub const BUILT_IN_AGENTS: &[BuiltInAgent] = &[
+${agents
+  .map(
+    (agent) => `    BuiltInAgent {
+        kind: ${JSON.stringify(agent.type)},
+        label: ${JSON.stringify(agent.label)},
+        brand: ${JSON.stringify(agent.brand)},
+        accounts: ${agent.accounts},
+        accounts_by_hand: ${agent.accountsByHand},
+    },`,
+  )
+  .join("\n")}
+];
+
+impl AgentKind {
+    pub const ALL: [AgentKind; ${agents.length}] = [
+${agents.map((agent) => `        AgentKind::${pascal(agent.type)},`).join("\n")}
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+${agents.map((agent) => `            Self::${pascal(agent.type)} => ${JSON.stringify(agent.type)},`).join("\n")}
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
+}
+`),
+);
+
+await emit(
   rustPath,
   rustfmt(`// ${banner}
 use serde::{Deserialize, Serialize};
@@ -748,6 +800,14 @@ ${agents.map((agent) => `        AgentKind::${pascal(agent.type)},`).join("\n")}
 
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
+}
+
+impl From<sikemux_view::agent_catalog::AgentKind> for AgentKind {
+    fn from(kind: sikemux_view::agent_catalog::AgentKind) -> Self {
+        match kind {
+${agents.map((agent) => `            sikemux_view::agent_catalog::AgentKind::${pascal(agent.type)} => Self::${pascal(agent.type)},`).join("\n")}
+        }
     }
 }
 

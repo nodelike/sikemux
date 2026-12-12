@@ -17,9 +17,9 @@ use gpui_kit::{
     ListAlignment, ListOffset, ListState, ParentElement, Pixels, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
-use sikemux_agents::git::revisions::GitCompareFile;
-use sikemux_agents::git::status::{GitChange, GitFile};
 use sikemux_calls::git::call as git_call;
+use sikemux_view::git::GitCompareFile;
+use sikemux_view::git::{GitChange, GitFile};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -441,7 +441,7 @@ impl Review {
                             items.push(Item::Row(index, row_ix));
                             if let Some(line) = diff
                                 .row_at(row_ix)
-                                .filter(|r| r.0 != sikemux_agents::git::diff::ROW_HIDDEN)
+                                .filter(|r| r.0 != sikemux_view::git::ROW_HIDDEN)
                                 .map(|r| r.1)
                             {
                                 for (asked_ix, asked) in self.asked.iter().enumerate() {
@@ -925,7 +925,7 @@ fn draw(
                     };
                     let ask_cb: Option<crate::git::OnAsk> = diff
                         .row_at(index)
-                        .filter(|r| r.0 != sikemux_agents::git::diff::ROW_HIDDEN)
+                        .filter(|r| r.0 != sikemux_view::git::ROW_HIDDEN)
                         .map(|r| {
                             let line = r.1;
                             let path = shown.path.clone();
@@ -1151,7 +1151,7 @@ fn header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sikemux_agents::git::diff::{DiffRow, ROW_ADDED};
+    use sikemux_view::git::{DiffRow, ROW_ADDED};
 
     #[test]
     fn large_diff_collapses_behind_one_row_while_keeping_totals_and_fast_jump() {

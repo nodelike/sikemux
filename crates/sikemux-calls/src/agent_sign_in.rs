@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sikemux_agents::agent_catalog::AgentKind;
+use sikemux_view::agent_catalog::AgentKind;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

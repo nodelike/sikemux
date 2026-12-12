@@ -79,7 +79,7 @@ impl AccountExt for Account {
     }
 
     fn added_antigravity(&self) -> CoreResult<Option<antigravity::Added>> {
-        match self.agent {
+        match AgentKind::from(self.agent) {
             AgentKind::Antigravity => Ok(antigravity::added(self.config_path.as_deref())?),
             _ => Ok(None),
         }
@@ -304,7 +304,7 @@ async fn read_options(core: Arc<Core>, profile: crate::agent_accounts::Profile) 
 /// [`sign_in`] does.
 pub(super) async fn sign_in_launcher(core: &Arc<Core>, params: LauncherParams) -> CoreResult<()> {
     let launcher = super::workspace::LauncherId::parse(&params.launcher);
-    let agent = AgentKind::from_name(launcher.kind)
+    let agent = sikemux_view::agent_catalog::AgentKind::from_name(launcher.kind)
         .ok_or_else(|| CoreError::from("that agent is not one Sikemux knows"))?;
     let profile =
         (launcher.account).and_then(|id| core.workspaces().accounts()?.profile(id).cloned());
@@ -380,8 +380,7 @@ async fn run(
     };
     let args = match &server {
         Some(server) => [vec!["acp".to_owned()], server.args()].concat(),
-        None => account
-            .agent
+        None => AgentKind::from(account.agent)
             .ops()
             .account_sign_in(account.config_path.as_deref(), remote)
             .ok_or(crate::agent_accounts::NO_ACCOUNTS)?,
@@ -392,7 +391,7 @@ async fn run(
     if remote || headless_linux {
         command.env("BROWSER", "true");
     }
-    if account.agent == AgentKind::Antigravity
+    if AgentKind::from(account.agent) == AgentKind::Antigravity
         && (headless_linux || (remote && cfg!(target_os = "linux")))
     {
         command.env(sikemux_process::vars::ANTIGRAVITY_FILE_STORE, "1");
@@ -545,7 +544,7 @@ async fn run(
                 added
                     .keep_private()
                     .map_err(|_| "Could not keep this account's sign-in private")?;
-            } else if account.agent == AgentKind::Antigravity {
+            } else if AgentKind::from(account.agent) == AgentKind::Antigravity {
                 antigravity::keep_default_private();
             }
             crate::agent_accounts::status::forget(
@@ -850,8 +849,7 @@ pub(super) async fn sign_out(account: Account) -> CoreResult<()> {
             .forget_sign_in()
             .map_err(|_| "Could not remove this account's sign-in")?);
     }
-    let args = account
-        .agent
+    let args = AgentKind::from(account.agent)
         .ops()
         .account_sign_out()
         .ok_or(crate::agent_accounts::NO_ACCOUNTS)?;

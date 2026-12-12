@@ -53,13 +53,11 @@ sikemux-browser = { path = "../../crates/sikemux-browser" }
 sikemux-desktop = { path = "../../crates/sikemux-desktop" }
 sikemux-simulator = { path = "../../crates/sikemux-simulator" }
 sikemux-accounts = { path = "../../crates/sikemux-accounts" }
-sikemux-agents = { path = "../../crates/sikemux-agents" }
 sikemux-base = { path = "../../crates/sikemux-base" }
 sikemux-pages = { path = "../../crates/sikemux-pages" }
 sikemux-calls = { path = "../../crates/sikemux-calls" }
 sikemux-corekit = { path = "../../crates/sikemux-corekit" }
 sikemux-tasks = { path = "../../crates/sikemux-tasks" }
-sikemux-git = { path = "../../crates/sikemux-git" }
 sikemux-hostkit = { path = "../../crates/sikemux-hostkit" }
 sikemux-markdown = { path = "../../crates/sikemux-markdown" }
 sikemux-plugin-api = { path = "../../crates/sikemux-plugin-api" }

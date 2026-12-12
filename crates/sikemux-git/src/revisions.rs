@@ -3,10 +3,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use git2::{ErrorCode, Repository};
-use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
+pub use sikemux_view::git::{GitCompare, GitCompareFile};
 
-use super::log::{children_before_parents, describe_commits, GitCommit};
+use super::log::{children_before_parents, describe_commits};
 use super::{default_remote, git_walk_permit, open_repo, run_blocking};
 
 fn revparse_commit<'a>(repo: &'a Repository, rev: &str) -> Result<git2::Commit<'a>, String> {
@@ -285,21 +285,6 @@ pub async fn git_commit_files(repo: String, rev: String) -> Result<Vec<String>, 
         Ok(paths)
     })
     .await
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct GitCompare {
-    /// Where the branch left its base; diffs are drawn from here.
-    pub merge_base: String,
-    pub files: Vec<GitCompareFile>,
-    pub commits: Vec<GitCommit>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct GitCompareFile {
-    pub path: String,
-    /// `A`, `M`, `D` or `R`, as the status column shows it.
-    pub status: String,
 }
 
 /// Prefers the remote's copy of `branch`, since a local base is often behind.

@@ -13,8 +13,6 @@ use gpui_kit::{
     div, px, size, AnyElement, Context, Entity, FocusHandle, IntoElement, ParentElement, Pixels,
     Size, Styled, Window,
 };
-use sikemux_agents::agent_accounts::status::AgentStatus;
-use sikemux_agents::agent_accounts::status::FREE_MODELS;
 use sikemux_calls::agent_accounts::Account;
 use sikemux_calls::agent_accounts::Forget;
 use sikemux_calls::agent_accounts::Installed;
@@ -24,6 +22,8 @@ use sikemux_calls::agent_updates::Updating;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::plugins::SyncSignInHarnessParams;
+use sikemux_view::agent_accounts::CliStatus as AgentStatus;
+use sikemux_view::agent_accounts::FREE_MODELS;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::protocol::{SessionId, TerminalSpawn};
 use tokio::sync::oneshot;

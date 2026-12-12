@@ -7,11 +7,11 @@ use gpui_kit::{
     div, px, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled,
 };
-use sikemux_agents::harness::runs::RunStatus;
 use sikemux_calls::tasks::{RunView, Source, TaskView};
 use sikemux_tasks::config::ConfigLoad;
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::playbook::Playbook;
+use sikemux_view::runs::RunStatus;
 use sikemux_wire::protocol::AgentStatus;
 
 use super::{section_head, PlaybookTab, Tab};

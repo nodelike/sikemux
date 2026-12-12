@@ -16,7 +16,7 @@ use gpui_kit::{
     IntoElement, KeyBinding, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
 };
-use sikemux_agents::agent_accounts::status::AgentStatus;
+use sikemux_view::agent_accounts::CliStatus as AgentStatus;
 use sikemux_view::workspace::{ConfigChoice, ConfigPicker, RecentModel};
 
 use crate::accounts;
@@ -31,9 +31,9 @@ use crate::ui;
 use crate::ui::list_picker::{self, Choose, Close, Dismiss, Next, Previous};
 use crate::ui::sign_in;
 use crate::workbench::Workbench;
-use sikemux_agents::launch::providers::ProviderOrg;
 use sikemux_calls::call;
 use sikemux_calls::model_providers::{ModelRoute, RoutesParams};
+use sikemux_view::model_providers::ProviderOrg;
 
 const CONTEXT: &str = "ModelPicker";
 
@@ -1923,7 +1923,7 @@ fn sign_in_in_settings(
 mod tests {
     use super::{resolve_need, Need, NeedInput};
     use crate::agents::setup::Installing;
-    use sikemux_agents::agent_accounts::status::AgentStatus;
+    use sikemux_view::agent_accounts::CliStatus as AgentStatus;
 
     fn base_input<'a>() -> NeedInput<'a> {
         NeedInput {

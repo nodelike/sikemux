@@ -7,7 +7,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 
 use super::recent::{provider_hits, PageScan, RecentProvider};
 use crate::git::remote::{main_remote, normalized_remote};
@@ -19,25 +18,7 @@ const ACTIVE_CHATS: u32 = 3;
 const MOST_SUGGESTED: usize = 8;
 const FOLDER_CHECK: Duration = Duration::from_secs(2);
 
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct FoundProject {
-    /// `owner/name` from the remote, or the folder's name.
-    pub name: String,
-    pub path: String,
-    /// The chats Recent will list under it, those that ran in this very folder.
-    pub chats: u32,
-    pub active_ms: u64,
-    pub suggested: bool,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct FoundProjects {
-    pub projects: Vec<FoundProject>,
-    /// The scan stopped at a limit, so older folders may be missing.
-    pub partial: bool,
-}
+pub use sikemux_view::sessions::{FoundProject, FoundProjects};
 
 #[derive(Clone, Copy, Default)]
 struct Activity {

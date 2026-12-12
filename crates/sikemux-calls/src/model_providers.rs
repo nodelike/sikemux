@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
-use sikemux_agents::launch::providers::AnthropicApi;
-use sikemux_agents::launch::providers::Helper;
-use sikemux_agents::launch::providers::KeySpec;
-use sikemux_agents::launch::providers::Kind;
-use sikemux_agents::launch::providers::ProviderOrg;
+use sikemux_view::model_providers::AnthropicApi;
+use sikemux_view::model_providers::Helper;
+use sikemux_view::model_providers::KeySpec;
+use sikemux_view::model_providers::Kind;
+use sikemux_view::model_providers::ProviderOrg;
 use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize)]

@@ -134,11 +134,11 @@ pub fn name_accounts(core: &Core, launch: &mut ChatLaunch) {
     let folder = crate::launch::named_account(&launch.provider, &launch.env);
     let current = match &launch.account {
         Some(account) => Some(account.id.clone()),
-        None => book
-            .account_in(&launch.provider, folder)
+        None => sikemux_agents::agent_accounts::account_in(&book, &launch.provider, folder)
             .map(|profile| profile.id),
     };
-    let takers = book.takers(&launch.provider, current.as_deref(), true);
+    let takers =
+        sikemux_agents::agent_accounts::takers(&book, &launch.provider, current.as_deref(), true);
     launch.account = launch.account.take().or(takers.current);
     launch.fallbacks = takers.others;
 }

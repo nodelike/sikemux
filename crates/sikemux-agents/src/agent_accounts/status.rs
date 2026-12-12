@@ -11,9 +11,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_process::sync::Locked;
+pub use sikemux_view::agent_accounts::{
+    AccountStatus, CliStatus as AgentStatus, FREE_MODELS, NEEDS_SIGN_IN,
+};
 
 use super::antigravity;
 use super::folders::{claude_config_file, link_shared, sessions_root};
@@ -21,64 +23,6 @@ use super::usage::codex_app_server;
 use super::{cli, key};
 use crate::agent_catalog::{self, AgentKind};
 use crate::launch::{discovery, AgentSpec};
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(tag = "state", rename_all = "camelCase")]
-pub enum AgentStatus {
-    /// No binary was found.
-    Missing,
-    /// A binary was found but does not run.
-    Broken { reason: String },
-    /// Installed, with no usable credentials.
-    SignedOut,
-    /// Installed and signed in. `account` is the kind of sign-in when the CLI says, never who.
-    #[serde(rename_all = "camelCase")]
-    Ready { account: Option<String> },
-    /// The agent has no reliable way to say whether it is signed in.
-    Unknown,
-}
-
-/// How a refusal for a signed-out agent ends.
-pub const NEEDS_SIGN_IN: &str = " and needs signing in first";
-
-impl AgentStatus {
-    /// What a device is told: `ready`, `signedOut` and so on.
-    pub fn state(&self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Broken { .. } => "broken",
-            Self::SignedOut => "signedOut",
-            Self::Ready { .. } => "ready",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    /// Why an agent labelled `label` cannot be started now, if it cannot.
-    pub fn refusal(&self, label: &str) -> Option<String> {
-        match self {
-            Self::Missing => Some(format!("{label} is not installed on this host")),
-            Self::SignedOut => Some(format!("{label} is signed out on this host{NEEDS_SIGN_IN}")),
-            Self::Broken { .. } => Some(format!("{label} does not start on this host")),
-            Self::Ready { .. } | Self::Unknown => None,
-        }
-    }
-}
-
-/// Who one account is signed in as, in its agent's own words.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountStatus {
-    pub signed_in: bool,
-    /// The person's own name on the account, where the agent keeps one.
-    pub name: Option<String>,
-    pub email: Option<String>,
-    pub plan: Option<String>,
-    pub organization: Option<String>,
-    /// `subscription`, `apiKey`, or what else the CLI says it signs in with.
-    pub method: Option<String>,
-    /// Where the account keeps its chats: accounts that share it can take over each other's chats.
-    pub sessions: Option<String>,
-}
 
 /// Long enough for a CLI that starts slowly; a check that takes longer answers `Unknown`.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -264,9 +208,6 @@ fn pi_status(exit_code: Option<i32>) -> AgentStatus {
         _ => AgentStatus::Unknown,
     }
 }
-
-/// The `account` of an agent that is ready only on its free models, with no sign-in or key.
-pub const FREE_MODELS: &str = "freeModels";
 
 /// How many credentials OpenCode keeps, if its database can be read. A provider key in the
 /// environment counts as well, since OpenCode reads those without a stored credential. With

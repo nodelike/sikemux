@@ -11,11 +11,11 @@ use gpui_kit::{
     div, px, AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
-use sikemux_agents::agent_accounts::{by_hand, Profile};
 use sikemux_calls::agent_accounts::Authenticate;
 use sikemux_calls::agent_accounts::ChatAccountsParams;
 use sikemux_calls::call;
 use sikemux_calls::Call;
+use sikemux_view::agent_accounts::{by_hand, Profile};
 use sikemux_view::chat::{
     ChatActivity, ChatConnection, FailureKind, ToolAction, ToolFamily, ToolIntent, ToolRow,
 };

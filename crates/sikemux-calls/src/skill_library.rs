@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sikemux_agents::skills::Skill;
+use sikemux_view::skills::Skill;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

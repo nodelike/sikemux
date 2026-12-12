@@ -35,8 +35,8 @@ use crate::theme::{SPACE_2, SPACE_3, SPACE_4, SPACE_6, TEXT_SM, TEXT_XS};
 use crate::ui::{self, Button, Variant};
 use crate::workbench::Workbench;
 use sikemux_calls::call;
-use sikemux_git::files::FileCopyIntoParams;
-use sikemux_git::files::FileWriteBytesParams;
+use sikemux_view::files::FileCopyIntoParams;
+use sikemux_view::files::FileWriteBytesParams;
 
 /// A picture from a file, one an agent sent as bytes, or one on the web.
 #[derive(Clone)]

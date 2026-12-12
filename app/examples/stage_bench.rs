@@ -24,7 +24,6 @@ use common::usage::thread_cpu_ms;
 use gpui::{
     point, px, size, AnyWindowHandle, AppContext, Entity, Focusable, HeadlessAppContext, Keystroke,
 };
-use sikemux_agents::harness::runs::RunStatus;
 use sikemux_calls::call;
 use sikemux_calls::layout::Side;
 use sikemux_calls::layout::SplitPane;
@@ -36,6 +35,7 @@ use sikemux_gpui::workbench::Workbench;
 use sikemux_gpui::{core, icons, terminal, theme, WINDOW_SIZE};
 use sikemux_view::layout::{At, Pane, PaneKind};
 use sikemux_view::prefs::PreferenceChange;
+use sikemux_view::runs::RunStatus;
 use sikemux_wire::protocol::SessionId;
 
 const FRAME: Duration = Duration::from_micros(8_333);

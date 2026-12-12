@@ -11,7 +11,6 @@ use gpui_kit::{
     IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Window,
 };
-use sikemux_agents::git::status::DiscoveredRepo;
 use sikemux_calls::call;
 use sikemux_calls::git::call as git_call;
 use sikemux_calls::playbook::PlaybookParams;
@@ -21,6 +20,7 @@ use sikemux_calls::tasks::{
 };
 use sikemux_calls::workspace::UpdateProjectParams;
 use sikemux_tasks::config::{ConfigLoad, ProjectCheck, Stated};
+use sikemux_view::git::DiscoveredRepo;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
 use sikemux_view::playbook::Playbook;
 use sikemux_view::prefs::PreferenceChange;

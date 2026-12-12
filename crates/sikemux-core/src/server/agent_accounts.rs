@@ -30,7 +30,7 @@ use crate::agent_accounts::allocate::{self, Candidate, Placement};
 use crate::agent_accounts::{
     antigravity, by_hand, chat_account, defaults, folders, status, unpaid, usage, Book, Profile,
 };
-use crate::agent_catalog::{AgentEntry, AgentKind, AGENTS};
+use crate::agent_catalog::{AgentEntry, AGENTS};
 use crate::flights::{shared, Flights};
 use crate::launch::discovery;
 use sikemux_agents::custom_agents;
@@ -254,7 +254,7 @@ pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<B
         return Err(IN_USE.into());
     }
     let account = agent_sign_in::Account {
-        agent: AgentKind::Antigravity,
+        agent: sikemux_view::agent_catalog::AgentKind::Antigravity,
         executable_path: None,
         config_path: Some(folder.clone()),
     };
@@ -425,7 +425,7 @@ fn signed_in(book: &Book, provider: &str) -> Vec<Profile> {
     (book.clone().with_built_ins().profiles.into_iter())
         .filter(|profile| profile.provider == provider)
         .filter(|profile| {
-            Book::profile_signed_in(provider, profile)
+            crate::agent_accounts::profile_signed_in(provider, profile)
                 && !unpaid::is_unpaid(provider, profile.config_path.as_deref())
         })
         .collect()

@@ -14,11 +14,6 @@ use gpui_kit::{
     div, img, px, AppContext, Context, Entity, Image, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use sikemux_agents::agent_accounts::by_hand;
-use sikemux_agents::agent_accounts::status::AccountStatus;
-use sikemux_agents::agent_accounts::Book;
-use sikemux_agents::agent_accounts::Profile;
-use sikemux_agents::agent_catalog::AgentKind;
 use sikemux_calls::agent_accounts::Account as AgentAccount;
 use sikemux_calls::agent_accounts::AccountUsage;
 use sikemux_calls::agent_accounts::Adding;
@@ -42,13 +37,18 @@ use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::plugins::SyncSignInHarnessParams;
 use sikemux_calls::Call;
+use sikemux_view::agent_accounts::by_hand;
+use sikemux_view::agent_accounts::AccountStatus;
+use sikemux_view::agent_accounts::Book;
+use sikemux_view::agent_accounts::Profile;
+use sikemux_view::agent_catalog::AgentKind;
 
 use crate::core::{typed_call, Ask, Target};
 use crate::hosts::Place;
 use crate::theme;
 use crate::theme::{SPACE_2, TEXT_3XS_H};
 use crate::workbench::Workbench;
-use sikemux_agents::agent_accounts::BUILT_IN;
+use sikemux_view::agent_accounts::BUILT_IN;
 
 const RELAY_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_RELAY_REQUEST_BYTES: usize = 16 * 1024;

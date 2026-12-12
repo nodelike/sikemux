@@ -11,7 +11,7 @@ use super::{AgentSession, FileStamp};
 use crate::agent_catalog::AgentKind;
 
 const MAX_PAGE: usize = 100;
-pub const MAX_PROJECTS: usize = 64;
+pub use sikemux_view::sessions::{RecentCursor, MAX_PROJECTS};
 const MAX_EXCLUDED: usize = 512;
 /// How many of the newest sessions a search reads what changed in before it looks.
 const FRESH_SESSIONS: usize = 200;
@@ -29,17 +29,6 @@ pub struct RecentProvider {
 pub struct RecentRef {
     pub agent: AgentKind,
     pub id: String,
-}
-
-/// Where the last page ended. Sessions are ordered newest first, then by
-/// provider and a key that is stable for each provider, so equal times never
-/// repeat or skip a row.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecentCursor {
-    at_ms: u64,
-    agent: String,
-    key: String,
 }
 
 #[derive(Deserialize)]

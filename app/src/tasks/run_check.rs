@@ -6,10 +6,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled,
 };
-use sikemux_agents::harness::runs::RunStatus;
 use sikemux_view::layout::At;
 use sikemux_view::layout::OpenTab;
 use sikemux_view::layout::PaneKind;
+use sikemux_view::runs::RunStatus;
 
 use crate::icons::Icon;
 use crate::theme::{Tokens, SPACE_0, SPACE_1H, SPACE_2, TEXT_2XS_H, TEXT_XS};

@@ -15,7 +15,6 @@ use gpui_kit::{
     px, App, AppContext, Context, Focusable, IntoElement, ScrollHandle, SharedString, Styled, Task,
     Window,
 };
-use sikemux_agents::skills::Skill;
 use sikemux_calls::call;
 use sikemux_calls::codehost::CodeHostProjectParams;
 use sikemux_calls::codehost::TrackedContextParams;
@@ -25,6 +24,7 @@ use sikemux_calls::saved::SessionSearchParams;
 use sikemux_calls::stash::ShownStashItem;
 use sikemux_plugin_api::codehost::{TrackedItem, TrackedKind};
 use sikemux_plugin_api::FailureCategory;
+use sikemux_view::skills::Skill;
 use sikemux_view::workspace::ProjectInfo;
 use sikemux_wire::protocol::{ChatContext, PermissionMode};
 

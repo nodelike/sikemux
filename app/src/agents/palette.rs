@@ -5,9 +5,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{Context, SharedString, Window};
-use sikemux_agents::agent_accounts::by_hand;
 use sikemux_calls::agent_sign_in::LauncherParams;
 use sikemux_calls::call;
+use sikemux_view::agent_accounts::by_hand;
 use sikemux_view::device::FoundBy;
 use sikemux_view::workspace::LauncherInfo;
 use sikemux_wire::protocol::{AgentStatus, PermissionMode};

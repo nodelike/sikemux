@@ -749,14 +749,15 @@ fn place_worker(
         cwd: Some(cwd.to_path_buf()),
     };
     let folder = crate::launch::named_account(provider, &launch.env);
-    let current = (book.account_in(provider, folder).map(|profile| profile.id))
-        .or_else(|| launch.account.as_ref().map(|account| account.id.clone()))
-        .unwrap_or_else(|| book.chosen(provider));
+    let current = (sikemux_agents::agent_accounts::account_in(&book, provider, folder)
+        .map(|profile| profile.id))
+    .or_else(|| launch.account.as_ref().map(|account| account.id.clone()))
+    .unwrap_or_else(|| book.chosen(provider));
     let placed = smart
         .then(|| super::agent_accounts::placement(&book, provider, &placing, |_| true))
         .flatten();
     let Some(placed) = placed.or_else(|| {
-        let stuck = !book.can_keep(provider, &current, cwd)
+        let stuck = !sikemux_agents::agent_accounts::can_keep(&book, provider, &current, cwd)
             || super::agent_accounts::is_full(&book, provider, &current, model.as_deref());
         stuck
             .then(|| super::agent_accounts::with_quota(&book, provider, &placing))

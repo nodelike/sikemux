@@ -12,6 +12,9 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
+pub use sikemux_view::model_providers::{
+    AnthropicApi, AnthropicAuth, Helper, KeySpec, Kind, ProviderOrg, ORG_ROUTE,
+};
 
 use super::model_feed::{Cost, Feed, Model, Snapshot};
 use crate::agent_catalog::{self, ProviderUse, RoutedApi, AGENTS};
@@ -211,14 +214,6 @@ impl ChatRoute<'_> {
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Api,
-    Plan,
-    Local,
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Provider {
@@ -253,23 +248,6 @@ pub struct Provider {
     /// An org's admin added its key for every member, rather than the person their own.
     #[serde(default, skip)]
     pub org: Option<ProviderOrg>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ProviderOrg {
-    pub id: String,
-    pub name: String,
-}
-
-const ORG_ROUTE: &str = "org-";
-
-impl ProviderOrg {
-    /// The catalogue provider an org's `route` runs on.
-    pub fn provider_in<'a>(&self, route: &'a str) -> &'a str {
-        route
-            .strip_prefix(&format!("{ORG_ROUTE}{}-", self.id))
-            .unwrap_or(route)
-    }
 }
 
 /// Whether `route` names an org's key, whether or not this computer still holds it.
@@ -358,32 +336,6 @@ impl Custom {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct KeySpec {
-    /// Every name an agent looks for this key under.
-    pub env: Vec<String>,
-    /// Answers 401 or 403 to a key the provider does not know. Google answers 400, saying
-    /// to pass a valid API key.
-    pub check: String,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AnthropicApi {
-    pub url: String,
-    pub auth: AnthropicAuth,
-}
-
-/// How the Anthropic-compatible API wants the key: Claude Code sends
-/// `ANTHROPIC_AUTH_TOKEN` as a bearer token and `ANTHROPIC_API_KEY` as `x-api-key`.
-#[derive(Deserialize, Serialize, Clone, Copy)]
-#[serde(rename_all = "kebab-case")]
-pub enum AnthropicAuth {
-    Bearer,
-    XApiKey,
-}
-
 #[expect(
     clippy::expect_used,
     reason = "the catalogue is compiled in, and its tests parse it"
@@ -435,44 +387,28 @@ pub struct Wiring {
     pub args: Vec<String>,
 }
 
-/// What helpers run on: workers started without a model named, and Claude
-/// Code's own subagents when the chat runs where the helpers do.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Helper {
-    pub agent: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
-impl Helper {
-    pub fn check(&self, providers: &Providers) -> Result<(), String> {
-        if self.agent.is_empty() || self.agent.len() > 64 {
-            return Err("Pick the agent helpers run as".into());
-        }
-        if self
-            .model
-            .as_ref()
-            .is_some_and(|model| model.trim().is_empty() || model.len() > 200)
-        {
-            return Err("A helper's model is a name of at most 200 characters".into());
-        }
-        match self.provider.as_deref().map(|id| (id, providers.find(id))) {
-            None => Ok(()),
-            Some((id, None)) => Err(format!("Sikemux does not know a provider called {id}")),
-            Some((_, Some(provider))) if !provider.routes(&self.agent) => {
-                Err(format!("{} cannot run on {}", self.agent, provider.label))
-            }
-            Some(_) => Ok(()),
-        }
+fn check_helper(helper: &Helper, providers: &Providers) -> Result<(), String> {
+    if helper.agent.is_empty() || helper.agent.len() > 64 {
+        return Err("Pick the agent helpers run as".into());
     }
-
-    fn subagent_model(&self, agent: &str, provider: Option<&str>) -> Option<&str> {
-        (agent == "claude" && self.agent == agent && self.provider.as_deref() == provider)
-            .then_some(self.model.as_deref())
-            .flatten()
+    if helper
+        .model
+        .as_ref()
+        .is_some_and(|model| model.trim().is_empty() || model.len() > 200)
+    {
+        return Err("A helper's model is a name of at most 200 characters".into());
+    }
+    match helper
+        .provider
+        .as_deref()
+        .map(|id| (id, providers.find(id)))
+    {
+        None => Ok(()),
+        Some((id, None)) => Err(format!("Sikemux does not know a provider called {id}")),
+        Some((_, Some(provider))) if !provider.routes(&helper.agent) => {
+            Err(format!("{} cannot run on {}", helper.agent, provider.label))
+        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -973,7 +909,7 @@ impl Providers {
         let bytes = std::fs::read(&self.helper_path).ok()?;
         serde_json::from_slice::<Helper>(&bytes)
             .ok()
-            .filter(|helper| helper.check(self).is_ok())
+            .filter(|helper| check_helper(helper, self).is_ok())
     }
 
     pub fn set_helper(&self, helper: Option<&Helper>) -> Result<(), String> {
@@ -985,7 +921,7 @@ impl Providers {
                 _ => Ok(()),
             };
         };
-        helper.check(self)?;
+        check_helper(helper, self)?;
         let bytes = serde_json::to_vec(helper).map_err(|error| error.to_string())?;
         sikemux_process::files::write_atomic(&self.helper_path, &bytes, false)
             .map_err(|error| error.to_string())

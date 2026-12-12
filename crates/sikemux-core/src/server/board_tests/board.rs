@@ -167,7 +167,7 @@ fn ready_launcher(profile: &Profile, status: AgentStatus) -> Launcher {
     Launcher {
         id: LauncherId::on(&profile.provider, &profile.id).to_string(),
         label: format!("{} · {}", profile.provider, profile.name),
-        agent: profile.spec(),
+        agent: crate::agent_accounts::profile_spec(profile),
         permission_mode: PermissionMode::Bypass,
         status: Some(status),
         program: Some(std::env::current_exe().unwrap()),
