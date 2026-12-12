@@ -20,6 +20,12 @@ const GENERATED_KOTLIN =
 const GENERATOR_INPUTS = [
   "crates",
   "scripts/generate-wire-types.mjs",
+  "scripts/wire",
+  "helpers/notch/wire.json",
+];
+const ARCHIVE_INPUTS = [
+  "crates",
+  "scripts/generate-wire-types.mjs",
   "helpers/notch/wire.json",
 ];
 
@@ -137,24 +143,19 @@ const before = mkdtempSync(join(tmpdir(), "wire-uses-base-"));
 let goneSwift;
 let goneKotlin;
 try {
-  const phoneWire = git(
+  const optionalInputs = git(
     "ls-tree",
     "--name-only",
     base,
+    "scripts/wire",
     "mobile/wire.json",
     "mobile/app/wire.json",
   )
     .split("\n")
-    .find(Boolean);
+    .filter(Boolean);
   const archive = execFileSync(
     "git",
-    [
-      "archive",
-      base,
-      "--",
-      ...GENERATOR_INPUTS,
-      ...(phoneWire ? [phoneWire] : []),
-    ],
+    ["archive", base, "--", ...ARCHIVE_INPUTS, ...optionalInputs],
     {
       cwd: root,
       maxBuffer: 1 << 30,

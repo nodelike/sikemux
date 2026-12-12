@@ -33,6 +33,8 @@ on:
       - "scripts/generate-notch-icons.mjs"
       - "scripts/generate-notch-sources.mjs"
       - "scripts/generate-wire-types.mjs"
+      - "scripts/wire/**"
+      - "scripts/lib/**"
       - "scripts/lib/svg-mask-blur.mjs"
       - "scripts/install-xcodegen.sh"
       - "brand/mark/**"

@@ -10,6 +10,7 @@ on:
       # A shared chat's page draws with shared/ and its fonts, the core's themes and markdown, and the mark.
       - "shared/**"
       - "scripts/generate-wire-types.mjs"
+      - "scripts/wire/**"
       - "crates/sikemux-wire/src/**"
       - "crates/sikemux-view/src/**"
       - "brand/mark/**"
