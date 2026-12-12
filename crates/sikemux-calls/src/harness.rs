@@ -162,7 +162,14 @@ pub struct ListedPage {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent_id: String,
     pub shown_at: u64,
+    /// This snapshot's 1-based ordinal within its `(agent, title)` version group.
+    #[serde(default)]
+    pub version: u64,
+    /// Total snapshots in this `(agent, title)` version group.
     pub versions: u64,
+    /// Id of the newest snapshot in this `(agent, title)` version group.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub latest_id: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(flatten)]
@@ -173,6 +180,41 @@ pub struct ListedPage {
     /// Set when a teammate sent this artifact, chat snapshot, or screenshot directly to your host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_teammate: Option<PageSender>,
+}
+
+/// Identifies any snapshot in an artifact's `(agent, title)` version group.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageVersionsParams {
+    pub id: String,
+}
+
+/// One snapshot inside an artifact's `(agent, title)` version group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageVersion {
+    pub id: String,
+    pub version: u64,
+    pub title: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(flatten)]
+    pub life: PageLife,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_latest: bool,
+}
+
+/// All versions in an artifact's `(agent, title)` group, ordered newest-first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageVersions {
+    pub latest_id: String,
+    pub versions: Vec<PageVersion>,
 }
 
 /// A page's link, which shows its latest version until sharing stops.

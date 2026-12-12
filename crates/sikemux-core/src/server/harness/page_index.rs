@@ -3,13 +3,15 @@
 //! makes a new version of that page. Pages expire on their own: a call's a day after the call
 //! settles, any other a week after it was last shown. Pinned pages surface at the top of lists.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sikemux_calls::harness::{ListedPage, PageLife, PageSender, PageShare};
+use sikemux_calls::harness::{
+    ListedPage, PageLife, PageSender, PageShare, PageVersion, PageVersions,
+};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
@@ -39,6 +41,15 @@ pub(crate) struct Shown {
     pub agent: String,
     pub name: String,
     pub ask: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageVersionInfo {
+    pub id: String,
+    pub title: String,
+    pub version: u64,
+    pub versions: u64,
+    pub latest_id: String,
 }
 
 /// The link page `id` is shared through, while it works.
@@ -270,7 +281,7 @@ impl PageIndex {
     }
 
     /// Page `id` was shown again: its week starts over, and it goes with `ask` too when it went
-    /// with none. Its `at` moves on only when what it holds `changed`. Answers its indexed title.
+    /// with none. Its `at` moves on only when it is the latest version and what it holds `changed`.
     pub(crate) fn shown_again(
         &self,
         id: &str,
@@ -288,13 +299,29 @@ impl PageIndex {
                 })
                 .optional()
                 .map_err(|error| error.to_string())?;
+            let latest_id: Option<String> = tx
+                .query_row(
+                    "SELECT latest.id
+                     FROM pages AS target
+                     JOIN pages AS latest
+                         ON latest.agent = target.agent AND latest.title = target.title
+                     WHERE target.id = ?1
+                     ORDER BY latest.at DESC, latest.rowid DESC
+                     LIMIT 1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            let effective_changed =
+                changed && latest_id.as_deref().is_none_or(|latest| latest == id);
             tx.execute(
                 "UPDATE pages SET ask = COALESCE(ask, ?2), seen = ?3, at = IIF(?4, ?3, at)
                  WHERE id = ?1",
-                params![id, ask.map(|ask| ask as i64), now, changed],
+                params![id, ask.map(|ask| ask as i64), now, effective_changed],
             )
             .map_err(|error| error.to_string())?;
-            if changed {
+            if effective_changed {
                 tx.execute(
                     "UPDATE page_shares
                      SET behind = behind + 1, problem = NULL
@@ -305,6 +332,27 @@ impl PageIndex {
             }
             tx.commit().map_err(|error| error.to_string())?;
             Ok(title)
+        })
+    }
+
+    /// Whether `id` is the newest snapshot in its `(agent, title)` group (or unindexed).
+    pub(crate) fn is_latest(&self, id: &str) -> Result<bool, String> {
+        self.with(|connection| {
+            let latest_id: Option<String> = connection
+                .query_row(
+                    "SELECT latest.id
+                     FROM pages AS target
+                     JOIN pages AS latest
+                         ON latest.agent = target.agent AND latest.title = target.title
+                     WHERE target.id = ?1
+                     ORDER BY latest.at DESC, latest.rowid DESC
+                     LIMIT 1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            Ok(latest_id.as_deref().is_none_or(|latest| latest == id))
         })
     }
 
@@ -426,7 +474,7 @@ impl PageIndex {
             settle(connection, open_calls).map_err(|error| error.to_string())?;
             let mut sql = String::from(
                 "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.pinned, p.call, p.settled,
-                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate FROM (
+                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate, p.versions, p.id FROM (
                     SELECT *, COUNT(*) OVER version AS versions,
                         ROW_NUMBER() OVER (version ORDER BY at DESC, rowid DESC) AS newest
                     FROM pages WINDOW version AS (PARTITION BY agent, title)
@@ -491,7 +539,13 @@ impl PageIndex {
                     "SELECT p.id, p.title, p.project, p.name, p.at,
                         (SELECT COUNT(*) FROM pages AS v WHERE v.agent = p.agent AND v.title = p.title),
                         p.pinned, p.call, p.settled, p.seen,
-                        s.id, s.key, s.problem, p.agent, p.from_teammate
+                        s.id, s.key, s.problem, p.agent, p.from_teammate,
+                        (SELECT COUNT(*) FROM pages AS v
+                         WHERE v.agent = p.agent AND v.title = p.title
+                           AND (v.at < p.at OR (v.at = p.at AND v.rowid <= p.rowid))),
+                        (SELECT l.id FROM pages AS l
+                         WHERE l.agent = p.agent AND l.title = p.title
+                         ORDER BY l.at DESC, l.rowid DESC LIMIT 1)
                      FROM pages AS p
                      LEFT JOIN page_shares AS s
                          ON (s.agent, s.title) = (p.agent, p.title)
@@ -502,6 +556,89 @@ impl PageIndex {
                 .optional()
                 .map_err(|error| error.to_string())
         })
+    }
+
+    /// All versions in `id`'s `(agent, title)` group, ordered newest-first.
+    pub(crate) fn versions(
+        &self,
+        id: &str,
+        open_calls: &HashSet<String>,
+    ) -> Result<Option<PageVersions>, String> {
+        self.with(|connection| {
+            settle(connection, open_calls).map_err(|error| error.to_string())?;
+            let mut statement = connection
+                .prepare(
+                    "SELECT v.id, v.title, v.at, v.name, v.agent, v.pinned,
+                        v.call, v.settled, v.seen,
+                        ROW_NUMBER() OVER (ORDER BY v.at ASC, v.rowid ASC) AS ordinal
+                     FROM pages AS target
+                     JOIN pages AS v
+                         ON v.agent = target.agent AND v.title = target.title
+                     WHERE target.id = ?1
+                     ORDER BY v.at DESC, v.rowid DESC",
+                )
+                .map_err(|error| error.to_string())?;
+            let mut versions: Vec<PageVersion> = statement
+                .query_map(params![id], |row| {
+                    Ok(PageVersion {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        created_at: row.get::<_, i64>(2)? as u64,
+                        agent: row.get(3)?,
+                        agent_id: row.get(4)?,
+                        pinned: row.get(5)?,
+                        life: life_of(row, 6)?,
+                        version: row.get::<_, i64>(9)? as u64,
+                        is_latest: false,
+                    })
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(|error| error.to_string())?;
+            let Some(first) = versions.first_mut() else {
+                return Ok(None);
+            };
+            first.is_latest = true;
+            let latest_id = first.id.clone();
+            Ok(Some(PageVersions {
+                latest_id,
+                versions,
+            }))
+        })
+    }
+
+    /// Snapshot ordinal, group total, and latest id for `id`.
+    pub(crate) fn version_info(&self, id: &str) -> Option<PageVersionInfo> {
+        self.with(|connection| {
+            connection
+                .query_row(
+                    "SELECT p.id, p.title,
+                        (SELECT COUNT(*) FROM pages AS v
+                         WHERE v.agent = p.agent AND v.title = p.title
+                           AND (v.at < p.at OR (v.at = p.at AND v.rowid <= p.rowid))),
+                        (SELECT COUNT(*) FROM pages AS v
+                         WHERE v.agent = p.agent AND v.title = p.title),
+                        (SELECT l.id FROM pages AS l
+                         WHERE l.agent = p.agent AND l.title = p.title
+                         ORDER BY l.at DESC, l.rowid DESC LIMIT 1)
+                     FROM pages AS p
+                     WHERE p.id = ?1",
+                    params![id],
+                    |row| {
+                        Ok(PageVersionInfo {
+                            id: row.get(0)?,
+                            title: row.get(1)?,
+                            version: row.get::<_, i64>(2)? as u64,
+                            versions: row.get::<_, i64>(3)? as u64,
+                            latest_id: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+        .ok()
+        .flatten()
     }
 
     pub(crate) fn share_of(&self, id: &str) -> Result<Option<Link>, String> {
@@ -1002,7 +1139,9 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
         agent: row.get(3)?,
         agent_id: row.get(13)?,
         shown_at: row.get::<_, i64>(4)? as u64,
+        version: row.get::<_, i64>(15)? as u64,
         versions: row.get::<_, i64>(5)? as u64,
+        latest_id: row.get(16)?,
         pinned: row.get(6)?,
         life: life_of(row, 7)?,
         shared: match row.get::<_, Option<String>>(10)? {
@@ -1062,13 +1201,21 @@ fn settle(connection: &mut Connection, open_calls: &HashSet<String>) -> rusqlite
     Ok(marked)
 }
 
-/// Throws away the pages whose time is up, with their files, and drops the rows of pages whose
-/// file is gone. Answers how many rows went and whether any page files were removed.
+struct SweepRow {
+    id: String,
+    life: PageLife,
+    is_shared: bool,
+    is_pinned: bool,
+}
+
+/// Throws away artifact version groups whose time is up, with their files, and drops rows whose
+/// file is gone. Older versions stay alive while any version in their `(agent, title)` group is
+/// still active. Answers how many rows went and whether any page files were removed.
 fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), String> {
     let now = epoch_ms();
-    let rows: Vec<(String, PageLife, bool, bool)> = connection
+    let rows: Vec<(String, String, SweepRow)> = connection
         .prepare_cached(
-            "SELECT p.id, p.call, p.settled, p.seen,
+            "SELECT p.id, p.agent, p.title, p.call, p.settled, p.seen,
                 EXISTS(SELECT 1 FROM page_shares AS s
                        WHERE s.agent = p.agent AND s.title = p.title),
                 p.pinned
@@ -1078,25 +1225,39 @@ fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), Str
             statement
                 .query_map([], |row| {
                     Ok((
-                        row.get::<_, String>(0)?,
-                        life_of(row, 1)?,
-                        row.get::<_, bool>(4)?,
-                        row.get::<_, bool>(5)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        SweepRow {
+                            id: row.get::<_, String>(0)?,
+                            life: life_of(row, 3)?,
+                            is_shared: row.get::<_, bool>(6)?,
+                            is_pinned: row.get::<_, bool>(7)?,
+                        },
                     ))
                 })?
                 .collect::<rusqlite::Result<_>>()
         })
         .map_err(|error| error.to_string())?;
+    let mut groups: HashMap<(String, String), Vec<SweepRow>> = HashMap::new();
+    for (agent, title, row) in rows {
+        groups.entry((agent, title)).or_default().push(row);
+    }
     let mut gone = Vec::new();
     let mut removed_files = false;
-    for (id, life, is_shared, is_pinned) in rows {
-        let over = !is_shared && !is_pinned && matches!(life, PageLife::Goes { at } if at <= now);
-        if over {
-            crate::pages::remove_page_files(pages, &id);
-            removed_files = true;
-        }
-        if over || crate::pages::page_file(pages, &id).is_none() {
-            gone.push(id);
+    for group in groups.into_values() {
+        let alive = group.iter().any(|row| {
+            row.is_shared
+                || row.is_pinned
+                || !matches!(row.life, PageLife::Goes { at } if at <= now)
+        });
+        for row in group {
+            if !alive {
+                crate::pages::remove_page_files(pages, &row.id);
+                removed_files = true;
+                gone.push(row.id);
+            } else if crate::pages::page_file(pages, &row.id).is_none() {
+                gone.push(row.id);
+            }
         }
     }
     let tx = connection
@@ -1261,5 +1422,138 @@ mod tests {
             .unwrap();
         assert_eq!(by_older_id.len(), 1);
         assert_eq!(by_older_id[0].id, v2_id);
+    }
+
+    #[test]
+    fn version_ordinals_and_versions_list_track_each_snapshot_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PageIndex::new(Some(dir.path()));
+        let v1_id = "11111111111111111111111111111111".to_owned();
+        let v2_id = "22222222222222222222222222222222".to_owned();
+        let v3_id = "33333333333333333333333333333333".to_owned();
+        let other_id = "44444444444444444444444444444444".to_owned();
+
+        for (id, title) in [
+            (&v1_id, "Architecture Plan"),
+            (&v2_id, "Architecture Plan"),
+            (&v3_id, "Architecture Plan"),
+            (&other_id, "Unrelated Spec"),
+        ] {
+            index
+                .add(&Shown {
+                    id: id.clone(),
+                    title: title.into(),
+                    project: "/proj/sikemux".into(),
+                    agent: "agent-pairin".into(),
+                    name: "Pairin".into(),
+                    ask: None,
+                })
+                .unwrap();
+        }
+
+        let open = HashSet::new();
+        let p1 = index.get(&v1_id, &open).unwrap().unwrap();
+        let p2 = index.get(&v2_id, &open).unwrap().unwrap();
+        let p3 = index.get(&v3_id, &open).unwrap().unwrap();
+        assert_eq!(
+            (p1.version, p1.versions, p1.latest_id.as_str()),
+            (1, 3, v3_id.as_str())
+        );
+        assert_eq!(
+            (p2.version, p2.versions, p2.latest_id.as_str()),
+            (2, 3, v3_id.as_str())
+        );
+        assert_eq!(
+            (p3.version, p3.versions, p3.latest_id.as_str()),
+            (3, 3, v3_id.as_str())
+        );
+
+        let listed = index
+            .list(&["Architecture".into()], Some("/proj/sikemux"), &open, 10)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, v3_id);
+        assert_eq!(listed[0].version, 3);
+        assert_eq!(listed[0].versions, 3);
+        assert_eq!(listed[0].latest_id, v3_id);
+
+        let group_from_v1 = index.versions(&v1_id, &open).unwrap().unwrap();
+        let group_from_v3 = index.versions(&v3_id, &open).unwrap().unwrap();
+        assert_eq!(group_from_v1, group_from_v3);
+        assert_eq!(group_from_v1.latest_id, v3_id);
+        let summary: Vec<(&str, u64, bool)> = group_from_v1
+            .versions
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.version, entry.is_latest))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (v3_id.as_str(), 3, true),
+                (v2_id.as_str(), 2, false),
+                (v1_id.as_str(), 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn group_linked_retention_keeps_old_versions_while_latest_lives_and_purges_group_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join(crate::pages::FOLDER);
+        let src = dir.path().join("plan.html");
+        std::fs::write(&src, "<p>v1 body</p>").unwrap();
+        let v1 = crate::pages::publish(&pages, &src, "Release Plan").unwrap();
+        std::fs::write(&src, "<p>v2 body</p>").unwrap();
+        let v2 = crate::pages::publish(&pages, &src, "Release Plan").unwrap();
+
+        let index = PageIndex::new(Some(dir.path()));
+        for id in [&v1.id, &v2.id] {
+            index
+                .add(&Shown {
+                    id: id.clone(),
+                    title: "Release Plan".into(),
+                    project: "/proj/sikemux".into(),
+                    agent: "agent-pairin".into(),
+                    name: "Pairin".into(),
+                    ask: None,
+                })
+                .unwrap();
+        }
+
+        // Expire v1 only while v2 is still active: v1 must stay alive with its group.
+        index
+            .with(|conn| {
+                conn.execute("UPDATE pages SET seen = 0 WHERE id = ?1", [&v1.id])
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let (changed, removed_files) = index.settle_and_sweep(&HashSet::new(), &pages).unwrap();
+        assert!(!changed);
+        assert!(!removed_files);
+        assert!(crate::pages::page_file(&pages, &v1.id).is_some());
+        assert!(crate::pages::page_file(&pages, &v2.id).is_some());
+        assert_eq!(
+            index
+                .versions(&v2.id, &HashSet::new())
+                .unwrap()
+                .unwrap()
+                .versions
+                .len(),
+            2
+        );
+
+        // Once v2 also expires, the whole group is purged together.
+        index
+            .with(|conn| {
+                conn.execute("UPDATE pages SET seen = 0 WHERE id = ?1", [&v2.id])
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let (changed, removed_files) = index.settle_and_sweep(&HashSet::new(), &pages).unwrap();
+        assert!(changed);
+        assert!(removed_files);
+        assert!(crate::pages::page_file(&pages, &v1.id).is_none());
+        assert!(crate::pages::page_file(&pages, &v2.id).is_none());
+        assert!(index.versions(&v2.id, &HashSet::new()).unwrap().is_none());
     }
 }

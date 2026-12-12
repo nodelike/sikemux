@@ -9,8 +9,8 @@ use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
 use crate::server::share::page::{PutError, Sharing, SIGNED_OUT_PROBLEM};
 pub use sikemux_calls::harness::{
-    KeepPageParams, ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PagesParams,
-    PinPageParams,
+    KeepPageParams, ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PageVersion,
+    PageVersions, PageVersionsParams, PagesParams, PinPageParams,
 };
 use sikemux_calls::harness::{PageShare, SharePageParams};
 use sikemux_corekit::backoff::Backoff;
@@ -27,6 +27,7 @@ const UPLOAD_BACKOFF: Backoff = Backoff {
 };
 const PAGE_ON_SHUT_DESK: &str = "The person did not start this turn, so your reply shows a card for the page without opening a desk tab. To have them look, raise a call with ask and this page's id in page.";
 pub(super) const PAGE_NO_WINDOW: &str = "No Sikemux window is open to show it on your desk.";
+const MAX_EXCERPT_CHARS: usize = 8_000;
 
 /// Coordinates background retries and direct share/stop calls so two versions never cross and a
 /// stopped share is never uploaded after stopping.
@@ -125,9 +126,14 @@ pub(crate) async fn show_page(
                         "{id} is no page Sikemux keeps; page_list finds the kept ones"
                     )));
                 }
-                let changed = match crate::pages::refresh(&dir, &id) {
-                    Ok(changed) => changed,
-                    Err(error) => return Ok(Err(error)),
+                let is_latest = index.is_latest(&id).unwrap_or(true);
+                let changed = if is_latest {
+                    match crate::pages::refresh(&dir, &id) {
+                        Ok(changed) => changed,
+                        Err(error) => return Ok(Err(error)),
+                    }
+                } else {
+                    false
                 };
                 let owner = index
                     .shown_by(&id)
@@ -258,13 +264,78 @@ pub(crate) async fn show_page(
     Ok(answer)
 }
 
-/// The latest version of each page agents showed, newest first.
+/// The latest version of each page agents showed, newest first, or metadata and a text excerpt
+/// for one specific kept snapshot when `id` is provided.
 pub(crate) async fn list_pages(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
-    let _ = pages_dir(core)?;
+    let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
+    let open_calls = core.harness().questions.open_ids();
+    if let Some(id) = request
+        .params
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if !crate::pages::is_page_id(id) {
+            return Err("id must be a 32-character page id from page_show or page_list".into());
+        }
+        let id = id.to_owned();
+        if crate::pages::page_file(&dir, &id).is_none() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
+        }
+        return blocking(move || {
+            let Some(page_path) = crate::pages::page_file(&dir, &id) else {
+                return Ok(Err(format!(
+                    "{id} is no page Sikemux keeps; page_list finds the kept ones"
+                )));
+            };
+            let html = crate::pages::read_file_html(&page_path)
+                .map_err(|error| format!("could not read page {id}: {error}"))?;
+            let (excerpt, truncated) = crate::pages::text_excerpt(&html, MAX_EXCERPT_CHARS);
+            let source_path = std::fs::read_to_string(crate::pages::source_file(&dir, &id))
+                .ok()
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty());
+            let mut meta = match index.get(&id, &open_calls).ok().flatten() {
+                Some(mut page) => {
+                    page.agent = crate::server::names::at_name(&page.agent);
+                    let superseded =
+                        page.version > 0 && page.versions > 0 && page.version < page.versions;
+                    let mut value = serde_json::to_value(&page).unwrap_or_else(|_| json!({}));
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("superseded".into(), json!(superseded));
+                    }
+                    value
+                }
+                None => {
+                    let title = crate::pages::title(&dir, &id).unwrap_or_else(|| "Page".to_owned());
+                    json!({
+                        "id": id,
+                        "title": title,
+                        "version": 1,
+                        "versions": 1,
+                        "latestId": id,
+                        "superseded": false,
+                    })
+                }
+            };
+            if let Some(object) = meta.as_object_mut() {
+                object.insert("path".into(), json!(page_path.to_string_lossy()));
+                if let Some(source) = source_path {
+                    object.insert("sourcePath".into(), json!(source));
+                }
+                object.insert("excerpt".into(), json!(excerpt));
+                object.insert("truncated".into(), json!(truncated));
+            }
+            Ok(Ok(json!({ "page": meta })))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     let words = request.params.get("words").and_then(Value::as_str);
     let words: Vec<String> = (words.unwrap_or_default().split_whitespace())
         .take(8)
@@ -272,7 +343,6 @@ pub(crate) async fn list_pages(
         .collect();
     let every = request.params.get("allProjects").and_then(Value::as_bool) == Some(true);
     let project = (!every).then(|| crate::server::caller::project_of(core, request));
-    let open_calls = core.harness().questions.open_ids();
     let words_local = words.clone();
     let project_local = project.clone();
     let local_pages = blocking(move || {
@@ -346,6 +416,97 @@ pub(super) async fn share_page_tool(
         "id": id,
         "url": share.url,
     }))
+}
+
+/// All versions in `params.id`'s `(agent, title)` group, ordered newest-first.
+pub(crate) async fn page_versions(
+    core: &Core,
+    params: PageVersionsParams,
+) -> CoreResult<PageVersions> {
+    let id = params.id.trim().to_owned();
+    if !crate::pages::is_page_id(&id) {
+        return Err("that is not a page's id".into());
+    }
+    let (_, dir) = pages_dir(core)?;
+    let index = core.harness().page_index.clone();
+    if crate::pages::page_file(&dir, &id).is_none() && !index.has_page(&id) {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &id).await;
+        }
+    }
+    let open_calls = core.harness().questions.open_ids();
+    blocking(move || {
+        if let Some(found) = index.versions(&id, &open_calls).map_err(CoreError::from)? {
+            return Ok(found);
+        }
+        if crate::pages::page_file(&dir, &id).is_some() {
+            let title = crate::pages::title(&dir, &id).unwrap_or_else(|| "Page".to_owned());
+            return Ok(PageVersions {
+                latest_id: id.clone(),
+                versions: vec![PageVersion {
+                    id,
+                    version: 1,
+                    title,
+                    created_at: 0,
+                    agent: String::new(),
+                    agent_id: String::new(),
+                    pinned: false,
+                    life: sikemux_calls::harness::PageLife::Kept,
+                    is_latest: true,
+                }],
+            });
+        }
+        Err("that page is gone".into())
+    })
+    .await
+}
+
+/// Enriches a `sikemux://artifact/<id>` chat context item with its version ordinal and group
+/// status so the agent knows when the person is commenting on a superseded snapshot.
+pub(crate) fn artifact_context(
+    core: &Core,
+    id: &str,
+    title: &str,
+    existing_text: &str,
+) -> Option<String> {
+    let id = id.trim();
+    if !crate::pages::is_page_id(id) {
+        return None;
+    }
+    let existing = existing_text.trim();
+    if let Some(info) = core.harness().page_index.version_info(id) {
+        let marker = format!("v{} of {}", info.version, info.versions);
+        if existing.contains(&marker) {
+            return None;
+        }
+        let display_title = if info.title.is_empty() {
+            title
+        } else {
+            &info.title
+        };
+        let base = if existing.is_empty() {
+            format!("Written over the artifact \"{display_title}\" (page id {id}).")
+        } else {
+            existing.to_owned()
+        };
+        let detail = if info.versions > 1 && info.version < info.versions {
+            format!(
+                "Viewing {marker} (superseded; latest is v{} page id {}). Call page_list with id \"{}\" to inspect this snapshot.",
+                info.versions, info.latest_id, info.id
+            )
+        } else if info.versions > 1 {
+            format!("Viewing {marker} (latest).")
+        } else {
+            format!("Viewing {marker}.")
+        };
+        return Some(format!("{base} {detail}"));
+    }
+    if existing.is_empty() && !title.is_empty() {
+        return Some(format!(
+            "Written over the artifact \"{title}\" (page id {id})."
+        ));
+    }
+    None
 }
 
 /// Every page agents showed in a project, across all projects when `project` is empty, or for one
@@ -1747,5 +1908,134 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(PAGE_ON_SHUT_DESK));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn superseded_snapshot_is_immutable_and_supports_versions_readback_and_chat_context() {
+        use sikemux_chat::server::chat::mentions;
+        use sikemux_view::chat::ARTIFACT_URI;
+        use sikemux_wire::protocol::ChatContext;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let src = dir.path().join("spec.html");
+
+        std::fs::write(
+            &src,
+            "<style>body{color:red}</style><h1>Spec</h1><p>first draft alpha &amp; baseline</p>",
+        )
+        .unwrap();
+        let v1_id = show_page(&core, show_request("/proj", "agent-1", &src, "Spec"))
+            .await
+            .unwrap()["page"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        std::fs::write(&src, "<h1>Spec</h1><p>second draft beta</p>").unwrap();
+        let v2_id = show_page(&core, show_request("/proj", "agent-1", &src, "Spec"))
+            .await
+            .unwrap()["page"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        std::fs::write(&src, "<h1>Spec</h1><p>third draft gamma</p>").unwrap();
+        let v3_id = show_page(&core, show_request("/proj", "agent-1", &src, "Spec"))
+            .await
+            .unwrap()["page"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Mutate the source file on disk and reopen superseded v1 by id: v1 must stay immutable.
+        std::fs::write(&src, "<h1>Spec</h1><p>mutated after v3</p>").unwrap();
+        let reopen_v1 = HarnessRequest {
+            id: "reopen".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({ "id": v1_id }),
+        };
+        let reopened = show_page(&core, reopen_v1).await.unwrap();
+        assert_eq!(reopened["page"]["id"].as_str(), Some(v1_id.as_str()));
+
+        let read_v1 = read_page(&core, PageParams::new(&v1_id)).await.unwrap();
+        assert!(read_v1.html.contains("first draft alpha"));
+        assert!(!read_v1.html.contains("mutated after v3"));
+        let v1_meta = read_v1.page.expect("indexed v1 metadata");
+        assert_eq!(v1_meta.version, 1);
+        assert_eq!(v1_meta.versions, 3);
+        assert_eq!(v1_meta.latest_id, v3_id);
+
+        // pageVersions Call returns full group newest-first.
+        let versions = page_versions(&core, PageVersionsParams { id: v1_id.clone() })
+            .await
+            .unwrap();
+        assert_eq!(versions.latest_id, v3_id);
+        let ids: Vec<(&str, u64, bool)> = versions
+            .versions
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.version, entry.is_latest))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                (v3_id.as_str(), 3, true),
+                (v2_id.as_str(), 2, false),
+                (v1_id.as_str(), 1, false),
+            ]
+        );
+
+        // page_list(id) lets an agent read back a specific older snapshot's metadata + excerpt.
+        let inspect_req = HarnessRequest {
+            id: "inspect".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.list".into(),
+            params: json!({ "id": v1_id }),
+        };
+        let inspected = list_pages(&core, &inspect_req).await.unwrap();
+        let page_obj = &inspected["page"];
+        assert_eq!(page_obj["id"].as_str(), Some(v1_id.as_str()));
+        assert_eq!(page_obj["version"].as_u64(), Some(1));
+        assert_eq!(page_obj["versions"].as_u64(), Some(3));
+        assert_eq!(page_obj["latestId"].as_str(), Some(v3_id.as_str()));
+        assert_eq!(page_obj["superseded"].as_bool(), Some(true));
+        assert_eq!(page_obj["truncated"].as_bool(), Some(false));
+        let excerpt = page_obj["excerpt"].as_str().unwrap();
+        assert!(
+            excerpt.contains("first draft alpha & baseline"),
+            "{excerpt}"
+        );
+        assert!(!excerpt.contains("color:red"), "{excerpt}");
+        assert_eq!(
+            page_obj["sourcePath"].as_str(),
+            Some(src.to_string_lossy().as_ref())
+        );
+
+        // promptChat artifact context carries version + superseded warning (idempotently).
+        let mut old_ctx = vec![ChatContext {
+            uri: format!("{ARTIFACT_URI}{v1_id}"),
+            title: "Spec".into(),
+            text: format!("Written over the artifact \"Spec\" (page id {v1_id})."),
+        }];
+        mentions::fill(&core, "agent-1", &mut old_ctx);
+        let enriched = old_ctx[0].text.clone();
+        assert!(enriched.contains("v1 of 3"), "{enriched}");
+        assert!(enriched.contains("superseded"), "{enriched}");
+        assert!(enriched.contains(&v3_id), "{enriched}");
+        assert!(enriched.contains("page_list"), "{enriched}");
+        mentions::fill(&core, "agent-1", &mut old_ctx);
+        assert_eq!(old_ctx[0].text, enriched, "enrichment must be idempotent");
+
+        let mut latest_ctx = vec![ChatContext {
+            uri: format!("{ARTIFACT_URI}{v3_id}"),
+            title: "Spec".into(),
+            text: format!("Written over the artifact \"Spec\" (page id {v3_id})."),
+        }];
+        mentions::fill(&core, "agent-1", &mut latest_ctx);
+        assert!(latest_ctx[0].text.contains("v3 of 3 (latest)"));
+        assert!(!latest_ctx[0].text.contains("superseded"));
     }
 }

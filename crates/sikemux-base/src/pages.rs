@@ -824,6 +824,201 @@ pub fn title(dir: &Path, id: &str) -> Option<String> {
     })
 }
 
+/// Extracts readable plain text from kept artifact HTML, bounded to `max_chars`.
+/// Returns `(excerpt, truncated)`.
+pub fn text_excerpt(html: &str, max_chars: usize) -> (String, bool) {
+    let mut raw = String::new();
+    let mut rest = html;
+    let mut skip_until: Option<&'static str> = None;
+
+    while !rest.is_empty() {
+        if let Some(close_tag) = skip_until {
+            let Some((_, after_lt)) = rest.split_once('<') else {
+                break;
+            };
+            let Some((inside, tail)) = after_lt.split_once('>') else {
+                break;
+            };
+            if let Some(name) = inside.trim().strip_prefix('/') {
+                let tag = name
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or_default();
+                if tag.eq_ignore_ascii_case(close_tag) {
+                    skip_until = None;
+                }
+            }
+            rest = tail;
+            continue;
+        }
+
+        if let Some(after_comment_open) = rest.strip_prefix("<!--") {
+            let Some((_, tail)) = after_comment_open.split_once("-->") else {
+                break;
+            };
+            rest = tail;
+            continue;
+        }
+
+        if let Some(after_lt) = rest.strip_prefix('<') {
+            if let Some((inside, tail)) = after_lt.split_once('>') {
+                let inside = inside.trim();
+                let is_closing = inside.starts_with('/');
+                let name_part = inside.trim_start_matches('/');
+                let tag = name_part
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or_default();
+                if !is_closing && !inside.ends_with('/') {
+                    skip_until = match tag.to_ascii_lowercase().as_str() {
+                        "script" => Some("script"),
+                        "style" => Some("style"),
+                        "noscript" => Some("noscript"),
+                        "template" => Some("template"),
+                        "title" => Some("title"),
+                        _ => None,
+                    };
+                }
+                if skip_until.is_none() {
+                    if is_block_tag(tag) {
+                        raw.push('\n');
+                    } else if tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th") {
+                        raw.push(' ');
+                    }
+                }
+                rest = tail;
+                continue;
+            }
+            decode_entities_into(rest, &mut raw);
+            break;
+        }
+
+        match rest.find('<') {
+            Some(pos) => {
+                if let Some((text, tail)) = rest.split_at_checked(pos) {
+                    decode_entities_into(text, &mut raw);
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            None => {
+                decode_entities_into(rest, &mut raw);
+                break;
+            }
+        }
+    }
+
+    let mut normalized = String::new();
+    let mut blank_pending = false;
+    for line in raw.lines() {
+        let mut collapsed = String::new();
+        let mut in_space = false;
+        for ch in line.chars() {
+            if ch.is_whitespace() {
+                if !collapsed.is_empty() {
+                    in_space = true;
+                }
+            } else {
+                if in_space {
+                    collapsed.push(' ');
+                    in_space = false;
+                }
+                collapsed.push(ch);
+            }
+        }
+        if collapsed.is_empty() {
+            if !normalized.is_empty() {
+                blank_pending = true;
+            }
+            continue;
+        }
+        if !normalized.is_empty() {
+            normalized.push('\n');
+            if blank_pending {
+                normalized.push('\n');
+            }
+        }
+        blank_pending = false;
+        normalized.push_str(&collapsed);
+    }
+
+    if max_chars == 0 {
+        return (String::new(), !normalized.is_empty());
+    }
+    if let Some((cutoff, _)) = normalized.char_indices().nth(max_chars) {
+        let prefix = normalized
+            .get(..cutoff)
+            .unwrap_or(&normalized)
+            .trim_end()
+            .to_owned();
+        (prefix, true)
+    } else {
+        (normalized, false)
+    }
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "p" | "div"
+            | "br"
+            | "li"
+            | "tr"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "dt"
+            | "dd"
+            | "table"
+            | "ul"
+            | "ol"
+            | "figure"
+            | "figcaption"
+    )
+}
+
+fn decode_entities_into(text: &str, out: &mut String) {
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        if let Some((entity, tail)) = after.split_once(';').filter(|(e, _)| e.len() <= 10) {
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                    .and_then(char::from_u32),
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = tail;
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+}
+
 const PANEL_BASE_CSS: &str = "html{background:var(--background,Canvas);color:var(--foreground,CanvasText);font-family:var(--font-sans,system-ui);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}html[data-sikemux-framed]{background:transparent;overflow:hidden!important}body{margin:0}code,kbd,pre,samp{font-family:var(--font-mono,ui-monospace)}";
 
 /// Palette-neutral cascade base reset for HTML artifacts: zero hardcoded colors so any light or

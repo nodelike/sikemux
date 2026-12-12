@@ -107,6 +107,7 @@ crate::calls! {
     "keepPasted" KeepPasted (crate::attachments::KeepPastedParams) -> crate::attachments::Kept;
     "page" ReadPage (crate::harness::PageParams) -> crate::harness::PageHtml;
     "pageAsset" ReadPageAsset (crate::harness::PageAssetParams) -> crate::harness::PageAsset;
+    "pageVersions" PageVersions (crate::harness::PageVersionsParams) -> crate::harness::PageVersions;
     "pages" ListPages (crate::harness::PagesParams) -> Vec<crate::harness::ListedPage>;
     "pinPage" PinPage (crate::harness::PinPageParams) -> ();
     // phone-compat: 0.2.0

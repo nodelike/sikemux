@@ -603,7 +603,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
             verb: "list",
             kind: "read",
             icon: "presentation",
-            target: &["pages with {words}", "pages"],
+            target: &["page {id}", "pages with {words}", "pages"],
             detail: &[],
             plugin: None,
         },

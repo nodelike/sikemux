@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::server::connection::blocking;
 use crate::server::workspace::{new_agent, LauncherId};
 use crate::server::{display, Core, CoreError, CoreResult};
-use sikemux_view::chat::{AGENT_URI, EARLIER_URI, SKILL_URI, WOKEN_URI};
+use sikemux_view::chat::{AGENT_URI, ARTIFACT_URI, EARLIER_URI, SKILL_URI, WOKEN_URI};
 use sikemux_view::workspace::WorkspaceAgent;
 use sikemux_wire::protocol::{ChatContext, ChatState};
 
@@ -159,6 +159,14 @@ async fn woken(
 pub fn fill(core: &Core, caller: &str, context: &mut Vec<ChatContext>) {
     let mut named = false;
     context.retain_mut(|item| {
+        if let Some(id) = item.uri.strip_prefix(ARTIFACT_URI) {
+            if let Some(enriched) =
+                (core.chat_above().artifact_context)(core, id, &item.title, &item.text)
+            {
+                item.text = enriched;
+            }
+            return true;
+        }
         if !item.text.is_empty() {
             return true;
         }

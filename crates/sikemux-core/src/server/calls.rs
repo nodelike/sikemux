@@ -177,6 +177,7 @@ calls! { core, client, method, params;
     "keepPasted" = KeepPasted: Full => attachments::keep_pasted(&core, params).await?,
     "page" = ReadPage: Watch, any_program => super::harness::read_page(&core, params).await?,
     "pageAsset" = ReadPageAsset: Watch, any_program => super::harness::read_page_asset(&core, params).await?,
+    "pageVersions" = PageVersions: Watch, any_program => super::harness::page_versions(&core, params).await?,
     "pages" = ListPages: Watch => super::harness::library(&core, params).await?,
     "pinPage" = PinPage: Owner => super::harness::pin_page(&core, params).await?,
     // phone-compat: 0.2.0

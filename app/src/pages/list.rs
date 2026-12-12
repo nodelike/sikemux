@@ -296,7 +296,9 @@ mod tests {
             agent: "@Hayasaka".to_owned(),
             agent_id: "agent-hayasaka".to_owned(),
             shown_at,
+            version: 1,
             versions: 1,
+            latest_id: id.to_owned(),
             pinned,
             life,
             shared: shared.then(|| PageShare {

@@ -460,6 +460,10 @@ pub(crate) fn merge_listed(
                     *existing = page.clone();
                 } else {
                     existing.versions = existing.versions.max(page.versions);
+                    existing.version = existing.version.max(page.version);
+                    if existing.latest_id.is_empty() {
+                        existing.latest_id = page.latest_id.clone();
+                    }
                     existing.pinned |= page.pinned;
                 }
             })
@@ -484,6 +488,8 @@ pub(crate) fn merge_listed(
                     *existing_local = is_local;
                 }
                 existing.versions = versions;
+                existing.version = versions;
+                existing.latest_id = existing.id.clone();
                 existing.pinned = pinned;
             }
             None => {

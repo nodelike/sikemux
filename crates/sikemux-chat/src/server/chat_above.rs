@@ -61,6 +61,8 @@ pub struct ChatAbove {
     /// or unpaid plan, which keeps that account off new chats.
     pub agent_accounts_turn_ended:
         fn(&Arc<Core>, &str, Option<&str>, Option<crate::acp::failure::FailureKind>),
+    /// Enriches a `sikemux://artifact/<id>` chat context item with version ordinal and status.
+    pub artifact_context: fn(&Core, &str, &str, &str) -> Option<String>,
     /// What the agent is told with the person's next message, once.
     pub board_take_note: fn(&Core, &str) -> Option<ChatContext>,
     /// The agent's calls still open to the person, told with each message of theirs.

@@ -1723,10 +1723,16 @@
     },
     {
       "name": "page_list",
-      "row": {"verb": "list", "kind": "read", "icon": "presentation", "target": ["pages with {words}", "pages"]},
+      "row": {"verb": "list", "kind": "read", "icon": "presentation", "target": ["page {id}", "pages with {words}", "pages"]},
       "method": "page.list",
-      "description": "Search previously shown artifacts.",
+      "description": "Search previously shown artifacts, or inspect a specific snapshot by id.",
       "properties": {
+        "id": {
+          "description": "Inspect one kept snapshot by 32-char page id (returns metadata, version info, and text excerpt)",
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        },
         "words": {
           "description": "Words the title holds",
           "type": "string",
