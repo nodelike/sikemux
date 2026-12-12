@@ -98,11 +98,13 @@ pub enum Read {
     VaultRequests,
     /// Pending Agentic Vault blind-fill approvals waiting on the person.
     VaultApprovals,
+    /// Pending agent-drafted bug reports awaiting explicit human approval.
+    BugReports,
 }
 
 impl Read {
     /// What the window watches from the moment it opens.
-    pub const FROM_THE_START: [Read; 18] = [
+    pub const FROM_THE_START: [Read; 19] = [
         Read::Theme,
         Read::Plugins,
         Read::Hosts,
@@ -121,6 +123,7 @@ impl Read {
         Read::Admissions,
         Read::VaultRequests,
         Read::VaultApprovals,
+        Read::BugReports,
     ];
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
@@ -141,12 +144,13 @@ impl Read {
     ];
 
     /// What an account host is watched for only while it is in front; this host's are always.
-    pub const OF_THE_HOST_IN_FRONT: [Read; 6] = [
+    pub const OF_THE_HOST_IN_FRONT: [Read; 7] = [
         Read::Trust,
         Read::Questions,
         Read::Drafts,
         Read::VaultRequests,
         Read::VaultApprovals,
+        Read::BugReports,
         Read::Skills,
     ];
 
@@ -201,6 +205,7 @@ impl Read {
             Read::Outside => (call::OutsideAccess::METHOD, &[Topic::Outside]),
             Read::VaultRequests => (call::VaultRequests::METHOD, &[Topic::Vault]),
             Read::VaultApprovals => (call::VaultApprovals::METHOD, &[Topic::Vault]),
+            Read::BugReports => (call::BugReportsPending::METHOD, &[Topic::BugReports]),
         }
     }
 
@@ -821,6 +826,15 @@ impl Workbench {
                     "vault approvals",
                 ) {
                     self.vault_cards.notify(cx);
+                    self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
+                }
+            }
+            Read::BugReports => {
+                if keep_decoded(
+                    &mut self.feeds.at_mut(&place).bug_reports,
+                    value,
+                    "pending bug reports",
+                ) {
                     self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
                 }
             }

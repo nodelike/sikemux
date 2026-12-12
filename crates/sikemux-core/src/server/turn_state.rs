@@ -161,10 +161,12 @@ fn call_of(core: &Core, gathered: &Gathered, agent_id: &str) -> Option<TurnCall>
     let call = core.person_calls().of_agent(agent_id);
     let card = super::sign_in_asks::waiting(core, agent_id);
     let vault = core.agent_vault().waiting_for(agent_id);
+    let bug_report = core.bug_reports().waiting_for(agent_id);
     let count = asked.len()
         + call.as_ref().map_or(0, |call| call.count)
         + usize::from(card.is_some())
-        + vault.as_ref().map_or(0, |(_, _, _, n)| *n);
+        + vault.as_ref().map_or(0, |(_, _, _, n)| *n)
+        + bug_report.as_ref().map_or(0, |(_, _, _, n)| *n);
     let permission = asked.first().map(|ask| TurnCall {
         id: ask.id.clone(),
         question: ask.question.clone(),
@@ -189,7 +191,13 @@ fn call_of(core: &Core, gathered: &Gathered, agent_id: &str) -> Option<TurnCall>
         waiting_since,
         count: 0,
     });
-    let oldest = [permission, call, card, vault]
+    let bug_report = bug_report.map(|(id, question, waiting_since, _)| TurnCall {
+        id,
+        question,
+        waiting_since,
+        count: 0,
+    });
+    let oldest = [permission, call, card, vault, bug_report]
         .into_iter()
         .flatten()
         .min_by_key(|waiting| waiting.waiting_since)?;

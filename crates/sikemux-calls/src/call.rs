@@ -408,4 +408,8 @@ crate::calls! {
     "browserTabs" BrowserTabs (crate::browser_stream::BrowserTabsParams) -> crate::browser_stream::BrowserTabList;
     "browserNewTab" BrowserNewTab (crate::browser_stream::BrowserNewTabParams) -> crate::browser_stream::BrowserTabOpened;
     "browserCloseTab" BrowserCloseTab (crate::browser_stream::BrowserCloseTabParams) -> ();
+    "bugReportDiagnose" BugReportDiagnose (Option<crate::bug_reports::BugReportDiagnoseParams>) -> crate::bug_reports::BugDiagnosticsSnapshot;
+    "bugReportsPending" BugReportsPending (Option<crate::bug_reports::BugReportsPendingParams>) -> Vec<crate::bug_reports::BugReportPendingApproval>;
+    "bugReportSubmit" BugReportSubmit (crate::bug_reports::BugReportSubmitParams) -> crate::bug_reports::BugReportSubmitResult;
+    "bugReportCancel" BugReportCancel (crate::bug_reports::BugReportCancelParams) -> ();
 }

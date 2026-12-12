@@ -833,6 +833,8 @@ async fn dispatch(
         "vault.list" => super::agent_vault::tool_list(core, &request),
         "vault.request" => super::agent_vault::tool_request(core, &request).await,
         "vault.fill" => super::agent_vault::tool_fill(core, request).await,
+        "bug.diagnose" => super::bug_reports::tool_diagnose(core, &request),
+        "bug.report" => super::bug_reports::tool_report(core, &request).await,
         "space.call" => super::space::tool(core, &request).await,
         "browser.page" => {
             let mut request = request;
@@ -879,6 +881,9 @@ async fn dispatch(
                 map.remove("_driveTaint");
             }
         }
+    } else if let Err(error) = &outcome {
+        core.bug_reports()
+            .record_tool_failure(&method_for_taint, error);
     }
     outcome
 }

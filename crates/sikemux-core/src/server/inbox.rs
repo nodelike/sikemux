@@ -75,6 +75,8 @@ enum Case {
     HostAlert,
     /// The account vault needs the person.
     Vault,
+    /// An agent-drafted bug report awaits explicit human approval before sending.
+    BugReport,
     /// Two agents keep messaging each other and nothing else.
     Looping,
     /// An agent took turn after turn on its own, so what else would wake it waits for the person.
@@ -122,6 +124,7 @@ impl Case {
             Case::Colliding => (InboxKind::Held, Wants::Person(Decide)),
             Case::HostAlert => (InboxKind::HostAlert, Wants::Person(Fix)),
             Case::Vault => (InboxKind::Vault, Wants::Person(Unblock)),
+            Case::BugReport => (InboxKind::Permission, Wants::Person(Decide)),
             Case::Failed(Some(Fault::Account)) => (InboxKind::Failed, Wants::Person(Unblock)),
             Case::Failed(Some(Fault::Broke)) => (InboxKind::Failed, Wants::Person(Fix)),
             Case::Failed(Some(Fault::Retrying) | None) => {
@@ -1255,6 +1258,11 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
     }
     for (id, agent_id, what, detail, at) in core.agent_vault().all_waiting() {
         let mut item = item(id, Case::Vault, what, at).by(&agent_id, find(&agent_id));
+        item.detail = detail.map(|text| clipped_line(&text, MAX_LINE_CHARS));
+        items.push(item);
+    }
+    for (id, agent_id, what, detail, at) in core.bug_reports().all_waiting() {
+        let mut item = item(id, Case::BugReport, what, at).by(&agent_id, find(&agent_id));
         item.detail = detail.map(|text| clipped_line(&text, MAX_LINE_CHARS));
         items.push(item);
     }

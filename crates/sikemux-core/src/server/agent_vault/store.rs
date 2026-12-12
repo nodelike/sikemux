@@ -655,6 +655,36 @@ impl VaultStore {
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.at));
         Ok(entries)
     }
+
+    /// Collects literal redaction tokens from locally stored Vault fields (never calls 1Password
+    /// or writes audit rows), sorted longest-first for deterministic scrubbing.
+    pub(crate) fn local_redaction_tokens(&mut self) -> Vec<String> {
+        if !self.loaded {
+            let has_file = self
+                .root
+                .as_ref()
+                .is_some_and(|root| root.join(ENTRIES_FILE).is_file());
+            if has_file && self.ensure_loaded().is_err() {
+                return Vec::new();
+            }
+        }
+        self.prune_ephemeral();
+        let mut tokens = Vec::new();
+        for entry in self
+            .entries
+            .values()
+            .chain(self.ephemeral_entries.values().map(|(entry, _)| entry))
+        {
+            for field in &entry.fields {
+                if let Some(value) = field.value.as_deref() {
+                    tokens.extend(super::crypto::redaction_tokens(value, field.kind));
+                }
+            }
+        }
+        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        tokens.dedup();
+        tokens
+    }
 }
 
 impl StoredEntry {

@@ -265,6 +265,7 @@ impl DeviceViewCore for Core {
         active_question
             || super::sign_in_asks::waiting(self, agent_id).is_some()
             || self.agent_vault().has_open_for(agent_id)
+            || self.bug_reports().has_open_for(agent_id)
             || self
                 .chats()
                 .heard(agent_id)

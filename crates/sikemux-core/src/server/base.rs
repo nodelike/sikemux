@@ -435,6 +435,7 @@ pub(super) fn remote_above() -> RemoteAbove {
         waits_on_answer: |core, agent_id| {
             core.harness().questions.waits_on_answer(agent_id)
                 || core.agent_vault().has_open_for(agent_id)
+                || core.bug_reports().has_open_for(agent_id)
                 || super::sign_in_asks::waiting(core, agent_id).is_some()
         },
         hooks_connect: hooks::connect,
@@ -506,6 +507,7 @@ pub(super) fn repo_above() -> RepoAbove {
         questions_waits_on_answer: |core, agent| {
             core.harness().questions.waits_on_answer(agent)
                 || core.agent_vault().has_open_for(agent)
+                || core.bug_reports().has_open_for(agent)
                 || super::sign_in_asks::waiting(core, agent).is_some()
         },
         mail_waiting: |core, agent| core.harness().mailbox.has_waiting(agent),
@@ -622,6 +624,7 @@ pub(super) fn board_above() -> BoardAbove {
                 })
                 || super::sign_in_asks::waiting(core, agent).is_some()
                 || core.agent_vault().has_open_for(agent)
+                || core.bug_reports().has_open_for(agent)
         },
         questions_blocking: |core, agent| core.harness().questions.blocking(agent),
         questions_boards_changed: |core| core.harness().questions.boards_changed(),

@@ -123,6 +123,37 @@ impl Layouts {
         }
     }
 
+    pub(crate) fn open_pane_count(&self) -> u32 {
+        fn count_pane(pane: &Pane) -> u32 {
+            match pane {
+                Pane::View { .. } => 1,
+                Pane::Split { panes, .. } => panes.iter().map(count_pane).sum(),
+            }
+        }
+        let layout = self.layout.locked();
+        let project_panes: u32 = layout
+            .projects
+            .values()
+            .flat_map(|strip| strip.tabs.iter())
+            .map(|tab| count_pane(&tab.pane))
+            .sum();
+        let host_panes: u32 = layout
+            .hosts
+            .values()
+            .flat_map(|strip| strip.tabs.iter())
+            .map(|tab| count_pane(&tab.pane))
+            .sum();
+        let terminal_panes: u32 = layout
+            .terminals
+            .tabs
+            .iter()
+            .map(|tab| count_pane(&tab.pane))
+            .sum();
+        project_panes
+            .saturating_add(host_panes)
+            .saturating_add(terminal_panes)
+    }
+
     pub(crate) fn rename_project(
         &self,
         old_root: &Path,

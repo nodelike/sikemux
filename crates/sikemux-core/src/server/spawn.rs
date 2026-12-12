@@ -1976,8 +1976,9 @@ pub(super) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
             .await
             .unwrap_or((Settled::Unsettled, false))
         };
-        let has_open_ask =
-            core.harness().questions.has_open(&worker) || core.agent_vault().has_open_for(&worker);
+        let has_open_ask = core.harness().questions.has_open(&worker)
+            || core.agent_vault().has_open_for(&worker)
+            || core.bug_reports().has_open_for(&worker);
         let calm =
             !has_open_ask && is_calm(&ending, answer.as_ref(), settled, siblings_busy, unwoken);
         if let Some(line) = calm

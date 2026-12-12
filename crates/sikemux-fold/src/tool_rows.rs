@@ -1021,6 +1021,28 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "bug_diagnose",
+        Spec {
+            verb: "diagnose",
+            kind: "read",
+            icon: "search",
+            target: &["Sikemux"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "bug_report",
+        Spec {
+            verb: "report",
+            kind: "think",
+            icon: "message",
+            target: &["{title}", "bug"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "desktop_drive",
         Spec {
             verb: "drive",
@@ -2263,6 +2285,7 @@ pub(super) const FAMILIES: &[&str] = &[
     "memory",
     "trigger",
     "vault",
+    "bug",
     "mod",
     "theme",
     "aws",

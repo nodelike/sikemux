@@ -41,6 +41,7 @@ pub enum Topic {
     Vault,
     Catalog,
     Batons,
+    BugReports,
     #[serde(other)]
     Unknown,
 }

@@ -177,6 +177,7 @@ fn at_rest(
         || core.harness().questions.has_open_tab_ask(&agent.id)
         || core.harness().questions.has_open_about(&agent.id)
         || core.agent_vault().has_open_for(&agent.id)
+        || core.bug_reports().has_open_for(&agent.id)
     {
         return false;
     }

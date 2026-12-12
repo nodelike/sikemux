@@ -10,7 +10,7 @@
   "families": [
     {
       "name": "browser",
-      "description": "Signed-in WebKit desk tabs; browser_drive for parallel JS, browser_handoff for tab transfer."
+      "description": "Signed-in WebKit desk tabs (browser_drive JS, handoff)."
     },
     {
       "name": "sim",
@@ -26,7 +26,7 @@
     },
     {
       "name": "page",
-      "description": "Show .md/HTML artifacts (plans, specs, reports, mockups; preview .html first); inline images/diagrams."
+      "description": "Show .md/.html artifacts (preview .html first); keep standalone images/diagrams inline."
     },
     {
       "name": "task",
@@ -42,7 +42,11 @@
     },
     {
       "name": "vault",
-      "description": "Encrypted secrets, TOTP, details, payments, docs (vault_list + blind vault_fill/upload)."
+      "description": "Encrypted secrets, TOTP, details, payments, docs (blind fill/upload)."
+    },
+    {
+      "name": "bug",
+      "description": "Sikemux diagnostics & bug reports."
     },
     {
       "name": "mod",
@@ -1660,7 +1664,7 @@
       "row": {"verb": "preview", "kind": "read", "icon": "eye", "target": ["{path}"]},
       "method": "browser.page",
       "answer": "image",
-      "description": "Check a .html/.md artifact off-screen (desktop + 390px mobile in one call). Pass picture: false while iterating; omit for final check.",
+      "description": "Check .html/.md off-screen (desktop + 390px mobile); picture: false while iterating.",
       "properties": {
         "path": {
           "description": "Absolute HTML or .md path",
@@ -3121,6 +3125,49 @@
         }
       },
       "required": ["ref"]
+    },
+    {
+      "name": "bug_diagnose",
+      "row": {"verb": "diagnose", "kind": "read", "icon": "search", "target": ["Sikemux"]},
+      "method": "bug.diagnose",
+      "description": "Scrubbed Sikemux diagnostics.",
+      "properties": {
+        "previous": {
+          "type": "boolean"
+        }
+      },
+      "required": []
+    },
+    {
+      "name": "bug_report",
+      "row": {"verb": "report", "kind": "think", "icon": "message", "target": ["{title}", "bug"]},
+      "method": "bug.report",
+      "description": "Approval-gated bug report.",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "area": {
+          "type": "string",
+          "enum": ["chat", "terminal", "browser", "mobile", "updates", "sync", "plugins", "other"]
+        },
+        "includeDiagnostics": {
+          "type": "boolean"
+        },
+        "waitMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 55000
+        }
+      },
+      "required": ["title", "body"]
     },
     {
       "name": "desktop_drive",

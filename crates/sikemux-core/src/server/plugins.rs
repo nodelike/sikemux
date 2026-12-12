@@ -816,6 +816,7 @@ fn reserved_remote_families(core: &Core) -> HashSet<String> {
         "trigger",
         "triggers",
         "vault",
+        "bug",
         "mod",
         "theme",
         "space",

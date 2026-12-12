@@ -100,6 +100,10 @@ impl AgentVault {
             .any(|open| open.view.project == project)
     }
 
+    pub(crate) fn redaction_tokens(&self) -> Vec<String> {
+        self.store.locked().local_redaction_tokens()
+    }
+
     pub(crate) fn all_waiting(&self) -> Vec<(String, String, String, Option<String>, u64)> {
         let flows = self.flows.locked();
         let reqs = flows.requests.values().map(|open| {

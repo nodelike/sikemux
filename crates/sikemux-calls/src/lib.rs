@@ -26,6 +26,7 @@ pub mod baton;
 pub mod board;
 pub mod browser_profiles;
 pub mod browser_stream;
+pub mod bug_reports;
 pub mod call;
 pub mod chat;
 pub mod chat_find;

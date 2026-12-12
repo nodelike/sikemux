@@ -89,6 +89,7 @@ pub struct Feed {
     pub questions: Vec<Question>,
     pub vault_requests: Vec<sikemux_calls::vault::VaultPendingRequest>,
     pub vault_approvals: Vec<sikemux_calls::vault::VaultPendingApproval>,
+    pub bug_reports: Vec<sikemux_calls::bug_reports::BugReportPendingApproval>,
     pub skills: Vec<sikemux_view::skills::Skill>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
@@ -225,6 +226,7 @@ impl Feeds {
             gone.questions.clear();
             gone.vault_requests.clear();
             gone.vault_approvals.clear();
+            gone.bug_reports.clear();
             gone.skills.clear();
         }
         if let Some(host) = &host {
@@ -254,6 +256,13 @@ impl Feeds {
         let front = self.front.as_ref().and_then(|front| self.hosts.get(front));
         (self.this.vault_approvals.iter())
             .chain(front.into_iter().flat_map(|feed| &feed.vault_approvals))
+    }
+
+    pub fn bug_reports(
+        &self,
+    ) -> impl Iterator<Item = &sikemux_calls::bug_reports::BugReportPendingApproval> {
+        let front = self.front.as_ref().and_then(|front| self.hosts.get(front));
+        (self.this.bug_reports.iter()).chain(front.into_iter().flat_map(|feed| &feed.bug_reports))
     }
 
     /// The questions a chat answers outside a call: an assumption an agent went on that nobody

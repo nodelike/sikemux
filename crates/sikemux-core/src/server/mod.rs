@@ -24,6 +24,8 @@ pub(crate) use sikemux_board::server::board_above;
 pub(crate) use sikemux_board::server::board_state;
 pub mod browser_profiles;
 pub mod browser_stream;
+pub mod bug_reports;
+pub(crate) mod bug_scrub;
 pub(crate) use sikemux_workspace::server::caller;
 pub(crate) mod call_desks;
 pub mod calls;
@@ -595,6 +597,7 @@ impl ServerCore for Core {
                     finishing: finished::Finishing::default(),
                     peer: peer::Peer::new(data_dir),
                     agent_vault: agent_vault::AgentVault::new(data_dir),
+                    bug_reports: bug_reports::BugReports::new(),
                     space: space::SharedSpace::new(data_dir),
                     batons: batons::Batons::new(data_dir),
                     project_cards: project_cards::ProjectCards::new(data_dir),

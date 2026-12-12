@@ -227,6 +227,15 @@ fn waiting_on_person_ask(
     if vault_matches {
         return true;
     }
+    let bug_matches = last_owners
+        .iter()
+        .any(|owner| core.bug_reports().has_open_for(owner))
+        || (lone_in_folder
+            && (core.bug_reports().has_open_for(chief)
+                || core.bug_reports().has_open_in_project(folder)));
+    if bug_matches {
+        return true;
+    }
     lone_in_folder && super::sign_in_asks::waiting(core, chief).is_some()
 }
 

@@ -45,6 +45,7 @@ For one area in depth, call `guide` with one of these as `topic`:
 - `browser-evidence` — `browser_screenshot`, `browser_annotate`, `browser_record`
 - `browser-debugging` — network, console, `app_console`, `browser_evaluate`
 - `vault` — `vault_list`, `vault_request` (prefilled `filePath` and fields), `vault_fill`
+- `bug`: `bug_diagnose` and approval-gated `bug_report` for reporting Sikemux bugs
 - `simulator` — driving an iOS simulator with `sim`
 - `desktop` — driving native desktop apps with `desktop_drive`
 - `databases` — the `db` tool, SQL, and adding a database
@@ -1455,3 +1456,12 @@ sikemux tool process.read '{"processId":"dev","tail":50}'
 `sikemux` is on PATH in everything Sikemux launches; elsewhere
 `workspace_inspect` gives its path as `cli`. Run it inside the open project's
 Git root or set `SIKEMUX_PROJECT`.
+
+## bug: Reporting Sikemux bugs
+
+Use the `bug` tool family (`action: "diagnose"` and `action: "report"`) when the person asks to report a Sikemux bug or when you gather evidence for a Sikemux issue.
+
+- `bug` with `action: "diagnose"` (optional `previous: true` for the prior run's log) returns a pre-scrubbed JSON snapshot containing app version, build channel, OS, arch, active harness/model family, up to 50 recent app error/warn log lines, latest panic/crash/hang summary (zero local paths), and runtime counts (open panes, active agents, recent failed tool methods and error categories).
+- `bug` with `action: "report"` (`title`, `body`, optional `area`, `includeDiagnostics`, `waitMs`) runs the 3-layer local PII and secret scrubber (dynamic host/workspace/repo/branch literals, Vault values, and pattern/entropy secret checks) and opens an approval card for the person.
+- The approval gate is never bypassed in YOLO mode and makes zero network requests until the person explicitly approves and sends the report. When the person taps Send, the core re-scrubs the final text before posting and returns `{ status: "submitted", issueNumber, issueUrl, deduplicated }`.
+

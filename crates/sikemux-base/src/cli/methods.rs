@@ -96,5 +96,7 @@ pub const HARNESS_METHODS: &[&str] = &[
     "vault.list",
     "vault.request",
     "vault.fill",
+    "bug.diagnose",
+    "bug.report",
     "sikemux.drive",
 ];
