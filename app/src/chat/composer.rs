@@ -99,6 +99,18 @@ pub struct Strip {
     pub picked: Option<SharedString>,
     /// Nothing is sent yet, so the line sits on a new chat's glow and is drawn in full ink.
     pub fresh: bool,
+    /// The project is on its way to another host, where the chat goes next: the host says so.
+    pub sync: Option<HostSync>,
+}
+
+/// A new chat's project going to another host, as its host chip says it until the chat is there.
+pub struct HostSync {
+    pub host: SharedString,
+    pub host_kind: sikemux_view::device::HostKind,
+    /// The copy is there, and the chat is moving onto it.
+    pub ready: bool,
+    /// Leaves the chat where it is.
+    pub cancel: Act,
 }
 
 /// A chat's composer: its draft, and the bar of what the chat lets the person change, as the
@@ -725,6 +737,14 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
         t.text_secondary = t.text_primary;
         t.text_tertiary = t.text_primary;
     }
+    let sync = strip.sync.map(|sync| host_sync(sync, &t, cx));
+    if sync.is_some() {
+        // Where the chat is leaves the eye to where it is going.
+        const DIMMED: f32 = 0.4;
+        t.text_secondary = t.text_secondary.opacity(DIMMED);
+        t.text_tertiary = t.text_tertiary.opacity(DIMMED);
+        t.live = t.live.opacity(DIMMED);
+    }
     let name = |chevron: bool| {
         div()
             .h(px(24.))
@@ -811,8 +831,9 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
                 )
             })
     };
-    let host = match strip.hosts {
-        Some(menu) => menu(
+    let host = match (sync, strip.hosts) {
+        (Some(sync), _) => sync,
+        (None, Some(menu)) => menu(
             BaseButton::new("composer-host")
                 .accessibility_label(t!("Host"))
                 .min_w_0()
@@ -821,7 +842,7 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
                 .child(host_name(true)),
         )
         .into_any_element(),
-        None => host_name(false).into_any_element(),
+        (None, None) => host_name(false).into_any_element(),
     };
     let has_asked_by = strip.asked_by.is_some();
     let has_listening = strip.listening.is_some();
@@ -906,6 +927,49 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
         let strip = bounds.iter().map(|part| f32::from(part.size.width)).sum();
         Drawn::keep(cx, |drawn| Drawn { strip, ..drawn });
     })
+}
+
+/// The host chip while the chat's project goes to another host: that host, a bar that slides
+/// for as long as the copy takes, and a way to stay; then that the host is ready.
+fn host_sync(sync: HostSync, t: &Tokens, cx: &App) -> AnyElement {
+    let chip = div()
+        .h(px(24.))
+        .min_w_0()
+        .px(SPACE_1H)
+        .flex()
+        .items_center()
+        .gap(SPACE_1H);
+    let words = |said: String, ink: Hsla| {
+        ui::text(said, TEXT_XS, FontWeight::NORMAL)
+            .min_w_0()
+            .truncate()
+            .text_color(ink)
+    };
+    if sync.ready {
+        return chip
+            .child(ui::icon(Icon::Check, 12.).flex_none().text_color(t.live))
+            .child(words(
+                t!("Ready on {host}", host = sync.host),
+                t.text_secondary,
+            ))
+            .into_any_element();
+    }
+    let cancel = sync.cancel;
+    chip.child(
+        ui::icon(crate::hosts::host_icon(sync.host_kind), 12.)
+            .flex_none()
+            .text_color(t.host),
+    )
+    .child(words(sync.host.to_string(), t.text_secondary).max_w(px(140.)))
+    .child(ui::sign_in::sliding_bar("composer-host-sync", 44., cx))
+    .child(words(t!("Syncing workspace…").to_owned(), t.text_tertiary))
+    .child(
+        ui::sign_in::link("composer-host-sync-cancel", t!("Cancel"), cx)
+            .flex_none()
+            .ml(SPACE_1)
+            .clicks(move |_, window, cx| cancel(window, cx)),
+    )
+    .into_any_element()
 }
 
 /// The thin slash between the host, project and branch in the line under the box.

@@ -326,14 +326,21 @@ impl Workbench {
                 project: copy.project.clone(),
             });
         let (copy, identity) = (copy.clone(), identity.map(str::to_owned));
+        let agent = agent.to_owned();
         cx.spawn(async move |bench, cx| {
             let moved = moving.await;
-            let _ = bench.update(cx, |bench, cx| match moved {
-                Ok(_) => bench.go_to_copy(&copy, identity.as_deref(), cx),
-                Err(error) => bench.notify(
-                    crate::toast::error(t!("The chat stayed where it was: {error}", error = error)),
-                    cx,
-                ),
+            let _ = bench.update(cx, |bench, cx| {
+                bench.end_chat_sync(&agent, cx);
+                match moved {
+                    Ok(_) => bench.go_to_copy(&copy, identity.as_deref(), cx),
+                    Err(error) => bench.notify(
+                        crate::toast::error(t!(
+                            "The chat stayed where it was: {error}",
+                            error = error
+                        )),
+                        cx,
+                    ),
+                }
             });
         })
         .detach();
@@ -676,7 +683,31 @@ pub enum CopyState {
     Failed,
 }
 
+/// A new chat's project on its way to another host, which the chat moves to once the copy is
+/// there: what its host chip says meanwhile.
+#[derive(Clone)]
+pub struct ChatSync {
+    /// The host it goes to, by its key, and its name.
+    pub key: String,
+    pub host: SharedString,
+    /// The copy is there, and the chat is moving onto it.
+    pub ready: bool,
+}
+
 impl Workbench {
+    /// Whether the chat `agent` still waits on its copy to the host `key`, which the person
+    /// may have called off since.
+    pub(crate) fn chat_syncs_to(&self, agent: &str, key: &str) -> bool {
+        (self.rails.chat_syncs.get(agent)).is_some_and(|sync| sync.key == key)
+    }
+
+    /// Leaves the chat `agent` where it is: the copy it waited on still lands on its host.
+    pub fn end_chat_sync(&mut self, agent: &str, cx: &mut Context<Self>) {
+        if self.rails.chat_syncs.remove(agent).is_some() {
+            self.parts.redraw_stage(cx);
+        }
+    }
+
     /// Notes on `identity`'s row how its copy to `host` goes.
     pub fn note_copy(
         &mut self,

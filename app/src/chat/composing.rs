@@ -939,7 +939,20 @@ pub(super) fn strip(
     });
     let any_other = (bench.host_choices().iter())
         .any(|option| matches!(option.choice, crate::hosts::HostChoice::Account(_)));
-    let hosts = (fresh && any_other && saved.worktree.is_none() && !saved.terminal).then(|| {
+    let sync = bench.rails.chat_syncs.get(&agent.id).map(|sync| {
+        let (chat, this) = (agent.id.clone(), cx.weak_entity());
+        super::composer::HostSync {
+            host: sync.host.clone(),
+            host_kind: bench.host_kind_by_key(&sync.key),
+            ready: sync.ready,
+            cancel: Rc::new(move |_, cx| {
+                let _ = this.update(cx, |bench, cx| bench.end_chat_sync(&chat, cx));
+            }),
+        }
+    });
+    let syncing = sync.is_some();
+    let pickable = fresh && !syncing;
+    let hosts = (pickable && any_other && saved.worktree.is_none() && !saved.terminal).then(|| {
         let here = crate::copies::HostCopy {
             place: place.clone(),
             project: saved.project.clone(),
@@ -970,7 +983,8 @@ pub(super) fn strip(
         branch: project
             .filter(|_| !elsewhere)
             .and_then(|project| Some(project.git.as_ref()?.branch.clone().into())),
-        moves: fresh.then(|| {
+        sync,
+        moves: pickable.then(|| {
             let (agent, cwd, this) = (
                 agent.id.clone(),
                 saved.cwd.to_string_lossy().into_owned(),
@@ -982,7 +996,8 @@ pub(super) fn strip(
                 crate::pickers::project_switcher::around(trigger, &agent, &cwd, place, &this)
             }) as super::composer::ChipMenu
         }),
-        worktree,
+        // A chat on its way to another host starts no worktree here.
+        worktree: worktree.filter(|_| !syncing),
         pull: crate::worktrees::head::pull_badge(bench, &agent.id, cx),
         asked_by: {
             let asks = head.map_or(&[][..], |head| head.asked_by.as_slice());

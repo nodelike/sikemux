@@ -119,6 +119,7 @@ impl Rails {
             page: TabRailPage::Agents,
             copy_leaves_uncommitted: false,
             copy_notes: HashMap::new(),
+            chat_syncs: HashMap::new(),
             keeping: None,
             all_projects: false,
             all_harnesses: false,
@@ -195,6 +196,8 @@ pub struct Rails {
     pub(crate) copy_leaves_uncommitted: bool,
     /// How each copy the person asked for went, by its project's identity, until dismissed.
     pub(crate) copy_notes: HashMap<String, crate::copies::CopyNote>,
+    /// The copy each new chat waits on before it moves to another host, by the chat.
+    pub(crate) chat_syncs: HashMap<String, crate::copies::ChatSync>,
     /// The rails' state waiting to be kept in the core's preferences, once a drag settles.
     pub(crate) keeping: Option<gpui_kit::Task<()>>,
     pub(crate) all_projects: bool,

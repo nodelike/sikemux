@@ -1,5 +1,6 @@
 //! The host picker a new chat's host opens: the hosts holding a copy of its project, which the
-//! chat can move to, then the account's other hosts, which a copy of the project goes to first.
+//! chat can move to, then the account's other hosts, which a copy of the project goes to first
+//! with nothing to confirm, as the chat's host chip says how it goes.
 
 use crate::ui::Clicks;
 use gpui_kit::base::{Popover, Selectable};
@@ -104,7 +105,7 @@ impl HostPicker {
                     uncommitted: !bench.rails.copy_leaves_uncommitted,
                     chat: Some(agent),
                 };
-                bench.copy_to(copying, cx);
+                bench.sync_chat_to(copying, cx);
             }
         });
     }
@@ -203,15 +204,12 @@ impl HostPicker {
                     .as_ref()
                     .and_then(|folded| folded.identity.clone());
                 let remote = identity.filter(|identity| identity.contains('/'));
-                let (from, verb) = match &remote {
-                    Some(remote) => (
-                        remote
-                            .split_once('/')
-                            .map_or(remote.as_str(), |(_, repo)| repo)
-                            .to_owned(),
-                        t!("Clone"),
-                    ),
-                    None => (t!("from {host}", host = self.here.host), t!("Copy")),
+                let from = match &remote {
+                    Some(remote) => remote
+                        .split_once('/')
+                        .map_or(remote.as_str(), |(_, repo)| repo)
+                        .to_owned(),
+                    None => t!("from {host}", host = self.here.host),
                 };
                 let lit = at == self.chosen;
                 let kind = self
@@ -231,7 +229,7 @@ impl HostPicker {
                             .items_center()
                             .gap(SPACE_1)
                             .child(ui::icon(Icon::Download, 11.))
-                            .child(quiet(verb.into(), lit, cx))
+                            .child(quiet(t!("Sync").into(), lit, cx))
                             .text_color(if lit { t.accent } else { t.text_tertiary })
                             .into_any_element(),
                         false => quiet(self.away(&Place::Account(host.clone()), cx), false, cx)
@@ -291,7 +289,7 @@ impl Render for HostPicker {
             .children(held)
             .when(copies < choices.len(), |popup| {
                 popup
-                    .child(list_picker::heading(t!("Copy to"), cx))
+                    .child(list_picker::heading(t!("Sync to"), cx))
                     .children(targets)
             })
     }
