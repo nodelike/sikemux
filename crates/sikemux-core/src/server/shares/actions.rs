@@ -18,8 +18,9 @@ use super::autoconnect::{identity_repo_slug, rule_matches_identity};
 use super::reconcile::{keys, keys_held_by_others, local_conflict, told};
 use super::view::{sharing, team_sharing, DetectionContext};
 use super::{
-    active, key, opted_in_identities, org_name, orgs, project_folder, project_identities,
-    share_keys, shared_via_polyrepo_parent, shared_with, shown_orgs, ShareTarget,
+    active, key, non_git_share_target, opted_in_identities, org_name, orgs, project_folder,
+    project_identities, share_keys, shared_via_polyrepo_parent, shared_with, shown_orgs,
+    ShareTarget,
 };
 
 pub(crate) async fn share(
@@ -31,9 +32,18 @@ pub(crate) async fn share(
     }
     let folder =
         project_folder(core, &params.project).ok_or("the project folder is not open in Sikemux")?;
-    let identities = project_identities(core, Path::new(&folder)).ok_or(
-        "this folder is not a git repository and contains no child git repositories to share",
-    )?;
+    let identities = project_identities(core, Path::new(&folder));
+    let non_git = if identities.is_none() {
+        non_git_share_target(core, Path::new(&folder), Some(&params.org))
+    } else {
+        None
+    };
+    if identities.is_none() && non_git.is_none() {
+        return Err(
+            "this folder is not a git repository and contains no child git repositories to share"
+                .into(),
+        );
+    }
     let host = (core.remote().core_id())
         .ok_or("this computer isn't signed in to the account, so the board can't be shared")?;
     let running = core.peer().shares.running.lock().await;
@@ -49,7 +59,8 @@ pub(crate) async fn share(
         .and_then(|list| list.allowed_repos.as_deref())
         .filter(|rules| !rules.is_empty());
     let (targets, saved_children) = match &identities {
-        ProjectIdentities::Single(identity) => (
+        None => (non_git.into_iter().collect(), None),
+        Some(ProjectIdentities::Single(identity)) => (
             vec![ShareTarget {
                 key: key(identity),
                 identity: identity.clone(),
@@ -57,7 +68,7 @@ pub(crate) async fn share(
             }],
             None,
         ),
-        ProjectIdentities::Children(all_children) => {
+        Some(ProjectIdentities::Children(all_children)) => {
             let requested = params
                 .children
                 .clone()
@@ -254,19 +265,28 @@ pub(crate) async fn unshare(
             return Ok(sharing(core, &params.project).await);
         }
     }
-    let identities = project_identities(core, Path::new(&folder))
-        .ok_or("the project has no repository to share it by")?;
+    let prev_org = shared_with(core, &folder);
+    let identities = project_identities(core, Path::new(&folder));
+    let non_git = if identities.is_none() {
+        non_git_share_target(core, Path::new(&folder), prev_org.as_deref())
+    } else {
+        None
+    };
+    if identities.is_none() && non_git.is_none() {
+        return Err("the project has no repository to share it by".into());
+    }
     let running = core.peer().shares.running.lock().await;
     let registry = shares::refresh(core)
         .await
         .ok_or("the account couldn't be reached, so the board is still shared")?;
     let others = keys_held_by_others(core, &folder);
     let mut all_keys: Vec<String> = match &identities {
-        ProjectIdentities::Single(identity) => keys(core, identity),
-        ProjectIdentities::Children(children) => children
+        Some(ProjectIdentities::Single(identity)) => keys(core, identity),
+        Some(ProjectIdentities::Children(children)) => children
             .iter()
             .flat_map(|child| keys(core, &child.identity))
             .collect(),
+        None => non_git.into_iter().map(|target| target.key).collect(),
     };
     all_keys.sort();
     all_keys.dedup();
@@ -275,7 +295,6 @@ pub(crate) async fn unshare(
         .filter(|k| !others.contains(*k))
         .cloned()
         .collect();
-    let prev_org = shared_with(core, &folder);
     let orgs = (orgs(core).into_iter().map(|org| org.id)).chain(prev_org.clone());
     let to_remove = removals(&registry, &drop_keys, orgs);
     for removal in &to_remove {

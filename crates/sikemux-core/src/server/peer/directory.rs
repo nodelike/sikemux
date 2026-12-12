@@ -185,6 +185,8 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
         }
     }
 
+    let mut member_online: HashMap<(String, String), bool> = HashMap::new();
+    let mut member_has_host: HashSet<(String, String)> = HashSet::new();
     let registry = core.peer().registry.locked().clone();
     if let Some(registry) = registry {
         for list in &registry.orgs {
@@ -197,6 +199,10 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
                 .iter()
                 .filter(|member| !member.you)
                 .map(|member| {
+                    member_online.insert(
+                        (list.org.clone(), member.id.clone()),
+                        member.online == Some(true),
+                    );
                     (
                         member.id.as_str(),
                         Teammate {
@@ -209,6 +215,9 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
                 })
                 .collect();
             for share in &list.shares {
+                if !share.host.is_empty() {
+                    member_has_host.insert((list.org.clone(), share.member.clone()));
+                }
                 let Some(repo_opt) = key_to_repo.get(&share.project) else {
                     continue;
                 };
@@ -262,16 +271,20 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
         .into_values()
         .map(|builder| {
             let shared_keys: Vec<String> = builder.shared_keys.into_iter().collect();
-            let is_online = reading.iter().any(|(open, session)| {
+            let member_key = (builder.org_id.clone(), builder.person.member.clone());
+            let has_host = member_has_host.contains(&member_key);
+            let reading_online = reading.iter().any(|(open, session)| {
                 open.org == builder.org_id
                     && session.member == builder.person.member
-                    && shared_keys.contains(&open.project)
+                    && (shared_keys.is_empty() || shared_keys.contains(&open.project))
                     && !session.task.is_finished()
                     && session.connected.load(Ordering::Acquire)
             });
+            let is_online = reading_online
+                || (has_host && member_online.get(&member_key).copied().unwrap_or(false));
             let status = if is_online {
                 TeammateStatus::Online
-            } else if !shared_keys.is_empty() {
+            } else if !shared_keys.is_empty() || has_host {
                 TeammateStatus::Offline
             } else {
                 TeammateStatus::NotSharing

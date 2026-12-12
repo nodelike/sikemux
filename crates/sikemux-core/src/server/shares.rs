@@ -216,9 +216,78 @@ pub(crate) fn project_identities(core: &Core, path: &Path) -> Option<ProjectIden
     found
 }
 
+pub(crate) fn org_space_key(org: &str) -> String {
+    key(&format!("org-space:{org}"))
+}
+
+/// Active org bound to a folderless org space (`space-org-<id>` home project).
+/// Regular local git repos inside an org space still require explicit share opt-in (Decision #94).
+pub(crate) fn space_org_of_folder(core: &Core, folder: &str) -> Option<String> {
+    let folder_path = Path::new(folder);
+    let known = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.path == folder_path)?;
+    if !known.space_home {
+        return None;
+    }
+    let space_id = known.space?;
+    let org = core
+        .workspaces()
+        .spaces()
+        .into_iter()
+        .find(|space| space.id == space_id)?
+        .org_id?;
+    active(core, &org).then_some(org)
+}
+
+/// Share target for a folderless org-space home or a non-git workspace (`ws:<uuid>`).
+pub(crate) fn non_git_share_target(
+    core: &Core,
+    path: &Path,
+    org_hint: Option<&str>,
+) -> Option<ShareTarget> {
+    if project_identities(core, path).is_some() {
+        return None;
+    }
+    let known = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.path == path)?;
+    if known.space_home {
+        let folder = path.to_string_lossy();
+        let org = org_hint
+            .map(str::to_owned)
+            .or_else(|| space_org_of_folder(core, &folder))
+            .or_else(|| shared_with(core, &folder))?;
+        let identity = format!("org-space:{org}");
+        return Some(ShareTarget {
+            key: org_space_key(&org),
+            identity,
+            child: None,
+        });
+    }
+    let ws_id = known
+        .identity
+        .filter(|id| sikemux_view::workspace::is_workspace_identity(id))?;
+    Some(ShareTarget {
+        key: key(&ws_id),
+        identity: ws_id,
+        child: None,
+    })
+}
+
 pub(crate) fn opted_in_identities(core: &Core, path: &Path) -> Vec<ShareTarget> {
     let Some(identities) = project_identities(core, path) else {
-        return Vec::new();
+        let folder = path.to_string_lossy();
+        let Some(org) = shared_with(core, &folder) else {
+            return Vec::new();
+        };
+        return non_git_share_target(core, path, Some(&org))
+            .into_iter()
+            .collect();
     };
     match identities {
         ProjectIdentities::Single(identity) => vec![ShareTarget {
@@ -341,8 +410,12 @@ pub(crate) fn paused(core: &Core, folder: &str) -> bool {
 
 pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
     let folder = core.workspaces().project_of(path);
-    let org = effective_shared_with(core, &folder).filter(|org| active(core, org))?;
-    (!opted_in_identities(core, Path::new(&folder)).is_empty()).then_some(org)
+    if let Some(org) = effective_shared_with(core, &folder).filter(|org| active(core, org)) {
+        if !opted_in_identities(core, Path::new(&folder)).is_empty() {
+            return Some(org);
+        }
+    }
+    space_org_of_folder(core, &folder)
 }
 
 pub(crate) fn shared_org(core: &Core, folder: &str) -> Option<SharedOrg> {
@@ -358,20 +431,24 @@ pub(crate) fn effective_shared_org(core: &Core, folder: &str) -> Option<SharedOr
         return Some(org);
     }
     let keys = share_keys(core, Path::new(folder));
-    if keys.is_empty() {
-        return None;
-    }
-    for known in core.workspaces().projects() {
-        let known_folder = known.path.to_string_lossy();
-        let Some(org) = shared_org(core, &known_folder) else {
-            continue;
-        };
-        let known_keys = share_keys(core, &known.path);
-        if keys.iter().any(|k| known_keys.contains(k)) {
-            return Some(org);
+    if !keys.is_empty() {
+        for known in core.workspaces().projects() {
+            let known_folder = known.path.to_string_lossy();
+            let Some(org) = shared_org(core, &known_folder) else {
+                continue;
+            };
+            let known_keys = share_keys(core, &known.path);
+            if keys.iter().any(|k| known_keys.contains(k)) {
+                return Some(org);
+            }
         }
     }
-    None
+    space_org_of_folder(core, folder)
+        .filter(|org| !hidden(core, org))
+        .map(|org| SharedOrg {
+            paused: false,
+            ..shown_org(core, org)
+        })
 }
 
 type Waiting = (ShareRegistry, Option<Takeover>);

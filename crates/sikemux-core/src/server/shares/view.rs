@@ -21,8 +21,8 @@ use super::autoconnect::{
 };
 use super::reconcile::{keys, keys_held_by_others, local_conflict};
 use super::{
-    active, effective_shared_with, hidden, key, opted_in_identities, orgs, paused, project_folder,
-    project_identities, shown_org,
+    active, effective_shared_with, hidden, key, non_git_share_target, opted_in_identities, orgs,
+    paused, project_folder, project_identities, shown_org, space_org_of_folder,
 };
 
 fn folder_display_name(path: &Path) -> String {
@@ -85,8 +85,22 @@ pub(super) fn resolved_shared_org(
     folder: &str,
     identities: Option<&ProjectIdentities>,
 ) -> Option<String> {
-    let identities = identities?;
     let setting = effective_shared_with(core, folder);
+    let Some(identities) = identities else {
+        if let Some(org) = setting {
+            return Some(org);
+        }
+        let target = non_git_share_target(core, Path::new(folder), None);
+        if let (Some(registry), Some(target)) = (registry, target) {
+            if let Some(held) = (registry.orgs.iter())
+                .find(|list| list.mine.iter().any(|mine| mine.project == target.key))
+                .map(|list| list.org.clone())
+            {
+                return Some(held);
+            }
+        }
+        return space_org_of_folder(core, folder);
+    };
     let Some(registry) = registry else {
         return setting;
     };
@@ -538,7 +552,9 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
         let folder = known.path.to_string_lossy().into_owned();
         let name = folder_display_name(&known.path);
         let identities = project_identities(core, &known.path);
-        let shareable = identities.is_some();
+        let shareable = identities.is_some()
+            || non_git_share_target(core, &known.path, None).is_some()
+            || known.space_home;
         let is_polyrepo = matches!(identities, Some(ProjectIdentities::Children(_)));
         let shared = resolved_shared_org(core, registry.as_ref(), &folder, identities.as_ref())
             .filter(|org| !hidden(core, org))
@@ -608,7 +624,11 @@ pub(crate) async fn sharing(core: &Arc<Core>, project_named: &str) -> ProjectSha
     let identities = folder
         .as_deref()
         .and_then(|folder| project_identities(core, Path::new(folder)));
-    let shareable = identities.is_some();
+    let shareable = identities.is_some()
+        || folder.as_deref().is_some_and(|folder| {
+            non_git_share_target(core, Path::new(folder), None).is_some()
+                || space_org_of_folder(core, folder).is_some()
+        });
     let shared = folder
         .as_deref()
         .and_then(|folder| {

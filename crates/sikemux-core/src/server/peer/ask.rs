@@ -286,10 +286,16 @@ pub(crate) fn with_teammates(
     let teammates = teammates_of(core, &project);
     let mut active: Vec<Value> = Vec::new();
     let mut sharing: Vec<Value> = Vec::new();
-    let mut example_target: Option<String> = None;
+    let mut example_board_target: Option<String> = None;
+    let mut example_org_target: Option<String> = None;
     for tm in &teammates {
-        if tm.status != TeammateStatus::NotSharing && example_target.is_none() {
-            example_target = Some(tm.ask_target.clone());
+        if tm.status != TeammateStatus::NotSharing {
+            if !tm.shared_keys.is_empty() && example_board_target.is_none() {
+                example_board_target = Some(tm.ask_target.clone());
+            }
+            if example_org_target.is_none() {
+                example_org_target = Some(tm.ask_target.clone());
+            }
         }
         let mut entry = json!({
             "name": tm.person.name,
@@ -339,11 +345,17 @@ pub(crate) fn with_teammates(
         }
         if !sharing.is_empty() {
             listed.insert("teammatesSharing".into(), Value::Array(sharing));
-            let note = match example_target.as_deref() {
-                Some(target) => format!(
-                    "Teammates on this shared project, read-only: agent_read(agent: \"{target}\", question: \"...\") (or \"{target}#<agent>\" / \"{target}#<task>\") asks without waking them."
+            let note = match (
+                example_board_target.as_deref(),
+                example_org_target.as_deref(),
+            ) {
+                (Some(target), _) => format!(
+                    "Teammates on this shared project, read-only: agent_read(agent: \"{target}\", question: \"...\") (or \"{target}#<agent>\" / \"{target}#<task>\") asks without waking them. Send work requests or deliverables with agent(action: \"teammate\") or route a question with ask(to: \"{target}\")."
                 ),
-                None => "Teammates in your org become askable once they share an overlapping repository."
+                (None, Some(target)) => format!(
+                    "Org teammates are reachable for work requests, deliverables, and targeted asks: agent(action: \"teammate\", to: \"{target}\", ...) or ask(to: \"{target}\", ...). Read-only agent_read unlocks once a repository is shared."
+                ),
+                (None, None) => "Org teammates become reachable once they share a repository or opt in their org workspace."
                     .to_owned(),
             };
             listed.insert("teammateActivityNote".into(), note.into());
