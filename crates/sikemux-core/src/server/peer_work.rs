@@ -12,7 +12,7 @@ use sikemux_accounts::peer::{
 use sikemux_calls::chief::{OpenChiefParams, OpenSpaceChiefParams};
 use sikemux_calls::send_teammate::{SendArtifactParams, SendDeliveryResult, SendWorkRequestParams};
 use sikemux_process::clock::epoch_ms;
-use sikemux_view::calls::{CallPage, PersonCall};
+use sikemux_view::calls::{CallPage, CallWork, PersonCall, WorkStage};
 use sikemux_view::teammates::Teammate;
 
 use crate::accounts::protocol::PeerTicket;
@@ -341,6 +341,21 @@ fn status_stage_tag(status: &WorkRequestStatus) -> &'static str {
     }
 }
 
+fn status_stage(status: &WorkRequestStatus) -> WorkStage {
+    match status {
+        WorkRequestStatus::Accepted {
+            mode: WorkRequestMode::Research,
+            ..
+        } => WorkStage::AcceptedResearch,
+        WorkRequestStatus::Accepted {
+            mode: WorkRequestMode::Build,
+            ..
+        } => WorkStage::AcceptedBuild,
+        WorkRequestStatus::Declined => WorkStage::Declined,
+        WorkRequestStatus::Done { .. } => WorkStage::Done,
+    }
+}
+
 fn status_headline(status: &WorkRequestStatus) -> &'static str {
     match status {
         WorkRequestStatus::Accepted {
@@ -492,15 +507,6 @@ pub(crate) async fn handle_work_request(
         }
         _ => format!("{who} requested: {title}"),
     };
-    let mut context_parts = Vec::new();
-    if !details.is_empty() {
-        context_parts.push(details);
-    }
-    if !files.is_empty() {
-        context_parts.push(format!("Referenced files: {}", files.join(", ")));
-    }
-    let context = (!context_parts.is_empty()).then(|| context_parts.join("\n\n"));
-
     let call_id = person_calls::raise_teammate_work_request(
         core,
         TeammateWorkRequest {
@@ -508,10 +514,12 @@ pub(crate) async fn handle_work_request(
             request_id: req.request_id,
             title,
             question,
-            details: context,
+            details: (!details.is_empty()).then_some(details),
             from_person: sender,
             from_note: (!req.project_name.is_empty()).then(|| format!("From {}", req.project_name)),
+            from_agent: req.from_agent.filter(|agent| !agent.trim().is_empty()),
             pages: call_pages,
+            files,
         },
     );
     if !saved_page_ids.is_empty() {
@@ -895,13 +903,13 @@ pub(crate) async fn handle_work_status(
     }
 
     let label = status_headline(&status.status);
-    let task_suffix = match &status.status {
-        WorkRequestStatus::Accepted {
-            task_id: Some(tid), ..
+    let task = match &status.status {
+        WorkRequestStatus::Accepted { task_id, .. } | WorkRequestStatus::Done { task_id } => {
+            *task_id
         }
-        | WorkRequestStatus::Done { task_id: Some(tid) } => format!(" (task #{tid})"),
-        _ => String::new(),
+        WorkRequestStatus::Declined => None,
     };
+    let task_suffix = task.map_or_else(String::new, |tid| format!(" (task #{tid})"));
     let note = clean_note(status.note);
     let mut message = format!(
         "{} updated work request \"{}\": {label}{task_suffix}.",
@@ -934,10 +942,14 @@ pub(crate) async fn handle_work_status(
             TeammateShare {
                 project,
                 item_id,
-                title: format!("{label} · {}", status.title),
+                title: status.title.trim().to_owned(),
                 question: message,
                 from_person: sender,
                 from_note: note,
+                work: Some(CallWork::Status {
+                    stage: status_stage(&status.status),
+                    task,
+                }),
             },
         );
     }

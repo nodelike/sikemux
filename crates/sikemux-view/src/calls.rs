@@ -229,6 +229,43 @@ pub enum CallWhy {
     Unknown,
 }
 
+/// Where a work request the person sent a teammate stands, as that teammate last said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkStage {
+    AcceptedResearch,
+    AcceptedBuild,
+    Declined,
+    Done,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a call about a teammate's work request is, beyond its words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub enum CallWork {
+    /// A teammate asks for work: the person takes it as research or a build, or discards it.
+    Request {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_agent: Option<String>,
+    },
+    /// What a teammate did with a request the person sent them.
+    Status {
+        stage: WorkStage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonCall {
@@ -305,6 +342,8 @@ pub struct PersonCall {
     pub deck_release_at: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outbound_hold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<CallWork>,
 }
 
 impl PersonCall {
@@ -332,6 +371,11 @@ impl PersonCall {
 
     pub fn is_from_teammate(&self) -> bool {
         self.from_person.is_some()
+    }
+
+    /// Whether a teammate asks for work here, to be taken as research or a build, or discarded.
+    pub fn is_work_request(&self) -> bool {
+        matches!(self.work, Some(CallWork::Request { .. }))
     }
 
     pub fn can_forward(&self) -> bool {

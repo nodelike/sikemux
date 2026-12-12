@@ -184,6 +184,7 @@ impl Question {
                 .approval
                 .as_ref()
                 .is_some_and(|approval| approval.is_budget_hold()),
+            work: None,
         }
     }
 

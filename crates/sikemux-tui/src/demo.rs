@@ -502,6 +502,7 @@ fn sample_device_view() -> DeviceView {
         lane: sikemux_view::attention::AttentionLane::Immediate,
         deck_release_at: None,
         outbound_hold: false,
+        work: None,
     };
 
     DeviceView {

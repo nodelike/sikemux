@@ -1712,6 +1712,7 @@ pub(crate) async fn handle_give_item(
                     question,
                     from_person: share_sender,
                     from_note: share_note,
+                    work: None,
                 },
             );
             core.changed(What::Read(Topic::Pages));

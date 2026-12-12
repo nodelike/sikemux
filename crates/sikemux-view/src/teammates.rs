@@ -227,6 +227,18 @@ pub struct TeamProject {
     pub asks: Option<ProjectAskSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub org_access: Vec<ProjectOrgAccess>,
+    /// What the project is where it connects with no git repository behind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_repo: Option<NoRepo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoRepo {
+    /// An org's own space, in a folder Sikemux made for it.
+    OrgSpace,
+    /// A folder the person connected as it is.
+    Folder,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

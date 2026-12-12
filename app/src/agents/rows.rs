@@ -716,6 +716,7 @@ mod tests {
                 lane: Default::default(),
                 deck_release_at: None,
                 outbound_hold: false,
+                work: None,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -762,6 +763,7 @@ mod tests {
                 lane: Default::default(),
                 deck_release_at: None,
                 outbound_hold: false,
+                work: None,
             },
         ];
 

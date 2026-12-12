@@ -26,7 +26,8 @@ use sikemux_process::sync::Locked;
 use sikemux_view::attention::AttentionLane;
 use sikemux_view::calls::{
     CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallForwarded, CallOption,
-    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
+    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, CallWork, PersonCall,
+    SnoozeCallParams,
 };
 use sikemux_view::playbook::GraduationCandidate;
 use sikemux_view::teammates::Teammate;
@@ -202,6 +203,7 @@ impl Raise {
             lane: AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: false,
+            work: None,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -1504,7 +1506,14 @@ pub fn shown(core: &Core) -> Vec<PersonCall> {
     let chiefs = (core.repo_above().chief_all)(core);
     let mut calls = core.person_calls().shown();
     for call in &mut calls {
-        call.headline = sikemux_fold::first_words(&call.question);
+        let asked_for = (call.work.as_ref())
+            .and(call.title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        call.headline = match asked_for {
+            Some(title) => title.to_owned(),
+            None => sikemux_fold::first_words(&call.question),
+        };
         for (ix, option) in call.options.iter_mut().enumerate() {
             let clean = sikemux_view::calls::strip_option_prefix(ix, &option.label);
             if clean.len() != option.label.len() {
@@ -1657,7 +1666,8 @@ pub fn mark_returned(core: &Core, id: &str, org: &str, by: Teammate) -> CoreResu
     Ok(true)
 }
 
-/// An artifact, chat snapshot, or screenshot shared by a teammate, surfaced as a Look ask.
+/// An artifact, chat snapshot, or screenshot shared by a teammate, surfaced as a Look ask; or,
+/// with `work`, what a teammate did with a work request, which has no page to open.
 pub struct TeammateShare {
     pub project: String,
     pub item_id: String,
@@ -1665,6 +1675,7 @@ pub struct TeammateShare {
     pub question: String,
     pub from_person: Teammate,
     pub from_note: Option<String>,
+    pub work: Option<CallWork>,
 }
 
 /// Raises a teammate share ask, deduplicated by `item_id`.
@@ -1696,7 +1707,7 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             from_note: share.from_note.clone(),
             forwarded: None,
             returned_by: None,
-            page: Some(CallPage {
+            page: share.work.is_none().then_some(CallPage {
                 id: share.item_id,
                 title: share.title,
             }),
@@ -1732,6 +1743,7 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             lane: AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: false,
+            work: share.work,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -1792,7 +1804,9 @@ pub struct TeammateWorkRequest {
     pub details: Option<String>,
     pub from_person: Teammate,
     pub from_note: Option<String>,
+    pub from_agent: Option<String>,
     pub pages: Vec<CallPage>,
+    pub files: Vec<String>,
 }
 
 /// Raises a teammate work-request triage ask, deduplicated by `request_id`.
@@ -1874,6 +1888,10 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             lane: AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: false,
+            work: Some(CallWork::Request {
+                files: req.files,
+                from_agent: req.from_agent,
+            }),
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2124,6 +2142,7 @@ mod tests {
             lane: sikemux_view::attention::AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: false,
+            work: None,
         }
     }
 

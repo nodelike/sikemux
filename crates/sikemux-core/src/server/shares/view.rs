@@ -5,8 +5,9 @@ use std::sync::Arc;
 use sikemux_git::remote::{identity_git_org, ProjectIdentities};
 use sikemux_view::device::AccountOrg;
 use sikemux_view::teammates::{
-    OrgChoice, ProjectOrgAccess, ProjectSharing, RepoAllowStatus, ShareSuggestion, SharedChildRepo,
-    SharedOrg, SharedWith, SuggestionReason, TeamOrg, TeamProject, TeamSharing, Teammate,
+    NoRepo, OrgChoice, ProjectOrgAccess, ProjectSharing, RepoAllowStatus, ShareSuggestion,
+    SharedChildRepo, SharedOrg, SharedWith, SuggestionReason, TeamOrg, TeamProject, TeamSharing,
+    Teammate,
 };
 
 use crate::accounts::protocol::{OrgRepoRule, OrgRepoRuleKind, OrgShareList, ShareRegistry};
@@ -550,11 +551,18 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
     let mut suggestions = Vec::new();
     for known in local_projects {
         let folder = known.path.to_string_lossy().into_owned();
-        let name = folder_display_name(&known.path);
         let identities = project_identities(core, &known.path);
-        let shareable = identities.is_some()
-            || non_git_share_target(core, &known.path, None).is_some()
-            || known.space_home;
+        let no_repo = match identities {
+            Some(_) => None,
+            None if known.space_home => Some(NoRepo::OrgSpace),
+            None => non_git_share_target(core, &known.path, None).map(|_| NoRepo::Folder),
+        };
+        // A space's own folder is one Sikemux made, so it goes by the space's name.
+        let name = match no_repo {
+            Some(NoRepo::OrgSpace) => known.name.clone(),
+            _ => folder_display_name(&known.path),
+        };
+        let shareable = identities.is_some() || no_repo.is_some();
         let is_polyrepo = matches!(identities, Some(ProjectIdentities::Children(_)));
         let shared = resolved_shared_org(core, registry.as_ref(), &folder, identities.as_ref())
             .filter(|org| !hidden(core, org))
@@ -595,6 +603,7 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
             children,
             asks,
             org_access,
+            no_repo,
         });
     }
 
