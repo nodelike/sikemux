@@ -1,0 +1,505 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use sikemux_process::sync::Locked;
+use sikemux_view::chat::{ChatTrigger, TriggerWhen};
+use sikemux_view::turn::{TurnWait, TurnWaitKind};
+
+use super::super::kept::Kept;
+use super::super::wake::Wake;
+use super::super::workspace::{Held, HeldChat};
+use super::super::Core;
+use super::dispatch::next_after;
+use super::{
+    check, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger, Saved,
+    Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE, SEEN_REQUESTS,
+};
+
+impl Triggers {
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &std::path::Path,
+        new_root: &std::path::Path,
+        old_worktrees: &std::path::Path,
+        new_worktrees: &std::path::Path,
+    ) {
+        let rebase_str = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                std::path::Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let rebase_path = |path: &std::path::Path| {
+            sikemux_process::files::rebase_project_path(
+                path,
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+        };
+        {
+            let mut saved = self.state.locked();
+            let mut changed = false;
+            for trigger in &mut saved.triggers {
+                if let Some(board) = trigger.board.as_mut() {
+                    if let Some(next) = rebase_str(board) {
+                        *board = next;
+                        changed = true;
+                    }
+                }
+                if let Some(paused) = trigger.paused.as_mut() {
+                    if let Some(next) = rebase_path(&paused.project) {
+                        paused.project = next;
+                        changed = true;
+                    }
+                    if let Some(next) = rebase_path(&paused.cwd) {
+                        paused.cwd = next;
+                        changed = true;
+                    }
+                }
+                if let Some(ci) = trigger.ci.as_mut() {
+                    if let Some(next) = rebase_str(&ci.dir) {
+                        ci.dir = next;
+                        changed = true;
+                    }
+                }
+                if let Some(check) = trigger.check.as_mut() {
+                    if let Some(next) = rebase_str(&check.dir) {
+                        check.dir = next;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.kept.save(&*saved);
+            }
+        }
+        {
+            let mut mirrored = self.mirrored.locked();
+            let mut changed = false;
+            let entries: Vec<_> = std::mem::take(&mut *mirrored).into_iter().collect();
+            for (key, list) in entries {
+                let next = match rebase_str(&key) {
+                    Some(next) => {
+                        changed = true;
+                        next
+                    }
+                    None => key,
+                };
+                mirrored.insert(next, list);
+            }
+            if changed {
+                self.mirrored_kept.save(&*mirrored);
+            }
+        }
+    }
+
+    pub(crate) fn new(data_dir: Option<&std::path::Path>) -> Self {
+        let kept = Kept::new(data_dir, FILE);
+        let saved: Saved = kept.load();
+        let mirrored_kept = Kept::new(data_dir, MIRRORED_FILE);
+        let mirrored: HashMap<String, Vec<ReplicatedTrigger>> = mirrored_kept.load();
+        let watched = Mutex::new(on_mod::watched(&saved));
+        let parked = Mutex::new(park::index(&saved));
+        Self {
+            kept,
+            state: Mutex::new(saved),
+            mirrored_kept,
+            mirrored: Mutex::new(mirrored),
+            wake: Wake::default(),
+            seen: Mutex::default(),
+            watched,
+            gathering: Mutex::default(),
+            parked,
+            ci_looking: Mutex::default(),
+            ci_recently_fired: Mutex::default(),
+        }
+    }
+
+    pub(super) fn first_time(&self, delivery_id: &str) -> bool {
+        let mut seen = self.seen.locked();
+        if seen.iter().any(|seen| seen == delivery_id) {
+            return false;
+        }
+        if seen.len() >= SEEN_REQUESTS {
+            seen.pop_front();
+        }
+        seen.push_back(delivery_id.to_owned());
+        true
+    }
+
+    pub(crate) fn shown(&self, agent_id: &str) -> Vec<ChatTrigger> {
+        self.shown_where(|trigger| trigger.prompts(agent_id) && !trigger.waits_in_line())
+    }
+
+    pub(crate) fn on_board(&self, project: &str) -> Vec<ChatTrigger> {
+        self.shown_where(|trigger| trigger.board.as_deref() == Some(project))
+    }
+
+    fn shown_where(&self, keep: impl Fn(&Trigger) -> bool) -> Vec<ChatTrigger> {
+        let state = self.state.locked();
+        let mut shown: Vec<ChatTrigger> = state
+            .triggers
+            .iter()
+            .filter(|trigger| keep(trigger))
+            .map(Trigger::shown)
+            .collect();
+        shown.sort_by_key(|trigger| trigger.next_at.unwrap_or(u64::MAX));
+        shown
+    }
+
+    pub(crate) fn next_at(&self, agent_id: &str) -> Option<u64> {
+        let state = self.state.locked();
+        state
+            .triggers
+            .iter()
+            .filter(|trigger| {
+                trigger.prompts(agent_id)
+                    && trigger.ci.is_none()
+                    && trigger.park.is_none()
+                    && trigger.rundeck.is_none()
+            })
+            .filter_map(|trigger| trigger.next_at)
+            .min()
+    }
+
+    /// Returns the agent's active self-set wait: CI, park, soonest one-shot timer, or unfired check.
+    pub(crate) fn wait_of(
+        &self,
+        agent_id: &str,
+        rested_at: u64,
+        expected: impl Fn(&str) -> Option<u64>,
+    ) -> Option<TurnWait> {
+        let state = self.state.locked();
+        let mine = || {
+            state
+                .triggers
+                .iter()
+                .filter(|trigger| trigger.prompts(agent_id) && !trigger.rests())
+                .chain(
+                    state
+                        .firing
+                        .iter()
+                        .map(|in_flight| &in_flight.trigger)
+                        .filter(|trigger| trigger.agent_id == agent_id && trigger.board.is_none()),
+                )
+        };
+        if let Some(trigger) = mine().find(|trigger| trigger.ci.is_some()) {
+            return trigger.ci.as_ref().map(|ci| TurnWait {
+                kind: TurnWaitKind::Ci,
+                what: trigger.title.clone(),
+                started_at: ci.since(),
+                expected_ms: expected(&ci.waits_on()),
+                until: None,
+                place: None,
+                by: None,
+                agent: None,
+                agents: Vec::new(),
+            });
+        }
+        if let Some((trigger, park)) =
+            mine().find_map(|trigger| Some((trigger, trigger.park.as_ref()?)))
+        {
+            return Some(TurnWait {
+                kind: park.kind(),
+                what: trigger.title.clone(),
+                started_at: park.since,
+                expected_ms: park.waits_on().and_then(|on| expected(&on)),
+                until: None,
+                place: None,
+                by: None,
+                agent: park.agent().map(str::to_owned),
+                agents: park.agent().map(str::to_owned).into_iter().collect(),
+            });
+        }
+        let soonest = mine()
+            .filter(|trigger| matches!(trigger.when, TriggerWhen::Once { .. }))
+            .filter_map(|trigger| Some((trigger, trigger.next_at?)))
+            .min_by_key(|(_, at)| *at);
+        let Some((trigger, at)) = soonest else {
+            if let Some(trigger) = mine()
+                .filter(|trigger| trigger.check.as_ref().is_some_and(|check| !check.fired()))
+                .min_by_key(|trigger| trigger.set.as_ref().map(|set| set.at))
+            {
+                return Some(TurnWait {
+                    kind: TurnWaitKind::Watch,
+                    what: trigger.title.clone(),
+                    started_at: trigger.set.as_ref().map_or(rested_at, |set| set.at),
+                    expected_ms: None,
+                    until: None,
+                    place: None,
+                    by: None,
+                    agent: None,
+                    agents: Vec::new(),
+                });
+            }
+            let trigger = state
+                .firing
+                .iter()
+                .map(|in_flight| &in_flight.trigger)
+                .find(|trigger| trigger.agent_id == agent_id && trigger.board.is_none())?;
+            return Some(TurnWait {
+                kind: match trigger.check.is_some() {
+                    true => TurnWaitKind::Watch,
+                    false => TurnWaitKind::Timer,
+                },
+                what: trigger.title.clone(),
+                started_at: rested_at,
+                expected_ms: None,
+                until: None,
+                place: None,
+                by: None,
+                agent: None,
+                agents: Vec::new(),
+            });
+        };
+        Some(TurnWait {
+            kind: TurnWaitKind::Timer,
+            what: trigger.title.clone(),
+            started_at: rested_at.min(at),
+            expected_ms: None,
+            until: Some(at),
+            place: None,
+            by: None,
+            agent: None,
+            agents: Vec::new(),
+        })
+    }
+
+    pub(crate) fn turn_ended(&self, agent_id: &str, waits: bool) {
+        let prompted = |trigger: &Trigger| {
+            trigger.prompts(agent_id) && trigger.check.as_ref().is_some_and(check::Check::prompted)
+        };
+        if !self.state.locked().triggers.iter().any(prompted) {
+            return;
+        }
+        self.change(|state| {
+            let checks = (state.triggers.iter_mut())
+                .filter(|trigger| prompted(trigger))
+                .filter_map(|trigger| trigger.check.as_mut());
+            for check in checks {
+                check.turn_ended(waits);
+            }
+        });
+    }
+
+    pub(crate) fn count(&self, agent_id: &str) -> u32 {
+        let state = self.state.locked();
+        let mine = state
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.prompts(agent_id) && !trigger.waits_in_line())
+            .count();
+        let firing = state
+            .firing
+            .iter()
+            .filter(|in_flight| {
+                in_flight.trigger.agent_id == agent_id
+                    && in_flight.trigger.board.is_none()
+                    && !in_flight.trigger.waits_in_line()
+            })
+            .count();
+        (mine + firing) as u32
+    }
+
+    pub(super) fn begin_firing(&self, core: &Arc<Core>, trigger: &Trigger) -> Option<FiringGuard> {
+        self.state.locked().start_firing(core, trigger)
+    }
+
+    pub(super) fn finish_firing(&self, token: u64) {
+        self.state
+            .locked()
+            .firing
+            .retain(|in_flight| in_flight.token != token);
+    }
+
+    pub(crate) fn titles(&self, agent_id: &str) -> Vec<String> {
+        (self.state.locked().triggers.iter())
+            .filter(|trigger| trigger.prompts(agent_id) && !trigger.waits_in_line())
+            .map(|trigger| trigger.title.clone())
+            .collect()
+    }
+
+    pub(super) fn any_paused(&self) -> bool {
+        let state = self.state.locked();
+        state
+            .triggers
+            .iter()
+            .any(|trigger| trigger.paused.is_some())
+    }
+
+    pub(crate) fn held(&self) -> Held {
+        let state = self.state.locked();
+        let mut held: Held = Vec::new();
+        for trigger in &state.triggers {
+            let Some(chat) = &trigger.paused else {
+                continue;
+            };
+            match held.iter_mut().find(|(kept, _)| kept.id() == chat.id()) {
+                Some((_, triggers)) => triggers.push(trigger.shown()),
+                None => held.push((chat.clone(), vec![trigger.shown()])),
+            }
+        }
+        for (_, triggers) in &mut held {
+            triggers.sort_by_key(|trigger| trigger.next_at.unwrap_or(u64::MAX));
+        }
+        held
+    }
+
+    pub(super) fn change<T>(&self, change: impl FnOnce(&mut Saved) -> T) -> T {
+        let mut state = self.state.locked();
+        let out = change(&mut state);
+        self.kept.save(&*state);
+        *self.watched.locked() = on_mod::watched(&state);
+        *self.parked.locked() = park::index(&state);
+        drop(state);
+        self.wake.now();
+        out
+    }
+
+    /// Pops due triggers and advances repeating schedules to their next fire time.
+    pub(super) fn take_due(&self, core: Option<&Arc<Core>>, now: u64) -> Due {
+        let mut state = self.state.locked();
+        let mut firing = Vec::new();
+        let mut looking = Vec::new();
+        let mut moved = Vec::new();
+        let mut changed = false;
+        state.triggers.retain_mut(|trigger| {
+            let Some(due) = trigger.next_at.filter(|due| *due <= now) else {
+                return true;
+            };
+            if trigger.rests() && !trigger.reopens_chat() {
+                return true;
+            }
+            changed = true;
+            if let Some(watch) = &trigger.ci {
+                looking.push(trigger.id);
+                trigger.next_at = Some(now + watch.look_again_ms());
+                return true;
+            }
+            if let Some(run) = &trigger.rundeck {
+                if now < run.gives_up_at {
+                    looking.push(trigger.id);
+                    trigger.next_at = Some((now + rundeck::LOOK_AGAIN_MS).min(run.gives_up_at));
+                    return true;
+                }
+                let mut timed_out = trigger.clone();
+                timed_out.prompt = format!("{}\n\n{}", trigger.prompt, run.timed_out(now));
+                firing.push(Firing {
+                    trigger: timed_out,
+                    late: None,
+                    last: true,
+                    request: None,
+                    in_flight: None,
+                });
+                return false;
+            }
+            if let Some(park) = &trigger.park {
+                let mut timed_out = trigger.clone();
+                timed_out.prompt = format!("{}\n\n{}", trigger.prompt, park.timed_out(now));
+                firing.push(Firing {
+                    trigger: timed_out,
+                    late: None,
+                    last: true,
+                    request: None,
+                    in_flight: None,
+                });
+                return false;
+            }
+            let late = now.saturating_sub(due) > LATE_GRACE_MS;
+            let next = next_after(&trigger.when, due, now);
+            let last = next.is_none();
+            if trigger.check.is_some() {
+                looking.push(trigger.id);
+                moved.push(trigger.clone());
+            } else if !late || (last && trigger.paused.is_none()) {
+                firing.push(Firing {
+                    trigger: trigger.clone(),
+                    late: late.then_some(Late::HostOff(due)),
+                    last,
+                    request: None,
+                    in_flight: None,
+                });
+            } else {
+                moved.push(trigger.clone());
+            }
+            trigger.next_at = next;
+            next.is_some()
+        });
+        if let Some(core) = core {
+            for item in &mut firing {
+                item.in_flight = state.start_firing(core, &item.trigger);
+            }
+        }
+        if changed {
+            self.kept.save(&*state);
+            *self.watched.locked() = on_mod::watched(&state);
+            *self.parked.locked() = park::index(&state);
+        }
+        let next = state
+            .triggers
+            .iter()
+            .filter(|trigger| !trigger.rests() || trigger.reopens_chat())
+            .filter_map(|trigger| trigger.next_at)
+            .min();
+        Due {
+            firing,
+            looking,
+            moved,
+            next,
+        }
+    }
+
+    pub(super) fn close(&self, agent_id: &str, chat: Option<HeldChat>) -> Vec<Trigger> {
+        self.change(|state| {
+            let mine = |trigger: &Trigger| trigger.prompts(agent_id);
+            if let Some(chat) = &chat {
+                for trigger in state.triggers.iter_mut().filter(|trigger| mine(trigger)) {
+                    trigger.paused = Some(chat.clone());
+                }
+                return Vec::new();
+            }
+            let (gone, kept) = std::mem::take(&mut state.triggers)
+                .into_iter()
+                .partition(|trigger| mine(trigger));
+            state.triggers = kept;
+            gone
+        })
+    }
+
+    pub(super) fn end(&self, gone: &[String]) -> Vec<Trigger> {
+        let ends = |trigger: &Trigger| {
+            (trigger.ends_with_chat() && gone.contains(&trigger.agent_id))
+                || (trigger.paused.is_some() && !trigger.outlives_chat())
+        };
+        if !self.state.locked().triggers.iter().any(ends) {
+            return Vec::new();
+        }
+        self.change(|state| {
+            let (ended, kept) = std::mem::take(&mut state.triggers)
+                .into_iter()
+                .partition(ends);
+            state.triggers = kept;
+            ended
+        })
+    }
+
+    pub(super) fn agents(&self) -> Vec<String> {
+        let mut agents: Vec<String> = self
+            .state
+            .locked()
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.ends_with_chat())
+            .map(|trigger| trigger.agent_id.clone())
+            .collect();
+        agents.sort();
+        agents.dedup();
+        agents
+    }
+}

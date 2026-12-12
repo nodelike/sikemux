@@ -1,0 +1,366 @@
+use std::sync::Arc;
+
+use sikemux_process::clock::epoch_ms;
+use sikemux_process::sync::Locked;
+use sikemux_view::chat::{FiredRequest, RequestHeader, TriggerWhen};
+
+use crate::server::changed::{ChangedCore, What};
+use crate::server::parts::Parts;
+
+use super::super::board::goal::learned;
+use super::super::chat::reset::when;
+use super::super::Core;
+use super::api::{remove_where, take_for_firing};
+use super::dispatch::{fire, on_board, show};
+use super::{
+    ci, github, park, Firing, Trigger, MAX_HELD_REQUESTS, MAX_REQUEST_BYTES, MAX_TRIGGERS,
+};
+
+pub(crate) fn park_in_line(
+    core: &Arc<Core>,
+    agent_id: &str,
+    project: &str,
+    cwd: &str,
+    command: &str,
+) {
+    line_left(core, agent_id, cwd, command);
+    let now = epoch_ms();
+    let at = now + park::DEFAULT_TIMEOUT_SECONDS * 1000;
+    let park = park::Park::in_line(core, project, cwd, command);
+    let trigger = core.triggers().change(|state| {
+        state.next_id += 1;
+        let trigger = Trigger {
+            id: state.next_id,
+            agent_id: agent_id.to_owned(),
+            board: None,
+            title: format!("{command} in line"),
+            prompt: format!("Your turn for `{command}` came on this host."),
+            when: TriggerWhen::Once { at },
+            next_at: Some(at),
+            hook_id: None,
+            paused: None,
+            ci: None,
+            park: Some(park),
+            rundeck: None,
+            check: None,
+            watch: None,
+            stopped: None,
+            set: Some(learned(core, Some(agent_id))),
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+        };
+        state.triggers.push(trigger.clone());
+        trigger
+    });
+    show(core, &trigger);
+}
+
+pub(crate) fn park_for_thing(
+    core: &Arc<Core>,
+    agent_id: &str,
+    project: &str,
+    name: &str,
+    label: &str,
+) {
+    let mine = |trigger: &Trigger| {
+        trigger.agent_id == agent_id
+            && (trigger.park.as_ref()).is_some_and(|park| park.is_thing(project, name))
+    };
+    remove_where(core, mine);
+    let at = epoch_ms() + park::DEFAULT_TIMEOUT_SECONDS * 1000;
+    let park = park::Park::for_thing(core, project, name);
+    let trigger = core.triggers().change(|state| {
+        state.next_id += 1;
+        let trigger = Trigger {
+            id: state.next_id,
+            agent_id: agent_id.to_owned(),
+            board: None,
+            title: label.to_owned(),
+            prompt: format!("{label} is free for you now."),
+            when: TriggerWhen::Once { at },
+            next_at: Some(at),
+            hook_id: None,
+            paused: None,
+            ci: None,
+            park: Some(park),
+            rundeck: None,
+            check: None,
+            watch: None,
+            stopped: None,
+            set: Some(learned(core, Some(agent_id))),
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+        };
+        state.triggers.push(trigger.clone());
+        trigger
+    });
+    show(core, &trigger);
+}
+
+pub(crate) fn in_use_freed(
+    core: &Arc<Core>,
+    agent_id: &str,
+    project: &str,
+    name: &str,
+    label: &str,
+) {
+    let parked = |trigger: &Trigger| {
+        trigger.agent_id == agent_id
+            && (trigger.park.as_ref()).is_some_and(|park| park.is_thing(project, name))
+    };
+    let Some((mut trigger, in_flight)) = take_for_firing(core, parked) else {
+        return;
+    };
+    trigger.prompt = format!(
+        "{label} is free for you now. Call hold with \"{name}\" to take it: Sikemux keeps it for you {} s, then hands it to the next in line.",
+        super::super::line::ROOM_KEPT_MS / 1000
+    );
+    tokio::spawn(fire(
+        core.clone(),
+        Firing {
+            trigger,
+            late: None,
+            last: true,
+            request: None,
+            in_flight,
+        },
+    ));
+}
+
+pub(crate) fn line_turn_came(core: &Arc<Core>, agent_id: &str, cwd: &str, command: &str) {
+    let parked = |trigger: &Trigger| {
+        trigger.agent_id == agent_id
+            && (trigger.park.as_ref()).is_some_and(|park| park.is_line(cwd, command))
+    };
+    let Some((mut trigger, in_flight)) = take_for_firing(core, parked) else {
+        return;
+    };
+    trigger.prompt = format!(
+        "Your turn for `{command}` came on this host. Run it again now, in {cwd}: the host keeps room for it for {} s, then gives the room to the next in line.",
+        super::super::line::ROOM_KEPT_MS / 1000
+    );
+    tokio::spawn(fire(
+        core.clone(),
+        Firing {
+            trigger,
+            late: None,
+            last: true,
+            request: None,
+            in_flight,
+        },
+    ));
+}
+
+pub(crate) fn line_left(core: &Arc<Core>, agent_id: &str, cwd: &str, command: &str) {
+    remove_where(core, |trigger: &Trigger| {
+        trigger.agent_id == agent_id
+            && (trigger.park.as_ref()).is_some_and(|park| park.is_line(cwd, command))
+    });
+}
+
+pub(crate) fn mod_removed(core: &Arc<Core>, mod_id: &str) {
+    if !core.triggers().watched.locked().contains(mod_id) {
+        return;
+    }
+    let on_it = |trigger: &Trigger| {
+        trigger
+            .watch
+            .as_ref()
+            .is_some_and(|watch| watch.is_on(mod_id))
+    };
+    let gone: Vec<Trigger> = core.triggers().change(|state| {
+        let (gone, kept) = std::mem::take(&mut state.triggers)
+            .into_iter()
+            .partition(on_it);
+        state.triggers = kept;
+        gone
+    });
+    gone.iter().for_each(|trigger| show(core, trigger));
+}
+
+pub(crate) fn pushed(
+    core: &super::super::Core,
+    dir: &std::path::Path,
+    agents: &[String],
+    tip: &str,
+) {
+    let (Some(core), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) else {
+        return;
+    };
+    let (dir, agents, tip) = (
+        dir.to_string_lossy().into_owned(),
+        agents.to_vec(),
+        tip.to_owned(),
+    );
+    runtime.spawn(async move {
+        if let Some(watch) = ci::after_push(&core, dir, agents, tip).await {
+            watch_after_push(&core, watch);
+        }
+    });
+}
+
+fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
+    let now = epoch_ms();
+    core.triggers().change(|state| {
+        let mut same_run = None;
+        for (at, trigger) in state.triggers.iter_mut().enumerate() {
+            let Some(other) = trigger.ci.as_mut().filter(|other| other.after_push()) else {
+                continue;
+            };
+            match other.same_run(&watch) {
+                true => same_run = Some(at),
+                false if other.same_repo(&watch) => other.forget(watch.pushed_by()),
+                false => {}
+            }
+        }
+        match (same_run, watch.pushed_by().first().cloned()) {
+            (Some(at), _) => {
+                let same = state.triggers.get_mut(at).and_then(|same| same.ci.as_mut());
+                if let Some(other) = same {
+                    other.join(watch.pushed_by());
+                }
+            }
+            (None, Some(agent_id)) if state.triggers.len() < MAX_TRIGGERS => {
+                state.next_id += 1;
+                state.triggers.push(Trigger {
+                    id: state.next_id,
+                    agent_id,
+                    board: None,
+                    title: format!("CI after the push of {}", watch.shown()),
+                    prompt: String::new(),
+                    when: TriggerWhen::Ci { on: watch.shown() },
+                    next_at: Some(now + watch.look_again_ms()),
+                    hook_id: None,
+                    paused: None,
+                    ci: Some(watch),
+                    park: None,
+                    rundeck: None,
+                    check: None,
+                    watch: None,
+                    stopped: None,
+                    set: None,
+                    held: Vec::new(),
+                    dropped: 0,
+                    from_github: false,
+                });
+            }
+            (None, _) => {}
+        }
+        state.triggers.retain(|trigger| {
+            !(trigger.ci.as_ref()).is_some_and(|ci| ci.after_push() && ci.pushed_by().is_empty())
+        });
+    });
+    core.changed(What::Read(super::super::changed::Topic::Playbook));
+    super::super::codehost::ci::start(core);
+}
+
+pub(crate) struct HookDelivery {
+    pub hook_id: String,
+    pub delivery_id: String,
+    pub received_at: u64,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub query: String,
+    pub body: Vec<u8>,
+}
+
+/// Deduplicates and dispatches an incoming webhook delivery to its trigger or board.
+pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), String> {
+    if !core.triggers().first_time(&delivery.delivery_id) {
+        return Ok(());
+    }
+    let trigger = core
+        .triggers()
+        .state
+        .locked()
+        .triggers
+        .iter()
+        .find(|trigger| trigger.hook_id.as_deref() == Some(delivery.hook_id.as_str()))
+        .cloned();
+    let Some(trigger) = trigger else {
+        let core = core.clone();
+        tokio::spawn(async move {
+            drop(super::super::hooks::remove_hook(&core, &delivery.hook_id).await)
+        });
+        return Ok(());
+    };
+    let from_github =
+        (delivery.headers.iter()).any(|(name, _)| name.eq_ignore_ascii_case("x-github-event"));
+    if from_github && !trigger.from_github {
+        core.triggers().change(|state| {
+            if let Some(kept) = (state.triggers.iter_mut()).find(|kept| kept.id == trigger.id) {
+                kept.from_github = true;
+            }
+        });
+        core.changed(What::Read(super::super::changed::Topic::Playbook));
+    }
+    if trigger.paused.is_some() && trigger.stopped.is_none() {
+        let request = fired_request(delivery);
+        core.triggers().change(|state| {
+            let Some(kept) = (state.triggers.iter_mut()).find(|kept| kept.id == trigger.id) else {
+                return;
+            };
+            kept.held.push(request);
+            if kept.held.len() > MAX_HELD_REQUESTS {
+                kept.held.remove(0);
+                kept.dropped += 1;
+            }
+        });
+        return Ok(());
+    }
+    if trigger.rests() {
+        return Ok(());
+    }
+    if let Some(project) = trigger.board.clone() {
+        let subject = match github::read(&delivery.headers, &delivery.body) {
+            github::Read::Quiet => return Ok(()),
+            github::Read::About(subject) => subject,
+            github::Read::Elsewhere => None,
+        };
+        let request = fired_request(delivery);
+        let core = core.clone();
+        tokio::spawn(
+            async move { on_board(core, &trigger, &project, Some(&request), subject).await },
+        );
+        return Ok(());
+    }
+    let in_flight = core.triggers().begin_firing(core, &trigger);
+    let firing = Firing {
+        trigger,
+        late: None,
+        last: false,
+        request: Some(fired_request(delivery)),
+        in_flight,
+    };
+    tokio::spawn(fire(core.clone(), firing));
+    Ok(())
+}
+
+fn fired_request(delivery: HookDelivery) -> FiredRequest {
+    let (sender, summary) = github::named(&delivery.headers, &delivery.body);
+    let mut body = String::from_utf8_lossy(&delivery.body).into_owned();
+    if body.len() > MAX_REQUEST_BYTES {
+        let mut cut = MAX_REQUEST_BYTES;
+        while !body.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        body.truncate(cut);
+        body.push_str("\n[the rest of the body was cut]");
+    }
+    FiredRequest {
+        method: delivery.method,
+        received: when(delivery.received_at),
+        query: delivery.query,
+        headers: delivery
+            .headers
+            .into_iter()
+            .map(|(name, value)| RequestHeader { name, value })
+            .collect(),
+        body,
+        body_tree: None,
+        sender,
+        summary,
+    }
+}

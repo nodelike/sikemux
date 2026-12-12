@@ -1,0 +1,529 @@
+use std::sync::Arc;
+
+use serde_json::Value;
+use sikemux_fold::trigger as fired;
+use sikemux_process::clock::epoch_ms;
+use sikemux_process::sync::Locked;
+use sikemux_view::chat::{FiredRequest, TriggerFired, TriggerWhen};
+
+use crate::server::changed::{ChangedCore, What};
+use crate::server::chat_state::ChatParts;
+use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
+use crate::server::workspace_state::WorkspaceParts;
+
+use super::super::board::Subject;
+use super::super::chat::reset::{calendar, when, WallClock, Zone};
+use super::super::messages;
+use super::super::workspace::HeldChat;
+use super::super::Core;
+use super::api::unhook;
+use super::{
+    check, ci, on_mod, rundeck, Due, Firing, Late, ReplicatedTrigger, Trigger, MAX_HELD_REQUESTS,
+};
+
+/// Computes the next fire timestamp after `now` for a trigger due at `due`.
+pub(crate) fn next_after(when: &TriggerWhen, due: u64, now: u64) -> Option<u64> {
+    match when {
+        TriggerWhen::Once { .. }
+        | TriggerWhen::Webhook { .. }
+        | TriggerWhen::Ci { .. }
+        | TriggerWhen::Mod { .. } => None,
+        TriggerWhen::Every { seconds } => {
+            let step = seconds * 1000;
+            let behind = now.saturating_sub(due) / step + 1;
+            Some(due + behind * step)
+        }
+        TriggerWhen::Daily { minute, weekdays } => next_daily(*minute, weekdays, now),
+    }
+}
+
+pub(super) fn next_daily(minute: u32, weekdays: &[u8], now: u64) -> Option<u64> {
+    let clock = WallClock {
+        zone: Zone::Host,
+        date: None,
+        hour: (minute / 60) as i32,
+        minute: (minute % 60) as i32,
+    };
+    (0..=7)
+        .filter_map(|days_later| clock.on_day(now, days_later))
+        .filter(|at| *at > now)
+        .find(|at| {
+            weekdays.is_empty()
+                || calendar(*at, Zone::Host)
+                    .is_some_and(|tm| weekdays.contains(&(tm.tm_wday as u8)))
+        })
+}
+
+pub(crate) fn pause(core: &Core, agent_id: &str, chat: Option<HeldChat>) {
+    if core.triggers().count(agent_id) == 0 {
+        return;
+    }
+    let gone = core.triggers().close(agent_id, chat);
+    gone.iter().for_each(|trigger| unhook(core, trigger));
+    core.changed(What::View);
+}
+
+/// Reattaches paused triggers to resumed chats, firing missed one-shots and held webhooks.
+pub(crate) fn resume(core: &Arc<Core>) {
+    if !core.triggers().any_paused() {
+        return;
+    }
+    let holders = core.workspaces().holders();
+    let now = epoch_ms();
+    let (resumed, missed, held) = core.triggers().change(|state| {
+        let (mut resumed, mut missed, mut held) = (Vec::new(), Vec::new(), Vec::new());
+        state.triggers.retain_mut(|trigger| {
+            let chat = trigger.paused.as_ref().map(HeldChat::id);
+            let Some(holder) = chat.and_then(|chat| holders.get(&chat)) else {
+                return true;
+            };
+            trigger.agent_id = holder.clone();
+            trigger.paused = None;
+            let dropped = std::mem::take(&mut trigger.dropped);
+            let requests = std::mem::take(&mut trigger.held);
+            held.extend(
+                requests
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, request)| Firing {
+                        trigger: trigger.clone(),
+                        late: Some(Late::Held(if index == 0 { dropped } else { 0 })),
+                        last: false,
+                        request: Some(request),
+                        in_flight: None,
+                    }),
+            );
+            resumed.push(trigger.clone());
+            if trigger.watch.is_some() {
+                return true;
+            }
+            if trigger.ci.is_some() || trigger.rundeck.is_some() {
+                trigger.next_at = Some(now);
+                return true;
+            }
+            if trigger.park.is_some() {
+                return true;
+            }
+            let Some(due) = trigger.next_at.filter(|due| *due <= now) else {
+                return true;
+            };
+            trigger.next_at = next_after(&trigger.when, due, now);
+            if trigger.next_at.is_some() {
+                return true;
+            }
+            missed.push(Firing {
+                trigger: trigger.clone(),
+                late: Some(Late::ChatClosed(due)),
+                last: true,
+                request: None,
+                in_flight: None,
+            });
+            false
+        });
+        for item in missed.iter_mut().chain(&mut held) {
+            item.in_flight = state.start_firing(core, &item.trigger);
+        }
+        (resumed, missed, held)
+    });
+    for trigger in &resumed {
+        show(core, trigger);
+    }
+    if resumed.iter().any(|trigger| trigger.park.is_some()) {
+        core.harness().changed();
+    }
+    for trigger in &resumed {
+        if trigger.watch.as_ref().is_some_and(on_mod::Watch::waiting) {
+            on_mod::gather(core, trigger.id);
+        }
+    }
+    for firing in missed {
+        tokio::spawn(fire(core.clone(), firing));
+    }
+    if !held.is_empty() {
+        let core = core.clone();
+        tokio::spawn(async move {
+            for firing in held {
+                fire(core.clone(), firing).await;
+            }
+        });
+    }
+}
+
+pub(crate) fn settle(core: &Arc<Core>) {
+    let gone: Vec<String> = core
+        .triggers()
+        .agents()
+        .into_iter()
+        .filter(|agent_id| core.workspaces().closed(agent_id))
+        .collect();
+    let ended = core.triggers().end(&gone);
+    for trigger in &ended {
+        unhook(core, trigger);
+        show(core, trigger);
+    }
+    let Due {
+        firing,
+        looking,
+        moved,
+        next,
+    } = core.triggers().take_due(Some(core), epoch_ms());
+    if let Some(next) = next {
+        core.triggers().wake.at(next);
+    }
+    for id in looking {
+        tokio::spawn(look(core.clone(), id));
+    }
+    for trigger in firing.iter().map(|firing| &firing.trigger).chain(&moved) {
+        show(core, trigger);
+    }
+    for firing in firing {
+        tokio::spawn(fire(core.clone(), firing));
+    }
+}
+
+pub(super) async fn on_board(
+    core: Arc<Core>,
+    trigger: &Trigger,
+    project: &str,
+    request: Option<&FiredRequest>,
+    subject: Option<Subject>,
+) {
+    let details = match request {
+        Some(request) => format!("{}\n\n{}", trigger.prompt, fired::request_text(request)),
+        None => trigger.prompt.clone(),
+    };
+    let here = core.remote().core_id().unwrap_or_default();
+    let fired = (trigger.id, here.as_str());
+    let title = &trigger.title;
+    match super::super::board::add_for_trigger(&core, project, fired, title, &details, subject) {
+        Ok(went) => {
+            super::super::board::hand_off::carry(core.clone(), project.to_owned(), went).await
+        }
+        Err(error) => eprintln!(
+            "sikemux core: trigger {} added no card to {project}'s board: {error}",
+            trigger.id
+        ),
+    }
+}
+
+pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
+    let _in_flight = firing.in_flight.take();
+    if firing.trigger.paused.is_some() {
+        let closed = firing.trigger.agent_id.clone();
+        match super::super::launching::reopen_agent(&core, closed.clone()).await {
+            Ok(taken) => firing.trigger.agent_id = taken.agent_id,
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: trigger {} could not take up its closed chat {closed}: {error}",
+                    firing.trigger.id
+                );
+                return;
+            }
+        }
+    }
+    let trigger = &firing.trigger;
+    if let Some(project) = &trigger.board {
+        on_board(
+            core.clone(),
+            trigger,
+            project,
+            firing.request.as_ref(),
+            None,
+        )
+        .await;
+        return;
+    }
+    let mut prompt = trigger.prompt.clone();
+    match firing.late {
+        Some(Late::HostOff(due)) => prompt.push_str(&format!(
+            "\n\n(This was due {}, while this host was off.)",
+            when(due)
+        )),
+        Some(Late::ChatClosed(due)) => prompt.push_str(&format!(
+            "\n\n(This was due {}, while this chat was closed.)",
+            when(due)
+        )),
+        Some(Late::Held(0)) => {
+            prompt.push_str("\n\n(This request came while this chat was closed.)")
+        }
+        Some(Late::Held(dropped)) => prompt.push_str(&format!(
+            "\n\n(This request came while this chat was closed. {dropped} earlier {} came too and {} dropped, as a closed chat keeps only the last {MAX_HELD_REQUESTS}.)",
+            if dropped == 1 { "one" } else { "ones" },
+            if dropped == 1 { "was" } else { "were" },
+        )),
+        None => {}
+    }
+    let text = fired::text(&TriggerFired {
+        title: trigger.title.clone(),
+        prompt,
+        request: firing.request.clone(),
+    });
+    let after = match (firing.last, &firing.request) {
+        (true, _) => "It will not fire again.".to_owned(),
+        (false, Some(_)) => format!(
+            "It fires on each request to its address; trigger_remove {} stops it.",
+            trigger.id
+        ),
+        (false, None) if trigger.watch.is_some() => format!(
+            "It fires again on the next changes; trigger_remove {} stops it.",
+            trigger.id
+        ),
+        (false, None) => core
+            .triggers()
+            .shown(&trigger.agent_id)
+            .iter()
+            .find(|shown| shown.id == trigger.id)
+            .and_then(|shown| shown.next_at)
+            .map_or_else(String::new, |next| {
+                format!(
+                    "It fires again {}; trigger_remove {} stops it.",
+                    when(next),
+                    trigger.id
+                )
+            }),
+    };
+    let note = match trigger.by_person() {
+        true => format!(
+            "Sent by trigger {} that the person set up for this chat, not typed by them now. {after}",
+            trigger.id
+        ),
+        false => format!(
+            "Sent by trigger {} that this chat set with trigger_add, not by the person or another agent. {after}",
+            trigger.id
+        ),
+    };
+    if let Err(error) = messages::from_trigger(
+        &core,
+        trigger.agent_id.clone(),
+        text,
+        note.trim().to_owned(),
+    )
+    .await
+    {
+        eprintln!(
+            "sikemux core: trigger {} did not reach chat {}: {error}",
+            trigger.id, trigger.agent_id
+        );
+    }
+}
+
+async fn look(core: Arc<Core>, id: u64) {
+    let (checks, rundeck) = {
+        let state = core.triggers().state.locked();
+        let trigger = state.triggers.iter().find(|trigger| trigger.id == id);
+        trigger.map_or((false, false), |trigger| {
+            (trigger.check.is_some(), trigger.rundeck.is_some())
+        })
+    };
+    match (checks, rundeck) {
+        (true, _) => check::look(core, id).await,
+        (_, true) => rundeck::look(core, id).await,
+        _ => ci::look(core, id, true).await,
+    }
+}
+
+pub(super) fn show(core: &Core, trigger: &Trigger) {
+    core.changed(What::Read(super::super::changed::Topic::Playbook));
+    super::super::hosts::route::rows_moved(core);
+    if trigger.is_replicable() {
+        if let Some(arc) = core.arc() {
+            let identity = if let Some(board) = &trigger.board {
+                core.workspaces()
+                    .projects()
+                    .into_iter()
+                    .find(|project| project.path.as_os_str() == board.as_str())
+                    .and_then(|project| project.identity)
+            } else {
+                core.workspaces()
+                    .projects()
+                    .into_iter()
+                    .find(|project| project.chief.as_deref() == Some(trigger.agent_id.as_str()))
+                    .and_then(|project| project.identity)
+            };
+            if let Some(identity) = identity {
+                super::super::hosts::record::triggers_changed(&arc, vec![identity]);
+            }
+        }
+    }
+    if let Some(project) = &trigger.board {
+        super::super::board::triggers_changed(core, project);
+        return;
+    }
+    if let Some(feed) = core.chats().heard(&trigger.agent_id) {
+        feed.set_triggers(core.triggers().shown(&trigger.agent_id));
+    }
+    core.changed(What::View);
+}
+
+/// Serializes durable board and chief triggers for replication to linked hosts.
+pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
+    let project = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.identity.as_deref() == Some(identity))?;
+    let folder = project.path.to_string_lossy();
+    let chief = project.chief.as_deref();
+    let state = core.triggers().state.locked();
+    let list: Vec<ReplicatedTrigger> = state
+        .triggers
+        .iter()
+        .filter(|trigger| {
+            trigger.is_replicable()
+                && (trigger.board.as_deref() == Some(folder.as_ref())
+                    || (trigger.board.is_none() && chief.is_some_and(|id| trigger.agent_id == id)))
+        })
+        .map(|trigger| ReplicatedTrigger {
+            for_board: trigger.board.is_some(),
+            title: trigger.title.clone(),
+            prompt: trigger.prompt.clone(),
+            when: trigger.when.clone(),
+            next_at: trigger.next_at,
+            check: trigger.check.clone(),
+            watch: trigger.watch.clone(),
+            stopped: trigger.stopped,
+            set: trigger.set.clone(),
+        })
+        .collect();
+    serde_json::to_value(list).ok()
+}
+
+pub(crate) fn mirror(core: &Core, identity: &str, value: Value) -> Result<(), String> {
+    let list: Vec<ReplicatedTrigger> = serde_json::from_value(value)
+        .map_err(|error| format!("unreadable triggers copy: {error}"))?;
+    let save = {
+        let mut mirrored = core.triggers().mirrored.locked();
+        if list.is_empty() {
+            mirrored.remove(identity);
+        } else {
+            mirrored.insert(identity.to_owned(), list);
+        }
+        core.triggers().mirrored_kept.prepare(&*mirrored)
+    };
+    if let Some(save) = save {
+        save.write_blocking();
+    }
+    Ok(())
+}
+
+/// Promotes dormant mirrored triggers into active triggers when this host takes over as home.
+pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief_id: &str) {
+    let taken = {
+        let mut mirrored = core.triggers().mirrored.locked();
+        let list = mirrored.remove(identity);
+        let save = list
+            .as_ref()
+            .and_then(|_| core.triggers().mirrored_kept.prepare(&*mirrored));
+        (list, save)
+    };
+    if let Some(save) = taken.1 {
+        save.write_blocking();
+    }
+    let Some(list) = taken.0.filter(|list| !list.is_empty()) else {
+        return;
+    };
+    let now = epoch_ms();
+    core.triggers().change(|state| {
+        for item in list {
+            let duplicate = state.triggers.iter().any(|existing| {
+                existing.board.is_some() == item.for_board
+                    && existing.title == item.title
+                    && existing.prompt == item.prompt
+                    && existing.when == item.when
+                    && if item.for_board {
+                        existing.board.as_deref() == Some(project_folder)
+                    } else {
+                        existing.agent_id == chief_id
+                    }
+            });
+            if duplicate {
+                continue;
+            }
+            state.next_id += 1;
+            let next_at = match item.next_at {
+                Some(at) if at > now => Some(at),
+                Some(at) => next_after(&item.when, at, now).or(Some(now)),
+                None => None,
+            };
+            state.triggers.push(Trigger {
+                id: state.next_id,
+                agent_id: chief_id.to_owned(),
+                board: item.for_board.then(|| project_folder.to_owned()),
+                title: item.title,
+                prompt: item.prompt,
+                when: item.when,
+                next_at,
+                hook_id: None,
+                paused: None,
+                ci: None,
+                park: None,
+                rundeck: None,
+                check: item.check,
+                watch: item.watch,
+                stopped: item.stopped,
+                set: item.set,
+                held: Vec::new(),
+                dropped: 0,
+                from_github: false,
+            });
+        }
+    });
+    core.triggers().wake.now();
+    super::super::board::triggers_changed(core, project_folder);
+    core.changed(What::Read(super::super::changed::Topic::Playbook));
+}
+
+/// Demotes active replicated triggers into `mirrored` when another host takes over the project.
+pub(crate) fn stood_down(
+    core: &Core,
+    identity: Option<&str>,
+    project_folder: &str,
+    chief_id: &str,
+) {
+    let removed: Vec<Trigger> = core.triggers().change(|state| {
+        let mut demoted = Vec::new();
+        let mut kept = Vec::with_capacity(state.triggers.len());
+        for trigger in state.triggers.drain(..) {
+            let matches = trigger.is_replicable()
+                && (trigger.board.as_deref() == Some(project_folder)
+                    || (trigger.board.is_none() && trigger.agent_id == chief_id));
+            if matches {
+                demoted.push(trigger);
+            } else {
+                kept.push(trigger);
+            }
+        }
+        state.triggers = kept;
+        demoted
+    });
+    if removed.is_empty() {
+        return;
+    }
+    if let Some(identity) = identity {
+        let list: Vec<ReplicatedTrigger> = removed
+            .into_iter()
+            .map(|trigger| ReplicatedTrigger {
+                for_board: trigger.board.is_some(),
+                title: trigger.title,
+                prompt: trigger.prompt,
+                when: trigger.when,
+                next_at: trigger.next_at,
+                check: trigger.check,
+                watch: trigger.watch,
+                stopped: trigger.stopped,
+                set: trigger.set,
+            })
+            .collect();
+        let save = {
+            let mut mirrored = core.triggers().mirrored.locked();
+            mirrored.entry(identity.to_owned()).or_insert(list);
+            core.triggers().mirrored_kept.prepare(&*mirrored)
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+    }
+    super::super::board::triggers_changed(core, project_folder);
+    core.changed(What::Read(super::super::changed::Topic::Playbook));
+}
