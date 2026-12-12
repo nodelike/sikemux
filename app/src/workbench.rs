@@ -274,22 +274,24 @@ impl Workbench {
         crate::ui::clock::follow(window, cx);
         #[cfg(target_os = "linux")]
         crate::xwayland_scale::follow(window, cx);
-        let (power_changed, mut power) = mpsc::unbounded_channel();
-        crate::battery::watch(move || {
-            let _ = power_changed.send(());
-        });
-        cx.spawn(async move |this, cx| {
-            while power.recv().await.is_some() {
-                let read = |bench: &mut Self, cx: &mut Context<Self>| {
-                    bench.battery = crate::battery::read();
-                    bench.parts.redraw(&bench.parts.bar, cx);
-                };
-                if this.update(cx, read).is_err() {
-                    break;
+        if !cx.background_executor().is_test() {
+            let (power_changed, mut power) = mpsc::unbounded_channel();
+            crate::battery::watch(move || {
+                let _ = power_changed.send(());
+            });
+            cx.spawn(async move |this, cx| {
+                while power.recv().await.is_some() {
+                    let read = |bench: &mut Self, cx: &mut Context<Self>| {
+                        bench.battery = crate::battery::read();
+                        bench.parts.redraw(&bench.parts.bar, cx);
+                    };
+                    if this.update(cx, read).is_err() {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let mut batch = vec![update];
