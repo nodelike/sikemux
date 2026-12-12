@@ -3593,6 +3593,7 @@ export const schema = {
         },
         title: { type: "string" },
         sharedBy: { type: "string" },
+        kind: { type: "string" },
         manifestSize: {
           description:
             "Byte length of the sealed manifest text to upload directly to R2.",

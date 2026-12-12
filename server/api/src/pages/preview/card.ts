@@ -15,6 +15,7 @@ export interface Card {
   id: string;
   title: string;
   sharedBy: string | null;
+  kind?: string | null;
 }
 
 const LEFT = 70;
@@ -57,8 +58,8 @@ function place(svg: string, x: number, y: number, height: number): string {
   return `<svg x="${x}" y="${y}" width="${(wide / tall) * height}" height="${height}" viewBox="${box}">${drawing}</svg>`;
 }
 
-function byLine(author: string | null, y: number): string {
-  if (!author) return text(KIND, LEFT, y, BY_SIZE, 400, KIND_INK);
+function byLine(author: string | null, kind: string, y: number): string {
+  if (!author) return text(kind, LEFT, y, BY_SIZE, 400, KIND_INK);
   const name = shorten(fonts[500], author, BY_SIZE, NAME_WIDTH);
   const initial = (Array.from(name)[0] ?? "").toUpperCase();
   const after = 124 + fonts[500].width(name, BY_SIZE) + 14;
@@ -66,16 +67,21 @@ function byLine(author: string | null, y: number): string {
     `<circle cx="91" cy="${y - AVATAR_OFFSET}" r="${AVATAR_RADIUS}" fill="#23232a"/>`,
     text(initial, 91, y - 1.5, 21, 600, "#cdb6ff", 'text-anchor="middle"'),
     text(name, 124, y, BY_SIZE, 500, NAME_INK),
-    text(`·  ${KIND}`, after, y, BY_SIZE, 400, KIND_INK),
+    text(`·  ${kind}`, after, y, BY_SIZE, 400, KIND_INK),
   ].join("");
 }
 
-function leftColumn(title: string, sharedBy: string | null): string {
+function leftColumn(
+  title: string,
+  sharedBy: string | null,
+  rawKind: string | null | undefined,
+): string {
   const { size, lines } = layTitle(fonts[600], title, TITLE);
   const apart = size * LINE_HEIGHT;
   const cap = size * CAP_RATIO;
   const titleHeight = cap + (lines.length - 1) * apart;
   const author = sharedBy ? fonts[500].drawable(sharedBy) : null;
+  const kind = (rawKind ? fonts[400].drawable(rawKind) : null) ?? KIND;
   const byAbove = author ? AVATAR_RADIUS + AVATAR_OFFSET : BY_SIZE * CAP_RATIO;
   const byBelow = author ? AVATAR_RADIUS - AVATAR_OFFSET : 0;
   const totalHeight = titleHeight + BY_GAP + byAbove + byBelow;
@@ -88,12 +94,12 @@ function leftColumn(title: string, sharedBy: string | null): string {
       .map((line, i) =>
         text(line, LEFT, first + i * apart, size, 600, INK, spacing),
       )
-      .join("") + byLine(author, byY)
+      .join("") + byLine(author, kind, byY)
   );
 }
 
 /** What stands over the figure, and where the figure is: with the mark alone when the title is in letters Figtree lacks. */
-function compose({ title, sharedBy }: Card) {
+function compose({ title, sharedBy, kind }: Card) {
   const drawn = fonts[600].drawable(title);
   if (!drawn)
     return {
@@ -101,7 +107,7 @@ function compose({ title, sharedBy }: Card) {
       at: { x: WIDTH / 2, y: HEIGHT / 2, radius: 285 },
     };
   return {
-    over: place(markSvg, 856, 271, 88) + leftColumn(drawn, sharedBy),
+    over: place(markSvg, 856, 271, 88) + leftColumn(drawn, sharedBy, kind),
     at: { x: 900, y: HEIGHT / 2, radius: 270 },
   };
 }

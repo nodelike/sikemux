@@ -1928,6 +1928,7 @@ export interface PageUploadStartRequest {
   expiresAt?: number;
   title?: string;
   sharedBy?: string;
+  kind?: string;
   /** Byte length of the sealed manifest text to upload directly to R2. */
   manifestSize: number;
   assets?: PageUploadAssetInput[];

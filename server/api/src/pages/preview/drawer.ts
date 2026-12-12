@@ -27,7 +27,12 @@ export class PictureDrawer {
 
   /** The card's picture, or null when it has to be drawn and `may` refuses or too many wait. */
   async picture(card: Card, may: () => boolean): Promise<Buffer | null> {
-    const key = JSON.stringify([card.id, card.title, card.sharedBy]);
+    const key = JSON.stringify([
+      card.id,
+      card.title,
+      card.sharedBy,
+      card.kind ?? null,
+    ]);
     const known = this.kept.get(key) ?? this.drawing.get(key);
     if (known) return known;
     if (this.drawing.size >= MOST_WAITING || !may()) return null;

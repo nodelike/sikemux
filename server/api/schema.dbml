@@ -846,6 +846,7 @@ Table pages {
   updated_at timestamptz [not null, default: `now()`]
   title text [note: '(char_length(title) >= 1) AND (char_length(title) <= 200)']
   shared_by text [note: '(char_length(shared_by) >= 1) AND (char_length(shared_by) <= 80)']
+  kind text [note: '(char_length(kind) >= 1) AND (char_length(kind) <= 40)']
 
   indexes {
     expires_at [name: 'pages_expiry']
@@ -914,6 +915,7 @@ Table page_uploads {
   assets jsonb [not null]
   expires_at timestamptz [not null]
   created_at timestamptz [not null, default: `now()`]
+  kind text [note: '(char_length(kind) >= 1) AND (char_length(kind) <= 40)']
 
   indexes {
     expires_at [name: 'page_uploads_expiry']

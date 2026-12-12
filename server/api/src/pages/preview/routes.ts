@@ -22,12 +22,16 @@ const escapeHtml = (text: string) =>
 
 /** Fills the places `server/app/previews.ts` leaves in the page, all in one pass, so a title cannot name one. */
 function fill(template: string, id: string, page: PreviewedPage): string {
+  const kind = page.kind ?? "Artifact";
+  const about = page.sharedBy
+    ? `${kind} by ${page.sharedBy}, shared from Sikemux.`
+    : page.kind
+      ? `${page.kind}, shared from Sikemux.`
+      : "An artifact shared from Sikemux.";
   const values: Record<string, string> = {
     __ID__: id,
     __TITLE__: page.title,
-    __ABOUT__: page.sharedBy
-      ? `Artifact by ${page.sharedBy}, shared from Sikemux.`
-      : "An artifact shared from Sikemux.",
+    __ABOUT__: about,
   };
   return template.replace(/__(?:ID|TITLE|ABOUT)__/g, (place) =>
     escapeHtml(values[place] ?? ""),
@@ -61,7 +65,12 @@ export function previewRoutes({
     .get("/:id/preview.png", async (c) => {
       const { id, page, previews } = await shown(c);
       const png = await previews.drawer.picture(
-        { id, title: page.title, sharedBy: page.sharedBy },
+        {
+          id,
+          title: page.title,
+          sharedBy: page.sharedBy,
+          kind: page.kind,
+        },
         () => limiter.allow(`page-picture:${page.userId}`, MOST_DRAWN),
       );
       if (!png)

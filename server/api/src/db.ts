@@ -441,6 +441,7 @@ export interface Tables {
     anyone: boolean;
     title: string | null;
     shared_by: string | null;
+    kind: string | null;
     views: ColumnType<number, never, number>;
     expires_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
     ended_at: ColumnType<Date | null, never, Date | null>;
@@ -457,6 +458,7 @@ export interface Tables {
     anyone: boolean;
     title: string | null;
     shared_by: string | null;
+    kind: string | null;
     page_expires_at: ColumnType<Date | null, Date | null | undefined, never>;
     manifest_size: ColumnType<string, number, never>;
     assets: ColumnType<Array<{ id: string; size: number }>, string, never>;

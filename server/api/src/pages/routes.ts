@@ -6,7 +6,7 @@ import { requireIdentity, type AuthEnv } from "../auth.ts";
 import { ApiFailure, badRequest, limitBody, notFound } from "../http.ts";
 import { clientAddress, limit, perUser } from "../limits.ts";
 import { PAGE_ASSET_ID, type StashFiles } from "../stash/files.ts";
-import { plainName, plainTitle } from "./preview/words.ts";
+import { plainKind, plainName, plainTitle } from "./preview/words.ts";
 import {
   ASSET_GET_PRESIGN_SECONDS,
   commitPageUpload,
@@ -27,6 +27,7 @@ export const PAGE_HEADERS = {
   viewerCheck: "x-page-viewer-check",
   title: "x-page-title",
   sharedBy: "x-page-shared-by",
+  kind: "x-page-kind",
   proof: "x-page-proof",
 } as const;
 
@@ -55,10 +56,12 @@ function readSettings(c: Context): PageSettings {
     );
   const title = readText(c, PAGE_HEADERS.title);
   const sharedBy = readText(c, PAGE_HEADERS.sharedBy);
+  const kind = readText(c, PAGE_HEADERS.kind);
   return {
     viewerCheck,
     title: title && plainTitle(title),
     sharedBy: sharedBy && plainName(sharedBy),
+    kind: kind && plainKind(kind),
   };
 }
 
@@ -114,6 +117,14 @@ async function readStartUploadBody(c: Context): Promise<StartUploadBody> {
         : (() => {
             throw badRequest("sharedBy must be a string.");
           })();
+  const kind =
+    body.kind === undefined || body.kind === null
+      ? null
+      : typeof body.kind === "string"
+        ? plainKind(body.kind)
+        : (() => {
+            throw badRequest("kind must be a string.");
+          })();
   const manifestSize =
     typeof body.manifestSize === "number" ? body.manifestSize : NaN;
   const rawAssets = body.assets ?? [];
@@ -131,6 +142,7 @@ async function readStartUploadBody(c: Context): Promise<StartUploadBody> {
       viewerCheck,
       title,
       sharedBy,
+      kind,
     },
     manifestSize,
     assets,

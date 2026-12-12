@@ -1960,6 +1960,8 @@ pub struct PageUploadStartRequest {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Byte length of the sealed manifest text to upload directly to R2.
     pub manifest_size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
