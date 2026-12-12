@@ -1040,7 +1040,7 @@ pub(crate) fn open_project(
 /// Where a worker's code was cut and the folder it works in, or the commits
 /// a bundle should leave out.
 pub(crate) enum Checked {
-    Ready(Tree, PathBuf),
+    Ready(Box<Tree>, PathBuf),
     Needs(Vec<String>),
     NeedsWorkspace,
 }
@@ -1134,7 +1134,7 @@ pub(crate) fn checkout(
     };
     worktree::seed_in_background(&repo, &path);
     Ok(Checked::Ready(
-        Tree {
+        Box::new(Tree {
             agent_id: agent_id.to_owned(),
             repo,
             path: path.clone(),
@@ -1145,7 +1145,7 @@ pub(crate) fn checkout(
             workspace_sync: false,
             zero_commit_git: false,
             base_manifest: None,
-        },
+        }),
         path.join(inside),
     ))
 }

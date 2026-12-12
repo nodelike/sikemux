@@ -816,7 +816,7 @@ pub(super) async fn start_here(
             return Ok(json!({ "needs": "bundle", "tips": tips, "shallowOk": true }))
         }
         Checked::NeedsWorkspace => return Ok(json!({ "needs": "workspace" })),
-        Checked::Ready(tree, cwd) => (tree, cwd),
+        Checked::Ready(tree, cwd) => (*tree, cwd),
     };
     let project = core.workspaces().project_of(&cwd);
     let lead = &params.lead;

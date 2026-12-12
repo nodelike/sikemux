@@ -654,7 +654,7 @@ pub(crate) fn checkout_workspace(
     }
 
     Ok(Checked::Ready(
-        Tree {
+        Box::new(Tree {
             agent_id: agent_id.to_owned(),
             repo: mirror_dir,
             path: worker_dir,
@@ -665,7 +665,7 @@ pub(crate) fn checkout_workspace(
             workspace_sync: true,
             zero_commit_git: code.zero_commit_git,
             base_manifest: Some(worker_manifest),
-        },
+        }),
         cwd,
     ))
 }
