@@ -541,10 +541,31 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(_) => Err(format!("{key} must be a boolean")),
     };
     let blocked = flag("blocked")?.unwrap_or(true);
+    let to_teammate = text_param(params, "to", 120)?;
     let link = link_param(params.get("link"))?;
     let tab_id_param = text_param(params, "tabId", 128)?;
     let simulator_named = tab_id_param.as_deref() == Some(sikemux_view::goals::SIMULATOR_TAB);
     let tab_id_param = tab_id_param.filter(|_| !simulator_named);
+    if to_teammate.is_some() && (tab_id_param.is_some() || simulator_named) {
+        return Err(
+            "Cannot attach a local browser tab or simulator when asking a teammate.".into(),
+        );
+    }
+    let resolved_teammate = if let Some(target_name) = to_teammate.as_deref() {
+        let project = super::caller::project_of(core, request);
+        let resolved = super::peer_work::resolve_agent_teammate(core, &project, target_name)?;
+        let mut scan_texts: Vec<&str> = vec![text.as_str()];
+        if let Some(h) = header.as_deref() {
+            scan_texts.push(h);
+        }
+        for choice in &choices {
+            scan_texts.push(choice.label.as_str());
+        }
+        super::peer_work::check_agent_egress_and_rate_limit(core, &agent_id, &scan_texts)?;
+        Some(resolved)
+    } else {
+        None
+    };
     let pages_wanted = pages_param(params)?;
     if let Some(pick) = params.get("pick").and_then(Value::as_str) {
         mark_pick(pick, &mut choices);
@@ -572,7 +593,11 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     } else {
         None
     };
-    let effective_tab_id = tab_id_param.as_deref().or(inherited_tab_id.as_deref());
+    let effective_tab_id = if resolved_teammate.is_some() {
+        None
+    } else {
+        tab_id_param.as_deref().or(inherited_tab_id.as_deref())
+    };
     let tab = if effective_tab_id.is_some() {
         resolve_and_pin_tab(core, &agent_id, effective_tab_id).await?
     } else {
@@ -590,7 +615,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
     let has_pages = !pages_wanted.is_empty() || !pages.is_empty();
-    let front = if tab.is_some() || (!simulator_named && has_pages) {
+    let front = if resolved_teammate.is_some() || tab.is_some() || (!simulator_named && has_pages) {
         None
     } else {
         let front = std::iter::once(about.as_ref().map(|about| about.agent_id.as_str()))
@@ -630,6 +655,57 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         }
     };
     link_pages(core, &question).await;
+    if let Some(target) = resolved_teammate {
+        {
+            let questions = &core.harness().questions;
+            let mut state = questions.state.locked();
+            if let Some(open) = state.open.iter_mut().find(|open| open.id == question.id) {
+                open.stage = Stage::Person { lead: None };
+                questions.changed(&mut state);
+            }
+        }
+        escalation::tell_calls(core);
+        let call = super::person_calls::asked_by(core, &question.id)
+            .ok_or_else(|| "Could not raise call to forward to teammate".to_owned())?;
+        match super::peer_send::forward_ask_for_agent(
+            core,
+            call,
+            target.org,
+            target.person.member,
+            None,
+        )
+        .await
+        {
+            Ok(delivery) => {
+                let note = if delivery.queued {
+                    format!(
+                        "Queued for {}'s Story Deck (will deliver when their host connects or accepts trust). Their answer will arrive as a message here.",
+                        delivery.teammate_name
+                    )
+                } else {
+                    format!(
+                        "Sent to {}'s Story Deck. Their answer will arrive as a message here.",
+                        delivery.teammate_name
+                    )
+                };
+                return Ok(json!({
+                    "questionId": question.id,
+                    "askedOf": delivery.teammate_name,
+                    "queued": delivery.queued,
+                    "note": left_off(note, None, &unknown_pages),
+                }));
+            }
+            Err(error) => {
+                let questions = &core.harness().questions;
+                let mut state = questions.state.locked();
+                state.open.retain(|open| open.id != question.id);
+                questions.changed(&mut state);
+                drop(state);
+                escalation::tell_calls(core);
+                return Err(error.message);
+            }
+        }
+    }
     hold_for(core, &question, held_question.as_deref());
     hand_to_lead(core, &question).await;
     if let (Some(call_tab), Some(lead_id)) = (&question.tab, reachable_lead(core, &agent_id)) {

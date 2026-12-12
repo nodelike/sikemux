@@ -22,7 +22,7 @@
     },
     {
       "name": "agent",
-      "description": "Teammate chats, role/host spawn, read-only queries (agent_read), and session resume."
+      "description": "Agents, role/host spawn, agent_read, teammates, resume."
     },
     {
       "name": "page",
@@ -1858,7 +1858,7 @@
       "name": "agent_list",
       "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{models} models", "agents"]},
       "method": "agent.list",
-      "description": "List agents, hosts, and teammates.",
+      "description": "List agents, hosts, teammates.",
       "properties": {
         "allProjects": {
           "type": "boolean"
@@ -1878,7 +1878,7 @@
       "name": "agent_send",
       "row": {"verb": "message", "kind": "edit", "icon": "message", "target": ["{to}"], "detail": ["{text}"]},
       "method": "agent.send",
-      "description": "Message a Sikemux agent.",
+      "description": "Message an agent.",
       "properties": {
         "task": {
           "description": "Task number this hands on",
@@ -1927,7 +1927,7 @@
       "name": "agent_spawn",
       "row": {"verb": "start", "kind": "execute", "icon": "square-plus", "target": ["session {resume}", "{cli} agent", "a helper"], "detail": ["{title}"]},
       "method": "agent.spawn",
-      "description": "Start a Sikemux agent.",
+      "description": "Start an agent.",
       "properties": {
         "task": {
           "description": "Task number this hands on",
@@ -2243,7 +2243,7 @@
       "name": "agent_hire",
       "row": {"verb": "hire", "kind": "edit", "icon": "briefcase", "target": ["{agent}", "as @{name}"], "detail": ["{role}"]},
       "method": "agent.hire",
-      "description": "@Chief only: hire for a standing role.",
+      "description": "@Chief: hire standing role.",
       "properties": {
         "agent": {
           "description": "Name or id",
@@ -2269,6 +2269,48 @@
         "name",
         "role"
       ]
+    },
+    {
+      "name": "agent_teammate",
+      "row": {"verb": "send", "kind": "edit", "icon": "share", "target": ["to {to}"], "detail": ["{kind}", "{title}"]},
+      "method": "agent.teammate",
+      "description": "Send work request, artifact, status to teammate.",
+      "properties": {
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["work_request", "artifact", "status"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 12288
+        },
+        "page": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "pages": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {"type": "string", "minLength": 32, "maxLength": 32}
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        }
+      },
+      "required": ["to"]
     },
     {
       "name": "sign_in",
@@ -2308,9 +2350,10 @@
       "name": "ask",
       "row": {"verb": "ask", "kind": "think", "icon": "bell", "target": ["{question}"]},
       "method": "agent.ask",
-      "description": "Ask lead/person; no prose.",
+      "description": "Ask lead/person/teammate.",
       "properties": {
         "question": {"description": "Short card (<=80 visible words / 520 chars; 3 lines, detail in page)", "type": "string", "minLength": 1, "maxLength": 8192},
+        "to": {"description": "Trusted org teammate", "type": "string", "minLength": 1, "maxLength": 120},
         "choices": {
           "type": "array",
           "maxItems": 9,

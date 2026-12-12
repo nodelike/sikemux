@@ -920,11 +920,17 @@ a few sentences from what it said, and the agent is never told. The `answer` is
 that model's claim, not the agent's; weigh it. The same question within 2 minutes
 gets the first answer.
 
-For teammates on a shared Team project, `agent_list` (and `task_list`) returns
-the project's shared `org` and `teammates` (status, shared repos, active agents,
-touched paths, and tasks). Ask a teammate's agents read-only with `agent_read`
-and `question` using their name (`"Vikas"`, `"Vikas#chief"`, or `"Vikas#42"`):
+For teammates on a shared Team project or org space, `agent_list` (and `task_list`)
+returns the `org` and `teammates` (status, shared repos, active agents, touched
+paths, and tasks). Ask a teammate's agents read-only with `agent_read` and
+`question` using their name (`"Vikas"`, `"Vikas#chief"`, or `"Vikas#42"`):
 nothing wakes or messages them.
+
+To send a deliverable artifact, work request (triaged in their Story Deck as
+`Research / Build / Discard`), or status update to a trusted org teammate, call
+`agent_teammate` (`agent` action `teammate`) with `to`, `kind` (`"work_request"`,
+`"artifact"`, or `"status"`), and `title`/`text`/`page`/`pages`/`requestId`. All
+teammate sends are E2EE, trust-gated, secret-scrubbed, and rate-limited.
 
 `agent_wait` waits up to 30 seconds on up to eight agents until one is `idle`,
 `done`, `needs_you` or does `any` thing; pass back its `cursor`. For longer,
@@ -1187,7 +1193,9 @@ yours true:
 
 An agent another agent started asks its lead, which decides, as Who decides
 says; an agent with no lead asks the person, in its chat, the rail,
-the notch and on their phone. The answer says `askedOf`. Do not ask the same
+the notch and on their phone. Pass `to` with a trusted org teammate's name to
+route a question directly to their Story Deck (no `tabId` or local secrets;
+their answer wakes you when answered). The answer says `askedOf`. Do not ask the same
 question again, or ask it in your reply as well. Your CLI's own question
 tool, such as Claude's AskUserQuestion or Codex's and Muse's
 request_user_input, goes the same way.

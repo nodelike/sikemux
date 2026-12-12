@@ -731,6 +731,7 @@ async fn dispatch(
         "agent.stop" => super::agent_stop::stop(core, &request).await,
         "agent.account" => super::roster::move_account(core, &request).await,
         "agent.hire" => super::hire::tool(core, &request).await,
+        "agent.teammate" => super::peer_work::agent_teammate_tool(core, &request).await,
         "agent.wrote" => super::who_wrote::tool(core, &request).await,
         "agent.why" => super::why::tool(core, &request).await,
         "task.add" => board::add(core, &request).await,

@@ -768,6 +768,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "agent_teammate",
+        Spec {
+            verb: "send",
+            kind: "edit",
+            icon: "share",
+            target: &["to {to}"],
+            detail: &["{kind}", "{title}"],
+            plugin: None,
+        },
+    ),
+    (
         "sign_in",
         Spec {
             verb: "sign in",
