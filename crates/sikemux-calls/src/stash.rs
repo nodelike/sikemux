@@ -24,8 +24,6 @@ pub struct StashKept {
 pub struct AttachStashParams {
     pub id: String,
     pub agent_id: String,
-    /// False when the app keeps its own draft: the item's file is only kept here, and the app
-    /// adds it to its message and marks the item used once it is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
 }
@@ -34,10 +32,8 @@ pub struct AttachStashParams {
 #[serde(rename_all = "camelCase")]
 pub struct AttachedStash {
     pub agent_id: String,
-    /// Where the item's file was kept on this host, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
-    /// Where each of the item's files was kept: its own, or a prompt's.
     pub paths: Vec<PathBuf>,
 }
 
@@ -71,7 +67,6 @@ pub struct ListParams {
     pub cursor: Option<String>,
 }
 
-/// The stash as the apps draw it: none while this host is signed out.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShownStash {
@@ -82,17 +77,12 @@ pub struct ShownStash {
     pub seen_at: Option<String>,
 }
 
-/// An item as the server keeps it, with what apps draw a text or prompt by: its `words`, its
-/// text with the links to pages taken out, and the state of each pull request or issue it
-/// links to.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShownStashItem {
     #[serde(flatten)]
     pub item: StashItem,
-    /// What it is called: its page's title, its text's first line, or its file's name.
     pub title: String,
-    /// It was stashed since the person last looked, on any device.
     pub fresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<ShownStashLink>>,
@@ -108,7 +98,6 @@ pub struct ShownStashLink {
     pub state: Option<String>,
 }
 
-/// What an item is called: its page's title, its text's first line, or its file's name.
 pub fn title(item: &StashItem) -> String {
     fn text(said: &Option<String>) -> Option<&str> {
         said.as_deref()

@@ -1,5 +1,3 @@
-//! Reads a draft or sent message in order into plain words and the inline chips it wrote.
-
 use crate::chat::{
     openings, reply_written, tracked_title, SentChip, SentChipKind, SentContext, SentSpan,
     TrackedKind, AGENT_URI, EARLIER_URI, SKILL_URI, WOKEN_URI,
@@ -15,22 +13,15 @@ fn is_image_path(path: &str) -> bool {
     })
 }
 
-/// What a draft wrote into a text, as far as the text itself says.
 #[derive(Default)]
 pub struct SentNames<'a> {
     pub attachments: &'a [String],
-    /// Which of `attachments` are folders.
     pub folders: &'a [String],
     pub context: &'a [SentContext],
-    /// Agents the text may name by `@name`, as `(name, id)`, when no context item says so.
     pub agents: &'a [(String, String)],
-    /// Commands the text may name by `/name`.
     pub commands: &'a [String],
 }
 
-/// `text` read in order, its words and the chips its draft wrote into it; empty when it holds
-/// no chip. The core reads this once, so each client draws the same chips, whether or not the
-/// agent a chip names is still open under that name.
 pub fn sent_spans(text: &str, names: SentNames<'_>) -> Vec<SentSpan> {
     let found = sent_chips(text, &names);
     let mut spans = Vec::new();

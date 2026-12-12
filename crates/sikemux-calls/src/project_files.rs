@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// The answer to `projectFiles`: the whole list, only what changed since the
-/// client's scan, or neither when nothing did.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectFiles {

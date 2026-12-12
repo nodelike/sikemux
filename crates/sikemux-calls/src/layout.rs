@@ -9,9 +9,7 @@ pub struct TabParams {
     #[serde(flatten)]
     pub at: At,
     pub tab: String,
-    /// Where `moveTab` puts it, counted in the strip as it is now.
     pub to: Option<usize>,
-    /// The name `renameTab` gives it; an empty one gives back its own name.
     pub title: Option<String>,
 }
 
@@ -41,19 +39,16 @@ pub struct ActivateProjectParams {
 
 #[derive(Deserialize, Serialize)]
 pub struct HostParams {
-    /// "this", "host:<key>" for another host on the account, or "ssh:<alias>".
     pub host: String,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct OpenPaths {
     pub targets: Vec<CliOpenTarget>,
-    /// Opens the files without bringing their projects forward.
     #[serde(default)]
     pub behind: bool,
 }
 
-/// How one target of [`OpenPaths`] went: its project and tab, or why it did not open.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PathOpened {
@@ -75,7 +70,6 @@ pub struct PaneParams {
     pub pane: String,
 }
 
-/// A mod on an agent's desk.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeskModParams {
@@ -90,7 +84,6 @@ pub struct ResizeSplit {
     pub at: At,
     pub tab: String,
     pub split: String,
-    /// Each pane's share, in any unit; the core keeps them in thousandths.
     pub sizes: Vec<u16>,
 }
 
@@ -101,7 +94,6 @@ pub enum Side {
     Right,
     Top,
     Bottom,
-    /// Behind the view, as one more tab of a stack.
     Stack,
 }
 
@@ -111,14 +103,11 @@ pub struct SplitPane {
     #[serde(flatten)]
     pub at: At,
     pub tab: String,
-    /// The view the new one goes beside, by id.
     pub pane: String,
     pub side: Side,
     pub kind: Option<PaneKind>,
     pub target: Option<String>,
-    /// A tab of the same strip whose pane moves into the split, closing the tab.
     pub from_tab: Option<String>,
-    /// Leaves the strip's tab in front where it is, for a split the person did not ask for.
     #[serde(default)]
     pub keep_front: bool,
 }

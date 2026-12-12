@@ -1,18 +1,12 @@
-//! This host, the devices paired with it, and what the core builds for them.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DeviceAccess {
-    /// Everything a person at the host can do in a session.
     Full,
-    /// Read sessions and answer agents' permission requests.
     Watch,
 }
 
-/// Which kind of Sikemux build a core belongs to. Each keeps its own key and
-/// paired devices, so one host can show up once per channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BuildChannel {
@@ -30,7 +24,6 @@ impl BuildChannel {
         }
     }
 
-    /// A release's channel by its version: `0.5.0-nightly.3` is a nightly.
     pub fn of_release(version: &str) -> Self {
         if version.contains("-nightly") {
             Self::Nightly
@@ -40,24 +33,19 @@ impl BuildChannel {
     }
 }
 
-/// A device approved to reach this core from another machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
-    /// The device's public key, which is what the core recognises it by.
     pub id: String,
     pub name: String,
     pub platform: String,
     pub access: DeviceAccess,
-    /// Milliseconds since the Unix epoch.
     pub paired_at: u64,
     pub last_seen: Option<u64>,
-    /// The host whose own app this is, by its key, for an app that joined through it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
 }
 
-/// A phone the person lets in ahead of it asking, by its account key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllowedDevice {
@@ -71,59 +59,36 @@ pub struct AllowedDevice {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteStatus {
     pub enabled: bool,
-    /// The core's public key, which paired devices dial.
     pub core_id: String,
-    /// Where the core can be reached directly, while remote access is on.
     pub addresses: Vec<String>,
     pub devices: Vec<DeviceInfo>,
-    /// Ids of the devices connected now.
     pub connected: Vec<String>,
-    /// Phones that came with a ticket from the account and wait for the
-    /// person to answer.
     pub pending: Vec<PendingDevice>,
-    /// The account this host is signed in to.
     pub owner: Option<String>,
-    /// The live connection to that account, or why the account let this
-    /// host go.
     #[serde(default)]
     pub account: Option<AccountLink>,
-    /// Set while the accounts server no longer works with this build. Remote
-    /// access and the account stay off until it updates.
     #[serde(default)]
     pub update_required: Option<UpdateRequired>,
-    /// The phones that asked this host for notifications.
     #[serde(default)]
     pub notifications: Vec<PhoneNotifications>,
-    /// The person asked to allow each new device and host here, rather than
-    /// let in whatever their account signed in (ADR 0018).
     #[serde(default)]
     pub require_approval: bool,
-    /// What the remote file trusted when this host found it changed by
-    /// something else, set aside until the person trusts it again or lets it
-    /// go. Remote access stays off meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldTrust>,
 }
 
-/// The devices and hosts a remote file named when it failed its check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldTrust {
     pub devices: Vec<DeviceInfo>,
-    /// What this host called each linked host.
     pub hosts: Vec<String>,
-    /// Whether the file named the account this host belongs to.
     pub signed_in: bool,
-    /// Milliseconds since the Unix epoch.
     pub at: u64,
 }
 
-/// What a phone wants to hear about from this host. The phone owns these
-/// and sends them on every connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotifyPrefs {
-    /// Permission requests, and terminal agents waiting for input.
     pub needs_you: bool,
     pub finished: bool,
     pub problems: bool,
@@ -135,8 +100,6 @@ pub struct NotifyPrefs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NotifyWhen {
-    /// Only while nobody is using this host: locked, or untouched for a
-    /// couple of minutes.
     Away,
     Always,
     Off,
@@ -146,36 +109,25 @@ pub enum NotifyWhen {
 #[serde(rename_all = "camelCase")]
 pub struct NotifyMute {
     pub agent_id: String,
-    /// Milliseconds since the Unix epoch, or `None` while the agent runs.
     pub until: Option<u64>,
 }
 
-/// Whether a phone's notifications from this host reach it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PhoneNotifications {
     pub device_id: String,
     pub state: NotificationState,
-    /// Milliseconds since the Unix epoch when `state` began.
     pub since: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NotificationState {
-    /// The phone asked for none from this host.
     Off,
-    /// The last one was delivered, or none was sent yet.
     On,
-    /// Notifications are turned off on the phone itself.
     PhoneOff,
-    /// The push services could not deliver the last one.
     NotReaching,
-    /// The phone is not on this host's account, so the server will not
-    /// pass notifications to it.
     OtherAccount,
-    /// This host is not signed in to an account, which notifications go
-    /// through.
     SignedOut,
 }
 
@@ -190,10 +142,7 @@ pub struct UpdateRequired {
 #[serde(rename_all = "camelCase")]
 pub struct AccountLink {
     pub state: AccountLinkState,
-    /// Why the account let this host go, once `state` is `removed`. None
-    /// when the server no longer knew this host at all.
     pub reason: Option<crate::accounts::protocol::RevokeReason>,
-    /// Milliseconds since the Unix epoch when `state` began.
     pub since: u64,
 }
 
@@ -202,33 +151,22 @@ pub struct AccountLink {
 pub enum AccountLinkState {
     Connecting,
     Live,
-    /// The last attempt failed; another follows.
     Offline,
-    /// Taken off the account from elsewhere, or the account was deleted.
     Removed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingDevice {
-    /// Names this request in `AnswerPairing`.
     pub id: String,
     pub device_id: String,
-    /// What the device calls itself. Nothing vouches for it.
     pub name: String,
     pub platform: String,
-    /// The device came with a ticket from the host's account, as every
-    /// device does.
     #[serde(default)]
     pub from_account: bool,
-    /// When the phone stops waiting for an answer, in milliseconds since the
-    /// Unix epoch.
     pub expires_at: u64,
 }
 
-/// Which build of the core's program a core runs. `source` fingerprints the code
-/// the core is compiled from, so two compilations of the same code are the
-/// same build although they finished at different times.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildIdentity {
@@ -239,8 +177,6 @@ pub struct BuildIdentity {
 }
 
 impl BuildIdentity {
-    /// Whether both run the same code, whenever and from whichever commit
-    /// each was compiled.
     pub fn same_build(&self, other: &Self) -> bool {
         self.version == other.version && self.source == other.source
     }
@@ -251,8 +187,6 @@ impl BuildIdentity {
 pub enum NetworkChange {
     Online,
     Offline,
-    /// Still online, over a different interface.
     Changed,
-    /// The Mac woke from sleep.
     Woke,
 }

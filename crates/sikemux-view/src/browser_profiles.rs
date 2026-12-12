@@ -1,13 +1,9 @@
-//! Account-level browser profiles: isolated native browser data stores with
-//! agent-readable descriptions and deterministic Tab/Agent -> Playbook -> Space -> Global resolution.
-
 use serde::{Deserialize, Serialize};
 
 pub const MAX_BROWSER_PROFILES: usize = 64;
 pub const MAX_PROFILE_NAME_CHARS: usize = 40;
 pub const MAX_PROFILE_SLUG_CHARS: usize = 32;
 pub const MAX_PROFILE_DESCRIPTION_CHARS: usize = 500;
-/// Stable UUID identifying the migrated OS default data store.
 pub const DEFAULT_PROFILE_ID: &str = "00000000-0000-4000-8000-000000000001";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

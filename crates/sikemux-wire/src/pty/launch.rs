@@ -11,8 +11,6 @@ pub struct PtyContext {
     pub agent_type: Option<String>,
     #[serde(default)]
     pub initial_prompt_submitted: bool,
-    /// Explicit opt-in. Absent/false preserves the exact historical shell
-    /// launch path and performs no startup-file or argv injection.
     #[serde(default)]
     pub shell_integration: bool,
 }
@@ -36,19 +34,15 @@ pub struct PtyDirectCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LaunchKind {
-    /// A shell in a project.
     Project,
-    /// A command the person or an agent runs.
     Command,
     Agent,
     Task,
     Ssh,
-    /// A project's setup script.
     Setup,
 }
 
 impl LaunchKind {
-    /// How a shell's environment names it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Project => "project",

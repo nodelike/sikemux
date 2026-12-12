@@ -3,10 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A semantic version, such as 0.5.0 or 0.6.0-nightly.3.
 pub type AppVersion = String;
 
-/// An app older than its channel's version, compared as semantic versions, must update before it connects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelVersions {
@@ -14,41 +12,32 @@ pub struct ChannelVersions {
     pub stable: AppVersion,
 }
 
-/// A device's iroh public key: 32 bytes of Ed25519, in lowercase hex.
+/// 32-byte Ed25519 iroh public key in lowercase hex.
 pub type DeviceKey = String;
 
-/// The server's word that a phone and a host are on the same account. The phone hands it to the host over ALPN sikemux/join/1, and the host checks it without calling the server, then still asks its owner. The signature is the server's Ed25519 signature over the UTF-8 text `sikemux-join|v1|<keyId>|<account>|<host>|<phone>|<issuedAt>|<expiresAt>`, with the times in decimal, followed by `|<via>|<viaName>` when the ticket has them, then `|hands-only` when it has handsOnly, then `|look-only` when it has lookOnly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinTicket {
-    /// The ticket's format. Only 1 exists.
     pub v: i64,
-    /// Which of the server's signing keys signed it: prod-1 in production, dev-1 for a local API.
     pub key_id: String,
-    /// The Clerk user id of the account the phone and the host are on.
     pub account: String,
     pub host: DeviceKey,
     pub phone: DeviceKey,
-    /// When the server signed it, in unix seconds.
+    /// Unix seconds.
     pub issued_at: i64,
-    /// When it stops being good, in unix seconds: ten minutes after issuedAt.
+    /// Unix seconds.
     pub expires_at: i64,
-    /// The host that added the joining app to the account, when a host did, so the host it joins can say which.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<DeviceKey>,
-    /// What the account calls the host in via.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via_name: Option<String>,
-    /// The joining app drives the host but never signs for the person there. A host too old to know it finds the signature wrong and turns the app away.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hands_only: Option<bool>,
-    /// The joining device is a browser that may only read the host's look, over ALPN sikemux/look/1; the host never pairs it. A host too old to know it finds the signature wrong and turns the browser away.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub look_only: Option<bool>,
     pub signature: String,
 }
 
-/// The oldest version of each app the server works with, by platform. Dev builds are never too old.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MinimumVersions {
@@ -59,11 +48,9 @@ pub struct MinimumVersions {
     pub android: ChannelVersions,
 }
 
-/// How hosts and phones reach each other, and the oldest app the server still serves. Apps read it when they start, so changing either needs no app release.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Network {
-    /// The relays to use, best first. A host connects to every one; a phone dials a host through the relay the host says it is on.
     pub relays: Vec<Relay>,
     pub minimum_versions: MinimumVersions,
 }
@@ -71,15 +58,11 @@ pub struct Network {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Relay {
-    /// The relay's HTTPS address, such as https://relay.sikemux.com/.
     pub url: String,
-    /// Where the relay runs, for logs and settings screens.
     pub region: String,
-    /// The UDP port of the relay's QUIC address discovery, or null when it has none.
     pub quic_port: Option<i64>,
 }
 
-/// Why a device left its account: removed from another device or the web, signed out on the device itself, or the account was deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RevokeReason {
     #[serde(rename = "removed")]
@@ -88,12 +71,10 @@ pub enum RevokeReason {
     SignedOut,
     #[serde(rename = "account_deleted")]
     AccountDeleted,
-    /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
 }
 
-/// Reads `json` as the named type and writes it back, for the contract tests.
 #[cfg(test)]
 pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
     use super::through;

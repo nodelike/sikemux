@@ -1,5 +1,3 @@
-//! Wire format between the core and its clients.
-
 mod agent;
 pub mod ask;
 mod chats;
@@ -19,23 +17,14 @@ pub use session::*;
 
 pub const PROTOCOL: &str = "sikemux-core";
 pub const PROTOCOL_VERSION: u32 = 18;
-/// The oldest version a device may speak and still be served. A change a
-/// device from an older release can still read bumps only `PROTOCOL_VERSION`,
-/// so phones waiting on an app store review keep working.
+/// Oldest version served; compatible additions bump only `PROTOCOL_VERSION`.
 pub const OLDEST_PROTOCOL_VERSION: u32 = 14;
-/// How long a core waits for a sleeping chat it was asked to wake to come
-/// back up, its agent's adapter and CLI with it. A device waits longer, so the
-/// core's reason for giving up reaches it.
 pub const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Room for the largest attach snapshot plus its header.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-/// The largest file a device may send for a chat. Sent as base64, it still
-/// fits in one frame.
+/// Fits inside one `MAX_FRAME_BYTES` frame once base64-encoded.
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 
 pub type SessionId = u64;
-/// One attach's stream of frames. A client can watch a session in several
-/// places at once, each with its own stream.
 pub type StreamId = u32;
 pub type RequestId = u64;
 pub type CallId = u64;

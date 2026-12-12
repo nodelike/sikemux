@@ -8,8 +8,6 @@ pub enum FindDirection {
     Newer,
 }
 
-/// Where a find goes on from: a place in a row's text, and how many it had counted to there.
-/// An empty `part` stands before or after every part of its row, as the direction goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FindAt {
@@ -71,7 +69,6 @@ pub struct FindCounted {
 #[serde(rename_all = "camelCase")]
 pub struct FindAnswer {
     pub hits: Vec<FindHit>,
-    /// Where to go on from; none once the chat's start, or end, is reached.
     pub next: Option<FindAt>,
     pub scanned: FindScanned,
     pub counted: FindCounted,

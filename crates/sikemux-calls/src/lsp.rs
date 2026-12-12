@@ -66,7 +66,6 @@ pub struct LspServer {
     pub language: String,
 }
 
-/// A file open with a language server, named as the core keeps it.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct LspDocument {
     pub project: String,
@@ -83,7 +82,6 @@ pub struct LspOpen {
     pub language_id: Option<String>,
 }
 
-/// What a window knows its hold on an open file by, to claim it back after reconnecting.
 #[derive(Serialize, Deserialize)]
 pub struct LspOpened {
     pub handle: String,

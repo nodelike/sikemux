@@ -1,6 +1,3 @@
-//! The messages each side sends: requests and their answers, events, and the
-//! calls the core makes of the app's window.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -22,8 +19,6 @@ use super::{
     rename_all_fields = "camelCase"
 )]
 pub enum ClientMessage {
-    /// A client speaks every version from `version` to `newest`. A core from
-    /// before versions were agreed reads only `version`, so it is the oldest.
     Hello {
         protocol: String,
         version: u32,
@@ -36,16 +31,17 @@ pub enum ClientMessage {
         request_id: RequestId,
         request: Request,
     },
-    /// The client has drawn every frame of the stream up to `frame`, so the
-    /// core may send the next. Never answered.
-    Ack { stream: StreamId, frame: u32 },
-    /// The window's answer to a [`ServerMessage::WindowCall`].
+    Ack {
+        stream: StreamId,
+        frame: u32,
+    },
     WindowReply {
         call_id: CallId,
         answer: WindowAnswer,
     },
-    /// Every editor tab a waiting `open` call opened has closed.
-    WindowOpenClosed { call_id: CallId },
+    WindowOpenClosed {
+        call_id: CallId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,8 +59,6 @@ pub enum Request {
     TerminalFind(ask::TerminalFind),
     TerminalClear(ask::TerminalClear),
     ResetModes(ask::ResetModes),
-    /// This connection is the app's window from now on, replacing any other.
-    /// Tool calls that need the window are sent to it.
     RegisterWindow,
     Shutdown(ask::Shutdown),
     AcpStart(ask::AcpStart),
@@ -90,32 +84,23 @@ pub enum Request {
     SetRemoteAccess(ask::SetRemoteAccess),
     SetDeviceAccess(ask::SetDeviceAccess),
     RevokeDevice(ask::RevokeDevice),
-    /// A paired device forgetting this host: removes it from the paired
-    /// devices and closes its connection once answered.
     Unpair,
     SetNotifications(ask::SetNotifications),
-    /// A paired phone wants no more notifications from this host.
     ClearNotifications,
     SetForeground(ask::SetForeground),
     SignRegistration(ask::SignRegistration),
     SetOwner(ask::SetOwner),
     AnswerPairing(ask::AnswerPairing),
     AllowDevices(ask::AllowDevices),
-    /// The picture the core draws from the person's preferences, as a data URL.
     BackdropImage,
     PublishOnScreen(ask::PublishOnScreen),
-    /// Sends this client the device view now and whenever it changes, as
-    /// paired devices get it.
     WatchView,
     FocusAgent(ask::FocusAgent),
-    /// The computer this core runs on, so a device can name it.
     Host,
     StartChat(ask::StartChat),
     ResumeChat(ask::ResumeChat),
 }
 
-/// Something only the app's window can do, asked of it by the core. Requests
-/// are the core's CLI requests as JSON, so changing those leaves this crate alone.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -123,14 +108,8 @@ pub enum Request {
     rename_all_fields = "camelCase"
 )]
 pub enum WindowCall {
-    Harness {
-        request: Value,
-    },
-    /// The CLI's `open`. The answer lists what opened; a waiting call is
-    /// later followed by [`ClientMessage::WindowOpenClosed`].
-    Open {
-        request: Value,
-    },
+    Harness { request: Value },
+    Open { request: Value },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,8 +160,6 @@ pub enum SpawnTarget {
     Task { request: TaskSpawnRequest },
 }
 
-/// The arguments of the app's `pty_spawn`. `env` is applied last, after the
-/// Sikemux identity and the agent profile.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSpawn {
@@ -197,8 +174,6 @@ pub struct TerminalSpawn {
     pub continues: Option<Continuation>,
 }
 
-/// Starts the new terminal on the screen of an ended one, below a line
-/// saying why, and closes the ended one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Continuation {
@@ -206,21 +181,14 @@ pub struct Continuation {
     pub note: String,
 }
 
-/// What kind of failure a request met, which a client branches on and words itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorKind {
-    /// The file holds something other than text.
     NotText,
-    /// The file changed since the client read it.
     FileConflict,
-    /// A language's server is not installed. The detail says which.
     LanguageServerMissing,
-    /// This core has no such method, being older than the client.
     UnknownMethod,
-    /// What was answered has been answered or withdrawn already.
     NotPending,
-    /// A kind this build does not know.
     #[serde(other)]
     Other,
 }
@@ -232,7 +200,6 @@ pub enum ErrorKind {
     rename_all_fields = "camelCase"
 )]
 pub enum ServerMessage {
-    /// `version` is the one both sides speak from here on.
     HelloAck {
         protocol: String,
         version: u32,
@@ -241,9 +208,6 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compress: Option<String>,
     },
-    /// Sent instead of `HelloAck` when the client speaks no version the core
-    /// does; `version` is the newest the core speaks. The core then closes
-    /// the connection.
     HelloRejected {
         protocol: String,
         version: u32,
@@ -257,18 +221,14 @@ pub enum ServerMessage {
     Error {
         request_id: Option<RequestId>,
         message: String,
-        /// What a client branches on. Absent for a failure it only shows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<ErrorKind>,
-        /// What the kind says about this failure, as JSON.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<Value>,
     },
     Event {
         event: Event,
     },
-    /// Sent only to the registered window, which answers with
-    /// [`ClientMessage::WindowReply`].
     WindowCall {
         call_id: CallId,
         call: WindowCall,
@@ -282,73 +242,31 @@ pub enum ServerMessage {
     rename_all_fields = "camelCase"
 )]
 pub enum Response {
-    Spawned {
-        id: SessionId,
-    },
+    Spawned { id: SessionId },
     Done,
-    TerminalText {
-        text: String,
-    },
-    Found {
-        result: FindResult,
-    },
-    Sessions {
-        sessions: Vec<SessionInfo>,
-    },
-    ChatStarted {
-        start: ChatStart,
-    },
-    ChatAttached {
-        attachment: ChatAttachment,
-    },
-    /// Rows from before what a client holds, a `ChatPage` as
-    /// JSON. Paging goes on before its `olderBefore`; without one this reaches
-    /// the start of what the host keeps.
-    ChatHistory {
-        page: Value,
-    },
-    Chats {
-        chats: Vec<ChatInfo>,
-    },
-    Steered {
-        outcome: String,
-    },
-    ChatConfig {
-        value: Value,
-    },
-    Remote {
-        status: Box<RemoteStatus>,
-    },
-    ChatBegun {
-        agent_id: String,
-        start: ChatStart,
-    },
-    /// The core's `HostInfo` as JSON, so what it adds reaches phones over the air.
-    Host {
-        host: Value,
-    },
-    BackdropImage {
-        data_url: Option<String>,
-    },
-    Registration {
-        registration: HostRegistration,
-    },
-    Attached {
-        path: PathBuf,
-    },
-    Called {
-        result: Value,
-    },
+    TerminalText { text: String },
+    Found { result: FindResult },
+    Sessions { sessions: Vec<SessionInfo> },
+    ChatStarted { start: ChatStart },
+    ChatAttached { attachment: ChatAttachment },
+    ChatHistory { page: Value },
+    Chats { chats: Vec<ChatInfo> },
+    Steered { outcome: String },
+    ChatConfig { value: Value },
+    Remote { status: Box<RemoteStatus> },
+    ChatBegun { agent_id: String, start: ChatStart },
+    Host { host: Value },
+    BackdropImage { data_url: Option<String> },
+    Registration { registration: HostRegistration },
+    Attached { path: PathBuf },
+    Called { result: Value },
 }
 
-/// What the app sends the accounts server to register this core as a host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostRegistration {
-    /// The core's public key, the same one paired devices dial.
     pub key: String,
     pub name: String,
     pub channel: BuildChannel,
-    /// The key's Ed25519 signature over the registration text, in hex.
     pub signature: String,
 }

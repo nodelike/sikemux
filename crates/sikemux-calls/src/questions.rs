@@ -7,21 +7,16 @@ pub struct AnswerParams {
     pub id: String,
     #[serde(default)]
     pub answer: Option<String>,
-    /// Files attached to `answer`, by where the host keeps them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    /// What was sent with `answer`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<ChatContext>,
     #[serde(default)]
     pub choice: Option<usize>,
-    /// The choices picked on a question that takes several.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<usize>>,
-    /// The assumption the agent went on is right.
     #[serde(default)]
     pub fine: bool,
-    /// When a teammate answered a forwarded ask, their display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
 }

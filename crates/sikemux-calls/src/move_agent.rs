@@ -5,7 +5,6 @@ use std::path::PathBuf;
 #[serde(rename_all = "camelCase")]
 pub struct MoveParams {
     pub agent_id: String,
-    /// The project, by id.
     pub project: String,
 }
 
@@ -13,6 +12,5 @@ pub struct MoveParams {
 #[serde(rename_all = "camelCase")]
 pub struct MoveToFolder {
     pub agent_id: String,
-    /// The folder, which becomes a project first when it is not one.
     pub path: PathBuf,
 }

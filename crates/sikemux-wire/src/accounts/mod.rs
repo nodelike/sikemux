@@ -1,6 +1,3 @@
-//! What the phone shares with the accounts server at api.sikemux.com, generated from
-//! `server/protocol/schema`. The core holds the rest of the schema's types.
-
 pub mod protocol;
 
 #[cfg(test)]
@@ -15,8 +12,6 @@ fn through<T: serde::de::DeserializeOwned + serde::Serialize>(json: &str) -> Rou
 mod tests {
     use std::path::Path;
 
-    /// Every example in `server/protocol/fixtures` reads as its Rust type and
-    /// writes back unchanged, so the server and the core agree on the wire.
     #[test]
     fn fixtures_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/protocol/fixtures");

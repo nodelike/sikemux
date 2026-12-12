@@ -5,11 +5,8 @@ pub struct PullRequestUrlParams {
     pub repo: String,
 }
 
-/// Each `git.*` method with what it answers and its parameters by the names clients send them
-/// under, the first of them the repository it works in.
 macro_rules! methods {
     ($($name:literal $marker:ident -> $answer:ty { $($arg:ident: $ty:ty),* $(,)? }),* $(,)?) => {
-        /// The methods as a client in Rust calls them: each struct is what the method takes.
         pub mod call {
             use serde::{Deserialize, Serialize};
             use sikemux_git::{blame, revisions, status, worktree};

@@ -7,7 +7,6 @@ pub struct RootEntry {
     pub path: String,
 }
 
-/// What is at a path as the person typed it, `~` and all.
 #[derive(Serialize, Deserialize)]
 pub struct Resolved {
     pub path: String,

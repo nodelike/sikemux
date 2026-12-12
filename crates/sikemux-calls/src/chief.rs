@@ -1,7 +1,6 @@
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenChiefParams {
-    /// The project, by id.
     pub project: String,
 }
 
@@ -14,14 +13,12 @@ pub struct OpenedChief {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenSpaceChiefParams {
-    /// The space, by id.
     pub space: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenedSpaceChief {
-    /// The managed Space home project id (`space-home:<space_id>`).
     pub project: String,
     pub path: String,
     pub agent_id: String,

@@ -6,10 +6,8 @@ use sikemux_process::clock::epoch_ms;
 #[serde(rename_all = "camelCase")]
 pub struct SnoozeParams {
     pub agent_ids: Vec<String>,
-    /// When it wakes, in Unix milliseconds; none wakes it now, unless `typed` names a time.
     #[serde(default)]
     pub until: Option<u64>,
-    /// A time in words this host reads on its own clock, such as "fri 2pm" or "in 90m".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<String>,
 }
@@ -21,7 +19,6 @@ pub struct SettleParams {
     pub settled: bool,
 }
 
-/// A time the snooze menu offers, on this computer's clock.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnoozePreset {
@@ -32,7 +29,6 @@ pub struct SnoozePreset {
 pub const MINUTE_MS: u64 = 60_000;
 pub const HOUR_MS: u64 = 60 * MINUTE_MS;
 
-/// `hour` o'clock `days_later` days from now on this computer's clock.
 fn at_hour(now: u64, days_later: i32, hour: i32, minute: i32) -> Option<u64> {
     let clock = WallClock {
         zone: Zone::Host,
@@ -43,7 +39,6 @@ fn at_hour(now: u64, days_later: i32, hour: i32, minute: i32) -> Option<u64> {
     clock.on_day(now, days_later)
 }
 
-/// Days from today until `weekday`, 0 for Sunday, never 0 itself: today's weekday is a week on.
 fn days_until(now: u64, weekday: i32) -> i32 {
     match calendar(now, Zone::Host).map(|today| (weekday - today.tm_wday).rem_euclid(7)) {
         Some(0) | None => 7,
@@ -51,8 +46,6 @@ fn days_until(now: u64, weekday: i32) -> i32 {
     }
 }
 
-/// The snooze menu's times, soonest first, one per minute: in one and three hours, this
-/// evening while it is still to come, tomorrow morning and next Monday morning.
 pub fn presets() -> Vec<SnoozePreset> {
     let now = epoch_ms();
     let mut presets: Vec<SnoozePreset> = [
@@ -76,8 +69,6 @@ pub fn presets() -> Vec<SnoozePreset> {
     presets
 }
 
-/// The snooze menu's times for an ask, on this host's clock: 1 hour, 3 hours,
-/// 9:00 AM (later today if before 9 AM, else tomorrow), and next Monday 9:00 AM.
 pub fn ask_presets() -> Vec<SnoozePreset> {
     let now = epoch_ms();
     let morning = if calendar(now, Zone::Host).is_some_and(|today| today.tm_hour < 9) {
@@ -111,8 +102,6 @@ pub fn ask_presets() -> Vec<SnoozePreset> {
 
 const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
-/// When a time the person typed comes next, such as "in 90m", "2h", "tomorrow 8",
-/// "fri 2pm" or "14:30"; none for words it cannot read or a time already past.
 pub fn parse_time(typed: &str) -> Option<u64> {
     let now = epoch_ms();
     let typed = typed.trim().to_lowercase();
@@ -146,7 +135,6 @@ pub fn parse_time(typed: &str) -> Option<u64> {
     }
 }
 
-/// "90m", "2 h", "3 days" as milliseconds.
 fn span(words: &[&str]) -> Option<u64> {
     let joined = words.concat();
     let digits = joined.find(|c: char| !c.is_ascii_digit())?;
@@ -173,7 +161,6 @@ fn day_offset(now: u64, word: &str) -> Option<i32> {
     }
 }
 
-/// "2pm", "2:30pm", "14:30" or "8" as the hour of the day and its minute.
 fn wall_clock(word: &str) -> Option<(i32, i32)> {
     let (clock, pm) = match (word.strip_suffix("pm"), word.strip_suffix("am")) {
         (Some(clock), _) => (clock, Some(true)),

@@ -5,7 +5,6 @@ use sikemux_view::turn::Landed;
 #[serde(rename_all = "camelCase")]
 pub struct SetLandedMeansParams {
     pub project: String,
-    /// None goes back to what the project's history says.
     #[serde(default)]
     pub means: Option<Landed>,
 }

@@ -1,5 +1,3 @@
-//! Each method's marker, with what it takes and what it answers.
-
 crate::calls! {
     "drafts" Drafts (Option<crate::drafts::DraftsParams>) -> std::collections::BTreeMap<String, crate::drafts::Draft>;
     "setDraft" SetDraft (crate::drafts::SetDraftParams) -> ();

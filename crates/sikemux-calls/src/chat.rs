@@ -6,7 +6,6 @@ use sikemux_wire::protocol::ChatContext;
 #[serde(rename_all = "camelCase")]
 pub struct KeepHistoryParams {
     pub agent_id: String,
-    /// Off, the chat is summarised before the next message.
     pub keep: bool,
 }
 
@@ -14,7 +13,6 @@ pub struct KeepHistoryParams {
 #[serde(rename_all = "camelCase")]
 pub struct HandOffParams {
     pub agent_id: String,
-    /// The agent taking the chat over, such as `codex`.
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
@@ -22,7 +20,6 @@ pub struct HandOffParams {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,
-    /// A new chat takes it over, and this one stays as it is.
     #[serde(default)]
     pub fork: bool,
 }
@@ -30,7 +27,6 @@ pub struct HandOffParams {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatHandedOff {
-    /// The chat that carries on: the same one, or the fork.
     pub agent_id: String,
     pub project: String,
 }
@@ -45,7 +41,6 @@ pub struct DropHandoffParams {
 #[serde(rename_all = "camelCase")]
 pub struct RotationBriefParams {
     pub agent_id: String,
-    /// When the fresh session started, as its line says.
     pub at: u64,
 }
 
@@ -58,9 +53,7 @@ pub struct RotationBriefRead {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SideChatParams {
-    /// The chat to open one beside.
     pub agent_id: String,
-    /// The first message, sent at once when given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
@@ -71,7 +64,6 @@ pub struct SideChat {
     pub agent_id: String,
 }
 
-/// A page of a chat's rows: those before or after an event, or around the row holding one.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatPageParams {
@@ -80,13 +72,11 @@ pub struct ChatPageParams {
     pub before: Option<u64>,
     pub after: Option<u64>,
     pub around: Option<u64>,
-    /// A subagent's rows rather than the chat's own.
     pub session: Option<String>,
     pub turns: Option<u32>,
 }
 
 impl ChatPageParams {
-    /// The page of `feed` nothing narrows yet.
     pub fn new(agent_id: &str, feed: String) -> Self {
         Self {
             agent_id: agent_id.to_owned(),
@@ -140,7 +130,6 @@ pub struct PromptChatParams {
 }
 
 impl PromptChatParams {
-    /// Plain words for `agent_id`, with nothing attached.
     pub fn new(agent_id: String, text: String) -> Self {
         Self {
             agent_id,
@@ -158,12 +147,10 @@ impl PromptChatParams {
 pub struct QueuedParams {
     pub agent_id: String,
     pub ids: Vec<String>,
-    /// A message sent with them, after them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<QueuedMessageParams>,
 }
 
-/// A message as the person wrote it.
 #[derive(Serialize, Deserialize)]
 pub struct QueuedMessageParams {
     pub text: String,
@@ -173,5 +160,4 @@ pub struct QueuedMessageParams {
     pub context: Vec<ChatContext>,
 }
 
-/// The most files one message carries.
 pub const MAX_ATTACHMENTS: usize = 32;

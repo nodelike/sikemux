@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_plugin_api::FailureCategory;
 
-/// A plugin's own method and what it takes, which only the plugin knows the shape of.
 #[derive(Serialize, Deserialize)]
 pub struct PluginCall {
     pub plugin: String,
@@ -18,7 +17,6 @@ pub struct Disabled {
 
 #[derive(Serialize, Deserialize)]
 pub struct StreamCall {
-    /// The client's number for the stream its items arrive as.
     pub stream: u64,
     #[serde(flatten)]
     pub call: PluginCall,
@@ -26,7 +24,6 @@ pub struct StreamCall {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SignInCardParams {
-    /// The sign-in card, by id.
     pub id: String,
 }
 
@@ -43,7 +40,6 @@ pub struct SyncSignInHarnessParams {
     pub failed: Option<String>,
 }
 
-/// How a plugin call failed, as the window shows it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginFailure {
     pub plugin: String,
@@ -64,7 +60,6 @@ impl PluginFailure {
     }
 }
 
-/// What the core answers the window's `plugin` call with.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PluginOutcome {
@@ -73,7 +68,6 @@ pub enum PluginOutcome {
 }
 
 impl PluginOutcome {
-    /// The value inside the answer, read as a `T`, or what its failure said.
     pub fn read<T: serde::de::DeserializeOwned>(self) -> Result<T, String> {
         match self {
             PluginOutcome::Value(value) => {

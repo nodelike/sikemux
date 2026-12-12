@@ -32,7 +32,6 @@ pub struct TaskSpawnRequest {
     pub env: HashMap<String, String>,
     pub cols: u16,
     pub rows: u16,
-    /// The agent whose desk shows the task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
 }

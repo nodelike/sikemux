@@ -1,8 +1,3 @@
-//! What clients read from the core as JSON and draw: a chat's rows, the device view, goals, the
-//! inbox, preferences. The phone reads these in TypeScript and never links this crate, so a
-//! change here reaches it over the air. A type the phone's Rust acts on belongs in
-//! `sikemux-wire` instead.
-
 pub mod attention;
 pub mod audit;
 pub mod backdrop;

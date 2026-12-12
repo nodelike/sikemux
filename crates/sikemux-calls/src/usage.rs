@@ -2,23 +2,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value;
 
-/// A step a new install takes on its way to using Sikemux. Each is sent once per install.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "camelCase")]
 pub enum Step {
-    /// The first-run setup opened.
     SetupStarted,
-    /// An agent here is installed and signed in.
     AgentReady { agent: String },
-    /// The setup finished; `skipped` when it opened the app by itself, an agent being ready.
     SetupFinished { skipped: bool },
-    /// The person sent a chat its first message.
     FirstMessage,
-    /// The app was used on a UTC day after the one its setup started on.
     SecondDay,
-    /// The app asked for a GitHub star.
     StarAsked,
-    /// The person opened GitHub from that ask.
     StarOpened,
 }
 
