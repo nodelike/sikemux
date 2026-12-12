@@ -1703,16 +1703,16 @@
       "name": "page_show",
       "row": {"verb": "show", "kind": "read", "icon": "presentation", "target": ["{title}", "{path}"]},
       "method": "page.show",
-      "description": "Show a .md/HTML artifact or hand over deliverable file(s) as a card.",
+      "description": "Show a .md/HTML artifact or deliverable file(s).",
       "properties": {
         "path": {
-          "description": "Absolute HTML/.md path (with title) or deliverable file path",
+          "description": "Absolute .md/HTML or file path",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "paths": {
-          "description": "Absolute paths for a multi-file deliverable set",
+          "description": "Absolute paths for a file set",
           "type": "array",
           "minItems": 1,
           "maxItems": 64,
@@ -1764,15 +1764,13 @@
       "name": "page_share",
       "row": {"verb": "share", "kind": "edit", "icon": "share", "target": ["{title}", "{path}", "page {id}"]},
       "method": "page.share",
-      "description": "Share or unshare a sealed /p/<id>#<key> link for an artifact, file, or multi-file set.",
+      "description": "Share/unshare a /p/<id>#<key> link for an artifact, file, or set.",
       "properties": {
         "id": {
-          "description": "32-char kept artifact id",
           "type": "string",
           "maxLength": 32
         },
         "ids": {
-          "description": "Kept artifact ids to bundle in one shared set",
           "type": "array",
           "maxItems": 64,
           "items": {
@@ -1782,13 +1780,11 @@
           }
         },
         "path": {
-          "description": "Absolute path to a deliverable file to share",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "paths": {
-          "description": "Absolute paths to bundle in one shared set",
           "type": "array",
           "maxItems": 64,
           "items": {
@@ -1798,13 +1794,11 @@
           }
         },
         "shareId": {
-          "description": "Existing 22-char share link id (used with stop: true)",
           "type": "string",
           "minLength": 22,
           "maxLength": 22
         },
         "title": {
-          "description": "Optional display title for a shared file or bundle",
           "type": "string",
           "minLength": 1,
           "maxLength": 120
