@@ -38,6 +38,8 @@ fn host_status(
             .map(|(cli, room_pct)| CliRoom {
                 cli: (*cli).to_owned(),
                 room_pct: *room_pct,
+                auth_expired: false,
+                auth_verified_at: None,
             })
             .collect(),
         capabilities: vec!["desk".to_owned()],
@@ -599,4 +601,244 @@ fn os_affinity_routes_linux_tasks_to_linux_peer() {
     assert!(selected
         .placed_because
         .starts_with("auto-routed to linux peer"));
+}
+
+#[test]
+fn placement_skips_auth_expired_cli_and_walks_fallback_or_healthy_host() {
+    let mut nexus = host_status("macos", 8, 8, 0, &[("claude", 0), ("codex", 100)], &[]);
+    nexus.clis[0].auth_expired = true;
+    let mut temple = host_status("linux", 16, 32, 0, &[("claude", 0)], &["cargo"]);
+    temple.clis[0].auth_expired = true;
+    let throne = host_status("macos", 10, 32, 1, &[("claude", 90)], &["cargo"]);
+
+    // Strict claude plan skips expired nexus & temple and lands on healthy throne.
+    let claude_only = role_plan("engineering", true, &[("claude", None, Some("high"))]);
+    let req = Requirements::default();
+    let selected = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: throne.clone(),
+                warm_repo: true,
+                active_load: 1,
+                pending: 0,
+            },
+            HostInput {
+                key: "nexus".to_owned(),
+                name: "nexus".to_owned(),
+                link: Some(link("nexus", "nexus")),
+                status: nexus.clone(),
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "temple".to_owned(),
+                name: "temple".to_owned(),
+                link: Some(link("temple", "temple")),
+                status: temple.clone(),
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Explicit,
+            plan: &claude_only,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 1,
+        },
+    )
+    .expect("skips auth-expired peers and picks healthy host");
+    assert_eq!(selected.key, LOCAL_KEY);
+    assert_eq!(selected.chosen.cli, "claude");
+
+    // Role fallback walks past expired claude to codex on nexus.
+    let fallback = role_plan(
+        "engineering",
+        false,
+        &[("claude", None, None), ("codex", None, None)],
+    );
+    let walked = select_host(
+        vec![HostInput {
+            key: "nexus".to_owned(),
+            name: "nexus".to_owned(),
+            link: Some(link("nexus", "nexus")),
+            status: nexus,
+            warm_repo: false,
+            active_load: 0,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Explicit,
+            plan: &fallback,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .expect("walks fallback to codex");
+    assert_eq!(walked.key, "nexus");
+    assert_eq!(walked.chosen.cli, "codex");
+
+    // When all hosts have claude auth-expired on a strict claude plan, rejection says why.
+    let err = select_host(
+        vec![HostInput {
+            key: "temple".to_owned(),
+            name: "temple".to_owned(),
+            link: Some(link("temple", "temple")),
+            status: temple,
+            warm_repo: false,
+            active_load: 0,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Explicit,
+            plan: &claude_only,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .err()
+    .expect("strict claude rejects expired host");
+    assert!(
+        err.contains("claude auth expired"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn machines_auth_expired_tracks_and_auto_recovers() {
+    use crate::server::hosts::machine::{
+        is_auth_expired_error, is_failure_report_with_auth_expired, Machines,
+    };
+
+    assert!(is_auth_expired_error(
+        "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again."
+    ));
+    assert!(is_failure_report_with_auth_expired(
+        "Its turn failed: Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login."
+    ));
+    assert!(!is_failure_report_with_auth_expired(
+        "Finished its turn and wrote:\n\nFixed Failed to authenticate: this login reached its time limit"
+    ));
+    assert!(!is_auth_expired_error(
+        "Claude Code can't use your Claude subscription, usually because a payment is past due"
+    ));
+
+    let machines = Machines::default();
+    let healthy = host_status("linux", 16, 32, 0, &[("claude", 100), ("codex", 80)], &[]);
+    machines.record_status_at("temple".into(), healthy.clone(), 100);
+    assert_eq!(
+        machines.get("temple").unwrap().cli_room("claude"),
+        Some(100)
+    );
+
+    // Relayed turn failure marks (temple, claude) auth-expired immediately.
+    machines.mark_auth_expired("temple", "claude", 1_000);
+    let after_fail = machines.get("temple").unwrap();
+    assert!(after_fail.is_cli_auth_expired("claude"));
+    assert_eq!(after_fail.cli_room("claude"), None);
+    assert_eq!(after_fail.cli_room("codex"), Some(80));
+
+    // In-flight stale status requested BEFORE failure does NOT prematurely clear it.
+    machines.record_status_at("temple".into(), healthy.clone(), 900);
+    assert!(machines
+        .get("temple")
+        .unwrap()
+        .is_cli_auth_expired("claude"));
+
+    // Peer reporting auth_expired=true upgrades to peer_reported; peer later reporting healthy clears it.
+    let mut peer_expired = healthy.clone();
+    peer_expired.clis[0].auth_expired = true;
+    peer_expired.clis[0].room_pct = 0;
+    machines.record_status_at("temple".into(), peer_expired, 1_100);
+    assert!(machines
+        .get("temple")
+        .unwrap()
+        .is_cli_auth_expired("claude"));
+
+    let mut peer_recovered = healthy.clone();
+    peer_recovered.clis[0].auth_verified_at = Some(2_000);
+    machines.record_status_at("temple".into(), peer_recovered, 2_100);
+    let recovered = machines.get("temple").unwrap();
+    assert!(!recovered.is_cli_auth_expired("claude"));
+    assert_eq!(recovered.cli_room("claude"), Some(100));
+
+    // Observed failure also auto-recovers via verified timestamp advance, successful turn, or reconnect.
+    machines.mark_auth_expired("temple", "claude", 3_000);
+    let mut verified_newer = healthy.clone();
+    verified_newer.clis[0].auth_verified_at = Some(3_500);
+    machines.record_status_at("temple".into(), verified_newer, 3_600);
+    assert!(!machines
+        .get("temple")
+        .unwrap()
+        .is_cli_auth_expired("claude"));
+
+    machines.mark_auth_expired("temple", "claude", 4_000);
+    assert!(machines.clear_auth_expired("temple", "claude"));
+    assert_eq!(
+        machines.get("temple").unwrap().cli_room("claude"),
+        Some(100)
+    );
+
+    machines.mark_auth_expired("temple", "claude", 5_000);
+    machines.clear_host_auth_expired("temple");
+    assert_eq!(
+        machines.get("temple").unwrap().cli_room("claude"),
+        Some(100)
+    );
+}
+
+#[test]
+fn host_summaries_surface_auth_expired_instead_of_ok() {
+    use crate::server::ServerCore;
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    core.hosts()
+        .machines
+        .mark_auth_expired(LOCAL_KEY, "claude", 1_000);
+    let local = status_here(&core);
+    assert!(local.is_cli_auth_expired("claude"));
+    assert_eq!(local.cli_room("claude"), None);
+
+    // Compact format used by agent_list and band format used by sikemux://for-agent/hosts.
+    let claude = local
+        .clis
+        .iter()
+        .find(|entry| entry.cli == "claude")
+        .expect("auth-expired claude appears in status_here.clis");
+    assert!(claude.auth_expired);
+    assert_eq!(claude.room_pct, 0);
+
+    // Auto-recovery on verified auth clears local auth-expired immediately.
+    core.hosts()
+        .machines
+        .note_auth_verified(LOCAL_KEY, "claude", 2_000);
+    assert!(!status_here(&core).is_cli_auth_expired("claude"));
 }

@@ -703,13 +703,34 @@ pub(crate) async fn wake(core: &Arc<Core>, agent_id: String) -> CoreResult<()> {
 }
 
 /// Wakes an agent's chat and answers once it is ready, so a client taking it
-/// up next finds it there.
+/// up next finds it there. If resuming fails because the CLI no longer has the
+/// saved session, clears the dead `resume_id` and retries once with a fresh session.
 pub(crate) async fn wake_chat(core: &Arc<Core>, agent_id: String) -> CoreResult<()> {
+    match wake_chat_once(core, &agent_id).await {
+        Ok(()) => Ok(()),
+        Err(error)
+            if crate::acp::failure::session_gone(&error.to_string())
+                && core
+                    .workspaces()
+                    .agent(&agent_id)
+                    .is_some_and(|agent| agent.resume_id.is_some()) =>
+        {
+            let _ = core
+                .workspaces()
+                .edit_agent(&agent_id, |agent| agent.resume_id = None);
+            core.chats().stop(&agent_id);
+            wake_chat_once(core, &agent_id).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn wake_chat_once(core: &Arc<Core>, agent_id: &str) -> CoreResult<()> {
     let deadline = tokio::time::Instant::now() + WAKE_WAIT;
-    tokio::time::timeout_at(deadline, lifecycle::ensure_running(core, &agent_id, false))
+    tokio::time::timeout_at(deadline, lifecycle::ensure_running(core, agent_id, false))
         .await
         .map_err(|_| CoreError::from("the chat did not wake in time"))??;
-    tokio::time::timeout_at(deadline, chat::until_ready(core, &agent_id))
+    tokio::time::timeout_at(deadline, chat::until_ready(core, agent_id))
         .await
         .map_err(|_| CoreError::from("the chat did not wake in time"))?
         .map(drop)

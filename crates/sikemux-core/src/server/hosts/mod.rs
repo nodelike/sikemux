@@ -994,6 +994,7 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
     core.hosts().copies.reached(host);
     route::resync(core, host);
     tokio::task::spawn_blocking(machine::refresh_tools_cache);
+    core.hosts().machines.clear_host_auth_expired(host);
     machine::ask_status(core, host);
     spawn::settle_pending_on(core, host);
     route::ask_after_workers(core, host);

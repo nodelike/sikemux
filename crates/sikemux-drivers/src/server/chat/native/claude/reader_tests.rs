@@ -67,6 +67,13 @@ fn a_usage_limit_says_when_it_resets() {
 fn a_login_banner_asks_for_a_sign_in() {
     let message = json!({ "message": { "model": "<synthetic>", "content": [{ "type": "text", "text": "Invalid API key · Please run /login" }] } });
     assert_eq!(failure_of(&message).unwrap().kind, FailureKind::SignIn);
+    let expired = json!({
+        "message": {
+            "model": "<synthetic>",
+            "content": [{ "type": "text", "text": "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again." }]
+        }
+    });
+    assert_eq!(failure_of(&expired).unwrap().kind, FailureKind::SignIn);
     let normal = json!({ "message": { "model": "claude-opus-5-5", "content": [{ "type": "text", "text": "hi" }] } });
     assert!(failure_of(&normal).is_none());
 }

@@ -384,6 +384,31 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
             foreign.active_at = Some(epoch_ms());
         });
     }
+    let auth_expired = params.said.as_ref().is_some_and(|said| {
+        said.items.iter().any(|item| {
+            item.kind == InboxKind::SignIn
+                || (item.kind == InboxKind::Failed
+                    && (super::machine::is_auth_expired_error(&item.heading)
+                        || item
+                            .about
+                            .as_deref()
+                            .is_some_and(super::machine::is_auth_expired_error)))
+        })
+    });
+    if auth_expired {
+        core.hosts()
+            .machines
+            .mark_auth_expired(host, &foreign.cli, epoch_ms());
+        if let Some(core_arc) = core.arc() {
+            super::machine::ask_status(&core_arc, host);
+        }
+    } else if happened == Some(Happened::Done)
+        && core.hosts().machines.clear_auth_expired(host, &foreign.cli)
+    {
+        if let Some(core_arc) = core.arc() {
+            super::machine::ask_status(&core_arc, host);
+        }
+    }
     hear(core, &foreign.agent_id, params.status, params.said);
     if let Some(happened) = happened {
         core.harness()
@@ -829,6 +854,18 @@ pub(super) async fn deliver_here(
             &carried.from_name,
             &carried.cli,
         );
+    }
+    if carried.kind == MessageKind::Report && !carried.cli.is_empty() {
+        if super::machine::is_failure_report_with_auth_expired(&carried.text) {
+            core.hosts()
+                .machines
+                .mark_auth_expired(host, &carried.cli, epoch_ms());
+            super::machine::ask_status(core, host);
+        } else if !super::machine::is_failure_report(&carried.text)
+            && core.hosts().machines.clear_auth_expired(host, &carried.cli)
+        {
+            super::machine::ask_status(core, host);
+        }
     }
     let host = (teammate || !answer_copy).then(|| name_of(core, host));
     messages::from_host(core, host.as_deref(), carried, landed).await

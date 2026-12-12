@@ -29,6 +29,17 @@ pub fn sounds_offline(said: &str) -> bool {
     CONNECTION_WORDS.iter().any(|words| said.contains(words))
 }
 
+/// Whether `said` says the CLI no longer has the saved conversation/session to resume.
+pub fn session_gone(said: &str) -> bool {
+    let lower = said.to_ascii_lowercase();
+    lower.contains("no conversation found with session id")
+        || lower.contains("conversation not found")
+        || lower.contains("session not found")
+        || lower.contains("no session found")
+        || lower.contains("thread not found")
+        || lower.contains("no rollout found for thread id")
+}
+
 /// Text Claude Code shows instead of an answer when the account is out of
 /// usage, taken from the Agent SDK.
 const USAGE_LIMIT_PREFIXES: [&str; 12] = [

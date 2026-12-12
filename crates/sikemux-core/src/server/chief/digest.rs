@@ -183,10 +183,14 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
                 .clis
                 .iter()
                 .map(|entry| {
-                    let band = match entry.room_pct {
-                        0 => "exhausted",
-                        1..=20 => "low",
-                        _ => "ok",
+                    let band = if entry.auth_expired {
+                        "auth-expired"
+                    } else {
+                        match entry.room_pct {
+                            0 => "exhausted",
+                            1..=20 => "low",
+                            _ => "ok",
+                        }
                     };
                     format!("{}:{band}", entry.cli)
                 })

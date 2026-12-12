@@ -94,6 +94,13 @@ impl ActivityCore for Core {
                     self.seen().active(agent_id);
                     self.inbox().stopped(agent_id);
                 } else {
+                    if let Some(agent) = self.workspaces().agent(agent_id) {
+                        self.hosts().machines.note_auth_verified(
+                            super::hosts::machine::LOCAL_KEY,
+                            &agent.provider,
+                            sikemux_process::clock::epoch_ms(),
+                        );
+                    }
                     if self.reports_to_open_lead(agent_id) {
                         self.seen().active(agent_id);
                     } else {
@@ -125,6 +132,11 @@ impl ActivityCore for Core {
                 self.seen().wants_a_look(agent_id);
             }
             Activity::Problem(message) => {
+                if super::hosts::machine::is_auth_expired_error(message) {
+                    if let Some(agent) = self.workspaces().agent(agent_id) {
+                        super::hosts::machine::mark_local_auth_expired(self, &agent.provider, None);
+                    }
+                }
                 self.journal_agent(agent_id, Happened::Failed);
                 super::settling::needs_person(self, agent_id);
                 self.came_to_rest(agent_id);

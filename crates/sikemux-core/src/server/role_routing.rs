@@ -588,6 +588,12 @@ pub(crate) fn resolve_for_remote_status(
                 }
                 continue;
             }
+            if status.is_cli_auth_expired(&candidate.cli) {
+                if first_skip.is_none() {
+                    first_skip = Some("auth expired".into());
+                }
+                continue;
+            }
             match status.cli_room(&candidate.cli) {
                 Some(room) if room > 0 => {
                     if let Some(resolved) =

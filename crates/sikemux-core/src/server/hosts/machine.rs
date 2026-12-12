@@ -1,7 +1,7 @@
 //! Live capabilities, pressure, toolchains and signed-in CLIs exchanged between linked hosts,
 //! so leads and placement see what each host can run without per-heartbeat subprocesses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use super::calls::{self as asks, params_of, HostAsk};
 use super::{ask, Failed, UNKNOWN_ASK};
 
 pub(crate) const PROTOCOL_GEN: u32 = 2;
+pub(crate) const LOCAL_KEY: &str = "this";
 
 const ASK_WAIT: Duration = Duration::from_secs(10);
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
@@ -109,6 +110,10 @@ pub(crate) struct HeaviestAgent {
 pub(crate) struct CliRoom {
     pub cli: String,
     pub room_pct: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auth_expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_verified_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +158,14 @@ impl HostStatus {
         self.clis
             .iter()
             .find(|entry| entry.cli.eq_ignore_ascii_case(cli))
+            .filter(|entry| !entry.auth_expired)
             .map(|entry| entry.room_pct)
+    }
+
+    pub(crate) fn is_cli_auth_expired(&self, cli: &str) -> bool {
+        self.clis
+            .iter()
+            .any(|entry| entry.cli.eq_ignore_ascii_case(cli) && entry.auth_expired)
     }
 
     pub(crate) fn has_tool(&self, tool: &str) -> bool {
@@ -212,10 +224,56 @@ pub(crate) struct PeerStatus {
     pub heard_at: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthExpired {
+    pub at: u64,
+    pub peer_reported: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Machines {
     peers: Mutex<HashMap<String, PeerStatus>>,
     incompatible: Mutex<HashMap<String, u32>>,
+    auth_expired: Mutex<HashMap<(String, String), AuthExpired>>,
+    auth_verified: Mutex<HashMap<(String, String), u64>>,
+}
+
+/// Whether `text` describes an unrenewable CLI OAuth / sign-in failure.
+pub(crate) fn is_auth_expired_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("payment is past due")
+        || lower.contains("pay or renew at")
+        || lower.contains("settings/billing")
+    {
+        return false;
+    }
+    lower.contains("this login reached its time limit")
+        || lower.contains("login reached its time limit")
+        || lower.contains("failed to authenticate")
+        || lower.contains("claude auth login")
+        || lower.contains("please run /login")
+        || lower.contains("authentication_failed")
+        || lower.contains("oauth token has expired")
+        || lower.contains("oauth token expired")
+        || (lower.contains("cannot be renewed")
+            && (lower.contains("login") || lower.contains("auth") || lower.contains("token")))
+}
+
+/// Whether a relayed worker report describes a failed or aborted turn.
+pub(crate) fn is_failure_report(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("Its turn failed")
+        || trimmed.starts_with("Stopped running")
+        || trimmed.starts_with("Could not wake")
+}
+
+/// Whether a relayed worker failure report was caused by expired CLI auth.
+pub(crate) fn is_failure_report_with_auth_expired(text: &str) -> bool {
+    is_failure_report(text) && is_auth_expired_error(text)
+}
+
+fn cli_key(cli: &str) -> String {
+    cli.trim().to_ascii_lowercase()
 }
 
 impl Machines {
@@ -228,21 +286,126 @@ impl Machines {
     }
 
     pub(crate) fn get(&self, host: &str) -> Option<HostStatus> {
-        self.peers
+        let mut status = self
+            .peers
             .locked()
             .get(host)
-            .map(|peer| peer.status.clone())
+            .map(|peer| peer.status.clone())?;
+        self.apply_auth_expired(host, &mut status);
+        Some(status)
     }
 
     pub(crate) fn peer(&self, host: &str) -> Option<PeerStatus> {
-        self.peers.locked().get(host).cloned()
+        let mut peer = self.peers.locked().get(host).cloned()?;
+        self.apply_auth_expired(host, &mut peer.status);
+        Some(peer)
+    }
+
+    fn apply_auth_expired(&self, host: &str, status: &mut HostStatus) {
+        let expired: Vec<String> = self
+            .auth_expired
+            .locked()
+            .keys()
+            .filter(|(h, _)| h == host)
+            .map(|(_, cli)| cli.clone())
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for cli in expired {
+            if let Some(entry) = status
+                .clis
+                .iter_mut()
+                .find(|entry| entry.cli.eq_ignore_ascii_case(&cli))
+            {
+                entry.auth_expired = true;
+                entry.room_pct = 0;
+            } else {
+                status.clis.push(CliRoom {
+                    cli,
+                    room_pct: 0,
+                    auth_expired: true,
+                    auth_verified_at: None,
+                });
+            }
+        }
+        status.clis.sort_by(|a, b| a.cli.cmp(&b.cli));
+    }
+
+    pub(crate) fn mark_auth_expired(&self, host: &str, cli: &str, at: u64) {
+        let key = (host.to_owned(), cli_key(cli));
+        if key.1.is_empty() {
+            return;
+        }
+        let mut guard = self.auth_expired.locked();
+        guard
+            .entry(key)
+            .and_modify(|existing| {
+                existing.at = existing.at.max(at);
+            })
+            .or_insert(AuthExpired {
+                at,
+                peer_reported: false,
+            });
+    }
+
+    pub(crate) fn clear_auth_expired(&self, host: &str, cli: &str) -> bool {
+        let key = (host.to_owned(), cli_key(cli));
+        self.auth_expired.locked().remove(&key).is_some()
+    }
+
+    pub(crate) fn clear_host_auth_expired(&self, host: &str) {
+        self.auth_expired.locked().retain(|(h, _), _| h != host);
+    }
+
+    pub(crate) fn note_auth_verified(&self, host: &str, cli: &str, at: u64) {
+        let key = (host.to_owned(), cli_key(cli));
+        if key.1.is_empty() {
+            return;
+        }
+        self.auth_expired.locked().remove(&key);
+        self.auth_verified
+            .locked()
+            .entry(key)
+            .and_modify(|prev| *prev = (*prev).max(at))
+            .or_insert(at);
+    }
+
+    pub(crate) fn auth_expired_at(&self, host: &str, cli: &str) -> Option<u64> {
+        let key = (host.to_owned(), cli_key(cli));
+        self.auth_expired.locked().get(&key).map(|entry| entry.at)
+    }
+
+    pub(crate) fn has_local_auth_expired(&self) -> bool {
+        self.auth_expired
+            .locked()
+            .keys()
+            .any(|(host, _)| host == LOCAL_KEY)
+    }
+
+    pub(crate) fn local_auth_expired_clis(&self) -> Vec<String> {
+        let mut clis: Vec<String> = self
+            .auth_expired
+            .locked()
+            .keys()
+            .filter(|(host, _)| host == LOCAL_KEY)
+            .map(|(_, cli)| cli.clone())
+            .collect();
+        clis.sort();
+        clis
+    }
+
+    pub(crate) fn local_auth_verified_at(&self, cli: &str) -> Option<u64> {
+        let key = (LOCAL_KEY.to_owned(), cli_key(cli));
+        self.auth_verified.locked().get(&key).copied()
     }
 
     pub(crate) fn incompatible_gen(&self, host: &str) -> Option<u32> {
         self.incompatible.locked().get(host).copied()
     }
 
-    pub(crate) fn record_status(&self, host: String, status: HostStatus) {
+    pub(crate) fn record_status_at(&self, host: String, status: HostStatus, requested_at: u64) {
+        let now = epoch_ms();
         if status.protocol_gen != PROTOCOL_GEN {
             self.incompatible
                 .locked()
@@ -250,11 +413,45 @@ impl Machines {
         } else {
             self.incompatible.locked().remove(&host);
         }
+        {
+            let mut expired = self.auth_expired.locked();
+            let mut verified = self.auth_verified.locked();
+            for entry in &status.clis {
+                let key = (host.clone(), cli_key(&entry.cli));
+                if key.1.is_empty() {
+                    continue;
+                }
+                if entry.auth_expired {
+                    expired.insert(
+                        key,
+                        AuthExpired {
+                            at: now,
+                            peer_reported: true,
+                        },
+                    );
+                } else {
+                    let prev_verified = verified.get(&key).copied();
+                    let verified_advanced = entry
+                        .auth_verified_at
+                        .is_some_and(|ts| prev_verified.is_none_or(|prev| ts > prev));
+                    if let Some(ts) = entry.auth_verified_at {
+                        verified.insert(key.clone(), ts.max(prev_verified.unwrap_or(0)));
+                    }
+                    if let Some(existing) = expired.get(&key).copied() {
+                        if existing.peer_reported
+                            || (requested_at > existing.at && verified_advanced)
+                        {
+                            expired.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
         self.peers.locked().insert(
             host,
             PeerStatus {
                 status,
-                heard_at: epoch_ms(),
+                heard_at: now,
             },
         );
     }
@@ -266,6 +463,8 @@ impl Machines {
     pub(crate) fn forget(&self, host: &str) {
         self.peers.locked().remove(host);
         self.incompatible.locked().remove(host);
+        self.auth_expired.locked().retain(|(h, _), _| h != host);
+        self.auth_verified.locked().retain(|(h, _), _| h != host);
     }
 }
 
@@ -537,24 +736,56 @@ pub(crate) fn active_workers_here(core: &Core, caller: Option<&str>) -> u32 {
         .count() as u32
 }
 
+/// Marks `(this, provider)` as auth-expired unless another configured account for `provider`
+/// is still ready on this host.
+pub(crate) fn mark_local_auth_expired(
+    core: &Core,
+    provider: &str,
+    failed_config_path: Option<&str>,
+) {
+    let other_ready = core
+        .workspaces()
+        .chat_launchers()
+        .into_iter()
+        .any(|launcher| {
+            launcher.agent.provider.eq_ignore_ascii_case(provider)
+                && launcher.agent.config_path.as_deref() != failed_config_path
+                && matches!(launcher.status, Some(AccountStatus::Ready { .. }))
+        });
+    if !other_ready {
+        core.hosts()
+            .machines
+            .mark_auth_expired(LOCAL_KEY, provider, epoch_ms());
+    }
+}
+
 fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
     let mut best: HashMap<String, u8> = HashMap::new();
+    let mut expired: HashSet<String> = HashSet::new();
     for launcher in core.workspaces().chat_launchers() {
+        let cli = launcher.agent.provider.clone();
+        let cli_expired_at = core.hosts().machines.auth_expired_at(LOCAL_KEY, &cli);
         let ready = match &launcher.status {
-            Some(AccountStatus::Ready { .. }) => true,
+            Some(AccountStatus::Ready { .. }) => cli_expired_at.is_none(),
             None | Some(AccountStatus::Unknown) => usage::last_reading(
                 &launcher.agent.provider,
                 launcher.agent.config_path.as_deref(),
             )
-            .is_some(),
-            Some(
-                AccountStatus::Missing | AccountStatus::Broken { .. } | AccountStatus::SignedOut,
-            ) => false,
+            .is_some_and(|reading| cli_expired_at.is_none_or(|at| reading.read_at > at)),
+            Some(AccountStatus::SignedOut) => false,
+            Some(AccountStatus::Missing | AccountStatus::Broken { .. }) => false,
         };
         if !ready {
+            if cli_expired_at.is_some()
+                && !matches!(
+                    launcher.status,
+                    Some(AccountStatus::Missing | AccountStatus::Broken { .. })
+                )
+            {
+                expired.insert(cli);
+            }
             continue;
         }
-        let cli = launcher.agent.provider.clone();
         let room = usage::last_reading(&cli, launcher.agent.config_path.as_deref())
             .and_then(|reading| {
                 let mut plan = reading
@@ -572,10 +803,36 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
             .and_modify(|current| *current = (*current).max(room))
             .or_insert(room);
     }
+    for cli in core.hosts().machines.local_auth_expired_clis() {
+        if !best.keys().any(|name| name.eq_ignore_ascii_case(&cli)) {
+            expired.insert(cli);
+        }
+    }
     let mut clis: Vec<CliRoom> = best
         .into_iter()
-        .map(|(cli, room_pct)| CliRoom { cli, room_pct })
+        .map(|(cli, room_pct)| {
+            let auth_verified_at = core.hosts().machines.local_auth_verified_at(&cli);
+            CliRoom {
+                cli,
+                room_pct,
+                auth_expired: false,
+                auth_verified_at,
+            }
+        })
         .collect();
+    for cli in expired {
+        if !clis
+            .iter()
+            .any(|entry| entry.cli.eq_ignore_ascii_case(&cli))
+        {
+            clis.push(CliRoom {
+                cli,
+                room_pct: 0,
+                auth_expired: true,
+                auth_verified_at: None,
+            });
+        }
+    }
     clis.sort_by(|a, b| a.cli.cmp(&b.cli));
     clis
 }
@@ -663,6 +920,7 @@ pub(super) fn ask_status(core: &Arc<Core>, host: &str) {
 }
 
 async fn fetch_status(core: &Arc<Core>, host: &str) {
+    let requested_at = epoch_ms();
     let params = params_of::<asks::Status>(&StatusParams {});
     match ask(core, host, asks::Status::METHOD, params, None, ASK_WAIT).await {
         Ok(answer) => {
@@ -672,7 +930,9 @@ async fn fetch_status(core: &Arc<Core>, host: &str) {
                         core.changed(What::Read(Topic::Hosts));
                     }
                 }
-                core.hosts().machines.record_status(host.to_owned(), status);
+                core.hosts()
+                    .machines
+                    .record_status_at(host.to_owned(), status, requested_at);
             }
         }
         Err(Failed::Refused(why)) if why.starts_with(UNKNOWN_ASK) => {
@@ -690,6 +950,9 @@ pub(super) async fn refresh_loop(core: Arc<Core>) {
     interval.tick().await;
     loop {
         interval.tick().await;
+        if core.hosts().machines.has_local_auth_expired() {
+            super::super::agent_accounts::recheck_auth_expired(&core).await;
+        }
         let connected: Vec<String> = core
             .hosts()
             .state

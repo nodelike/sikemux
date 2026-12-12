@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
 use uuid::Uuid;
 
+use crate::acp::failure::session_gone;
 use crate::launch::PermissionMode;
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -523,19 +524,19 @@ impl Muse {
         let config = host.session_config(launch);
         let rpc = &host.driver.rpc;
         let failed = |error: String| host.process.start_error(error);
+        let start_new = || {
+            rpc.request(
+                "session/start",
+                json!({
+                    "commandId": command_id(),
+                    "workspaceRoot": launch.cwd,
+                    "approvalMode": config::approval_mode(mode),
+                    "config": config,
+                }),
+            )
+        };
         let Some(resume_id) = &launch.resume_id else {
-            let opened = rpc
-                .request(
-                    "session/start",
-                    json!({
-                        "commandId": command_id(),
-                        "workspaceRoot": launch.cwd,
-                        "approvalMode": config::approval_mode(mode),
-                        "config": config,
-                    }),
-                )
-                .await
-                .map_err(failed)?;
+            let opened = start_new().await.map_err(failed)?;
             return Ok((
                 opened.get("session").cloned().unwrap_or(Value::Null),
                 Vec::new(),
@@ -551,10 +552,17 @@ impl Muse {
         } else {
             set(&mut params, "excludeItems", json!(true));
         }
-        let resumed = rpc
-            .request("session/resume", params)
-            .await
-            .map_err(failed)?;
+        let resumed = match rpc.request("session/resume", params).await {
+            Ok(resumed) => resumed,
+            Err(error) if session_gone(&error) => {
+                let opened = start_new().await.map_err(failed)?;
+                return Ok((
+                    opened.get("session").cloned().unwrap_or(Value::Null),
+                    Vec::new(),
+                ));
+            }
+            Err(error) => return Err(failed(error)),
+        };
         rpc.request(
             "session/setApprovalMode",
             json!({ "sessionId": resume_id, "commandId": command_id(), "mode": config::approval_mode(mode) }),

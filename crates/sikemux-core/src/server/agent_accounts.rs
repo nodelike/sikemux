@@ -4,6 +4,7 @@
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
+use crate::server::parts::Parts;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::agent_accounts::Availability;
@@ -647,6 +648,15 @@ async fn recheck(
         if status::keep(&provider, config_path, &checked, generation) {
             core.workspaces()
                 .note_status(&provider, config_path, &checked.status);
+            if matches!(checked.status, status::AgentStatus::Ready { .. })
+                && !crate::agent_catalog::agent(&provider).is_some_and(|agent| agent.usage)
+            {
+                core.hosts().machines.note_auth_verified(
+                    super::hosts::machine::LOCAL_KEY,
+                    &provider,
+                    sikemux_process::clock::epoch_ms(),
+                );
+            }
             core.changed(What::View);
             core.changed(What::Read(Topic::AgentStatus));
         }
@@ -760,6 +770,48 @@ pub(super) async fn check_launchers(core: &Arc<Core>) {
             })
         });
     futures_util::future::join_all(checks).await;
+}
+
+/// Probes locally auth-expired CLIs to auto-recover once the person signs back in.
+pub(super) async fn recheck_auth_expired(core: &Arc<Core>) {
+    let expired = core.hosts().machines.local_auth_expired_clis();
+    if expired.is_empty() {
+        return;
+    }
+    for provider in expired {
+        let launchers: Vec<_> = core
+            .workspaces()
+            .chat_launchers()
+            .into_iter()
+            .filter(|launcher| launcher.agent.provider.eq_ignore_ascii_case(&provider))
+            .collect();
+        let checks_usage = crate::agent_catalog::agent(&provider).is_some_and(|agent| agent.usage);
+        for launcher in launchers {
+            let Some(program) = launcher.program else {
+                continue;
+            };
+            let config_path = launcher.agent.config_path.as_deref();
+            if checks_usage {
+                usage::forget_lookup(&launcher.agent.provider, config_path);
+                let lookup = usage::usage(&launcher.agent.provider, &program, config_path).await;
+                note_sign_in(core, &launcher.agent.provider, config_path, &lookup);
+                if lookup.is_ok() {
+                    break;
+                }
+            } else {
+                let checked = recheck(
+                    core.clone(),
+                    launcher.agent.provider.clone(),
+                    launcher.agent.config_path.clone(),
+                    program,
+                )
+                .await;
+                if matches!(checked.status, status::AgentStatus::Ready { .. }) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 pub(super) async fn availability(core: &Arc<Core>, account: Account) -> CoreResult<Availability> {
@@ -916,6 +968,15 @@ pub(super) fn forget(core: &Arc<Core>, forget: Forget) {
     if let Some(provider) = provider {
         usage::forget(provider, config_path);
         unpaid::clear(provider, config_path);
+        core.hosts().machines.note_auth_verified(
+            super::hosts::machine::LOCAL_KEY,
+            provider,
+            sikemux_process::clock::epoch_ms(),
+        );
+    } else {
+        core.hosts()
+            .machines
+            .clear_host_auth_expired(super::hosts::machine::LOCAL_KEY);
     }
     sikemux_process::user_environment::reread();
     crate::launch::wsl::forget();
@@ -941,6 +1002,13 @@ pub(crate) fn turn_ended(
         _ => false,
     };
     super::account_calls::turn_ended(core, stopped);
+    if refused.is_none() {
+        core.hosts().machines.note_auth_verified(
+            super::hosts::machine::LOCAL_KEY,
+            provider,
+            sikemux_process::clock::epoch_ms(),
+        );
+    }
     if refused.is_none() && !unpaid::any() {
         return;
     }
@@ -965,6 +1033,7 @@ fn signed_out(core: &Core, provider: &str, config_path: Option<&str>) {
     core.workspaces()
         .note_status(provider, config_path, &signed_out);
     status::remember(provider, config_path, signed_out);
+    super::hosts::machine::mark_local_auth_expired(core, provider, config_path);
     core.changed(What::View);
 }
 
@@ -1072,6 +1141,11 @@ pub(crate) fn note_live(
     if usage::note_live(provider, config_path, live) {
         core.changed(What::Read(Topic::Usage));
     }
+    core.hosts().machines.note_auth_verified(
+        super::hosts::machine::LOCAL_KEY,
+        provider,
+        sikemux_process::clock::epoch_ms(),
+    );
 }
 
 /// Every offered account's usage as last read, starting no agent's CLI.
@@ -1149,20 +1223,30 @@ fn note_sign_in(
     let cached = status::cached(provider, config_path);
     let was_out = cached == Some(status::AgentStatus::SignedOut);
     match lookup {
-        Err(error) if error == usage::SIGNED_OUT && !was_out => {
-            signed_out(core, provider, config_path)
+        Err(error) if error == usage::SIGNED_OUT => {
+            if !was_out {
+                signed_out(core, provider, config_path);
+            } else {
+                super::hosts::machine::mark_local_auth_expired(core, provider, config_path);
+            }
         }
-        Ok(_) if was_out => {
-            status::forget(Some(provider), config_path);
-            tokio::spawn(refresh_launchers(core.clone()));
-        }
-        Ok(_) if matches!(cached, None | Some(status::AgentStatus::Unknown)) => {
-            let ready = status::AgentStatus::Ready {
-                account: Some("subscription".into()),
-            };
-            core.workspaces().note_status(provider, config_path, &ready);
-            status::remember(provider, config_path, ready);
-            core.changed(What::View);
+        Ok(_) => {
+            core.hosts().machines.note_auth_verified(
+                super::hosts::machine::LOCAL_KEY,
+                provider,
+                sikemux_process::clock::epoch_ms(),
+            );
+            if was_out {
+                status::forget(Some(provider), config_path);
+                tokio::spawn(refresh_launchers(core.clone()));
+            } else if matches!(cached, None | Some(status::AgentStatus::Unknown)) {
+                let ready = status::AgentStatus::Ready {
+                    account: Some("subscription".into()),
+                };
+                core.workspaces().note_status(provider, config_path, &ready);
+                status::remember(provider, config_path, ready);
+                core.changed(What::View);
+            }
         }
         _ => {}
     }

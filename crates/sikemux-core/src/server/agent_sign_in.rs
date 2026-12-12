@@ -4,6 +4,7 @@
 
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
+use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::agent_sign_in::Page;
 pub use sikemux_calls::agent_sign_in::{Account, Code, RelayCallback, RelayedCallback, SigningIn};
@@ -550,6 +551,11 @@ async fn run(
             crate::agent_accounts::status::forget(
                 Some(account.agent.as_str()),
                 account.config_path.as_deref(),
+            );
+            core.hosts().machines.note_auth_verified(
+                super::hosts::machine::LOCAL_KEY,
+                account.agent.as_str(),
+                sikemux_process::clock::epoch_ms(),
             );
             signed_in(core, account);
             super::sign_in_asks::harness_moved(

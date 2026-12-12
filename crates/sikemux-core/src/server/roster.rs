@@ -472,7 +472,13 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
             let clis = status
                 .clis
                 .iter()
-                .map(|entry| format!("{}:{}% left", entry.cli, entry.room_pct))
+                .map(|entry| {
+                    if entry.auth_expired {
+                        format!("{}:auth-expired", entry.cli)
+                    } else {
+                        format!("{}:{}% left", entry.cli, entry.room_pct)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(",");
             parts.push(format!("clis {clis}"));

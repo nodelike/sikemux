@@ -490,6 +490,13 @@ fn pick_cli_for_host(
                 first_skip,
             });
         }
+        if status.is_cli_auth_expired(&candidate.cli) {
+            if first_skip.is_none() {
+                first_skip = Some("auth expired".into());
+            }
+            rejections.push(format!("{} auth expired", candidate.cli));
+            continue;
+        }
         match status.cli_room(&candidate.cli) {
             Some(room) if room > 0 => {
                 return Ok(PickedCli {

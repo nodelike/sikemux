@@ -168,12 +168,13 @@ async fn handed(
                     }
                 }
                 Err(error) => {
-                    mailbox
-                        .state
-                        .locked()
-                        .wake_failed
-                        .insert(target.agent_id.clone(), epoch_ms());
-                    not_woken = format!("is asleep and did not wake twice ({error}); Sikemux tries again within a minute");
+                    let reason = error.to_string();
+                    let fatal = note_wake_failed(core, &target.agent_id, &reason);
+                    not_woken = if fatal {
+                        format!("is asleep and could not wake ({reason})")
+                    } else {
+                        format!("is asleep and did not wake twice ({reason}); Sikemux tries again within a minute")
+                    };
                     held = Some(not_woken.as_str());
                 }
             }
@@ -777,7 +778,10 @@ pub(crate) fn settle(core: &Arc<Core>) {
                 continue;
             }
             let failed = mailbox.state.locked().wake_failed.get(&agent_id).copied();
-            match failed.map(|at| at + WAKE_RETRY_MS) {
+            if failed.is_some_and(|failure| failure.fatal) {
+                continue;
+            }
+            match failed.map(|failure| failure.at + WAKE_RETRY_MS) {
                 Some(retry) if retry > epoch_ms() => next = sooner(next, Some(retry)),
                 _ => deliver_later(core, agent_id, Pending::Asleep),
             }
@@ -928,12 +932,66 @@ fn deliver_later(core: &Arc<Core>, agent_id: String, pending: Pending) {
             Pending::Asleep if core.workspaces().held(&agent_id) => {}
             Pending::Asleep => {
                 let woke = launching::wake(&core, agent_id.clone()).await;
-                let mut state = mailbox.state.locked();
                 match woke {
-                    Ok(_) => state.wake_failed.remove(&agent_id),
-                    Err(_) => state.wake_failed.insert(agent_id.clone(), epoch_ms()),
-                };
+                    Ok(_) => {
+                        mailbox.state.locked().wake_failed.remove(&agent_id);
+                    }
+                    Err(error) => {
+                        note_wake_failed(&core, &agent_id, &error.to_string());
+                    }
+                }
             }
         }
     });
+}
+
+/// Records a failed wake of an asleep agent: clears a dead resume session id, marks local CLI
+/// auth-expired when auth failed, and notifies the worker's lead on fatal or repeated failures
+/// so it never sits silently asleep forever.
+pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -> bool {
+    let missing_session = crate::acp::failure::session_gone(reason);
+    let auth_expired = crate::server::hosts::machine::is_auth_expired_error(reason);
+    if missing_session {
+        let _ = core
+            .workspaces()
+            .edit_agent(agent_id, |agent| agent.resume_id = None);
+    }
+    if auth_expired {
+        if let Some(agent) = core.workspaces().agent(agent_id) {
+            crate::server::hosts::machine::mark_local_auth_expired(core, &agent.provider, None);
+        }
+    }
+    let fatal = missing_session || auth_expired;
+    let notify_lead =
+        {
+            let mut state = core.harness().mailbox.state.locked();
+            let entry = state.wake_failed.entry(agent_id.to_owned()).or_insert(
+                super::mailbox::WakeFailure {
+                    at: 0,
+                    attempts: 0,
+                    fatal: false,
+                    lead_notified: false,
+                },
+            );
+            entry.at = epoch_ms();
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.fatal |= fatal;
+            if !entry.lead_notified && (entry.fatal || entry.attempts >= 2) {
+                entry.lead_notified = true;
+                true
+            } else {
+                false
+            }
+        };
+    if notify_lead {
+        if let Some(lead) = core.names().reports_to(agent_id) {
+            let core = core.clone();
+            let worker = agent_id.to_owned();
+            let text = format!("Could not wake to read your message: {reason}");
+            tokio::spawn(async move {
+                super::report(&core, worker, lead, text).await;
+            });
+        }
+    }
+    fatal
 }

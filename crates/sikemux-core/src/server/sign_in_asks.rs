@@ -155,12 +155,21 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         };
         if seen_harnesses.insert(entry.kind) {
             let status = harness_status(core, entry.kind, host_id.as_deref()).await;
+            let auth_expired = {
+                let key = host_id
+                    .as_deref()
+                    .unwrap_or(super::hosts::machine::LOCAL_KEY);
+                core.hosts()
+                    .machines
+                    .auth_expired_at(key, entry.kind)
+                    .is_some()
+            };
             let missing = matches!(
                 status,
                 Some(AgentStatus::Missing | AgentStatus::Broken { .. })
             );
             let state = match status {
-                Some(AgentStatus::Ready { .. }) => SignInState::SignedIn,
+                Some(AgentStatus::Ready { .. }) if !auth_expired => SignInState::SignedIn,
                 _ => SignInState::Waiting,
             };
             harnesses.push(SignInHarness {
@@ -328,6 +337,17 @@ pub(crate) async fn sync_harness(
         // Strictly restrict remote card updates to own linked hosts.
         super::hosts::find(core, host_id)
             .map_err(|_| "Host is not one of your own linked hosts")?;
+    }
+    if params.signed_in {
+        let key = params
+            .host_id
+            .as_deref()
+            .unwrap_or(super::hosts::machine::LOCAL_KEY);
+        core.hosts().machines.note_auth_verified(
+            key,
+            &params.kind,
+            sikemux_process::clock::epoch_ms(),
+        );
     }
     let state = match (params.signed_in, params.failed) {
         (true, _) => SignInState::SignedIn,

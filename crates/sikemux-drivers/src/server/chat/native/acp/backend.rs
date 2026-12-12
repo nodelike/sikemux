@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::StopReason;
 
-use crate::acp::failure::sounds_offline;
+use crate::acp::failure::{session_gone, sounds_offline};
 use crate::acp::pickers;
 use crate::acp::{air, native, permission_mode_id};
 use crate::agent_accounts::antigravity as accounts;
@@ -479,9 +479,10 @@ impl Acp {
             }
             Err(error) => match Refused::of(&error) {
                 Refused::Other(said)
-                    if driver.antigravity
-                        && driver.sink.account_moved()
-                        && !sounds_offline(&said) =>
+                    if session_gone(&said)
+                        || (driver.antigravity
+                            && driver.sink.account_moved()
+                            && !sounds_offline(&said)) =>
                 {
                     Self::open_new(driver, launch, brief, servers).await
                 }

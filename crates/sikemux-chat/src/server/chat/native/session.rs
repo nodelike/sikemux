@@ -674,6 +674,11 @@ pub async fn run<B: Backend>(
                         pin_rev,
                     );
                 }
+                if fresh_after_resume {
+                    let _ = core
+                        .workspaces()
+                        .edit_agent(chat.agent_id(), |agent| agent.resume_id = None);
+                }
                 if poisoned_recovered && chat.has_answered() {
                     if let Some(context) = handoff::for_poisoned_recovery(&core, &chat) {
                         core.chats()
