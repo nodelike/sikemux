@@ -2,8 +2,7 @@ import AppKit
 @testable import NotchKit
 import SwiftUI
 
-// Renders each state of the island against demo agents, to compare with
-// helpers/notch/design/screens.html: `swift run notch-snapshots <dir>`.
+// Renders each state of the island against demo agents: `swift run notch-snapshots <dir>`.
 // `--bare` leaves out the backdrop, so the showcase can lay the island over its own wallpaper;
 // `--scale 3` draws it at three pixels a point, `--fixture <file>` reads another device view, and `--faces`
 // gives each agent a face from the core's catalogue, as if faces were on.

@@ -35,9 +35,6 @@ The root `AGENTS.md` applies here too.
   when multiple teammates work in parallel, one owns the simulator session (or the lead runs
   the check after merging) so simulators are never booted concurrently.
 - The bindings UniFFI generates are build output; do not commit or hand-edit them.
-- A new phone screen is mocked up in `mobile/design/screens.src.html` before it is built; run
-  `node mobile/design/build.mjs --serve` to view it. Once a screen is built, its showcase
-  pictures are the record, and the design file is not kept in step with it.
 - Phone showcase fixtures live in `mobile/showcase/`; `node mobile/showcase/export.mjs` writes
   the JSON dataset consumed by both native phone apps in showcase mode.
 - Phone stables wait days in store review, so the core keeps serving the store builds that

@@ -65,11 +65,7 @@ cd mobile/android
 
 Use `--profile mobile` when building release binaries (`./gradlew :app:assembleProdRelease`), and `node mobile/android/scripts/check-apk-size.mjs` enforces the 15 MiB size and 16 KB ELF alignment gates. To pair a phone with your Mac, turn on Settings, Devices in a dev build of Sikemux.
 
-Mobile contract tests live in `mobile/test/*.node-test.mjs` (`pnpm mobile-contracts:test`), and the root `pnpm lint` runs `mobile/scripts/check-shared-imports.mjs` to ensure `shared/` stays free of DOM-only packages.
-
-#### Designing phone screens
-
-Every phone screen is drawn first in `mobile/design/screens.src.html`, with the Mac app's own icons and fonts. A design change starts there, before the app: run `node mobile/design/build.mjs --serve` and open http://127.0.0.1:8791/mobile/design/screens.html, which rebuilds on each reload. In the PR, add a screenshot of each screen you changed or added from that page, so the design is reviewed before the code. `{{IconName}}` or `{{IconName:size}}` in the file draws one of the app's icons. The glyphs the phone draws itself live in `shared/ui/drawnIcons.ts`, which `scripts/generate-notch-icons.mjs` and `scripts/generate-android-icons.mjs` turn into native iPhone and Android icons.
+Mobile contract tests live in `mobile/test/*.node-test.mjs` (`pnpm mobile-contracts:test`), and the root `pnpm lint` runs `mobile/scripts/check-shared-imports.mjs` to ensure `shared/` stays free of DOM-only packages. The glyphs the phone draws itself live in `shared/ui/drawnIcons.ts`, which `scripts/generate-notch-icons.mjs` and `scripts/generate-android-icons.mjs` turn into native iPhone and Android icons.
 
 ### The accounts server
 
