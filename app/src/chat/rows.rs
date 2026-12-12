@@ -7,7 +7,7 @@ use gpui_kit::{ClickEvent, ElementId, Pixels};
 use super::*;
 use crate::ui::Clicks;
 use sikemux_view::chat::{
-    ChiefWeek, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, REPLY_URI,
+    ChiefWeek, DeliverableSet, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, REPLY_URI,
 };
 use sikemux_view::slice::SliceState;
 
@@ -178,6 +178,7 @@ pub(super) fn row(
                     sent_letter(row, part.id(), call, pen, looks, window, cx)
                 }
                 Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
+                Shown::Files(part, set) => self::deliverable::tiles(part, set, looks, window, cx),
             });
         }
         if !tucked_away || whole_row_tucked {
@@ -1007,6 +1008,8 @@ pub(super) enum Shown<'a> {
     Sent(&'a ChatPart, &'a ToolCall),
     /// Pages the agent showed, from the part named on.
     Tabs(&'a str, Vec<&'a PageRef>),
+    /// Files and artifacts the named part handed over.
+    Files(&'a str, &'a DeliverableSet),
 }
 
 /// A message's parts with each run of tool calls together, and pages shown one after another
@@ -1035,6 +1038,13 @@ fn runs<'a>(parts: impl Iterator<Item = &'a ChatPart>, apart: bool) -> Vec<Shown
                 },
                 _,
             ) => shown.push(Shown::Tabs(part.id(), vec![page])),
+            (
+                ChatPart::Tool {
+                    deliverables: Some(set),
+                    ..
+                },
+                _,
+            ) => shown.push(Shown::Files(part.id(), set)),
             (
                 ChatPart::Tool {
                     page: None,
@@ -1857,6 +1867,9 @@ pub(super) fn subagent(
                         sent_letter(row, part.id(), call, pen, looks, window, cx)
                     }
                     Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
+                    Shown::Files(part, set) => {
+                        self::deliverable::tiles(part, set, looks, window, cx)
+                    }
                     Shown::Run(calls) => tools::run(
                         &calls,
                         &row.message.named,

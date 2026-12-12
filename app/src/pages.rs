@@ -444,6 +444,7 @@ impl Workbench {
             self.reload_session_pages(&agent, target, cx);
         }
         self.reread_older_versions(place, cx);
+        crate::chat::deliverable::moved(place, cx);
     }
 
     /// Reads the pages of the project in `folder` once, to keep them from then on.

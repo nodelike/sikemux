@@ -62,6 +62,7 @@ pub mod column;
 pub mod composer;
 mod composing;
 mod content;
+pub(crate) mod deliverable;
 pub(crate) mod draft;
 mod edit;
 mod ended;
@@ -556,6 +557,7 @@ impl Chat {
                     part,
                     ChatPart::Tool {
                         page: None,
+                        deliverables: None,
                         gif: None,
                         ..
                     }

@@ -58,6 +58,16 @@ fn shown<'a>(page: &PageRef, looks: &Looks, window: &mut Window, cx: &'a mut App
     cx.global::<Pages>().shown.get(&page.id).unwrap_or(NOT_YET)
 }
 
+/// The picture of the page's tab, once the core has sent it.
+pub(super) fn picture(
+    page: &PageRef,
+    looks: &Looks,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Arc<Image>> {
+    shown(page, looks, window, cx).picture.clone()
+}
+
 /// Pages the agent showed, one row each in a shared frame: the top of the page, its title, and
 /// Open, which opens it on the agent's desk, as a click anywhere on the row does.
 pub(super) fn tabs(
@@ -150,6 +160,7 @@ pub(crate) fn tab_row_with_pin(
         title: page.title.clone().into(),
         meta: place,
         status: None,
+        actions: None,
         button: Some((t!("Open").into(), Icon::Presentation)),
         below_another,
         open: Some(open),
@@ -158,15 +169,16 @@ pub(crate) fn tab_row_with_pin(
     .render(cx)
 }
 
-/// A row in the look of a page's: `thumb` framed at the left, `title` over `meta`, then
-/// `status` and `button`, which runs `open`, as a click anywhere on the row does. With no
-/// `open`, the row only shows.
+/// A row in the look of a page's: `thumb` framed at the left, `title` over `meta` and `status`,
+/// then `actions` and `button`, which runs `open`, as a click anywhere on the row does. With no
+/// `open`, the row only shows. The row is a hover group named by its `id`.
 pub(crate) struct Row {
     pub id: SharedString,
     pub thumb: AnyElement,
     pub title: SharedString,
     pub meta: SharedString,
     pub status: Option<AnyElement>,
+    pub actions: Option<AnyElement>,
     pub button: Option<(SharedString, Icon)>,
     pub below_another: bool,
     pub open: Option<Opens>,
@@ -182,6 +194,7 @@ impl Row {
             title,
             meta,
             status,
+            actions,
             button,
             below_another,
             open,
@@ -227,6 +240,7 @@ impl Row {
         });
         div()
             .id(id.clone())
+            .group(id.clone())
             .h(px(ROW_HEIGHT))
             .flex()
             .items_center()
@@ -271,6 +285,7 @@ impl Row {
                             .children(status),
                     ),
             )
+            .children(actions)
             .children(button)
             .into_any_element()
     }
@@ -288,7 +303,7 @@ pub(super) fn opens_page(id: &str, looks: &Looks) -> Opens {
     })
 }
 
-fn opens_page_pinned(id: &str, looks: &Looks) -> Opens {
+pub(super) fn opens_page_pinned(id: &str, looks: &Looks) -> Opens {
     let id = id.to_owned();
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
     Rc::new(move |_, cx| {
