@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { Level } from "pino";
@@ -19,7 +17,7 @@ import { migrate, readMigrations } from "./migrations.ts";
 import { flushSentry, startSentry } from "./sentry.ts";
 import { startServer } from "./server.ts";
 import { checkStashFiles, StashFiles } from "./stash/files.ts";
-import { R2Client, readR2Settings } from "./storage/r2.ts";
+import { R2Client } from "./storage/r2.ts";
 import { purgeHookDeliveries } from "./hooks/purge.ts";
 import { purgePages } from "./pages/store.ts";
 import { purgeStash } from "./stash/purge.ts";
@@ -31,15 +29,6 @@ import {
   TEAM_AUDIENCES,
   TEAM_VAULTS,
 } from "./billing/team-audience.ts";
-import {
-  promoteUpdate,
-  publishUpdate,
-  UpdateRefused,
-  withdrawUpdate,
-} from "./updates/publish.ts";
-
-const updatesCertificate = () =>
-  readFileSync(new URL("./updates-certificate.pem", import.meta.url), "utf8");
 
 function startLogging(level: Level) {
   const log = createLogger(level);
@@ -63,32 +52,12 @@ async function withDatabase(
   try {
     await run(database, log);
   } catch (error) {
-    if (error instanceof UpdateRefused) log.error(error.message);
-    else log.fatal({ err: error }, failed);
+    log.fatal({ err: error }, failed);
     process.exitCode = 1;
   } finally {
     await database.close();
   }
 }
-
-const updateCommand =
-  (
-    name: string,
-    run: (
-      database: Database,
-      log: Log,
-      first?: string,
-      second?: string,
-    ) => Promise<void>,
-  ) =>
-  async () => {
-    const [first, second] = process.argv.slice(3);
-    await withDatabase(
-      loadMigrationConfig(process.env),
-      `${name} failed`,
-      (database, log) => run(database, log, first, second),
-    );
-  };
 
 const COMMANDS: Record<string, () => void | Promise<void>> = {
   async serve() {
@@ -155,57 +124,6 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
       ({ db }, log) => setTeamVaults(db, vaults, log),
     );
   },
-  "publish-update": updateCommand(
-    "publish-update",
-    async (database, log, first, second) => {
-      const problems: string[] = [];
-      const r2Settings = readR2Settings(process.env, problems);
-      if (problems.length) throw new UpdateRefused(problems.join("; "));
-      const assetsR2 = r2Settings ? new R2Client(r2Settings) : null;
-      if (!first || (!second && !assetsR2))
-        throw new UpdateRefused(
-          "usage: publish-update <unpacked bundle> [asset folder]",
-        );
-      const published = await publishUpdate(database.db, {
-        dir: resolve(first),
-        ...(second ? { assetsDir: resolve(second) } : {}),
-        assetsR2,
-        certificate: updatesCertificate(),
-      });
-      log.info(
-        published,
-        published.added
-          ? "published an update"
-          : "the update was already published",
-      );
-    },
-  ),
-  "withdraw-update": updateCommand(
-    "withdraw-update",
-    async (database, log, first) => {
-      if (!first) throw new UpdateRefused("usage: withdraw-update <update id>");
-      const withdrawn = await withdrawUpdate(database.db, first);
-      log.info(
-        withdrawn,
-        withdrawn.channels.length > 0
-          ? "withdrew an update"
-          : "the update was already withdrawn",
-      );
-    },
-  ),
-  "promote-update": updateCommand(
-    "promote-update",
-    async (database, log, first) => {
-      if (!first) throw new UpdateRefused("usage: promote-update <update id>");
-      const promoted = await promoteUpdate(database.db, first);
-      log.info(
-        promoted,
-        promoted.added
-          ? "promoted an update to stable"
-          : "the update is already on stable",
-      );
-    },
-  ),
   async "paddle-setup"() {
     const config = loadPaddleSetupConfig(process.env);
     const log = startLogging(config.logLevel);

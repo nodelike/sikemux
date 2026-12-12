@@ -53,8 +53,6 @@ import type { PushSettings } from "./push/settings.ts";
 import { relayAccessRoutes, type RelayAccess } from "./relay/access.ts";
 import type { StashFiles } from "./stash/files.ts";
 import { stashRoutes } from "./stash/routes.ts";
-import type { R2Client } from "./storage/r2.ts";
-import { updateAssetRoutes } from "./updates/assets.ts";
 import { updateRoutes } from "./updates/routes.ts";
 import { vaultRoutes } from "./vault/routes.ts";
 import { modRoutes } from "./mods/routes.ts";
@@ -97,8 +95,6 @@ export interface Services {
   relayAccessToken: string | null;
   /** Where stashed files are kept, or null when the stash is not set up. */
   stash: StashFiles | null;
-  /** Cloudflare R2 client for serving Expo OTA assets and large blobs, or null. */
-  r2: R2Client | null;
   /** Where a share link's preview comes from, or null when the API does not run from a release. */
   previews: Previews | null;
   /** Batches shared-page view increments when wired by the server. */
@@ -205,8 +201,7 @@ export function createApp(services: Services) {
   app.route("/v1/hooks", hookRoutes(services));
   app.route("/v1/billing", billingRoutes(services));
   app.route("/v1/oauth/broker", oauthBrokerRoutes(services));
-  app.route("/updates", updateRoutes(database, limiter));
-  app.route("/updates", updateAssetRoutes(services.r2, limiter));
+  app.route("/updates", updateRoutes(limiter));
 
   app.notFound((c) =>
     errorResponse(

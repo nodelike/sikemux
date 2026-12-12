@@ -37,7 +37,6 @@ import type {
 import pg from "pg";
 
 import type { Logger } from "./log.ts";
-import type { UpdateChannel, UpdatePlatform } from "./updates/update.ts";
 
 type CreatedAt = ColumnType<Date, never, never>;
 
@@ -266,23 +265,6 @@ export interface Tables {
     updated_at: ColumnType<Date, never, Date>;
     last_ok_at: ColumnType<Date | null, never, Date | null>;
     failures: ColumnType<number, never, number>;
-  };
-  updates: {
-    id: string;
-    platform: UpdatePlatform;
-    runtime_version: string;
-    created_at: Date;
-    manifest: Buffer;
-    signature: string;
-    commit: string;
-    message: string;
-    published_at: CreatedAt;
-  };
-  update_channels: {
-    update_id: string;
-    channel: UpdateChannel;
-    assigned_at: CreatedAt;
-    withdrawn_at: ColumnType<Date | null, never, Date | null>;
   };
   shares: {
     id: string;

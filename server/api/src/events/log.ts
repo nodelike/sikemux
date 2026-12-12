@@ -9,20 +9,12 @@ import type { Tables } from "../db.ts";
 
 /** The channel every account change is announced on, carrying only the account's id. */
 export const EVENTS_CHANNEL = "sikemux_events";
-/** Announced when phone updates are published, promoted or withdrawn so API caches clear. */
-export const UPDATES_CHANNEL = "sikemux_updates";
 
 export async function notifyAccount(
   db: Kysely<Tables> | Transaction<Tables>,
   userId: string,
 ): Promise<void> {
   await sql`select pg_notify(${EVENTS_CHANNEL}, ${userId})`.execute(db);
-}
-
-export async function notifyUpdates(
-  db: Kysely<Tables> | Transaction<Tables>,
-): Promise<void> {
-  await sql`select pg_notify(${UPDATES_CHANNEL}, '')`.execute(db);
 }
 
 interface NewEvent {

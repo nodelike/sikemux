@@ -3,10 +3,12 @@ import type {
   MinimumVersions,
   Network,
 } from "@sikemux/protocol";
+import release from "@sikemux/protocol/release.json" with { type: "json" };
 
 import { isPort, settingsFrom } from "../env.ts";
-import { CHANNELS } from "../updates/update.ts";
 import { FLAGS_OFF } from "./flags.ts";
+
+const CHANNELS = release.channels as readonly (keyof ChannelVersions)[];
 
 const APP_VERSION =
   /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;

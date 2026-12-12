@@ -28,8 +28,6 @@ interface LiveServices {
   presence: Presence;
   /** Told of every account change the hub hears of. */
   watchers?: AccountWatcher[];
-  /** Told when phone update channels change or the listener reconnects. */
-  onUpdates?: () => void;
   options?: Partial<LiveOptions>;
 }
 
@@ -94,9 +92,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
     () => {
       hub.wakeAll();
       for (const watcher of watchers) watcher.missed();
-      services.onUpdates?.();
     },
-    services.onUpdates,
   );
   const sweep = setInterval(() => {
     hub

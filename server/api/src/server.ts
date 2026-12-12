@@ -38,7 +38,6 @@ import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
 import { R2Client } from "./storage/r2.ts";
 import { StandInProvider } from "./billing/stand-in.ts";
-import { invalidateManifestCache } from "./updates/routes.ts";
 
 /** How long a stop waits for requests in flight before closing them anyway. */
 const DRAIN_MS = 25_000;
@@ -204,7 +203,6 @@ export async function startServer(config: Config, log: Logger) {
     places,
     relayAccessToken: config.relayAccessToken,
     stash: config.stash ? new StashFiles({ ...config.stash, r2 }) : null,
-    r2,
     previews: openPreviews(log),
     pageViews,
     hookHosts,
@@ -245,7 +243,6 @@ export async function startServer(config: Config, log: Logger) {
     pusher,
     presence,
     watchers: [shares, relayAccess, hooks, standing],
-    onUpdates: () => invalidateManifestCache(database.db),
   });
   let sweeping = false;
   const sweep = setInterval(() => {

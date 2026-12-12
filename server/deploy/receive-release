@@ -2,9 +2,6 @@
 # Receives what the deploy key may send, and nothing else, since its authorized_keys entry forces
 # this script:
 #   ssh sikemux-deploy@citadel <commit> < release.tar.gz          installs a server release
-#   ssh sikemux-deploy@citadel publish-update < update.tar.gz     publishes a phone update
-#   ssh sikemux-deploy@citadel promote-update <update id>         offers an update on stable too
-#   ssh sikemux-deploy@citadel withdraw-update <update id>        stops offering an update
 #   ssh sikemux-deploy@citadel team-audience <staff|nightly|everyone>
 #                                                                 sets who Team is open to
 #   ssh sikemux-deploy@citadel team-vaults <shut|open>            sets whether orgs' vaults are open
@@ -14,10 +11,8 @@ set -euo pipefail
 
 ROOT=/srv/sikemux
 RELEASES="$ROOT/releases"
-UPDATES="$ROOT/updates"
 KEEP=5
 MAX_BYTES=$((200 * 1024 * 1024))
-MAX_UPDATE_BYTES=$((100 * 1024 * 1024))
 HEALTH=http://127.0.0.1:4000/v1/health
 export DATABASE_URL="$SIKEMUX_DATABASE_URL"
 
@@ -29,9 +24,6 @@ fail() {
 
 usage() {
   fail "usage: ssh sikemux-deploy@citadel <40-character commit> < release.tar.gz
-         ssh sikemux-deploy@citadel publish-update < update.tar.gz
-         ssh sikemux-deploy@citadel promote-update <update id>
-         ssh sikemux-deploy@citadel withdraw-update <update id>
          ssh sikemux-deploy@citadel team-audience <staff|nightly|everyone>
          ssh sikemux-deploy@citadel team-vaults <shut|open>"
 }
@@ -39,50 +31,6 @@ usage() {
 api() {
   [ -f "$ROOT/current/api/dist/main.mjs" ] || fail "no server release is installed yet"
   node "$ROOT/current/api/dist/main.mjs" "$@"
-}
-
-publish_update() {
-  exec 9>"$ROOT/deploy.lock"
-  flock 9
-
-  incoming="$(mktemp -d "$UPDATES/.incoming.XXXXXX")"
-  trap 'rm -rf "$incoming"' EXIT
-  head -c "$((MAX_UPDATE_BYTES + 1))" >"$incoming/update.tar.gz"
-  [ "$(stat -c %s "$incoming/update.tar.gz")" -le "$MAX_UPDATE_BYTES" ] ||
-    fail "the update is larger than $((MAX_UPDATE_BYTES / 1024 / 1024)) MB"
-  # Unpacked with a cap too, so a small archive cannot fill the disk.
-  { gzip -dc "$incoming/update.tar.gz" 2>/dev/null || true; } | head -c "$((MAX_UPDATE_BYTES + 1))" >"$incoming/update.tar"
-  [ "$(stat -c %s "$incoming/update.tar")" -le "$MAX_UPDATE_BYTES" ] ||
-    fail "the update unpacks to more than $((MAX_UPDATE_BYTES / 1024 / 1024)) MB"
-
-  # Only plain files and folders with the names a bundle has, so nothing lands outside it.
-  local listing names line name
-  listing="$(tar -tvf "$incoming/update.tar" 2>/dev/null)" || fail "the update is not a .tar.gz"
-  names="$(tar -tf "$incoming/update.tar")"
-  while IFS= read -r line; do
-    [[ "$line" =~ ^[-d] ]] || fail "the update holds something other than files and folders"
-  done <<<"$listing"
-  while IFS= read -r name; do
-    name="${name#./}"
-    [ -z "$name" ] || [[ "$name" =~ ^(update\.json|manifest\.json|manifest\.sig|assets/?|assets/[0-9a-f]{64}(\.type)?)$ ]] ||
-      fail "the update holds $name, which a bundle does not"
-  done <<<"$names"
-
-  mkdir "$incoming/bundle"
-  tar -xf "$incoming/update.tar" -C "$incoming/bundle" --no-same-owner --no-same-permissions
-  [ -z "$(find "$incoming/bundle" ! -type f ! -type d)" ] ||
-    fail "the update holds something other than files and folders"
-
-  say "publishing the update"
-  if [ -r /etc/sikemux/updates-r2.env ]; then
-    set -a
-    # shellcheck disable=SC1091
-    . /etc/sikemux/updates-r2.env
-    set +a
-  fi
-  api publish-update "$incoming/bundle" "$UPDATES/assets" || fail "the update was refused"
-  say "the update is published"
-  exit 0
 }
 
 # Runs one command under the deploy lock: what it is doing, what is true after, and the command.
@@ -101,18 +49,6 @@ locked_command() {
 
 read -r -a words <<<"${SSH_ORIGINAL_COMMAND:-}"
 case "${words[0]:-}" in
-  publish-update)
-    [ "${#words[@]}" -eq 1 ] || usage
-    publish_update
-    ;;
-  promote-update)
-    [ "${#words[@]}" -eq 2 ] || usage
-    locked_command "promoting ${words[1]} to stable" "${words[1]} is on stable" promote-update "${words[1]}"
-    ;;
-  withdraw-update)
-    [ "${#words[@]}" -eq 2 ] || usage
-    locked_command "withdrawing ${words[1]}" "${words[1]} is withdrawn" withdraw-update "${words[1]}"
-    ;;
   team-audience)
     [ "${#words[@]}" -eq 2 ] || usage
     locked_command "opening Team to ${words[1]}" "Team is open to ${words[1]}" team-audience "${words[1]}"

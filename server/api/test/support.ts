@@ -118,7 +118,6 @@ export function testApp(
     places: NO_PLACES,
     relayAccessToken: null,
     stash: null,
-    r2: null,
     previews: null,
     hookHosts: new HookHosts(),
     presence: new Presence(),
