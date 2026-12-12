@@ -46,7 +46,7 @@
     },
     {
       "name": "bug",
-      "description": "Sikemux diagnostics & bug reports."
+      "description": "Sikemux diagnostics; report only when asked."
     },
     {
       "name": "mod",
@@ -3145,7 +3145,7 @@
       "name": "bug_report",
       "row": {"verb": "report", "kind": "think", "icon": "message", "target": ["{title}", "bug"]},
       "method": "bug.report",
-      "description": "Approval-gated bug report.",
+      "description": "Call only when the person asks (approval-gated).",
       "properties": {
         "title": {
           "type": "string",

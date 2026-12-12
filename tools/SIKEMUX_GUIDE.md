@@ -1465,6 +1465,7 @@ Git root or set `SIKEMUX_PROJECT`.
 
 Use the `bug` tool family (`action: "diagnose"` and `action: "report"`) when the person asks to report a Sikemux bug or when you gather evidence for a Sikemux issue.
 
+- Never call `bug_report` unsolicited or proactively nudge the person to file a bug: deterministic UI `Report this` chips handle error surfacing, so call `bug` with `action: "report"` only when the person asks.
 - `bug` with `action: "diagnose"` (optional `previous: true` for the prior run's log) returns a pre-scrubbed JSON snapshot containing app version, build channel, OS, arch, active harness/model family, up to 50 recent app error/warn log lines, latest panic/crash/hang summary (zero local paths), and runtime counts (open panes, active agents, recent failed tool methods and error categories).
 - `bug` with `action: "report"` (`title`, `body`, optional `area`, `includeDiagnostics`, `waitMs`) runs the 3-layer local PII and secret scrubber (dynamic host/workspace/repo/branch literals, Vault values, and pattern/entropy secret checks) and opens an approval card for the person.
 - The approval gate is never bypassed in YOLO mode and makes zero network requests until the person explicitly approves and sends the report. When the person taps Send, the core re-scrubs the final text before posting and returns `{ status: "submitted", issueNumber, issueUrl, deduplicated }`.
