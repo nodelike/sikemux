@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The Notch section of the person's preferences, which the island reads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NotchSettings {
@@ -13,6 +14,7 @@ pub struct NotchSettings {
     pub answer_in_notch: bool,
     pub sound: bool,
     pub haptics: bool,
+    /// Only a stable or nightly build reads this: whether it steps aside while Sikemux Dev runs.
     pub yield_to_dev: bool,
 }
 

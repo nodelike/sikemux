@@ -465,22 +465,3 @@ pub fn landed_set(core: &Core, project: &str) -> Option<sikemux_view::turn::Land
     let state = core.boards().state.locked();
     state.of(project)?.settings.landed
 }
-
-pub async fn person_remove(
-    core: &Arc<Core>,
-    params: BoardCardParams,
-) -> Result<ProjectBoard, String> {
-    let (view, notices) = {
-        let core = core.clone();
-        blocking(move || {
-            let project = project_at(&core, &params.project)?;
-            let id = card_number(Some(params.id), "id")?;
-            let notices = remove_card(&core, &project, id)?;
-            Ok((project_view(&core, &project), notices))
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    };
-    send_notices(core, notices);
-    Ok(view)
-}

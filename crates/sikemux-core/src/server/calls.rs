@@ -627,7 +627,6 @@ calls! { core, client, method, params;
     "teammateAsking" = TeammateAsking: Full, counted => super::teammate_asks::set_asking(&core, params).await?,
     "setTeammateAskTrust" = SetTeammateAskTrust: Full, counted => super::teammate_asks::set_trust(&core, params).await?,
     "boardUpdate" = BoardUpdate: Full, counted => board::person_update(&core, params).await?,
-    "boardRemove" = BoardRemove: Full => board::person_remove(&core, params).await?,
     "takeStep" = TakeStep: Full, counted_by("step") => super::turn_state::take_step(&core, params).await?,
     "turnPicture" = TurnPicture: Watch => super::pictures::picture(&core, params).await?,
     "setLandedMeans" = SetLandedMeans: Full, counted => super::landing::set_landed_means(&core, params).await?,
@@ -814,7 +813,6 @@ pub(crate) async fn record_write(
 ) -> CoreResult<Value> {
     match method {
         "boardUpdate" => answer(board::person_update(core, parse(params)?).await?),
-        "boardRemove" => answer(board::person_remove(core, parse(params)?).await?),
         "boardSettings" => answer(board::person_settings(core, parse(params)?).await?),
         "overruleDecision" => answer(board::goal::overrule(core, parse(params)?).await?),
         "undoOverrule" => answer(board::goal::undo_overrule(core, parse(params)?).await?),

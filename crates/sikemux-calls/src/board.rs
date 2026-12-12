@@ -257,12 +257,6 @@ pub struct BoardUpdateParams {
     pub opened: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct BoardCardParams {
-    pub project: String,
-    pub id: u64,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Arrival {

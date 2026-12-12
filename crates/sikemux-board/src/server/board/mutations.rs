@@ -638,47 +638,6 @@ pub(super) fn dropper(core: &Core, by: &By) -> DroppedBy {
     }
 }
 
-pub(super) fn remove_card(core: &Core, project: &str, id: u64) -> Result<Vec<Notice>, String> {
-    let boards = core.boards();
-    let mut state = boards.state.locked();
-    let board = state
-        .of_mut(project)
-        .ok_or_else(|| format!("There is no card #{id} on this project's board"))?;
-    let removed = board.card(id)?.clone();
-    let blocked_before = board.blocked();
-    board.cards.retain(|card| card.id != id);
-    board.ci_failing.forget(&removed.ci);
-    for card in &mut board.cards {
-        card.depends_on.retain(|other| *other != id);
-        if card.parent == Some(id) {
-            card.parent = removed.parent;
-        }
-    }
-    let mut notices = unblocked(board, &blocked_before, &By::Person);
-    state.work.remove(&(project.to_owned(), id));
-    let closed_owner = (removed.status != CardStatus::Done && removed.dropped.is_none())
-        .then(|| removed.owner_id().map(str::to_owned))
-        .flatten()
-        .filter(|owner| !has_open_ask(&state, owner));
-    boards.save(&mut state, project);
-    drop(state);
-    if let Some(owner) = closed_owner {
-        (core.board_above().task_closed)(core, &owner, false);
-    }
-    if let (Some(owner), CardStatus::Progress) =
-        (removed.owner_id().map(str::to_owned), removed.status)
-    {
-        notices.push(Notice {
-            to: owner,
-            text: format!(
-                "The person took your card {} off the board. Stop working on it unless they tell you otherwise.",
-                removed.label()
-            ),
-        });
-    }
-    Ok(notices)
-}
-
 /// Tells the owner of each card in progress that waited on others before a change and no
 /// longer does, and the maker of each such card nobody holds, else its goal's lead, that it
 /// can claim it.

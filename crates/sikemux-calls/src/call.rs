@@ -280,7 +280,9 @@ crate::calls! {
     "releaseOutboundBundle" ReleaseOutboundBundle (crate::attention::ReleaseBundleParams) -> ();
     "graduatePlaybookRule" GraduatePlaybookRule (crate::playbook::GraduateRuleParams) -> sikemux_view::playbook::Playbook;
     "dismissGraduationCandidate" DismissGraduationCandidate (crate::playbook::DismissGraduationParams) -> sikemux_view::playbook::Playbook;
+    // phone-compat: 0.2.0
     "callSeen" CallSeen (sikemux_view::calls::CallParams) -> ();
+    // phone-compat: 0.2.0
     "callNotMine" CallNotMine (sikemux_view::calls::CallParams) -> ();
     "placePin" PlacePin (sikemux_view::pins::PlacePinParams) -> sikemux_view::pins::PlacedPin;
     "placePins" PlacePins (sikemux_view::pins::PlacePinsParams) -> sikemux_view::pins::PlacedPins;
@@ -345,6 +347,7 @@ crate::calls! {
     "addAgentAccount" AddAgentAccount (crate::agent_accounts::Adding) -> String;
     "saveAgentAccount" SaveAgentAccount (crate::agent_accounts::Saving) -> sikemux_agents::agent_accounts::Book;
     "stash" Stash (Option<crate::stash::ListParams>) -> crate::stash::ShownStash;
+    // phone-compat: 0.2.0
     "answerQuestion" AnswerQuestion (crate::questions::AnswerParams) -> ();
     "answerQuestions" AnswerQuestions (crate::questions::AnswersParams) -> ();
     "takeoverTabClosed" TakeoverTabClosed (crate::questions::TakeoverTabClosedParams) -> ();
@@ -379,7 +382,6 @@ crate::calls! {
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;
-    "boardRemove" BoardRemove (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
     "boardSettings" BoardSettings (crate::board::BoardSettingsParams) -> crate::board::ProjectBoard;
     "overruleDecision" OverruleDecision (crate::board::OverruleParams) -> crate::board::ProjectBoard;
     "undoOverrule" UndoOverrule (crate::board::UndoOverruleParams) -> crate::board::ProjectBoard;
