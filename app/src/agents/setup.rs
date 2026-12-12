@@ -645,6 +645,8 @@ fn tell_updated(
         } else if host.is_some() {
             Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(sync);
         }
+        let place = host.clone().map_or(Place::This, Place::Account);
+        let installed = failed.is_none() && !missing_now;
         let on = host.map(|host| bench.host_name(&host));
         let agent_name = &agent.label;
         let note = match (&agent.updating, &agent.version, on, was_missing) {
@@ -704,6 +706,7 @@ fn tell_updated(
             )),
         };
         bench.notify(note, cx);
+        crate::accounts::chain_installed(bench, &place, &kind, installed, ready_now, cx);
     }
 }
 

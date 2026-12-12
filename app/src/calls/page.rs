@@ -39,8 +39,9 @@ pub(crate) fn project_of(bench: &Workbench, agent: &str) -> Option<String> {
         .map(|project| project.path.to_string_lossy().into_owned())
 }
 
-pub(crate) fn waiting_on_desk(bench: &Workbench, agent: &str) -> usize {
+pub(crate) fn waiting_on_desk(bench: &Workbench, agent: &str, cx: &App) -> usize {
     bench.open_calls(&bench.place(), agent).len()
+        + crate::chat::sign_in_card::pending_count_for(bench, agent, cx)
         + crate::chat::vault_cards::pending_count_for(bench, agent)
         + crate::chat::bug_cards::pending_count_for(bench, agent)
 }
@@ -291,8 +292,14 @@ impl Render for Page {
                 snoozed_on_desk(read, &self.agent),
                 forwarded_on_desk(read, &self.agent),
                 read.target(),
-                (crate::chat::vault_cards::cards_for(read, &self.agent, bench.downgrade(), cx)
+                (crate::chat::sign_in_card::cards_for(read, &self.agent, bench.downgrade(), cx)
                     .into_iter())
+                .chain(crate::chat::vault_cards::cards_for(
+                    read,
+                    &self.agent,
+                    bench.downgrade(),
+                    cx,
+                ))
                 .chain(crate::chat::bug_cards::cards_for(
                     read,
                     &self.agent,

@@ -98,7 +98,7 @@ mod questions;
 mod rows;
 mod schema;
 mod shown;
-mod sign_in_card;
+pub(crate) mod sign_in_card;
 pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod bug_cards;
 pub(crate) mod status;
@@ -273,6 +273,8 @@ pub struct Chat {
     pub(crate) outside: bool,
     ask_rows: usize,
     pub(crate) move_failed: bool,
+    /// A sign-in just sent the chat's failed turn again, until its core says how that went.
+    pub(crate) resuming: bool,
 }
 
 impl Chat {
@@ -464,6 +466,7 @@ impl Chat {
             outside: false,
             ask_rows: 0,
             move_failed: false,
+            resuming: false,
         }
     }
 

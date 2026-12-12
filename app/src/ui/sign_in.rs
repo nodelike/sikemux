@@ -288,6 +288,45 @@ pub fn spinner(id: &'static str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// A thin bar for work whose length nobody knows: a stretch of the accent sliding along its
+/// track, and standing still at its start for a person who asked for less motion.
+pub fn sliding_bar(id: impl Into<SharedString>, width: f32, cx: &App) -> AnyElement {
+    const RUN: f32 = 0.4;
+    let t = Tokens::get(cx);
+    let (track, head) = (t.surface_chosen, t.accent);
+    let bar = move |at: f32| {
+        div()
+            .flex_none()
+            .w(px(width))
+            .h(px(3.))
+            .rounded(px(2.))
+            .bg(track)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h_full()
+                    .w(px(width * RUN))
+                    .ml(px(width * at))
+                    .rounded(px(2.))
+                    .bg(head),
+            )
+    };
+    if cx.reduce_motion() {
+        return bar(0.).into_any_element();
+    }
+    let id: SharedString = id.into();
+    div()
+        .flex_none()
+        .with_animation(
+            SharedString::from(format!("{id}-sliding")),
+            Animation::new(Duration::from_millis(1100))
+                .repeat()
+                .with_max_fps(30.),
+            move |holder, turn| holder.child(bar(turn * (1. + RUN) - RUN)),
+        )
+        .into_any_element()
+}
+
 /// Why the sign-in failed, in the danger colour; a long one scrolls rather than pushing the
 /// form off the screen.
 pub fn error(words: impl Into<SharedString>, cx: &App) -> AnyElement {

@@ -97,6 +97,7 @@ impl Chat {
         });
         self.state = Some(view.head);
         self.head_moved = true;
+        self.resuming = false;
         self.follow_head(cx);
         self.older_before = view.older_before;
         self.asked_earlier = false;
@@ -416,6 +417,7 @@ impl Chat {
                         field(head);
                     }
                     self.head_moved = true;
+                    self.resuming = false;
                     self.follow_head(cx);
                 }
                 Changed::View { view } => {

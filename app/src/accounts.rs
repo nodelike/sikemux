@@ -117,6 +117,8 @@ pub struct Accounts {
     relay_stops: HashMap<String, tokio::sync::oneshot::Sender<()>>,
     /// Open in-transcript sign-in cards waiting on `(place, profile_id) -> card_agent_id`.
     card_sync: HashMap<(Place, String), String>,
+    /// What one click on a sign-in card still has to carry through, by the host and the harness.
+    chains: HashMap<(Place, String), Chain>,
     pub dialog: Option<Dialog>,
     /// What the core says each chat may move to, by the chat, its agent, its account and its model.
     takers: HashMap<TakersKey, ChatAccounts>,
@@ -126,6 +128,26 @@ pub struct Accounts {
     pub limits: crate::agents::limits::Reveal,
     /// When coming back to the app last had the core check every agent's sign-in.
     checked_on_return: Option<Instant>,
+}
+
+/// One click on a sign-in card: the harness is installed when it is missing, signed in, and
+/// then the chat that waited on it is picked up, with nothing more to press in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chain {
+    /// The chat the card stands in.
+    pub agent: String,
+    pub then: Then,
+}
+
+/// What the chain ends on once the harness is signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// The core's own card folds and tells its agent.
+    CoreTells,
+    /// The chat's turn failed signed out: it is sent again.
+    Retry,
+    /// The chat's session dropped signed out: it is started again.
+    Reconnect,
 }
 
 /// Synthetic profile id used when signing in a harness's default account (including single-account
@@ -1032,6 +1054,21 @@ fn start_sign_in_on(
             code.update(cx, |code, cx| code.focus(window, cx));
         }
     }
+    begin_sign_in(bench, place, profile, by_code, card_agent_id, cx);
+}
+
+/// Asks the core at `place` to sign `profile` in and follows it to its end, with no window of
+/// its own: a card or a dialog draws how it goes.
+fn begin_sign_in(
+    bench: &mut Workbench,
+    place: &Place,
+    profile: Profile,
+    by_code: bool,
+    card_agent_id: Option<String>,
+    cx: &mut Context<Workbench>,
+) {
+    let id = profile.id.as_str();
+    let remote = *place != Place::This;
     if matches!(
         bench.accounts.signing_on(place, id),
         Some(SignIn::Waiting { by_code: now, .. }) if *now || !by_code
@@ -1095,6 +1132,10 @@ fn start_sign_in_on(
                 Err(message) if message != "Sign-in stopped" => {
                     bench
                         .accounts
+                        .chains
+                        .remove(&(place_owned.clone(), profile.provider.clone()));
+                    bench
+                        .accounts
                         .signing_map_mut(&place_owned)
                         .insert(profile.id.clone(), SignIn::Failed(message.clone()));
                     if let Some(card_agent_id) = card_agent {
@@ -1112,6 +1153,10 @@ fn start_sign_in_on(
                 Err(_) => {
                     bench
                         .accounts
+                        .chains
+                        .remove(&(place_owned.clone(), profile.provider.clone()));
+                    bench
+                        .accounts
                         .signing_map_mut(&place_owned)
                         .remove(&profile.id);
                 }
@@ -1120,6 +1165,7 @@ fn start_sign_in_on(
                         .accounts
                         .signing_map_mut(&place_owned)
                         .remove(&profile.id);
+                    carry_on(bench, &place_owned, &profile.provider);
                     let sync = SyncSignInHarnessParams {
                         kind: profile.provider.clone(),
                         host_id: host_id.clone(),
@@ -1415,8 +1461,96 @@ pub fn cancel_sign_in_on(bench: &mut Workbench, place: &Place, id: &str) {
     let Some(profile) = bench.accounts.profile_or_synthetic(place, id) else {
         return;
     };
+    bench
+        .accounts
+        .chains
+        .remove(&(place.clone(), profile.provider.clone()));
     if let Ok(account) = signing_in(&profile) {
         Target::new(&bench.asks, place.clone()).call_typed::<call::CancelAgentSignIn>(account);
+    }
+}
+
+/// Starts a card's one click on the harness `kind` at `place`: its install when it is `missing`,
+/// which carries on to the sign-in by itself, else the sign-in at once.
+pub fn start_chain(
+    bench: &mut Workbench,
+    place: Place,
+    kind: String,
+    missing: bool,
+    chain: Chain,
+    cx: &mut Context<Workbench>,
+) {
+    let agent = chain.agent.clone();
+    bench
+        .accounts
+        .chains
+        .insert((place.clone(), kind.clone()), chain);
+    if missing {
+        return crate::agents::setup::install_for_card(bench, place, kind, Some(agent), cx);
+    }
+    sign_in_for_chain(bench, &place, &kind, agent, cx);
+}
+
+fn sign_in_for_chain(
+    bench: &mut Workbench,
+    place: &Place,
+    kind: &str,
+    agent: String,
+    cx: &mut Context<Workbench>,
+) {
+    read_on(bench, place, cx);
+    let id = (bench.accounts.current_on(place, kind))
+        .map_or_else(|| harness_signing_id(kind), |profile| profile.id.clone());
+    dismiss_failure_on(bench, place, &id);
+    match bench.accounts.profile_or_synthetic(place, &id) {
+        Some(profile) => begin_sign_in(bench, place, profile, false, Some(agent), cx),
+        None => {
+            bench
+                .accounts
+                .chains
+                .remove(&(place.clone(), kind.to_owned()));
+        }
+    }
+}
+
+/// The install a chain waited on is over: it carries on to the sign-in, straight to the chat
+/// when the harness came up signed in, and ends where the install failed.
+pub fn chain_installed(
+    bench: &mut Workbench,
+    place: &Place,
+    kind: &str,
+    installed: bool,
+    signed_in: bool,
+    cx: &mut Context<Workbench>,
+) {
+    let key = (place.clone(), kind.to_owned());
+    let Some(agent) = (bench.accounts.chains.get(&key)).map(|chain| chain.agent.clone()) else {
+        return;
+    };
+    if !installed {
+        bench.accounts.chains.remove(&key);
+    } else if signed_in {
+        carry_on(bench, place, kind);
+    } else {
+        sign_in_for_chain(bench, place, kind, agent, cx);
+    }
+}
+
+/// The harness `kind` at `place` is signed in: picks up the chat its chain waited for.
+fn carry_on(bench: &mut Workbench, place: &Place, kind: &str) {
+    let key = (place.clone(), kind.to_owned());
+    let Some(chain) = bench.accounts.chains.remove(&key) else {
+        return;
+    };
+    if chain.then == Then::CoreTells {
+        return;
+    }
+    if let Some(chat) = bench.chats.open.get_mut(&chain.agent) {
+        chat.resuming = true;
+    }
+    match chain.then {
+        Then::Reconnect => bench.reconnect(&chain.agent),
+        _ => bench.retry_failed(&chain.agent),
     }
 }
 

@@ -1,10 +1,11 @@
 //! An agent's ask to sign in to connectors or harnesses again: a card with a row for each,
-//! installed/signed in right from there, which folds to one line once every one is back.
+//! installed/signed in right from there, which folds to one line once every one is back. The
+//! same card stands under a turn another host failed signed out, and on the desk's Asks page.
 
 use super::rows::{notice_box, Drawn};
 use super::*;
-use crate::accounts::{self, SignIn};
-use crate::agents::setup::Found;
+use crate::accounts::{self, Chain, SignIn, Then};
+use crate::agents::setup::{Found, Installing};
 use crate::connector_sign_in::{self, Stand};
 use crate::hosts::Place;
 use sikemux_calls::agent_updates::Updating;
@@ -16,6 +17,21 @@ use sikemux_view::chat::{SignInCard, SignInConnector, SignInHarness, SignInState
 use crate::theme::{SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_XS_H};
 
 const TILE: f32 = 28.;
+const BAR: f32 = 64.;
+
+/// What a card is drawn with wherever it stands.
+struct Pens {
+    bench: WeakEntity<Workbench>,
+    ink: Hsla,
+    quiet: Hsla,
+}
+
+/// How a harness row's one click ends, and whether it just has.
+#[derive(Clone, Copy)]
+struct Ends {
+    then: Then,
+    resuming: bool,
+}
 
 pub(super) fn card(card: &SignInCard, looks: &Drawn, cx: &App) -> AnyElement {
     if card.done() {
@@ -24,8 +40,125 @@ pub(super) fn card(card: &SignInCard, looks: &Drawn, cx: &App) -> AnyElement {
     if card.skipped {
         return skipped(card, looks);
     }
-    let t = Tokens::get(cx).clone();
+    let pens = Pens {
+        bench: looks.bench.clone(),
+        ink: looks.ink,
+        quiet: looks.quiet,
+    };
+    let ends = Ends {
+        then: Then::CoreTells,
+        resuming: false,
+    };
     let bench = looks.bench.upgrade();
+    open(
+        card,
+        bench.as_ref().map(|bench| bench.read(cx)),
+        &pens,
+        ends,
+        true,
+        cx,
+    )
+}
+
+/// The cards `agent`'s chat still waits on the person with, for the desk's Asks page.
+pub(crate) fn cards_for(
+    bench: &Workbench,
+    agent: &str,
+    handle: WeakEntity<Workbench>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let t = Tokens::get(cx);
+    let pens = Pens {
+        bench: handle,
+        ink: t.text_primary,
+        quiet: t.text_secondary,
+    };
+    let ends = Ends {
+        then: Then::CoreTells,
+        resuming: false,
+    };
+    (waiting_in(bench, agent, cx).into_iter())
+        .map(|card| open(&card, Some(bench), &pens, ends, true, cx))
+        .collect()
+}
+
+pub(crate) fn pending_count_for(bench: &Workbench, agent: &str, cx: &App) -> usize {
+    waiting_in(bench, agent, cx).len()
+}
+
+fn waiting_in(bench: &Workbench, agent: &str, cx: &App) -> Vec<SignInCard> {
+    let Some(chat) = bench.chats.open.get(agent) else {
+        return Vec::new();
+    };
+    let rows = chat.transcript.read(cx).rows();
+    (rows.iter().flat_map(|row| row.message.parts.iter()))
+        .filter_map(|part| match part {
+            ChatPart::AgentNotice { notice, .. } => notice.sign_in.as_deref(),
+            _ => None,
+        })
+        .filter(|card| card.open())
+        .cloned()
+        .collect()
+}
+
+/// The card under a turn another host failed signed out: the chat's own harness there, set
+/// up with one click that ends by `then`.
+pub(super) fn for_signed_out(
+    bench: &Workbench,
+    agent: &AgentRow,
+    chat: &Chat,
+    then: Then,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
+    let Place::Account(host) = &agent.place else {
+        return None;
+    };
+    let t = Tokens::get(cx);
+    let pens = Pens {
+        bench: cx.weak_entity(),
+        ink: t.text_primary,
+        quiet: t.text_secondary,
+    };
+    let why = match then {
+        Then::Reconnect => t!("to start this chat again"),
+        _ => t!("to finish this turn"),
+    };
+    let card = SignInCard {
+        id: format!("turn:{}", agent.id),
+        agent_id: agent.id.clone(),
+        name: agent.name.clone().unwrap_or_default(),
+        why: why.to_owned(),
+        connectors: Vec::new(),
+        harnesses: vec![SignInHarness {
+            kind: agent.provider.clone(),
+            name: bench.agent_name(&agent.provider).to_owned(),
+            host_id: Some(host.clone()),
+            host_name: Some(bench.host_name(host).to_string()),
+            missing: false,
+            state: SignInState::Waiting,
+        }],
+        skipped: false,
+    };
+    let ends = Ends {
+        then,
+        resuming: chat.resuming,
+    };
+    Some(open(&card, Some(bench), &pens, ends, false, cx))
+}
+
+fn open(
+    card: &SignInCard,
+    bench: Option<&Workbench>,
+    looks: &Pens,
+    ends: Ends,
+    dismissable: bool,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let who = match card.name.is_empty() {
+        true => t!("This chat needs you signed in").to_owned(),
+        false => t!("@{name} needs you signed in", name = card.name.clone()),
+    };
     let head = div()
         .px(SPACE_3)
         .py(SPACE_2)
@@ -35,12 +168,7 @@ pub(super) fn card(card: &SignInCard, looks: &Drawn, cx: &App) -> AnyElement {
         .min_w_0()
         .text_size(crate::theme::ui_text(TEXT_XS_H))
         .child(ui::icon(Icon::Lock, 12.).text_color(looks.quiet))
-        .child(
-            div()
-                .flex_none()
-                .text_color(looks.ink)
-                .child(t!("@{name} needs you signed in", name = card.name.clone())),
-        )
+        .child(div().flex_none().text_color(looks.ink).child(who))
         .child(
             div()
                 .min_w_0()
@@ -49,12 +177,10 @@ pub(super) fn card(card: &SignInCard, looks: &Drawn, cx: &App) -> AnyElement {
                 .child(card.why.clone()),
         )
         .child(div().flex_1())
-        .child(dismiss(card, looks));
+        .children(dismissable.then(|| dismiss(card, looks)));
     let connector_count = card.connectors.len();
     let connector_rows = card.connectors.iter().enumerate().map(|(at, connector)| {
-        let stand = bench
-            .as_ref()
-            .and_then(|bench| connector_sign_in::stand(bench.read(cx), &connector.id));
+        let stand = bench.and_then(|bench| connector_sign_in::stand(bench, &connector.id));
         row(card, connector, stand, at, looks, cx)
     });
     let harness_rows = card.harnesses.iter().enumerate().map(|(index, harness)| {
@@ -62,8 +188,9 @@ pub(super) fn card(card: &SignInCard, looks: &Drawn, cx: &App) -> AnyElement {
             card,
             harness,
             connector_count + index,
-            bench.as_ref(),
+            bench,
             looks,
+            ends,
             cx,
         )
     });
@@ -82,7 +209,7 @@ pub(super) fn card(card: &SignInCard, looks: &Drawn, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn dismiss(card: &SignInCard, looks: &Drawn) -> ui::IconButton {
+fn dismiss(card: &SignInCard, looks: &Pens) -> ui::IconButton {
     let bench = looks.bench.clone();
     let agent = card.agent_id.clone();
     let params = SignInCardParams {
@@ -123,8 +250,9 @@ fn harness_row(
     card: &SignInCard,
     harness: &SignInHarness,
     at: usize,
-    bench_entity: Option<&Entity<Workbench>>,
-    looks: &Drawn,
+    bench: Option<&Workbench>,
+    looks: &Pens,
+    ends: Ends,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -132,7 +260,6 @@ fn harness_row(
         Some(host) => Place::Account(host.clone()),
         None => Place::This,
     };
-    let bench = bench_entity.map(|entity| entity.read(cx));
     let found: Option<&Found> = bench
         .and_then(|bench| bench.agent_setup.on(&place))
         .and_then(|list| list.iter().find(|agent| agent.kind == harness.kind));
@@ -141,7 +268,10 @@ fn harness_row(
         .map(|profile| profile.id.clone())
         .unwrap_or_else(|| accounts::harness_signing_id(&harness.kind));
     let signing = bench.and_then(|bench| bench.accounts.signing_on(&place, &signing_id));
-    let live_installing = found.is_some_and(Found::updating_now);
+    let asked_install = bench.is_some_and(|bench| {
+        bench.agent_setup.installing_on(&place, &harness.kind) == Some(Installing::Running)
+    });
+    let live_installing = found.is_some_and(Found::updating_now) || asked_install;
     let live_missing = match found {
         Some(found) => matches!(found.status, CliStatus::Missing | CliStatus::Broken { .. }),
         None => harness.missing,
@@ -163,10 +293,14 @@ fn harness_row(
         &failed,
         live_missing,
     ) {
+        _ if ends.resuming && ends.then == Then::Reconnect => {
+            t!("Signed in · Starting the chat again").into()
+        }
+        _ if ends.resuming => t!("Signed in · Retrying turn").into(),
         (SignInState::SignedIn, ..) => t!("Signed in").into(),
         (_, true, ..) => match found.and_then(|f| f.updating.as_ref()) {
             Some(Updating::Running { said: Some(said) }) => said.clone().into(),
-            _ => t!("Installing…").into(),
+            _ => t!("Installing, sign-in comes next").into(),
         },
         (
             _,
@@ -185,8 +319,8 @@ fn harness_row(
         _ => t!("Not signed in").into(),
     };
     let line_ink = match failed {
-        Some(_) => t.danger,
-        None => looks.quiet,
+        Some(_) if !ends.resuming && !live_installing => t.danger,
+        _ => looks.quiet,
     };
     let key_suffix = format!(
         "{}:{}:{}",
@@ -194,11 +328,17 @@ fn harness_row(
         harness.kind,
         harness.host_id.as_deref().unwrap_or("this")
     );
+    let chain = Chain {
+        agent: card.agent_id.clone(),
+        then: ends.then,
+    };
     let action: AnyElement = match (&harness.state, live_installing, signing) {
-        (SignInState::SignedIn, _, _) => ui::icon(Icon::Check, 14.)
+        _ if ends.resuming || harness.state == SignInState::SignedIn => ui::icon(Icon::Check, 14.)
             .text_color(t.live)
             .into_any_element(),
-        (_, true, _) => crate::ui::sign_in::spinner("sign-in-card-install", cx),
+        (_, true, _) => {
+            crate::ui::sign_in::sliding_bar(format!("sign-in-card-install:{key_suffix}"), BAR, cx)
+        }
         (
             _,
             false,
@@ -319,12 +459,8 @@ fn harness_row(
                 Some(host) => t!("Install on {host}", host = host),
                 None => t!("Install").to_owned(),
             };
-            let (bench_weak, place, kind, agent_id) = (
-                looks.bench.clone(),
-                place.clone(),
-                harness.kind.clone(),
-                card.agent_id.clone(),
-            );
+            let (bench_weak, place, kind) =
+                (looks.bench.clone(), place.clone(), harness.kind.clone());
             ui::Button::new(
                 SharedString::from(format!("sign-in-card-install-btn:{key_suffix}")),
                 label,
@@ -333,9 +469,9 @@ fn harness_row(
             .sized(24., 10., 11.5)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                let (place, kind, agent_id) = (place.clone(), kind.clone(), agent_id.clone());
+                let (place, kind, chain) = (place.clone(), kind.clone(), chain.clone());
                 let _ = bench_weak.update(cx, |bench, cx| {
-                    crate::agents::setup::install_for_card(bench, place, kind, Some(agent_id), cx);
+                    accounts::start_chain(bench, place, kind, true, chain, cx);
                 });
             })
             .into_any_element()
@@ -346,34 +482,19 @@ fn harness_row(
                 (None, Some(host)) => t!("Sign in on {host}", host = host),
                 (None, None) => t!("Sign in").to_owned(),
             };
-            let (bench_weak, place, kind, agent_id, id) = (
-                looks.bench.clone(),
-                place.clone(),
-                harness.kind.clone(),
-                card.agent_id.clone(),
-                signing_id,
-            );
+            let (bench_weak, place, kind) =
+                (looks.bench.clone(), place.clone(), harness.kind.clone());
             ui::Button::new(
                 SharedString::from(format!("sign-in-card-harness:{key_suffix}")),
                 label,
                 ui::Variant::Primary,
             )
             .sized(24., 10., 11.5)
-            .on_click(move |_, window, cx| {
+            .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                let (place, kind, agent_id, id) =
-                    (place.clone(), kind.clone(), agent_id.clone(), id.clone());
+                let (place, kind, chain) = (place.clone(), kind.clone(), chain.clone());
                 let _ = bench_weak.update(cx, |bench, cx| {
-                    accounts::dismiss_failure_on(bench, &place, &id);
-                    accounts::sign_in_harness_on(
-                        bench,
-                        &place,
-                        &kind,
-                        false,
-                        Some(agent_id),
-                        window,
-                        cx,
-                    );
+                    accounts::start_chain(bench, place, kind, false, chain, cx);
                 });
             })
             .into_any_element()
@@ -444,7 +565,7 @@ fn row(
     connector: &SignInConnector,
     stand: Option<Stand>,
     at: usize,
-    looks: &Drawn,
+    looks: &Pens,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
