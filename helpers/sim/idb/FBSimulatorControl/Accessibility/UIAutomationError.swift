@@ -133,8 +133,6 @@ public extension UIAutomationBackend {
     switch self {
     case .accessibility:
       return "The accessibility backend"
-    case .axBridge:
-      return "The axbridge backend"
     }
   }
 }

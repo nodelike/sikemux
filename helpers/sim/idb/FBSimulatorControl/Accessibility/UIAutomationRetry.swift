@@ -60,8 +60,6 @@ public enum UIAutomationRetry: Equatable, Sendable {
     switch error {
     case let error as UIAutomationError:
       self = error.retry
-    case let error as AXBridgeError:
-      self = error.retry
     default:
       return nil
     }
@@ -80,21 +78,6 @@ public extension UIAutomationError {
     case let .writeUnconfirmed(_, idempotent, _):
       return idempotent ? .idempotent : .outcomeUnknown
     case .markerRequired, .pointOrMarkerRequired, .invalidPollInterval, .operationUnsupported, .traversalCannotAnswer:
-      return .willNotChange
-    }
-  }
-}
-
-public extension AXBridgeError {
-  /// A write the guest may have sent is raised as `UIAutomationError.writeUnconfirmed` instead, so every
-  /// case here sent nothing.
-  var retry: UIAutomationRetry {
-    switch self {
-    case .frontmostUnresolved, .guestFailure, .applicationUnavailable, .applicationNotResponding:
-      return .nothingWritten
-    case .assertionFailed:
-      return .rereadFirst
-    case .bridgeUnavailable, .readerUnavailable, .socketPathTooLong, .guestDiedBeforeBinding:
       return .willNotChange
     }
   }

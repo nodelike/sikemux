@@ -1,5 +1,0 @@
-module CoreSimulatorUtilities {
-    umbrella "."
-    export *
-    module * { export * }
-}

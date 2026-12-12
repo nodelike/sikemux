@@ -142,9 +142,6 @@ public actor SimulatorVideoStream: VideoStreamOperation {
   let configuration: VideoStreamConfiguration
   let edgeInsets: VideoStreamEdgeInsets
   let cadence: VideoStreamCadence
-  /// When set (recording), encoded `.compressed` frames are routed to this sink — a `SimulatorVideoFileWriter`
-  /// — instead of being byte-framed to `consumer`. nil for streaming.
-  let encodedSampleConsumerOverride: EncodedSampleConsumer?
   let logger: any ControlCoreLogger
   let clock: any VideoStreamClock
 
@@ -212,21 +209,13 @@ public actor SimulatorVideoStream: VideoStreamOperation {
   /// pusher the stream creates: they carry per-stream state (MPEG-TS continuity counters, the fMP4
   /// init segment and sequence numbers) that must survive a surface swap. nil for other formats.
   var frameWriters: VideoStreamFrameWriters?
-  /// The timed-metadata (chapter) sink: the streaming transport writer, or (recording) the file
-  /// writer's chapter track. Resolved in `mountSurface`, cleared in `stopStreaming`.
-  var timedMetadataConsumer: (any TimedMetadataConsumer)?
-
-  /// Overlay and edge-inset compositing; configured for the source at every mount.
-  let compositor: OverlayCompositor
 
   // MARK: - Initializers
 
-  /// Makes a stream with no edge insets. Cadence is derived from `configuration.framesPerSecond`.
   public static func make(framebuffer: Framebuffer, configuration: VideoStreamConfiguration, logger: any ControlCoreLogger) -> SimulatorVideoStream {
     make(framebuffer: framebuffer, configuration: configuration, edgeInsets: VideoStreamEdgeInsets(top: 0, bottom: 0, left: 0, right: 0), logger: logger)
   }
 
-  /// Makes a stream whose output frame is extended by `edgeInsets` (reserved for overlay content).
   public static func make(framebuffer: Framebuffer, configuration: VideoStreamConfiguration, edgeInsets: VideoStreamEdgeInsets, logger: any ControlCoreLogger) -> SimulatorVideoStream {
     SimulatorVideoStream(
       framebuffer: framebuffer,
@@ -236,28 +225,12 @@ public actor SimulatorVideoStream: VideoStreamOperation {
       logger: logger)
   }
 
-  /// Constructs a recording stream: encoded `.compressed` frames are muxed into a file via `fileWriter`
-  /// rather than byte-framed to a `DataConsumer`. `edgeInsets` (default zero) reserves overlay bar
-  /// regions exactly as on the streaming path. Cadence is derived from `configuration.framesPerSecond`.
-  static func makeRecorder(framebuffer: Framebuffer, configuration: VideoStreamConfiguration, edgeInsets: VideoStreamEdgeInsets = VideoStreamEdgeInsets(top: 0, bottom: 0, left: 0, right: 0), fileWriter: SimulatorVideoFileWriter, logger: any ControlCoreLogger) -> SimulatorVideoStream {
-    return SimulatorVideoStream(
-      framebuffer: framebuffer,
-      configuration: configuration,
-      edgeInsets: edgeInsets,
-      cadence: cadence(for: configuration),
-      logger: logger,
-      encodedSampleConsumerOverride: fileWriter)
-  }
-
-  /// Makes and starts a stream to `consumer`.
   public static func start(framebuffer: Framebuffer, configuration: VideoStreamConfiguration, edgeInsets: VideoStreamEdgeInsets = VideoStreamEdgeInsets(top: 0, bottom: 0, left: 0, right: 0), to consumer: any DataConsumer, logger: any ControlCoreLogger) async throws -> SimulatorVideoStream {
     let stream = make(framebuffer: framebuffer, configuration: configuration, edgeInsets: edgeInsets, logger: logger)
     try await stream.startStreaming(consumer)
     return stream
   }
 
-  /// Eager (constant-frame-rate) when a positive `framesPerSecond` is set, else lazy (variable-rate,
-  /// driven by damage events).
   private static func cadence(for configuration: VideoStreamConfiguration) -> VideoStreamCadence {
     guard let framesPerSecond = configuration.framesPerSecond, framesPerSecond > 0 else {
       return .lazy
@@ -265,15 +238,13 @@ public actor SimulatorVideoStream: VideoStreamOperation {
     return .eager(framesPerSecond: UInt(framesPerSecond))
   }
 
-  init(framebuffer: Framebuffer, configuration: VideoStreamConfiguration, edgeInsets: VideoStreamEdgeInsets, cadence: VideoStreamCadence, logger: any ControlCoreLogger, encodedSampleConsumerOverride: EncodedSampleConsumer? = nil, clock: any VideoStreamClock = SystemVideoStreamClock()) {
+  init(framebuffer: Framebuffer, configuration: VideoStreamConfiguration, edgeInsets: VideoStreamEdgeInsets, cadence: VideoStreamCadence, logger: any ControlCoreLogger, clock: any VideoStreamClock = SystemVideoStreamClock()) {
     self.framebuffer = framebuffer
     self.configuration = configuration
     self.edgeInsets = edgeInsets
     self.cadence = cadence
-    self.encodedSampleConsumerOverride = encodedSampleConsumerOverride
     self.logger = logger
     self.clock = clock
-    self.compositor = OverlayCompositor(edgeInsets: edgeInsets)
   }
 
   deinit {
@@ -370,9 +341,7 @@ public actor SimulatorVideoStream: VideoStreamOperation {
         tearDownError = error
       }
     }
-    timedMetadataConsumer = nil
     frameWriters = nil
-    compositor.reset()
     cadenceTeardown()
     resumeStopAwaiters()
     for awaiter in pendingStartAwaiters {
@@ -473,7 +442,6 @@ public actor SimulatorVideoStream: VideoStreamOperation {
       configuration: configuration,
       cadence: cadence,
       consumer: consumer,
-      encodedSampleConsumerOverride: encodedSampleConsumerOverride,
       frameWriters: frameWriters,
       logger: logger)
     try framePusher.setup(with: buffer, edgeInsets: edgeInsets)
@@ -496,21 +464,6 @@ public actor SimulatorVideoStream: VideoStreamOperation {
       } catch {
         logger.log("Failed to tear down the previous frame pusher after a surface swap: \(error)")
       }
-    }
-    // Resolve the timed-metadata (chapter) sink. A recording file writer that supports chapters
-    // supplies its own consumer; otherwise the streaming transport writer (fMP4 emsg / MPEG-TS ID3)
-    // handles markers, dropping them on transports with no metadata channel.
-    if let recordingMetadata = encodedSampleConsumerOverride as? TimedMetadataConsumer {
-      self.timedMetadataConsumer = recordingMetadata
-    } else if case .compressedVideo = configuration.format {
-      self.timedMetadataConsumer = TransportTimedMetadataConsumer(consumer: consumer, timedMetadataWriter: frameWriters?.timedMetadataWriter)
-    }
-
-    compositor.configure(
-      sourceWidth: CVPixelBufferGetWidth(buffer), sourceHeight: CVPixelBufferGetHeight(buffer), scaleFactor: configuration.scaleFactor)
-    let insets = edgeInsets
-    if insets.top + insets.bottom + insets.left + insets.right > 0 {
-      logger.info().log("Composited pool includes edge insets (t=\(insets.top) b=\(insets.bottom) l=\(insets.left) r=\(insets.right)): w=\(compositor.outputWidth)/h=\(compositor.outputHeight)")
     }
 
     // The first mount transitions `.starting` → `.streaming`, resuming anyone awaiting it. A
@@ -573,7 +526,7 @@ public actor SimulatorVideoStream: VideoStreamOperation {
 
     do {
       try framePusher.writeEncodedFrame(
-        compositor.composite(pixelBuffer),
+        pixelBuffer,
         frameNumber: frameNumber,
         timeAtFirstFrame: timeAtFirstFrame,
         frameDuration: frameDuration,
@@ -596,7 +549,6 @@ public actor SimulatorVideoStream: VideoStreamOperation {
     configuration: VideoStreamConfiguration,
     cadence: VideoStreamCadence,
     consumer: any DataConsumer,
-    encodedSampleConsumerOverride: EncodedSampleConsumer?,
     frameWriters: VideoStreamFrameWriters?,
     logger: any ControlCoreLogger
   ) throws -> any FramePusher {
@@ -606,87 +558,25 @@ public actor SimulatorVideoStream: VideoStreamOperation {
       videoCodec = codec.videoToolboxCodec
     case .mjpeg, .minicap:
       videoCodec = kCMVideoCodecType_JPEG
-    case .bgra:
-      return BitmapFramePusher(consumer: consumer, scaleFactor: configuration.scaleFactor)
     }
     let frameWriter = (frameWriters ?? configuration.format.frameWriters()).frameWriter
     return VideoToolboxFramePusher(
       settings: VideoToolboxEncoderSettings(
-        configuration: configuration, cadence: cadence, sink: encodedSampleConsumerOverride == nil ? .live : .file),
+        configuration: configuration, cadence: cadence, sink: .live),
       scaleFactor: configuration.scaleFactor,
       videoCodec: videoCodec,
-      encodedSampleConsumer: encodedSampleConsumerOverride ?? DataConsumerEncodedSampleConsumer(consumer: consumer, frameWriter: frameWriter),
+      encodedSampleConsumer: DataConsumerEncodedSampleConsumer(consumer: consumer, frameWriter: frameWriter),
       logger: logger)
   }
 
-  /// Write a timed metadata marker (chapter) at the current stream position. Routed to the
-  /// `TimedMetadataConsumer` resolved in `mountSurface` — the streaming transport writer
-  /// (MPEG-TS ID3 / fMP4 emsg) or, when recording, the file writer's chapter track. A no-op before the
-  /// surface is mounted, after the stream stops, or for formats without a metadata channel.
-  public func writeTimedMetadata(_ text: String) {
-    timedMetadataConsumer?.writeTimedMetadata(text, logger: logger)
-  }
-
-  // MARK: - Overlay
-
-  /// Update the overlay buffer and push a frame to encode the change.
-  /// Pass nil to clear the overlay.
-  ///
-  /// In lazy/VFR mode: signals the push loop so the change is encoded promptly. Swapping the buffer
-  /// in or out forces a keyframe so consumers that need one to start rendering (e.g. ffplay) see the
-  /// change whole; an in-place content update pushes a plain frame — those arrive at the overlay
-  /// effect timer's animation cadence (~30fps), and forcing an IDR for each turns the entire stream
-  /// into keyframes, starving the motion budget.
-  /// In eager/CFR mode: no extra push — the next cadence tick picks up the change without disrupting frame timing.
-  public func updateOverlayBuffer(_ overlayBuffer: CVPixelBuffer?) {
-    let sameReference = (overlayBuffer === compositor.overlayBuffer)
-    if !sameReference {
-      compositor.overlayBuffer = overlayBuffer
-    }
-
-    let stateDescription = overlayBuffer != nil ? (sameReference ? "contents updated" : "buffer swapped") : "cleared"
-    logger.log("Overlay \(stateDescription) (frame=\(frameNumber))")
-
-    switch cadence {
-    case .lazy:
-      if sameReference {
-        lazyTriggers?.signalFrameRendered()
-      } else {
-        lazyTriggers?.signalKeyFrame()
-      }
-    case .eager:
-      break
-    }
-  }
-
-  /// Request that the next encoded frame be a keyframe (IDR).
-  /// Schedules an extra push on the actor with the VideoToolbox
-  /// `kVTEncodeFrameOptionKey_ForceKeyFrame` flag set, so a downstream consumer
-  /// that has lost frames (e.g. a WebRTC viewer that has sent a PLI/FIR) can
-  /// resync immediately instead of waiting for the next periodic IDR.
-  ///
-  /// `nonisolated` fire-and-forget: safe to call from any thread. A burst of calls produces a burst
-  /// of keyframes — callers are expected to throttle if needed.
   public nonisolated func requestKeyFrame() {
     Task { [weak self] in
       await self?.pushFrame(forceKeyFrame: true)
     }
   }
 
-  // MARK: - Screenshot
-
-  /// Capture a PNG screenshot of the current frame with overlay composited.
-  public func captureCompositedScreenshot() throws -> Data {
-    guard let sourceBuffer = pixelBuffer else {
-      throw SimulatorVideoStreamError.noPixelBufferForScreenshot
-    }
-    return try compositor.screenshotPNG(of: sourceBuffer)
-  }
-
   // MARK: - Stats
 
-  /// Returns a snapshot of the current video encoder stats.
-  /// Returns a zeroed struct if the stream uses a non-encoded format (e.g. bitmap/BGRA).
   public func currentEncoderStats() -> VideoEncoderStats {
     if let pusher = framePusher, let stats = pusher.currentStats() {
       return stats
@@ -694,32 +584,14 @@ public actor SimulatorVideoStream: VideoStreamOperation {
     return VideoEncoderStats()
   }
 
-  /// Returns a snapshot of the current framebuffer stats (from the underlying Framebuffer).
-  /// `nonisolated`: reads only the immutable `framebuffer` reference, whose stats are lock-guarded.
   public nonisolated func currentFramebufferStats() -> FramebufferStats {
     framebuffer.currentStats()
   }
 
-  /// Total number of frames pushed to the encoder since streaming started.
   var currentFrameNumber: UInt { frameNumber }
 
-  /// `systemUptime` when the first frame was pushed, or 0 if not yet started. Uptime, not wall
-  /// clock, because it is what every frame's presentation timestamp is measured from.
   var currentTimeAtFirstFrame: TimeInterval { timeAtFirstFrame }
 
-  /// The Unix timestamp of media time zero, for a file anchored `anchor` seconds after the first
-  /// pushed frame, or nil before a frame was pushed. Worked out from the wall clock as it read when
-  /// that frame was pushed, so the answer is unchanged by how long the recording ran and by the
-  /// clock being set since.
-  func mediaOrigin(anchor: TimeInterval) -> TimeInterval? {
-    guard timeAtFirstFrame > 0 else {
-      return nil
-    }
-    return MediaOrigin(wallClockAtFirstFrame: wallClockAtFirstFrame).startedAt(anchor: anchor)
-  }
-
-  /// Wall-clock time when the first framebuffer callback was received, or 0 if not yet started.
-  /// `nonisolated`: reads only the immutable `framebuffer` reference.
   public nonisolated var framebufferStatsStartTime: ContinuousClock.Instant? { framebuffer.statsStartTime }
 
   // MARK: - VideoStreamOperation

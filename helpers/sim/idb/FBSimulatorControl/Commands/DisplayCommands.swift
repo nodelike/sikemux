@@ -140,24 +140,7 @@ enum AXTranslationDisplay: Equatable, Sendable {
 // patternlint-disable-next-line unchecked-sendable
 final class DisplayIdentityCache: @unchecked Sendable {
   private let lock = NSLock()
-  private var accessibility: [String: UInt32] = [:]
-  private var verified: AXBridgeDisplayCapabilities = []
   private var digitizers: [String: UInt32] = [:]
-
-  /// Only an identity from an inventory that was checked for `capabilities` counts.
-  func accessibilityID(for uniqueID: String, requiring capabilities: AXBridgeDisplayCapabilities = []) -> UInt32? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard verified.isSuperset(of: capabilities) else { return nil }
-    return accessibility[uniqueID]
-  }
-
-  func remember(_ inventory: [SimulatorAccessibilityDisplay], verified capabilities: AXBridgeDisplayCapabilities = []) {
-    lock.lock()
-    defer { lock.unlock() }
-    accessibility = Dictionary(inventory.map { ($0.uniqueID, $0.displayID) }, uniquingKeysWith: { first, _ in first })
-    verified = capabilities
-  }
 
   func digitizerTarget(for uniqueID: String) -> UInt32? {
     lock.lock()
@@ -219,24 +202,6 @@ extension DisplayCommands {
   /// One read of the display interactions target, without waiting for a transition to settle.
   func currentDisplay() async throws -> SimulatorDisplayResolution {
     SimulatorDisplayResolution(try await report())
-  }
-
-  /// The accessibility identity of a display that has to be named. The guest is asked only for a display it
-  /// has not seen, and only then are `capabilities` required of it.
-  func accessibilityID(
-    for display: SimulatorDisplay, transport: any AXBridgeTransport, requiring capabilities: AXBridgeDisplayCapabilities = []
-  ) async throws -> UInt32 {
-    if let accessibilityID = identities.accessibilityID(for: display.uniqueID, requiring: capabilities) {
-      return accessibilityID
-    }
-    let inventory = try AXBridgeDisplayInventory.decode(await transport.send(.displays), requiring: capabilities)
-    let matches = inventory.filter { $0.uniqueID == display.uniqueID }
-    guard matches.count == 1, let match = matches.first else {
-      throw SimulatorDisplayInteractionError.missingMapping(display.uniqueID)
-    }
-    try await validate(.identified(display))
-    identities.remember(inventory, verified: capabilities)
-    return match.displayID
   }
 
   /// The digitizer that reaches a display that has to be named. Touchscreens are read only for a display not

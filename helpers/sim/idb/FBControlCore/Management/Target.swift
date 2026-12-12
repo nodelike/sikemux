@@ -111,46 +111,19 @@ public protocol Target: TargetInfo, TargetCommand {
   associatedtype Application: ApplicationCommands
   var application: Application { get }
 
-  associatedtype CrashLog: CrashLogCommands
-  var crashLog: CrashLog { get }
-
-  associatedtype DebugServer: DebugServerCommands
-  var debugServer: DebugServer { get }
-
-  associatedtype File: FileCommands
-  var file: File { get }
-
-  associatedtype Instruments: InstrumentsCommands
-  var instruments: Instruments { get }
-
   associatedtype Lifecycle: LifecycleCommands
   var lifecycle: Lifecycle { get }
-
-  associatedtype Location: LocationCommands
-  var location: Location { get }
 
   associatedtype Log: LogCommands
   var log: Log { get }
 
-  associatedtype Power: PowerCommands
-  var power: Power { get }
-
   associatedtype Screenshot: ScreenshotCommands
   var screenshot: Screenshot { get }
-
-  associatedtype VideoRecording: VideoRecordingCommands
-  var videoRecording: VideoRecording { get }
 
   associatedtype VideoStream: VideoStreamCommands
   var videoStream: VideoStream { get }
 
-  associatedtype XCTraceRecord: XCTraceRecordCommands
-  var xctraceRecord: XCTraceRecord { get }
-
   // MARK: - Command verbs
-
-  /// Erases the target, restoring it to a factory state.
-  func erase() async throws
 
   /// Reads the requested details. Only cancellation throws; a detail that cannot be read is `failed`.
   func details(_ keys: Set<TargetDetailKey>) async throws -> TargetDetails

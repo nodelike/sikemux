@@ -43,18 +43,20 @@ struct XcodeDirectory {
   }
 
   public static func xcodeSelectDeveloperDirectory() throws -> String {
-    let timedFuture = FBProcessBuilder<AnyObject, AnyObject, AnyObject>
-      .withLaunchPath("/usr/bin/xcode-select", arguments: ["--print-path"])
-      .withStdOutInMemoryAsString()
-      .withStdErrInMemoryAsString()
-      .runUntilCompletion(withAcceptableExitCodes: Set([0 as NSNumber]))
-      .timeout(10, waitingFor: "xcode-select to return the developer directory")
-    let taskObj = try timedFuture.await()
-    // swiftlint:disable:next force_cast
-    let task = taskObj as! FBSubprocess<AnyObject, AnyObject, AnyObject>
-    let directory = task.stdOut as? String ?? ""
-    if directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      let stdErr = task.stdErr as? String ?? ""
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+    process.arguments = ["--print-path"]
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = errPipe
+    try process.run()
+    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    let directory = (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if directory.isEmpty || process.terminationStatus != 0 {
+      let stdErr = String(data: errData, encoding: .utf8) ?? ""
       throw XcodeDirectoryError.emptyXcodeSelectOutput(stdErr: stdErr)
     }
     let resolved = (directory as NSString).resolvingSymlinksInPath

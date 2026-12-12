@@ -207,32 +207,12 @@ extension Simulator {
     SimulatorApplicationCommands.commands(with: self)
   }
 
-  public var crashLog: SimulatorCrashLogCommands {
-    commandCache.resolve { SimulatorCrashLogCommands.commands(with: self) }
-  }
-
   public var screenshot: SimulatorScreenshotCommands {
     commandCache.resolve { SimulatorScreenshotCommands.commands(with: self) }
   }
 
-  public var location: SimulatorLocationCommands {
-    SimulatorLocationCommands.commands(with: self)
-  }
-
-  public var debugServer: SimulatorDebugServerCommands {
-    commandCache.resolve { SimulatorDebugServerCommands.commands(with: self) }
-  }
-
-  public var file: SimulatorFileCommands {
-    SimulatorFileCommands.commands(with: self)
-  }
-
   public var log: SimulatorLogCommands {
     SimulatorLogCommands.commands(with: self)
-  }
-
-  public var videoRecording: SimulatorVideoRecordingCommands {
-    commandCache.resolve { SimulatorVideoRecordingCommands.commands(with: self) }
   }
 
   public var videoStream: SimulatorVideoStreamCommands {
@@ -241,14 +221,6 @@ extension Simulator {
 
   public var launchCtl: SimulatorLaunchCtlCommands {
     SimulatorLaunchCtlCommands.commands(with: self)
-  }
-
-  public var xctraceRecord: TargetXCTraceRecordCommands {
-    TargetXCTraceRecordCommands.commands(with: self)
-  }
-
-  public var instruments: SimulatorInstrumentsCommands {
-    SimulatorInstrumentsCommands.commands(with: self)
   }
 
   // MARK: - Sim-only accessors
@@ -265,19 +237,14 @@ extension Simulator {
     commandCache.resolve { SimulatorHIDCommands.commands(with: self) }
   }
 
-  /// The simulator's CoreDevice features. One client per simulator, so the installed CoreDevice
-  /// version is read once.
   var coreDevice: SimulatorCoreDeviceClient {
     commandCache.resolve { SimulatorCoreDeviceClient(deviceID: udid, connector: xpc) }
   }
 
-  /// Host connections to the simulator's guest services.
   var xpc: SimulatorXPCConnector {
     .simulator(self)
   }
 
-  /// GSEvents over the PurpleWorkspacePort: lock, and rotation on a runtime without device motion. One
-  /// per simulator, so concurrent sends to the port queue behind one another.
   var purpleHID: SimulatorPurpleHIDTransport {
     commandCache.resolve { SimulatorPurpleHIDTransport(simulator: self) }
   }
@@ -290,83 +257,10 @@ extension Simulator {
     SimulatorOrientationCommands.commands(with: self)
   }
 
-  public var hinge: SimulatorHingeCommands {
-    SimulatorHingeCommands.commands(with: self)
-  }
-
-  public var hardware: SimulatorHardwareCommands {
-    SimulatorHardwareCommands.commands(with: self)
-  }
-
-  public var power: SimulatorPowerCommands {
-    SimulatorPowerCommands.commands(with: self)
-  }
-
-  public var media: SimulatorMediaCommands {
-    SimulatorMediaCommands.commands(with: self)
-  }
-
-  public var keychain: SimulatorKeychainCommands {
-    SimulatorKeychainCommands.commands(with: self)
-  }
-
-  public var privacy: SimulatorPrivacyCommands {
-    SimulatorPrivacyCommands.commands(with: self)
-  }
-
-  public var preferences: SimulatorPreferencesCommands {
-    SimulatorPreferencesCommands.commands(with: self)
-  }
-
-  public var statusBar: SimulatorStatusBarCommands {
-    SimulatorStatusBarCommands.commands(with: self)
-  }
-
-  public var network: SimulatorNetworkCommands {
-    SimulatorNetworkCommands.commands(with: self)
-  }
-
-  public var health: SimulatorHealthCommands {
-    SimulatorHealthCommands.commands(with: self)
-  }
-
-  public var contacts: SimulatorContactsCommands {
-    SimulatorContactsCommands.commands(with: self)
-  }
-
-  public var photos: SimulatorPhotosCommands {
-    SimulatorPhotosCommands.commands(with: self)
-  }
-
-  /// The converged UI-automation surface for `backend` — element reads and element-targeted actions
-  /// over a single query-shaped API. Every call returns a fresh reader; the readers are cheap, and
-  /// where a backend owns an expensive warm resource, who owns it differs by backend:
-  ///
-  /// - `.axBridge(persistence: .shared, …)` reads over a guest `serve` process on the simulator's
-  ///   well-known socket, shared with every other process reading the same simulator. The connection is
-  ///   released after each round trip so the next reader can have it, and no host ever ends the guest —
-  ///   only its own idle timeout does.
-  /// - `.axBridge(persistence: .exclusive, …)` reads over a guest of the caller's own, on a socket
-  ///   nobody else can discover. Memoized per simulator and per persistence, and holds its connection
-  ///   between reads. The guest was spawned with `--exit-on-disconnect`, so closing that connection is
-  ///   what ends it — for a process that owns the simulator for its lifetime.
-  /// - `.accessibility` and `.axBridge(persistence: .oneShot, …)` are stateless — they hold no warm
-  ///   resource, so reconstructing them per call is free.
   public func uiAutomation(backend: UIAutomationBackend) throws -> any UIAutomation {
     switch backend {
     case .accessibility:
       return AccessibilityUIAutomation(simulator: self)
-    case let .axBridge(persistence, frontmostMethod, automationMode):
-      let transport: any AXBridgeTransport =
-        switch persistence {
-        case .oneShot: AXBridgeOneshotTransport(simulator: self)
-        case .shared: frameworkBridgeTransport(scope: .shared)
-        case .exclusive: frameworkBridgeTransport(scope: .exclusive)
-        }
-      return AXBridgeUIAutomation(
-        simulator: self, transport: transport, persistence: persistence, frontmostMethod: frontmostMethod,
-        automationMode: automationMode, displays: displays
-      )
     }
   }
 
@@ -374,35 +268,11 @@ extension Simulator {
     commandCache.resolve { SimulatorAccessibilityCommands.commands(with: self) }
   }
 
-  public var dapServer: SimulatorDapServerCommand {
-    SimulatorDapServerCommand.commands(with: self)
-  }
-
-  public var notification: SimulatorNotificationCommands {
-    SimulatorNotificationCommands.commands(with: self)
-  }
-
-  public var memory: SimulatorMemoryCommands {
-    SimulatorMemoryCommands.commands(with: self)
-  }
-
-  public var audio: SimulatorAudioCommands {
-    SimulatorAudioCommands.commands(with: self)
-  }
-
   public var runtimeTools: SimulatorRuntimeToolCommands {
     SimulatorRuntimeToolCommands.commands(with: self)
   }
 
-  public var bootstrapPorts: SimulatorBootstrapPortCommands {
-    SimulatorBootstrapPortCommands.commands(with: self)
-  }
-
   // MARK: - Command verbs
-
-  public func erase() async throws {
-    try await SimulatorEraseStrategy.erase(self)
-  }
 
   public func details(_ keys: Set<TargetDetailKey>) async throws -> TargetDetails {
     var details = TargetDetails(unsupported: keys)

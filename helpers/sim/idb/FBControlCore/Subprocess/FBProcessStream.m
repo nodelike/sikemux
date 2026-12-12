@@ -14,7 +14,6 @@
 #import "FBControlCore-Swift.h"
 #import "FBControlCore-SwiftImport.h"
 #import "FBDataBuffer.h"
-#import "FBFuture+Sync.h"
 #import "FBProcessBuilder.h"
 #import "FBSubprocess.h"
 #import "FileReader.h"

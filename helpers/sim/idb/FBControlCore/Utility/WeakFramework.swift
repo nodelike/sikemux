@@ -154,18 +154,6 @@ extension WeakFramework {
     return WeakFramework.xcodeFramework(withRelativePath: relativePath, requiredClassNames: [])
   }
 
-  public static var dtxConnectionServices: WeakFramework {
-    WeakFramework.xcodeFramework(withRelativePath: "../SharedFrameworks/DTXConnectionServices.framework", requiredClassNames: ["DTXConnection", "DTXRemoteInvocationReceipt"])
-  }
-
-  public static var xcTest: WeakFramework {
-    WeakFramework.xcodeFramework(withRelativePath: "Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework", requiredClassNames: ["XCTestConfiguration", "XCSynthesizedEventRecord", "XCAccessibilityElement"])
-  }
-
-  public static var mobileDevice: WeakFramework {
-    WeakFramework.framework(withPath: "/System/Library/PrivateFrameworks/MobileDevice.framework", requiredClassNames: [], rootPermitted: true)
-  }
-
   public static var accessibilityPlatformTranslation: WeakFramework {
     WeakFramework.framework(withPath: "/System/Library/PrivateFrameworks/AccessibilityPlatformTranslation.framework", requiredClassNames: ["AXPTranslationObject"], rootPermitted: false)
   }

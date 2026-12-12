@@ -12,7 +12,7 @@ let root = Context.packageDirectory
 let developerDir = Context.environment["DEVELOPER_DIR"] ?? "/Applications/Xcode.app/Contents/Developer"
 let privateHeaders = "\(root)/idb/PrivateHeaders"
 let privateModules = [
-    "AXRuntime", "CoreSimulatorUtilities", "DTXConnectionServices", "SimulatorKit",
+    "AXRuntime", "SimulatorKit",
     "AccessibilityPlatformTranslation", "CoreSimDeviceIO", "CoreSimulator", "SimulatorApp",
 ]
 let simulatorFrameworks: SwiftSetting = .unsafeFlags(
@@ -31,12 +31,9 @@ let package = Package(
     ],
     targets: [
         .binaryTarget(name: "FBControlCore", path: "Frameworks/FBControlCore.xcframework"),
-        .target(name: "CompanionUtilities", path: "idb/CompanionUtilities", swiftSettings: [upstream]),
-        .target(name: "SimulatorIPC", path: "idb/SimulatorIPC", swiftSettings: [upstream]),
-        .target(name: "SimulatorFrameworkBridgeProtocol", path: "idb/SimulatorFrameworkBridgeProtocol", swiftSettings: [upstream]),
         .target(
             name: "FBSimulatorControl",
-            dependencies: ["FBControlCore", "CompanionUtilities", "SimulatorIPC", "SimulatorFrameworkBridgeProtocol"],
+            dependencies: ["FBControlCore"],
             path: "idb/FBSimulatorControl",
             exclude: ["FBSimulatorControl-Info.plist", "FBSimulatorControl.xcconfig", "FBSimulatorControl.h", "README.md"],
             swiftSettings: [simulatorFrameworks, upstream]
@@ -53,8 +50,6 @@ let package = Package(
                     ["CoreSimulator", "AccessibilityPlatformTranslation"].flatMap {
                         ["-Xlinker", "-weak_library", "-Xlinker", "\(privateHeaders)/\($0)/\($0).tbd"]
                     }
-                        // FBControlCore adds Objective-C categories that nothing references by name.
-                        + ["-Xlinker", "-force_load", "-Xlinker", "\(root)/Frameworks/FBControlCore.a"]
                 )
             ]
         ),

@@ -94,24 +94,12 @@ public final class SimulatorSet: TargetSet {
     try await SimulatorShutdownStrategy.shutdown(simulator)
   }
 
-  public func delete(_ simulator: Simulator) async throws {
-    try await SimulatorDeletionStrategy.delete(simulator)
-  }
-
   func shutdownAll(_ simulators: [Simulator]) async throws {
     try await SimulatorShutdownStrategy.shutdownAll(simulators)
   }
 
-  public func deleteAll(_ simulators: [Simulator]) async throws {
-    try await SimulatorDeletionStrategy.deleteAll(simulators)
-  }
-
   func shutdownAll() async throws {
     try await SimulatorShutdownStrategy.shutdownAll(allSimulators)
-  }
-
-  public func deleteAll() async throws {
-    try await deleteAll(allSimulators)
   }
 
   public var description: String {

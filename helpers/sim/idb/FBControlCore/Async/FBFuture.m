@@ -800,6 +800,30 @@ static void final_resolveUntil(FBMutableFuture *final, dispatch_queue_t queue, F
   return [NSSet setWithObjects:NSStringFromSelector(@selector(state)), nil];
 }
 
+- (nullable id)block:(NSError **)error
+{
+  dispatch_queue_t queue = dispatch_queue_create("com.facebook.fbfuture.block", DISPATCH_QUEUE_SERIAL);
+  dispatch_group_t group = dispatch_group_create();
+  dispatch_group_enter(group);
+  [self onQueue:queue
+   notifyOfCompletion:^(FBFuture *future) {
+     dispatch_group_leave(group);
+   }];
+  dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+  if (self.error) {
+    if (error) {
+      *error = self.error;
+    }
+    return nil;
+  }
+  if (self.state == FBFutureStateCancelled) {
+    return [[ControlCoreError
+             describe:[NSString stringWithFormat:@"Future %@ was cancelled", self]]
+            fail:error];
+  }
+  return self.result;
+}
+
 @end
 
 @implementation FBMutableFuture

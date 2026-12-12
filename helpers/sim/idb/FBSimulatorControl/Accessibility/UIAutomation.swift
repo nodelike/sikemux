@@ -9,72 +9,15 @@ import CoreGraphics
 import FBControlCore
 import Foundation
 
-/// Which guest a `.axBridge` read runs against: a fresh spawn of its own, the simulator's shared one,
-/// or a private one held for the caller's lifetime.
-public enum AXBridgePersistence: Sendable, Hashable {
-  /// A fresh guest spawn per read. Stateless and free to reconstruct per call — for a single one-shot
-  /// read.
-  case oneShot
-  /// A guest on the simulator's well-known socket, shared with any other process reading the same
-  /// target. Discoverable, so a read can adopt one somebody else already warmed, and held no longer than
-  /// a round trip so it is never taken out from under anyone.
-  case shared
-  /// A guest of the caller's own, on a socket whose name nobody else knows. Never discovered and never
-  /// shared, so the caller may hold it for as long as it likes without denying anyone. For a process
-  /// that owns the simulator for its lifetime.
-  case exclusive
-}
-
-/// Selects the backend a UI-automation element operation runs against.
 public enum UIAutomationBackend: Sendable, Equatable {
-  /// The legacy CoreSimulator accessibility-translation path.
   case accessibility
-  /// The guest AX reader: the `SimulatorFrameworkBridge` `accessibility` service spawned in the
-  /// simulator. `persistence` picks which guest; `frontmostMethod` is how it resolves the foreground
-  /// app; `automationMode` is `true` to assert automation mode, `false` to assert it off, `nil` to
-  /// leave the device untouched.
-  case axBridge(
-    persistence: AXBridgePersistence,
-    frontmostMethod: AXBridgeFrontmostMethod,
-    automationMode: Bool?
-  )
 }
 
 public extension UIAutomationBackend {
-  /// The backend name reported in the `complete` output document.
   var name: UIAutomationBackendName {
     switch self {
     case .accessibility:
       return .ax
-    case let .axBridge(persistence, _, _):
-      switch persistence {
-      case .oneShot:
-        return .axBridgeOneShot
-      case .shared:
-        return .axBridgePersistent
-      case .exclusive:
-        return .axBridgeExclusive
-      }
-    }
-  }
-
-  /// Builds the resolved backend represented by `name`.
-  init(
-    resolvedName name: UIAutomationBackendName,
-    frontmostMethod: AXBridgeFrontmostMethod = .windowServer,
-    automationMode: Bool? = true
-  ) {
-    switch name {
-    case .ax:
-      self = .accessibility
-    case .axBridgeOneShot:
-      self = .axBridge(persistence: .oneShot, frontmostMethod: frontmostMethod, automationMode: automationMode)
-    case .axBridgePersistent:
-      self = .axBridge(
-        persistence: .shared, frontmostMethod: frontmostMethod, automationMode: automationMode)
-    case .axBridgeExclusive:
-      self = .axBridge(
-        persistence: .exclusive, frontmostMethod: frontmostMethod, automationMode: automationMode)
     }
   }
 }

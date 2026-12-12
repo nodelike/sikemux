@@ -76,7 +76,7 @@ struct VideoToolboxEncoderSettings {
     switch format {
     case .compressedVideo:
       return .sRGB
-    case .mjpeg, .minicap, .bgra:
+    case .mjpeg, .minicap:
       return nil
     }
   }
@@ -96,7 +96,7 @@ struct VideoToolboxEncoderSettings {
       return [
         kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true
       ]
-    case (.mjpeg(encoder: .requireHardware), _), (.minicap, _), (.bgra, _), (.compressedVideo, .file):
+    case (.mjpeg(encoder: .requireHardware), _), (.minicap, _), (.compressedVideo, .file):
       return [
         kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true
       ]
@@ -142,7 +142,7 @@ struct VideoToolboxEncoderSettings {
         properties[kVTCompressionPropertyKey_AllowOpenGOP as String] = false
         properties[kVTCompressionPropertyKey_ProfileLevel as String] = kVTProfileLevel_HEVC_Main_AutoLevel as String
       }
-    case .mjpeg, .minicap, .bgra:
+    case .mjpeg, .minicap:
       switch rateControl {
       case .automatic:
         // JPEG formats honor the quality knob (the value the pre-automatic default used).

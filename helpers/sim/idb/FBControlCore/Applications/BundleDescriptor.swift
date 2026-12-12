@@ -58,26 +58,6 @@ public struct BundleDescriptor: Hashable, Sendable, CustomStringConvertible {
     "Name: \(name) | ID: \(identifier)"
   }
 
-  public func updatePathsForRelocation(withCodesign codesign: CodesignProvider, logger: ControlCoreLogger) async throws {
-    let replacements = try replacementsForBinary()
-    if !replacements.isEmpty {
-      var arguments: [String] = []
-      for (key, value) in replacements {
-        arguments.append("-rpath")
-        arguments.append(key)
-        arguments.append(value)
-      }
-      if let binaryPath = binary?.path {
-        arguments.append(binaryPath)
-      }
-      logger.log("Updating rpaths for binary \(CollectionInformation.oneLineDescription(from: replacements as [String: Any]))")
-      _ = try await Subprocess(executable: "/usr/bin/install_name_tool", arguments: arguments)
-        .run(output: .string, error: .logger(logger))
-    }
-    logger.log("Re-Codesigning after rpath update \(path)")
-    try await codesign.signBundle(atPath: path)
-  }
-
   private static func binaryForBundle(_ bundle: Bundle) throws -> BinaryDescriptor {
     guard let binaryPath = bundle.executablePath else {
       throw BundleDescriptorError.binaryPathUnavailable(bundlePath: bundle.bundlePath)
@@ -89,29 +69,6 @@ public struct BundleDescriptor: Hashable, Sendable, CustomStringConvertible {
     return (bundle.infoDictionary?["CFBundleName"] as? String)
       ?? (bundle.infoDictionary?["CFBundleExecutable"] as? String)
       ?? ((bundle.bundlePath as NSString).deletingPathExtension as NSString).lastPathComponent
-  }
-
-  private func replacementsForBinary() throws -> [String: String] {
-    guard let rpaths = try binary?.rpaths() else {
-      return [:]
-    }
-    return BundleDescriptor.interpolateRpathReplacements(forRPaths: rpaths)
-  }
-
-  private static func interpolateRpathReplacements(forRPaths rpaths: [String]) -> [String: String] {
-    guard let regex = try? NSRegularExpression(pattern: "(/Applications/(?:xcode|Xcode).*\\.app/Contents/Developer)(.*)", options: []) else {
-      return [:]
-    }
-    var replacements: [String: String] = [:]
-    for rpath in rpaths {
-      let result = regex.firstMatch(in: rpath, options: [], range: NSRange(location: 0, length: (rpath as NSString).length))
-      guard let result else {
-        continue
-      }
-      let oldXcodePath = (rpath as NSString).substring(with: result.range(at: 1))
-      replacements[rpath] = rpath.replacingOccurrences(of: oldXcodePath, with: XcodeConfiguration.developerDirectory)
-    }
-    return replacements
   }
 
   private static func bundleFromPath(_ path: String, fallbackIdentifier: Bool) throws -> BundleDescriptor {
