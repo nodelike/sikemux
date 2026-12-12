@@ -72,8 +72,8 @@ impl LocalFiles {
     ) -> Result<String, String> {
         let resolved = if path.exists() {
             path.to_path_buf()
-        } else if let Some((id, dir)) = sikemux_base::pages::page_id_of(path).zip(path.parent()) {
-            sikemux_base::pages::page_file(dir, id).unwrap_or_else(|| path.to_path_buf())
+        } else if let Some((id, dir)) = sikemux_pages::page_id_of(path).zip(path.parent()) {
+            sikemux_pages::page_file(dir, id).unwrap_or_else(|| path.to_path_buf())
         } else {
             path.to_path_buf()
         };
@@ -124,7 +124,7 @@ impl LocalFiles {
         if name.starts_with('.') {
             return Err("hidden files are not shown in a tab".into());
         }
-        let only = (sikemux_base::pages::page_id_of(&path).is_some() || !serves_its_folder(&root))
+        let only = (sikemux_pages::page_id_of(&path).is_some() || !serves_its_folder(&root))
             .then(|| path.clone());
         let media = media.and_then(|media| {
             let name = media.file_name()?.to_string_lossy().into_owned();
@@ -374,8 +374,8 @@ impl Folder {
         let answer = self.answer(&request);
         match answer {
             Answer::File(path) => {
-                if sikemux_base::pages::is_compressed_page(&path) {
-                    if let Ok(html) = sikemux_base::pages::read_file_html(&path) {
+                if sikemux_pages::is_compressed_page(&path) {
+                    if let Ok(html) = sikemux_pages::read_file_html(&path) {
                         return send_bytes(
                             &mut stream,
                             html.as_bytes(),
@@ -460,8 +460,8 @@ impl Folder {
             .then(|| {
                 let direct = self.root.join(&relative);
                 sikemux_process::files::real_path(&direct).ok().or_else(|| {
-                    let id = sikemux_base::pages::page_id_of(&direct)?;
-                    let resolved = sikemux_base::pages::page_file(&self.root, id)?;
+                    let id = sikemux_pages::page_id_of(&direct)?;
+                    let resolved = sikemux_pages::page_file(&self.root, id)?;
                     sikemux_process::files::real_path(&resolved).ok()
                 })
             })
@@ -470,8 +470,8 @@ impl Folder {
             found.starts_with(&self.root)
                 && self.only.as_ref().is_none_or(|only| {
                     only == found
-                        || sikemux_base::pages::page_id_of(only)
-                            .is_some_and(|id| sikemux_base::pages::page_id_of(found) == Some(id))
+                        || sikemux_pages::page_id_of(only)
+                            .is_some_and(|id| sikemux_pages::page_id_of(found) == Some(id))
                 })
         });
         let found = found.or_else(|| {

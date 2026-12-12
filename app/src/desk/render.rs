@@ -15,9 +15,9 @@ use gpui_kit::{
     Styled, Window,
 };
 use gpui_native_view::native_view;
-use sikemux_base::pages::page_id_of;
 use sikemux_browser::find::Step;
 use sikemux_browser::ProjectedTab;
+use sikemux_pages::page_id_of;
 use sikemux_view::layout::{Pane, PaneKind};
 
 use super::address;

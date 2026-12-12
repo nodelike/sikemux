@@ -57,7 +57,7 @@ impl BrowserManager {
     /// Whether `url` is a page an agent showed the person with page_show, which other tools leave be.
     pub fn shows_page(&self, url: &str) -> bool {
         (self.local_files.path_of(url))
-            .is_some_and(|path| sikemux_base::pages::page_id_of(&path).is_some())
+            .is_some_and(|path| sikemux_pages::page_id_of(&path).is_some())
     }
 
     pub fn is_artifact_page(&self, page: &crate::TabPage) -> bool {

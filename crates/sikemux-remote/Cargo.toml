@@ -11,6 +11,7 @@ testing = []
 [dependencies]
 sikemux-agents = { path = "../sikemux-agents" }
 sikemux-base = { path = "../sikemux-base" }
+sikemux-pages = { path = "../sikemux-pages" }
 sikemux-calls = { path = "../sikemux-calls" }
 sikemux-chat = { path = "../sikemux-chat" }
 sikemux-corekit = { path = "../sikemux-corekit" }

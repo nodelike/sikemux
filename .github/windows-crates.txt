@@ -27,6 +27,7 @@ sikemux-keychain
 sikemux-linked
 sikemux-loopback
 sikemux-markdown
+sikemux-pages
 sikemux-plugin-api
 sikemux-plugin-aws
 sikemux-plugin-bitbucket

@@ -5,7 +5,5 @@ pub mod cli;
 pub mod cut;
 pub mod download;
 pub mod http;
-mod markdown_page;
-pub mod pages;
 pub mod runtime;
 pub mod text;

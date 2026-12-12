@@ -6,7 +6,7 @@
 use sikemux_agents::agent_shell;
 pub use sikemux_agents::{acp, agent_catalog, harness, skills};
 pub use sikemux_agents::{agent_accounts, git, git_guard, launch, sessions};
-pub use sikemux_base::{cut, download, http, pages, runtime};
+pub use sikemux_base::{cut, download, http, runtime};
 pub use sikemux_corekit::accounts;
 use sikemux_corekit::{backoff, flights, text};
 pub use sikemux_corekit::{
@@ -15,4 +15,5 @@ pub use sikemux_corekit::{
 pub use sikemux_corekit::{client, join, push, timeout, waiting};
 pub use sikemux_corekit::{default_socket_path, SOCKET_ENV};
 pub use sikemux_git::files;
+pub use sikemux_pages as pages;
 pub mod server;

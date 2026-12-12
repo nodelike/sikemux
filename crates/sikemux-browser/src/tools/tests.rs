@@ -432,7 +432,7 @@ fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_
     };
 
     // 1. Desktop-only overflowing HTML artifact (missing viewport + 900px fixed grid).
-    let prepared_bad = sikemux_base::pages::prepare(
+    let prepared_bad = sikemux_pages::prepare(
         "<!doctype html><html><head><title>Desktop Only</title></head><body><div class=\"dashboard-grid\" style=\"width:900px\">Wide</div></body></html>",
     );
     assert!(prepared_bad.contains("data-sikemux-auto"));
@@ -495,8 +495,7 @@ fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_
         "# Summary\n\nClean responsive write-up with a wide table.\n\n| A | B | C | D |\n| - | - | - | - |\n| 1 | 2 | 3 | 4 |\n",
     )
     .unwrap();
-    let md_html =
-        sikemux_base::pages::prepare(&sikemux_base::pages::build(&md_path, None, None).unwrap());
+    let md_html = sikemux_pages::prepare(&sikemux_pages::build(&md_path, None, None).unwrap());
     assert!(md_html.contains("name=\"viewport\""));
     assert!(!md_html.contains("data-sikemux-auto"));
     let clean = run_case(
@@ -832,7 +831,7 @@ fn allowed_page_roots_accepts_unix_tmp_and_agent_temp_without_weakening_containm
     );
     let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
     assert!(
-        sikemux_base::pages::build(&own_page, None, Some(&root_refs)).is_ok(),
+        sikemux_pages::build(&own_page, None, Some(&root_refs)).is_ok(),
         "calling agent temp file should build: roots={roots:?}"
     );
 
@@ -842,7 +841,7 @@ fn allowed_page_roots_accepts_unix_tmp_and_agent_temp_without_weakening_containm
         std::slice::from_ref(&own_temp_real),
     );
     let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
-    let err = sikemux_base::pages::build(&other_page, None, Some(&root_refs)).unwrap_err();
+    let err = sikemux_pages::build(&other_page, None, Some(&root_refs)).unwrap_err();
     assert!(err.contains("outside the allowed folder"), "{err}");
 
     #[cfg(unix)]
@@ -863,7 +862,7 @@ fn allowed_page_roots_accepts_unix_tmp_and_agent_temp_without_weakening_containm
             allowed_page_roots_with(project.path().to_str().unwrap(), &tmp_page, &temp_roots);
         let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
         assert!(
-            sikemux_base::pages::build(&tmp_page, None, Some(&root_refs)).is_ok(),
+            sikemux_pages::build(&tmp_page, None, Some(&root_refs)).is_ok(),
             "/tmp file should build even when TMPDIR is deleted or elsewhere: roots={roots:?}"
         );
 
@@ -875,7 +874,7 @@ fn allowed_page_roots_accepts_unix_tmp_and_agent_temp_without_weakening_containm
             &temp_roots,
         );
         let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
-        let err = sikemux_base::pages::build(&symlink_escape, None, Some(&root_refs)).unwrap_err();
+        let err = sikemux_pages::build(&symlink_escape, None, Some(&root_refs)).unwrap_err();
         assert!(err.contains("outside the allowed folder"), "{err}");
     }
 }

@@ -526,7 +526,7 @@ impl Workbench {
                 let id_match = tab
                     .local_file
                     .as_deref()
-                    .and_then(sikemux_base::pages::page_id_of)
+                    .and_then(sikemux_pages::page_id_of)
                     == Some(page.id.as_str());
                 let group_match = tab
                     .artifact_group
@@ -574,7 +574,7 @@ impl Workbench {
             .iter()
             .rev()
             .filter_map(|tab| {
-                let id = sikemux_base::pages::page_id_of(tab.local_file.as_deref()?)?.to_owned();
+                let id = sikemux_pages::page_id_of(tab.local_file.as_deref()?)?.to_owned();
                 let listed = self.pages.page(&id);
                 let title = listed
                     .map(|p| p.title.clone())
@@ -767,7 +767,7 @@ impl Workbench {
                 .iter()
                 .flat_map(|(agent, strip)| {
                     strip.tabs.iter().filter_map(move |tab| {
-                        let page_id = sikemux_base::pages::page_id_of(tab.local_file.as_deref()?)?;
+                        let page_id = sikemux_pages::page_id_of(tab.local_file.as_deref()?)?;
                         (page_id == id).then(|| (agent.clone(), tab.id.clone()))
                     })
                 })

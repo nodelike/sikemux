@@ -79,7 +79,7 @@ pub(crate) fn is_attachable_browser_tab(page: &DeskPage) -> bool {
     !page.artifact
         && !page.url.is_empty()
         && page.url != "about:blank"
-        && !sikemux_base::pages::is_internal_page_url(&page.url)
+        && !sikemux_pages::is_internal_page_url(&page.url)
 }
 
 pub(crate) fn first_live_page(core: &Core, agent_id: &str) -> Option<DeskPage> {

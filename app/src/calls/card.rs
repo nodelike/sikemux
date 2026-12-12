@@ -303,7 +303,7 @@ pub(super) fn front_row(
                 .filter(|url| !url.is_empty())
                 .unwrap_or_else(|| url.clone());
             if live.is_some_and(sikemux_browser::BrowserTab::is_artifact)
-                || sikemux_base::pages::is_internal_page_url(&url)
+                || sikemux_pages::is_internal_page_url(&url)
             {
                 return None;
             }

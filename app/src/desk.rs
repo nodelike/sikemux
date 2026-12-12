@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Context, Entity, FocusHandle, Subscription, Window};
 use gpui_native_view::NativeSurface;
-use sikemux_base::pages::page_id_of;
 use sikemux_browser::{
     BrowserDownload, BrowserManager, BrowserShortcut, BrowserSnapshot, ProjectedTab,
 };
+use sikemux_pages::page_id_of;
 use sikemux_process::sync::Locked;
 use sikemux_view::goals::{AgentDesk, DeskTerminal};
 use tokio::sync::mpsc;
@@ -406,7 +406,7 @@ impl Desks {
         let page_files = Arc::new(PageFiles {
             folder: home
                 .as_ref()
-                .map(|home| home.join(sikemux_base::pages::FOLDER).join("tabs")),
+                .map(|home| home.join(sikemux_pages::FOLDER).join("tabs")),
             ground: Mutex::new(
                 cx.try_global::<Tokens>()
                     .map(crate::theme::page_ground_rgb)
@@ -983,7 +983,7 @@ fn front_browser_tab(strip: &BrowserSnapshot) -> Option<String> {
             tab.active
                 && !idle_blank(tab)
                 && !tab.is_artifact()
-                && !sikemux_base::pages::is_internal_page_url(&tab.url)
+                && !sikemux_pages::is_internal_page_url(&tab.url)
         })
         .map(|tab| tab.id.clone())
 }

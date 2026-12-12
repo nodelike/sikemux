@@ -14,7 +14,9 @@ use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::text::one_line;
+mod markdown_page;
+
+use sikemux_base::text::one_line;
 
 /// The folder under the data folder pages are kept in.
 pub const FOLDER: &str = "pages";
@@ -621,7 +623,7 @@ fn content_type(path: &Path) -> &'static str {
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
         "otf" => "font/otf",
-        _ => crate::http::content_type(path),
+        _ => sikemux_base::http::content_type(path),
     }
 }
 
@@ -1229,7 +1231,9 @@ pub struct PreparedShare {
 fn asset_mime(path: &Path) -> String {
     let named = content_type(path);
     if named == "application/octet-stream" {
-        crate::http::mime_of(path).unwrap_or(named).to_owned()
+        sikemux_base::http::mime_of(path)
+            .unwrap_or(named)
+            .to_owned()
     } else {
         named.to_owned()
     }
@@ -1506,7 +1510,7 @@ pub fn safe_relative(asset: &str) -> Option<PathBuf> {
         if segment.is_empty() {
             return None;
         }
-        let decoded = crate::http::percent_decode(segment)?;
+        let decoded = sikemux_base::http::percent_decode(segment)?;
         if decoded.is_empty()
             || decoded == "."
             || decoded == ".."
@@ -1636,7 +1640,7 @@ pub fn read_page_asset(
             }
             let named = content_type(&canon_target);
             let mime = if named == "application/octet-stream" {
-                crate::http::mime_of(&canon_target)
+                sikemux_base::http::mime_of(&canon_target)
                     .unwrap_or(named)
                     .to_owned()
             } else {

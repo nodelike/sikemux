@@ -7,4 +7,4 @@
 pub mod server;
 
 use sikemux_agents::{acp, agent_accounts, agent_catalog, launch, sessions};
-use sikemux_base::pages;
+use sikemux_pages as pages;

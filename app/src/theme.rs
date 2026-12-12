@@ -762,5 +762,5 @@ pub fn page_rule(t: &Tokens, ground: Option<Hsla>) -> String {
             format!("\"{}\", ui-monospace", mono_font()),
         ),
     ]);
-    sikemux_base::pages::theme_rule(t.dark, &variables)
+    sikemux_pages::theme_rule(t.dark, &variables)
 }

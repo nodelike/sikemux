@@ -180,7 +180,7 @@ impl BrowserTab {
             || self
                 .local_file
                 .as_deref()
-                .and_then(sikemux_base::pages::page_id_of)
+                .and_then(sikemux_pages::page_id_of)
                 .is_some()
     }
 }

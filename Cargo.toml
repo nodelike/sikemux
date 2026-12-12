@@ -402,6 +402,8 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.sikemux-base]
 opt-level = "z"
+[profile.release.package.sikemux-pages]
+opt-level = "z"
 [profile.release.package.sikemux-buildinfo]
 opt-level = "z"
 [profile.release.package.sikemux-client]

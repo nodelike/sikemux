@@ -556,7 +556,7 @@ jobs:
         arch: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64","aarch64"]' || '["x86_64"]') }}
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     env:
-      CORE_CRATES: -p sikemux-core -p sikemux-calls -p sikemux-corekit -p sikemux-git -p sikemux-agents -p sikemux-kernel -p sikemux-serve -p sikemux-workspace -p sikemux-chat -p sikemux-remote -p sikemux-repo -p sikemux-board -p sikemux-drivers -p sikemux-hostkit -p sikemux-pty -p sikemux-process -p sikemux-wire -p sikemux-view -p sikemux-client -p sikemux-keychain -p sikemux-host
+      CORE_CRATES: -p sikemux-core -p sikemux-calls -p sikemux-corekit -p sikemux-pages -p sikemux-git -p sikemux-agents -p sikemux-kernel -p sikemux-serve -p sikemux-workspace -p sikemux-chat -p sikemux-remote -p sikemux-repo -p sikemux-board -p sikemux-drivers -p sikemux-hostkit -p sikemux-pty -p sikemux-process -p sikemux-wire -p sikemux-view -p sikemux-client -p sikemux-keychain -p sikemux-host
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

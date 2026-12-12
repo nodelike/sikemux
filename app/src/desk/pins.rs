@@ -10,10 +10,10 @@ use std::sync::Arc;
 use base64::Engine as _;
 use gpui_kit::{App, Context, Hsla, Window};
 use serde_json::{json, Value};
-use sikemux_base::pages::page_id_of;
 use sikemux_browser::pins::{self, PinAnswer};
 use sikemux_browser::{BrowserManager, BrowserTab};
 use sikemux_calls::call;
+use sikemux_pages::page_id_of;
 use sikemux_view::chat::ELEMENT_URI;
 use sikemux_view::pins::{
     Pin, PinAfterParams, PinBy, PinNoteParams, PinParams, PinPictureParams, PinState,

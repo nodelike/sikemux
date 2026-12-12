@@ -1714,11 +1714,11 @@ async fn run(
             let written_in = source.parent().unwrap_or(&source).to_path_buf();
             let html = tokio::task::spawn_blocking(move || {
                 let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
-                sikemux_base::pages::build(&source, None, Some(&root_refs))
+                sikemux_pages::build(&source, None, Some(&root_refs))
             })
             .await
             .map_err(|error| error.to_string())??;
-            let prepared = sikemux_base::pages::prepare(&html);
+            let prepared = sikemux_pages::prepare(&html);
             let preview_page = manager.temporary_page(
                 &format!("preview-{}.html", agent_id.replace(':', "-")),
                 prepared,

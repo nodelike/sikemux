@@ -54,6 +54,7 @@ sikemux-desktop = { path = "../../crates/sikemux-desktop" }
 sikemux-simulator = { path = "../../crates/sikemux-simulator" }
 sikemux-agents = { path = "../../crates/sikemux-agents" }
 sikemux-base = { path = "../../crates/sikemux-base" }
+sikemux-pages = { path = "../../crates/sikemux-pages" }
 sikemux-calls = { path = "../../crates/sikemux-calls" }
 sikemux-corekit = { path = "../../crates/sikemux-corekit" }
 sikemux-git = { path = "../../crates/sikemux-git" }

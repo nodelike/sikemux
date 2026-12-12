@@ -804,7 +804,7 @@ impl Workbench {
         let id = (request.params.get("id").and_then(Value::as_str))
             .unwrap_or_default()
             .to_owned();
-        if !sikemux_base::pages::is_page_id(&id) {
+        if !sikemux_pages::is_page_id(&id) {
             return answer(Err("that is not a page the core keeps".into()));
         }
         let title = request
@@ -975,7 +975,7 @@ impl Workbench {
                 let valid = !page.url.is_empty()
                     && page.url != sikemux_browser::BLANK_URL
                     && !engine.is_artifact_page(&page)
-                    && !sikemux_base::pages::is_internal_page_url(&page.url);
+                    && !sikemux_pages::is_internal_page_url(&page.url);
                 valid.then_some((agent_id, tab_id, page))
             }),
         };

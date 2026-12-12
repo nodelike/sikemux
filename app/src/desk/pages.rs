@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui_kit::{App, ClipboardItem, Context, Task, Window};
-use sikemux_base::pages::page_id_of;
 use sikemux_browser::{BrowserManager, BrowserSnapshot};
 use sikemux_calls::call;
+use sikemux_pages::page_id_of;
 use sikemux_view::calls::CallFront;
 use sikemux_view::layout::PaneKind;
 
@@ -625,7 +625,7 @@ impl Workbench {
             let page_id = desks
                 .live_tab(agent, tab)
                 .and_then(|t| t.local_file.as_deref())
-                .and_then(sikemux_base::pages::page_id_of)
+                .and_then(sikemux_pages::page_id_of)
                 .map(str::to_owned);
             (desks.engine.clone(), page_id)
         };

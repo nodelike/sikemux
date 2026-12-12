@@ -789,7 +789,7 @@ impl World {
                 }
             }
             "page" => {
-                let pages = self.work.join("data").join(sikemux_base::pages::FOLDER);
+                let pages = self.work.join("data").join(sikemux_pages::FOLDER);
                 std::fs::create_dir_all(&pages)?;
                 std::fs::copy(
                     self.scenes.join(step.text(1)?),
