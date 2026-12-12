@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Keeps the Mac app's string catalog, app/locales/Localizable.xcstrings, in step with the
-// `t!("…")` and `n!("…")` calls in app/src and the commands' words in keybindings.json: a new
-// string is added untranslated, one nothing uses any more is removed. Nothing checks it, since the
-// build reads only the translations: run it before translating.
+// Keeps the desktop app's locale catalogs, app/locales/*.json, in step with the
+// `t!("…")` and `n!("…")` calls in app/src and the commands' words in keybindings.json: unused
+// keys and empty values are pruned, and keys stay sorted. Untranslated strings fall back to
+// English at runtime without adding empty stubs; run with `--list` to print missing keys.
 import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = new URL("..", import.meta.url).pathname;
-const catalogPath = join(root, "app/locales/Localizable.xcstrings");
+const localesDir = join(root, "app/locales");
 
 function* rustFiles(dir) {
   for (const name of readdirSync(dir)) {
@@ -47,39 +47,57 @@ for (const shortcut of shortcuts) {
 
 const checkOnly = process.argv.includes("--check");
 const listMissing = process.argv.includes("--list");
-const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
-const languages = [
-  ...new Set(
-    Object.values(catalog.strings).flatMap((entry) =>
-      Object.keys(entry.localizations ?? {}),
-    ),
-  ),
-].sort();
+const localeFiles = readdirSync(localesDir)
+  .filter((name) => name.endsWith(".json"))
+  .sort();
+if (localeFiles.length === 0) {
+  console.error("No locale JSON files found in app/locales");
+  process.exit(1);
+}
 
-const untranslated = [];
-for (const key of [...used].sort()) {
-  const localizations = catalog.strings[key]?.localizations ?? {};
-  if (
-    languages.some((language) => !localizations[language]?.stringUnit?.value)
-  ) {
-    untranslated.push(key);
+const sortedUsed = [...used].sort();
+const catalogs = new Map();
+const outOfDate = [];
+
+for (const file of localeFiles) {
+  const filePath = join(localesDir, file);
+  const current = readFileSync(filePath, "utf8");
+  const parsed = JSON.parse(current);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    console.error(`Locale file is not a JSON object: app/locales/${file}`);
+    process.exit(1);
+  }
+  const nextEntries = {};
+  for (const key of sortedUsed) {
+    if (!Object.hasOwn(parsed, key)) continue;
+    const value = parsed[key];
+    if (typeof value === "string" && value.length > 0) {
+      nextEntries[key] = value;
+    }
+  }
+  catalogs.set(file, nextEntries);
+  const next = `${JSON.stringify(nextEntries, null, 2)}\n`;
+  if (next !== current) {
+    if (checkOnly) {
+      outOfDate.push(`app/locales/${file}`);
+    } else if (!listMissing) {
+      writeFileSync(filePath, next);
+    }
   }
 }
 
-const strings = {};
-for (const key of [...used].sort()) strings[key] = catalog.strings[key] ?? {};
-const next = `${JSON.stringify({ ...catalog, strings }, null, 2)}\n`;
-const current = readFileSync(catalogPath, "utf8");
+if (checkOnly && outOfDate.length > 0) {
+  console.error(
+    `Locale files are out of date (${outOfDate.join(", ")}); run pnpm strings:generate`,
+  );
+  process.exit(1);
+}
 
-if (checkOnly) {
-  if (next !== current) {
-    console.error(
-      "Generated file is out of date: app/locales/Localizable.xcstrings; run pnpm strings:generate",
-    );
-    process.exit(1);
+const untranslated = [];
+for (const key of sortedUsed) {
+  if (localeFiles.some((file) => !Object.hasOwn(catalogs.get(file), key))) {
+    untranslated.push(key);
   }
-} else if (!listMissing && next !== current) {
-  writeFileSync(catalogPath, next);
 }
 
 if (listMissing) {

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -47,42 +48,42 @@ const LANGUAGES: [(&str, &str); 8] = [
     ("pt-BR", "Português (Brasil)"),
 ];
 
-/// Turns the string catalog into one NUL-separated byte table (English sorted, then each
+/// Turns the per-locale JSON files into one NUL-separated byte table (English sorted, then each
 /// language in the same order) so the binary carries no per-string pointer relocations.
 fn strings() -> Result {
-    let path = "../locales/Localizable.xcstrings";
-    println!("cargo:rerun-if-changed={path}");
-    let catalog: serde_json::Value = serde_json::from_str(&read(path)?)
-        .map_err(|error| Failed(format!("the string catalog is not JSON: {error}")))?;
-    let strings = catalog
-        .get("strings")
-        .and_then(|strings| strings.as_object())
-        .ok_or_else(|| Failed("the catalog has no strings".to_owned()))?;
-    let mut english: Vec<&str> = strings.keys().map(String::as_str).collect();
-    english.sort();
+    let mut catalogs: Vec<(&str, &str, BTreeMap<String, String>)> =
+        Vec::with_capacity(LANGUAGES.len());
+    let mut keys = BTreeSet::new();
+    for (code, name) in LANGUAGES {
+        let path = format!("../locales/{code}.json");
+        println!("cargo:rerun-if-changed={path}");
+        let entries: BTreeMap<String, String> = serde_json::from_str(&read(&path)?)
+            .map_err(|error| Failed(format!("{path} is not a string map: {error}")))?;
+        for (key, value) in &entries {
+            if key.contains('\0') {
+                return Err(Failed(format!("{path} key contains NUL: {key:?}")));
+            }
+            if value.contains('\0') {
+                return Err(Failed(format!(
+                    "{code} translation contains NUL for {key:?}"
+                )));
+            }
+            if !value.is_empty() {
+                keys.insert(key.clone());
+            }
+        }
+        catalogs.push((code, name, entries));
+    }
+    let english: Vec<&str> = keys.iter().map(String::as_str).collect();
     let mut packed = Vec::with_capacity(english.len() * 64);
     for key in &english {
-        if key.contains('\0') {
-            return Err(Failed(format!("catalog key contains NUL: {key:?}")));
-        }
         packed.extend_from_slice(key.as_bytes());
         packed.push(0);
     }
     let mut langs = String::from("pub static LANGUAGES: &[Language] = &[\n");
-    for (code, name) in LANGUAGES {
+    for (code, name, entries) in &catalogs {
         for key in &english {
-            if let Some(word) = strings[*key]
-                .get("localizations")
-                .and_then(|entry| entry.get(code))
-                .and_then(|entry| entry.get("stringUnit"))
-                .and_then(|unit| unit.get("value"))
-                .and_then(|value| value.as_str())
-            {
-                if word.contains('\0') {
-                    return Err(Failed(format!(
-                        "{code} translation contains NUL for {key:?}"
-                    )));
-                }
+            if let Some(word) = entries.get(*key).filter(|word| !word.is_empty()) {
                 packed.extend_from_slice(word.as_bytes());
             }
             packed.push(0);
