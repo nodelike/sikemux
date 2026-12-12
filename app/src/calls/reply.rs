@@ -263,6 +263,13 @@ fn composer_binding(
                 .into_iter()
                 .next()
                 .and_then(|opt_id| call.options.iter().find(|opt| opt.id == opt_id));
+            if call.is_work_request() {
+                let armed = cards.read(cx).effective_pick(call);
+                let sum = armed
+                    .filter(|_| has_text || file_count > 0)
+                    .map(|armed| t!("Note goes with {label}", label = armed.label).into());
+                return (None, sum, explicit.is_some());
+            }
             if let Some(opt) = explicit {
                 let short = short_option_label(opt);
                 let chip = chip_row(bound_pick_chip(
@@ -392,6 +399,14 @@ impl Workbench {
         })
     }
 
+    /// Whether the person's keys are in call `id`'s composer.
+    pub(crate) fn typing_reply(&self, id: &str, window: &Window, cx: &App) -> bool {
+        (self.chats.replies.get(&owner(id))).is_some_and(|composing| {
+            let draft = gpui_kit::Focusable::focus_handle(composing.draft.read(cx), cx);
+            draft.contains_focused(window, cx)
+        })
+    }
+
     /// Answers call `id` from its page.
     pub(crate) fn reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(composing) = self.chats.replies.get(&owner(id)) else {
@@ -400,6 +415,9 @@ impl Workbench {
         let Some((_, call)) = self.call_at(id) else {
             return;
         };
+        if call.work.is_some() {
+            return self.take_work_call(id, None, window, cx);
+        }
         let call = call.clone();
         let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
         let words = composing.content(cx).text().trim().to_owned();
@@ -481,6 +499,56 @@ impl Workbench {
             option: Some(opt.id.clone()),
             ..AnswerCallParams::default()
         };
+        self.commit_call_undoable(params, toast, cx);
+    }
+
+    /// Answers a call about a teammate's work request with `option`, or the one Return takes, and
+    /// the note in its composer. It always names an option: the core reads words alone as a yes.
+    pub(crate) fn take_work_call(
+        &mut self,
+        id: &str,
+        option: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, call)) = self.call_at(id) else {
+            return;
+        };
+        let call = call.clone();
+        let picked = match option {
+            Some(option) => call.options.iter().find(|kept| kept.id == option),
+            None => self.calls.read(cx).effective_pick(&call),
+        };
+        let Some(picked) = picked else {
+            return;
+        };
+        let who = (call.from_person.as_ref())
+            .and_then(|person| person.name.split_whitespace().next())
+            .unwrap_or_default();
+        let toast = match (call.is_work_request(), picked.id.as_str()) {
+            (false, _) => t!("Marked as seen").to_owned(),
+            (true, "research") => t!("Taken as research · @Chief has the task").to_owned(),
+            (true, "build") => t!("Taken as a build · @Chief has the task").to_owned(),
+            (true, _) => t!("Discarded · {who} will hear", who = who),
+        };
+        let (note, paths) = match self.chats.replies.get(&owner(id)) {
+            Some(composing) => {
+                let words = composing.content(cx).text().trim().to_owned();
+                (
+                    (!words.is_empty()).then_some(words),
+                    composing.outgoing(cx).0,
+                )
+            }
+            None => (None, Vec::new()),
+        };
+        let params = AnswerCallParams {
+            id: call.id.clone(),
+            option: Some(picked.id.clone()),
+            note,
+            paths,
+            ..AnswerCallParams::default()
+        };
+        self.emptied(&owner(id), window, cx);
         self.commit_call_undoable(params, toast, cx);
     }
 

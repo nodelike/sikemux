@@ -192,6 +192,7 @@ pub(crate) fn chat_row(
         .children(bell)
         .child(list::asker_pill(call, through.target, through.bench, cx))
         .child(div().flex_1().min_w_0().truncate().child(headline))
+        .children(super::work_tag(call, true, t))
         .children(tab_profile)
         .map(|row| match tab_action {
             Some(action) => row.child(div().flex_none().child(action)),

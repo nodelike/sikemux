@@ -124,31 +124,7 @@ pub(super) fn deck_actions(
             .upgrade()
             .map(|strong| tab_takeover_state(strong.read(cx), through.target.place(), tab, cx))
     });
-    let hover = t.surface_hover;
-    let ink = t.text_primary;
-
-    let later = (!call.snoozed()).then(|| {
-        let (page_snz, id_snz) = (page.clone(), call.id.clone());
-        BaseButton::new(SharedString::from(format!("call-deck-later-{}", call.id)))
-            .h(px(30.))
-            .px(px(12.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(7.))
-            .rounded(px(7.))
-            .text_size(theme::ui_text(13.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_secondary)
-            .hover(move |s| s.bg(hover).text_color(ink))
-            .disabled(sending)
-            .on_click(move |_, _, cx| {
-                let _ = page_snz.update(cx, |page, cx| page.snooze_to_next_deck(&id_snz, cx));
-            })
-            .child(t!("Later"))
-            .child(kbd_chip("S", false, t))
-            .into_any_element()
-    });
+    let later = later_button(call, page, sending, t);
 
     let main_btn: Option<AnyElement> = if composer_busy {
         let (bench_send, id_send) = (bench.clone(), call.id.clone());
@@ -268,6 +244,41 @@ pub(super) fn deck_actions(
         .children(main_btn)
 }
 
+/// Puts the call off to the next deck; a snoozed call has none.
+pub(super) fn later_button(
+    call: &PersonCall,
+    page: &WeakEntity<Page>,
+    sending: bool,
+    t: &Tokens,
+) -> Option<AnyElement> {
+    if call.snoozed() {
+        return None;
+    }
+    let (hover, ink) = (t.surface_hover, t.text_primary);
+    let (page, id) = (page.clone(), call.id.clone());
+    Some(
+        BaseButton::new(SharedString::from(format!("call-deck-later-{}", call.id)))
+            .h(px(30.))
+            .px(px(12.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(7.))
+            .rounded(px(7.))
+            .text_size(theme::ui_text(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_secondary)
+            .hover(move |s| s.bg(hover).text_color(ink))
+            .disabled(sending)
+            .on_click(move |_, _, cx| {
+                let _ = page.update(cx, |page, cx| page.snooze_to_next_deck(&id, cx));
+            })
+            .child(t!("Later"))
+            .child(kbd_chip("S", false, t))
+            .into_any_element(),
+    )
+}
+
 pub(super) fn names_simulator(call: &PersonCall) -> bool {
     matches!(
         call.front,
@@ -275,7 +286,7 @@ pub(super) fn names_simulator(call: &PersonCall) -> bool {
     )
 }
 
-fn accent_deck_button(
+pub(super) fn accent_deck_button(
     id: SharedString,
     label: String,
     kbd: Option<&str>,

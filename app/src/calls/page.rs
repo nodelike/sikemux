@@ -8,8 +8,10 @@ mod opened;
 mod queue;
 mod snooze;
 mod story;
+mod work;
 
 pub(super) use chat_rows::{chat_fold, chat_row, RowFrame};
+pub(super) use work::{work_files, work_stands, work_tag};
 
 use std::rc::Rc;
 
@@ -83,6 +85,10 @@ pub struct Page {
     focus: FocusHandle,
     select: DocSelect,
     rendered: Option<Rc<RenderedCall>>,
+    /// Whether the column was last drawn too thin for a work request's three ways in a row.
+    tight: Rc<std::cell::Cell<bool>>,
+    /// Whether the open call or its composer held the person's keys when last drawn.
+    keys: bool,
     _cards: Subscription,
     _vault: Subscription,
 }
@@ -115,6 +121,8 @@ impl Page {
                 focus: cx.focus_handle(),
                 select: DocSelect::default(),
                 rendered: None,
+                tight: Rc::default(),
+                keys: false,
                 _cards: observed,
                 _vault: observed_vault,
             }
@@ -228,6 +236,14 @@ impl Page {
             }
         }
         match key {
+            "enter" if open.work.is_some() => {
+                let id = open.id.clone();
+                let _ = self
+                    .bench
+                    .update(cx, |bench, cx| bench.take_work_call(&id, None, window, cx));
+                cx.stop_propagation();
+            }
+            "space" if open.work.is_some() => {}
             "enter" => {
                 if composer_busy {
                     let id = open.id.clone();
@@ -451,10 +467,21 @@ impl Render for Page {
         if changed {
             self.select.clear();
         }
+        let held = self.focus.contains_focused(window, cx)
+            || bench.read(cx).typing_reply(&open.id, window, cx);
+        // A notice has no composer, so the keys the last call's composer held come to the page.
+        let notice = open.work.is_some() && !open.is_work_request();
+        if changed && notice && self.keys && !held {
+            self.focus.focus(window, cx);
+        }
+        self.keys = held || (changed && notice && self.keys);
         let styles = ProseStyles::page(&open, through, window, cx);
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
-        let card = story_card(&open, self.why_open, &this, through, &prose, window, cx);
-        let answering = Answering::new(&open, &this, through, window, cx);
+        let card = match work::card(&open, self.tight.get(), through, &prose, window, cx) {
+            Some(card) => card,
+            None => story_card(&open, self.why_open, &this, through, &prose, window, cx),
+        };
+        let answering = Answering::new(&open, &this, through, &self.tight, window, cx);
         let key_page = this.clone();
         let key_open = open.clone();
         let shown = div()
@@ -643,17 +670,25 @@ impl Answering {
         open: &PersonCall,
         page: &WeakEntity<Page>,
         through: Through,
+        tight: &Rc<std::cell::Cell<bool>>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let hint = reply_hint(open, &through.cards.read(cx).chosen(open)).into();
-        let reply = (through.bench)
-            .update(cx, |bench, cx| {
-                bench.reply_view(&reply::owner(&open.id), hint, window, cx)
+        let hint = reply_hint(open, &through.cards.read(cx).chosen(open));
+        // What a teammate did with a request is only read, so it takes no words back.
+        let read_only = open.work.is_some() && !open.is_work_request();
+        let reply = (!read_only)
+            .then(|| {
+                (through.bench)
+                    .update(cx, |bench, cx| {
+                        bench.reply_view(&reply::owner(&open.id), hint, window, cx)
+                    })
+                    .ok()
+                    .flatten()
             })
-            .ok()
             .flatten();
-        let actions = deck_actions(open, page, through, cx);
+        let actions = work::actions(open, page, through, tight, cx)
+            .unwrap_or_else(|| deck_actions(open, page, through, cx));
         let composer = match reply {
             Some(view) => view.into_element().isolated().into_any_element(),
             None => div().into_any_element(),
@@ -695,13 +730,18 @@ fn takes_files(
     .into_any_element()
 }
 
-fn reply_hint(call: &PersonCall, chosen: &[String]) -> &'static str {
+fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
+    if let (true, Some(person)) = (call.is_work_request(), &call.from_person) {
+        let who = person.name.split_whitespace().next().unwrap_or_default();
+        return t!("Add a note for {who} (optional)…", who = who).into();
+    }
     let worded = call.options.is_empty();
     match (worded, chosen.is_empty()) {
         (true, _) => t!("Answer or drop a screenshot · ⏎ sends and closes · ⌘⏎ keeps it open"),
         (false, true) => t!("Write in your own words, or pick one above…"),
         (false, false) => t!("Add a note to go with your pick…"),
     }
+    .into()
 }
 
 pub(super) fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div {

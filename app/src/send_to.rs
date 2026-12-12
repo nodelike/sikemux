@@ -1,31 +1,35 @@
 //! Text handed to an agent from elsewhere in the window, such as a terminal's selection or an
 //! editor's problem: to one open in the project, or a new chat started for it.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use base64::Engine as _;
 use gpui_kit::base::Button as BaseButton;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
+    div, px, relative, AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    WeakEntity, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::harness::{PageParams, SharePageParams};
 use sikemux_calls::send_teammate::{
     CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
     SendArtifactParams, SendBackAskParams, SendChatParams, SendScreenshotParams, SendTargetsParams,
-    SendTeammateTarget,
+    SendTeammateTarget, SendWorkRequestParams,
 };
 use sikemux_view::layout::PaneKind;
 use sikemux_view::teammates::Teammate;
 use sikemux_view::workspace::LauncherInfo;
 use tokio::sync::oneshot;
 
+use crate::chat::composer::{Act, Composer};
 use crate::icons::Icon;
 use crate::picture::Picture;
 use crate::tabs::shows;
@@ -218,15 +222,31 @@ pub enum SendSubject {
         name: String,
         project: Option<String>,
     },
+    /// A piece of work for a teammate to take on, and the artifact that goes with it: its id
+    /// and its name.
+    WorkRequest {
+        project: Option<String>,
+        page: Option<(String, String)>,
+    },
 }
 
 impl SendSubject {
+    /// A work request about what the window has in front, with no artifact along.
+    pub(crate) fn work_request(bench: &Workbench) -> Self {
+        let project = (bench.project()).map(|project| project.path.to_string_lossy().into_owned());
+        Self::WorkRequest {
+            project,
+            page: None,
+        }
+    }
+
     fn project(&self) -> Option<String> {
         match self {
             Self::Ask { project, .. }
             | Self::Artifact { project, .. }
             | Self::Chat { project, .. }
-            | Self::Screenshot { project, .. } => project.clone(),
+            | Self::Screenshot { project, .. }
+            | Self::WorkRequest { project, .. } => project.clone(),
         }
     }
 
@@ -245,6 +265,10 @@ impl SendSubject {
             Self::Screenshot { .. } => {
                 t!("The picture goes to their host, sealed end to end. No link is made.").to_owned()
             }
+            Self::WorkRequest { .. } => {
+                t!("They take it as research or a build, or pass. You hear back in Asks.")
+                    .to_owned()
+            }
         }
     }
 }
@@ -260,7 +284,29 @@ pub struct SendToTeammate {
     sending_member: Option<String>,
     error: Option<String>,
     link: Option<LinkWork>,
-    _typing: Subscription,
+    /// The rest of a work request, whose title the `note` field holds.
+    work: Option<WorkDraft>,
+    _typing: [Subscription; 2],
+}
+
+/// What a work request says past its title, and the files it names.
+struct WorkDraft {
+    details: Entity<TextareaState>,
+    files: Vec<PathBuf>,
+    _sending: Subscription,
+}
+
+const MAX_WORK_FILES: usize = 16;
+
+/// How a file is named to the teammate: from the project's folder when it is in it, else by
+/// its name alone, so no path on this computer goes along.
+fn sent_file(path: &std::path::Path, project: Option<&str>) -> String {
+    let within = project.and_then(|project| path.strip_prefix(project).ok());
+    match (within, path.file_name()) {
+        (Some(within), _) => within.to_string_lossy().into_owned(),
+        (None, Some(name)) => name.to_string_lossy().into_owned(),
+        (None, None) => path.to_string_lossy().into_owned(),
+    }
 }
 
 /// What the artifact's public link is doing from the modal's foot.
@@ -360,15 +406,54 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let project = subject.project();
+        let asks_work = matches!(subject, SendSubject::WorkRequest { .. });
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search teammates")));
-        let note =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("Add a line (optional)")));
+        let note_hint = match asks_work {
+            true => t!("What do you need done?"),
+            false => t!("Add a line (optional)"),
+        };
+        let note = cx.new(|cx| InputState::new(window, cx).placeholder(note_hint));
+        let work = asks_work.then(|| {
+            let details = cx.new(|cx| {
+                (TextareaState::new(window, cx).auto_grow(3, 6))
+                    .submit_on_enter(true)
+                    .placeholder(t!(
+                        "Details: what done looks like, links, limits (optional)"
+                    ))
+            });
+            let was_empty = Cell::new(true);
+            let sending = cx.subscribe_in(
+                &details,
+                window,
+                move |bench, details, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => bench.send_to_chosen(window, cx),
+                    InputEvent::Change => {
+                        let empty = details.read(cx).value().is_empty();
+                        if was_empty.replace(empty) != empty {
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                },
+            );
+            WorkDraft {
+                details,
+                files: Vec::new(),
+                _sending: sending,
+            }
+        });
         let typing = cx.subscribe_in(&query, window, |bench, _, event: &InputEvent, _, cx| {
             if let InputEvent::Change = event {
                 if let Some(state) = bench.overlays.sending_teammate.as_mut() {
                     state.choose_first(cx);
                     cx.notify();
                 }
+            }
+        });
+        // A work request cannot go without a title, so its Send follows what is typed.
+        let titling = cx.subscribe_in(&note, window, |_, _, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                cx.notify();
             }
         });
         let typed_first = if only.is_some() { &note } else { &query };
@@ -383,7 +468,8 @@ impl Workbench {
             sending_member: None,
             error: None,
             link: None,
-            _typing: typing,
+            work,
+            _typing: [typing, titling],
         });
         cx.notify();
 
@@ -416,6 +502,52 @@ impl Workbench {
         .detach();
     }
 
+    /// Whether the keys go to a work request's details, where Return breaks the line and the
+    /// arrows move through what is written.
+    fn writing_work_details(&self, window: &Window, cx: &App) -> bool {
+        (self.overlays.sending_teammate.as_ref())
+            .and_then(|state| state.work.as_ref())
+            .is_some_and(|work| work.details.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn step_send_target(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.writing_work_details(window, cx) {
+            return cx.propagate();
+        }
+        if let Some(state) = self.overlays.sending_teammate.as_mut() {
+            state.step(by, cx);
+            cx.notify();
+        }
+    }
+
+    /// Asks which files a work request names, and adds them to it.
+    fn add_work_files(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(t!("Add").into()),
+        });
+        cx.spawn(async move |bench, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let _ = bench.update(cx, |bench, cx| {
+                let work = (bench.overlays.sending_teammate.as_mut())
+                    .and_then(|state| state.work.as_mut());
+                if let Some(work) = work {
+                    for path in paths {
+                        if work.files.len() < MAX_WORK_FILES && !work.files.contains(&path) {
+                            work.files.push(path);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn send_to_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = (self.overlays.sending_teammate.as_ref())
             .and_then(SendToTeammate::chosen_target)
@@ -442,11 +574,23 @@ impl Workbench {
         if state.sending_member.is_some() || !target.connected {
             return;
         }
-        state.sending_member = Some(target.person.member.clone());
-        state.error = None;
         let subject = state.subject.clone();
         let note_text = state.note.read(cx).value().trim().to_owned();
-        let note = (!note_text.is_empty()).then_some(note_text);
+        let asked = state.work.as_ref().map(|work| {
+            let project = subject.project();
+            let files = (work.files.iter())
+                .map(|path| sent_file(path, project.as_deref()))
+                .collect();
+            (work.details.read(cx).value().trim().to_owned(), files)
+        });
+        if asked.is_some() && note_text.is_empty() {
+            let title = state.note.clone();
+            title.update(cx, |field, cx| field.focus(window, cx));
+            return;
+        }
+        state.sending_member = Some(target.person.member.clone());
+        state.error = None;
+        let note = (!note_text.is_empty()).then_some(note_text.clone());
         cx.notify();
 
         let rpc_target = self.target();
@@ -524,17 +668,34 @@ impl Workbench {
                         })
                         .await
                 }
+                SendSubject::WorkRequest { project, page } => {
+                    let (details, files) = asked.unwrap_or_default();
+                    rpc_target
+                        .send_work_request(SendWorkRequestParams {
+                            org,
+                            member,
+                            title: note_text,
+                            details,
+                            project,
+                            page_ids: page.into_iter().map(|(id, _)| id).collect(),
+                            files,
+                        })
+                        .await
+                }
             };
 
             let _ = bench.update(cx, |bench, cx| match sent {
                 Ok(result) => {
                     bench.overlays.sending_teammate = None;
-                    let text = if result.queued {
-                        t!("Queued for {who}, host asleep", who = short_name)
-                    } else {
-                        t!("Sent to {who}", who = short_name)
+                    let asks_work = matches!(subject, SendSubject::WorkRequest { .. });
+                    let text = match (asks_work, result.queued) {
+                        (true, true) => t!("Work request queued for {who}", who = short_name),
+                        (true, false) => t!("Work request sent to {who}", who = short_name),
+                        (false, true) => t!("Queued for {who}, host asleep", who = short_name),
+                        (false, false) => t!("Sent to {who}", who = short_name),
                     };
-                    let item_id = result.item_id.clone();
+                    // A work request already with a teammate cannot be called back.
+                    let item_id = result.item_id.clone().filter(|_| !asks_work);
                     let is_ask = matches!(subject, SendSubject::Ask { .. });
                     let undo_bench = cx.weak_entity();
                     let undo_who = short_name.clone();
@@ -770,7 +931,117 @@ fn subject_head(subject: &SendSubject, bench: &Workbench) -> (Icon, &'static str
                 .unwrap_or_else(|| agent_id.clone()),
         ),
         SendSubject::Screenshot { name, .. } => (Icon::Image, t!("Send screenshot"), name.clone()),
+        SendSubject::WorkRequest { .. } => (
+            Icon::Briefcase,
+            t!("Send work request"),
+            t!("A task for a teammate to take on").to_owned(),
+        ),
     }
+}
+
+/// One thing that goes with a work request: its mark, its name, and a way to leave it out.
+fn attached_chip(
+    id: SharedString,
+    mark: AnyElement,
+    name: String,
+    t: &Tokens,
+    on_drop: impl Fn(&mut Workbench, &mut Context<Workbench>) + 'static,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let (hover, ink) = (t.surface_hover, t.text_primary);
+    let drop = BaseButton::new(SharedString::from(format!("{id}-drop")))
+        .accessibility_label(t!("Leave out {name}", name = name))
+        .size(px(16.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .text_color(t.text_tertiary)
+        .hover(move |s| s.bg(hover).text_color(ink))
+        .on_click(cx.listener(move |bench, _, _, cx| {
+            on_drop(bench, cx);
+            cx.notify();
+        }))
+        .child(ui::icon(Icon::Close, 9.));
+    div()
+        .id(id)
+        .h(px(24.))
+        .max_w(px(220.))
+        .pl(px(7.))
+        .pr(px(4.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .rounded(radius_2())
+        .border(theme::border())
+        .border_color(t.border)
+        .text_size(ui_text(TEXT_2XS))
+        .text_color(t.text_secondary)
+        .child(mark)
+        .child(div().min_w_0().truncate().child(name))
+        .child(drop)
+        .into_any_element()
+}
+
+/// What goes with a work request: the artifact it was started from and the files added to it.
+fn work_attached(
+    state: &SendToTeammate,
+    work: &WorkDraft,
+    t: &Tokens,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
+    let SendSubject::WorkRequest { page, project } = &state.subject else {
+        return None;
+    };
+    if page.is_none() && work.files.is_empty() {
+        return None;
+    }
+    let page = page.as_ref().map(|(_, title)| {
+        attached_chip(
+            "send-tm-work-page".into(),
+            (ui::icon(Icon::Presentation, 12.).text_color(t.text_tertiary)).into_any_element(),
+            title.clone(),
+            t,
+            |bench, _| {
+                let subject = (bench.overlays.sending_teammate.as_mut()).map(|s| &mut s.subject);
+                if let Some(SendSubject::WorkRequest { page, .. }) = subject {
+                    *page = None;
+                }
+            },
+            cx,
+        )
+    });
+    let files: Vec<AnyElement> = (work.files.iter().enumerate())
+        .map(|(at, path)| {
+            let name = sent_file(path, project.as_deref());
+            let held = path.clone();
+            attached_chip(
+                SharedString::from(format!("send-tm-work-file-{at}")),
+                crate::file_icons::glyph(&name, 12., cx),
+                name,
+                t,
+                move |bench, _| {
+                    let work = (bench.overlays.sending_teammate.as_mut())
+                        .and_then(|state| state.work.as_mut());
+                    if let Some(work) = work {
+                        work.files.retain(|kept| kept != &held);
+                    }
+                },
+                cx,
+            )
+        })
+        .collect();
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(page)
+            .children(files)
+            .into_any_element(),
+    )
 }
 
 /// A quiet button on the modal's foot.
@@ -1132,37 +1403,72 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         (Some(target), false) => t!("Send to {who}", who = first_name(&target.person.name)).into(),
         (None, false) => t!("Send").into(),
     };
-    let can_send = chosen.is_some_and(|target| target.connected) && !busy;
+    let untitled = state.work.is_some() && state.note.read(cx).value().trim().is_empty();
+    let can_send = chosen.is_some_and(|target| target.connected) && !busy && !untitled;
+    let note_field = div()
+        .flex_1()
+        .min_w_0()
+        .h(px(34.))
+        .px(SPACE_2H)
+        .rounded(radius_2())
+        .bg(t.surface_sunken)
+        .border(theme::border())
+        .border_color(t.border)
+        .flex()
+        .items_center()
+        .text_size(ui_text(TEXT_XS))
+        .child(Input::new(&state.note).appearance(false));
     let note_bar = div()
         .px(SPACE_4)
         .pt(SPACE_3)
         .border_t(theme::border())
-        .border_color(t.border)
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h(px(34.))
-                .px(SPACE_2H)
-                .rounded(radius_2())
-                .bg(t.surface_sunken)
-                .border(theme::border())
-                .border_color(t.border)
-                .flex()
-                .items_center()
-                .text_size(ui_text(TEXT_XS))
-                .child(Input::new(&state.note).appearance(false)),
-        )
-        .child(
-            ui::Button::new("send-tm-send", send_label, ui::Variant::Primary)
+        .border_color(t.border);
+    let note_bar = match &state.work {
+        None => {
+            let send_button = ui::Button::new("send-tm-send", send_label, ui::Variant::Primary)
                 .icon(Icon::Send)
                 .sized(34., 14., 13.)
                 .disabled(!can_send)
-                .on_click(cx.listener(|bench, _, window, cx| bench.send_to_chosen(window, cx))),
-        );
+                .on_click(cx.listener(|bench, _, window, cx| bench.send_to_chosen(window, cx)));
+            note_bar
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(note_field)
+                .child(send_button)
+        }
+        Some(work) => {
+            let this = cx.weak_entity();
+            let on_send: Act = {
+                let this = this.clone();
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    this.update(cx, |bench, cx| bench.send_to_chosen(window, cx))
+                        .ok();
+                })
+            };
+            let on_add: Act = Rc::new(move |_: &mut Window, cx: &mut App| {
+                this.update(cx, |bench, cx| bench.add_work_files(cx)).ok();
+            });
+            let details = Composer::new(&work.details, "", "", on_send, Rc::new(|_, _| {}))
+                .attachments(
+                    work_attached(state, work, &t, cx),
+                    on_add,
+                    Rc::new(|_, _, _| false),
+                    |_, _, _| div(),
+                )
+                .send_label(send_label)
+                .can_send_empty(true)
+                .hold_send(!can_send)
+                .text_scale(TEXT_XS / 14.5);
+            note_bar
+                .flex()
+                .flex_col()
+                .gap(SPACE_2)
+                .child(div().flex().child(note_field.px(SPACE_2)))
+                // The composer brings its own room at the sides and under it.
+                .child(div().mx(-SPACE_4).mb(-SPACE_2).child(details))
+        }
+    };
 
     let sealed = div()
         .px(SPACE_4)
@@ -1197,8 +1503,30 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     };
 
     let secondary_actions: Vec<AnyElement> = match &state.subject {
-        SendSubject::Ask { .. } => Vec::new(),
-        SendSubject::Artifact { page_id, .. } => artifact_link(bench, page_id, state.link, &t, cx),
+        SendSubject::Ask { .. } | SendSubject::WorkRequest { .. } => Vec::new(),
+        SendSubject::Artifact {
+            page_id,
+            title,
+            project,
+        } => {
+            let mut actions = artifact_link(bench, page_id, state.link, &t, cx);
+            let asked = SendSubject::WorkRequest {
+                project: project.clone(),
+                page: Some((page_id.clone(), title.clone())),
+            };
+            let as_work = secondary_action(
+                "send-tm-as-work",
+                Icon::Briefcase,
+                t!("Send as work request"),
+            )
+            .on_click(cx.listener(move |bench, _, window, cx| {
+                let only =
+                    (bench.overlays.sending_teammate.as_ref()).and_then(|state| state.only.clone());
+                bench.open_send_to(asked.clone(), only, window, cx);
+            }));
+            actions.push(as_work.into_any_element());
+            actions
+        }
         SendSubject::Chat { agent_id, .. } => {
             let agent = agent_id.clone();
             let existing_url = bench.share_of(agent_id).map(|s| s.url.clone());
@@ -1269,20 +1597,17 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         .flex()
         .flex_col()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_action(cx.listener(|bench, _: &list_picker::Next, _, cx| {
-            if let Some(state) = bench.overlays.sending_teammate.as_mut() {
-                state.step(1, cx);
-                cx.notify();
-            }
+        .on_action(cx.listener(|bench, _: &list_picker::Next, window, cx| {
+            bench.step_send_target(1, window, cx)
         }))
-        .on_action(cx.listener(|bench, _: &list_picker::Previous, _, cx| {
-            if let Some(state) = bench.overlays.sending_teammate.as_mut() {
-                state.step(-1, cx);
-                cx.notify();
-            }
+        .on_action(cx.listener(|bench, _: &list_picker::Previous, window, cx| {
+            bench.step_send_target(-1, window, cx)
         }))
         .on_action(cx.listener(|bench, _: &list_picker::Choose, window, cx| {
-            bench.send_to_chosen(window, cx)
+            match bench.writing_work_details(window, cx) {
+                true => cx.propagate(),
+                false => bench.send_to_chosen(window, cx),
+            }
         }))
         .on_action(
             cx.listener(|bench, _: &list_picker::Close, _, cx| bench.close_send_to_teammate(cx)),

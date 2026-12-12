@@ -697,6 +697,7 @@ pub(super) fn folded(
                 .truncate()
                 .child(prose::plain_headline(call)),
         )
+        .children(page::work_tag(call, false, t))
         .children(elsewhere.map(|named| named.tag(11.5, cx).flex_none().max_w(px(140.))))
         .child(
             div()

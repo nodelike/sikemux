@@ -163,6 +163,8 @@ pub struct Composer {
     send_label: Option<SharedString>,
     /// Allows sending even while the draft text and attachments are empty (e.g. a bound pick chip).
     can_send_empty: bool,
+    /// Send waits on something outside the draft, such as a title its owner asks for.
+    send_held: bool,
     /// The chat's text size, as a share of its designed size.
     text_scale: f32,
     /// What the agent predicts the person sends next, which the empty draft says with Tab
@@ -212,6 +214,7 @@ impl Composer {
             header: None,
             send_label: None,
             can_send_empty: false,
+            send_held: false,
             text_scale: 1.,
             suggestion: None,
             slim: false,
@@ -248,6 +251,11 @@ impl Composer {
 
     pub fn can_send_empty(mut self, allow: bool) -> Self {
         self.can_send_empty = allow;
+        self
+    }
+
+    pub fn hold_send(mut self, held: bool) -> Self {
+        self.send_held = held;
         self
     }
 
@@ -393,9 +401,10 @@ impl RenderOnce for Composer {
             }
             None => (None, None, None, None),
         };
-        let drafted = self.can_send_empty
-            || tiles.is_some()
-            || !self.draft.read(cx).value().trim().is_empty();
+        let drafted = !self.send_held
+            && (self.can_send_empty
+                || tiles.is_some()
+                || !self.draft.read(cx).value().trim().is_empty());
         let text_size = px(14.5 * self.text_scale);
         let suggestion = (self.suggestion)
             .filter(|_| self.draft.read(cx).value().is_empty())

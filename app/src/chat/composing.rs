@@ -974,11 +974,15 @@ pub(super) fn strip(
         host,
         host_kind: bench.host_kind_at(&place),
         hosts,
-        project: folder
-            .file_name()
-            .map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy())
-            .into_owned()
-            .into(),
+        project: match project.filter(|project| project.space_home) {
+            // A space's own folder is one Sikemux made, so it goes by the space's name.
+            Some(home) => home.name.clone().into(),
+            None => folder
+                .file_name()
+                .map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy())
+                .into_owned()
+                .into(),
+        },
         path: crate::ui::path::tilde(&folder.to_string_lossy(), home.as_deref()).into(),
         branch: project
             .filter(|_| !elsewhere)

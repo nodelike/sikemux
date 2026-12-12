@@ -419,6 +419,11 @@ fn strip_heading_prefix(line: &str) -> &str {
 
 /// The headline that says what `call` asks, and the markdown body under it.
 pub(super) fn question_parts(call: &PersonCall) -> (String, Option<String>) {
+    // A work request is headed by what is asked for; who asks is drawn beside it.
+    let title = (call.title.as_deref().map(str::trim)).filter(|title| !title.is_empty());
+    if let (Some(_), Some(title)) = (&call.work, title) {
+        return (title.to_owned(), None);
+    }
     let mut offset = 0;
     while let Some(rest) = call.question.get(offset..) {
         let (line, next) = match rest.find('\n') {
