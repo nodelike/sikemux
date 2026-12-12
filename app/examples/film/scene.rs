@@ -32,7 +32,10 @@ pub(super) fn read_scene(text: &str) -> anyhow::Result<Vec<Step>> {
                 while let Some(c) = chars.next() {
                     match c {
                         '"' => break,
-                        '\\' => text.extend(chars.next()),
+                        '\\' => match chars.next() {
+                            Some('n') => text.push('\n'),
+                            other => text.extend(other),
+                        },
                         _ => text.push(c),
                     }
                 }

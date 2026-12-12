@@ -824,6 +824,45 @@ impl World {
                     step.text(0)?
                 );
             }
+            "work-request" => {
+                let name = step.text(0)?;
+                let page = match (step.text(5), step.text(6)) {
+                    (Ok(file), Ok(title)) => vec![sikemux_accounts::peer::ForwardedPageBlob {
+                        id: teammates::request_id(file, title),
+                        title: title.to_owned(),
+                        html: std::fs::read_to_string(self.scene_path(file))?,
+                    }],
+                    _ => Vec::new(),
+                };
+                let listed = |words: &str| -> Vec<String> {
+                    (words.split(',').map(str::trim))
+                        .filter(|word| !word.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                };
+                let asked = teammates::WorkAsked {
+                    title: step.text(2)?.to_owned(),
+                    details: step.text(3)?.to_owned(),
+                    agent: Some(step.text(1)?.to_owned()).filter(|agent| agent != "-"),
+                    files: listed(step.text(4).unwrap_or_default()),
+                    pages: page,
+                };
+                self.teammate_sends(name, |teammates, core| {
+                    self.runtime
+                        .block_on(teammates.request_work(core, name, &asked))
+                })?;
+            }
+            "work-status" => {
+                let name = step.text(0)?;
+                let status = teammates::work_status(step.text(1)?, step.text(2)?.parse().ok())?;
+                let title = step.text(3)?;
+                let note = step.text(4).ok().map(str::to_owned);
+                self.teammate_sends(name, |teammates, core| {
+                    let said =
+                        teammates.report_work(core, name, title, status.clone(), note.clone());
+                    self.runtime.block_on(said)
+                })?;
+            }
             "core" => {
                 let (_, path) = self.project()?.clone();
                 let path = sikemux_process::files::real_path(&path).unwrap_or(path);
@@ -866,6 +905,31 @@ pub(super) fn session_id(seed: usize) -> String {
 }
 
 /// Claude's usage answer, with each window's `resetsInMinutes` turned into when it resets.
+impl World {
+    /// Has the teammate `name` send the core something over the peer link. The core holds a
+    /// teammate's first send until the person lets them in, so the film lets them in and they
+    /// send again.
+    fn teammate_sends(
+        &self,
+        name: &str,
+        send: impl Fn(&Teammates, &CoreClient) -> anyhow::Result<Result<(), String>>,
+    ) -> anyhow::Result<()> {
+        let teammates = (self.teammates.as_ref())
+            .context("only a scene on a recorded team has teammates to send work")?;
+        let Err(held) = send(teammates, &self.client)? else {
+            return Ok(());
+        };
+        if !held.starts_with("Waiting for") {
+            bail!("the core refused what {name} sent: {held}");
+        }
+        let (org, member) = teammates.member(name)?;
+        let let_in = json!({ "org": org, "member": member, "allow": true, "name": name });
+        self.call("setTeammateAskTrust", let_in)?;
+        send(teammates, &self.client)?
+            .map_err(|held| anyhow!("the core refused what {name} sent: {held}"))
+    }
+}
+
 /// Copies a recorded team account into the world before its core starts, with its teammates'
 /// boards heard just now. A dev core keeps its host key in a file named for its socket's path,
 /// and trusts the recorded account only beside that key.

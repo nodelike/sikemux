@@ -1,0 +1,18 @@
+[
+  {
+    "when": "for the first time",
+    "steps": [
+      { "say": "I'm @Chief for Acme. No chats are open here yet, so nothing waits on you. Hand me work, or take a teammate's request from Asks and I'll run it." }
+    ]
+  },
+  {
+    "when": "accepted teammate work request",
+    "steps": [
+      { "say": "On it. I'll go through both checkout directions against the brief, check them on a narrow phone, and come back with one to build and why." }
+    ]
+  },
+  {
+    "when": "",
+    "steps": [{ "say": "Looking into it." }]
+  }
+]

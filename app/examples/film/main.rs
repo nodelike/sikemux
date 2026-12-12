@@ -12,7 +12,7 @@
 //!
 //! A scene is a step a line, `#` starting a comment; a step ending in `&` plays on while the
 //! next ones start. A place is in window points: `x,y`, a box `x,y,w,h`, or the quoted label of
-//! a control the window reports. Times are in seconds.
+//! a control the window reports. Times are in seconds. In quoted text `\n` breaks the line.
 //!   stage W H / window W H      the frame and the window in its middle, in points
 //!   replies FILE                the stand-in agents' scripted replies (see sikemux-fake-claude)
 //!   team FOLDER ORIGIN          wakes the core on the account FOLDER, beside the scene, recorded:
@@ -73,6 +73,13 @@
 //!   settings PAGE [SECTION]     opens settings at the page of that name, at its SECTION
 //!   ask NAME AGENT TASK "TEXT"  the teammate NAME's agent AGENT asks the core about task TASK
 //!                               of the shared project over the peer link, on a recorded team
+//!   work-request NAME AGENT "TITLE" "DETAILS" ["FILES" [PAGE "PAGE TITLE"]]
+//!                               the teammate NAME sends a work request over the peer link, from
+//!                               their agent AGENT or `-` for none, naming the comma-separated
+//!                               FILES and carrying the page PAGE, beside the scene
+//!   work-status NAME STAGE TASK "TITLE" ["NOTE"]
+//!                               NAME reports the request TITLE the person sent them as research,
+//!                               build, declined or done, as their task TASK or `-` for none
 //!   wait S / mark KIND / still NAME / end [HOLD]
 //!   snap NAME                   saves the window alone as drawn, without the stage or cursor
 //!   opens NAME KEY S            presses KEY to open a chat and watches its composer for S real
@@ -228,7 +235,8 @@ fn main() -> anyhow::Result<()> {
     }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;
-    let asks = steps.iter().any(|step| step.verb == "ask");
+    let asks = (steps.iter())
+        .any(|step| matches!(step.verb.as_str(), "ask" | "work-request" | "work-status"));
     let account = (steps.iter())
         .any(|step| matches!(step.verb.as_str(), "signed-in" | "host"))
         .then(|| {

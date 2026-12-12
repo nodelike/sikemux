@@ -1,0 +1,95 @@
+# Work between two people on Acme with no repository shared: in Acme's own space, a teammate's
+# work request waits in Asks to be taken as research or a build or discarded, taking it files a
+# task and wakes the chief, what teammates did with the person's own requests comes back as
+# quiet notices, and the team's list sends a new request in one click.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies teammate-work-request.json
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+project notes line-shop https://github.com/ines/notes.git
+core openSpaceChief {"space":"space-org-org_acme"}
+settle 6
+work-status Maya research 14 "Compare rate limiters for the public API" "Starting with the token bucket write-up, back by Friday."
+work-status Theo declined - "Move the image pipeline to the new CDN" "Swamped until the launch. Priya knows that pipeline best."
+work-status Maya done 9 "Trim the onboarding email sequence"
+work-request Arjun Juno "Pick a direction for the checkout redesign" "We have two directions for the new checkout and need one by Thursday.\n\n- **A** keeps the order summary beside the form.\n- **B** folds it into a drawer on phones.\n\nCan you check both against the brief and say which one we should build?" "src/checkout/summary.tsx,src/checkout/drawer.tsx,docs/checkout-brief.md" pages/mockups.html "Checkout directions"
+settle 4
+key ctrl-4
+settle 3
+snap teammate-work-space
+click 1249,22
+settle 2
+snap teammate-work-bell
+key escape
+settle 1
+click "4 asks"
+settle 2
+snap teammate-work-strip
+click "Pick a direction for the checkout redesign"
+settle 3
+snap teammate-work-request
+key cmd-k
+settle 2
+snap teammate-work-request-wide
+click 714,625
+key 2
+settle 1
+click "Add a note for Arjun (optional)…"
+type "Both, with a narrow phone in hand. Back by Wednesday."
+settle 1
+snap teammate-work-build
+key enter
+settle 4
+snap teammate-work-taken
+key right
+settle 1
+snap teammate-work-declined
+key right
+settle 1
+snap teammate-work-accepted
+key escape
+settle 1
+snap teammate-work-asks
+key cmd-alt-7
+settle 3
+snap teammate-work-task
+key cmd-k
+settle 3
+snap teammate-work-chief
+click 1205,22
+settle 2
+snap teammate-work-team
+key escape
+settle 1
+settings team
+settle 3
+snap teammate-work-settings
+click "Send Arjun a work request"
+settle 2
+type "Draft the launch email for the checkout change"
+click 720,315
+type "Two short paragraphs for existing customers. Plain words, no discount."
+settle 1
+snap teammate-work-send
+click 877,396
+settle 3
+snap teammate-work-sent
+key escape
+settle 1
+click 1310,872
+settle 2
+click 1223,188
+settle 4
+click 1006,98
+settle 2
+snap teammate-work-artifact
+click 693,531
+settle 2
+click 720,450
+type "Check both directions on a narrow phone"
+settle 1
+snap teammate-work-send-artifact
