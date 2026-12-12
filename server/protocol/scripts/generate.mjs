@@ -9,7 +9,6 @@ import {
   client,
   collect,
   HEADER,
-  openapi,
   reachable,
   rust,
   SchemaError,
@@ -140,9 +139,6 @@ try {
   outputs = {
     [join(protocol, "generated/types.ts")]: typescript(definitions),
     [join(protocol, "generated/schema.ts")]: schemaModule,
-    [join(protocol, "generated/openapi.json")]: JSON.stringify(
-      openapi(definitions, routes),
-    ),
     [join(protocol, "generated/client.ts")]: client(routes),
     [join(repo, "mobile/ios/Sikemux/Account/Protocol.generated.swift")]: swift(
       definitions,
