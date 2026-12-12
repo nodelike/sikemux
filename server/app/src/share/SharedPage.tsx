@@ -1,33 +1,34 @@
 import { useAuth } from "@clerk/react";
 import { fromBase64Url, webCipher } from "@shared/share/cipher";
 import { parsePageLink, type ShareLink } from "@shared/share/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { config } from "../config.ts";
 import { DEFAULT_PALETTE, wearPicked } from "../chat/themes/bus.ts";
 import {
-  ASSET_MSG,
-  assetBridgeScript,
   ChunkedAssetLoader,
   parseSealedPage,
-  rewriteAssetAttributes,
   type SealedPage,
 } from "./chunkedAssets.ts";
 import { ReaderBar } from "./ReaderBar.tsx";
+import { framedHtml, SandboxFrame, type ScrollPos } from "./SandboxFrame.tsx";
 import { homeAction, ShareGate } from "./ShareGate.tsx";
 import "../chat/styles.css";
 import "../chat/styles/share.css";
 
-const SCROLL_MESSAGE = "sikemux-page-scroll";
+const UniversalReader = lazy(() => import("./reader/UniversalReader.tsx"));
 
-interface ScrollPos {
-  x: number;
-  y: number;
-}
+type Shown = {
+  scroll: ScrollPos;
+  page: SealedPage;
+  proof: string;
+  srcDoc: string;
+  generation: number;
+};
 
 type Loaded =
   | { kind: "loading" }
-  | { kind: "page"; page: SealedPage; proof: string; srcDoc: string }
+  | ({ kind: "page" } & Shown)
   | { kind: "gone" }
   | { kind: "failed" };
 
@@ -37,41 +38,17 @@ type FetchResult =
   | { kind: "gone" }
   | { kind: "failed" };
 
-/**
- * The page's scripts run, but may fetch nothing: with no allow-same-origin the frame has an origin
- * of its own, and local assets are already inlined as data:/blob: so remote tracking is blocked.
- */
-const FRAME_POLICY = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'">`;
-const FALLBACK_VIEWPORT = `<meta name="viewport" content="width=device-width, initial-scale=1">`;
-
-function hasViewportMeta(html: string): boolean {
-  return /<meta\b[^>]*\bname\s*=\s*(?:"viewport"|'viewport'|viewport(?=[\s/>]))/i.test(
-    html.slice(0, 8192),
-  );
-}
-
-function scrollBridge(scroll: ScrollPos): string {
-  const x = Math.max(0, Math.round(scroll.x));
-  const y = Math.max(0, Math.round(scroll.y));
-  return `<script>(function(){var sx=${x},sy=${y},moved=false,raf=0;function send(){raf=0;try{parent.postMessage({type:"${SCROLL_MESSAGE}",x:Math.round(scrollX),y:Math.round(scrollY)},"*")}catch(e){}}addEventListener("scroll",function(){moved=true;if(!raf)raf=requestAnimationFrame(send)},{passive:true});if(sx||sy){function restore(){if(!moved)scrollTo(sx,sy)}addEventListener("DOMContentLoaded",restore,{once:true});addEventListener("load",restore,{once:true})}})();</script>`;
-}
-
-function framed(page: SealedPage, scroll: ScrollPos): string {
-  const hasAssets = page.version === 2 && Object.keys(page.assets).length > 0;
-  const html = hasAssets
-    ? rewriteAssetAttributes(page.html, page.assets)
-    : page.html;
-  const bridge = hasAssets ? assetBridgeScript(page.assets) : "";
-  const doctype = /^\s*<!doctype[^>]*>/i.exec(html)?.[0] ?? "";
-  const viewport = hasViewportMeta(html) ? "" : FALLBACK_VIEWPORT;
-  return (
-    doctype +
-    FRAME_POLICY +
-    viewport +
-    scrollBridge(scroll) +
-    bridge +
-    html.slice(doctype.length)
-  );
+function shown(
+  page: SealedPage,
+  proof: string,
+  scroll: ScrollPos,
+  generation: number,
+): Shown {
+  const srcDoc =
+    page.version === 3
+      ? ""
+      : framedHtml(page.html, page.version === 2 ? page.assets : {}, scroll);
+  return { page, proof, srcDoc, generation, scroll };
 }
 
 function hex(bytes: Uint8Array): string {
@@ -126,7 +103,8 @@ async function fetchPage(
 }
 
 /**
- * A page someone shared, at `/p/<id>#<key>`: their HTML in a sandboxed frame under one thin bar.
+ * A page someone shared, at `/p/<id>#<key>`: their HTML in a sandboxed frame under one thin bar,
+ * or, for a v3 share, its files in the universal reader.
  * Anyone with the link can view it without signing in. The key after `#` never leaves the browser.
  * Returning to the tab checks for a newer version with ETag.
  */
@@ -134,141 +112,14 @@ export default function SharedPage() {
   const { isSignedIn } = useAuth();
   const link = useMemo(() => parsePageLink(location.href), []);
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const etagRef = useRef<string | null>(null);
   const scrollRef = useRef<ScrollPos>({ x: 0, y: 0 });
   const checkingRef = useRef(false);
+  const generationRef = useRef(0);
 
   useEffect(() => {
     wearPicked(DEFAULT_PALETTE);
   }, []);
-
-  useEffect(() => {
-    function onMessage(event: MessageEvent) {
-      if (event.source !== iframeRef.current?.contentWindow) return;
-      const data = event.data as {
-        type?: unknown;
-        x?: unknown;
-        y?: unknown;
-      } | null;
-      if (
-        data?.type !== SCROLL_MESSAGE ||
-        typeof data.x !== "number" ||
-        typeof data.y !== "number" ||
-        !Number.isFinite(data.x) ||
-        !Number.isFinite(data.y)
-      )
-        return;
-      scrollRef.current = {
-        x: Math.max(0, Math.round(data.x)),
-        y: Math.max(0, Math.round(data.y)),
-      };
-    }
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, []);
-
-  useEffect(() => {
-    if (!link || loaded.kind !== "page" || loaded.page.version !== 2) return;
-    if (Object.keys(loaded.page.assets).length === 0) return;
-    const loader = new ChunkedAssetLoader(link, loaded.proof, loaded.page);
-    const abort = new AbortController();
-
-    function onAssetMessage(event: MessageEvent) {
-      const target = iframeRef.current?.contentWindow;
-      if (!target || event.source !== target) return;
-      const data = event.data as {
-        type?: unknown;
-        reqId?: unknown;
-        ref?: unknown;
-        start?: unknown;
-        end?: unknown;
-      } | null;
-      if (
-        !data ||
-        typeof data.reqId !== "number" ||
-        typeof data.ref !== "string"
-      )
-        return;
-
-      if (data.type === ASSET_MSG.stream) {
-        const reqId = data.reqId;
-        const ref = data.ref;
-        void loader
-          .streamAsset(
-            ref,
-            (chunkIndex, totalChunks, bytes) => {
-              if (abort.signal.aborted) return;
-              target.postMessage(
-                {
-                  type: ASSET_MSG.chunk,
-                  reqId,
-                  chunkIndex,
-                  totalChunks,
-                  bytes: bytes.buffer,
-                },
-                "*",
-                [bytes.buffer],
-              );
-            },
-            abort.signal,
-          )
-          .then(() => {
-            if (!abort.signal.aborted)
-              target.postMessage({ type: ASSET_MSG.done, reqId }, "*");
-          })
-          .catch((error: unknown) => {
-            if (!abort.signal.aborted)
-              target.postMessage(
-                {
-                  type: ASSET_MSG.error,
-                  reqId,
-                  message:
-                    error instanceof Error ? error.message : "asset failed",
-                },
-                "*",
-              );
-          });
-      } else if (
-        data.type === ASSET_MSG.range &&
-        typeof data.start === "number" &&
-        typeof data.end === "number"
-      ) {
-        const reqId = data.reqId;
-        const ref = data.ref;
-        const start = data.start;
-        const end = data.end;
-        void loader
-          .readRange(ref, start, end, abort.signal)
-          .then((bytes) => {
-            if (abort.signal.aborted) return;
-            target.postMessage(
-              { type: ASSET_MSG.rangeOk, reqId, bytes: bytes.buffer },
-              "*",
-              [bytes.buffer],
-            );
-          })
-          .catch((error: unknown) => {
-            if (!abort.signal.aborted)
-              target.postMessage(
-                {
-                  type: ASSET_MSG.error,
-                  reqId,
-                  message:
-                    error instanceof Error ? error.message : "range failed",
-                },
-                "*",
-              );
-          });
-      }
-    }
-
-    window.addEventListener("message", onAssetMessage);
-    return () => {
-      abort.abort();
-      window.removeEventListener("message", onAssetMessage);
-    };
-  }, [link, loaded]);
 
   useEffect(() => {
     if (!link) return;
@@ -283,9 +134,12 @@ export default function SharedPage() {
           etagRef.current = result.etag;
           setLoaded({
             kind: "page",
-            page: result.page,
-            proof: result.proof,
-            srcDoc: framed(result.page, { x: 0, y: 0 }),
+            ...shown(
+              result.page,
+              result.proof,
+              { x: 0, y: 0 },
+              ++generationRef.current,
+            ),
           });
         } else if (result.kind !== "unchanged") {
           setLoaded(result);
@@ -316,9 +170,12 @@ export default function SharedPage() {
             etagRef.current = result.etag;
             setLoaded({
               kind: "page",
-              page: result.page,
-              proof: result.proof,
-              srcDoc: framed(result.page, scrollRef.current),
+              ...shown(
+                result.page,
+                result.proof,
+                scrollRef.current,
+                ++generationRef.current,
+              ),
             });
           } else if (result.kind === "gone") {
             etagRef.current = null;
@@ -341,11 +198,21 @@ export default function SharedPage() {
     };
   }, [link]);
 
+  const loader = useMemo(
+    () =>
+      link &&
+      loaded.kind === "page" &&
+      loaded.page.version === 2 &&
+      Object.keys(loaded.page.assets).length > 0
+        ? new ChunkedAssetLoader(link, loaded.proof, loaded.page)
+        : null,
+    [link, loaded],
+  );
+
   const title = loaded.kind === "page" ? loaded.page.title.trim() : "";
   useEffect(() => {
     document.title = title ? `${title} · Sikemux` : "Shared artifact · Sikemux";
   }, [title]);
-
   if (!link)
     return (
       <ShareGate
@@ -389,15 +256,34 @@ export default function SharedPage() {
       />
     );
 
+  if (loaded.page.version === 3)
+    return (
+      <Suspense
+        fallback={
+          <div className="shared-page">
+            <ReaderBar title={title} />
+          </div>
+        }
+      >
+        <UniversalReader
+          key={loaded.generation}
+          link={link}
+          proof={loaded.proof}
+          page={loaded.page}
+          scrollRef={scrollRef}
+          scroll={loaded.scroll}
+        />
+      </Suspense>
+    );
+
   return (
     <div className="shared-page">
       <ReaderBar title={title} />
-      <iframe
-        ref={iframeRef}
-        className="shared-page-frame"
-        title={title || "Shared artifact"}
-        sandbox="allow-scripts"
+      <SandboxFrame
         srcDoc={loaded.srcDoc}
+        title={title || "Shared artifact"}
+        loader={loader}
+        scrollRef={scrollRef}
       />
     </div>
   );
