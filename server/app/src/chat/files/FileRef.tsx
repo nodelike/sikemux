@@ -6,7 +6,7 @@ import {
   parsePathRef,
   type PathRef,
   type PathRoots,
-} from "@shared/chat/filePath";
+} from "../../shared/chat/filePath";
 
 type PathKind = "file" | "dir";
 

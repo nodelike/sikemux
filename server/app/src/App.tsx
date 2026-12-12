@@ -5,7 +5,7 @@ import {
   useSignIn,
   useSignUp,
 } from "@clerk/react";
-import { explain, ssoNext } from "@shared/account/account";
+import { explain, ssoNext } from "./shared/account/account";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Account } from "./Account.tsx";

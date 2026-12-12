@@ -12,7 +12,7 @@ import type {
   MdNode,
 } from "@shared/markdown/types";
 import { useMarkdownBlocks } from "./useMarkdownBlocks";
-import { visibleText } from "@shared/markdown/visible";
+import { visibleText } from "../../shared/markdown/visible";
 
 /** Where a surface draws something its own way. Anything left out is drawn as plain HTML. */
 export interface MarkdownComponents {

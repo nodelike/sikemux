@@ -1,5 +1,5 @@
 import { useContext, useEffect, useState } from "react";
-import { isImagePath } from "@shared/lib/imagePaths";
+import { isImagePath } from "../../shared/lib/imagePaths";
 import { RemoteOriginContext, type RemoteOrigin } from "../transcript/origin";
 
 /* Pictures from another computer, by where they came from, so two shared chats never mix theirs. */

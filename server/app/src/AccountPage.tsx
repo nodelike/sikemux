@@ -1,6 +1,6 @@
 import type { TeamAccess } from "@sikemux/protocol";
 import { useClerk, useSession, useUser } from "@clerk/react";
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import { IconMail } from "@shared/ui/Icons";
 import { useState, type MouseEvent } from "react";
 

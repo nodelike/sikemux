@@ -1,6 +1,6 @@
 import { AgentMark } from "../agents/AgentMark";
 import { IconChevron } from "@shared/ui/Icons";
-import { teamCount, teamTook, teamWords } from "@shared/chat/team";
+import { teamCount, teamTook, teamWords } from "../../shared/chat/team";
 import type { TeamLine } from "@shared/wire.generated";
 
 /** The one line a run of messages between agents folds to, which opens where it is. */

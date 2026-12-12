@@ -1,5 +1,5 @@
 import type { Org, OrgAuditEntry, OrgRole } from "@sikemux/protocol";
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import {
   IconActivity,
   IconGit,

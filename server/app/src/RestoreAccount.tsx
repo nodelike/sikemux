@@ -2,7 +2,7 @@ import { useAuth, useClerk } from "@clerk/react";
 import { useCallback, useEffect, useState } from "react";
 
 import type { TeamAccess } from "@sikemux/protocol";
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import "./account.css";
 import { api, problemText, signedInToken } from "./api.ts";
 import { Foot } from "./Frame.tsx";

@@ -4,7 +4,7 @@ import type {
   OrgDomainJoining,
   TeamAccess,
 } from "@sikemux/protocol";
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import {
   IconCheck,
   IconCopy,

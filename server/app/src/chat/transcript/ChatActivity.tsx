@@ -2,7 +2,7 @@ import { useContext, useState } from "react";
 import { useNow } from "../ui/useNow";
 import { AgentMark } from "../agents/AgentMark";
 import { ChatAgentContext } from "./chatAgent";
-import { elapsedLabel } from "@shared/chat/durationLabel";
+import { elapsedLabel } from "../../shared/chat/durationLabel";
 import { Shimmer } from "../ui/Shimmer";
 
 /* Keeps its own clock so a ticking second redraws this row alone, not the

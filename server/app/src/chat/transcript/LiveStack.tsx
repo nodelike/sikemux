@@ -19,7 +19,7 @@ import {
   workflowAgentCost,
   workflowAgentCount,
   workflowAgentDetail,
-} from "@shared/chat/transcript";
+} from "../../shared/chat/transcript";
 import type {
   AsyncTask,
   GuestMessage,

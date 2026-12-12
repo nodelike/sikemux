@@ -5,7 +5,7 @@ import type {
   WorkAddress,
   WorkAddressProven,
 } from "@sikemux/protocol";
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import { IconShieldCheck } from "@shared/ui/Icons";
 import { useEffect, useRef, useState } from "react";
 

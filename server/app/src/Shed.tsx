@@ -5,7 +5,7 @@ import type {
   BillingProduct,
   Subscription,
 } from "@sikemux/protocol";
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import { IconCube, IconLock } from "@shared/ui/Icons";
 import { useEffect, useState, type MouseEvent } from "react";
 

@@ -5,7 +5,7 @@ import {
   IconMerge,
   IconMessage,
 } from "@shared/ui/Icons";
-import { whyWords, type WhyIcon } from "@shared/chat/why";
+import { whyWords, type WhyIcon } from "../../shared/chat/why";
 import type { WhyChip } from "@shared/wire.generated";
 
 const ICONS: Record<WhyIcon, typeof IconMessage> = {

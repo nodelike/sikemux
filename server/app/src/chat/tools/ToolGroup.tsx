@@ -10,8 +10,12 @@ import { IconChevron } from "@shared/ui/Icons";
 import { LiveSeconds } from "../transcript/LiveSeconds";
 import { Shimmer } from "../ui/Shimmer";
 import { ToolRow } from "./ToolRow";
-import { durationLabel } from "@shared/chat/durationLabel";
-import { callCount, callsLabel, toolGroupSummary } from "@shared/chat/toolView";
+import { durationLabel } from "../../shared/chat/durationLabel";
+import {
+  callCount,
+  callsLabel,
+  toolGroupSummary,
+} from "../../shared/chat/toolView";
 import type { ChatPart } from "@shared/wire.generated";
 
 /* A run of tool calls is worth watching while the agent is still adding to it

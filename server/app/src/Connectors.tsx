@@ -1,4 +1,4 @@
-import { formatAgo } from "@shared/lib/format";
+import { formatAgo } from "./shared/lib/format";
 import {
   IconChevron,
   IconExternal,

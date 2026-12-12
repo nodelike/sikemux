@@ -1,6 +1,6 @@
 import { useAuth, useClerk, useUser } from "@clerk/react";
 import type { Org } from "@sikemux/protocol";
-import { ApiProblem, connectApi } from "@shared/account/api";
+import { ApiProblem, connectApi } from "./shared/account/api";
 import { IconArrowLeft } from "@shared/ui/Icons";
 import { type MouseEvent, useEffect, useEffectEvent, useState } from "react";
 

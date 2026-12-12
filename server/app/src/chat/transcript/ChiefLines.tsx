@@ -7,7 +7,7 @@ import {
   STANDS_AGAIN,
   weekCame,
   weekCount,
-} from "@shared/calls/words";
+} from "../../shared/calls/words";
 import type { ChiefWeek, OverruledDecision } from "@shared/wire.generated";
 
 /** The quiet line an Overrule leaves in the chief's chat, as the Mac words it, without Undo: a viewer acts on nothing. */

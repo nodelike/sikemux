@@ -1,6 +1,6 @@
 import { useAuth } from "@clerk/react";
-import { formatDay } from "@shared/lib/format";
-import { platformName } from "@shared/remote/access";
+import { formatDay } from "./shared/lib/format";
+import { platformName } from "./shared/remote/access";
 import {
   IconDownload,
   IconKey,

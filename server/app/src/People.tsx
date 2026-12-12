@@ -7,7 +7,7 @@ import type {
   OrgTeam,
   TeamAccess,
 } from "@sikemux/protocol";
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import {
   IconCheck,
   IconChevron,

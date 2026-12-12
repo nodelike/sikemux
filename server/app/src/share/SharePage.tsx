@@ -1,5 +1,5 @@
 import { useAuth } from "@clerk/react";
-import { shareUrl } from "@shared/account/live";
+import { shareUrl } from "../shared/account/live";
 import {
   lazy,
   Suspense,
@@ -9,7 +9,7 @@ import {
 } from "react";
 import { webCipher } from "@shared/share/cipher";
 import { parseShareLink, type ShareLink } from "@shared/share/link";
-import { ShareSession } from "@shared/share/session";
+import { ShareSession } from "../shared/share/session";
 import { SharedChat } from "./SharedChat.tsx";
 import { homeAction, ShareGate } from "./ShareGate.tsx";
 import { DEFAULT_PALETTE, wearPicked } from "../chat/themes/bus.ts";

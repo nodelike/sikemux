@@ -5,8 +5,8 @@ import {
   confirmsDeletion,
   errorCode,
   orReverify,
-} from "@shared/account/account";
-import { formatDay } from "@shared/lib/format";
+} from "./shared/account/account";
+import { formatDay } from "./shared/lib/format";
 import {
   IconArrowLeft,
   IconClock,

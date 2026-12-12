@@ -2,7 +2,7 @@ import { useContext } from "react";
 import { AgentMark } from "../agents/AgentMark";
 import { IconChevron } from "@shared/ui/Icons";
 import { ChatAgentContext } from "./chatAgent";
-import { callsLabel, workedLabel } from "@shared/chat/toolView";
+import { callsLabel, workedLabel } from "../../shared/chat/toolView";
 
 export function WorkSummary({
   took,

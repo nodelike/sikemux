@@ -8,14 +8,14 @@ import {
 } from "react";
 import { ChatActivity } from "./ChatActivity";
 import { ChatMessageRow } from "./ChatMessageRow";
-import { FoldMemoryContext, type FoldMemory } from "@shared/chat/longText";
-import { copyText, EARLIER_LOST, rowTime } from "@shared/chat/messageMeta";
+import { FoldMemoryContext, type FoldMemory } from "../../shared/chat/longText";
+import { copyText, EARLIER_LOST, rowTime } from "../../shared/chat/messageMeta";
 import { PermissionRequest } from "./PermissionRequest";
 import type { ChatMessage } from "@shared/wire.generated";
-import type { ChatRows } from "@shared/chat/rows";
+import type { ChatRows } from "../../shared/chat/rows";
 import { WorkSummary } from "./WorkSummary";
 import { TeamFold } from "./TeamFold";
-import { teamRows, type RunOpen } from "@shared/chat/team";
+import { teamRows, type RunOpen } from "../../shared/chat/team";
 
 /* A long transcript mounts its newest rows first and the older ones above
    them a slice at a time. Laid out from the bottom, rows added above the view

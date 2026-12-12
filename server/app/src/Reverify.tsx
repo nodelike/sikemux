@@ -1,5 +1,5 @@
 import { useClerk, useReverification, useSession } from "@clerk/react";
-import { chooseFactor } from "@shared/account/account";
+import { chooseFactor } from "./shared/account/account";
 import { useEffect, useRef, useState } from "react";
 
 import "./account.css";

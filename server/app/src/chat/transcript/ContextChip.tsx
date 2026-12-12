@@ -4,7 +4,7 @@ import {
   IconPresentation,
   IconPullRequest,
 } from "@shared/ui/Icons";
-import { contextChip, type ContextChip } from "@shared/chat/promptContext";
+import { contextChip, type ContextChip } from "../../shared/chat/promptContext";
 import type { SentContext } from "@shared/wire.generated";
 
 function ContextMark({

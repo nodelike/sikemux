@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { FileIcon } from "../files/FileIcon";
 import { basename } from "@shared/lib/paths";
-import { collapseDiff } from "@shared/chat/diff";
+import { collapseDiff } from "../../shared/chat/diff";
 import type { DiffLine, ToolDiff } from "@shared/wire.generated";
 import { CodeRun, splitAtMark, useDiffTokens } from "../code/codeHighlight";
 import type { CodeLine } from "../code/tokens";

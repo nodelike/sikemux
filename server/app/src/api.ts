@@ -1,6 +1,6 @@
 import type { useAuth } from "@clerk/react";
-import { TRY_AGAIN } from "@shared/account/account";
-import { answerProblem, ApiProblem, connectApi } from "@shared/account/api";
+import { TRY_AGAIN } from "./shared/account/account";
+import { answerProblem, ApiProblem, connectApi } from "./shared/account/api";
 
 import { config } from "./config.ts";
 

@@ -1,6 +1,6 @@
 import { useAuth, useClerk, useUser } from "@clerk/react";
-import { errorCode, orReverify } from "@shared/account/account";
-import { ApiProblem } from "@shared/account/api";
+import { errorCode, orReverify } from "./shared/account/account";
+import { ApiProblem } from "./shared/account/api";
 import type {
   FoldCatch,
   FoldHint,
