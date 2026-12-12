@@ -29,6 +29,7 @@ import {
   type PowManager,
   type TurnstileVerifier,
 } from "./bugs/routes.ts";
+import type { BugReportGate } from "./config.ts";
 import { deviceRoutes } from "./devices/routes.ts";
 import { healthRoutes } from "./health/routes.ts";
 import type { HookHosts } from "./hooks/hosts.ts";
@@ -117,6 +118,8 @@ export interface Services {
   oauthBroker: OauthBroker;
   /** GitHub App client for filing bug reports; null when SIKEMUX_BUG_BOT_* is unset. */
   bugBot: BugBot | null;
+  /** Channel allowlist and rolling 24h cap for POST /v1/bug-reports. */
+  bugReportGate: BugReportGate;
   /** Issues and verifies signed-out desktop bug report PoW challenges. */
   bugPow: PowManager;
   /** Verifies Cloudflare Turnstile tokens for web /bug reports; null when unset. */

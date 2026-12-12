@@ -164,6 +164,8 @@ export async function startServer(config: Config, log: Logger) {
       {
         appId: config.bugBot.appId,
         repo: `${config.bugBot.owner}/${config.bugBot.repo}`,
+        channels: [...config.bugReportGate.channels],
+        dailyCap: config.bugReportGate.dailyCap,
       },
       "filing in-app bug reports through GitHub App",
     );
@@ -217,6 +219,7 @@ export async function startServer(config: Config, log: Logger) {
     workGoogle: config.workGoogle ? workGoogle(config.workGoogle) : null,
     oauthBroker,
     bugBot,
+    bugReportGate: config.bugReportGate,
     bugPow,
     turnstile,
     limiter,

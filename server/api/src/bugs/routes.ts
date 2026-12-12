@@ -220,7 +220,13 @@ interface QuotaBucket {
 export function bugReportRoutes(
   services: Pick<
     Services,
-    "database" | "verifier" | "limiter" | "bugBot" | "bugPow" | "turnstile"
+    | "database"
+    | "verifier"
+    | "limiter"
+    | "bugBot"
+    | "bugReportGate"
+    | "bugPow"
+    | "turnstile"
   >,
 ) {
   const {
@@ -228,23 +234,46 @@ export function bugReportRoutes(
     verifier,
     limiter,
     bugBot,
+    bugReportGate,
     bugPow,
     turnstile,
   } = services;
   const inFlight = new Map<string, Promise<FiledIssue>>();
+
+  const assertNotPaused = () => {
+    if (bugReportGate.channels.size === 0 || bugReportGate.dailyCap === 0) {
+      throw new ApiFailure(
+        503,
+        "unavailable",
+        "In-app bug reporting is temporarily unavailable. Open in GitHub instead.",
+      );
+    }
+  };
 
   return new Hono<Env>()
     .post(
       "/challenge",
       limit<Env>(limiter, "bug-challenge", 30, clientAddress),
       (c) => {
+        assertNotPaused();
         c.header("cache-control", "no-store");
         return c.json(bugPow.issue());
       },
     )
     .post("/", async (c) => {
+      assertNotPaused();
       const identity = await optionalIdentity(c, verifier, db);
       const report = await readBody(c, "BugReportRequest");
+      if (
+        report.channel &&
+        !bugReportGate.channels.has(report.channel.toLowerCase())
+      ) {
+        throw new ApiFailure(
+          503,
+          "unavailable",
+          `In-app bug reporting is unavailable on the ${report.channel} channel right now. Open in GitHub instead.`,
+        );
+      }
       const ipSubnet = clientAddress(c);
 
       let reporterRaw: string;
@@ -370,6 +399,19 @@ export function bugReportRoutes(
           503,
           "unavailable",
           "Bug reporting is not configured on this server (SIKEMUX_BUG_BOT_APP_ID, SIKEMUX_BUG_BOT_INSTALLATION_ID, and SIKEMUX_BUG_BOT_PRIVATE_KEY are unset).",
+        );
+      }
+
+      const recent = await db
+        .selectFrom("bug_reports")
+        .select((eb) => eb.fn.countAll<string>().as("count"))
+        .where("created_at", ">=", new Date(Date.now() - DAY_MS))
+        .executeTakeFirstOrThrow();
+      if (Number(recent.count) + inFlight.size >= bugReportGate.dailyCap) {
+        throw new ApiFailure(
+          503,
+          "unavailable",
+          "In-app bug reporting is temporarily unavailable (daily cap reached). Open in GitHub instead.",
         );
       }
 

@@ -87,6 +87,8 @@ export interface Config extends MigrationConfig {
   oauthBroker: OauthBrokerSettings;
   /** GitHub App credentials for filing in-app bug reports via sikemux-bot; null when unset. */
   bugBot: BugBotSettings | null;
+  /** Channel allowlist and rolling 24h cap for POST /v1/bug-reports. */
+  bugReportGate: BugReportGate;
   /** HMAC secret signing short-lived proof-of-work bug report challenges. */
   bugPowSecret: Buffer;
   /** Cloudflare Turnstile secret key for web /bug reports; null when TURNSTILE_SECRET_KEY is unset. */
@@ -94,6 +96,67 @@ export interface Config extends MigrationConfig {
   billing: BillingSettings;
   /** Counts a host online only while it is connected, for a film that puts one to sleep. */
   presenceLiveOnly: boolean;
+}
+
+/** Channel allowlist and rolling 24h cap enforced before filing GitHub bug issues. */
+export interface BugReportGate {
+  /** Allowed build channels (trimmed lowercase). Empty pauses all in-app bug reporting. */
+  channels: ReadonlySet<string>;
+  /** Max filed bug reports per rolling 24h across all reporters. 0 pauses all filing. */
+  dailyCap: number;
+}
+
+export const DEFAULT_BUG_REPORT_CHANNELS = [
+  "dev",
+  "nightly",
+  "stable",
+] as const;
+export const DEFAULT_BUG_REPORT_DAILY_CAP = 50;
+
+const KNOWN_BUG_REPORT_CHANNELS = new Set<string>(DEFAULT_BUG_REPORT_CHANNELS);
+
+export function readBugReportGate(
+  env: NodeJS.ProcessEnv,
+  problems: string[],
+): BugReportGate {
+  let channels: Set<string>;
+  const rawChannels = env.SIKEMUX_BUG_REPORT_CHANNELS;
+  if (rawChannels === undefined) {
+    channels = new Set(DEFAULT_BUG_REPORT_CHANNELS);
+  } else {
+    const trimmed = rawChannels.trim();
+    if (trimmed === "" || trimmed.toLowerCase() === "off") {
+      channels = new Set();
+    } else {
+      channels = new Set();
+      for (const part of trimmed.split(",")) {
+        const channel = part.trim().toLowerCase();
+        if (!channel) continue;
+        if (!KNOWN_BUG_REPORT_CHANNELS.has(channel)) {
+          problems.push(
+            `SIKEMUX_BUG_REPORT_CHANNELS contains unknown channel "${channel}" (expected dev, nightly, stable, or off)`,
+          );
+          continue;
+        }
+        channels.add(channel);
+      }
+    }
+  }
+
+  let dailyCap = DEFAULT_BUG_REPORT_DAILY_CAP;
+  const rawCap = env.SIKEMUX_BUG_REPORT_DAILY_CAP?.trim();
+  if (rawCap !== undefined && rawCap !== "") {
+    const parsed = Number(rawCap);
+    if (!/^\d+$/.test(rawCap) || !Number.isSafeInteger(parsed)) {
+      problems.push(
+        "SIKEMUX_BUG_REPORT_DAILY_CAP is not a non-negative integer",
+      );
+    } else {
+      dailyCap = parsed;
+    }
+  }
+
+  return { channels, dailyCap };
 }
 
 /** Which payment provider billing goes through, and whether plans are on sale to everyone. */
@@ -287,6 +350,7 @@ export function loadConfig(
   const resend = readResend(env, problems);
   const oauthBroker = readOauthBroker(env, problems);
   const bugBot = readBugBotSettings(env, problems);
+  const bugReportGate = readBugReportGate(env, problems);
   const rawPowSecret = optional("SIKEMUX_BUG_POW_SECRET");
   if (rawPowSecret !== undefined && rawPowSecret.length < 16)
     problems.push("SIKEMUX_BUG_POW_SECRET is shorter than 16 characters");
@@ -344,6 +408,7 @@ export function loadConfig(
     resend,
     oauthBroker,
     bugBot,
+    bugReportGate,
     bugPowSecret,
     turnstileSecretKey,
     billing,

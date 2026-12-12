@@ -10,6 +10,10 @@ import joinVector from "../../protocol/vectors/join.json" with { type: "json" };
 import { createApp, type Services } from "../src/app.ts";
 import { StandInProvider } from "../src/billing/stand-in.ts";
 import { createPowManager } from "../src/bugs/routes.ts";
+import {
+  DEFAULT_BUG_REPORT_CHANNELS,
+  DEFAULT_BUG_REPORT_DAILY_CAP,
+} from "../src/config.ts";
 import type { MacSignInExchange } from "../src/devices/mac-sign-in.ts";
 import { HookHosts } from "../src/hooks/hosts.ts";
 import { Presence } from "../src/live/hub.ts";
@@ -126,6 +130,10 @@ export function testApp(
     inviteMail: null,
     oauthBroker: createOauthBroker({}, "https://api.sikemux.com"),
     bugBot: null,
+    bugReportGate: {
+      channels: new Set(DEFAULT_BUG_REPORT_CHANNELS),
+      dailyCap: DEFAULT_BUG_REPORT_DAILY_CAP,
+    },
     bugPow: createPowManager({ secret: Buffer.alloc(32, 7), difficulty: 4 }),
     turnstile: null,
     billing: {
