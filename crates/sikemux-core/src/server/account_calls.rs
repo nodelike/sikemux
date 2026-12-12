@@ -12,7 +12,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::calls::{CallAsker, CallOption, CallOutcome, CallResult, PersonCall};
 use sikemux_view::chat::FailureKind as Why;
 
-use super::agent_accounts::{stranded, NamedAccount};
+use super::agent_accounts::{stranded, NamedAccount, Stranded};
 use super::chat_state::ChatParts;
 use super::person_calls::{self, Raise, ACCOUNT_REFUSED};
 use super::workspace_state::WorkspaceParts;
@@ -81,12 +81,13 @@ fn sync(core: &Core) {
     let mut wanted: HashMap<(String, String), (Why, NamedAccount, Vec<NamedAccount>)> =
         HashMap::new();
     let mut stopped: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
-    let held = stranded(core);
+    let all = stranded(core);
     let mut left = LEFT.locked();
     left.retain(|(account, chat)| {
-        (held.iter()).any(|held| held.account.id == *account && held.chats.contains(chat))
+        (all.iter()).any(|held| held.account.id == *account && held.chats.contains(chat))
     });
-    for held in held {
+    for held in &all {
+        let to = usable(&held.to, &all);
         for chat in &held.chats {
             if left.contains(&(held.account.id.clone(), chat.clone())) {
                 continue;
@@ -99,7 +100,7 @@ fn sync(core: &Core) {
             stopped.entry(at.clone()).or_default().insert(chat.clone());
             wanted
                 .entry(at)
-                .or_insert_with(|| (held.why, held.account.clone(), held.to.clone()));
+                .or_insert_with(|| (held.why, held.account.clone(), to.clone()));
         }
     }
     drop(left);
@@ -145,6 +146,15 @@ fn sync(core: &Core) {
         }
     }
     OPEN.store(u8::from(open || kept), Ordering::Release);
+}
+
+/// The accounts the chats could move to, leaving out those stopped themselves, as moving there
+/// would only stop them again.
+fn usable(to: &[NamedAccount], stopped: &[Stranded]) -> Vec<NamedAccount> {
+    (to.iter())
+        .filter(|other| !stopped.iter().any(|held| held.account.id == other.id))
+        .cloned()
+        .collect()
 }
 
 fn call_for(
@@ -323,11 +333,6 @@ fn ended(result: CallResult) -> CallOutcome {
     }
 }
 
-fn signed_in_by_hand(core: &Core, account: &str) -> bool {
-    let book = core.workspaces().accounts().unwrap_or_default();
-    (book.with_built_ins().profile(account)).is_some_and(|profile| by_hand(&profile.provider))
-}
-
 /// The person answered: the chats still on the refused account move or retry as they picked.
 pub(crate) async fn answered(core: &Arc<Core>, call: &PersonCall, key: &str) {
     let Some((account, chats)) = parse(key) else {
@@ -356,21 +361,53 @@ pub(crate) async fn answered(core: &Arc<Core>, call: &PersonCall, key: &str) {
             }
         }
         (Some(RETRY), None) => {
-            for chat in chats {
-                if let Ok(running) = core.chats().running(chat) {
-                    let _ = running.retry_failed();
-                }
-            }
+            let unretried = chats.into_iter().filter(|chat| {
+                (core.chats().running(chat)).map_or(true, |running| running.retry_failed().is_err())
+            });
+            leave(&account, unretried);
         }
-        _ if signed_in_by_hand(core, &account) => {
-            let mut left = LEFT.locked();
-            left.extend(
-                chats
-                    .into_iter()
-                    .map(|chat| (account.clone(), chat.clone())),
-            );
-        }
-        _ => {}
+        _ => leave(&account, chats.into_iter()),
     }
     person_calls::set_outcome(core, &call.id, ended(CallResult::Heard));
+}
+
+/// The chats stay stopped without being asked about again, until their stop is over.
+fn leave<'a>(account: &str, chats: impl Iterator<Item = &'a String>) {
+    let mut left = LEFT.locked();
+    left.extend(chats.map(|chat| (account.to_owned(), chat.clone())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(id: &str) -> NamedAccount {
+        NamedAccount {
+            id: id.to_owned(),
+            label: id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_chat_is_not_offered_an_account_that_is_stopped_too() {
+        let stopped = vec![
+            Stranded {
+                account: account("vikas"),
+                why: Why::Payment,
+                chats: vec!["chief".to_owned()],
+                to: vec![account("ankit"), account("spare")],
+            },
+            Stranded {
+                account: account("ankit"),
+                why: Why::Payment,
+                chats: vec!["other".to_owned()],
+                to: vec![account("vikas"), account("spare")],
+            },
+        ];
+        let to = usable(&stopped[0].to, &stopped);
+        assert_eq!(
+            to.iter().map(|to| to.id.as_str()).collect::<Vec<_>>(),
+            ["spare"]
+        );
+    }
 }
