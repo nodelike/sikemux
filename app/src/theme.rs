@@ -457,7 +457,7 @@ pub fn install(cx: &mut App) {
         UI_REGULAR,
         include_bytes!("../../helpers/notch/Fonts/Figtree_500Medium.ttf").as_slice(),
         UI_SEMIBOLD,
-        include_bytes!("../assets/fonts/Figtree_400Regular_Italic.ttf").as_slice(),
+        include_bytes!("../../shared/fonts/Figtree_400Regular_Italic.ttf").as_slice(),
         include_bytes!("../assets/fonts/Figtree_600SemiBold_Italic.ttf").as_slice(),
         include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular-Base.ttf").as_slice(),
         include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Bold-Base.ttf").as_slice(),
