@@ -28,6 +28,7 @@ use self::thumb::Band;
 use super::page::{self, Opens, Row};
 use super::{files, Looks, Reading};
 use crate::core::Target;
+use crate::editor::deck::Cover;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::Tokens;
@@ -35,6 +36,8 @@ use crate::toast;
 use crate::ui::{self, IconButton};
 
 const HEADER_HEIGHT: f32 = 30.;
+/// How far a deck's first slide stays from the edges of its tile's picture frame.
+const SLIDE_INSET: f32 = 5.;
 
 /// Every set of deliverables the window has drawn, and the pictures of their files.
 #[derive(Default)]
@@ -42,7 +45,15 @@ struct Deliverables {
     /// By the chat's agent and the part that showed the set.
     sets: HashMap<String, Held>,
     /// By the file's path and size: `None` while it is drawn, and for a file with no picture.
-    thumbs: HashMap<String, Option<Arc<Image>>>,
+    thumbs: HashMap<String, Option<Thumb>>,
+}
+
+/// What a tile shows of its file.
+#[derive(Clone)]
+enum Thumb {
+    Picture(Arc<Image>),
+    /// A deck's first slide, which Ledger draws at the tile's size.
+    Slide(Arc<Cover>),
 }
 
 impl Global for Deliverables {}
@@ -317,6 +328,7 @@ impl Tile<'_> {
             id,
             thumb,
             title: item.name.clone().into(),
+            mark: Some(crate::file_icons::glyph(&self.named(), 13., cx)),
             meta: item.summary.clone().into(),
             status,
             actions: Some(actions),
@@ -354,54 +366,43 @@ impl Tile<'_> {
         }
     }
 
-    /// The item's first page, with its kind's icon in the corner; the icon alone until the page
-    /// is drawn, and for a file that has none.
+    /// The item's name with its extension, which picks its kind's icon.
+    fn named(&self) -> String {
+        match &self.item.extension {
+            Some(extension) => format!("{}.{extension}", self.item.name),
+            None => self.item.name.clone(),
+        }
+    }
+
+    /// The item's first page: its kind's icon until the page is drawn, and for one with none.
     fn thumb(&self, looks: &Looks, window: &mut Window, cx: &mut App) -> AnyElement {
         let item = self.item;
-        let named = match &item.extension {
-            Some(extension) => format!("{}.{extension}", item.name),
-            None => item.name.clone(),
-        };
-        let picture = match (&item.path, &item.page_id) {
-            (Some(path), _) if self.here => file_picture(path, item, looks, window, cx),
+        let thumb = match (&item.path, &item.page_id) {
+            (Some(path), _) if self.here => file_thumb(path, item, looks, window, cx),
             (None, Some(id)) => {
                 let page = PageRef {
                     id: id.clone(),
                     title: item.name.clone(),
                 };
-                page::picture(&page, looks, window, cx)
+                page::picture(&page, looks, window, cx).map(Thumb::Picture)
             }
             _ => None,
         };
-        let Some(picture) = picture else {
-            return crate::file_icons::glyph(&named, 22., cx);
-        };
-        let t = Tokens::get(cx);
-        div()
-            .size_full()
-            .relative()
-            .child(
-                img(picture)
-                    .size_full()
-                    .rounded(px(6.))
-                    .object_fit(ObjectFit::Cover),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(4.))
-                    .bottom(px(4.))
-                    .size(px(18.))
-                    .rounded(px(4.))
-                    .bg(t.surface_raised)
-                    .border(crate::theme::border())
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crate::file_icons::glyph(&named, 12., cx)),
-            )
-            .into_any_element()
+        match thumb {
+            Some(Thumb::Picture(picture)) => img(picture)
+                .size_full()
+                .rounded(px(6.))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            // The whole slide, clear of the frame: a child is not cut to its rounded corners.
+            Some(Thumb::Slide(cover)) => {
+                let inset = 2. * SLIDE_INSET;
+                (cover.draw(page::THUMB_WIDTH - inset, page::THUMB_HEIGHT - inset))
+                    .rounded(px(2.))
+                    .into_any_element()
+            }
+            None => crate::file_icons::glyph(&self.named(), 22., cx),
+        }
     }
 }
 
@@ -564,14 +565,14 @@ fn stop(key: &str, slot: Slot, window: &mut Window, cx: &mut App) {
         .detach();
 }
 
-/// The picture of the file at `path` on this host, drawn once off the UI thread.
-fn file_picture(
+/// What to show of the file at `path` on this host, drawn once off the UI thread.
+fn file_thumb(
     path: &str,
     item: &DeliverableRef,
     looks: &Looks,
     window: &mut Window,
     cx: &mut App,
-) -> Option<Arc<Image>> {
+) -> Option<Thumb> {
     let band = match item.kind {
         DeliverableKind::Deck | DeliverableKind::Image | DeliverableKind::Video => Band::Middle,
         DeliverableKind::Audio | DeliverableKind::Archive => return None,
@@ -582,15 +583,24 @@ fn file_picture(
         return known.clone();
     }
     (cx.global_mut::<Deliverables>().thumbs).insert(key.clone(), None);
-    let drawn = cx.background_spawn(thumb::of(PathBuf::from(path), band));
+    let (path, fonts) = (PathBuf::from(path), cx.text_system().clone());
+    let deck = item.kind == DeliverableKind::Deck;
+    let drawn = cx.background_spawn(async move {
+        // Ledger reads decks that Quick Look gives up on, and reads them off a Mac too.
+        let cover = deck.then(|| Cover::read(&path, fonts.all_font_names()));
+        match cover.flatten() {
+            Some(cover) => Some(Thumb::Slide(Arc::new(cover))),
+            None => thumb::of(path, band).await.map(Thumb::Picture),
+        }
+    });
     let reader = looks.reader.downgrade();
     window
         .spawn(cx, async move |cx| {
-            let Some(picture) = drawn.await else {
+            let Some(thumb) = drawn.await else {
                 return;
             };
             let _ = cx.update(|_, cx| {
-                (cx.global_mut::<Deliverables>().thumbs).insert(key, Some(picture));
+                (cx.global_mut::<Deliverables>().thumbs).insert(key, Some(thumb));
                 redraw(&reader, cx);
             });
         })

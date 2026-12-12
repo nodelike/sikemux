@@ -36,7 +36,7 @@ use sikemux_wire::protocol::ErrorKind;
 
 mod blame;
 mod copies;
-mod deck;
+pub(crate) mod deck;
 mod gutter;
 mod insights;
 mod lsp;

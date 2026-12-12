@@ -5,7 +5,7 @@ mod pptx;
 mod slide;
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder;
@@ -24,6 +24,26 @@ actions!(
     deck,
     [NextSlide, PreviousSlide, FirstSlide, LastSlide, LeaveShow]
 );
+
+/// A deck's first slide alone, to draw small where the deck is named, as on its tile in a chat.
+pub(crate) struct Cover(Deck);
+
+impl Cover {
+    /// Reads the deck at `path`, set in those of `fonts` it names: `None` for a file that is
+    /// no deck, or has no slide. It reads the whole file, so it is for a background thread.
+    pub(crate) fn read(path: &Path, fonts: Vec<String>) -> Option<Cover> {
+        let mut deck = Deck::read(path, Faces::new(fonts))?;
+        deck.slides.truncate(1);
+        (!deck.slides.is_empty()).then_some(Cover(deck))
+    }
+
+    /// The slide as large as fits `wide` by `tall`.
+    pub(crate) fn draw(&self, wide: f32, tall: f32) -> gpui_kit::Div {
+        let (width, height) = self.0.size;
+        let fitted = wide.min(tall * width / height);
+        slide::draw(&self.0, &self.0.slides[0], px(fitted))
+    }
+}
 
 const CONTEXT: &str = "Deck";
 

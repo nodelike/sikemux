@@ -21,7 +21,9 @@ use sikemux_calls::call;
 use sikemux_calls::harness::PageParams;
 
 const ROW_HEIGHT: f32 = 72.;
-const THUMB_WIDTH: f32 = 136.;
+pub(super) const THUMB_WIDTH: f32 = 136.;
+/// How tall a row's framed picture is.
+pub(super) const THUMB_HEIGHT: f32 = THUMB_WIDTH / THUMB_KEPT_SHAPE;
 /// How wide the picture a row shows is kept, sharp on a Retina screen.
 const THUMB_KEPT_WIDTH: u32 = 408;
 /// The picture keeps only the top of the page, as wide as this is to its height.
@@ -158,6 +160,7 @@ pub(crate) fn tab_row_with_pin(
         id: format!("page-card-{}", page.id).into(),
         thumb,
         title: page.title.clone().into(),
+        mark: None,
         meta: place,
         status: None,
         actions: None,
@@ -169,13 +172,14 @@ pub(crate) fn tab_row_with_pin(
     .render(cx)
 }
 
-/// A row in the look of a page's: `thumb` framed at the left, `title` over `meta` and `status`,
-/// then `actions` and `button`, which runs `open`, as a click anywhere on the row does. With no
-/// `open`, the row only shows. The row is a hover group named by its `id`.
+/// A row in the look of a page's: `thumb` framed at the left, `title` over `mark`, `meta` and
+/// `status`, then `actions` and `button`, which runs `open`, as a click anywhere on the row
+/// does. With no `open`, the row only shows. The row is a hover group named by its `id`.
 pub(crate) struct Row {
     pub id: SharedString,
     pub thumb: AnyElement,
     pub title: SharedString,
+    pub mark: Option<AnyElement>,
     pub meta: SharedString,
     pub status: Option<AnyElement>,
     pub actions: Option<AnyElement>,
@@ -192,6 +196,7 @@ impl Row {
             id,
             thumb,
             title,
+            mark,
             meta,
             status,
             actions,
@@ -203,7 +208,7 @@ impl Row {
         let thumb = div()
             .flex_none()
             .w(px(THUMB_WIDTH))
-            .h(px(THUMB_WIDTH / THUMB_KEPT_SHAPE))
+            .h(px(THUMB_HEIGHT))
             .rounded(px(6.))
             .overflow_hidden()
             .border(crate::theme::border())
@@ -281,7 +286,15 @@ impl Row {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(ui::meta(meta, cx).min_w_0().truncate())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .children(mark)
+                                    .child(ui::meta(meta, cx).min_w_0().truncate()),
+                            )
                             .children(status),
                     ),
             )
