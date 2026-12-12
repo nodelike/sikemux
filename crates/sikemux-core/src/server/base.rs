@@ -586,6 +586,11 @@ pub(super) fn repo_above() -> RepoAbove {
         },
         memory_call_answered: super::memory::waiting_answered,
         teammate_trust_call_answered: super::teammate_asks::trust_call_answered,
+        teammate_work_request_answered: |core, call, key, typed| {
+            Box::pin(super::peer_work::work_request_call_answered(
+                core, call, key, typed,
+            ))
+        },
         memory_land_diff: memory::on_land_diff,
         peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
         peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,
@@ -650,6 +655,7 @@ pub(super) fn board_above() -> BoardAbove {
         chief_card_closed: chief::card_closed,
         chief_card_reopened: chief::card_reopened,
         task_closed: super::now::asks::task_closed,
+        card_done: super::peer_work::on_task_done,
         org_moved: |core, cwd, provider, model| {
             org_routes::refused(core, cwd, provider, model)
                 .map(|why| org_routes::moved_notice(&why))

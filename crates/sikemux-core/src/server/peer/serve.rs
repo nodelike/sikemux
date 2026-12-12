@@ -172,6 +172,20 @@ async fn answer(
                     .await;
                     join::send(writer, &frame).await.ok()?;
                 }
+                PeerSay::WorkRequest { id, request } => {
+                    let frame = super::super::peer_work::handle_work_request(
+                        core, &ticket, from, id, *request,
+                    )
+                    .await;
+                    join::send(writer, &frame).await.ok()?;
+                }
+                PeerSay::WorkStatus { id, status } => {
+                    let frame = super::super::peer_work::handle_work_status(
+                        core, &ticket, from, id, *status,
+                    )
+                    .await;
+                    join::send(writer, &frame).await.ok()?;
+                }
             },
             Some(frame) = answers.recv() => {
                 join::send(writer, &frame).await.ok()?;

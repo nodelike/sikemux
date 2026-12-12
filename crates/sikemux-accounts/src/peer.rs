@@ -115,6 +115,16 @@ pub enum PeerSay {
     GiveItem { id: u64, item: Box<GiveItemPayload> },
     /// Withdraws a just-sent item (3s Undo) if still present on the teammate's host.
     CancelGivenItem { id: u64, item_id: String },
+    /// Sends a work request that lands in the teammate's Story Deck for Research / Build / Discard triage.
+    WorkRequest {
+        id: u64,
+        request: Box<WorkRequestPayload>,
+    },
+    /// Sends a compact status update (Accepted, Declined, Done) back to a work request's sender.
+    WorkStatus {
+        id: u64,
+        status: Box<WorkStatusPayload>,
+    },
 }
 
 /// What the answering host says back.
@@ -245,6 +255,77 @@ pub struct SharedBoard {
     pub active: Vec<SharedAgentIntent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batons: Vec<SharedBaton>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkRequestMode {
+    Research,
+    Build,
+}
+
+impl WorkRequestMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Research => "research",
+            Self::Build => "build",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Research => "Research",
+            Self::Build => "Build",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum WorkRequestStatus {
+    Accepted {
+        mode: WorkRequestMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<u64>,
+    },
+    Declined,
+    Done {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRequestPayload {
+    pub request_id: String,
+    pub sender_host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub details: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<ForwardedPageBlob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkStatusPayload {
+    pub request_id: String,
+    pub sender_host: String,
+    pub title: String,
+    pub status: WorkRequestStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_name: String,
 }
 
 /// A verification proof summary carried inside a shared baton packet.

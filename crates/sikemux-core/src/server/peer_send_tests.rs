@@ -223,3 +223,350 @@ async fn give_item_seen_dismissal_and_undo_close_ask_cleanly() {
         Some(CallResult::Withdrawn)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_request_trust_gate_triage_task_creation_and_done_ping() {
+    use crate::server::board::{self, By, Changes};
+    use crate::server::peer_work;
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use sikemux_accounts::peer::{WorkRequestMode, WorkRequestPayload, WorkRequestStatus};
+    use sikemux_calls::board::CardStatus;
+    use sikemux_calls::workspace::AddProjectParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let proj = dir.path().join("pilot-space");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
+    let added = workspace::add_project(&core, AddProjectParams::at(proj.clone()))
+        .await
+        .unwrap();
+    let folder = added.path.to_string_lossy().into_owned();
+
+    let req_id = "33333333333333333333333333333333".to_owned();
+    let payload = WorkRequestPayload {
+        request_id: req_id.clone(),
+        sender_host: "host-1".into(),
+        project_key: String::new(),
+        project_name: "Design".into(),
+        title: "Polish onboarding card".into(),
+        details: "Tighten spacing and add mobile preview".into(),
+        from_agent: Some("@Chief".into()),
+        pages: Vec::new(),
+        files: vec!["onboarding.md".into()],
+    };
+
+    // First contact from an untrusted teammate must trigger handshake trust gate.
+    let gated =
+        peer_work::handle_work_request(&core, &test_ticket(), "host-1", 1, payload.clone()).await;
+    match gated {
+        PeerHear::Ack {
+            ok: false,
+            reason: Some(reason),
+            ..
+        } => assert!(is_pending_trust(&reason), "unexpected reason: {reason}"),
+        other => panic!("expected pending trust refusal, got {other:?}"),
+    }
+
+    // Once trusted, WorkRequest lands in Story Deck with Research / Build / Discard choices.
+    core.harness()
+        .mailbox
+        .asks
+        .teammates
+        .allow_for_test("org-1", "mem-1");
+    let ack = peer_work::handle_work_request(&core, &test_ticket(), "host-1", 2, payload).await;
+    assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
+
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| {
+            person_calls::key_of(&core, &c.id).as_deref()
+                == Some(format!("{}{req_id}", person_calls::TEAMMATE_WORK_REQUEST).as_str())
+        })
+        .expect("work request Story Deck ask should be open");
+    let option_ids: Vec<&str> = call.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(option_ids, vec!["research", "build", "discard"]);
+
+    // Answering Build creates a tracked board task and queues an Accepted · Build status ping.
+    person_calls::answer(
+        &core,
+        &AccessPeer::App,
+        sikemux_view::calls::AnswerCallParams {
+            id: call.id.clone(),
+            option: Some("build".to_owned()),
+            note: Some("Starting today".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let board_view = board::project_view(&core, &folder);
+    assert_eq!(board_view.cards.len(), 1);
+    let task_id = board_view.cards[0].id;
+    assert_eq!(board_view.cards[0].title, "Polish onboarding card");
+    assert!(board_view.cards[0].details.contains("Mode: Build"));
+
+    let queued_after_accept = core
+        .peer()
+        .outbox
+        .snapshot_for(Some("org-1"), Some("mem-1"));
+    assert!(
+        queued_after_accept.iter().any(|entry| matches!(
+            &entry.payload,
+            QueuedKind::WorkStatus { status }
+                if status.request_id == req_id
+                    && matches!(
+                        status.status,
+                        WorkRequestStatus::Accepted {
+                            mode: WorkRequestMode::Build,
+                            task_id: Some(tid),
+                        } if tid == task_id
+                    )
+        )),
+        "expected Accepted · Build status ping in outbox"
+    );
+
+    // Completing that tracked task triggers an automatic Done status ping back to requester.
+    board::change_card(
+        &core,
+        &folder,
+        &By::Person,
+        task_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Shipped cleanly".into()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    let mut queued_after_done = Vec::new();
+    for _ in 0..100 {
+        queued_after_done = core
+            .peer()
+            .outbox
+            .snapshot_for(Some("org-1"), Some("mem-1"));
+        if queued_after_done.iter().any(|entry| matches!(
+            &entry.payload,
+            QueuedKind::WorkStatus { status }
+                if status.request_id == req_id
+                    && matches!(status.status, WorkRequestStatus::Done { task_id: Some(tid) } if tid == task_id)
+        )) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        queued_after_done.iter().any(|entry| matches!(
+            &entry.payload,
+            QueuedKind::WorkStatus { status }
+                if status.request_id == req_id
+                    && matches!(status.status, WorkRequestStatus::Done { task_id: Some(tid) } if tid == task_id)
+        )),
+        "expected Done status ping in outbox after task completion; got: {queued_after_done:?}"
+    );
+
+    // Discard closes with no new task and queues a Declined status ping.
+    let discard_id = "44444444444444444444444444444444".to_owned();
+    let discard_payload = WorkRequestPayload {
+        request_id: discard_id.clone(),
+        sender_host: "host-1".into(),
+        project_key: String::new(),
+        project_name: "Design".into(),
+        title: "Out of scope idea".into(),
+        details: String::new(),
+        from_agent: None,
+        pages: Vec::new(),
+        files: Vec::new(),
+    };
+    let ack2 =
+        peer_work::handle_work_request(&core, &test_ticket(), "host-1", 3, discard_payload).await;
+    assert!(matches!(ack2, PeerHear::Ack { ok: true, .. }));
+    let discard_call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| {
+            person_calls::key_of(&core, &c.id).as_deref()
+                == Some(format!("{}{discard_id}", person_calls::TEAMMATE_WORK_REQUEST).as_str())
+        })
+        .unwrap();
+    person_calls::answer(
+        &core,
+        &AccessPeer::App,
+        sikemux_view::calls::AnswerCallParams {
+            id: discard_call.id.clone(),
+            option: Some("discard".to_owned()),
+            note: Some("Not this sprint".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(board::project_view(&core, &folder).cards.len(), 1);
+    let queued_after_discard = core
+        .peer()
+        .outbox
+        .snapshot_for(Some("org-1"), Some("mem-1"));
+    assert!(queued_after_discard.iter().any(|entry| matches!(
+        &entry.payload,
+        QueuedKind::WorkStatus { status }
+            if status.request_id == discard_id && status.status == WorkRequestStatus::Declined
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folderless_org_space_unblocks_discovery_and_org_routes_without_leaking_unshared_git_repos()
+{
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry, SharedProject};
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use sikemux_calls::chief::OpenSpaceChiefParams;
+    use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
+    use sikemux_git::remote::ProjectIdentities;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use sikemux_view::workspace::SpaceInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let unshared_repo = dir.path().join("local-secret-repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&unshared_repo).unwrap();
+
+    let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
+    core.account().stand_in(AccountInfo {
+        name: Some("Kishore".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        orgs: vec![AccountOrg {
+            id: "org-pilot".into(),
+            name: "PilotOrg".into(),
+            role: OrgRole::Admin,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+    workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "space-org-org-pilot".into(),
+                name: "PilotOrg".into(),
+                icon: "building".into(),
+                browser_profile: None,
+                org_id: Some("org-pilot".into()),
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let space_home = crate::server::chief::ensure_space_home(
+        &core,
+        OpenSpaceChiefParams {
+            space: "space-org-org-pilot".into(),
+        },
+    )
+    .unwrap();
+    let local_repo = workspace::add_project(&core, AddProjectParams::at(unshared_repo.clone()))
+        .await
+        .unwrap();
+    workspace::update_project(
+        &core,
+        UpdateProjectParams::space(local_repo.id.clone(), Some("space-org-org-pilot".into())),
+    )
+    .unwrap();
+    shares::set_identities(
+        &core,
+        &[(
+            local_repo.path.clone(),
+            Some(ProjectIdentities::Single(
+                "github.com/personal/unshared".into(),
+            )),
+        )],
+    );
+
+    // Folderless org space resolves its active org for org AI routes; unshared git repo stays blocked (Decision #94).
+    assert_eq!(
+        shares::project_org(&core, Path::new(&space_home.path)).as_deref(),
+        Some("org-pilot")
+    );
+    assert_eq!(shares::project_org(&core, &local_repo.path), None);
+
+    // Org teammate with a registered host is discovered as Online in the folderless org space with zero shared git repo.
+    peer::note_registry(
+        &core,
+        ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-pilot".into(),
+                members: vec![
+                    ShareMember {
+                        id: "mem-me".into(),
+                        name: "Kishore".into(),
+                        image_url: None,
+                        you: true,
+                        online: Some(true),
+                    },
+                    ShareMember {
+                        id: "mem-dushyant".into(),
+                        name: "Dushyant".into(),
+                        image_url: None,
+                        you: false,
+                        online: Some(true),
+                    },
+                ],
+                shares: vec![SharedProject {
+                    project: shares::org_space_key("org-pilot"),
+                    member: "mem-dushyant".into(),
+                    host: "host-dushyant".into(),
+                }],
+                mine: Vec::new(),
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        },
+    );
+    let teammates = peer::teammates_of(&core, &space_home.path);
+    assert_eq!(teammates.len(), 1);
+    assert_eq!(teammates[0].person.name, "Dushyant");
+    assert_eq!(teammates[0].status, TeammateStatus::Online);
+}
+
+#[test]
+fn agent_peer_egress_refuses_private_taint_secrets_and_rate_bursts() {
+    use crate::server::peer_work;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+    // Private taint blocks outbound teammate sends.
+    core.space()
+        .taint()
+        .mark_private("agent-tainted", "vault:personal");
+    assert!(
+        peer_work::check_agent_egress_and_rate_limit(&core, "agent-tainted", &["hello"]).is_err()
+    );
+
+    // Secret-like payload is refused.
+    assert!(peer_work::check_agent_egress_and_rate_limit(
+        &core,
+        "agent-clean",
+        &["sk-ant-api03-1234567890abcdef1234567890abcdef"]
+    )
+    .is_err());
+
+    // Sliding-window rate limit allows up to 8 calls per agent and blocks the 9th.
+    for _ in 0..8 {
+        peer_work::check_agent_egress_and_rate_limit(&core, "agent-burst", &["mockup ready"])
+            .expect("within per-agent limit");
+    }
+    assert!(
+        peer_work::check_agent_egress_and_rate_limit(&core, "agent-burst", &["9th call"]).is_err()
+    );
+}

@@ -8,7 +8,7 @@ use sikemux_view::calls::{AnswerCallParams, CallAnswer, CallClient, CallResult, 
 
 use super::{
     attached, client_of, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
-    NOT_A_CLIENT, ORG_WAITING, TEAMMATE_TRUST,
+    NOT_A_CLIENT, ORG_WAITING, TEAMMATE_TRUST, TEAMMATE_WORK_REQUEST,
 };
 use crate::server::access::Peer;
 use crate::server::desktop_holds::{self, DesktopHolds};
@@ -193,6 +193,13 @@ pub(super) async fn deliver(
         {
             let key = key_of(core, &call.id).unwrap_or_default();
             (core.repo_above().teammate_trust_call_answered)(core, call, &key);
+        }
+        Source::Raised
+            if key_of(core, &call.id).is_some_and(|key| key.starts_with(TEAMMATE_WORK_REQUEST)) =>
+        {
+            let key = key_of(core, &call.id).unwrap_or_default();
+            (core.repo_above().teammate_work_request_answered)(core, call, &key, typed).await;
+            core.person_calls().settle(&call.id, CallResult::Heard);
         }
         Source::Raised if key_of(core, &call.id).is_some_and(|key| DesktopHolds::is_key(&key)) => {
             let key = key_of(core, &call.id).unwrap_or_default();

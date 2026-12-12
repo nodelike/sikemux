@@ -615,6 +615,7 @@ calls! { core, client, method, params;
     "sendArtifactToTeammate" = SendArtifactToTeammate: Full, counted => super::peer_send::send_artifact(&core, &client.peer, params).await?,
     "sendChatToTeammate" = SendChatToTeammate: Full, counted => super::peer_send::send_chat(&core, &client.peer, params).await?,
     "sendScreenshotToTeammate" = SendScreenshotToTeammate: Full, counted => super::peer_send::send_screenshot(&core, &client.peer, params).await?,
+    "sendWorkRequest" = SendWorkRequest: Full, counted => super::peer_work::send_work_request(&core, &client.peer, params).await?,
     "cancelTeammateSend" = CancelTeammateSend: Full => super::peer_send::cancel_send(&core, &client.peer, params).await?,
     "continueReceivedChat" = ContinueReceivedChat: Full, counted => super::peer_send::continue_received_chat(&core, params).await?,
     "attentionState" = AttentionState: Watch => super::attention_calls::state(&core).await?,

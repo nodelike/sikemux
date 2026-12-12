@@ -615,6 +615,9 @@ pub(super) fn change_in(
             }
         }
     }
+    if before.status != CardStatus::Done && after.status == CardStatus::Done {
+        (core.board_above().card_done)(core, project, id, after.result.as_deref());
+    }
     Ok((view, notices))
 }
 

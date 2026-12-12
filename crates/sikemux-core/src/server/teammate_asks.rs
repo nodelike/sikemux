@@ -198,7 +198,7 @@ impl Teammates {
         );
     }
 
-    fn is_revoked(&self, org: Option<&str>, member: &str) -> bool {
+    pub(crate) fn is_revoked(&self, org: Option<&str>, member: &str) -> bool {
         let kept = self.kept.locked();
         if let Some(org) = org {
             if let Some(record) = kept.trust.get(&trust_key(org, member)) {

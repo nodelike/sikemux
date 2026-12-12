@@ -79,6 +79,7 @@ pub mod harness;
 mod hooks;
 mod org_spaces;
 pub(crate) mod peer_send;
+pub(crate) mod peer_work;
 mod team_presence;
 mod teammate_asks;
 pub use sikemux_remote::server::host;
