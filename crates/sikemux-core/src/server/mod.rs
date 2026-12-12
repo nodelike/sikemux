@@ -26,6 +26,7 @@ pub mod browser_profiles;
 pub mod browser_stream;
 pub mod bug_reports;
 pub(crate) mod bug_scrub;
+pub(crate) mod pii_scrub;
 pub(crate) use sikemux_workspace::server::caller;
 pub(crate) mod call_desks;
 pub mod calls;

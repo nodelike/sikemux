@@ -22,6 +22,7 @@ sikemux-release = { path = "../sikemux-release" }
 sikemux-fold = { path = "../sikemux-fold" }
 sikemux-markdown = { path = "../sikemux-markdown" }
 hex = "0.4"
+regex = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 globset = "0.4"
 serde_json = { version = "1", features = ["preserve_order"] }

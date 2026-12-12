@@ -3,7 +3,7 @@
 //! Layer 1: Dynamic host/workspace literals (HOME, OS username, hostname, active workspace root,
 //! git remote URL, `owner/repo` slug, active branch, project title).
 //! Layer 2: Locally stored Agentic Vault values via `agent_vault::crypto::redaction_tokens`.
-//! Layer 3: Pattern & entropy scrubbing via `sikemux_corekit::pii_scrub` and
+//! Layer 3: Pattern & entropy scrubbing via `server::pii_scrub` and
 //! `sikemux_agents::sessions::asked::{may_hold_secret, may_hold_pii}`.
 
 use std::collections::BTreeSet;
@@ -334,7 +334,7 @@ pub(crate) fn scrub(text: &str, ctx: &ScrubContext) -> ScrubResult {
     }
 
     // Layer 3a: Regex PII/secret scrubber (shared with crash_reports patterns).
-    let pii = sikemux_corekit::pii_scrub::scrub_pii(&out);
+    let pii = super::pii_scrub::scrub_pii(&out);
     out = pii.text;
     count = count.saturating_add(pii.redactions_count);
     for cat in pii.categories {
