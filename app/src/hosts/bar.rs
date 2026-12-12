@@ -30,7 +30,7 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     let bench = cx.entity().downgrade();
     let trigger = crate::tabs::glyph_chip(
         "devices",
-        Icon::Laptop,
+        Icon::Gauge,
         match keymap::hint(actions::FocusHosts::ID, cx) {
             Some(keys) => t!("Devices — {keys}", keys = keys),
             None => t!("Devices").to_owned(),
@@ -69,7 +69,7 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             }
             popup.separator().item(
                 ui::MenuRow::new(t!("Open Devices"))
-                    .mark(move || mark((Icon::Gauge, t.text_secondary)))
+                    .mark(move || mark((Icon::Laptop, t.text_secondary)))
                     .when_some(keymap::hint(actions::FocusHosts::ID, cx), |row, hint| {
                         row.hint(hint)
                     })
