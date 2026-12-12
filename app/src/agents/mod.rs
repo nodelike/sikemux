@@ -349,6 +349,7 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
             chief_led.insert(agent.id.clone());
         }
     }
+    let (out_of_reach, listed) = by_reach(listed);
     let pinned_ids: HashSet<&str> = (input.pins.iter())
         .filter_map(|pin| pin.agent_id.as_deref())
         .collect();
@@ -379,7 +380,9 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
     projects.retain(|project| seen.insert(project.id.clone()));
     let heads: Vec<(ProjectInfo, Option<AgentRow>)> = (projects.into_iter())
         .map(|project| {
-            let chief = chief_of(&project, &agents).cloned();
+            let chief = chief_of(&project, &agents)
+                .or_else(|| chief_of(&project, &out_of_reach))
+                .cloned();
             (project, chief)
         })
         .collect();
@@ -401,10 +404,11 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
                 (remote_workers(bench, &agents, input.all_projects, &input.scope_copies)
                     .into_iter())
                 .filter_map(|worker| {
-                    let mut row = (agents.iter())
+                    let mut row = (agents.iter().chain(&out_of_reach))
                         .find(|agent| agent.id == worker.shown.agent_id)
                         .cloned()
-                        .or_else(|| crate::agents::rows::worker(worker))?;
+                        .or_else(|| crate::agents::rows::worker(worker))
+                        .filter(|row| row.reachable)?;
                     row.lead = worker.shown.lead.clone();
                     if (row.lead.as_ref()).is_some_and(|lead| chiefs.contains(lead)) {
                         row.lead = None;
@@ -564,6 +568,12 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
         held_ids,
         active,
     }
+}
+
+/// `rows` split into those on a host out of reach and the rest. No list shows the first until
+/// their host answers again.
+fn by_reach(rows: Vec<AgentRow>) -> (Vec<AgentRow>, Vec<AgentRow>) {
+    (rows.into_iter()).partition(|row| !row.reachable)
 }
 
 struct RankedTree {
@@ -2207,14 +2217,12 @@ fn agent_row(
     let worker = !agent.chief
         && (bench.project_on(&agent.place, &agent.project))
             .is_some_and(|project| project.chief.is_some());
-    let away = agent.snoozed_until.is_some() || agent.settled_at.is_some() || !agent.reachable;
+    let away = agent.snoozed_until.is_some() || agent.settled_at.is_some();
     let mark = match away {
         true => div().opacity(0.55).child(mark).into_any_element(),
         false => mark,
     };
-    let status = (agent.reachable)
-        .then(|| ui::turn_mark(&agent.id, agent.turn.as_ref()))
-        .flatten();
+    let status = ui::turn_mark(&agent.id, agent.turn.as_ref());
     let fades = status.is_none();
     let pin = (bench.chat_of(&agent.id))
         .filter(|_| !elsewhere)
@@ -2235,12 +2243,12 @@ fn agent_row(
     let place_name = (show_project && hang.depth == 0)
         .then(|| project.clone())
         .flatten();
-    let (host_tip, host) = host_tag(bench, agent, cx);
+    let host_tip = host_tip(bench, agent);
     let lead_apart = (hang.lead_apart.as_deref())
         .and_then(|lead| bench.agent_by_id(lead))
         .and_then(|lead| lead.name)
         .map(|lead| ui::meta(format!("@{lead} ›"), cx).pl(SPACE_2));
-    let first = place_name.is_none() && host.is_none() && lead_apart.is_none();
+    let first = place_name.is_none() && lead_apart.is_none();
     let name = (agent.handle())
         .map(|name| ui::meta(format!("@{name}"), cx).when(first, |name| name.pl(SPACE_2)));
     let wake = (agent.snoozed_until).map(|until| crate::agents::settled::wake_label(until, cx));
@@ -2337,7 +2345,6 @@ fn agent_row(
         }
     }))
     .children(place)
-    .children(host)
     .children(lead_apart)
     .children(name)
     .children(fold_count_pill(fold.as_ref(), cx))
@@ -2621,42 +2628,16 @@ fn chief_row(
     .into_any_element()
 }
 
-/// Where an agent on another host runs, for its row's tooltip, and the host in quiet text
-/// while it is out of reach.
-fn host_tag(
-    bench: &Workbench,
-    agent: &AgentRow,
-    cx: &App,
-) -> (Option<SharedString>, Option<gpui_kit::Div>) {
+/// Where an agent on another host runs, for its row's tooltip.
+fn host_tip(bench: &Workbench, agent: &AgentRow) -> Option<SharedString> {
     let Place::Account(key) = &agent.place else {
-        return (None, None);
+        return None;
     };
-    let host = bench.host_name(key);
-    let mut said: String = match agent.reachable {
-        true => t!("Runs on {host}", host = host),
-        false => t!("Runs on {host}, out of reach", host = host),
-    };
-    if !agent.reachable {
-        if let Some(at) = agent.last_heard {
-            let secs = sikemux_process::clock::epoch_ms().saturating_sub(at) / 1000;
-            let ago = match secs {
-                0..60 => "just now".to_owned(),
-                60..3600 => format!("{}m ago", secs / 60),
-                3600..86_400 => format!("{}h ago", secs / 3600),
-                _ => format!("{}d ago", secs / 86_400),
-            };
-            said.push_str(&format!(" · last heard {ago}"));
-        }
-    } else if let Some(hint) = agent.pressure_hint.as_deref() {
+    let mut said: String = t!("Runs on {host}", host = bench.host_name(key));
+    if let Some(hint) = agent.pressure_hint.as_deref() {
         said.push_str(&format!(" · {hint}"));
     }
-    let away = (!agent.reachable).then(|| {
-        ui::text(t!("{host} away", host = host), TEXT_2XS, FontWeight::NORMAL)
-            .flex_none()
-            .pl(SPACE_2)
-            .text_color(Tokens::get(cx).text_tertiary)
-    });
-    (Some(said.into()), away)
+    Some(said.into())
 }
 
 /// A band of light that passes once over the row each time the agent is named with `@` or
@@ -3210,7 +3191,6 @@ mod tests {
             lead: lead.map(str::to_owned),
             place: Place::This,
             reachable: true,
-            last_heard: None,
             pressure_hint: None,
             snoozed_until: None,
             settled_at: None,
@@ -3218,6 +3198,49 @@ mod tests {
             chief,
             tags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_host_out_of_reach_takes_its_agents_off_the_rail_until_it_is_back() {
+        use tree::Line::{Corner, Through, Tick};
+        let team_drawn = |temple_reached: bool| -> Vec<(String, Vec<tree::Line>)> {
+            let on_temple = |mut row: AgentRow| {
+                row.place = Place::Account("temple".into());
+                row.reachable = temple_reached;
+                row
+            };
+            let idle = AgentGroup::Idle;
+            let listed = vec![
+                row("suzi", "sike", None, false, idle, 400, 0),
+                on_temple(row("hinawa", "sike", None, false, idle, 300, 0)),
+                on_temple(row("iggy", "sike", Some("hinawa"), false, idle, 500, 0)),
+                row("wren", "sike", None, false, idle, 200, 0),
+                on_temple(row("kaya", "sike", None, false, idle, 100, 0)),
+            ];
+            let (_, listed) = by_reach(listed);
+            tree::tree(&sort_child_trees(listed), 1, &HashSet::new())
+                .into_iter()
+                .map(|placed| (placed.row.id, placed.hang.lines))
+                .collect()
+        };
+        let drawn = |rows: &[(&str, &[tree::Line])]| -> Vec<(String, Vec<tree::Line>)> {
+            (rows.iter())
+                .map(|(id, lines)| ((*id).to_owned(), lines.to_vec()))
+                .collect()
+        };
+        let reached = drawn(&[
+            ("suzi", &[Tick]),
+            ("hinawa", &[Tick]),
+            ("iggy", &[Through, Corner]),
+            ("wren", &[Tick]),
+            ("kaya", &[Corner]),
+        ]);
+        assert_eq!(team_drawn(true), reached);
+        assert_eq!(
+            team_drawn(false),
+            drawn(&[("suzi", &[Tick]), ("wren", &[Corner])])
+        );
+        assert_eq!(team_drawn(true), reached);
     }
 
     #[test]

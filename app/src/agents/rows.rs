@@ -53,8 +53,6 @@ pub struct AgentRow {
     pub place: Place,
     /// That host answers now. One that does not leaves the row as it last said.
     pub reachable: bool,
-    /// When this host last heard from it or its host, in Unix milliseconds.
-    pub last_heard: Option<u64>,
     /// Elevated or severe host pressure summary with heaviest agent culprit.
     pub pressure_hint: Option<String>,
     /// It is out of the main list until then, in Unix milliseconds.
@@ -126,10 +124,7 @@ impl Workbench {
         let mut row = rows_of(feed.view.as_ref()?)
             .find(|row| row.agent_id == id && row.project.as_deref() == Some(project))
             .and_then(|row| agent_row(row, place))?;
-        if !self.feeds.reaches(place) {
-            row.reachable = false;
-            row.last_heard = feed.away_since;
-        }
+        row.reachable = self.feeds.reaches(place);
         Some(row)
     }
 
@@ -143,10 +138,7 @@ impl Workbench {
             let mut row = rows_of(feed.view.as_ref()?)
                 .find(|row| row.agent_id == id)
                 .and_then(|row| agent_row(row, &place))?;
-            if !self.feeds.reaches(&place) {
-                row.reachable = false;
-                row.last_heard = feed.away_since;
-            }
+            row.reachable = self.feeds.reaches(&place);
             Some(row)
         })
     }
@@ -182,15 +174,11 @@ impl Workbench {
             return Vec::new();
         };
         let reachable = self.feeds.reaches(place);
-        let away_since = (!reachable).then_some(feed.away_since).flatten();
         rows_of(view)
             .filter(|row| row.project.as_deref() == Some(project))
             .filter_map(|row| {
                 let mut row = agent_row(row, place)?;
-                if !reachable {
-                    row.reachable = false;
-                    row.last_heard = away_since;
-                }
+                row.reachable = reachable;
                 Some(row)
             })
             .collect()
@@ -511,7 +499,6 @@ fn agent_row(row: &AgentShown, place: &Place) -> Option<AgentRow> {
         lead: row.lead.clone(),
         place: place.clone(),
         reachable: true,
-        last_heard: None,
         pressure_hint: None,
         snoozed_until: row.snoozed_until,
         settled_at: row.settled_at,
@@ -542,7 +529,6 @@ pub fn asked_place(
 pub fn worker(worker: &RemoteAgent) -> Option<AgentRow> {
     let mut row = agent_row(&worker.shown, &Place::Account(worker.host_id.clone()))?;
     row.reachable = worker.reachable;
-    row.last_heard = worker.last_heard;
     row.pressure_hint = worker.pressure_hint.clone();
     Some(row)
 }

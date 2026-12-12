@@ -152,7 +152,8 @@ pub(super) fn project_tree(
         && in_front
             .as_ref()
             .is_some_and(|copy| bench.strip() == Some(Strip::Project(copy.project.clone())));
-    let agents = bench.agents_of_folded(folded);
+    let mut agents = bench.agents_of_folded(folded);
+    agents.retain(|agent| agent.reachable);
     let key = folded.key();
     let front = bench.front_copy(folded).cloned();
     let closing = (front.clone())

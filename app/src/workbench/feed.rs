@@ -114,6 +114,7 @@ impl Workbench {
                     }
                     feed.reached = false;
                 }
+                self.view_rev = self.view_rev.wrapping_add(1);
                 self.watch_hosts_page();
                 self.parts
                     .redraw_set(PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE, cx);

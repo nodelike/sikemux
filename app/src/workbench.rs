@@ -169,6 +169,8 @@ pub struct Workbench {
     /// Settings, while they take the stage's place.
     pub settings: Entity<crate::settings::Settings>,
     pub feeds: crate::hosts::Feeds,
+    /// Moves on whenever what the agent rail lists may have changed: a core's view, or whether
+    /// a host is in reach.
     pub(crate) view_rev: u64,
     /// The stage's tabs while they move between one another.
     pub(crate) track: crate::track::Slide<crate::visits::Visit>,
