@@ -62,7 +62,21 @@ function rolls(seed) {
   };
 }
 const gauss = (roll) => (roll() + roll() + roll() - 1.5) * 1.15;
-const ACCENT = [162 / 255, 119 / 255, 1];
+const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+function ramp(stops) {
+  const cols = stops.map(([at, h]) => [at, hex(h)]);
+  return (x) => {
+    if (x <= cols[0][0]) return cols[0][1];
+    for (let i = 1; i < cols.length; i++) {
+      if (x <= cols[i][0]) return mix(cols[i - 1][1], cols[i][1], (x - cols[i - 1][0]) / (cols[i][0] - cols[i - 1][0]));
+    }
+    return cols[cols.length - 1][1];
+  };
+}
+const SHADE = ramp([[0.08, "#7C3AED"], [0.3, "#7C3AED"], [0.44, "#4F46E5"], [0.6, "#4F46E5"], [0.78, "#2563EB"], [0.96, "#0284C7"]]);
+const BODY = ramp([[0.08, "#8B5CF6"], [0.3, "#8B5CF6"], [0.44, "#6366F1"], [0.6, "#6366F1"], [0.78, "#60A5FA"], [0.96, "#38BDF8"]]);
+const GLINT = ramp([[0.08, "#A78BFA"], [0.3, "#A78BFA"], [0.44, "#818CF8"], [0.6, "#818CF8"], [0.78, "#93C5FD"], [0.96, "#7DD3FC"]]);
+const HAZE = ramp([[0.08, "#A855F7"], [0.5, "#7C5CF6"], [0.96, "#4F7DF5"]]);
 const rgb = (c, a = 1) => \`rgba(\${Math.round(c[0] * 255)},\${Math.round(c[1] * 255)},\${Math.round(c[2] * 255)},\${a})\`;
 const rectDist = (x, y, [a, b, d, e]) => Math.hypot(Math.max(a - x, 0, x - d), Math.max(b - y, 0, y - e));
 
@@ -117,6 +131,14 @@ window.render = async (scale) => {
     return edge * quiet;
   };
 
+  // willReadFrequently keeps these layers off the GPU, whose drawing of the dust differs from run to run.
+  const layer = () => {
+    const sheet = new OffscreenCanvas(canvas.width, canvas.height).getContext("2d", { willReadFrequently: true });
+    sheet.scale(scale, scale);
+    return sheet;
+  };
+  const haze = layer(), dust = layer();
+
   const roll = rolls(23);
   const strands = 20, perStrand = 3400, amplitude = 96, phaseShift = 0.4;
   for (let s = 0; s < strands; s++) {
@@ -152,33 +174,46 @@ window.render = async (scale) => {
       const density = m * (0.45 + 0.55 * ss(0.14, 0.86, cloud));
       const u1 = roll(), u2 = roll();
 
-      const centerFocus = Math.exp(-(((px - W * 0.5) / 185) ** 2 + ((y - ay) / 115) ** 2));
-      let col = mix([0.42, 0.43, 0.47], [0.95, 0.96, 0.99], clamp(ridge * 0.72 + fold * 0.35));
-      if (ridge > 0.72 && u1 > 0.72) col = [1, 1, 1];
-      if (ridge > 0.55 && centerFocus > 0.32 && u2 > 0.74 && u2 < 0.91) {
-        col = mix(col, ACCENT, 0.88);
+      const hue = px / W + depth * 0.05 + (u2 - 0.5) * 0.1;
+      const tone = clamp(ridge * 0.72 + fold * 0.35);
+      let col = tone < 0.5
+        ? mix(SHADE(hue), BODY(hue), tone * 2)
+        : mix(BODY(hue), GLINT(hue), tone * 2 - 1);
+      if (ridge > 0.72 && u1 > 0.72) col = GLINT(hue);
+
+      if (i % 6 === 0 && ridge > 0.4) {
+        haze.fillStyle = rgb(HAZE(hue), 0.5 * density * ridge);
+        haze.beginPath(); haze.arc(px, y, 4, 0, 6.2832); haze.fill();
       }
 
       if (u1 > 0.994 && ridge > 0.55) {
         const radius = 2 + u2 * 3.4;
         const rr = radius + 4.5;
-        const a = 0.13 * density;
-        const bc = mix([1, 1, 1], ACCENT, centerFocus * 0.35);
-        const g = ctx.createRadialGradient(px, y, 0, px, y, rr);
+        const a = 0.16 * density;
+        const bc = GLINT(hue);
+        const g = dust.createRadialGradient(px, y, 0, px, y, rr);
         g.addColorStop(0, rgb(bc, a));
         g.addColorStop(0.5, rgb(bc, a * 0.42));
         g.addColorStop(1, rgb(bc, 0));
-        ctx.fillStyle = g;
-        ctx.beginPath(); ctx.arc(px, y, rr, 0, 6.2832); ctx.fill();
+        dust.fillStyle = g;
+        dust.beginPath(); dust.arc(px, y, rr, 0, 6.2832); dust.fill();
       } else {
-        const alpha = clamp((0.06 + 0.56 * ridge * (0.45 + 0.55 * fold)) * density);
+        const veil = 1 - 0.3 * ss(0.62, 0.9, px / W);
+        const alpha = clamp((0.06 + 0.66 * ridge * (0.45 + 0.55 * fold)) * density * veil);
         if (alpha < 0.014) continue;
         const radius = 0.38 + 0.68 * (u1 ** 3) + 0.28 * ridge * fold;
-        ctx.fillStyle = rgb(col, alpha);
-        ctx.beginPath(); ctx.arc(px, y, radius, 0, 6.2832); ctx.fill();
+        dust.fillStyle = rgb(col, alpha);
+        dust.beginPath(); dust.arc(px, y, radius, 0, 6.2832); dust.fill();
       }
     }
   }
+  ctx.save();
+  ctx.resetTransform();
+  ctx.filter = "blur(" + 9 * scale + "px)";
+  ctx.globalAlpha = 0.38;
+  ctx.drawImage(haze.canvas, 0, 0);
+  ctx.restore();
+  ctx.drawImage(dust.canvas, 0, 0, W, H);
 
   // Drop well around Applications
   const size = 120, half = size / 2, r = 24;
@@ -258,7 +293,7 @@ try {
     await tab.close();
 
     execFileSync("pngquant", [
-      "--quality=80-95",
+      "--quality=80-96",
       "--speed",
       "1",
       "--force",
