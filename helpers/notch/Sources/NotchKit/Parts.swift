@@ -358,7 +358,7 @@ struct CapsuleButton: View {
                 .background(Capsule().fill(fill))
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
     }
 
@@ -380,7 +380,7 @@ struct HoverCapsule<Label: View>: View {
         Button(action: action) {
             label().background(Capsule().fill(selected ? selectedFill : hovering ? Theme.hover : .clear)).contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
     }
 }

@@ -69,7 +69,7 @@ struct Composer: View {
                     } label: {
                         Text("×").foregroundStyle(Theme.inkFaint)
                     }
-                    .buttonStyle(.plain)
+                    .plainButton()
                 }
                 .font(Theme.ui(11.5))
                 .foregroundStyle(Theme.inkDim)
@@ -103,7 +103,7 @@ struct Composer: View {
                     .frame(width: 30, height: 30)
                     .background(Circle().fill(Theme.ink))
             }
-            .buttonStyle(.plain)
+            .plainButton()
             .opacity(canSend ? 1 : 0.28)
             .disabled(!canSend)
             .padding(.leading, 3)
@@ -336,7 +336,7 @@ private struct OptionRow: View {
             .background(RoundedRectangle(cornerRadius: 9).fill(hovering ? Theme.hover : .clear))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
     }
 }

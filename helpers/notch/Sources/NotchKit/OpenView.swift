@@ -127,7 +127,7 @@ struct AgentList: View {
                     .frame(height: 30)
                     .background(Capsule().fill(Theme.accent))
                 }
-                .buttonStyle(.plain)
+                .plainButton()
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 18)
@@ -183,7 +183,7 @@ struct EntryRow: View {
                 .modifier(CalledWave(calledAt: entry.calledAt))
                 .contentShape(RoundedRectangle(cornerRadius: 12))
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
     }
 }
@@ -211,7 +211,7 @@ struct BusyRow: View {
             .background(RoundedRectangle(cornerRadius: 12).fill(hovering ? Theme.hover : .clear))
             .contentShape(RoundedRectangle(cornerRadius: 12))
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
     }
 }
@@ -362,7 +362,7 @@ struct AskCard: View {
             } label: {
                 RowLine(entry: entry, marks: marks).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .plainButton()
             AskDetail(entry: entry, darker: true).padding(.top, 10)
             AnswerButtons(store: store, island: island, entry: entry, height: 28).padding(.top, 10)
         }

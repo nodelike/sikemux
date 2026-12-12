@@ -94,6 +94,7 @@ struct IslandView: View {
         .clipShape(outline)
         .contentShape(outline)
         .shadow(color: lifted ? .black.opacity(0.7) : .clear, radius: 6)
+        .pointerCursor(!expanded && !island.isAgentList && !island.asksToConnect)
         .onHover { island.pointer(entered: $0, opensOnHover: store.settings.openWith == .hover) }
         .onTapGesture {
             guard !island.isAgentList, !island.asksToConnect else { return }

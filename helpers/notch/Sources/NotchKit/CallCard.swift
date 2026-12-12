@@ -278,7 +278,7 @@ struct CallCard: View {
                         Text("@\(about.name)").font(Theme.ui(12, .medium)).foregroundStyle(Theme.inkSoft)
                     }
                 }
-                .buttonStyle(.plain)
+                .plainButton()
             }
         }
         .font(Theme.ui(12))
@@ -306,7 +306,7 @@ struct CallCard: View {
             .background(RoundedRectangle(cornerRadius: 8).fill(Theme.raised))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline, lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .plainButton()
     }
 
     static func age(_ at: Int, now: Date = .now) -> String {
@@ -341,7 +341,7 @@ struct CallCard: View {
                     } label: {
                         tile(call.options[index]).opacity(0.72)
                     }
-                    .buttonStyle(.plain)
+                    .plainButton()
                     .accessibilityLabel(call.options[index].label)
                 }
             }
@@ -412,7 +412,7 @@ struct CallCard: View {
                 .foregroundStyle(Theme.inkDim)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .plainButton()
             if draft.actionOpen {
                 Text(action)
                     .font(Theme.mono(12))
@@ -478,7 +478,7 @@ private struct OptionRow: View {
             .background(chosen ? Theme.chosen : hovering ? Theme.hover : .clear)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .disabled(sending)
         .onHover { hovering = $0 }
     }
@@ -516,7 +516,7 @@ private struct TextButton: View {
             .background(RoundedRectangle(cornerRadius: 5).fill(hovering ? Theme.hover : .clear))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
     }
 }
@@ -536,7 +536,7 @@ private struct GoButton: View {
                 .background(RoundedRectangle(cornerRadius: 5).fill(Theme.accent))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.5)
     }
@@ -633,7 +633,7 @@ private struct CallsLine: View {
             .background(RoundedRectangle(cornerRadius: 12).fill(hovering ? Theme.hover : Theme.raised))
             .contentShape(RoundedRectangle(cornerRadius: 12))
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
         .padding(.bottom, 4)
     }
@@ -691,7 +691,7 @@ private struct CallRow: View {
             .frame(height: 36)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
         .opacity(hovering ? 0.85 : 1)
     }
