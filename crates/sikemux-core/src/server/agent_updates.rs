@@ -303,14 +303,26 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
                     false => sikemux_view::chat::SignInState::Waiting,
                 };
                 super::sign_in_asks::harness_moved(&core, def.kind, None, false, state);
+                super::hosts::machine::broadcast_harness_state(&core, def.kind, false, ready, None);
             }
-            Some(reason) => super::sign_in_asks::harness_moved(
-                &core,
-                def.kind,
-                None,
-                true,
-                sikemux_view::chat::SignInState::Failed { reason },
-            ),
+            Some(reason) => {
+                super::sign_in_asks::harness_moved(
+                    &core,
+                    def.kind,
+                    None,
+                    true,
+                    sikemux_view::chat::SignInState::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                super::hosts::machine::broadcast_harness_state(
+                    &core,
+                    def.kind,
+                    true,
+                    false,
+                    Some(reason),
+                );
+            }
         }
         core.changed(What::View);
         core.changed(What::Read(Topic::AgentStatus));

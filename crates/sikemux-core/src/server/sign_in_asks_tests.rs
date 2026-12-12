@@ -286,3 +286,223 @@ async fn completing_connector_and_harness_sign_in_wakes_idle_sleeping_and_stoppe
         "expected Codex wakeup message, got: {worker_mail:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn emit_harness_card_and_harness_state_push_clear_expired_auth_and_wake_agent() {
+    use std::time::Duration;
+
+    use super::super::hosts::machine::{
+        CliRoom, HarnessStateParams, HostPressure, HostStatus, PROTOCOL_GEN,
+    };
+    use super::super::remote::{AdmittedBy, StoredLink};
+    use super::super::remote_state::RemoteParts;
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use super::super::{socket, ServerConfig};
+    use sikemux_process::sync::Locked;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let config = ServerConfig {
+        data_dir: Some(dir.path().to_owned()),
+        ..ServerConfig::new(std::path::PathBuf::new())
+    };
+    let core = Core::built(config, socket::not_listening(), 0).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+
+    let draft = json!({
+        "id": "lead-1",
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "lead",
+        "permissionMode": "auto",
+        "asleep": true,
+    });
+    core.workspaces()
+        .put_agent_draft(draft.as_object().cloned().unwrap())
+        .unwrap();
+
+    let nexus = StoredLink {
+        id: "nexus-host-key".into(),
+        name: "nexus".into(),
+        platform: "macos".into(),
+        kind: None,
+        linked_at: 100,
+        last_seen: None,
+        addresses: vec!["127.0.0.1:1".into()],
+    };
+    core.remote().inner.locked().stored.enabled = true;
+    core.remote()
+        .add_link(nexus.clone(), AdmittedBy::Ticket)
+        .unwrap();
+
+    // Non-own host must be refused by emit_harness_card.
+    let foreign = StoredLink {
+        id: "stranger-host".into(),
+        name: "stranger".into(),
+        ..nexus.clone()
+    };
+    assert!(emit_harness_card(
+        &core,
+        "lead-1",
+        "claude",
+        Some(&foreign),
+        Some(false),
+        true,
+        "sign back in"
+    )
+    .await
+    .is_err());
+
+    // Seed expired remote status for (nexus, claude), then auto-emit a reauth card.
+    core.hosts().machines.record_status_at(
+        nexus.id.clone(),
+        HostStatus {
+            protocol_gen: PROTOCOL_GEN,
+            os: "macos".into(),
+            arch: "arm64".into(),
+            kind: None,
+            cores: 8,
+            memory_total: 8 << 30,
+            memory_used: 4 << 30,
+            disk_free: 100 << 30,
+            pressure: HostPressure::default(),
+            active_agents: 0,
+            builds_in_use: 0,
+            clis: vec![CliRoom {
+                cli: "claude".into(),
+                room_pct: 0,
+                auth_expired: true,
+                auth_verified_at: None,
+            }],
+            capabilities: Vec::new(),
+            tools: Vec::new(),
+            heaviest_agent: None,
+            browser_home: false,
+        },
+        500,
+    );
+    assert!(core
+        .hosts()
+        .machines
+        .auth_expired_at(&nexus.id, "claude")
+        .is_some());
+
+    let shown = emit_harness_card(
+        &core,
+        "lead-1",
+        "claude",
+        Some(&nexus),
+        Some(false),
+        true,
+        "Sign back in to claude on nexus to run a worker there",
+    )
+    .await
+    .unwrap();
+    assert_eq!(shown["needsSignIn"], json!(true));
+    assert_eq!(shown["shown"], json!(true));
+    assert_eq!(shown["cli"], json!("claude"));
+    assert_eq!(shown["host"], json!("nexus"));
+    assert_eq!(shown["missing"], json!(false));
+    assert_eq!(shown["reauth"], json!(true));
+    let (card, _) = waiting(&core, "lead-1").expect("auto-emitted card is open");
+    assert_eq!(card.harnesses.len(), 1);
+    assert_eq!(card.harnesses[0].host_id.as_deref(), Some("nexus-host-key"));
+    assert_eq!(card.harnesses[0].state, SignInState::Waiting);
+
+    // Peer pushes HarnessState over iroh once sign-in finishes.
+    super::super::hosts::machine::harness_state_here(
+        &core,
+        &nexus.id,
+        HarnessStateParams {
+            kind: "claude".into(),
+            missing: false,
+            signed_in: true,
+            failed: None,
+        },
+    )
+    .unwrap();
+
+    // Expired flag and cached peer status clear immediately, card resolves, and lead wakes up.
+    assert!(core
+        .hosts()
+        .machines
+        .auth_expired_at(&nexus.id, "claude")
+        .is_none());
+    let updated = core.hosts().machines.get(&nexus.id).unwrap();
+    assert!(!updated.is_cli_auth_expired("claude"));
+    assert_eq!(updated.cli_room("claude"), Some(100));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if waiting(&core, "lead-1").is_none()
+                && !super::super::messages::waiting_texts(&core, "lead-1").is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("HarnessState push must resolve card and wake waiting lead");
+
+    let mail = super::super::messages::waiting_texts(&core, "lead-1");
+    assert!(
+        mail.iter()
+            .any(|text| text.contains("The person signed in to Claude on nexus")),
+        "expected remote wakeup message, got: {mail:?}"
+    );
+}
+
+#[tokio::test]
+async fn sign_in_tool_reauth_forces_waiting_card_for_own_linked_host() {
+    use super::super::remote::{AdmittedBy, StoredLink};
+    use super::super::remote_state::RemoteParts;
+    use sikemux_process::sync::Locked;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(
+        Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .unwrap(),
+    );
+    let temple = StoredLink {
+        id: "temple-host-key".into(),
+        name: "temple".into(),
+        platform: "linux".into(),
+        kind: None,
+        linked_at: 100,
+        last_seen: None,
+        addresses: vec!["127.0.0.1:1".into()],
+    };
+    core.remote().inner.locked().stored.enabled = true;
+    core.remote().add_link(temple, AdmittedBy::Ticket).unwrap();
+
+    // Even without an auth_expired flag, reauth: true emits an open card targeting temple.
+    let request = HarnessRequest {
+        id: "2".into(),
+        method: "plugins.signin".into(),
+        params: json!({
+            "harnesses": ["claude"],
+            "host": "temple",
+            "reauth": true,
+            "why": "refresh expired Claude OAuth on temple"
+        }),
+        agent_id: Some("agent-reauth".into()),
+        project: String::new(),
+    };
+    let answer = tool(&core, &request).await.unwrap();
+    assert_eq!(answer["shown"], json!(true));
+    let (card, _) = waiting(&core, "agent-reauth").expect("reauth card must stay open");
+    assert_eq!(card.harnesses[0].kind, "claude");
+    assert_eq!(
+        card.harnesses[0].host_id.as_deref(),
+        Some("temple-host-key")
+    );
+    assert_eq!(card.harnesses[0].state, SignInState::Waiting);
+}

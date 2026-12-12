@@ -366,14 +366,42 @@ impl Machines {
         self.auth_expired.locked().remove(&key);
         self.auth_verified
             .locked()
-            .entry(key)
+            .entry(key.clone())
             .and_modify(|prev| *prev = (*prev).max(at))
             .or_insert(at);
+        if host != LOCAL_KEY {
+            if let Some(peer) = self.peers.locked().get_mut(host) {
+                if let Some(entry) = peer
+                    .status
+                    .clis
+                    .iter_mut()
+                    .find(|entry| entry.cli.eq_ignore_ascii_case(&key.1))
+                {
+                    entry.auth_expired = false;
+                    entry.auth_verified_at = Some(at);
+                    if entry.room_pct == 0 {
+                        entry.room_pct = 100;
+                    }
+                } else {
+                    peer.status.clis.push(CliRoom {
+                        cli: key.1,
+                        room_pct: 100,
+                        auth_expired: false,
+                        auth_verified_at: Some(at),
+                    });
+                    peer.status.clis.sort_by(|a, b| a.cli.cmp(&b.cli));
+                }
+            }
+        }
     }
 
     pub(crate) fn auth_expired_at(&self, host: &str, cli: &str) -> Option<u64> {
         let key = (host.to_owned(), cli_key(cli));
         self.auth_expired.locked().get(&key).map(|entry| entry.at)
+    }
+
+    pub(crate) fn is_local_auth_expired(&self, cli: &str) -> bool {
+        self.auth_expired_at(LOCAL_KEY, cli).is_some()
     }
 
     pub(crate) fn has_local_auth_expired(&self) -> bool {
@@ -900,6 +928,74 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         clis: signed_in_clis_here(core, epoch_ms()),
         browser_home: core.window().is_open(),
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HarnessStateParams {
+    pub(crate) kind: String,
+    pub(crate) missing: bool,
+    pub(crate) signed_in: bool,
+    #[serde(default)]
+    pub(crate) failed: Option<String>,
+}
+
+/// Pushes a local harness install or sign-in update to every own linked host so open remote
+/// sign-in cards fold and cached auth-expired flags clear without polling.
+pub(crate) fn broadcast_harness_state(
+    core: &Core,
+    kind: &str,
+    missing: bool,
+    signed_in: bool,
+    failed: Option<String>,
+) {
+    let params = params_of::<asks::HarnessState>(&HarnessStateParams {
+        kind: kind.to_owned(),
+        missing,
+        signed_in,
+        failed,
+    });
+    let about = format!("harness:{kind}");
+    for link in core.remote().links() {
+        super::post(
+            core,
+            &link.id,
+            super::Sending::new(asks::HarnessState::METHOD, params.clone())
+                .keyed(about.clone())
+                .about(&about),
+        );
+    }
+}
+
+pub(crate) fn harness_state_here(
+    core: &Core,
+    host: &str,
+    params: HarnessStateParams,
+) -> super::link::Answer {
+    if params.signed_in {
+        core.hosts()
+            .machines
+            .note_auth_verified(host, &params.kind, epoch_ms());
+        core.changed(What::Read(Topic::Hosts));
+    }
+    let state = match (params.signed_in, params.failed) {
+        (true, _) => sikemux_view::chat::SignInState::SignedIn,
+        (false, Some(reason)) => sikemux_view::chat::SignInState::Failed { reason },
+        (false, None) => sikemux_view::chat::SignInState::Waiting,
+    };
+    super::super::sign_in_asks::harness_moved(
+        core,
+        &params.kind,
+        Some(host),
+        params.missing,
+        state,
+    );
+    if let Some(core_arc) = core.arc() {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            ask_status(&core_arc, host);
+        }
+    }
+    Ok(serde_json::Value::Null)
 }
 
 pub(super) async fn status_answer(core: &Arc<Core>) -> Result<serde_json::Value, String> {

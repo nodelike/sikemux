@@ -428,12 +428,42 @@ pub(crate) enum Target {
     },
 }
 
+#[derive(Debug)]
+pub(crate) struct SignInNeeded {
+    pub(crate) link: StoredLink,
+    pub(crate) cli: String,
+    pub(crate) auth_expired: bool,
+    pub(crate) detail: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum PlaceError {
+    NeedsSignIn(Box<SignInNeeded>),
+    Other(String),
+}
+
+impl std::fmt::Display for PlaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedsSignIn(needed) => f.write_str(&needed.detail),
+            Self::Other(detail) => f.write_str(detail),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PickedCli {
     candidate: RoleCandidate,
     chain_index: usize,
     room: u8,
     first_skip: Option<String>,
+}
+
+struct CliReject {
+    reason: String,
+    /// First non-custom candidate blocked by auth-expired or signed-out when no candidate
+    /// on this host was merely at 0% quota room. Holds `(cli, auth_expired)`.
+    sign_in_needed: Option<(String, bool)>,
 }
 
 struct Candidate {
@@ -471,9 +501,11 @@ fn pick_cli_for_host(
     status: &HostStatus,
     plan: &PlacementPlan,
     is_remote: bool,
-) -> Result<PickedCli, String> {
+) -> Result<PickedCli, CliReject> {
     let mut first_skip: Option<String> = None;
     let mut rejections: Vec<String> = Vec::new();
+    let mut first_auth_issue: Option<(String, bool)> = None;
+    let mut any_quota_full = false;
     for (index, candidate) in plan.candidates.iter().enumerate() {
         if candidate.provider.is_some() {
             if is_remote {
@@ -495,6 +527,9 @@ fn pick_cli_for_host(
             if first_skip.is_none() {
                 first_skip = Some("auth expired".into());
             }
+            if first_auth_issue.is_none() {
+                first_auth_issue = Some((candidate.cli.clone(), true));
+            }
             rejections.push(format!("{} auth expired", candidate.cli));
             continue;
         }
@@ -508,6 +543,7 @@ fn pick_cli_for_host(
                 });
             }
             Some(0) => {
+                any_quota_full = true;
                 if first_skip.is_none() {
                     first_skip = Some("0% room".into());
                 }
@@ -517,62 +553,63 @@ fn pick_cli_for_host(
                 if first_skip.is_none() {
                     first_skip = Some("not signed in".into());
                 }
+                if first_auth_issue.is_none() {
+                    first_auth_issue = Some((candidate.cli.clone(), false));
+                }
                 rejections.push(format!("{} not signed in", candidate.cli));
             }
             Some(_) => {}
         }
     }
-    if rejections.is_empty() {
-        Err("no cli candidates".into())
+    let reason = if rejections.is_empty() {
+        "no cli candidates".into()
     } else {
-        Err(rejections.join(", "))
-    }
+        rejections.join(", ")
+    };
+    Err(CliReject {
+        reason,
+        sign_in_needed: (!any_quota_full).then_some(first_auth_issue).flatten(),
+    })
 }
 
-fn filter_reason(
-    status: &HostStatus,
-    plan: &PlacementPlan,
-    req: &Requirements,
-    is_remote: bool,
-) -> Result<PickedCli, String> {
+fn host_constraint_reason(status: &HostStatus, req: &Requirements) -> Option<String> {
     if status.protocol_gen != PROTOCOL_GEN {
-        return Err(format!(
+        return Some(format!(
             "update peer (protocolGen {} != {PROTOCOL_GEN})",
             status.protocol_gen
         ));
     }
-    let picked = pick_cli_for_host(status, plan, is_remote)?;
     if status.pressure.memory == PressureLevel::Severe {
-        return Err("memory pressure severe".into());
+        return Some("memory pressure severe".into());
     }
     if status.pressure.disk == PressureLevel::Severe {
-        return Err("disk pressure severe".into());
+        return Some("disk pressure severe".into());
     }
     if status.disk_free > 0 && status.disk_free < MIN_DISK_FREE {
         let free_gb = status.disk_free / GIB;
-        return Err(format!("only {free_gb} GB disk free (<10 GB)"));
+        return Some(format!("only {free_gb} GB disk free (<10 GB)"));
     }
     if let Some(os) = req.os {
         if !status.os.eq_ignore_ascii_case(os) {
-            return Err(format!("os {} != {os}", status.os));
+            return Some(format!("os {} != {os}", status.os));
         }
     }
     if let Some(arch) = req.arch {
         if !status.arch.eq_ignore_ascii_case(arch) {
-            return Err(format!("arch {} != {arch}", status.arch));
+            return Some(format!("arch {} != {arch}", status.arch));
         }
     }
     for cap in &req.capabilities {
         if !status.has_capability(cap) {
-            return Err(format!("missing capability {cap}"));
+            return Some(format!("missing capability {cap}"));
         }
     }
     for tool in &req.tools {
         if !status.has_tool(tool) {
-            return Err(format!("missing tool {tool}"));
+            return Some(format!("missing tool {tool}"));
         }
     }
-    Ok(picked)
+    None
 }
 
 struct ScoreContext {
@@ -692,11 +729,16 @@ fn select_host(
     hosts: Vec<HostInput>,
     mut rejected: Vec<String>,
     params: &SelectParams<'_>,
-) -> Result<SelectedHost, String> {
+) -> Result<SelectedHost, PlaceError> {
     let mut candidates: Vec<Candidate> = Vec::new();
+    let mut sign_in_fallbacks: Vec<(StoredLink, String, bool, u64)> = Vec::new();
     for host in hosts {
         let is_remote = host.link.is_some();
-        match filter_reason(&host.status, params.plan, params.req, is_remote) {
+        if let Some(why) = host_constraint_reason(&host.status, params.req) {
+            rejected.push(format!("{}: {why}", host.name));
+            continue;
+        }
+        match pick_cli_for_host(&host.status, params.plan, is_remote) {
             Ok(picked) => {
                 candidates.push(Candidate {
                     key: host.key,
@@ -709,7 +751,13 @@ fn select_host(
                     picked,
                 });
             }
-            Err(why) => rejected.push(format!("{}: {why}", host.name)),
+            Err(reject) => {
+                rejected.push(format!("{}: {}", host.name, reject.reason));
+                if let (Some(link), Some((cli, auth_expired))) = (host.link, reject.sign_in_needed)
+                {
+                    sign_in_fallbacks.push((link, cli, auth_expired, host.status.memory_free()));
+                }
+            }
         }
     }
 
@@ -736,11 +784,26 @@ fn select_host(
             .map(|item| item.cli.as_str())
             .collect::<Vec<_>>()
             .join("/");
-        return Err(format!(
+        let detail = format!(
             "No eligible host matched {} for {wanted}: {}",
             params.selector_label,
             rejected.join("; ")
-        ));
+        );
+        if !sign_in_fallbacks.is_empty() {
+            sign_in_fallbacks.sort_by(|a, b| {
+                b.2.cmp(&a.2)
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.0.name.cmp(&b.0.name))
+            });
+            let (link, cli, auth_expired, _) = sign_in_fallbacks.remove(0);
+            return Err(PlaceError::NeedsSignIn(Box::new(SignInNeeded {
+                link,
+                cli,
+                auth_expired,
+                detail,
+            })));
+        }
+        return Err(PlaceError::Other(detail));
     }
 
     let soft_os = params
@@ -893,7 +956,7 @@ fn active_foreign_workers_on(core: &Core, host_id: &str) -> u32 {
 ///
 /// Reserves an in-flight dispatch slot (30 s TTL) on the chosen host before returning so
 /// concurrent spawns in the same turn spread across peers instead of dogpiling.
-pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Target, String> {
+pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Target, PlaceError> {
     let trimmed = request.host.trim();
     let reserved_word = trimmed.eq_ignore_ascii_case("auto")
         || trimmed.eq_ignore_ascii_case("this")
@@ -916,9 +979,9 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
                     _guard: guard,
                 })
             }
-            Err(why) => Err(format!(
+            Err(why) => Err(PlaceError::Other(format!(
                 "{why}. You can also pass \"auto\" or a selector like \"linux\", \"linux/x86_64\", \"macos\", \"gpu\", or \"docker\""
-            )),
+            ))),
         };
     };
     let mut req = match selector {

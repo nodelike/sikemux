@@ -348,6 +348,9 @@ pub(crate) async fn antigravity_sign_in(
             Some(_) | None => AgentStatus::Unknown,
         };
     }
+    if let Some((name, value)) = antigravity::file_store(None) {
+        command.env(name, value);
+    }
     let keyed = providers
         .get("GEMINI_API_KEY")
         .is_some_and(|key| !key.trim().is_empty());

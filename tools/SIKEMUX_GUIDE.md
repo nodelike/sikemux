@@ -810,10 +810,14 @@ For anything else, run the `aws` CLI yourself, read-only.
 
 ## connectors: Pull requests, CI logs and SigNoz logs
 
-- A connector refuses because its sign-in failed: call `sign_in` with every
-  connector you need, by id or name, and `why` in a few words. A card in your
-  chat, and your lead's, signs the person in. End your turn; you are messaged
-  once all of them are back.
+- A connector refuses because its sign-in failed, or an agent CLI harness is
+  missing, signed out, or has expired OAuth (locally or on one of your own
+  linked hosts): call `sign_in` with `connectors` and/or `harnesses`, optional
+  `host` (an own linked host name or key; installs missing CLIs and runs remote
+  sign-in directly from the card), optional `reauth: true` when a CLI's OAuth
+  token expired even if its status check still looks signed in, and `why` in a
+  few words. A card in your chat, and your lead's, handles it. End your turn;
+  you are messaged once all of them are ready.
 - Whenever you need the person signed in, call `sign_in` yourself, even if
   another agent already asked. Never send them to Settings or to another chat's
   card.
@@ -1043,7 +1047,7 @@ naming the `commit` that did it, or none when it needed no change.
 
 `agent_list` includes a `hosts` summary whenever linked hosts exist, showing OS/arch, free memory, pressure, active work, cached build tools and signed-in CLIs. `agent_spawn` with `host` accepts a linked host's name or key, `"auto"` for burst-safe automatic placement, or an OS/arch/capability/tool selector such as `"linux"`, `"linux/x86_64"`, `"linux/arm64"`, `"macos"`, `"gpu"`, or `"docker"`. Even when `host` is omitted, Sikemux keeps a solitary spawn on an idle local host, then automatically bursts parallel workers, local builds, elevated pressure, or OS-targeted tasks onto healthy linked peers (walking a role's fallback CLI chain on peers unless `cli` is explicitly pinned). Auto-placement filters out peers with incompatible protocol versions, missing CLI room, severe memory/disk pressure, or under 10 GB free disk, keeps heavy Rust/native builds off 8 GB or smaller peers when larger hosts are eligible, keeps interactive browser/simulator tasks on hosts with `desk`/`sim`, reserves in-flight dispatches so parallel spawns fan out cleanly across peers, and returns `placedBecause`.
 
-Remote workers start on the chosen host's own sign-in for `cli` in a worktree cut from your commit: your unpushed commits go with it, and uncommitted work stays behind unless you pass `uncommitted: true` in a checkout only you work in. Its name comes with the host's, such as `@Otter on studio`. A remote worker lands back onto your branch with `git_commit` `land: true` (and optional `push: true`): Sikemux bundles its commits back to your host's land queue, where checks and push run using your host's credentials — remote hosts need no GitHub keys. Unlanded commits also come back at turn end on a branch named like `sikemux/studio/otter`. `agent_send` with `runOn` works on remote workers too. If a linked host drops mid-turn, the worker is marked `unreachable` with its `lastHeard` time; Sikemux never silently replays ambiguous in-flight turns. A host with 8 GB or less can't build the Rust core, so send it light work. `agent_spawn` with `resume` set to a closed worker's name reopens it there.
+Remote workers start on the chosen host's own sign-in for `cli` in a worktree cut from your commit: your unpushed commits go with it, and uncommitted work stays behind unless you pass `uncommitted: true` in a checkout only you work in. If a target host is missing that CLI, signed out, or has expired OAuth, `agent_spawn` automatically emits an inline install/sign-in card targeting that own linked host (`needsSignIn: true`) and wakes you once the person finishes from the card. Its name comes with the host's, such as `@Otter on studio`. A remote worker lands back onto your branch with `git_commit` `land: true` (and optional `push: true`): Sikemux bundles its commits back to your host's land queue, where checks and push run using your host's credentials (remote hosts need no GitHub keys). Unlanded commits also come back at turn end on a branch named like `sikemux/studio/otter`. `agent_send` with `runOn` works on remote workers too. If a linked host drops mid-turn, the worker is marked `unreachable` with its `lastHeard` time; Sikemux never silently replays ambiguous in-flight turns. A host with 8 GB or less can't build the Rust core, so send it light work. `agent_spawn` with `resume` set to a closed worker's name reopens it there.
 
 ### Finding and resuming an earlier session
 

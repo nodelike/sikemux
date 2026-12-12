@@ -565,6 +565,13 @@ async fn run(
                 false,
                 sikemux_view::chat::SignInState::SignedIn,
             );
+            super::hosts::machine::broadcast_harness_state(
+                core,
+                account.agent.as_str(),
+                false,
+                true,
+                None,
+            );
             core.changed(What::Read(Topic::AgentStatus));
             Ok(())
         }

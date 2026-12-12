@@ -239,7 +239,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     super::hosts::place::AutoMode::Explicit
                 };
                 blocking(move || {
-                    super::hosts::place::resolve(
+                    Ok(super::hosts::place::resolve(
                         &core,
                         super::hosts::place::PlaceRequest {
                             host: &host,
@@ -250,10 +250,10 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                             prompt: &prompt,
                             title: title.as_deref(),
                         },
-                    )
-                    .map_err(Into::into)
+                    ))
                 })
                 .await
+                .map_err(|error| error.to_string())?
             };
             match resolved {
                 Ok(super::hosts::place::Target::ExplicitRemote { link, _guard }) => {
@@ -281,9 +281,38 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                 }) => {
                     placed_local = Some(((!auto_omitted).then_some(placed_because), _guard));
                 }
-                Err(error) => {
+                Err(super::hosts::place::PlaceError::NeedsSignIn(needed)) => {
                     if !auto_omitted {
-                        return Err(error.to_string());
+                        if super::sign_in_asks::resolve_harness(&needed.cli).is_some() {
+                            let why = if needed.auth_expired {
+                                format!(
+                                    "Sign back in to {} on {} to run a worker there",
+                                    needed.cli, needed.link.name
+                                )
+                            } else {
+                                format!(
+                                    "Set up or sign in to {} on {} to run a worker there",
+                                    needed.cli, needed.link.name
+                                )
+                            };
+                            let missing_hint = needed.auth_expired.then_some(false);
+                            return super::sign_in_asks::emit_harness_card(
+                                core,
+                                &lead_id,
+                                &needed.cli,
+                                Some(&needed.link),
+                                missing_hint,
+                                needed.auth_expired,
+                                &why,
+                            )
+                            .await;
+                        }
+                        return Err(needed.detail);
+                    }
+                }
+                Err(super::hosts::place::PlaceError::Other(error)) => {
+                    if !auto_omitted {
+                        return Err(error);
                     }
                 }
             }

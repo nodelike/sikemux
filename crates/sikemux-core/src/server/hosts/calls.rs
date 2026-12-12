@@ -68,6 +68,7 @@ host_asks! {
     Receipt "receipt" ReceiptParams;
     Workers "workers" route::WorkersParams;
     Status "status" machine::StatusParams;
+    HarnessState "harnessState" machine::HarnessStateParams;
     LeadMoved "leadMoved" rehome::LeadMovedParams;
     HandOffChief "handOffChief" rehome::HandOffParams;
     ChiefCopy "chiefCopy" chief_copy::ChiefCopy;
@@ -232,6 +233,9 @@ async fn dispatch(
         Status::METHOD => {
             read::<Status>(params)?;
             machine::status_answer(core).await
+        }
+        HarnessState::METHOD => {
+            machine::harness_state_here(core, host, read::<HarnessState>(params)?)
         }
         Happened::METHOD => answered(route::happened_here(core, host, read::<Happened>(params)?)),
         Team::METHOD => answered(route::team_here(core, host, read::<Team>(params)?)),

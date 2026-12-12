@@ -727,7 +727,7 @@ fn placement_skips_auth_expired_cli_and_walks_fallback_or_healthy_host() {
     .err()
     .expect("strict claude rejects expired host");
     assert!(
-        err.contains("claude auth expired"),
+        err.to_string().contains("claude auth expired"),
         "unexpected error: {err}"
     );
 }
@@ -841,4 +841,203 @@ fn host_summaries_surface_auth_expired_instead_of_ok() {
         .machines
         .note_auth_verified(LOCAL_KEY, "claude", 2_000);
     assert!(!status_here(&core).is_cli_auth_expired("claude"));
+}
+
+#[test]
+fn select_host_returns_needs_sign_in_only_when_matching_peer_lacks_auth() {
+    let local_mac = host_status("macos", 10, 32, 0, &[("claude", 100)], &["cargo"]);
+    let mut temple_expired = host_status("linux", 16, 32, 0, &[("claude", 0)], &["cargo"]);
+    temple_expired.clis[0].auth_expired = true;
+    let plan = role_plan("engineering", true, &[("claude", None, None)]);
+    let linux_req = Requirements {
+        os: Some("linux"),
+        ..Default::default()
+    };
+
+    // Case A: matching linux peer has expired claude auth -> PlaceError::NeedsSignIn (reauth).
+    let err = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: local_mac.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "temple".to_owned(),
+                name: "temple".to_owned(),
+                link: Some(link("temple", "temple")),
+                status: temple_expired,
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "linux",
+            mode: AutoMode::Explicit,
+            plan: &plan,
+            req: &linux_req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .err()
+    .expect("must fail when only matching linux peer has expired auth");
+    match err {
+        PlaceError::NeedsSignIn(needed) => {
+            assert_eq!(needed.link.name, "temple");
+            assert_eq!(needed.cli, "claude");
+            assert!(needed.auth_expired);
+        }
+        PlaceError::Other(other) => panic!("expected NeedsSignIn, got Other: {other}"),
+    }
+
+    // Case B: matching linux peer lacks signed-in codex -> PlaceError::NeedsSignIn (auth_expired=false).
+    let temple_no_codex = host_status("linux", 16, 32, 0, &[("claude", 100)], &["cargo"]);
+    let codex_plan = role_plan("engineering", true, &[("codex", None, None)]);
+    let err = select_host(
+        vec![HostInput {
+            key: "temple".to_owned(),
+            name: "temple".to_owned(),
+            link: Some(link("temple", "temple")),
+            status: temple_no_codex,
+            warm_repo: true,
+            active_load: 0,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "linux",
+            mode: AutoMode::Explicit,
+            plan: &codex_plan,
+            req: &linux_req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .err()
+    .expect("must fail when codex is not signed in on temple");
+    match err {
+        PlaceError::NeedsSignIn(needed) => {
+            assert_eq!(needed.link.name, "temple");
+            assert_eq!(needed.cli, "codex");
+            assert!(!needed.auth_expired);
+        }
+        PlaceError::Other(other) => panic!("expected NeedsSignIn, got Other: {other}"),
+    }
+
+    // Case C: matching linux peer is signed in at 0% quota room -> PlaceError::Other (NOT NeedsSignIn!).
+    let temple_zero_room = host_status("linux", 16, 32, 0, &[("claude", 0)], &["cargo"]);
+    let err = select_host(
+        vec![HostInput {
+            key: "temple".to_owned(),
+            name: "temple".to_owned(),
+            link: Some(link("temple", "temple")),
+            status: temple_zero_room,
+            warm_repo: true,
+            active_load: 0,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "linux",
+            mode: AutoMode::Explicit,
+            plan: &plan,
+            req: &linux_req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .err()
+    .expect("must fail on 0% quota room");
+    assert!(
+        matches!(err, PlaceError::Other(_)),
+        "0% quota room must never emit a sign-in card, got: {err:?}"
+    );
+
+    // Case D: peer missing required capability -> PlaceError::Other (NOT NeedsSignIn).
+    let gpu_req = Requirements {
+        capabilities: vec!["gpu".into()],
+        ..Default::default()
+    };
+    let temple_no_gpu = host_status("linux", 16, 32, 0, &[], &["cargo"]);
+    let err = select_host(
+        vec![HostInput {
+            key: "temple".to_owned(),
+            name: "temple".to_owned(),
+            link: Some(link("temple", "temple")),
+            status: temple_no_gpu,
+            warm_repo: true,
+            active_load: 0,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "gpu",
+            mode: AutoMode::Explicit,
+            plan: &plan,
+            req: &gpu_req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .err()
+    .expect("must fail when no peer has gpu capability");
+    assert!(
+        matches!(err, PlaceError::Other(_)),
+        "missing host capability must not emit a sign-in card, got: {err:?}"
+    );
+}
+
+#[test]
+fn classify_remote_auth_refusal_handles_new_and_legacy_peer_messages() {
+    use crate::server::hosts::spawn::{classify_remote_auth_refusal, RemoteAuthIssue};
+
+    assert_eq!(
+        classify_remote_auth_refusal("@Otter did not start on nexus: codex is not set up there"),
+        Some(RemoteAuthIssue::MissingCli)
+    );
+    assert_eq!(
+        classify_remote_auth_refusal("@Otter did not start on temple: claude auth expired there"),
+        Some(RemoteAuthIssue::AuthExpired)
+    );
+    assert_eq!(
+        classify_remote_auth_refusal("@Otter did not start on nexus: claude is signed out there"),
+        Some(RemoteAuthIssue::SignedOut)
+    );
+    assert_eq!(
+        classify_remote_auth_refusal(
+            "@Otter did not start on nexus: claude is signed in to no account there; the person signs in from Sikemux's Settings on that host"
+        ),
+        Some(RemoteAuthIssue::SignedOut)
+    );
+    assert_eq!(
+        classify_remote_auth_refusal("@Otter did not start on nexus: branch already exists"),
+        None
+    );
 }

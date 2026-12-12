@@ -95,8 +95,26 @@ pub(crate) async fn spawn_on(
     let uncommitted = matches!(params.get("uncommitted"), Some(Value::Bool(true)));
     let agent_id = crate::server::names::new_agent_id();
     let task = text(params, "title").map(str::to_owned);
-    let (lead, cwd, named, provider, model, effort, resolved_role) = {
-        let (core, request, agent_id) = (core.clone(), request.clone(), agent_id.clone());
+    struct ReadySetup<L, N> {
+        lead: L,
+        cwd: std::path::PathBuf,
+        named: N,
+        provider: String,
+        model: Option<String>,
+        effort: Option<String>,
+        resolved_role: Option<crate::server::role_routing::ResolvedRole>,
+    }
+    enum TargetSetup<L, N> {
+        Ready(Box<ReadySetup<L, N>>),
+        AuthExpired(String),
+    }
+    let setup = {
+        let (core, request, agent_id, lead_id) = (
+            core.clone(),
+            request.clone(),
+            agent_id.clone(),
+            lead_id.clone(),
+        );
         let cli = text(params, "cli").map(str::to_lowercase);
         let (explicit_model, explicit_effort, role_param) = (
             explicit_model.clone(),
@@ -168,6 +186,15 @@ pub(crate) async fn spawn_on(
                     (provider, explicit_model, explicit_effort, None)
                 }
             };
+            if core
+                .hosts()
+                .machines
+                .auth_expired_at(&link_id, &provider)
+                .is_some()
+                && crate::server::sign_in_asks::resolve_harness(&provider).is_some()
+            {
+                return Ok(TargetSetup::AuthExpired(provider));
+            }
             let named = local::hire(
                 &core,
                 Worker {
@@ -180,10 +207,45 @@ pub(crate) async fn spawn_on(
                     task: task.as_deref(),
                 },
             )?;
-            Ok((lead, cwd, named, provider, model, effort, resolved_role))
+            Ok(TargetSetup::Ready(Box::new(ReadySetup {
+                lead,
+                cwd,
+                named,
+                provider,
+                model,
+                effort,
+                resolved_role,
+            })))
         })
         .await
         .map_err(|error| error.to_string())?
+    };
+    let (lead, cwd, named, provider, model, effort, resolved_role) = match setup {
+        TargetSetup::AuthExpired(provider) => {
+            let why = format!(
+                "Sign back in to {provider} on {} to run a worker there",
+                link.name
+            );
+            return crate::server::sign_in_asks::emit_harness_card(
+                core,
+                &lead_id,
+                &provider,
+                Some(&link),
+                Some(false),
+                true,
+                &why,
+            )
+            .await;
+        }
+        TargetSetup::Ready(ready) => (
+            ready.lead,
+            ready.cwd,
+            ready.named,
+            ready.provider,
+            ready.model,
+            ready.effort,
+            ready.resolved_role,
+        ),
     };
     let lead_id = request.agent_id.clone().unwrap_or_default();
     crate::server::spawn::rename_in(core, &lead_id);
@@ -238,11 +300,13 @@ pub(crate) async fn spawn_on(
         .names()
         .name(&lead_id)
         .unwrap_or_else(|| lead_id.clone());
+    let cli_for_card = provider.clone();
+    let lead_for_card = lead_id.clone();
     let Handed {
         name,
         answer,
         pending,
-    } = hand_over(
+    } = match hand_over(
         core,
         &link,
         Handing {
@@ -266,7 +330,19 @@ pub(crate) async fn spawn_on(
             wait: SPAWN_WAIT,
         },
     )
-    .await?;
+    .await
+    {
+        Ok(handed) => handed,
+        Err(error) => {
+            if let Some(card) =
+                maybe_emit_remote_auth_card(core, &lead_for_card, &link, &cli_for_card, &error)
+                    .await
+            {
+                return card;
+            }
+            return Err(error);
+        }
+    };
     let shown = format!("{} on {}", crate::server::names::at_name(&name), link.name);
     if pending {
         let mut out = json!({
@@ -802,6 +878,9 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
     if of_cli.is_empty() {
         return Err(format!("{cli} is not set up there"));
     }
+    if core.hosts().machines.is_local_auth_expired(cli) {
+        return Err(format!("{cli} auth expired there"));
+    }
     let startable: Vec<_> = (of_cli.iter())
         .filter(|launcher| match &launcher.status {
             None => true,
@@ -812,9 +891,7 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
         let signed_out = (of_cli.iter())
             .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut)));
         return Err(match signed_out {
-            true => format!(
-                "{cli} is signed in to no account there; the person signs in from Sikemux's Settings on that host"
-            ),
+            true => format!("{cli} is signed out there"),
             false => format!("{cli} does not start there"),
         });
     }
@@ -858,6 +935,81 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
     Ok(placed
         .or_else(|| room.contains(&chosen.as_str()).then_some(chosen))
         .or_else(|| room.first().map(|id| (*id).to_owned())))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteAuthIssue {
+    MissingCli,
+    SignedOut,
+    AuthExpired,
+}
+
+pub(crate) fn classify_remote_auth_refusal(error: &str) -> Option<RemoteAuthIssue> {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("is not set up there") || lower.contains("is not installed") {
+        return Some(RemoteAuthIssue::MissingCli);
+    }
+    if lower.contains("auth expired") || super::machine::is_auth_expired_error(error) {
+        return Some(RemoteAuthIssue::AuthExpired);
+    }
+    if lower.contains("is signed out there")
+        || lower.contains("is signed in to no account there")
+        || lower.contains("account the person chose there is signed out")
+    {
+        return Some(RemoteAuthIssue::SignedOut);
+    }
+    None
+}
+
+async fn maybe_emit_remote_auth_card(
+    core: &Arc<Core>,
+    lead_id: &str,
+    link: &StoredLink,
+    cli: &str,
+    error: &str,
+) -> Option<Result<Value, String>> {
+    let issue = classify_remote_auth_refusal(error)?;
+    crate::server::sign_in_asks::resolve_harness(cli)?;
+    let (missing_hint, reauth, why) = match issue {
+        RemoteAuthIssue::MissingCli => (
+            Some(true),
+            false,
+            format!(
+                "Install and sign in to {cli} on {} to run a worker there",
+                link.name
+            ),
+        ),
+        RemoteAuthIssue::AuthExpired => {
+            core.hosts()
+                .machines
+                .mark_auth_expired(&link.id, cli, epoch_ms());
+            (
+                Some(false),
+                true,
+                format!(
+                    "Sign back in to {cli} on {} to run a worker there",
+                    link.name
+                ),
+            )
+        }
+        RemoteAuthIssue::SignedOut => (
+            Some(false),
+            false,
+            format!("Sign in to {cli} on {} to run a worker there", link.name),
+        ),
+    };
+    Some(
+        crate::server::sign_in_asks::emit_harness_card(
+            core,
+            lead_id,
+            cli,
+            Some(link),
+            missing_hint,
+            reauth,
+            &why,
+        )
+        .await,
+    )
 }
 
 /// The other clis this host can start, for a refusal of `cli`.

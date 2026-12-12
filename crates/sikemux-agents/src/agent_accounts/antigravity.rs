@@ -189,10 +189,24 @@ pub fn is_headless_linux() -> bool {
     !has_display("DISPLAY") && !has_display("WAYLAND_DISPLAY")
 }
 
-/// Keeps agy on the file store, for an added account or on headless Linux where no D-Bus keyring runs.
+fn default_token_present() -> bool {
+    let Some(home) = sikemux_process::paths::home() else {
+        return false;
+    };
+    home.join(".gemini")
+        .join(DATA)
+        .join(TOKEN)
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// Keeps agy on the file store, for an added account, on headless Linux where no D-Bus keyring
+/// runs, or on Linux when remote sign-in already stored the default token as a file.
 pub fn file_store(config_path: Option<&str>) -> Option<(&'static str, &'static str)> {
-    (config_path.is_some_and(|path| !path.trim().is_empty()) || is_headless_linux())
-        .then_some(FILE_STORE)
+    (config_path.is_some_and(|path| !path.trim().is_empty())
+        || is_headless_linux()
+        || (cfg!(target_os = "linux") && default_token_present()))
+    .then_some(FILE_STORE)
 }
 
 /// Restricts the default Antigravity OAuth token file to owner-only permissions when present.

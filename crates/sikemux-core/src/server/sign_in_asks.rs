@@ -27,7 +27,7 @@ use crate::server::board_state::BoardParts;
 const KEY: &str = "signin|";
 const REMOTE_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn resolve_harness(named: &str) -> Option<&'static AgentEntry> {
+pub(crate) fn resolve_harness(named: &str) -> Option<&'static AgentEntry> {
     let trimmed = named.trim();
     if trimmed.eq_ignore_ascii_case("agy") {
         return agent_catalog::agent("antigravity");
@@ -140,6 +140,11 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         None => (None, None),
     };
 
+    let reauth = request
+        .params
+        .get("reauth")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut harnesses = Vec::new();
     let mut seen_harnesses = BTreeSet::new();
     for named in asked_harnesses {
@@ -169,7 +174,9 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 Some(AgentStatus::Missing | AgentStatus::Broken { .. })
             );
             let state = match status {
-                Some(AgentStatus::Ready { .. }) if !auth_expired => SignInState::SignedIn,
+                Some(AgentStatus::Ready { .. }) if !auth_expired && !reauth => {
+                    SignInState::SignedIn
+                }
                 _ => SignInState::Waiting,
             };
             harnesses.push(SignInHarness {
@@ -183,22 +190,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
     }
 
-    for (_, earlier) in open_cards(core) {
-        if earlier.agent_id == agent {
-            chief::drop_lines(core, &format!("{KEY}{}", earlier.id));
-        }
-    }
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let name = (core.names().get(&agent)).map_or_else(|| agent.clone(), |named| named.name);
-    let card = SignInCard {
-        id,
-        agent_id: agent.clone(),
-        name,
-        why: why.chars().take(200).collect(),
-        connectors,
-        harnesses,
-        skipped: false,
-    };
+    let card = build_card(core, &agent, why, connectors, harnesses);
     if card.done() {
         return Ok(json!({
             "shown": false,
@@ -206,18 +198,117 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             "note": "Every requested harness or connector is already signed in."
         }));
     }
-    let key = format!("{KEY}{}", card.id);
-    let update = sikemux_fold::update::sign_in_notice(card.clone());
-    chief::put_line(core, &agent, &key, update.clone());
-    if let Some(lead) = core.workspaces().agent_leads().remove(&agent) {
-        chief::put_line(core, &lead, &key, update);
-    }
-    core.note_activity(&agent, Activity::NeedsYou);
-    tell(core);
+    publish_card(core, &agent, card);
     Ok(json!({
         "shown": true,
         "note": "The person signs in from the card in your chat. End your turn now: Sikemux messages you once every item on it is signed in."
     }))
+}
+
+/// Emits an inline harness install or sign-in card targeting `host` (`None` = local) for
+/// `agent_id` (and its lead), marking the agent `NeedsYou` so the person can fix auth or
+/// install the CLI directly from the transcript or Story Deck.
+pub(crate) async fn emit_harness_card(
+    core: &Arc<Core>,
+    agent_id: &str,
+    harness_kind: &str,
+    host: Option<&super::remote::StoredLink>,
+    missing_hint: Option<bool>,
+    reauth: bool,
+    why: &str,
+) -> Result<Value, String> {
+    let entry = resolve_harness(harness_kind)
+        .ok_or_else(|| format!("no harness is called {harness_kind}"))?;
+    let (host_id, host_name) = match host {
+        Some(link) => {
+            // Strictly restrict auto-emitted cards to own linked hosts.
+            let verified = super::hosts::find(core, &link.id).map_err(|_| {
+                format!(
+                    "no own linked host is called {}; sign_in only targets your own hosts",
+                    link.name
+                )
+            })?;
+            (Some(verified.id), Some(verified.name))
+        }
+        None => (None, None),
+    };
+    let missing = match missing_hint {
+        Some(missing) => missing,
+        None => matches!(
+            harness_status(core, entry.kind, host_id.as_deref()).await,
+            Some(AgentStatus::Missing | AgentStatus::Broken { .. })
+        ),
+    };
+    let harness = SignInHarness {
+        kind: entry.kind.to_owned(),
+        name: entry.label.to_owned(),
+        host_id,
+        host_name: host_name.clone(),
+        missing,
+        state: SignInState::Waiting,
+    };
+    let card = build_card(core, agent_id, why, Vec::new(), vec![harness]);
+    let card_id = card.id.clone();
+    publish_card(core, agent_id, card);
+    let action = if missing {
+        format!("install and sign in to {}", entry.label)
+    } else if reauth {
+        format!("sign back in to {}", entry.label)
+    } else {
+        format!("sign in to {}", entry.label)
+    };
+    let place = host_name
+        .as_deref()
+        .map(|name| format!(" on {name}"))
+        .unwrap_or_default();
+    Ok(json!({
+        "needsSignIn": true,
+        "shown": true,
+        "cardId": card_id,
+        "cli": entry.kind,
+        "host": host_name,
+        "missing": missing,
+        "reauth": reauth,
+        "note": format!(
+            "A sign-in card is now in your chat so the person can {action}{place}. End your turn now: Sikemux messages you once it is ready so you can retry."
+        ),
+    }))
+}
+
+fn build_card(
+    core: &Core,
+    agent: &str,
+    why: &str,
+    connectors: Vec<SignInConnector>,
+    harnesses: Vec<SignInHarness>,
+) -> SignInCard {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let name = (core.names().get(agent)).map_or_else(|| agent.to_owned(), |named| named.name);
+    SignInCard {
+        id,
+        agent_id: agent.to_owned(),
+        name,
+        why: why.chars().take(200).collect(),
+        connectors,
+        harnesses,
+        skipped: false,
+    }
+}
+
+fn publish_card(core: &Core, agent: &str, card: SignInCard) {
+    for (_, earlier) in open_cards(core) {
+        if earlier.agent_id == agent {
+            chief::drop_lines(core, &format!("{KEY}{}", earlier.id));
+        }
+    }
+    let key = format!("{KEY}{}", card.id);
+    let update = sikemux_fold::update::sign_in_notice(card);
+    chief::put_line(core, agent, &key, update.clone());
+    if let Some(lead) = core.workspaces().agent_leads().remove(agent) {
+        chief::put_line(core, &lead, &key, update);
+    }
+    core.note_activity(agent, Activity::NeedsYou);
+    tell(core);
 }
 
 /// A sign-in of `plugin` ended, failed when `failure` says so: the cards that wait on it say how

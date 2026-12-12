@@ -796,6 +796,13 @@ pub(super) async fn recheck_auth_expired(core: &Arc<Core>) {
                 let lookup = usage::usage(&launcher.agent.provider, &program, config_path).await;
                 note_sign_in(core, &launcher.agent.provider, config_path, &lookup);
                 if lookup.is_ok() {
+                    super::hosts::machine::broadcast_harness_state(
+                        core,
+                        &launcher.agent.provider,
+                        false,
+                        true,
+                        None,
+                    );
                     break;
                 }
             } else {
@@ -807,6 +814,18 @@ pub(super) async fn recheck_auth_expired(core: &Arc<Core>) {
                 )
                 .await;
                 if matches!(checked.status, status::AgentStatus::Ready { .. }) {
+                    core.hosts().machines.note_auth_verified(
+                        super::hosts::machine::LOCAL_KEY,
+                        &launcher.agent.provider,
+                        sikemux_process::clock::epoch_ms(),
+                    );
+                    super::hosts::machine::broadcast_harness_state(
+                        core,
+                        &launcher.agent.provider,
+                        false,
+                        true,
+                        None,
+                    );
                     break;
                 }
             }
@@ -827,7 +846,7 @@ async fn availability_within(
     let (provider, config_path) = (&account.provider, account.config_path.as_deref());
     let spec = core.workspaces().account_spec(provider, config_path);
     let (program, failures) = status::locate(&spec).await;
-    let status = match &program {
+    let mut status = match &program {
         Some(program) => {
             checked_within(core, provider, config_path, program, status_wait)
                 .await
@@ -835,6 +854,11 @@ async fn availability_within(
         }
         None => status::unfound(&failures),
     };
+    if matches!(status, status::AgentStatus::Ready { .. })
+        && core.hosts().machines.is_local_auth_expired(provider)
+    {
+        status = status::AgentStatus::SignedOut;
+    }
     Ok(Availability {
         program,
         failures,
