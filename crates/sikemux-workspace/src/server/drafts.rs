@@ -333,7 +333,12 @@ impl Drafts {
         }
 
         if changed {
-            self.0.kept.save(&*drafts);
+            self.0.kept.save_soon(&*drafts);
+        }
+        drop(delivered);
+        drop(drafts);
+        if changed {
+            self.0.kept.flush();
         }
         moved_keys.sort();
         moved_keys.dedup();

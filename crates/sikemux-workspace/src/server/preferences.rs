@@ -190,7 +190,9 @@ impl Prefs {
         if let Ok(Value::Object(fields)) = serde_json::to_value(within_limits(prefs)) {
             *values = fields;
         }
-        self.kept.save(&*values);
+        self.kept.save_soon(&*values);
+        drop(values);
+        self.kept.flush();
         true
     }
 }

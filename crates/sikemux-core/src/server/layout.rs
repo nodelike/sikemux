@@ -167,27 +167,33 @@ impl Layouts {
             }
         }
 
-        let mut layout = self.layout.locked();
-        let layout = &mut *layout;
-        let mut changed = false;
-        for strip in layout
-            .projects
-            .values_mut()
-            .chain(layout.hosts.values_mut())
-            .chain(std::iter::once(&mut layout.terminals))
-        {
-            for tab in &mut strip.tabs {
-                changed |= rewrite_pane(
-                    &mut tab.pane,
-                    old_root,
-                    new_root,
-                    old_worktrees,
-                    new_worktrees,
-                );
+        let changed = {
+            let mut guard = self.layout.locked();
+            let layout = &mut *guard;
+            let mut changed = false;
+            for strip in layout
+                .projects
+                .values_mut()
+                .chain(layout.hosts.values_mut())
+                .chain(std::iter::once(&mut layout.terminals))
+            {
+                for tab in &mut strip.tabs {
+                    changed |= rewrite_pane(
+                        &mut tab.pane,
+                        old_root,
+                        new_root,
+                        old_worktrees,
+                        new_worktrees,
+                    );
+                }
             }
-        }
+            if changed {
+                self.kept.save_soon(layout);
+            }
+            changed
+        };
         if changed {
-            self.kept.save(layout);
+            self.kept.flush();
         }
         changed
     }

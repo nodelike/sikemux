@@ -297,7 +297,9 @@ impl Sessions {
         let mut saved = self.saved.locked();
         let entry = saved.entry(agent_id.to_owned()).or_default();
         entry.relocated = true;
-        self.file.save(&*saved);
+        self.file.save_soon(&*saved);
+        drop(saved);
+        self.file.flush();
     }
 
     pub fn is_relocated(&self, agent_id: &str) -> bool {

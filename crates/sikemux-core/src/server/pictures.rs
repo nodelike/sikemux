@@ -146,7 +146,11 @@ impl Pictures {
         if changed {
             let shown = shown_by_agent(&state.sets);
             *self.shown.locked() = shown;
-            self.kept.save(&*state);
+            self.kept.save_soon(&*state);
+        }
+        drop(state);
+        if changed {
+            self.kept.flush();
         }
     }
 

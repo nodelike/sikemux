@@ -124,7 +124,11 @@ impl Diagrams {
             held.insert(next_key, stored);
         }
         if changed {
-            self.kept.save(&*held);
+            self.kept.save_soon(&*held);
+        }
+        drop(held);
+        if changed {
+            self.kept.flush();
         }
         changed
     }

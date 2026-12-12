@@ -177,13 +177,11 @@ impl Tasks {
         let save = {
             let mut state = self.state.locked();
             let mut trust_changed = false;
-            for granted in &mut state.trust.configs {
-                if let Some(next) = rebase(&granted.trusted.path) {
-                    granted.trusted.path = next;
+            for granted in &mut state.trust.personal {
+                if let Some(next) = rebase(&granted.trusted.project) {
+                    granted.trusted.project = next;
                     trust_changed = true;
                 }
-            }
-            for granted in &mut state.trust.personal {
                 if let Some(next) = rebase(&granted.trusted.cwd) {
                     granted.trusted.cwd = next;
                     trust_changed = true;
@@ -192,6 +190,12 @@ impl Tasks {
             for asked in state.asking.values_mut() {
                 if let Some(next) = rebase(&asked.project) {
                     asked.project = next;
+                }
+                if let Some(next) = rebase(&asked.ask.grant.project) {
+                    asked.ask.grant.project = next;
+                }
+                if let Some(next) = rebase(&asked.ask.grant.cwd) {
+                    asked.ask.grant.cwd = next;
                 }
             }
             let moved: Vec<_> = std::mem::take(&mut state.moved).into_iter().collect();

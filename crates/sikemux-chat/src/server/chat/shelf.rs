@@ -250,7 +250,11 @@ impl Shelf {
             }
         }
         if changed {
-            self.file.save(&*kept);
+            self.file.save_soon(&*kept);
+        }
+        drop(kept);
+        if changed {
+            self.file.flush();
         }
         changed
     }

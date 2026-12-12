@@ -551,8 +551,9 @@ impl Workspaces {
             .into_iter()
             .map(|(cwd, home)| (rebase(&cwd).unwrap_or(cwd), rebase(&home).unwrap_or(home)))
             .collect();
-        self.file.save(&published.saved);
+        self.file.save_soon(&published.saved);
         drop(published);
+        self.file.flush();
         self.wake.now();
         self.recent_stale();
         Ok(updated)

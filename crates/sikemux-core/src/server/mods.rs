@@ -165,7 +165,11 @@ impl Mods {
             }
         }
         if changed {
-            self.kept.save(&*settled);
+            self.kept.save_soon(&*settled);
+        }
+        drop(settled);
+        if changed {
+            self.kept.flush();
         }
     }
 }
