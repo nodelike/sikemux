@@ -98,6 +98,15 @@ pub(crate) struct Tree {
     pub lead_changes: Option<String>,
     /// The commit its work last went back to the lead at.
     pub sent: Option<String>,
+    /// True when this checkout is a non-git or 0-commit workspace snapshot rather than a git worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_sync: bool,
+    /// True when this workspace snapshot came from a 0-commit git repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_commit_git: bool,
+    /// Path to the JSON base manifest captured when this workspace snapshot was unpacked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_manifest: Option<PathBuf>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -342,6 +351,10 @@ impl Team {
             .iter()
             .find(|tree| tree.agent_id == agent_id)
             .cloned()
+    }
+
+    pub(crate) fn trees(&self) -> Vec<Tree> {
+        self.record.locked().trees.clone()
     }
 
     pub(crate) fn add_tree(&self, tree: Tree) {

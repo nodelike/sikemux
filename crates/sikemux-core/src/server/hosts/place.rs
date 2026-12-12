@@ -19,6 +19,7 @@ use sikemux_wire::protocol::AgentStatus;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::role_routing::{self, PlacementPlan, ResolvedRole};
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
 use super::super::remote::StoredLink;
@@ -944,7 +945,13 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
         infer_heavy_build(request.prompt, request.title, request.plan.role.as_deref());
 
     let cwd_str = request.cwd.to_string_lossy();
-    let identity = crate::git::remote::project_identity(&cwd_str);
+    let identity = crate::git::remote::project_identity(&cwd_str).or_else(|| {
+        core.workspaces()
+            .projects()
+            .into_iter()
+            .find(|project| request.cwd == project.path || request.cwd.starts_with(&project.path))
+            .and_then(|project| project.identity)
+    });
     let root_commit = crate::git::remote::root_commit(&cwd_str);
 
     // Lock around candidate reading + reservation so parallel bursts in one turn never dogpile.

@@ -16,6 +16,7 @@ use super::receipts::Stands;
 use super::{
     admitted, answered, browser_mesh, chat_move, chief_copy, code, copies, introduction, machine,
     not_linked, open, pages, peers, record, rehome, reopen, route, search, spawn, transfer,
+    workspace_sync,
 };
 
 /// One ask between hosts: what it is called and what it carries, shared by the host asking
@@ -57,6 +58,8 @@ host_asks! {
     Commits "commits" code::ArrivingCommits;
     CommitsReady "commitsReady" code::ArrivingCommits;
     PullCommits "pullCommits" code::ArrivingCommits;
+    LandWorkspace "landWorkspace" workspace_sync::ArrivingWorkspace;
+    PullWorkspace "pullWorkspace" workspace_sync::PullWorkspaceParams;
     Stop "stop" route::AboutAgent;
     PassOn "passOn" route::PassOnParams;
     QuestionClosed "questionClosed" route::ClosedParams;
@@ -126,6 +129,10 @@ pub(super) async fn pulled(
         PullCommits::METHOD => {
             spawn::commits_for(core, host, read::<PullCommits>(params)?).map(PulledFile::Path)
         }
+        PullWorkspace::METHOD => {
+            workspace_sync::delta_for(core, host, read::<PullWorkspace>(params)?)
+                .map(PulledFile::Path)
+        }
         PullPage::METHOD => pages::pull_here(core, read::<PullPage>(params)?).await,
         _ => Err(format!("this host does not know {method}").into()),
     }
@@ -172,6 +179,9 @@ async fn work(
 ) -> Result<Value, Refusal> {
     if method == Commits::METHOD || method == CommitsReady::METHOD {
         return code::land(core, host, read::<Commits>(params)?, body).await;
+    }
+    if method == LandWorkspace::METHOD {
+        return workspace_sync::land_here(core, host, read::<LandWorkspace>(params)?, body).await;
     }
     if method == LeadMoved::METHOD {
         return rehome::lead_moved_here(core, host, read::<LeadMoved>(params)?);

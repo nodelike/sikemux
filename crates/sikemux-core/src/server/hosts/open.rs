@@ -16,10 +16,12 @@ use super::super::connection::blocking;
 use super::super::workspace::{self, AddProjectParams};
 use super::super::{Core, CoreResult};
 use super::calls::{self as asks, params_of, HostAsk};
-use super::code::{self, Code, Opened};
+use super::code::{self, Code, CodeMode, Opened};
 use super::link::{Answer, Received};
 use super::transfer::call_once;
+use super::workspace_sync;
 use super::{find, StoredLink};
+use crate::server::workspace_state::WorkspaceParts;
 
 /// The longest an opening may take while git keeps working on the other host, which ends a
 /// clone or fetch itself once git goes quiet.
@@ -63,8 +65,16 @@ pub(crate) async fn open_there(
     how: OpenAs,
     there: Option<String>,
 ) -> CoreResult<Value> {
-    let packed =
-        blocking(move || code::package_for(&path, uncommitted).map_err(Into::into)).await?;
+    let workspace_id = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.path == path || path.starts_with(&project.path))
+        .and_then(|project| project.identity);
+    let packed = blocking(move || {
+        code::package_for_with_workspace(&path, uncommitted, workspace_id).map_err(Into::into)
+    })
+    .await?;
     open_packed_there(core, link, packed.repo, packed.code, how, there).await
 }
 
@@ -94,15 +104,19 @@ pub(crate) async fn open_baton_there(
             .ok()
             .filter(|url| !url.is_empty());
         Ok(Code {
+            mode: CodeMode::GitBundle,
             project,
             remote: crate::git::remote::identity_url(&repo_str),
             identity: crate::git::remote::project_identity(&repo_str),
+            workspace_id: None,
+            zero_commit_git: false,
             root_commit: crate::git::remote::root_commit(&repo_str),
             origin,
             commit: base_commit,
             branch,
             inside,
             patch,
+            shallow_roots: Vec::new(),
         })
     })
     .await?;
@@ -165,36 +179,65 @@ async fn open_packed_there(
     let answer = asked(&opening, None)
         .await
         .map_err(|error| error.to_string())?;
-    if answer.get("needs").and_then(Value::as_str) != Some("bundle") {
+    let needs = answer.get("needs").and_then(Value::as_str);
+    if !matches!(needs, Some("bundle" | "workspace")) {
         return Ok(answer);
     }
-    let tips: Vec<String> = answer
-        .get("tips")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
     let into = answer
         .get("into")
         .and_then(Value::as_str)
         .map(PathBuf::from);
-    let commit = code.commit;
-    let bundled = blocking(move || code::bundle(&repo, &commit, &tips).map_err(Into::into)).await;
-    let answer = match bundled {
-        Ok(bundle) => {
-            let second = OpenParams {
-                into: into.clone(),
-                ..opening.clone()
-            };
-            let sent = asked(&second, Some(bundle.path())).await;
-            sent.map_err(|error| error.to_string())
+    let answer = if needs == Some("workspace") {
+        let packed =
+            blocking(move || workspace_sync::pack_workspace(&repo).map_err(Into::into)).await;
+        match packed {
+            Ok((archive, _)) => {
+                let second = OpenParams {
+                    into: into.clone(),
+                    ..opening.clone()
+                };
+                asked(&second, Some(archive.path()))
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            Err(error) => Err(error.to_string()),
         }
-        Err(error) => Err(error.to_string()),
+    } else {
+        let tips: Vec<String> = answer
+            .get("tips")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let shallow_ok = answer.get("shallowOk").and_then(Value::as_bool) == Some(true);
+        let commit = code.commit;
+        let bundled = blocking(move || {
+            code::bundle_for(&repo, &commit, &tips, shallow_ok).map_err(Into::into)
+        })
+        .await;
+        match bundled {
+            Ok(built) => {
+                let mut second = OpenParams {
+                    into: into.clone(),
+                    ..opening.clone()
+                };
+                second.code.shallow_roots = built.shallow_roots;
+                asked(&second, Some(built.file.path()))
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        }
     };
     let failed = match answer {
-        Ok(answer) if answer.get("needs").and_then(Value::as_str) != Some("bundle") => {
+        Ok(answer)
+            if !matches!(
+                answer.get("needs").and_then(Value::as_str),
+                Some("bundle" | "workspace")
+            ) =>
+        {
             return Ok(answer)
         }
         Ok(_) => format!(
@@ -273,8 +316,9 @@ pub(super) async fn open_here(
     };
     match opened {
         Opened::Needs { into, tips } => {
-            Ok(json!({ "needs": "bundle", "tips": tips, "into": into }))
+            Ok(json!({ "needs": "bundle", "tips": tips, "into": into, "shallowOk": true }))
         }
+        Opened::NeedsWorkspace { into } => Ok(json!({ "needs": "workspace", "into": into })),
         Opened::Differs(why) => Ok(json!({ "differs": why })),
         Opened::Ready { repo, work } => {
             let inside = code::relative(&code.inside)?;

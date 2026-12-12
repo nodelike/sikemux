@@ -22,19 +22,35 @@ use super::super::worktree::{self, inside, slug};
 use super::super::{new_project, Core};
 use super::calls::{self as asks, params_of, HostAsk};
 use super::link::{Received, Refusal};
+use super::mirror;
 use super::name_of;
 use super::team::{Foreign, Role, Tree};
+use super::workspace_sync;
 use crate::git::Git;
 
 /// More than this of uncommitted changes the lead commits first.
 const MAX_PATCH_BYTES: usize = 6 * 1024 * 1024;
 const MAX_TIPS: usize = 64;
-const CLONES: &str = "host-projects";
+const CLONES: &str = mirror::CLONES;
+/// Repos larger than this seed a cold peer with a shallow bundle first.
+pub(crate) const SHALLOW_THRESHOLD_BYTES: u64 = 25 * 1024 * 1024;
+pub(crate) const SHALLOW_DEPTH: usize = 200;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CodeMode {
+    #[default]
+    GitBundle,
+    WorkspaceSnapshot,
+}
 
 /// The lead's checkout, as a worker on another host starts from it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Code {
+    /// How this project's files move to the peer host (git bundle vs workspace archive).
+    #[serde(default)]
+    pub mode: CodeMode,
     /// What the project is called, for a host that keeps a copy of its own.
     pub project: String,
     /// The remote it is known by, which a host that has the project finds it by.
@@ -43,6 +59,12 @@ pub(crate) struct Code {
     /// checkout of it by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// Stable `ws:<uuid>` identity for non-git or 0-commit workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// True when the source folder is a git repository with 0 commits yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_commit_git: bool,
     /// Earliest root commit fallback so remote URL spelling differences never miss a warm copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_commit: Option<String>,
@@ -56,6 +78,9 @@ pub(crate) struct Code {
     pub inside: String,
     /// What the lead has not committed, as a binary patch on `commit`.
     pub patch: Option<String>,
+    /// Shallow boundary commit IDs when the accompanying git bundle is a shallow seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shallow_roots: Vec<String>,
 }
 
 impl Code {
@@ -104,41 +129,103 @@ fn has_commit(repo: &Path, commit: &str) -> bool {
 
 /// What another host needs to open the project at `cwd`, with what is not committed only when
 /// `uncommitted` asks for it.
+#[allow(dead_code)]
 pub(crate) fn package_for(cwd: &Path, uncommitted: bool) -> Result<Packed, String> {
-    let repo = PathBuf::from(
-        Git::quick(cwd)
-            .trimmed(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
-            .map_err(|_| {
-                "your folder is not in a git repository, so its code cannot go to another host"
-                    .to_owned()
-            })?,
-    );
-    let commit = Git::quick(&repo).trimmed(&["rev-parse", "HEAD"]).map_err(|_| {
-        "your repository has no commit yet, so a worker on another host has nothing to start from"
-            .to_owned()
-    })?;
+    package_for_with_workspace(cwd, uncommitted, None)
+}
+
+/// Same as [`package_for`], carrying the project's `ws:<uuid>` workspace identity when known so
+/// non-git folders and 0-commit repositories bootstrap cleanly onto linked hosts.
+pub(crate) fn package_for_with_workspace(
+    cwd: &Path,
+    uncommitted: bool,
+    workspace_id: Option<String>,
+) -> Result<Packed, String> {
+    let git_top = Git::quick(cwd)
+        .trimmed(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
+        .ok()
+        .map(PathBuf::from);
+    let Some(repo) = git_top else {
+        let manifest = workspace_sync::scan_workspace(cwd)?;
+        let digest = workspace_sync::manifest_digest(&manifest);
+        let project = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".to_owned());
+        return Ok(Packed {
+            repo: cwd.to_path_buf(),
+            code: Code {
+                mode: CodeMode::WorkspaceSnapshot,
+                project,
+                remote: None,
+                identity: workspace_id.clone(),
+                workspace_id,
+                zero_commit_git: false,
+                root_commit: None,
+                origin: None,
+                commit: digest,
+                branch: None,
+                inside: String::new(),
+                patch: None,
+                shallow_roots: Vec::new(),
+            },
+            left_behind: 0,
+        });
+    };
     let project = repo
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project".to_owned());
+    let origin = Git::quick(&repo)
+        .trimmed(&["remote", "get-url", "origin"])
+        .ok()
+        .filter(|url| !url.is_empty());
+    let branch = Git::quick(&repo)
+        .trimmed(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok();
+    let repo_str = repo.to_string_lossy();
+    let Ok(commit) = Git::quick(&repo).trimmed(&["rev-parse", "HEAD"]) else {
+        // 0-commit git repository: transfer as a workspace snapshot and init git on the peer.
+        let manifest = workspace_sync::scan_workspace(&repo)?;
+        let digest = workspace_sync::manifest_digest(&manifest);
+        let identity = crate::git::remote::project_identity(&repo_str).or(workspace_id.clone());
+        return Ok(Packed {
+            code: Code {
+                mode: CodeMode::WorkspaceSnapshot,
+                project,
+                remote: crate::git::remote::identity_url(&repo_str),
+                identity,
+                workspace_id,
+                zero_commit_git: true,
+                root_commit: None,
+                origin,
+                commit: digest,
+                branch,
+                inside: inside(cwd, &repo).to_string_lossy().into_owned(),
+                patch: None,
+                shallow_roots: Vec::new(),
+            },
+            repo,
+            left_behind: 0,
+        });
+    };
     let code = Code {
+        mode: CodeMode::GitBundle,
         project,
-        remote: crate::git::remote::identity_url(&repo.to_string_lossy()),
-        identity: crate::git::remote::project_identity(&repo.to_string_lossy()),
-        root_commit: crate::git::remote::root_commit(&repo.to_string_lossy()),
-        origin: Git::quick(&repo)
-            .trimmed(&["remote", "get-url", "origin"])
-            .ok()
-            .filter(|url| !url.is_empty()),
-        branch: Git::quick(&repo)
-            .trimmed(&["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .ok(),
+        remote: crate::git::remote::identity_url(&repo_str),
+        identity: crate::git::remote::project_identity(&repo_str),
+        workspace_id,
+        zero_commit_git: false,
+        root_commit: crate::git::remote::root_commit(&repo_str),
+        origin,
+        branch,
         inside: inside(cwd, &repo).to_string_lossy().into_owned(),
         patch: match uncommitted {
             true => self::uncommitted(&repo)?,
             false => None,
         },
         commit,
+        shallow_roots: Vec::new(),
     };
     let left_behind = match uncommitted {
         true => 0,
@@ -188,6 +275,164 @@ fn uncommitted(repo: &Path) -> Result<Option<String>, String> {
         ));
     }
     Ok((!text.trim().is_empty()).then_some(text))
+}
+
+/// A built git bundle plus any shallow boundary commit IDs the peer installs before fetching.
+pub(crate) struct BuiltBundle {
+    pub file: Scratch,
+    pub shallow_roots: Vec<String>,
+}
+
+/// Approximate object-store size of `repo` in bytes (`size + size-pack` from `git count-objects -v`).
+pub(crate) fn repo_object_bytes(repo: &Path) -> u64 {
+    let Ok(out) = Git::quick(repo).trimmed(&["count-objects", "-v"]) else {
+        return 0;
+    };
+    let mut kib = 0u64;
+    for line in out.lines() {
+        if let Some(rest) = line
+            .strip_prefix("size:")
+            .or_else(|| line.strip_prefix("size-pack:"))
+        {
+            if let Ok(val) = rest.trim().parse::<u64>() {
+                kib = kib.saturating_add(val);
+            }
+        }
+    }
+    kib.saturating_mul(1024)
+}
+
+/// A bundle of `commit` without what a host holding `tips` already has. When `tips` is empty,
+/// `shallow_ok` is true, and the repository's object store exceeds `SHALLOW_THRESHOLD_BYTES`,
+/// creates a shallow-first seed bundle (`--depth=200`) and falls back to a full bundle on error.
+pub(crate) fn bundle_for(
+    repo: &Path,
+    commit: &str,
+    tips: &[String],
+    shallow_ok: bool,
+) -> Result<BuiltBundle, String> {
+    bundle_with_threshold(
+        repo,
+        commit,
+        tips,
+        shallow_ok,
+        SHALLOW_THRESHOLD_BYTES,
+        SHALLOW_DEPTH,
+    )
+}
+
+pub(crate) fn bundle_with_threshold(
+    repo: &Path,
+    commit: &str,
+    tips: &[String],
+    shallow_ok: bool,
+    threshold_bytes: u64,
+    depth: usize,
+) -> Result<BuiltBundle, String> {
+    if tips.is_empty() && shallow_ok && depth > 0 && repo_object_bytes(repo) >= threshold_bytes {
+        if let Ok(Some(shallow)) = try_shallow_bundle(repo, commit, depth) {
+            return Ok(shallow);
+        }
+    }
+    Ok(BuiltBundle {
+        file: bundle(repo, commit, tips)?,
+        shallow_roots: Vec::new(),
+    })
+}
+
+fn try_shallow_bundle(
+    repo: &Path,
+    commit: &str,
+    depth: usize,
+) -> Result<Option<BuiltBundle>, String> {
+    let url = url::Url::from_file_path(repo)
+        .map_err(|()| format!("could not form file URL for {}", repo.display()))?;
+    let reference = format!("refs/sikemux/outgoing/{}", uuid::Uuid::new_v4().simple());
+    Git::quick(repo).trimmed(&["update-ref", &reference, commit])?;
+
+    let result = (|| -> Result<Option<BuiltBundle>, String> {
+        let bare = tempfile::tempdir()
+            .map_err(|error| format!("could not create shallow staging repo: {error}"))?;
+        Git::quick(bare.path()).trimmed(&["init", "--bare", "--quiet"])?;
+        let depth_arg = format!("--depth={depth}");
+        let refspec = format!("+{reference}:{reference}");
+        watched(
+            Git::at(bare.path()),
+            &["fetch", "--quiet", &depth_arg, url.as_str(), &refspec],
+            bare.path(),
+        )?;
+        let shallow_file = bare.path().join("shallow");
+        let shallow_roots: Vec<String> = std::fs::read_to_string(&shallow_file)
+            .ok()
+            .map(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| is_commit_id(line))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if shallow_roots.is_empty() {
+            return Ok(None);
+        }
+        let scratch = Scratch::new("bundle");
+        let target = scratch.path().to_string_lossy().into_owned();
+        watched(
+            Git::at(bare.path()),
+            &["bundle", "create", "--quiet", &target, &reference],
+            scratch.path(),
+        )?;
+        Ok(Some(BuiltBundle {
+            file: scratch,
+            shallow_roots,
+        }))
+    })();
+
+    let _ = Git::quick(repo).trimmed(&["update-ref", "-d", &reference]);
+    result
+}
+
+/// Installs shallow boundary commit IDs into `repo`'s git `shallow` file before fetching a
+/// shallow-seed bundle so git accepts the truncated history without missing-parent errors.
+pub(crate) fn install_shallow_roots(repo: &Path, shallow_roots: &[String]) -> Result<(), String> {
+    let valid: Vec<&str> = shallow_roots
+        .iter()
+        .map(String::as_str)
+        .filter(|sha| is_commit_id(sha))
+        .collect();
+    if valid.is_empty() {
+        return Ok(());
+    }
+    let shallow_path = PathBuf::from(Git::quick(repo).trimmed(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "shallow",
+    ])?);
+    let mut lines: Vec<String> = std::fs::read_to_string(&shallow_path)
+        .ok()
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut added = false;
+    for sha in valid {
+        if !lines.iter().any(|existing| existing == sha) {
+            lines.push(sha.to_owned());
+            added = true;
+        }
+    }
+    if added {
+        let mut content = lines.join("\n");
+        content.push('\n');
+        files::write_atomic(&shallow_path, content.as_bytes(), false)
+            .map_err(|error| format!("could not write shallow roots: {error}"))?;
+    }
+    Ok(())
 }
 
 /// A bundle of `commit` without what a host holding `tips` already has.
@@ -421,6 +666,7 @@ fn tips(repo: &Path) -> Vec<String> {
             "--format=%(objectname)",
             "refs/heads",
             "refs/remotes",
+            "refs/sikemux/mirror",
         ])
         .map(|out| out.lines().map(str::to_owned).collect())
         .unwrap_or_default()
@@ -438,6 +684,9 @@ pub(crate) enum Opened {
     Needs {
         into: PathBuf,
         tips: Vec<String>,
+    },
+    NeedsWorkspace {
+        into: PathBuf,
     },
     /// The checkout here is not where the sent work stands, so laying it there would mix the
     /// two; the work can go into a worktree at the commit sent instead.
@@ -530,15 +779,18 @@ fn opened_dir(core: &Core, code: &Code) -> Result<PathBuf, String> {
 }
 
 /// Claims a folder for `code`: the one an earlier ask for the same opening began and did not
-/// finish, else a new one, cloned from its remote with this host's own sign-in when no bundle
-/// came, else an empty repository a bundle fills.
-fn claim(core: &Core, code: &Code, bundle: Option<&Path>, copy: bool) -> Result<PathBuf, String> {
+/// finish, else a new empty repository initialized immediately for E2EE bundle-first fill (with
+/// `origin` configured so later pushes still work, avoiding any 20s SSH clone stall on peers
+/// without SSH keys or git remote access).
+fn claim(core: &Core, code: &Code, copy: bool) -> Result<PathBuf, String> {
     let key = claim_key(code, copy);
     let begun = {
         let _held = claims_lock();
-        read_claims(core)
-            .into_iter()
-            .find(|claim| claim.key == key && claim.path.join(".git").exists())
+        read_claims(core).into_iter().find(|claim| {
+            claim.key == key
+                && (code.mode == CodeMode::WorkspaceSnapshot || claim.path.join(".git").exists())
+                && claim.path.is_dir()
+        })
     };
     if let Some(begun) = begun.filter(|begun| !is_project_repo(core, &begun.path)) {
         return Ok(begun.path);
@@ -553,35 +805,33 @@ fn claim(core: &Core, code: &Code, bundle: Option<&Path>, copy: bool) -> Result<
         });
         write_claims(core, &claims)?;
     }
-    if let (Some(remote), None) = (code.fetch_url(), bundle) {
-        let parent = dir
-            .parent()
-            .ok_or("the folder to clone into has no parent")?;
-        let target = dir.to_string_lossy().into_owned();
-        let ssh = sikemux_process::user_environment::var("GIT_SSH_COMMAND")
-            .unwrap_or_else(|| "ssh -o BatchMode=yes -o ConnectTimeout=20".into());
-        let clone = Git::at(parent).env("GIT_SSH_COMMAND", &ssh);
-        if watched(clone, &["clone", "--quiet", "--", remote, &target], &dir).is_ok() {
-            return Ok(dir);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     let begun = std::fs::create_dir_all(&dir)
         .map_err(|error| format!("could not make {}: {error}", dir.display()))
-        .and_then(|()| Git::quick(&dir).trimmed(&["init", "--quiet"]));
+        .and_then(|()| match code.mode {
+            CodeMode::GitBundle => Git::quick(&dir).trimmed(&["init", "--quiet"]).map(drop),
+            CodeMode::WorkspaceSnapshot => Ok(()),
+        });
     if let Err(error) = begun {
         let _ = std::fs::remove_dir_all(&dir);
         unclaim(core, &dir);
         return Err(error);
     }
-    if let Some(remote) = code.fetch_url() {
-        let _ = Git::quick(&dir).trimmed(&["remote", "add", "origin", remote]);
+    if code.mode == CodeMode::GitBundle {
+        if let Some(remote) = code.fetch_url() {
+            let _ = Git::quick(&dir).trimmed(&["remote", "add", "origin", remote]);
+        }
     }
     Ok(dir)
 }
 
 /// Fetches `commit` into `repo` from `bundle`, keeping no branch for it.
-fn take_commit(repo: &Path, bundle: &Path, commit: &str) -> Result<(), String> {
+fn take_commit(
+    repo: &Path,
+    bundle: &Path,
+    commit: &str,
+    shallow_roots: &[String],
+) -> Result<(), String> {
+    install_shallow_roots(repo, shallow_roots)?;
     let incoming = format!("refs/sikemux/incoming/{}", uuid::Uuid::new_v4().simple());
     let fetched = fetch(repo, bundle, &incoming);
     let _ = Git::quick(repo).trimmed(&["update-ref", "-d", &incoming]);
@@ -602,7 +852,7 @@ fn fill(core: &Core, dir: &Path, code: &Code, bundle: Option<&Path>) -> Result<O
                 tips: tips(dir),
             });
         };
-        take_commit(dir, bundle, &code.commit)?;
+        take_commit(dir, bundle, &code.commit, &code.shallow_roots)?;
     }
     let checkout = match &code.branch {
         Some(branch) => vec!["checkout", "--quiet", "-B", branch, &code.commit],
@@ -710,6 +960,34 @@ pub(crate) fn open_project(
     worktree: bool,
     there: Option<&str>,
 ) -> Result<Opened, String> {
+    if code.mode == CodeMode::WorkspaceSnapshot {
+        let dir = match into {
+            Some(dir) if claimed(core, dir) => dir.to_owned(),
+            Some(_) => return Err("the folder begun for this project is gone".into()),
+            None => claim(core, code, copy)?,
+        };
+        let Some(archive) = bundle else {
+            return Ok(Opened::NeedsWorkspace { into: dir });
+        };
+        let filled = (|| -> Result<Opened, String> {
+            workspace_sync::unpack_archive(archive, &dir)?;
+            if code.zero_commit_git {
+                Git::quick(&dir).trimmed(&["init", "--quiet"])?;
+                if let Some(remote) = code.fetch_url() {
+                    let _ = Git::quick(&dir).trimmed(&["remote", "add", "origin", remote]);
+                }
+            }
+            unclaim(core, &dir);
+            Ok(Opened::Ready {
+                repo: dir.clone(),
+                work: dir.clone(),
+            })
+        })();
+        if filled.is_err() {
+            abandon(core, &dir);
+        }
+        return filled;
+    }
     if !is_commit_id(&code.commit) {
         return Err("the project's commit is not a commit id".into());
     }
@@ -731,7 +1009,7 @@ pub(crate) fn open_project(
                     into: repo,
                 });
             };
-            take_commit(&repo, bundle, &code.commit)?;
+            take_commit(&repo, bundle, &code.commit, &code.shallow_roots)?;
         }
         return match worktree {
             true => {
@@ -750,7 +1028,7 @@ pub(crate) fn open_project(
     }
     let dir = match into {
         Some(dir) => dir.to_owned(),
-        None => claim(core, code, bundle, copy)?,
+        None => claim(core, code, copy)?,
     };
     let filled = fill(core, &dir, code, bundle);
     if filled.is_err() {
@@ -764,6 +1042,7 @@ pub(crate) fn open_project(
 pub(crate) enum Checked {
     Ready(Tree, PathBuf),
     Needs(Vec<String>),
+    NeedsWorkspace,
 }
 
 pub(crate) fn relative(inside: &str) -> Result<PathBuf, String> {
@@ -788,13 +1067,17 @@ pub(crate) fn checkout(
     bundle: Option<&Path>,
     branch: &str,
 ) -> Result<Checked, String> {
+    if code.mode == CodeMode::WorkspaceSnapshot {
+        return workspace_sync::checkout_workspace(core, host, agent_id, code, bundle, branch);
+    }
     if !is_commit_id(&code.commit) {
         return Err("the lead's commit is not a commit id".into());
     }
+    mirror::prune_mirrors(core);
     let inside = relative(&code.inside)?;
     let incoming = format!("refs/sikemux/incoming/{}", uuid::Uuid::new_v4().simple());
-    let repo = match worker_repo(core, code) {
-        Some(repo) => repo,
+    let (repo, is_mirror) = match worker_repo(core, code) {
+        Some(repo) => (repo, false),
         None => {
             let dir = clone_dir(core, host, code);
             if !dir.join(".git").exists() {
@@ -809,18 +1092,32 @@ pub(crate) fn checkout(
                 }
             }
             let _ = std::fs::remove_file(dir.join(".git/objects/info/alternates"));
-            dir
+            (dir, true)
         }
     };
     if !has_commit(&repo, &code.commit) {
         let Some(bundle) = bundle else {
             return Ok(Checked::Needs(tips(&repo)));
         };
+        install_shallow_roots(&repo, &code.shallow_roots)?;
         fetch(&repo, bundle, &incoming)?;
         if !has_commit(&repo, &code.commit) {
             let _ = Git::quick(&repo).trimmed(&["update-ref", "-d", &incoming]);
             return Err("the lead's bundle did not hold its commit".into());
         }
+    }
+    if is_mirror {
+        let _ =
+            Git::quick(&repo).trimmed(&["update-ref", "refs/sikemux/mirror/latest", &code.commit]);
+        mirror::record_mirror_use(
+            &repo,
+            code.identity.clone(),
+            code.root_commit.clone(),
+            code.workspace_id.clone(),
+            host,
+            !code.shallow_roots.is_empty(),
+        );
+        core.hosts().copies.wake.now();
     }
     let added = worktree::cut(&repo, branch, &code.commit);
     let _ = Git::quick(&repo).trimmed(&["update-ref", "-d", &incoming]);
@@ -845,6 +1142,9 @@ pub(crate) fn checkout(
             base: code.commit.clone(),
             lead_changes,
             sent: None,
+            workspace_sync: false,
+            zero_commit_git: false,
+            base_manifest: None,
         },
         path.join(inside),
     ))
@@ -1073,4 +1373,157 @@ async fn queue_land(
         ),
     };
     super::route::notice(core, worker.agent_id.clone(), text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+    use std::time::Instant;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        Git::quick(dir).trimmed(args).expect("git command")
+    }
+
+    fn init_repo_with_commits(dir: &Path, commits: usize) -> String {
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "user.email", "test@sikemux.local"]);
+        git(dir, &["config", "user.name", "Test"]);
+        for i in 0..commits {
+            std::fs::write(dir.join("file.txt"), format!("commit {i}\n")).expect("write file");
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "--quiet", "-m", &format!("c{i}")]);
+        }
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn shallow_first_bundle_round_trips_and_supports_incremental_updates() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let orig = tmp.path().join("orig");
+        let peer = tmp.path().join("peer");
+        std::fs::create_dir_all(&orig).expect("orig");
+        std::fs::create_dir_all(&peer).expect("peer");
+
+        let head1 = init_repo_with_commits(&orig, 8);
+        let built = bundle_with_threshold(&orig, &head1, &[], true, 0, 3).expect("shallow bundle");
+        assert!(
+            !built.shallow_roots.is_empty(),
+            "shallow bundle must emit shallow graft root(s)"
+        );
+
+        git(&peer, &["init", "--quiet"]);
+        take_commit(&peer, built.file.path(), &head1, &built.shallow_roots).expect("peer take");
+        let count: usize = git(&peer, &["rev-list", "--count", &head1])
+            .parse()
+            .expect("count");
+        assert_eq!(
+            count, 3,
+            "shallow peer should hold only the 3 shallow commits"
+        );
+
+        // Record mirror tip ref so tips() returns it on subsequent incremental spawns.
+        git(&peer, &["update-ref", "refs/sikemux/mirror/latest", &head1]);
+        let peer_tips = tips(&peer);
+        assert!(peer_tips.contains(&head1));
+
+        // Add 2 more commits on origin and verify incremental delta applies on top of shallow peer.
+        for i in 8..10 {
+            std::fs::write(orig.join("file.txt"), format!("commit {i}\n")).expect("write");
+            git(&orig, &["add", "."]);
+            git(&orig, &["commit", "--quiet", "-m", &format!("c{i}")]);
+        }
+        let head2 = git(&orig, &["rev-parse", "HEAD"]);
+        let delta = bundle_with_threshold(&orig, &head2, &peer_tips, true, 0, 3).expect("delta");
+        assert!(
+            delta.shallow_roots.is_empty(),
+            "incremental delta with tips must not re-shallow"
+        );
+        take_commit(&peer, delta.file.path(), &head2, &delta.shallow_roots).expect("peer delta");
+        assert!(has_commit(&peer, &head2));
+    }
+
+    #[test]
+    fn package_for_handles_non_git_and_zero_commit_repos() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let plain = tmp.path().join("plain-folder");
+        std::fs::create_dir_all(&plain).expect("plain");
+        std::fs::write(plain.join("doc.md"), "hello\n").expect("doc");
+
+        let packed = package_for_with_workspace(
+            &plain,
+            false,
+            Some("ws:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned()),
+        )
+        .expect("non-git folder must package cleanly");
+        assert_eq!(packed.code.mode, CodeMode::WorkspaceSnapshot);
+        assert!(!packed.code.zero_commit_git);
+        assert_eq!(
+            packed.code.workspace_id.as_deref(),
+            Some("ws:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+        assert!(!packed.code.commit.is_empty());
+
+        let zero_git = tmp.path().join("zero-git");
+        std::fs::create_dir_all(&zero_git).expect("zero");
+        git(&zero_git, &["init", "--quiet"]);
+        git(
+            &zero_git,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@example.com:nodelike/new.git",
+            ],
+        );
+        std::fs::write(zero_git.join("README.md"), "wip\n").expect("readme");
+
+        let packed_zero =
+            package_for_with_workspace(&zero_git, false, None).expect("0-commit repo must package");
+        assert_eq!(packed_zero.code.mode, CodeMode::WorkspaceSnapshot);
+        assert!(packed_zero.code.zero_commit_git);
+        assert_eq!(
+            packed_zero.code.origin.as_deref(),
+            Some("git@example.com:nodelike/new.git")
+        );
+    }
+
+    #[test]
+    fn bundle_first_open_skips_ssh_clone_and_sets_origin() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let core = crate::server::Core::new(Default::default(), Some(tmp.path())).expect("core");
+        let code = Code {
+            mode: CodeMode::GitBundle,
+            project: "private-repo".to_owned(),
+            remote: Some("ssh://git@192.0.2.1/nodelike/private-repo.git".to_owned()),
+            identity: Some("192.0.2.1/nodelike/private-repo".to_owned()),
+            workspace_id: None,
+            zero_commit_git: false,
+            root_commit: None,
+            origin: Some("ssh://git@192.0.2.1/nodelike/private-repo.git".to_owned()),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            branch: Some("main".to_owned()),
+            inside: String::new(),
+            patch: None,
+            shallow_roots: Vec::new(),
+        };
+        let started = Instant::now();
+        let opened = open_project(&core, &code, None, true, None, false, None)
+            .expect("bundle-first claim must succeed immediately");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bundle-first open must not stall on unreachable SSH clone (took {:?})",
+            started.elapsed()
+        );
+        match opened {
+            Opened::Needs { into, tips } => {
+                assert!(tips.is_empty());
+                assert_eq!(
+                    git(&into, &["remote", "get-url", "origin"]),
+                    "ssh://git@192.0.2.1/nodelike/private-repo.git"
+                );
+            }
+            _ => panic!("expected Opened::Needs for bundle-first open"),
+        }
+    }
 }

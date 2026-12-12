@@ -186,6 +186,14 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     && crate::server::worktree::snapshot::in_git(&tree.path)
             });
         if !has_git_worktree && crate::server::worktree::snapshot::find_root(&agent_dir).is_some() {
+            if land {
+                if let Some(sent) = (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push) {
+                    return Ok(CallResult::Git(Box::new(Done {
+                        queued: Some(Landing::AtLead(sent?)),
+                        ..Done::default()
+                    })));
+                }
+            }
             let snap = crate::server::worktree::snapshot::commit_workspace(
                 &agent_dir,
                 &agent_id,
@@ -209,6 +217,16 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     && !in_or_holds_git(&project)
                     && !workspace_root.as_deref().is_some_and(in_or_holds_git) =>
             {
+                if land {
+                    if let Some(sent) =
+                        (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push)
+                    {
+                        return Ok(CallResult::Git(Box::new(Done {
+                            queued: Some(Landing::AtLead(sent?)),
+                            ..Done::default()
+                        })));
+                    }
+                }
                 let snap = crate::server::worktree::snapshot::commit_workspace(
                     &agent_dir,
                     &agent_id,

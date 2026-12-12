@@ -26,6 +26,7 @@ use super::super::wake::Wake;
 use super::super::Core;
 use super::calls::{self as asks, params_of, HostAsk};
 use super::link::Answer;
+use super::mirror::{self, HeldMirror};
 use super::{ask, ASK_WAIT};
 
 const KEPT_FILE: &str = "host-copies.json";
@@ -90,15 +91,24 @@ impl Rank<'_> {
 #[derive(Serialize, Deserialize)]
 pub(super) struct HeldParams {
     projects: Vec<Held>,
+    /// Warm mirrors cached under `<data_dir>/host-projects/` and `<data_dir>/host-workspaces/`.
+    /// Advertised separately from `projects` so placement sees `warm_repo: true` without adding
+    /// cached mirrors to the sidebar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mirrors: Vec<HeldMirror>,
 }
+
+type ToldCopies = (Vec<Held>, Vec<HeldMirror>);
 
 pub(crate) struct Copies {
     /// What each linked host last said it holds, by its key.
     heard: Mutex<BTreeMap<String, Vec<Held>>>,
+    /// Warm mirrors each linked host advertised, by its key.
+    mirrors: Mutex<BTreeMap<String, Vec<HeldMirror>>>,
     kept: Kept,
-    /// What this host last told each linked host, by its key.
-    told: Mutex<BTreeMap<String, Vec<Held>>>,
-    /// This host's projects may have changed since the linked hosts were told.
+    /// What this host last told each linked host (projects, mirrors), by its key.
+    told: Mutex<BTreeMap<String, ToldCopies>>,
+    /// This host's projects or mirrors may have changed since the linked hosts were told.
     pub(crate) wake: Wake,
 }
 
@@ -107,6 +117,7 @@ impl Copies {
         let kept = Kept::new(data_dir, KEPT_FILE);
         Self {
             heard: Mutex::new(kept.load()),
+            mirrors: Mutex::default(),
             kept,
             told: Mutex::default(),
             wake: Wake::default(),
@@ -135,15 +146,16 @@ impl Copies {
             .collect()
     }
 
-    /// Whether `host` holds a warm copy of the repository identified by `identity` or
-    /// `root_commit` (trunk root-commit fallback when remote URL spelling differs).
+    /// Whether `host` holds a warm copy (either an open project or a cached remote mirror) of the
+    /// repository/workspace identified by `identity` or `root_commit`.
     pub(crate) fn has_repo(
         &self,
         host: &str,
         identity: Option<&str>,
         root_commit: Option<&str>,
     ) -> bool {
-        self.heard
+        let in_projects = self
+            .heard
             .locked()
             .get(host)
             .into_iter()
@@ -151,7 +163,24 @@ impl Copies {
             .any(|held| {
                 identity.is_some_and(|id| held.identity.as_deref() == Some(id))
                     || root_commit.is_some_and(|root| held.root_commit.as_deref() == Some(root))
+            });
+        if in_projects {
+            return true;
+        }
+        self.mirrors
+            .locked()
+            .get(host)
+            .into_iter()
+            .flatten()
+            .any(|mirror| {
+                identity.is_some_and(|id| mirror.identity.as_deref() == Some(id))
+                    || root_commit.is_some_and(|root| mirror.root_commit.as_deref() == Some(root))
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mirrors_for_test(&self, host: &str, mirrors: Vec<HeldMirror>) {
+        self.mirrors.locked().insert(host.to_owned(), mirrors);
     }
 
     /// The linked hosts that said they hold the repository `identity`.
@@ -202,6 +231,7 @@ impl Copies {
 
     pub(super) fn forget(&self, host: &str) {
         self.told.locked().remove(host);
+        self.mirrors.locked().remove(host);
         let save = {
             let mut heard = self.heard.locked();
             heard.remove(host).and_then(|_| self.kept.prepare(&*heard))
@@ -366,25 +396,33 @@ pub(crate) fn share(core: &Arc<Core>) {
         return;
     }
     let held = held_here(core);
+    let mirrors = core
+        .config()
+        .data_dir
+        .as_deref()
+        .map(mirror::scan_mirrors)
+        .unwrap_or_default();
+    let payload = (held, mirrors);
     let told = core.hosts().copies.told.locked().clone();
     for host in reached {
-        if told.get(&host) == Some(&held) {
+        if told.get(&host) == Some(&payload) {
             continue;
         }
         core.hosts()
             .copies
             .told
             .locked()
-            .insert(host.clone(), held.clone());
-        let (core, held) = (core.clone(), held.clone());
+            .insert(host.clone(), payload.clone());
+        let (core, payload) = (core.clone(), payload.clone());
         tokio::spawn(async move {
             let params = params_of::<asks::Copies>(&HeldParams {
-                projects: held.clone(),
+                projects: payload.0.clone(),
+                mirrors: payload.1.clone(),
             });
             let sent = ask(&core, &host, asks::Copies::METHOD, params, None, ASK_WAIT).await;
             if sent.is_err_and(|failed| failed.passing()) {
                 let mut told = core.hosts().copies.told.locked();
-                if told.get(&host) == Some(&held) {
+                if told.get(&host) == Some(&payload) {
                     told.remove(&host);
                 }
             }
@@ -395,6 +433,10 @@ pub(crate) fn share(core: &Arc<Core>) {
 /// `host` told this one what it holds.
 pub(super) fn heard(core: &Core, host: &str, params: HeldParams) -> Answer {
     let copies = &core.hosts().copies;
+    copies
+        .mirrors
+        .locked()
+        .insert(host.to_owned(), params.mirrors);
     let (changed, save) = {
         let mut heard = copies.heard.locked();
         let changed = heard.get(host) != Some(&params.projects);

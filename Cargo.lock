@@ -10607,11 +10607,13 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "blake3",
  "futures-util",
  "globset",
  "hex",
  "hyper",
  "hyper-util",
+ "ignore",
  "iroh",
  "libc",
  "notify",
@@ -10668,6 +10670,7 @@ dependencies = [
  "url",
  "uuid",
  "workspace-hack",
+ "zstd",
 ]
 
 [[package]]

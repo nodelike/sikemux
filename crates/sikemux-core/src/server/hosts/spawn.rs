@@ -30,14 +30,18 @@ use super::super::spawn::{self as local, ForHost};
 use super::super::worktree;
 use super::super::Core;
 use super::calls::{self as asks, params_of, HostAsk};
-use super::code::{self, Checked, Code, Packed};
+use super::code::{self, Checked, Code, CodeMode, Packed};
 use super::link::{Received, Refusal};
 use super::route::pin;
 use super::team::{Foreign, Role, Tree};
+use super::workspace_sync;
 use super::{call, find, name_of, post, Failed, Sending, Stands};
 
 /// Under the minute an agent's tool call may take.
 pub(super) const SPAWN_WAIT: Duration = Duration::from_secs(50);
+/// Decoupled reply budget when a spawn round carries a git bundle or workspace snapshot archive
+/// (body streaming itself is stall-bounded per chunk in `hosts/link.rs`).
+pub(super) const BUNDLE_TRANSFER_WAIT: Duration = Duration::from_secs(300);
 /// How often a host is asked again whether a worker it may be starting has started.
 const PENDING_AGAIN: Duration = Duration::from_secs(20);
 pub(super) const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -183,9 +187,18 @@ pub(crate) async fn spawn_on(
     };
     let lead_id = request.agent_id.clone().unwrap_or_default();
     crate::server::spawn::rename_in(core, &lead_id);
+    let workspace_id = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| cwd == project.path || cwd.starts_with(&project.path))
+        .and_then(|project| project.identity);
     let packed = {
         let cwd = cwd.clone();
-        blocking(move || code::package_for(&cwd, uncommitted).map_err(Into::into)).await
+        blocking(move || {
+            code::package_for_with_workspace(&cwd, uncommitted, workspace_id).map_err(Into::into)
+        })
+        .await
     };
     let packed = match packed {
         Ok(packed) => packed,
@@ -194,21 +207,33 @@ pub(crate) async fn spawn_on(
             return Err(error.to_string());
         }
     };
-    let started_from = format!(
-        "your commit {}{}",
-        packed
-            .code
-            .commit
-            .get(..packed.code.commit.len().min(10))
-            .unwrap_or(&packed.code.commit),
-        match (packed.code.patch.is_some(), packed.left_behind) {
-            (true, _) => " with your uncommitted changes committed on top".to_owned(),
-            (false, 0) => String::new(),
-            (false, 1) => ", without the 1 changed file not committed in your checkout".to_owned(),
-            (false, count) =>
-                format!(", without the {count} changed files not committed in your checkout"),
+    let is_workspace = packed.code.mode == CodeMode::WorkspaceSnapshot;
+    let started_from = if is_workspace {
+        if packed.code.zero_commit_git {
+            "a workspace snapshot of your 0-commit git folder".to_owned()
+        } else {
+            "a workspace snapshot of your folder".to_owned()
         }
-    );
+    } else {
+        format!(
+            "your commit {}{}",
+            packed
+                .code
+                .commit
+                .get(..packed.code.commit.len().min(10))
+                .unwrap_or(&packed.code.commit),
+            match (packed.code.patch.is_some(), packed.left_behind) {
+                (true, _) => " with your uncommitted changes committed on top".to_owned(),
+                (false, 0) => String::new(),
+                (false, 1) => {
+                    ", without the 1 changed file not committed in your checkout".to_owned()
+                }
+                (false, count) => {
+                    format!(", without the {count} changed files not committed in your checkout")
+                }
+            }
+        )
+    };
     let lead_name = core
         .names()
         .name(&lead_id)
@@ -365,7 +390,7 @@ pub(crate) async fn hand_over(
         pending: Some(id.clone()),
     });
     pin(core);
-    let task = params_of::<asks::Spawn>(&SpawnParams {
+    let spawn_params = SpawnParams {
         agent_id: agent_id.clone(),
         name: given.clone(),
         lead,
@@ -377,18 +402,42 @@ pub(crate) async fn hand_over(
         prompt,
         branch,
         code: packed.code.clone(),
-    });
-    let started = match call(
-        core,
-        &link.id,
-        asks::Spawn::METHOD,
-        task.clone(),
-        None,
-        wait,
-        &id,
-    )
-    .await
-    {
+    };
+    let task = params_of::<asks::Spawn>(&spawn_params);
+    let started = match call(core, &link.id, asks::Spawn::METHOD, task, None, wait, &id).await {
+        Ok(answer) if answer.get("needs").and_then(Value::as_str) == Some("workspace") => {
+            let repo = packed.repo.clone();
+            match blocking(move || workspace_sync::pack_workspace(&repo).map_err(Into::into)).await
+            {
+                Ok((archive, _)) => {
+                    let second_task = params_of::<asks::Spawn>(&spawn_params);
+                    match call(
+                        core,
+                        &link.id,
+                        asks::Spawn::METHOD,
+                        second_task,
+                        Some(archive.path()),
+                        BUNDLE_TRANSFER_WAIT,
+                        &id,
+                    )
+                    .await
+                    {
+                        Ok(answer)
+                            if matches!(
+                                answer.get("needs").and_then(Value::as_str),
+                                Some("bundle" | "workspace")
+                            ) =>
+                        {
+                            Err(Failed::Refused(
+                                "it could not take your workspace snapshot".into(),
+                            ))
+                        }
+                        answer => answer,
+                    }
+                }
+                Err(error) => Err(Failed::Refused(error.to_string())),
+            }
+        }
         Ok(answer) if answer.get("needs").and_then(Value::as_str) == Some("bundle") => {
             let tips: Vec<String> = answer
                 .get("tips")
@@ -398,16 +447,24 @@ pub(crate) async fn hand_over(
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
+            let shallow_ok = answer.get("shallowOk").and_then(Value::as_bool) == Some(true);
             let (repo, commit) = (packed.repo.clone(), packed.code.commit.clone());
-            match blocking(move || code::bundle(&repo, &commit, &tips).map_err(Into::into)).await {
-                Ok(bundle) => {
+            match blocking(move || {
+                code::bundle_for(&repo, &commit, &tips, shallow_ok).map_err(Into::into)
+            })
+            .await
+            {
+                Ok(built) => {
+                    let mut second_params = spawn_params;
+                    second_params.code.shallow_roots = built.shallow_roots;
+                    let second_task = params_of::<asks::Spawn>(&second_params);
                     match call(
                         core,
                         &link.id,
                         asks::Spawn::METHOD,
-                        task,
-                        Some(bundle.path()),
-                        wait,
+                        second_task,
+                        Some(built.file.path()),
+                        BUNDLE_TRANSFER_WAIT,
                         &id,
                     )
                     .await
@@ -664,7 +721,10 @@ pub(super) async fn start_here(
         .map_err(|error| error.to_string())?
     };
     let (tree, cwd) = match checked {
-        Checked::Needs(tips) => return Ok(json!({ "needs": "bundle", "tips": tips })),
+        Checked::Needs(tips) => {
+            return Ok(json!({ "needs": "bundle", "tips": tips, "shallowOk": true }))
+        }
+        Checked::NeedsWorkspace => return Ok(json!({ "needs": "workspace" })),
         Checked::Ready(tree, cwd) => (tree, cwd),
     };
     let project = core.workspaces().project_of(&cwd);
@@ -717,9 +777,12 @@ pub(super) async fn start_here(
         }
         Err(error) => {
             core.hosts().team.remove_tree(&params.agent_id);
-            let (repo, path, branch) = (tree.repo, tree.path, tree.branch);
             let _ = blocking(move || {
-                worktree::remove(&repo, &path, &branch);
+                if tree.workspace_sync {
+                    workspace_sync::remove_workspace_tree(&tree);
+                } else {
+                    worktree::remove(&tree.repo, &tree.path, &tree.branch);
+                }
                 Ok(())
             })
             .await;
@@ -871,6 +934,104 @@ pub(crate) async fn send_commits(core: &Arc<Core>, worker: &str) {
 }
 
 async fn send_commits_to(core: &Arc<Core>, worker: &str, tree: Tree, host: &str) {
+    if tree.workspace_sync {
+        if tree.zero_commit_git {
+            let path = tree.path.clone();
+            let sent = tree.sent.clone();
+            let into = core.hosts().outbox.body_path(&format!(
+                "{worker}-{}.bundle",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let into_clone = into.clone();
+            let git_made =
+                blocking(move || Ok(zero_commit_git_bundle(&path, sent.as_deref(), &into_clone)))
+                    .await;
+            match git_made {
+                Ok(Ok(Some((head, count)))) => {
+                    post(
+                        core,
+                        host,
+                        Sending::new(
+                            asks::CommitsReady::METHOD,
+                            params_of::<asks::CommitsReady>(&code::ArrivingCommits {
+                                agent_id: worker.to_owned(),
+                                head: head.clone(),
+                                count,
+                                land: None,
+                            }),
+                        )
+                        .keyed(format!("commits:{worker}"))
+                        .pulled(into)
+                        .kept()
+                        .from(worker)
+                        .about(worker),
+                    );
+                    core.hosts().team.tree_sent(worker, &head);
+                    return;
+                }
+                Ok(Ok(None)) => {
+                    let _ = std::fs::remove_file(&into);
+                }
+                Ok(Err(error)) => {
+                    let _ = std::fs::remove_file(&into);
+                    eprintln!(
+                        "sikemux core: a worker's 0-commit git commits did not go back to its lead: {error}"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&into);
+                    eprintln!(
+                        "sikemux core: a worker's 0-commit git commits did not go back to its lead: {error}"
+                    );
+                    return;
+                }
+            }
+        }
+        let into = core
+            .hosts()
+            .outbox
+            .body_path(&format!("{worker}-{}.wszst", uuid::Uuid::new_v4().simple()));
+        let made = {
+            let (tree, into) = (tree.clone(), into.clone());
+            blocking(move || workspace_sync::build_delta(&tree, &into).map_err(Into::into)).await
+        };
+        match made {
+            Ok(Some(delta)) => {
+                post(
+                    core,
+                    host,
+                    Sending::new(
+                        asks::LandWorkspace::METHOD,
+                        params_of::<asks::LandWorkspace>(&workspace_sync::ArrivingWorkspace {
+                            agent_id: worker.to_owned(),
+                            revision: delta.revision.clone(),
+                            count: delta.count,
+                            base_hashes: delta.base_hashes,
+                            deleted: delta.deleted,
+                            land: false,
+                        }),
+                    )
+                    .keyed(format!("workspace:{worker}"))
+                    .pulled(into)
+                    .kept()
+                    .from(worker)
+                    .about(worker),
+                );
+                core.hosts().team.tree_sent(worker, &delta.revision);
+            }
+            Ok(None) => {
+                let _ = std::fs::remove_file(&into);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&into);
+                eprintln!(
+                    "sikemux core: a worker's workspace edits did not go back to its lead: {error}"
+                );
+            }
+        }
+        return;
+    }
     let into = core.hosts().outbox.body_path(&format!(
         "{worker}-{}.bundle",
         uuid::Uuid::new_v4().simple()
@@ -909,6 +1070,29 @@ async fn send_commits_to(core: &Arc<Core>, worker: &str, tree: Tree, host: &str)
     }
 }
 
+fn zero_commit_git_bundle(
+    path: &std::path::Path,
+    last_sent: Option<&str>,
+    into: &std::path::Path,
+) -> Result<Option<(String, usize)>, String> {
+    let Ok(head) = crate::git::Git::quick(path).trimmed(&["rev-parse", "HEAD"]) else {
+        return Ok(None);
+    };
+    if last_sent == Some(head.as_str()) {
+        return Ok(None);
+    }
+    let count: usize = crate::git::Git::quick(path)
+        .trimmed(&["rev-list", "--count", &head])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let bundle = code::bundle(path, &head, &[])?;
+    std::fs::rename(bundle.path(), into)
+        .or_else(|_| std::fs::copy(bundle.path(), into).map(drop))
+        .map_err(|error| format!("could not keep the bundle: {error}"))?;
+    Ok(Some((head, count)))
+}
+
 /// A worker here whose lead is on another host lands by sending its commits back with the ask,
 /// and its lead's host puts them in line as it would a checkout's of its own. None when the agent
 /// works in no checkout cut for a lead elsewhere.
@@ -925,6 +1109,88 @@ fn send_land(core: &Core, worker: &str, tree: Tree, push: bool) -> Result<String
     let lead = (core.names().get(worker).and_then(|named| named.parent))
         .and_then(|lead| core.hosts().team.get(&lead))
         .ok_or("Your lead's host is no longer linked to this one, so your commits have nowhere to land")?;
+    if tree.workspace_sync {
+        if tree.zero_commit_git {
+            let into = core.hosts().outbox.body_path(&format!(
+                "{worker}-{}.bundle",
+                uuid::Uuid::new_v4().simple()
+            ));
+            if let Some((head, count)) = zero_commit_git_bundle(&tree.path, None, &into)
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&into);
+                })?
+            {
+                post(
+                    core,
+                    &lead.host,
+                    Sending::new(
+                        asks::CommitsReady::METHOD,
+                        params_of::<asks::CommitsReady>(&code::ArrivingCommits {
+                            agent_id: worker.to_owned(),
+                            head: head.clone(),
+                            count,
+                            land: None,
+                        }),
+                    )
+                    .keyed(format!("land:{worker}"))
+                    .pulled(into)
+                    .kept()
+                    .from(worker)
+                    .about(worker),
+                );
+                core.hosts().team.tree_sent(worker, &head);
+                let short = head.get(..9).unwrap_or(&head);
+                return Ok(format!(
+                    "Sent your {count} new commit(s) up to {short} back to {} on {} onto a branch in the origin repository.",
+                    lead.name,
+                    name_of(core, &lead.host)
+                ));
+            }
+            let _ = std::fs::remove_file(&into);
+        }
+        let into = core
+            .hosts()
+            .outbox
+            .body_path(&format!("{worker}-{}.wszst", uuid::Uuid::new_v4().simple()));
+        let built =
+            workspace_sync::build_delta(&Tree { sent: None, ..tree }, &into).inspect_err(|_| {
+                let _ = std::fs::remove_file(&into);
+            })?;
+        let Some(delta) = built else {
+            let _ = std::fs::remove_file(&into);
+            return Err(
+                "Nothing to land: you have no file changes since the workspace snapshot your lead sent"
+                    .into(),
+            );
+        };
+        let count = delta.count;
+        post(
+            core,
+            &lead.host,
+            Sending::new(
+                asks::LandWorkspace::METHOD,
+                params_of::<asks::LandWorkspace>(&workspace_sync::ArrivingWorkspace {
+                    agent_id: worker.to_owned(),
+                    revision: delta.revision.clone(),
+                    count,
+                    base_hashes: delta.base_hashes,
+                    deleted: delta.deleted,
+                    land: true,
+                }),
+            )
+            .keyed(format!("land-ws:{worker}"))
+            .pulled(into)
+            .kept()
+            .from(worker)
+            .about(worker),
+        );
+        core.hosts().team.tree_sent(worker, &delta.revision);
+        return Ok(format!(
+            "Sent your {count} workspace file change(s) back to {} on {} with blake3 baseline verification. A message tells you once they land.",
+            lead.name,
+            name_of(core, &lead.host)
+        ));
+    }
     let into = core.hosts().outbox.body_path(&format!(
         "{worker}-{}.bundle",
         uuid::Uuid::new_v4().simple()
