@@ -1,0 +1,165 @@
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use gpui_kit::{
+    div, px, AnyView, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
+    Subscription, WeakEntity, Window,
+};
+use sikemux_view::chat::ChatPart;
+
+use super::{edit, status, tools, vault_cards, ChatRow};
+use crate::workbench::Workbench;
+
+#[derive(Default)]
+pub(super) struct RowIndex {
+    subagent_cards: HashMap<String, (usize, usize)>,
+    prev_ended_at: Vec<u64>,
+    pub(super) dirty: bool,
+}
+
+impl RowIndex {
+    pub(super) fn sync(&mut self, rows: &[ChatRow]) {
+        if !self.dirty && self.prev_ended_at.len() == rows.len() {
+            return;
+        }
+        self.dirty = false;
+        self.subagent_cards.clear();
+        self.prev_ended_at.clear();
+        self.prev_ended_at.reserve(rows.len());
+        let mut prev_ended = 0u64;
+        for (row_ix, row) in rows.iter().enumerate() {
+            self.prev_ended_at.push(prev_ended);
+            if let Some(end) = row.message.ended_at {
+                prev_ended = end;
+            }
+            for (part_ix, part) in row.message.parts.iter().enumerate() {
+                if let ChatPart::Subagent { subagent, .. } = part {
+                    if !self
+                        .subagent_cards
+                        .get(&subagent.session_id)
+                        .is_some_and(|&(prev_row, _)| prev_row == row_ix)
+                    {
+                        self.subagent_cards
+                            .insert(subagent.session_id.clone(), (row_ix, part_ix));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn subagent_card(&self, session: &str) -> Option<(usize, usize)> {
+        self.subagent_cards.get(session).copied()
+    }
+
+    pub(super) fn prev_ended_at(&self) -> &[u64] {
+        &self.prev_ended_at
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Reading {
+    pub(super) opened: HashSet<String>,
+    pub(super) tools: tools::Opened,
+    pub(super) subagents: HashMap<String, Vec<ChatRow>>,
+    pub(super) running: Rc<Cell<bool>>,
+    pub(super) editable: bool,
+    pub(super) editing: Option<edit::Editing>,
+    pub(super) earlier_lost: bool,
+    pub(super) streamed: HashSet<String>,
+    pub(super) unfolded: HashSet<SharedString>,
+    pub(super) finding: bool,
+    pub(super) teams: HashMap<String, bool>,
+    pub(super) shown: Vec<sikemux_view::shown::TurnShown>,
+    pub(super) row_index: RowIndex,
+    pub(super) briefs: HashMap<u64, Result<sikemux_view::chat::RotationBrief, String>>,
+    pub(super) quoting: Option<(SharedString, usize)>,
+    pub(super) quoting_button: Option<(SharedString, usize)>,
+}
+
+impl Reading {
+    pub(super) fn folds(&self, row: &str, part: &SharedString) -> bool {
+        !self.finding && !self.streamed.contains(row) && !self.unfolded.contains(part)
+    }
+
+    pub(super) fn toggle(&mut self, id: &str) {
+        if !self.opened.remove(id) {
+            self.opened.insert(id.to_owned());
+        }
+    }
+
+    pub(super) fn toggle_team(&mut self, id: &str) {
+        if self.teams.remove(id).is_none() {
+            self.teams.insert(id.to_owned(), false);
+        }
+    }
+
+    pub(super) fn team_open(&self, id: &str) -> bool {
+        self.teams.contains_key(id)
+    }
+
+    pub(super) fn team_all(&self, id: &str) -> bool {
+        self.teams.get(id).copied().unwrap_or(false)
+    }
+}
+
+pub(super) struct Footer {
+    bench: WeakEntity<Workbench>,
+    agent: String,
+    calls: Entity<crate::calls::InChat>,
+    activity: AnyView,
+    _calls: Subscription,
+    _vault: Subscription,
+}
+
+impl Footer {
+    pub(super) fn new(
+        bench: WeakEntity<Workbench>,
+        agent: String,
+        calls: Entity<crate::calls::InChat>,
+        activity: AnyView,
+        vault: &Entity<()>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let _calls = cx.observe(&calls, |_, _, cx| cx.notify());
+        let _vault = cx.observe(vault, |_, _, cx| cx.notify());
+        Self {
+            bench,
+            agent,
+            calls,
+            activity,
+            _calls,
+            _vault,
+        }
+    }
+}
+
+impl Render for Footer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (settled, open) = {
+            let calls = self.calls.read(cx);
+            (calls.settled(cx), calls.open(self.calls.downgrade(), cx))
+        };
+        let vault = self.bench.upgrade().and_then(|bench| {
+            let cards = vault_cards::cards_for(bench.read(cx), &self.agent, bench.downgrade(), cx);
+            (!cards.is_empty()).then(|| {
+                div()
+                    .w_full()
+                    .pt(crate::theme::SPACE_3)
+                    .flex()
+                    .flex_col()
+                    .gap(crate::theme::SPACE_3)
+                    .children(cards)
+            })
+        });
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .pb(px(status::END_SPACE))
+            .children(settled)
+            .child(self.activity.clone())
+            .children(open)
+            .children(vault)
+    }
+}

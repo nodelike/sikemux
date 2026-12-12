@@ -1,0 +1,299 @@
+use gpui_kit::{App, Context, Entity, Focusable};
+use sikemux_view::chat::ChatPart;
+use sikemux_view::layout::PaneKind;
+use sikemux_wire::protocol::ChatAttachment;
+
+use super::{files, Chat, CHAT_RESTS_AFTER, MOST_ARRIVING};
+use crate::agents::rows::AgentRow;
+use crate::calls::reply::About;
+use crate::core::{Ask, ChatAsk, ChatNews, Target};
+use crate::tabs::shows;
+use crate::workbench::Workbench;
+
+impl Workbench {
+    pub fn tool_details(&self, cx: &App) -> Option<(usize, usize)> {
+        let chat = self.chats.open.get(&self.agent()?.id)?;
+        Some(chat.reader.read(cx).tools.counts())
+    }
+
+    pub fn open_first_tool(&mut self, cx: &mut App) {
+        let Some(agent) = self.agent().map(|agent| agent.id) else {
+            return;
+        };
+        let Some(chat) = self.chats.open.get(&agent) else {
+            return;
+        };
+        let first = chat.transcript.read(cx).rows().iter().find_map(|row| {
+            row.message.parts.iter().find_map(|part| match part {
+                ChatPart::Tool { tool, ended_at, .. } => {
+                    Some((tool.tool_call_id.clone(), *ended_at))
+                }
+                _ => None,
+            })
+        });
+        let Some((tool, ended)) = first else {
+            return;
+        };
+        let ask = chat.reader.update(cx, |reading, cx| {
+            cx.notify();
+            reading.tools.toggle(&tool, ended)
+        });
+        if ask {
+            self.ask_chat(ChatAsk::Detail { agent, tool });
+        }
+    }
+
+    pub fn show_file_menu(
+        &mut self,
+        agent: &str,
+        at: gpui_kit::Point<gpui_kit::Pixels>,
+        menu: Entity<gpui_kit::component::menu::PopupMenu>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.open.get_mut(agent) else {
+            return;
+        };
+        let agent = agent.to_owned();
+        let dismissed = cx.subscribe(&menu, move |bench, _, _: &gpui_kit::DismissEvent, cx| {
+            if let Some(chat) = bench.chats.open.get_mut(&agent) {
+                chat.file_menu = None;
+            }
+            bench.parts.redraw_stage(cx);
+        });
+        chat.file_menu = Some(files::FileMenu {
+            at,
+            menu,
+            _dismissed: dismissed,
+        });
+        self.parts.redraw_stage(cx);
+    }
+
+    pub fn ask_chat(&self, ask: ChatAsk) {
+        self.chat_target(ask.agent()).ask(Ask::Chat(ask));
+    }
+
+    pub fn chat_target(&self, agent: &str) -> Target {
+        if let Some(chat) = self.chats.open.get(agent) {
+            return chat.target.clone();
+        }
+        let place = match About::of(agent) {
+            Some(About::Page { agent, .. }) => return self.chat_target(agent),
+            Some(About::Call(call)) => self.call_at(call).map(|(place, _)| place),
+            None => None,
+        };
+        let place = place.unwrap_or_else(|| self.place());
+        Target::new(&self.asks, place)
+    }
+
+    pub(crate) fn sync_chat_view(&self, agent_id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.open.get(agent_id) else {
+            return;
+        };
+        let Some(agent) = self.agent_by_id(agent_id) else {
+            return;
+        };
+        let bench_handle = cx.weak_entity();
+        chat.activity_line
+            .update(cx, |line, cx| line.wear(&agent, bench_handle, cx));
+        let level = self.preferences().screen_reader;
+        chat.announcer.update(cx, |announcer, _| {
+            announcer.wear(level, agent.name.as_deref())
+        });
+        let calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
+        chat.calls.update(cx, |shown, cx| shown.show(calls, cx));
+        if let Some(composing) = &chat.composer {
+            composing.view.update(cx, |view, cx| {
+                if view.agent.as_ref() != Some(&agent) {
+                    view.agent = Some(agent);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(crate) fn sync_chat_views(&self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.chats.open.keys().cloned().collect();
+        for id in ids {
+            self.sync_chat_view(&id, cx);
+        }
+    }
+
+    pub(crate) fn open_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(AgentRow {
+            id: agent,
+            provider,
+            ..
+        }) = self.agent()
+        else {
+            return;
+        };
+        if let Some(chat) = self.chats.open.get_mut(&agent) {
+            if std::mem::take(&mut chat.resting) {
+                let since = chat.resume_mark();
+                self.ask_chat(ChatAsk::Attach { agent, since });
+            }
+            return;
+        }
+        let mut chat = Chat::new(
+            agent.clone(),
+            &provider,
+            cx.weak_entity(),
+            Target::new(&self.asks, self.place()),
+            self.calls.clone(),
+            self.vault_cards.signal(),
+            cx,
+        );
+        chat.rescale(self.preferences().chat_text_scale as f32, cx);
+        chat.said = self.shown().is_some_and(|view| {
+            (view.workspace.agents.iter())
+                .any(|saved| saved.id == agent && saved.resume_id.is_some())
+        });
+        match self.chats.arriving.take_if(|(new, _)| *new == agent) {
+            Some((_, said)) => {
+                for news in said {
+                    chat.hear(&agent, news, cx);
+                }
+                self.chats.open.insert(agent, chat);
+            }
+            None => {
+                self.chats.open.insert(agent.clone(), chat);
+                self.ask_chat(ChatAsk::Attach { agent, since: None });
+            }
+        }
+    }
+
+    pub(crate) fn chat_arrives(&mut self, agent: String, news: ChatNews) {
+        match (&mut self.chats.arriving, news) {
+            (arriving, news @ ChatNews::Arrived(ChatAttachment::Live { .. })) => {
+                *arriving = Some((agent, vec![news]));
+            }
+            (Some((new, said)), news @ ChatNews::Changes { .. }) if *new == agent => {
+                said.push(news);
+                if said.len() > MOST_ARRIVING {
+                    self.chats.arriving = None;
+                    self.ask_chat(ChatAsk::Detach { agent });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn rest_chats_later(&mut self, cx: &mut Context<Self>) {
+        let front = self.agent().map(|agent| agent.id);
+        let anyone = self
+            .chats
+            .open
+            .iter()
+            .any(|(agent, chat)| !chat.resting && Some(agent) != front.as_ref());
+        if !anyone {
+            self.chats.resting = None;
+            return;
+        }
+        if self
+            .chats
+            .resting
+            .as_ref()
+            .is_some_and(|(counted_from, _)| *counted_from == front)
+        {
+            return;
+        }
+        let task = cx.spawn(async move |bench, cx| {
+            cx.background_executor().timer(CHAT_RESTS_AFTER).await;
+            let _ = bench.update(cx, |bench, cx| {
+                bench.rest_chats();
+                bench.rest_chats_later(cx);
+            });
+        });
+        self.chats.resting = Some((front, task));
+    }
+
+    pub(crate) fn rest_chats(&mut self) {
+        self.chats.resting = None;
+        let front = self.agent().map(|agent| agent.id);
+        let resting: Vec<String> = self
+            .chats
+            .open
+            .iter_mut()
+            .filter(|(agent, chat)| {
+                Some(*agent) != front.as_ref() && !chat.resting && chat.can_rest()
+            })
+            .map(|(agent, chat)| {
+                chat.resting = true;
+                agent.clone()
+            })
+            .collect();
+        for agent in resting {
+            self.ask_chat(ChatAsk::Detach { agent });
+        }
+    }
+
+    pub(crate) fn close_chats(&mut self, cx: &mut Context<Self>) {
+        let gone: Vec<String> = self
+            .chats
+            .open
+            .iter()
+            .filter(|(agent, chat)| {
+                let Some(view) = self.view_at(chat.target.place()) else {
+                    return false;
+                };
+                !view
+                    .layout
+                    .projects
+                    .values()
+                    .flat_map(|layout| &layout.tabs)
+                    .any(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == *agent))
+            })
+            .map(|(agent, _)| agent.clone())
+            .collect();
+        let closed = !gone.is_empty();
+        for agent in gone {
+            if let Some(composing) = self
+                .chats
+                .open
+                .remove(&agent)
+                .and_then(|chat| chat.composer)
+            {
+                self.release_keys(composing.draft.read(cx).focus_handle(cx), cx);
+            }
+            self.chats.focused.take_if(|(shown, _)| *shown == agent);
+            self.chats.front.take_if(|shown| *shown == agent);
+            self.ask_chat(ChatAsk::Detach { agent });
+        }
+        if closed {
+            self.watch_drafts();
+        }
+    }
+
+    pub fn ask_later(&mut self, agent: &str) {
+        if let Some(ask) = self
+            .chats
+            .open
+            .get_mut(agent)
+            .and_then(|chat| chat.later(agent))
+        {
+            self.ask_chat(ask);
+        }
+    }
+
+    pub fn show_latest(&mut self, agent: &str, cx: &mut Context<Self>) {
+        if let Some(ask) = self
+            .chats
+            .open
+            .get_mut(agent)
+            .and_then(|chat| chat.show_latest(agent, cx))
+        {
+            self.ask_chat(ask);
+        }
+    }
+
+    pub fn ask_earlier(&mut self, agent: &str) {
+        if let Some(ask) = self
+            .chats
+            .open
+            .get_mut(agent)
+            .and_then(|chat| chat.earlier(agent))
+        {
+            self.ask_chat(ask);
+        }
+    }
+}

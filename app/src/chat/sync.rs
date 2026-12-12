@@ -1,0 +1,517 @@
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::{App, SharedString};
+use gpui_transcript::{Change, Row};
+use sikemux_view::chat::{ChatHead, ChatMessage, ChatPage, ChatView, RestoredPart, ToolDetail};
+use sikemux_wire::protocol::ChatAttachment;
+
+use super::changes::{self, Changed};
+use super::{rows, Chat, ChatRow, ComposeStage, Sent};
+use crate::core::{Ask, ChatAsk, ChatNews};
+
+const PAGE_TURNS: u32 = 20;
+const HELD_TURNS: usize = 40;
+const SLACK_TURNS: usize = 20;
+const HELD_AROUND: usize = 150;
+const SLACK_ROWS: usize = 50;
+const HELD_ROWS: usize = 400;
+const SUBAGENT_ROWS: usize = 40;
+
+impl Chat {
+    fn attached(
+        &mut self,
+        agent: &str,
+        attachment: ChatAttachment,
+        cx: &mut App,
+    ) -> Option<ChatAsk> {
+        if let ChatAttachment::Missing = attachment {
+            let feed = self.mark.as_ref().filter(|_| self.detached)?.feed.clone();
+            return Some(ChatAsk::Latest {
+                agent: agent.to_owned(),
+                feed,
+            });
+        }
+        (self.detached, self.newer_after, self.asked_later) = (false, None, false);
+        match attachment {
+            ChatAttachment::Live { view, mark } => {
+                match serde_json::from_value::<ChatView>(view) {
+                    Ok(view) => self.show(view, cx),
+                    Err(error) => eprintln!("sikemux: the core's chat view does not read: {error}"),
+                }
+                self.mark = Some(mark);
+            }
+            ChatAttachment::Resumed { changes, mark } => match changes::read(changes) {
+                Ok(changes) => {
+                    self.apply_all(changes, cx);
+                    self.mark = Some(mark);
+                }
+                Err(error) => {
+                    eprintln!("sikemux: the core's chat changes do not read: {error}");
+                    self.mark = None;
+                    return Some(ChatAsk::Attach {
+                        agent: agent.to_owned(),
+                        since: None,
+                    });
+                }
+            },
+            ChatAttachment::Missing => {}
+        }
+        None
+    }
+
+    fn changed(&mut self, seq: u64, changes: Result<Vec<Changed>, String>, cx: &mut App) -> bool {
+        let changes = match changes {
+            Ok(changes) => changes,
+            Err(error) => {
+                eprintln!("sikemux: the core's chat changes do not read: {error}");
+                return self.mark.is_some() && !self.detached;
+            }
+        };
+        if self.detached {
+            let changes = changes
+                .into_iter()
+                .filter(|change| matches!(change, Changed::Head { .. } | Changed::View { .. }));
+            self.apply_all(changes.collect(), cx);
+            return false;
+        }
+        let Some(mark) = self.mark.as_mut() else {
+            return false;
+        };
+        if seq <= mark.seq {
+            return false;
+        }
+        let follows = changes.first().and_then(Changed::follows);
+        if seq != mark.seq + 1 && follows != Some(mark.seq) {
+            return true;
+        }
+        mark.seq = seq;
+        self.apply_all(changes, cx);
+        false
+    }
+
+    fn show(&mut self, view: ChatView, cx: &mut App) {
+        let subagents = rows_by_session(view.subagents);
+        self.reader.update(cx, |reading, cx| {
+            reading.subagents = subagents;
+            cx.notify();
+        });
+        self.state = Some(view.head);
+        self.head_moved = true;
+        self.follow_head(cx);
+        self.older_before = view.older_before;
+        self.asked_earlier = false;
+        (self.detached, self.newer_after, self.asked_later) = (false, None, false);
+        let rows = self.of_ask(view.rows);
+        self.transcript.update(cx, |transcript, cx| {
+            transcript.push(Change::Reset(rows), cx)
+        });
+    }
+
+    fn detail(&mut self, tool: String, detail: ToolDetail, cx: &mut App) {
+        self.reader.update(cx, |reading, cx| {
+            reading.tools.held(tool, detail);
+            cx.notify();
+        });
+    }
+
+    pub(super) fn left_out(&mut self, message: String, parts: Vec<RestoredPart>, cx: &mut App) {
+        self.transcript.update(cx, |transcript, cx| {
+            transcript.push(
+                Change::Update(
+                    message.into(),
+                    Box::new(move |row| row.set_restored(&parts)),
+                ),
+                cx,
+            );
+            transcript.list().remeasure();
+        });
+    }
+
+    fn wanted_left_out(&self, cx: &App) -> Vec<String> {
+        let opened = &self.reader.read(cx).opened;
+        if opened.is_empty() {
+            return Vec::new();
+        }
+        self.transcript
+            .read(cx)
+            .rows()
+            .iter()
+            .filter(|row| {
+                !row.message.left_out.is_empty()
+                    && row.restored.is_empty()
+                    && opened.contains(&rows::left_out_key(row))
+            })
+            .map(|row| row.id().to_owned())
+            .collect()
+    }
+
+    pub fn hear(&mut self, agent: &str, news: ChatNews, cx: &mut App) {
+        let ask = |chat: &Self, ask: ChatAsk| chat.target.ask(Ask::Chat(ask));
+        match news {
+            ChatNews::Attached(attachment) | ChatNews::Arrived(attachment) => {
+                self.move_failed = false;
+                if let Some(next) = self.attached(agent, attachment, cx) {
+                    ask(self, next);
+                }
+            }
+            ChatNews::Taken(attachment) => {
+                if let Some(composing) = self.composer.as_mut() {
+                    if matches!(composing.stage, ComposeStage::Sent(_)) {
+                        composing.stage = ComposeStage::Writing;
+                    }
+                }
+                if attachment.is_some() {
+                    self.move_failed = false;
+                }
+                if let Some(next) = attachment.and_then(|it| self.attached(agent, it, cx)) {
+                    ask(self, next);
+                }
+            }
+            ChatNews::Changes { seq, changes } => {
+                if self.changed(seq, changes, cx) {
+                    let since = self.mark.clone();
+                    ask(
+                        self,
+                        ChatAsk::Attach {
+                            agent: agent.to_owned(),
+                            since,
+                        },
+                    );
+                }
+                for tool in self.wanted() {
+                    ask(
+                        self,
+                        ChatAsk::Detail {
+                            agent: agent.to_owned(),
+                            tool,
+                        },
+                    );
+                }
+                for message in self.wanted_left_out(cx) {
+                    ask(
+                        self,
+                        ChatAsk::LeftOut {
+                            agent: agent.to_owned(),
+                            message,
+                        },
+                    );
+                }
+            }
+            ChatNews::Page(page) => {
+                self.page(page, cx);
+                if let Some(next) = self.more_of_ask(agent) {
+                    ask(self, next);
+                }
+            }
+            ChatNews::Later(page) => {
+                if let Some(next) = self.later_page(agent, page, cx) {
+                    ask(self, next);
+                }
+            }
+            ChatNews::Around(page) => self.around_page(page, cx),
+            ChatNews::Latest(page) => {
+                self.latest_page(page, cx);
+                if let Some(next) = self.more_of_ask(agent) {
+                    ask(self, next);
+                }
+            }
+            ChatNews::Found { .. } => {}
+            ChatNews::Detail { tool, detail } => self.detail(tool, detail, cx),
+            ChatNews::LeftOut { message, parts } => self.left_out(message, parts, cx),
+            ChatNews::Replied { request, error } => self.replied(&request, error),
+            ChatNews::TaskStopped { task, error } => self.task_stopped(&task, error),
+            ChatNews::MoveFailed { error } => self.move_failed(error),
+            ChatNews::Refused { error, text } => {
+                if let Some(composing) = self.composer.as_mut() {
+                    composing.refusal = Some(error.into());
+                    let held = match std::mem::take(&mut composing.stage) {
+                        ComposeStage::Sent(sent) if sent.content.text().trim() == text => {
+                            Some(sent)
+                        }
+                        _ => None,
+                    };
+                    composing.stage = ComposeStage::Returned(held.unwrap_or_else(|| Sent {
+                        content: text.into(),
+                        attachments: Vec::new(),
+                        context: Vec::new(),
+                        tracked_context: HashMap::new(),
+                    }));
+                }
+                self.head_moved = true;
+            }
+        }
+    }
+
+    pub fn earlier(&mut self, agent: &str) -> Option<ChatAsk> {
+        let (before, mark) = (self.older_before?, self.mark.as_ref()?);
+        if self.asked_earlier {
+            return None;
+        }
+        self.asked_earlier = true;
+        Some(ChatAsk::History {
+            agent: agent.to_owned(),
+            feed: mark.feed.clone(),
+            before,
+            turns: PAGE_TURNS,
+        })
+    }
+
+    fn page(&mut self, page: Option<ChatPage>, cx: &mut App) {
+        self.asked_earlier = false;
+        let Some(page) = page else {
+            return;
+        };
+        self.older_before = page.older_before.filter(|_| !self.before_ask(&page.rows));
+        self.reader.update(cx, |reading, cx| {
+            for (session, rows) in rows_by_session(page.subagents) {
+                reading.subagents.entry(session).or_insert(rows);
+            }
+            cx.notify();
+        });
+        let rows = self.of_ask(page.rows);
+        self.transcript.update(cx, |transcript, cx| {
+            transcript.push(Change::Prepend(rows), cx)
+        });
+    }
+
+    pub fn show_latest(&mut self, agent: &str, cx: &mut App) -> Option<ChatAsk> {
+        if self.detached {
+            return Some(ChatAsk::Attach {
+                agent: agent.to_owned(),
+                since: None,
+            });
+        }
+        self.transcript
+            .update(cx, |transcript, cx| transcript.to_latest(cx));
+        None
+    }
+
+    pub fn later(&mut self, agent: &str) -> Option<ChatAsk> {
+        if !self.detached || self.asked_later {
+            return None;
+        }
+        self.asked_later = true;
+        Some(match (self.newer_after, self.mark.as_ref()) {
+            (Some(after), Some(mark)) => ChatAsk::Later {
+                agent: agent.to_owned(),
+                feed: mark.feed.clone(),
+                after,
+            },
+            _ => ChatAsk::Attach {
+                agent: agent.to_owned(),
+                since: self.mark.clone(),
+            },
+        })
+    }
+
+    fn later_page(&mut self, agent: &str, page: ChatPage, cx: &mut App) -> Option<ChatAsk> {
+        self.asked_later = false;
+        let newer_after = page.newer_after;
+        self.newer_after = newer_after;
+        let rows = self.of_ask(page.rows);
+        self.transcript.update(cx, |transcript, cx| {
+            transcript.push(Change::Append(rows), cx)
+        });
+        newer_after.is_none().then(|| ChatAsk::Attach {
+            agent: agent.to_owned(),
+            since: self.mark.clone(),
+        })
+    }
+
+    pub(super) fn around_page(&mut self, page: ChatPage, cx: &mut App) {
+        self.older_before = page.older_before;
+        self.newer_after = page.newer_after;
+        (self.detached, self.asked_earlier, self.asked_later) = (true, false, false);
+        let rows = self.of_ask(page.rows);
+        self.transcript.update(cx, |transcript, cx| {
+            transcript.push(Change::Place(rows), cx)
+        });
+    }
+
+    fn latest_page(&mut self, page: ChatPage, cx: &mut App) {
+        self.older_before = page.older_before.filter(|_| !self.before_ask(&page.rows));
+        (self.detached, self.newer_after) = (false, None);
+        (self.asked_earlier, self.asked_later) = (false, false);
+        let rows = self.of_ask(page.rows);
+        self.transcript.update(cx, |transcript, cx| {
+            transcript.push(Change::Reset(rows), cx);
+            transcript.to_latest(cx);
+        });
+    }
+
+    pub fn trim(&mut self, cx: &mut App) {
+        let transcript = self.transcript.read(cx);
+        let rows = transcript.rows();
+        let mut drops = Vec::new();
+        let mut kept = 0..rows.len();
+        if transcript.away() {
+            let top = transcript.list().logical_scroll_top().item_ix;
+            let from = (top > HELD_AROUND + SLACK_ROWS)
+                .then(|| rows.get(top - HELD_AROUND))
+                .flatten();
+            if let Some(from) = from {
+                if let Some(event) = from.first_event() {
+                    self.older_before = Some(event);
+                    drops.push(Change::DropBefore(from.id().to_owned().into()));
+                    kept.start = top - HELD_AROUND;
+                }
+            }
+            let edge = (rows.len() > top + 2 * HELD_AROUND + SLACK_ROWS)
+                .then(|| rows.get(top + 2 * HELD_AROUND - 1..=top + 2 * HELD_AROUND))
+                .flatten();
+            if let Some([last, cut]) = edge {
+                if let Some(event) = last.first_event() {
+                    (self.newer_after, self.detached) = (Some(event), true);
+                    drops.push(Change::DropFrom(cut.id().to_owned().into()));
+                    kept.end = top + 2 * HELD_AROUND;
+                }
+            }
+        } else {
+            let turns: Vec<usize> = (rows.iter().enumerate())
+                .filter(|(_, row)| row.opens_turn())
+                .map(|(ix, _)| ix)
+                .collect();
+            let by_turns = (turns.len() > HELD_TURNS + SLACK_TURNS)
+                .then(|| turns.get(turns.len() - HELD_TURNS).copied())
+                .flatten();
+            let by_rows = (rows.len() > HELD_ROWS + SLACK_ROWS).then(|| rows.len() - HELD_ROWS);
+            let cut = by_turns
+                .max(by_rows)
+                .and_then(|at| Some((at, rows.get(at)?)));
+            if let Some((at, row)) = cut {
+                if let Some(event) = row.first_event() {
+                    self.older_before = Some(event);
+                    drops.push(Change::DropBefore(row.id().to_owned().into()));
+                    kept.start = at;
+                }
+            }
+        }
+        if drops.is_empty() {
+            return;
+        }
+        #[cfg(feature = "counts")]
+        gpui_transcript::counts::add(&gpui_transcript::counts::TRIMS, 1);
+        let held: HashSet<&str> = (rows.get(kept).unwrap_or_default().iter())
+            .map(|row| row.id())
+            .collect();
+        self.looks.borrow().pictures.borrow_mut().retain_rows(&held);
+        let streamed: Vec<String> = (self.reader.read(cx).streamed.iter())
+            .filter(|row| held.contains(row.as_str()))
+            .cloned()
+            .collect();
+        self.reader.update(cx, |reading, _| {
+            reading.streamed = streamed.into_iter().collect();
+        });
+        self.transcript
+            .update(cx, |transcript, cx| transcript.extend(drops, cx));
+    }
+
+    fn apply_all(&mut self, changes: Vec<Changed>, cx: &mut App) {
+        let mut rows = Vec::new();
+        for change in changes {
+            match change {
+                Changed::Head { set, .. } => {
+                    let head = self.state.get_or_insert_with(ChatHead::default);
+                    for field in set {
+                        field(head);
+                    }
+                    self.head_moved = true;
+                    self.follow_head(cx);
+                }
+                Changed::View { view } => {
+                    self.transcript
+                        .update(cx, |transcript, cx| transcript.extend(rows.drain(..), cx));
+                    self.show(*view, cx);
+                }
+                Changed::Row {
+                    row,
+                    within: Some(session),
+                } => {
+                    self.reader.update(cx, |reading, cx| {
+                        let held = reading.subagents.entry(session).or_default();
+                        match held.iter_mut().find(|held| held.message.id == row.id) {
+                            Some(held) => *held = ChatRow::new(row),
+                            None => held.push(ChatRow::new(row)),
+                        }
+                        if held.len() > SUBAGENT_ROWS + SLACK_ROWS {
+                            held.drain(..held.len() - SUBAGENT_ROWS);
+                        }
+                        cx.notify();
+                    });
+                }
+                Changed::Row { row, within: None } => match self.shows(&row) {
+                    true => rows.extend(self.of_ask(vec![row]).into_iter().map(Change::Put)),
+                    false => self.outside = true,
+                },
+                Changed::Part { row, part, within } => {
+                    self.wanted.extend(self.reader.read(cx).tools.stale(&part));
+                    self.update(&mut rows, row, within, move |held| held.put_part(part), cx)
+                }
+                Changed::Text {
+                    row,
+                    part,
+                    text,
+                    md,
+                    within,
+                } => {
+                    if within.is_none() && !self.reader.read(cx).streamed.contains(&row) {
+                        self.reader.update(cx, |reading, _| {
+                            reading.streamed.insert(row.clone());
+                        });
+                    }
+                    self.update(
+                        &mut rows,
+                        row,
+                        within,
+                        move |held| held.write(&part, &text, md.as_ref()),
+                        cx,
+                    )
+                }
+                Changed::Set {
+                    row,
+                    set,
+                    docs,
+                    within,
+                } => self.update(&mut rows, row, within, move |held| held.set(set, docs), cx),
+                Changed::Keep { rows: kept } => rows.push(Change::Keep(
+                    kept.into_iter().map(SharedString::from).collect(),
+                )),
+                Changed::Drop { from } => rows.push(Change::DropFrom(from.into())),
+            }
+        }
+        self.transcript
+            .update(cx, |transcript, cx| transcript.extend(rows, cx));
+    }
+
+    fn update(
+        &mut self,
+        rows: &mut Vec<Change<ChatRow>>,
+        row: String,
+        within: Option<String>,
+        change: impl FnOnce(&mut ChatRow) + 'static,
+        cx: &mut App,
+    ) {
+        match within {
+            Some(session) => self.reader.update(cx, |reading, cx| {
+                let held = reading
+                    .subagents
+                    .get_mut(&session)
+                    .and_then(|held| held.iter_mut().find(|held| held.message.id == row));
+                if let Some(held) = held {
+                    change(held);
+                    cx.notify();
+                }
+            }),
+            None => rows.push(Change::Update(row.into(), Box::new(change))),
+        }
+    }
+}
+
+fn rows_by_session(
+    subagents: impl IntoIterator<Item = (String, Vec<ChatMessage>)>,
+) -> HashMap<String, Vec<ChatRow>> {
+    subagents
+        .into_iter()
+        .map(|(session, rows)| (session, rows.into_iter().map(ChatRow::new).collect()))
+        .collect()
+}
