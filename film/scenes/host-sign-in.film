@@ -1,0 +1,54 @@
+# A harness's sign-in card for another host: in the chat that asked as one click carries it
+# through, folded once the host is signed in, for a harness the host lacks, and on the desk's
+# Asks page before and after the sign-in.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies host-sign-in.json
+project storefront shop
+signed-out
+host temple
+chat Gambino
+title "Checkout tests on temple"
+say "Run the checkout tests on temple"
+settle 10
+snap host-sign-in-card
+click "Sign in on temple"
+settle 4
+snap host-sign-in-going
+click "Paste code"
+settle 1
+type "4821"
+settle 1
+snap host-sign-in-code
+click "Send"
+hold 4
+settle 6
+snap host-sign-in-folded
+chat Nausicaa
+title "Lint on temple"
+say "Run the linter on temple"
+settle 10
+snap host-sign-in-missing
+chat Osono
+title "Type check on temple"
+say "Run the type check on temple"
+settle 10
+key cmd-j
+hold 2
+settle 2
+click "Asks · 1"
+move 900,560 0.2
+settle 3
+snap host-sign-in-asks
+click "Sign in on temple"
+settle 4
+click "Paste code"
+settle 1
+type "4821"
+click "Send"
+hold 4
+settle 6
+snap host-sign-in-asks-folded

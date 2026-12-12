@@ -1,0 +1,20 @@
+# A new chat sent to a host that holds no copy of its project: the picker's Sync to rows, then
+# the host chip saying how the copy goes, with nothing to confirm, and the chat on that host.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer keptRunningNoticeShown true
+host temple
+project storefront shop
+chat Wren
+settle 5
+click "Host"
+settle 2
+key down
+settle 1
+snap host-sync-picker
+key enter
+wait 0.15
+snap host-sync-going
+settle 12
+snap host-sync-settled
