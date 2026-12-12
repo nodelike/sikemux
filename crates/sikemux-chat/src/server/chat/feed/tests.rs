@@ -1,0 +1,239 @@
+use super::replay::testing::{asks, turn, update};
+use super::*;
+use sikemux_fold::UpdateKind;
+
+#[test]
+fn a_chat_folded_from_its_end_carries_the_start_of_every_subagent_it_speaks_of() {
+    let mut replay = Replay::new(MAX_REPLAY_BYTES, 50 * 5 + 2, None);
+    let spawned = |session: &str, id: &str| {
+        update(
+            session,
+            json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": id }),
+        )
+    };
+    let ended = |id: &str| {
+        update(
+            "s",
+            json!({ "sessionUpdate": "subagent_state_update", "subagentSessionId": id, "state": "completed" }),
+        )
+    };
+    replay.push(ChatEventKind::SessionUpdate, &spawned("s", "corpus"));
+    replay.push(ChatEventKind::SessionUpdate, &spawned("corpus", "fixtures"));
+    replay.push(ChatEventKind::SessionUpdate, &spawned("s", "forgotten"));
+    replay.push(ChatEventKind::SessionUpdate, &ended("forgotten"));
+    for n in 0..50 {
+        turn(&mut replay, n);
+    }
+    replay.push(
+        ChatEventKind::SessionUpdate,
+        &update(
+            "fixtures",
+            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Recorded" } }),
+        ),
+    );
+    replay.push(ChatEventKind::SessionUpdate, &ended("corpus"));
+
+    let starts: Vec<String> = replay
+        .fold_events()
+        .iter()
+        .map(|(_, _, event)| event)
+        .filter(|event| UpdateKind::within(&event.payload) == Some(UpdateKind::SubagentSpawned))
+        .map(|event| {
+            event.payload["update"]["subagentSessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(starts, ["corpus", "fixtures"]);
+}
+
+fn prompts(rows: &[sikemux_view::chat::ChatMessage]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.role == sikemux_view::chat::ChatRole::User)
+        .flat_map(|row| row.parts.iter())
+        .filter_map(|part| match part {
+            sikemux_view::chat::ChatPart::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_long_chat_opens_at_its_last_turns_and_pages_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    let view = |inner: &mut Inner| {
+        inner.fold = None;
+        feed.fold(inner);
+        let older = Feed::holds_older(inner);
+        feed.fold(inner).view(older)
+    };
+    let mut inner = feed.inner.lock().unwrap();
+    for n in 0..60 {
+        turn(&mut inner.replay, n);
+    }
+    let opened = view(&mut inner);
+    let first = 60 - sikemux_fold::TAIL_TURNS;
+    assert_eq!(prompts(&opened.rows), asks(first..60));
+    assert_eq!(opened.older_before, Some(first as u64 * 5));
+    drop(inner);
+    let page = feed.history(&feed.id, first as u64 * 5, 100).unwrap();
+    assert_eq!(prompts(&page.rows), asks(0..first));
+    assert_eq!(page.older_before, None);
+    assert!(feed
+        .history("an earlier run", first as u64 * 5, 100)
+        .is_err());
+    let mut inner = feed.inner.lock().unwrap();
+
+    let history = History::open(dir.path(), "trimmed", MAX_HISTORY_BYTES);
+    inner.replay = Replay::new(MAX_REPLAY_BYTES, 12, Some(history));
+    for n in 0..60 {
+        turn(&mut inner.replay, n);
+    }
+    let opened = view(&mut inner);
+    assert_eq!(prompts(&opened.rows), asks(58..60));
+    assert_eq!(opened.older_before, Some(58 * 5));
+    assert!(!opened.head.earlier_lost);
+
+    inner.replay = Replay::new(MAX_REPLAY_BYTES, 12, None);
+    for n in 0..60 {
+        turn(&mut inner.replay, n);
+    }
+    let opened = view(&mut inner);
+    assert!(opened.head.earlier_lost);
+    assert_eq!(prompts(&opened.rows), asks(58..60));
+}
+
+#[tokio::test]
+async fn a_sleeping_chat_opens_at_its_last_turns_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    let mut inner = feed.inner.lock().unwrap();
+    for n in 0..60 {
+        turn(&mut inner.replay, n);
+    }
+    drop(inner);
+    assert!(feed.rest() > 0);
+    assert!(feed.inner.lock().unwrap().replay.entries.is_empty());
+
+    let mut inner = feed.inner.lock().unwrap();
+    feed.fold(&mut inner);
+    let older = Feed::holds_older(&inner);
+    let opened = feed.fold(&mut inner).view(older);
+    drop(inner);
+    let first = 60 - sikemux_fold::TAIL_TURNS;
+    assert_eq!(prompts(&opened.rows), asks(first..60));
+    assert_eq!(opened.older_before, Some(first as u64 * 5));
+    let page = feed.history(&feed.id, first as u64 * 5, 100).unwrap();
+    assert_eq!(prompts(&page.rows), asks(0..first));
+    assert!(!feed.excerpt(None, 3, usize::MAX).said.is_empty());
+}
+
+#[tokio::test]
+async fn restored_feed_flushes_in_memory_entries_when_disk_history_lagged_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    {
+        let mut inner = feed.inner.lock().unwrap();
+        for n in 0..2 {
+            turn(&mut inner.replay, n);
+        }
+        inner.replay.settle();
+    }
+    let feed_id = feed.id().to_owned();
+    let plain = dir.path().join(format!("{feed_id}.jsonl"));
+    let stale_zst = dir.path().join(format!("{feed_id}.jsonl.zst"));
+    let stale_copy = dir.path().join("stale.jsonl");
+    std::fs::copy(&plain, &stale_copy).unwrap();
+
+    {
+        let mut inner = feed.inner.lock().unwrap();
+        for n in 2..5 {
+            turn(&mut inner.replay, n);
+        }
+        inner.replay.settle();
+    }
+    let (state, _) = feed.release().unwrap();
+    std::fs::remove_file(&plain).unwrap();
+    super::super::history::compress_file(dir.path(), "stale").unwrap();
+    std::fs::rename(dir.path().join("stale.jsonl.zst"), &stale_zst).unwrap();
+
+    let restored = Feed::restored("agent".into(), state);
+    {
+        let mut inner = restored.inner.lock().unwrap();
+        turn(&mut inner.replay, 5);
+        inner.replay.settle();
+    }
+    assert!(restored.rest() > 0);
+    restored.outlive_chat();
+    drop(restored);
+
+    let kept = Feed::kept(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        dir.path(),
+        &feed_id,
+    );
+    let mut inner = kept.inner.lock().unwrap();
+    kept.fold(&mut inner);
+    let older = Feed::holds_older(&inner);
+    let view = kept.fold(&mut inner).view(older);
+    assert_eq!(prompts(&view.rows), asks(0..6));
+}
+
+#[tokio::test]
+async fn recovering_keeps_compressed_history_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    let old_id = feed.id().to_owned();
+    {
+        let mut inner = feed.inner.lock().unwrap();
+        for n in 0..3 {
+            turn(&mut inner.replay, n);
+        }
+    }
+    assert!(feed.rest() > 0);
+    assert!(dir.path().join(format!("{old_id}.jsonl.zst")).is_file());
+    feed.outlive_chat();
+    drop(feed);
+
+    let recovered = Feed::recovering(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+        &old_id,
+    );
+    recovered.recover(dir.path());
+    let mut inner = recovered.inner.lock().unwrap();
+    recovered.fold(&mut inner);
+    let older = Feed::holds_older(&inner);
+    let view = recovered.fold(&mut inner).view(older);
+    assert_eq!(prompts(&view.rows), asks(0..3));
+}

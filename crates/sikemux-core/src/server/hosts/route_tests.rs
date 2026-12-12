@@ -1,0 +1,457 @@
+use serde_json::{json, Value};
+use sikemux_view::inbox::{AgentShown, RemoteAgent};
+use sikemux_view::workspace::AgentFace;
+use sikemux_wire::protocol::{AgentGroup, AgentStatus};
+
+use super::{
+    close_here, close_local_foreign, closed, happened, happened_here, heard, resync, team_here,
+    CloseParams, Foreign, Happened, HappenedParams, Role, Said, Standing, TeamParams, SHOWN,
+};
+use crate::server::hosts::peers;
+use crate::server::inbox::shown_here;
+use crate::server::names::Adopted;
+use crate::server::parts::Parts;
+use crate::server::roster;
+use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+use crate::server::workspace_state::WorkspaceParts;
+use crate::server::{Core, ServerCore};
+
+/// What a row says only of the host that made it, so the host showing a teammate's row
+/// says its own.
+const HOST_OWN: [&str; 4] = ["project", "projectName", "session", "lead"];
+
+/// A row with every field set to something a client would draw. A field added to
+/// `AgentShown` has to be given here, and then has to cross hosts below.
+fn local_row() -> AgentShown {
+    AgentShown {
+        agent_id: "agent-1".into(),
+        chief: true,
+        name: Some("Otter".into()),
+        cli: "claude".into(),
+        title: "Fix the login flake".into(),
+        titled: true,
+        session: Some(7),
+        status: AgentStatus::Working,
+        group: AgentGroup::Working,
+        label: "Working".into(),
+        turn: Some(
+            serde_json::from_value(json!({ "state": "working", "since": 5, "on": "Tests" }))
+                .expect("a turn"),
+        ),
+        unread: true,
+        subagents: 2,
+        tasks: 3,
+        busy: true,
+        failed: true,
+        background: true,
+        active_at: Some(11),
+        started_at: Some(17),
+        next_trigger: Some(12),
+        triggers: 4,
+        line: Some(sikemux_view::inbox::InLine {
+            what: "cargo test".into(),
+            place: 2,
+            expected_ms: Some(13),
+            by: None,
+        }),
+        called_at: Some(14),
+        face: Some(AgentFace {
+            pack: "buddies".into(),
+            shape: "mochi".into(),
+            color: 1,
+            view_box: "0 0 24 24".into(),
+        }),
+        lead: Some("lead-there".into()),
+        project: Some("/there/widget".into()),
+        project_name: Some("widget there".into()),
+        reconnecting: Some(2),
+        snoozed_until: Some(15),
+        settled_at: Some(16),
+        tags: vec!["urgent".into()],
+        proof: Some(sikemux_view::proof::ProofBadge {
+            state: sikemux_view::proof::ProofState::Verified,
+            tier: sikemux_view::proof::RiskTier::Standard,
+            kind: sikemux_view::proof::ProofKind::RustCheck,
+            label: "cargo check".into(),
+            passed: 1,
+            failed: 0,
+            ran_at: 18,
+            commit: Some("abc1234".into()),
+            receipt_id: Some(1),
+        }),
+    }
+}
+
+fn worker() -> Foreign {
+    Foreign {
+        agent_id: "agent-1".into(),
+        host: "host-key".into(),
+        name: "Otter".into(),
+        cli: "claude".into(),
+        project: "widget".into(),
+        parent: Some("lead".into()),
+        role: Role::Worker,
+        status: AgentStatus::Starting,
+        said: None,
+        active_at: None,
+        last_heard: None,
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        pending: None,
+    }
+}
+
+fn said(shown: &AgentShown) -> Said {
+    Said {
+        shown: shown.clone(),
+        items: Vec::new(),
+        attentions: Vec::new(),
+    }
+}
+
+fn fields(value: &impl serde::Serialize) -> serde_json::Map<String, Value> {
+    match serde_json::to_value(value).expect("json") {
+        Value::Object(fields) => fields,
+        other => panic!("not an object: {other}"),
+    }
+}
+
+/// The row of `foreign` as this host's clients get it.
+fn remote_row(foreign: &Foreign) -> serde_json::Map<String, Value> {
+    fields(&RemoteAgent {
+        shown: shown_here(foreign, Some("widget".into()), || "Claude".into()),
+        host: "studio".into(),
+        host_id: foreign.host.clone(),
+        reachable: true,
+        last_heard: None,
+        pressure_hint: None,
+    })
+}
+
+fn assert_shows_all(local: &AgentShown, remote: &serde_json::Map<String, Value>) {
+    let local = fields(local);
+    for (field, value) in &local {
+        assert!(
+            !matches!(value, Value::Null | Value::Bool(false))
+                && value.as_u64() != Some(0)
+                && value.as_array().is_none_or(|list| !list.is_empty()),
+            "the test's row leaves `{field}` empty, so it does not show whether it crosses hosts"
+        );
+        if HOST_OWN.contains(&field.as_str()) {
+            continue;
+        }
+        assert_eq!(
+            remote.get(field),
+            Some(value),
+            "a local agent's row shows `{field}`, and the row of the same agent on a linked host does not"
+        );
+    }
+}
+
+#[test]
+fn an_agent_on_a_linked_host_shows_every_field_a_local_one_does() {
+    let local = local_row();
+
+    let sent = serde_json::to_value(HappenedParams {
+        agent_id: local.agent_id.clone(),
+        kind: SHOWN.into(),
+        status: local.status,
+        said: Some(said(&local)),
+    })
+    .expect("json");
+    let got: HappenedParams = serde_json::from_value(sent).expect("the report");
+    let mut foreign = worker();
+    heard(&mut foreign, got.status, got.said);
+    assert_shows_all(&local, &remote_row(&foreign));
+
+    let sent = serde_json::to_value(Standing {
+        agent_id: local.agent_id.clone(),
+        status: local.status,
+        said: Some(said(&local)),
+    })
+    .expect("json");
+    let got: Standing = serde_json::from_value(sent).expect("the standing");
+    let mut foreign = worker();
+    heard(&mut foreign, got.status, got.said);
+    assert_shows_all(&local, &remote_row(&foreign));
+}
+
+#[test]
+fn its_row_is_in_the_project_here_and_off_its_hosts_terminal_and_team() {
+    let mut foreign = worker();
+    heard(&mut foreign, AgentStatus::Working, Some(said(&local_row())));
+    let shown = shown_here(&foreign, Some("widget".into()), || "Claude".into());
+    assert_eq!(shown.project.as_deref(), Some("widget"));
+    assert_eq!(shown.project_name.as_deref(), Some("widget"));
+    assert_eq!(shown.session, None);
+    assert_eq!(shown.lead.as_deref(), Some("lead"));
+}
+
+#[test]
+fn a_worker_its_host_has_not_shown_yet_stands_in_as_a_row() {
+    let shown = shown_here(&worker(), Some("widget".into()), || "Claude".into());
+    assert_eq!(shown.name.as_deref(), Some("Otter"));
+    assert_eq!(shown.title, "Claude");
+    assert_eq!(shown.status, AgentStatus::Starting);
+}
+
+fn foreign_entry(
+    agent_id: &str,
+    host: &str,
+    name: &str,
+    role: Role,
+    parent: Option<&str>,
+) -> Foreign {
+    Foreign {
+        agent_id: agent_id.into(),
+        host: host.into(),
+        name: name.into(),
+        cli: "claude".into(),
+        project: "/tmp/widget".into(),
+        parent: parent.map(str::to_owned),
+        role,
+        status: AgentStatus::Done,
+        said: None,
+        active_at: None,
+        last_heard: None,
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        pending: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_foreign_worker_removes_it_immediately_and_stays_gone_after_sync() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let mut remote = foreign_entry(
+        "agent-ashitaka",
+        "temple",
+        "Ashitaka",
+        Role::Worker,
+        Some("agent-chief"),
+    );
+    remote.status = AgentStatus::Working;
+    core.hosts().team.add(remote);
+    peers::heard_from(&core, "temple", "agent-ashitaka", "Ashitaka", "claude");
+    assert!(roster::listed(&core)
+        .iter()
+        .any(|agent| agent.agent_id == "agent-ashitaka"));
+
+    close_local_foreign(&core, &["agent-ashitaka".to_owned()]);
+
+    assert!(core.hosts().team.get("agent-ashitaka").is_none());
+    assert!(core.hosts().peers.get("agent-ashitaka").is_none());
+    assert!(!roster::listed(&core)
+        .iter()
+        .any(|agent| agent.agent_id == "agent-ashitaka"));
+    assert!(core
+        .hosts()
+        .team
+        .closed_worker("agent-chief", "agent-ashitaka", Some("temple"))
+        .is_some());
+
+    happened_here(
+        &core,
+        "temple",
+        HappenedParams {
+            agent_id: "agent-ashitaka".into(),
+            kind: Happened::Gone.kind().into(),
+            status: AgentStatus::Stopped,
+            said: None,
+        },
+    )
+    .unwrap();
+    team_here(&core, "temple", TeamParams { agents: Vec::new() }).unwrap();
+    assert!(!roster::listed(&core)
+        .iter()
+        .any(|agent| agent.agent_id == "agent-ashitaka"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_here_handles_open_and_already_closed_remote_workers_and_refuses_others() {
+    let remote = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&remote, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .unwrap();
+    let project_path = project.path.to_string_lossy().into_owned();
+
+    remote.hosts().team.add(foreign_entry(
+        "agent-chief",
+        "throne",
+        "Chief",
+        Role::Lead,
+        None,
+    ));
+    let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "id": "agent-ashitaka",
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "Ashitaka",
+        "permissionMode": "auto",
+        "terminal": true,
+    }))
+    .unwrap();
+    remote.workspaces().put_agent_draft(draft).unwrap();
+    remote.names().adopt(
+        Adopted {
+            agent_id: "agent-ashitaka",
+            name: "Ashitaka",
+            project: project_path,
+            parent: Some("agent-chief"),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        ["agent-ashitaka".to_owned()].into(),
+    );
+
+    let err = close_here(
+        &remote,
+        "throne",
+        CloseParams {
+            caller: "agent-other".into(),
+            agent_id: "agent-ashitaka".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("lead"));
+
+    close_here(
+        &remote,
+        "throne",
+        CloseParams {
+            caller: "agent-chief".into(),
+            agent_id: "agent-ashitaka".into(),
+        },
+    )
+    .unwrap();
+    assert!(remote.workspaces().agent("agent-ashitaka").is_none());
+    assert!(remote.hosts().team.get("agent-chief").is_none());
+
+    let err = close_here(
+        &remote,
+        "throne",
+        CloseParams {
+            caller: "agent-other".into(),
+            agent_id: "agent-ashitaka".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("lead"));
+
+    close_here(
+        &remote,
+        "throne",
+        CloseParams {
+            caller: "agent-chief".into(),
+            agent_id: "agent-ashitaka".into(),
+        },
+    )
+    .unwrap();
+
+    close_here(
+        &remote,
+        "throne",
+        CloseParams {
+            caller: "agent-chief".into(),
+            agent_id: "agent-unknown".into(),
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_resync_prunes_stale_foreign_workers_without_dropping_pending_spawns() {
+    let remote = Core::new(Default::default(), None).unwrap();
+    let caller = Core::new(Default::default(), None).unwrap();
+
+    caller.hosts().team.add(foreign_entry(
+        "agent-stale",
+        "temple",
+        "Ashitaka",
+        Role::Worker,
+        Some("agent-chief"),
+    ));
+    peers::heard_from(&caller, "temple", "agent-stale", "Ashitaka", "claude");
+    let mut pending = foreign_entry(
+        "agent-pending",
+        "temple",
+        "Okkotsu",
+        Role::Worker,
+        Some("agent-chief"),
+    );
+    pending.pending = Some("call-1".into());
+    caller.hosts().team.add(pending);
+
+    resync(&remote, "throne");
+    let posts = remote
+        .hosts()
+        .outbox
+        .take("throne", |post| post.key.as_deref() == Some("team"));
+    assert_eq!(posts.len(), 1);
+    let synced: TeamParams = serde_json::from_value(posts[0].params.clone()).unwrap();
+    assert!(synced.agents.is_empty());
+
+    team_here(&caller, "temple", synced).unwrap();
+
+    assert!(caller.hosts().team.get("agent-stale").is_none());
+    assert!(caller.hosts().peers.get("agent-stale").is_none());
+    assert!(!roster::listed(&caller)
+        .iter()
+        .any(|agent| agent.agent_id == "agent-stale"));
+    assert!(caller.hosts().team.get("agent-pending").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ended_event_does_not_overwrite_kept_close_notification_in_outbox() {
+    let remote = Core::new(Default::default(), None).unwrap();
+    remote.hosts().team.add(foreign_entry(
+        "agent-chief",
+        "throne",
+        "Chief",
+        Role::Lead,
+        None,
+    ));
+    remote.names().adopt(
+        Adopted {
+            agent_id: "agent-ashitaka",
+            name: "Ashitaka",
+            project: "/tmp/widget".into(),
+            parent: Some("agent-chief"),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        ["agent-ashitaka".to_owned(), "agent-okkotsu".to_owned()].into(),
+    );
+    remote.names().adopt(
+        Adopted {
+            agent_id: "agent-okkotsu",
+            name: "Okkotsu",
+            project: "/tmp/widget".into(),
+            parent: Some("agent-chief"),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        ["agent-ashitaka".to_owned(), "agent-okkotsu".to_owned()].into(),
+    );
+
+    let closed_id = "agent-ashitaka".to_owned();
+    closed(&remote, &[&closed_id]);
+    happened(&remote, "agent-ashitaka", Happened::Gone);
+
+    let posts = remote.hosts().outbox.take("throne", |post| {
+        post.key.as_deref() == Some("happened:agent-ashitaka")
+    });
+    assert!(posts.iter().any(|post| {
+        post.keep && post.params.get("kind").and_then(Value::as_str) == Some(Happened::Gone.kind())
+    }));
+}

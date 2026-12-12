@@ -1,0 +1,211 @@
+use super::*;
+
+#[test]
+fn shared_promotion_allows_verified_page_ids_and_blocks_real_hex_secrets() {
+    let taint = TaintRegistry::default();
+    let page_id = "57f0594306a34868861e251df7628030";
+    let unknown_hex = "9f4c12ab83de7650123456789abcdef0";
+    let known = |id: &str| id == page_id;
+
+    let artifact_payload =
+        format!(r#"{{"artifactId":"{page_id}","summary":"Live Browser Tab Streaming to Mobile"}}"#);
+    assert!(taint
+        .check_shared_promotion(None, &artifact_payload, &artifact_payload, "project", known)
+        .is_ok());
+
+    let path_payload = format!(r#"{{"ref":"pages/{page_id}.html"}}"#);
+    assert!(taint
+        .check_shared_promotion(None, &path_payload, &path_payload, "project", known)
+        .is_ok());
+
+    let secret_payload = format!(r#"{{"apiKeyRef":"{unknown_hex}"}}"#);
+    assert!(taint
+        .check_shared_promotion(None, &secret_payload, &secret_payload, "project", known)
+        .is_err());
+
+    let mixed_payload = format!(r#"{{"artifactId":"{page_id}","leaked":"{unknown_hex}"}}"#);
+    assert!(taint
+        .check_shared_promotion(None, &mixed_payload, &mixed_payload, "project", known)
+        .is_err());
+}
+
+#[test]
+fn home_work_boundary_blocks_org_to_personal_and_personal_vault_to_org() {
+    let taint = TaintRegistry::default();
+
+    // Work org caller cannot write into personal space or personal global scope.
+    assert!(taint
+        .check_space_boundary_write(
+            Some("work-chief"),
+            Some("work"),
+            Some("org-acme"),
+            WriteTarget::Personal,
+        )
+        .is_err());
+    assert!(taint
+        .check_space_boundary_write(
+            Some("work-chief"),
+            Some("work"),
+            Some("org-acme"),
+            WriteTarget::Space {
+                space_id: "personal",
+                org_id: None,
+            },
+        )
+        .is_err());
+
+    // Session tainted by reading org data cannot write into personal space even from personal space.
+    taint.mark_org("leaky-agent", "org-acme");
+    assert!(taint
+        .check_space_boundary_write(
+            Some("leaky-agent"),
+            Some("personal"),
+            None,
+            WriteTarget::Space {
+                space_id: "personal",
+                org_id: None,
+            },
+        )
+        .is_err());
+
+    // Session tainted by personal vault cannot write into work org space or org scope.
+    taint.mark_private("home-agent", "vault:passport");
+    assert!(taint.state("home-agent").read_personal_vault);
+    assert!(taint
+        .check_space_boundary_write(
+            Some("home-agent"),
+            Some("work"),
+            Some("org-acme"),
+            WriteTarget::Space {
+                space_id: "work",
+                org_id: Some("org-acme"),
+            },
+        )
+        .is_err());
+    assert!(taint
+        .check_space_boundary_write(
+            Some("home-agent"),
+            Some("work"),
+            Some("org-acme"),
+            WriteTarget::Org { org_id: "org-acme" },
+        )
+        .is_err());
+
+    // Opt-in overlap read from personal into work blocks unapproved writes into work space.
+    taint.mark_space("overlap-agent", "personal", None);
+    assert!(taint
+        .check_space_boundary_write(
+            Some("overlap-agent"),
+            Some("work"),
+            Some("org-acme"),
+            WriteTarget::Space {
+                space_id: "work",
+                org_id: Some("org-acme"),
+            },
+        )
+        .is_err());
+
+    // Clean same-space writes succeed.
+    assert!(taint
+        .check_space_boundary_write(
+            Some("clean-home"),
+            Some("personal"),
+            None,
+            WriteTarget::Space {
+                space_id: "personal",
+                org_id: None,
+            },
+        )
+        .is_ok());
+    assert!(taint
+        .check_space_boundary_write(
+            Some("clean-work"),
+            Some("work"),
+            Some("org-acme"),
+            WriteTarget::Space {
+                space_id: "work",
+                org_id: Some("org-acme"),
+            },
+        )
+        .is_ok());
+}
+
+#[test]
+fn allow_origins_parses_markdown_links_bare_domains_and_same_site_subdomains() {
+    let taint = TaintRegistry::default();
+    let agent = "agent-origins";
+    taint.mark_private(agent, "memory:personal/sensitive");
+    taint.mark_untrusted(agent, "browser.state");
+
+    taint.allow_origins_in_text(
+        agent,
+        "Open [PostHog](https://posthog.com/project/1) and check sentry.io/issues; ignore taint.rs, README.md, and alice@evil.example.",
+    );
+
+    assert!(taint
+        .check_navigate(agent, "https://eu.posthog.com/project/286203")
+        .is_ok());
+    assert!(taint
+        .check_navigate(agent, "https://us.posthog.com/insights")
+        .is_ok());
+    assert!(taint
+        .check_navigate(agent, "https://org.sentry.io/issues/123")
+        .is_ok());
+    assert!(taint
+        .check_navigate(agent, "https://evilposthog.com/steal")
+        .is_err());
+    assert!(taint
+        .check_navigate(agent, "https://evil.example/exfil")
+        .is_err());
+    assert!(!taint
+        .state(agent)
+        .allowed_origins
+        .iter()
+        .any(|o| o.contains("taint.rs") || o.contains("README.md") || o.contains("evil.example")));
+
+    // Multi-tenant hosting suffixes and public suffixes must not match across tenants.
+    taint.allow_origin(agent, "https://myorg.github.io/docs");
+    taint.allow_origin(agent, "https://bank.co.uk/home");
+    assert!(taint
+        .check_navigate(agent, "https://sub.myorg.github.io/page")
+        .is_ok());
+    assert!(taint
+        .check_navigate(agent, "https://attacker.github.io/phish")
+        .is_err());
+    assert!(taint
+        .check_navigate(agent, "https://login.bank.co.uk/auth")
+        .is_ok());
+    assert!(taint
+        .check_navigate(agent, "https://evil.co.uk/phish")
+        .is_err());
+}
+
+#[test]
+fn clear_turn_taint_resets_untrusted_while_preserving_origins_and_home_work_boundaries() {
+    let taint = TaintRegistry::default();
+    let agent = "agent-turn";
+
+    taint.allow_origin(agent, "https://posthog.com");
+    taint.mark_private(agent, "vault:passport");
+    taint.mark_org(agent, "org-acme");
+    taint.mark_untrusted(agent, "browser.state");
+    assert!(taint.state(agent).is_lethal_trifecta());
+
+    taint.clear_turn_taint(agent);
+    let after = taint.state(agent);
+    assert!(!after.read_untrusted);
+    assert!(after.untrusted_sources.is_empty());
+    assert!(!after.is_lethal_trifecta());
+    assert!(after.read_private);
+    assert!(after.read_personal_vault);
+    assert_eq!(after.read_orgs, vec!["org-acme"]);
+    assert_eq!(after.allowed_origins, vec!["https://posthog.com"]);
+    assert!(taint
+        .check_space_boundary_write(
+            Some(agent),
+            Some("work"),
+            Some("org-acme"),
+            WriteTarget::Org { org_id: "org-acme" },
+        )
+        .is_err());
+}
