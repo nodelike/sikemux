@@ -255,6 +255,31 @@ impl ProjectCards {
         self.cache.locked().remove(&project.path);
         Ok(())
     }
+
+    pub(crate) fn rename_project(&self, old_root: &Path, new_root: &Path) {
+        self.cache.locked().remove(old_root);
+        let old_key = old_root.to_string_lossy().into_owned();
+        let new_key = new_root.to_string_lossy().into_owned();
+        let mut guard = self.overrides.locked();
+        let _ = self.reload_overrides_locked(&mut guard);
+        if let Some(entry) = guard.overrides.remove(&old_key) {
+            guard.overrides.entry(new_key).or_insert(entry);
+            if let Some(path) = &self.overrides_path {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let payload = SavedOverrides {
+                    overrides: guard.overrides.clone(),
+                };
+                if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+                    if sikemux_process::files::write_atomic(path, &bytes, false).is_ok() {
+                        guard.mtime = file_mtime(path);
+                    }
+                }
+            }
+            self.overrides_rev.fetch_add(1, Ordering::AcqRel);
+        }
+    }
 }
 
 fn normalize_owned_list(items: &[String]) -> Vec<String> {

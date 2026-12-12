@@ -258,6 +258,88 @@ impl Drafts {
         Ok(rev)
     }
 
+    pub fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> Vec<String> {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let rebase_key = |key: &str| -> Option<String> {
+            let path = key.strip_prefix("git:")?;
+            Some(format!("git:{}", rebase(path)?))
+        };
+        let mut drafts = self.0.drafts.locked();
+        let mut delivered = self.0.delivered.locked();
+        let mut moved_keys = Vec::new();
+        let mut changed = false;
+
+        let entries: Vec<(String, Stored)> = std::mem::take(&mut *drafts).into_iter().collect();
+        for (key, mut stored) in entries {
+            let next_key = match rebase_key(&key) {
+                Some(next) => {
+                    changed = true;
+                    moved_keys.push(key);
+                    moved_keys.push(next.clone());
+                    next
+                }
+                None => key,
+            };
+            if let Some(extra) = stored.shown.extra.as_mut() {
+                let mut extra_changed = false;
+                for attachment in &mut extra.attachments {
+                    if let Some(next) = rebase(attachment) {
+                        *attachment = next;
+                        extra_changed = true;
+                    }
+                }
+                if extra_changed {
+                    changed = true;
+                    moved_keys.push(next_key.clone());
+                }
+            }
+            drafts.insert(next_key, stored);
+        }
+
+        let pending: Vec<(String, Vec<(u64, Delivery)>)> =
+            std::mem::take(&mut *delivered).into_iter().collect();
+        for (key, mut list) in pending {
+            let next_key = match rebase_key(&key) {
+                Some(next) => {
+                    changed = true;
+                    next
+                }
+                None => key,
+            };
+            for (_, delivery) in &mut list {
+                for path in &mut delivery.paths {
+                    if let Some(next) = rebase(path) {
+                        *path = next;
+                        changed = true;
+                    }
+                }
+            }
+            delivered.insert(next_key, list);
+        }
+
+        if changed {
+            self.0.kept.save(&*drafts);
+        }
+        moved_keys.sort();
+        moved_keys.dedup();
+        moved_keys
+    }
+
     /// Drops the drafts kept under `keys`, answering the ones there were.
     pub fn forget(&self, keys: impl IntoIterator<Item = String>) -> Vec<String> {
         let forgotten: Vec<String> = {

@@ -135,6 +135,19 @@ fn project_cache(repo: &str) -> Result<Arc<ProjectCache>, String> {
     project_cache_from(cache(), repo, MAX_PROJECT_CACHE_ENTRIES)
 }
 
+pub fn forget_prefix(old_root: &Path, old_worktrees: &Path) {
+    let real_root = sikemux_process::files::real_path(old_root).ok();
+    let real_wt = sikemux_process::files::real_path(old_worktrees).ok();
+    let matches = |key: &str| {
+        let path = Path::new(key);
+        path.starts_with(old_root)
+            || path.starts_with(old_worktrees)
+            || real_root.as_deref().is_some_and(|r| path.starts_with(r))
+            || real_wt.as_deref().is_some_and(|r| path.starts_with(r))
+    };
+    cache().locked().retain(|key, _| !matches(key));
+}
+
 /// The most entries `projectEntries` answers with.
 const MAX_ENTRIES: usize = 50;
 

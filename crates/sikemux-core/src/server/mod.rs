@@ -38,6 +38,8 @@ mod chat_feed_tests;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]
+mod rename_project_tests;
+#[cfg(test)]
 mod repo_tests;
 pub(crate) use sikemux_chat::server::chat_state;
 pub(crate) use sikemux_repo::server::checks;
@@ -100,6 +102,7 @@ pub(crate) use sikemux_chat::server::model_proxy;
 pub use sikemux_workspace::server::model_providers;
 pub mod mods;
 pub mod move_agent;
+pub mod rename_project;
 pub(crate) use sikemux_remote::server::network_watch;
 pub use sikemux_workspace::server::names;
 pub use sikemux_workspace::server::new_project;

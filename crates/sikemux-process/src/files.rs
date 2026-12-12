@@ -380,6 +380,31 @@ fn staging_path(parent: &Path, path: &Path) -> PathBuf {
     ))
 }
 
+pub fn rebase_path(path: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
+    let suffix = path.strip_prefix(old_root).ok()?;
+    if suffix.as_os_str().is_empty() {
+        Some(new_root.to_path_buf())
+    } else {
+        Some(new_root.join(suffix))
+    }
+}
+
+pub fn rebase_path_str(path: &str, old_root: &Path, new_root: &Path) -> Option<String> {
+    rebase_path(Path::new(path), old_root, new_root)
+        .map(|rebased| rebased.to_string_lossy().into_owned())
+}
+
+pub fn rebase_project_path(
+    path: &Path,
+    old_root: &Path,
+    new_root: &Path,
+    old_worktrees: &Path,
+    new_worktrees: &Path,
+) -> Option<PathBuf> {
+    rebase_path(path, old_root, new_root)
+        .or_else(|| rebase_path(path, old_worktrees, new_worktrees))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

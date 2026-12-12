@@ -57,6 +57,72 @@ pub fn rekey(core: &Core) {
     }
 }
 
+/// Updates a project's board key and folder path after its directory moved on disk.
+pub fn rename_project(core: &Core, old_folder: &str, new_folder: &str) {
+    let boards = core.boards();
+    let mut removed_file: Option<String> = None;
+    let mut save_keys: Vec<String> = Vec::new();
+    {
+        let mut state = boards.state.locked();
+        let old_key = state.keys.remove(old_folder);
+        let new_key = (core.workspaces().projects().into_iter())
+            .find(|project| project.path.to_string_lossy() == new_folder)
+            .and_then(|project| project.identity)
+            .unwrap_or_else(|| new_folder.to_owned());
+        state.keys.insert(new_folder.to_owned(), new_key.clone());
+
+        if let Some(old_k) = old_key.filter(|k| k != &new_key) {
+            if let Some(mut board) = state.boards.remove(&old_k) {
+                board.project = new_key.clone();
+                board.folder = new_folder.to_owned();
+                match state.boards.get_mut(&new_key) {
+                    Some(into) => into.fold(board),
+                    None => {
+                        state.boards.insert(new_key.clone(), board);
+                    }
+                }
+                removed_file = Some(old_k);
+                save_keys.push(new_key.clone());
+            }
+        } else if let Some(board) = state.boards.get_mut(&new_key) {
+            if board.folder != new_folder {
+                board.folder = new_folder.to_owned();
+                save_keys.push(new_key.clone());
+            }
+        }
+        // Also migrate any board that was still keyed directly by `old_folder`.
+        if old_folder != new_key {
+            if let Some(mut board) = state.boards.remove(old_folder) {
+                board.project = new_key.clone();
+                board.folder = new_folder.to_owned();
+                match state.boards.get_mut(&new_key) {
+                    Some(into) => into.fold(board),
+                    None => {
+                        state.boards.insert(new_key.clone(), board);
+                    }
+                }
+                if removed_file.is_none() {
+                    removed_file = Some(old_folder.to_owned());
+                }
+                if !save_keys.contains(&new_key) {
+                    save_keys.push(new_key.clone());
+                }
+            }
+        }
+        for key in &save_keys {
+            boards.save_key(&mut state, key);
+        }
+    }
+    if !save_keys.is_empty() {
+        boards.writer.flush();
+    }
+    if let (Some(folder), Some(old)) = (&boards.folder, removed_file) {
+        let file = folder.join(kept::file_for(&old));
+        let _ = std::fs::remove_file(&file);
+    }
+    rekey(core);
+}
+
 /// Points each board at its folder on this host.
 fn placed(_core: &Core, state: &mut State) {
     let folders: HashMap<String, String> = (state.keys.iter())

@@ -249,6 +249,18 @@ pub fn adopt(carried: &[Carried]) {
     }
 }
 
+pub fn forget_prefix(old_root: &std::path::Path, old_worktrees: &std::path::Path) {
+    let matches = |text: &str| {
+        let path = std::path::Path::new(text);
+        path.starts_with(old_root) || path.starts_with(old_worktrees)
+    };
+    let mut held = held().locked();
+    held.holds
+        .retain(|_, hold| !matches(&hold.key.project) && !matches(&hold.key.path));
+    held.texts
+        .retain(|key, _| !matches(&key.project) && !matches(&key.path));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

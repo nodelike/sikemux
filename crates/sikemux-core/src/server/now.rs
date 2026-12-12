@@ -71,6 +71,31 @@ impl Now {
         change(&mut state);
         self.kept.save_soon(&*state);
     }
+
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut reads = self.reads.locked();
+        let entries: Vec<_> = std::mem::take(&mut *reads).into_iter().collect();
+        for (project, read) in entries {
+            let next = rebase(&project).unwrap_or(project);
+            reads.insert(next, read);
+        }
+    }
 }
 
 impl super::part::Part for Now {

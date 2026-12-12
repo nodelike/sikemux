@@ -99,7 +99,7 @@ pub use super::checks::CiCard;
 pub use failing::ci_ruled;
 pub use hand_off::hand_off;
 pub use hand_off::{BoardHandOffParams, HandedOff};
-pub use key::rekey;
+pub use key::{rekey, rename_project};
 pub use task_rows::task_rows;
 
 const FOLDER: &str = "boards";

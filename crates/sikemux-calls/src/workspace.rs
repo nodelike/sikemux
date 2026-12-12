@@ -85,6 +85,33 @@ pub struct AddProjectParams {
     pub space: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameProjectParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<PathBuf>,
+    #[serde(default)]
+    pub already_moved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameProjectResult {
+    pub project: sikemux_view::workspace::ProjectInfo,
+    pub old_path: PathBuf,
+    pub new_path: PathBuf,
+    pub worktrees_moved: usize,
+    pub sessions_relocated: usize,
+    pub agents_rotated: usize,
+    pub tasks_stopped: usize,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAgentParams {

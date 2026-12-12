@@ -118,6 +118,38 @@ impl Pictures {
         (self.state.locked().sets.iter()).any(|set| set.agent == agent && set.turn == turn)
     }
 
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut state = self.state.locked();
+        let mut changed = false;
+        for set in &mut state.sets {
+            if let Some(next) = rebase(&set.project) {
+                set.project = next;
+                changed = true;
+            }
+        }
+        if changed {
+            let shown = shown_by_agent(&state.sets);
+            *self.shown.locked() = shown;
+            self.kept.save(&*state);
+        }
+    }
+
     /// Keeps `set`, letting go of the project's oldest past the bound.
     fn keep(&self, set: Set) {
         let project = set.project.clone();

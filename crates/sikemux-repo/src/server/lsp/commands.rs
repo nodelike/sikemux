@@ -132,6 +132,36 @@ pub async fn lsp_stop(project: String) -> LspResult<()> {
     .map_err(|e| LspError::new(format!("join: {e}")))?
 }
 
+pub async fn lsp_stop_prefix(old_root: std::path::PathBuf, old_worktrees: std::path::PathBuf) {
+    let _ = task::spawn_blocking(move || {
+        let _guard = start_lock().locked();
+        let real_root = sikemux_process::files::real_path(&old_root).ok();
+        let real_wt = sikemux_process::files::real_path(&old_worktrees).ok();
+        let matches = |project: &str| {
+            let path = std::path::Path::new(project);
+            path.starts_with(&old_root)
+                || path.starts_with(&old_worktrees)
+                || real_root.as_deref().is_some_and(|r| path.starts_with(r))
+                || real_wt.as_deref().is_some_and(|r| path.starts_with(r))
+        };
+        let to_kill = {
+            let mut reg = registry().locked();
+            let keys: Vec<ServerKey> = reg
+                .keys()
+                .filter(|key| matches(&key.project))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| reg.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for server in to_kill {
+            shutdown_server(server);
+        }
+    })
+    .await;
+}
+
 pub async fn lsp_open(
     project: String,
     language: String,

@@ -139,6 +139,38 @@ pub(crate) struct Mods {
 }
 
 impl Mods {
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut settled = self.settled.locked();
+        let mut changed = false;
+        for project in settled.pinned.values_mut() {
+            if let Some(next) = rebase(project) {
+                *project = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.kept.save(&*settled);
+        }
+    }
+}
+
+impl Mods {
     /// Something of the person's changed here, so their other hosts hear of it in a moment.
     pub(crate) fn personal_changed(&self) {
         self.sync.changed();

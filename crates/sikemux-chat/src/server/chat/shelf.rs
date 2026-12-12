@@ -212,6 +212,49 @@ impl Shelf {
         self.file.flush();
     }
 
+    /// Snapshots every shelved chat whose `cwd` lies under `old_root` or `old_worktrees`.
+    pub fn under_prefix(&self, old_root: &Path, old_worktrees: &Path) -> Vec<(String, Shelved)> {
+        self.kept
+            .locked()
+            .iter()
+            .filter(|(_, shelved)| {
+                shelved.cwd.starts_with(old_root) || shelved.cwd.starts_with(old_worktrees)
+            })
+            .map(|(agent_id, shelved)| (agent_id.clone(), shelved.clone()))
+            .collect()
+    }
+
+    pub fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> bool {
+        let rebase = |path: &Path| {
+            sikemux_process::files::rebase_project_path(
+                path,
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+        };
+        let mut kept = self.kept.locked();
+        let mut changed = false;
+        for shelved in kept.values_mut() {
+            if let Some(rebased) = rebase(&shelved.cwd) {
+                shelved.cwd = rebased;
+                shelved.transcript = shelved.find_transcript();
+                changed = true;
+            }
+        }
+        if changed {
+            self.file.save(&*kept);
+        }
+        changed
+    }
+
     fn save(&self) {
         self.file.save_soon(&*self.kept.locked());
     }

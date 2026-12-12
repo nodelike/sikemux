@@ -85,6 +85,49 @@ impl Diagrams {
         self.kept.save_soon(&*held);
         Ok(())
     }
+
+    pub fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> bool {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut held = self.held.locked();
+        let mut changed = false;
+        let entries: Vec<(String, Stored)> = std::mem::take(&mut *held).into_iter().collect();
+        for (key, stored) in entries {
+            let next_key = if let Some(rest) = key.strip_prefix("file:") {
+                if let Some((host, path)) = rest.split_once(':') {
+                    if let Some(rebased) = rebase(path) {
+                        changed = true;
+                        format!("file:{host}:{rebased}")
+                    } else {
+                        key
+                    }
+                } else {
+                    key
+                }
+            } else {
+                key
+            };
+            held.insert(next_key, stored);
+        }
+        if changed {
+            self.kept.save(&*held);
+        }
+        changed
+    }
 }
 
 pub fn layout(core: &Core, params: DiagramParams) -> DiagramLayout {

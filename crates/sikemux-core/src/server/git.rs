@@ -467,6 +467,18 @@ fn refresh_host_now(core: &Arc<Core>, project: String) {
 
 /// Watches the workspace's projects as they are now, telling every client
 /// when one moves.
+pub(crate) fn pause_project(core: &Core, old_root: &Path, old_worktrees: &Path) {
+    core.git().watches.unwatch_prefix(old_root);
+    core.git().watches.unwatch_prefix(old_worktrees);
+    let matches = |project: &str| {
+        let path = Path::new(project);
+        path.starts_with(old_root) || path.starts_with(old_worktrees)
+    };
+    core.git().chips.locked().retain(|key, _| !matches(key));
+    core.git().hosted.locked().retain(|key, _| !matches(key));
+    core.git().refreshes.locked().retain(|key, _| !matches(key));
+}
+
 pub(crate) fn follow_projects(core: &Core) {
     let Some(core) = core.arc() else {
         return;

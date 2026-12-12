@@ -66,6 +66,44 @@ impl Setups {
             save.write_async().await;
         }
     }
+
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let save = {
+            let mut book = self.book.locked();
+            let mut changed = false;
+            let entries: Vec<_> = std::mem::take(&mut book.runs).into_iter().collect();
+            for (project, run) in entries {
+                let next = match rebase(&project) {
+                    Some(next) => {
+                        changed = true;
+                        next
+                    }
+                    None => project,
+                };
+                book.runs.insert(next, run);
+            }
+            changed.then(|| self.kept.prepare(&*book)).flatten()
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+    }
 }
 
 /// The project's setup and its last check.

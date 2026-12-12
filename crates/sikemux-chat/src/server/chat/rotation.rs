@@ -112,6 +112,8 @@ struct Inner {
     full_session: Option<String>,
     failed_at: u64,
     fresh: Option<Fresh>,
+    /// The project folder moved on disk; next turn starts a fresh session in the new path.
+    relocated: bool,
 }
 
 /// A fresh session started under the chat, which it moves to once the fresh one has answered.
@@ -155,6 +157,7 @@ impl State {
         inner.footing = Some(fresh.footing);
         inner.handoff = None;
         inner.full_session = None;
+        inner.relocated = false;
         Some(fresh.from)
     }
 
@@ -188,6 +191,8 @@ pub struct KeptSession {
     briefs: Vec<PinnedBrief>,
     #[serde(default)]
     seen_mem_rev: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) relocated: bool,
 }
 
 impl KeptSession {
@@ -206,6 +211,7 @@ pub fn kept(chat: &Chat) -> KeptSession {
         meter: (inner.fresh.as_ref()).map_or_else(|| chat.meter.kept(), |fresh| fresh.meter),
         briefs: Vec::new(),
         seen_mem_rev: chat.seen_mem_rev(),
+        relocated: inner.relocated,
     }
 }
 
@@ -287,6 +293,30 @@ impl Sessions {
         self.saved.locked().get(agent_id).cloned()
     }
 
+    pub fn mark_relocated(&self, agent_id: &str) {
+        let mut saved = self.saved.locked();
+        let entry = saved.entry(agent_id.to_owned()).or_default();
+        entry.relocated = true;
+        self.file.save(&*saved);
+    }
+
+    pub fn is_relocated(&self, agent_id: &str) -> bool {
+        self.saved
+            .locked()
+            .get(agent_id)
+            .is_some_and(|kept| kept.relocated)
+    }
+
+    pub fn clear_relocated(&self, agent_id: &str) {
+        let mut saved = self.saved.locked();
+        if let Some(entry) = saved.get_mut(agent_id) {
+            if entry.relocated {
+                entry.relocated = false;
+                self.file.save_soon(&*saved);
+            }
+        }
+    }
+
     fn forget(&self, agent_id: &str) {
         let mut saved = self.saved.locked();
         if saved.remove(agent_id).is_some() {
@@ -304,6 +334,7 @@ pub fn take_up(chat: &Chat, kept: KeptSession) {
     inner.footing = kept.footing;
     inner.handoff = kept.handoff;
     inner.full_session = kept.full_session;
+    inner.relocated = kept.relocated;
     chat.meter.take_up(kept.meter);
     if kept.seen_mem_rev > 0 {
         chat.set_seen_mem_rev(kept.seen_mem_rev);
@@ -389,6 +420,9 @@ pub fn due(core: &Core, chat: &Chat, now: &Footing) -> Option<RotationReason> {
     }
     let rotating = chat.chief() && on(core);
     let inner = chat.rotation.inner.locked();
+    if inner.relocated {
+        return Some(RotationReason::Unknown);
+    }
     let was = inner.footing.as_ref()?;
     if was.session != now.session {
         return None;
@@ -697,6 +731,76 @@ fn heading(kind: BriefSectionKind, any_person: bool) -> &'static str {
         BriefSectionKind::Exchanges => "Your latest exchanges, word for word",
         BriefSectionKind::Seat | BriefSectionKind::Unknown => "",
     }
+}
+
+/// Stages a relocation handoff brief for a non-relocatable chat whose folder moved on disk,
+/// preserving its Sikemux feed transcript while starting a fresh vendor session in `new_cwd`.
+pub fn stage_relocation_handoff(core: &Core, agent_id: &str, old_cwd: &Path, new_cwd: &Path) {
+    let mut parts = vec![format!(
+        "The project folder moved on disk from {} to {}. Sikemux carries this chat on in a \
+         fresh session in the new folder. The person sees one conversation; earlier messages \
+         remain in Sikemux's history.",
+        old_cwd.display(),
+        new_cwd.display()
+    )];
+
+    let since = epoch_ms().saturating_sub(DECISION_DAYS * 24 * 60 * 60_000);
+    let project = core.workspaces().project_of(new_cwd);
+    let decided = (core.chat_above().board_standing_since)(core, &project, since, MOST_DECISIONS);
+    let decisions = within(
+        decided.iter().map(|decision| match &decision.why {
+            Some(why) => format!("- {} ({why})", decision.text),
+            None => format!("- {}", decision.text),
+        }),
+        8_000,
+    );
+    if !decisions.is_empty() {
+        parts.push(format!("## Decided in the last two weeks\n\n{decisions}"));
+    }
+
+    let open = (core.chat_above().open_work)(core, agent_id);
+    let work = within(open.iter().cloned(), 6_000);
+    if !work.is_empty() {
+        parts.push(format!("## Work in hand\n\n{work}"));
+    }
+
+    if let Some(feed) = core.chats().heard(agent_id) {
+        let raw_exchanges = feed.all_exchanges(EXCHANGES, 2_000);
+        let mut exchanges: Vec<String> = Vec::new();
+        let mut room = 40_000usize;
+        for exchange in raw_exchanges.iter().rev() {
+            let speaker = if exchange.person {
+                "The person"
+            } else {
+                "Prompt"
+            };
+            let formatted = format!(
+                "{speaker}: {}\n\nYou: {}",
+                exchange.asked, exchange.answered
+            );
+            let Some(left) = room.checked_sub(formatted.chars().count() + 7) else {
+                break;
+            };
+            room = left;
+            exchanges.push(formatted);
+        }
+        exchanges.reverse();
+        if !exchanges.is_empty() {
+            parts.push(format!(
+                "## Your latest exchanges, word for word\n\n{}",
+                exchanges.join("\n\n---\n\n")
+            ));
+        }
+    }
+
+    let message = parts.join("\n\n");
+    let context = crate::sessions::for_agent::sikemux_context(
+        BRIEF_CONTEXT,
+        "Project folder renamed",
+        &message,
+    );
+    core.chats().handoffs.stage_relocation(agent_id, context);
+    core.chats().sessions.mark_relocated(agent_id);
 }
 
 /// The brief as the chat's line carries it: each part's size and counts, without its text.

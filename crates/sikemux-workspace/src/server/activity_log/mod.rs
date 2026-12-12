@@ -292,6 +292,56 @@ impl ActivityLog {
         });
     }
 
+    pub fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let old_str = old_root.to_string_lossy().into_owned();
+        let new_str = new_root.to_string_lossy().into_owned();
+        let old_wt_str = old_worktrees.to_string_lossy().into_owned();
+        let new_wt_str = new_worktrees.to_string_lossy().into_owned();
+        self.with_database_write(|db| {
+            let tx = db.unchecked_transaction()?;
+            let tables = [
+                "launches",
+                "turns",
+                "commits",
+                "tokens",
+                "model_calls",
+                "compactions",
+                "session_days",
+            ];
+            for table in tables {
+                tx.execute(
+                    &format!("UPDATE {table} SET project = ?2 WHERE project = ?1"),
+                    params![old_str, new_str],
+                )?;
+                let old_prefix = format!("{old_str}/");
+                let new_prefix = format!("{new_str}/");
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET project = ?2 || substr(project, length(?1) + 1)
+                         WHERE substr(project, 1, length(?1)) = ?1"
+                    ),
+                    params![old_prefix, new_prefix],
+                )?;
+                let old_wt_prefix = format!("{old_wt_str}/");
+                let new_wt_prefix = format!("{new_wt_str}/");
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET project = ?2 || substr(project, length(?1) + 1)
+                         WHERE substr(project, 1, length(?1)) = ?1"
+                    ),
+                    params![old_wt_prefix, new_wt_prefix],
+                )?;
+            }
+            tx.commit()
+        });
+    }
+
     /// The agent began a turn; the commit it began on says which commits it made.
     pub fn turn_started(self: &Arc<Self>, agent_id: &str, cwd: String) {
         let started_ms = epoch_ms() as i64;

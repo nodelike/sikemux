@@ -157,6 +157,75 @@ impl Tasks {
         }
     }
 
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let save = {
+            let mut state = self.state.locked();
+            let mut trust_changed = false;
+            for granted in &mut state.trust.configs {
+                if let Some(next) = rebase(&granted.trusted.path) {
+                    granted.trusted.path = next;
+                    trust_changed = true;
+                }
+            }
+            for granted in &mut state.trust.personal {
+                if let Some(next) = rebase(&granted.trusted.cwd) {
+                    granted.trusted.cwd = next;
+                    trust_changed = true;
+                }
+            }
+            for asked in state.asking.values_mut() {
+                if let Some(next) = rebase(&asked.project) {
+                    asked.project = next;
+                }
+            }
+            let moved: Vec<_> = std::mem::take(&mut state.moved).into_iter().collect();
+            for ((project, task_id), port) in moved {
+                let project = rebase(&project).unwrap_or(project);
+                state.moved.insert((project, task_id), port);
+            }
+            let reruns: Vec<_> = std::mem::take(&mut state.reruns).into_iter().collect();
+            for (project, mut defs) in reruns {
+                let project = rebase(&project).unwrap_or(project);
+                for def in &mut defs {
+                    if let Some(next) = sikemux_process::files::rebase_project_path(
+                        &def.cwd,
+                        old_root,
+                        new_root,
+                        old_worktrees,
+                        new_worktrees,
+                    ) {
+                        def.cwd = next;
+                    }
+                }
+                state.reruns.insert(project, defs);
+            }
+            trust_changed
+                .then(|| self.kept.prepare(&state.trust))
+                .flatten()
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+        self.setups
+            .rename_project(old_root, new_root, old_worktrees, new_worktrees);
+    }
+
     /// A run of a test task ended; what it left is read once.
     pub(crate) fn tests_of(&self, execution_id: &str) -> Option<TestResults> {
         self.state.locked().tests.get(execution_id).cloned()

@@ -330,6 +330,49 @@ pub(super) struct Asked {
 }
 
 impl Questions {
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut state = self.state.locked();
+        let mut changed = false;
+        for question in &mut state.open {
+            if let Some(next) = rebase(&question.project) {
+                question.project = next;
+                changed = true;
+            }
+        }
+        for answered in &mut state.answered {
+            if let Some(next) = rebase(&answered.question.project) {
+                answered.question.project = next;
+            }
+        }
+        if changed {
+            state.dirty = true;
+            let record = QuestionsRecord {
+                open: state.open.clone(),
+            };
+            self.kept.save(&record);
+        }
+        drop(state);
+        if changed {
+            self.wake.now();
+        }
+    }
+
     /// Takes up the questions left open by agents `known` says still exist.
     pub(crate) fn new(data_dir: Option<&Path>, known: impl Fn(&str) -> bool) -> Self {
         let kept = Kept::new(data_dir, FILE);

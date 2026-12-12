@@ -331,6 +331,89 @@ enum Late {
 }
 
 impl Triggers {
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &std::path::Path,
+        new_root: &std::path::Path,
+        old_worktrees: &std::path::Path,
+        new_worktrees: &std::path::Path,
+    ) {
+        let rebase_str = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                std::path::Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let rebase_path = |path: &std::path::Path| {
+            sikemux_process::files::rebase_project_path(
+                path,
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+        };
+        {
+            let mut saved = self.state.locked();
+            let mut changed = false;
+            for trigger in &mut saved.triggers {
+                if let Some(board) = trigger.board.as_mut() {
+                    if let Some(next) = rebase_str(board) {
+                        *board = next;
+                        changed = true;
+                    }
+                }
+                if let Some(paused) = trigger.paused.as_mut() {
+                    if let Some(next) = rebase_path(&paused.project) {
+                        paused.project = next;
+                        changed = true;
+                    }
+                    if let Some(next) = rebase_path(&paused.cwd) {
+                        paused.cwd = next;
+                        changed = true;
+                    }
+                }
+                if let Some(ci) = trigger.ci.as_mut() {
+                    if let Some(next) = rebase_str(&ci.dir) {
+                        ci.dir = next;
+                        changed = true;
+                    }
+                }
+                if let Some(check) = trigger.check.as_mut() {
+                    if let Some(next) = rebase_str(&check.dir) {
+                        check.dir = next;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.kept.save(&*saved);
+            }
+        }
+        {
+            let mut mirrored = self.mirrored.locked();
+            let mut changed = false;
+            let entries: Vec<_> = std::mem::take(&mut *mirrored).into_iter().collect();
+            for (key, list) in entries {
+                let next = match rebase_str(&key) {
+                    Some(next) => {
+                        changed = true;
+                        next
+                    }
+                    None => key,
+                };
+                mirrored.insert(next, list);
+            }
+            if changed {
+                self.mirrored_kept.save(&*mirrored);
+            }
+        }
+    }
+
     pub(crate) fn new(data_dir: Option<&std::path::Path>) -> Self {
         let kept = Kept::new(data_dir, FILE);
         let saved: Saved = kept.load();

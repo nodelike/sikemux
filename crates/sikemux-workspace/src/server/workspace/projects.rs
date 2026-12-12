@@ -455,6 +455,109 @@ impl Workspaces {
         })
     }
 
+    pub fn rename_project(
+        &self,
+        project_id: &str,
+        old_path: &Path,
+        new_path: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+        clear_resume_ids: &HashSet<String>,
+    ) -> CoreResult<ProjectInfo> {
+        let rebase = |path: &Path| {
+            sikemux_process::files::rebase_project_path(
+                path,
+                old_path,
+                new_path,
+                old_worktrees,
+                new_worktrees,
+            )
+        };
+        let old_folder_name = old_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let new_folder_name = new_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let mut published = self.published.locked();
+        let updated = {
+            let project = published
+                .saved
+                .projects
+                .iter_mut()
+                .find(|project| project.id == project_id)
+                .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+            project.path = new_path.to_path_buf();
+            if let (Some(old_name), Some(new_name)) =
+                (old_folder_name.as_deref(), new_folder_name.as_deref())
+            {
+                if project.name == old_name {
+                    project.name = new_name.to_owned();
+                }
+            }
+            project.clone()
+        };
+        for kept in &mut published.saved.agents {
+            if let Some(rebased) = rebase(&kept.agent.cwd) {
+                kept.agent.cwd = rebased;
+            }
+            if let Some(worktree) = kept.agent.worktree.as_mut() {
+                if let Some(rebased) = rebase(&worktree.path) {
+                    worktree.path = rebased;
+                }
+            }
+            if clear_resume_ids.contains(&kept.agent.id) {
+                kept.agent.resume_id = None;
+            }
+        }
+        for closed in &mut published.saved.closed {
+            if let Some(rebased) = rebase(&closed.cwd) {
+                closed.cwd = rebased;
+            }
+            if let Some(worktree) = closed.worktree.as_mut() {
+                if let Some(rebased) = rebase(&worktree.path) {
+                    worktree.path = rebased;
+                }
+            }
+        }
+        for pinned in &mut published.saved.pinned {
+            if let Some(rebased) = rebase(&pinned.project) {
+                pinned.project = rebased;
+            }
+        }
+        for recent in &mut published.recent {
+            if let Some(rebased) = rebase(&recent.project) {
+                recent.project = rebased;
+            }
+            if let Some(rebased) = rebase(&recent.cwd) {
+                recent.cwd = rebased;
+            }
+        }
+        for found in &mut published.found {
+            if let Some(rebased) = rebase(&found.project) {
+                found.project = rebased;
+            }
+            if let Some(rebased) = rebase(&found.cwd) {
+                found.cwd = rebased;
+            }
+        }
+        let saved_chats = std::mem::take(&mut published.saved_chats);
+        published.saved_chats = saved_chats
+            .into_iter()
+            .map(|(path, ids)| (rebase(&path).unwrap_or(path), ids))
+            .collect();
+        let pin_homes = std::mem::take(&mut published.pin_homes);
+        published.pin_homes = pin_homes
+            .into_iter()
+            .map(|(cwd, home)| (rebase(&cwd).unwrap_or(cwd), rebase(&home).unwrap_or(home)))
+            .collect();
+        self.file.save(&published.saved);
+        drop(published);
+        self.wake.now();
+        self.recent_stale();
+        Ok(updated)
+    }
+
     /// Replaces the spaces; a project in one that is gone has none of its own.
     pub(super) fn set_spaces(&self, mut spaces: Vec<SpaceInfo>) -> CoreResult<()> {
         let oversized = spaces.iter().any(|space| {

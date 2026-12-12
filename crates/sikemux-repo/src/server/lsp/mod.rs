@@ -278,6 +278,23 @@ pub async fn stop(params: LspProject) -> CoreResult<()> {
     Ok(lsp_stop(params.project).await?)
 }
 
+pub async fn stop_prefix(old_root: &std::path::Path, old_worktrees: &std::path::Path) {
+    lsp_stop_prefix(old_root.to_path_buf(), old_worktrees.to_path_buf()).await;
+    held::forget_prefix(old_root, old_worktrees);
+    let matches = |text: &str| {
+        let path = std::path::Path::new(text);
+        path.starts_with(old_root) || path.starts_with(old_worktrees)
+    };
+    let mut kept = diagnostics().locked();
+    kept.retain(|path, sets| {
+        if matches(path) {
+            return false;
+        }
+        sets.retain(|set| !matches(&set.project) && !matches(&set.path));
+        !sets.is_empty()
+    });
+}
+
 /// The handles of those of `params` that were still held, now `client`'s.
 pub fn claim(client: ClientId, params: LspClaim) -> Vec<String> {
     held::claim(client, &params.handles)

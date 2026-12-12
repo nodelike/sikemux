@@ -384,6 +384,27 @@ pub fn worktrees_folder(repo: &Path) -> PathBuf {
     main.with_file_name(format!("{name}.worktrees"))
 }
 
+/// Repairs git worktree links after a repository and/or its `.worktrees` folder moved.
+pub fn repair_after_rename(repo: &Path, worktrees_dir: &Path) -> Result<usize, String> {
+    if !repo.join(".git").exists() {
+        return Ok(0);
+    }
+    let mut worktrees: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(worktrees_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join(".git").exists() {
+                worktrees.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let count = worktrees.len();
+    let mut args: Vec<&str> = vec!["worktree", "repair"];
+    args.extend(worktrees.iter().map(String::as_str));
+    Git::slow(repo).trimmed(&args)?;
+    Ok(count)
+}
+
 /// Checks `branch` out at `start` in a worktree of `repo` at `path` again, after its folder
 /// was taken away, with what it needs copied in.
 pub fn add_again(repo: &Path, path: &Path, branch: &str, start: &str) -> Result<(), String> {

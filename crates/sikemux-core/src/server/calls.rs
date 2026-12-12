@@ -292,6 +292,7 @@ calls! { core, client, method, params;
         updated
     },
     "moveProject" = MoveProject: Owner => workspace::move_project(&core, params)?,
+    "renameProject" = RenameProject: Owner, counted => super::rename_project::rename(&core, params).await?,
     "setSpaces" = SetSpaces: Owner, counted => {
         workspace::set_spaces(&core, params)?;
         super::org_spaces::link(&core);

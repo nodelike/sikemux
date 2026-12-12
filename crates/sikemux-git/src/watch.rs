@@ -317,6 +317,34 @@ impl Watches {
             }
         }
     }
+
+    /// Drops any active watcher covering `prefix` or a folder under it.
+    pub fn unwatch_prefix(&self, prefix: &Path) {
+        let mut watched = self.0.locked();
+        let canonical = sikemux_process::files::real_path(prefix).ok();
+        let matches = |candidate: &Path| {
+            candidate.starts_with(prefix)
+                || canonical
+                    .as_deref()
+                    .is_some_and(|real| candidate.starts_with(real))
+        };
+        let keys: Vec<String> = watched
+            .iter()
+            .filter(|(key, repo)| {
+                matches(Path::new(key))
+                    || repo
+                        .projects
+                        .locked()
+                        .iter()
+                        .any(|project| matches(Path::new(project)))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            watched.remove(&key);
+            generations().repos.remove(&key);
+        }
+    }
 }
 
 // fsevents on macOS fires bursts for a single save.

@@ -136,6 +136,54 @@ impl Team {
         changed
     }
 
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase_str = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let rebase_path = |path: &Path| {
+            sikemux_process::files::rebase_project_path(
+                path,
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+        };
+        self.change(|record| {
+            for agent in record.agents.iter_mut().chain(&mut record.closed) {
+                if let Some(next) = rebase_str(&agent.project) {
+                    agent.project = next;
+                }
+                if let Some(repo) = agent.repo.as_mut() {
+                    if let Some(next) = rebase_path(repo) {
+                        *repo = next;
+                    }
+                }
+            }
+            for tree in &mut record.trees {
+                if let Some(next) = rebase_path(&tree.repo) {
+                    tree.repo = next;
+                }
+                if let Some(next) = rebase_path(&tree.path) {
+                    tree.path = next;
+                }
+            }
+        });
+    }
+
     pub(crate) fn get(&self, agent_id: &str) -> Option<Foreign> {
         self.record
             .locked()

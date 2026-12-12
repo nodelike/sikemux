@@ -1750,7 +1750,7 @@ impl Chat {
     /// Whether the chat can let go of its agent now. One that cannot, still
     /// starting or in the middle of a request, holds an update up. One whose
     /// agent never started has nothing to lose and waits again after it.
-    fn handable(&self) -> bool {
+    pub fn handable(&self) -> bool {
         self.unstarted() || (self.is_ready() && self.at_rest.load(Ordering::Acquire))
     }
 

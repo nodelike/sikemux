@@ -122,6 +122,75 @@ impl Layouts {
             fronts: Mutex::default(),
         }
     }
+
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> bool {
+        fn rewrite_pane(
+            pane: &mut Pane,
+            old_root: &Path,
+            new_root: &Path,
+            old_worktrees: &Path,
+            new_worktrees: &Path,
+        ) -> bool {
+            match pane {
+                Pane::View { kind, target, .. } => {
+                    if matches!(
+                        kind,
+                        PaneKind::Files | PaneKind::Git | PaneKind::ProjectSettings
+                    ) {
+                        if let Some(rebased) = sikemux_process::files::rebase_project_path(
+                            Path::new(target.as_str()),
+                            old_root,
+                            new_root,
+                            old_worktrees,
+                            new_worktrees,
+                        ) {
+                            *target = rebased.to_string_lossy().into_owned();
+                            return true;
+                        }
+                    }
+                    false
+                }
+                Pane::Split { panes, .. } => {
+                    let mut changed = false;
+                    for child in panes {
+                        changed |=
+                            rewrite_pane(child, old_root, new_root, old_worktrees, new_worktrees);
+                    }
+                    changed
+                }
+            }
+        }
+
+        let mut layout = self.layout.locked();
+        let layout = &mut *layout;
+        let mut changed = false;
+        for strip in layout
+            .projects
+            .values_mut()
+            .chain(layout.hosts.values_mut())
+            .chain(std::iter::once(&mut layout.terminals))
+        {
+            for tab in &mut strip.tabs {
+                changed |= rewrite_pane(
+                    &mut tab.pane,
+                    old_root,
+                    new_root,
+                    old_worktrees,
+                    new_worktrees,
+                );
+            }
+        }
+        if changed {
+            self.kept.save(layout);
+        }
+        changed
+    }
 }
 
 /// The layout last kept, carried over from how earlier cores wrote it.

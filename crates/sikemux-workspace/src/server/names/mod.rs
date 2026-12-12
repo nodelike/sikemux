@@ -464,6 +464,43 @@ impl Names {
             .and_then(|closed| Some((closed.agent_id.clone(), closed.name.clone()?)))
     }
 
+    pub fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> bool {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut book = self.book.locked();
+        let mut changed = false;
+        for entry in &mut book.agents {
+            if let Some(next) = rebase(&entry.project) {
+                entry.project = next;
+                changed = true;
+            }
+        }
+        for closed in &mut book.closed_sessions {
+            if let Some(next) = rebase(&closed.ran.project) {
+                closed.ran.project = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.file.save(&*book);
+        }
+        changed
+    }
+
     /// The id and name of the worker `lead` most lately started for the task titled `task`.
     pub fn hired(&self, lead: &str, task: &str) -> Option<(String, String)> {
         let book = self.book.locked();

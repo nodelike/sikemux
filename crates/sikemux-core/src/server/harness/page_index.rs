@@ -125,6 +125,47 @@ impl PageIndex {
         })
     }
 
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        if self.path.is_none() {
+            return;
+        }
+        let old_str = old_root.to_string_lossy().into_owned();
+        let new_str = new_root.to_string_lossy().into_owned();
+        let old_prefix = format!("{old_str}/");
+        let new_prefix = format!("{new_str}/");
+        let old_wt_prefix = format!("{}/", old_worktrees.to_string_lossy());
+        let new_wt_prefix = format!("{}/", new_worktrees.to_string_lossy());
+        let _ = self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            tx.execute(
+                "UPDATE pages SET project = ?2 WHERE project = ?1",
+                params![old_str, new_str],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "UPDATE pages SET project = ?2 || substr(project, length(?1) + 1)
+                 WHERE substr(project, 1, length(?1)) = ?1",
+                params![old_prefix, new_prefix],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "UPDATE pages SET project = ?2 || substr(project, length(?1) + 1)
+                 WHERE substr(project, 1, length(?1)) = ?1",
+                params![old_wt_prefix, new_wt_prefix],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())
+        });
+    }
+
     /// Indexes an artifact, chat snapshot, or screenshot received from a teammate.
     pub(crate) fn add_received(&self, shown: &Shown, sender: &PageSender) -> Result<(), String> {
         let now = epoch_ms() as i64;

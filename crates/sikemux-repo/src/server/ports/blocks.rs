@@ -110,6 +110,40 @@ impl Blocks {
             self.kept.save(&*book);
         }
     }
+
+    pub fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> bool {
+        let rebase = |path: &Path| {
+            sikemux_process::files::rebase_project_path(
+                path,
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+        };
+        let mut book = self.book.locked();
+        let mut changed = false;
+        for held in &mut book.checkouts {
+            if let Some(rebased) = rebase(&held.path) {
+                held.path = rebased;
+                changed = true;
+            }
+            if let Some(rebased) = rebase(&held.repo) {
+                held.repo = rebased;
+                changed = true;
+            }
+        }
+        if changed {
+            self.kept.save(&*book);
+        }
+        changed
+    }
 }
 
 fn free_block(book: &Book, in_use: &impl Fn(u16) -> bool) -> Option<u16> {

@@ -44,6 +44,7 @@ crate::calls! {
     "moveAgentToFolder" MoveAgentToFolder (crate::move_agent::MoveToFolder) -> sikemux_view::workspace::WorkspaceAgent;
     "newProject" NewProject (crate::new_project::NewProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "cloneProject" CloneProject (crate::new_project::CloneProjectParams) -> sikemux_view::workspace::ProjectInfo;
+    "renameProject" RenameProject (crate::workspace::RenameProjectParams) -> crate::workspace::RenameProjectResult;
     "liveActivity" LiveActivity (crate::notify::ActivityParams) -> ();
     "showFiles" ShowFiles (crate::open_files::ShowFiles) -> ();
     "turnPicture" TurnPicture (crate::pictures::TurnPictureParams) -> crate::pictures::TurnPictureData;

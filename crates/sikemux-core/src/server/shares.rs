@@ -146,6 +146,13 @@ pub(crate) fn project_removed(core: &Core, project: &str) {
         .remove(Path::new(project));
 }
 
+pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
+    let mut cache = core.peer().shares.identities.locked();
+    if let Some(identities) = cache.remove(old_root) {
+        cache.insert(new_root.to_path_buf(), identities);
+    }
+}
+
 pub(crate) fn schedule_auto_connect(core: &Core) {
     if core.remote().core_id().is_none() {
         return;

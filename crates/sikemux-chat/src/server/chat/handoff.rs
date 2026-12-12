@@ -180,6 +180,22 @@ impl Handoffs {
         self.set(agent_id, pending);
     }
 
+    /// Has `agent_id`'s next message in any new session carry a relocation brief.
+    pub fn stage_relocation(&self, agent_id: &str, context: ChatContext) {
+        let pending = Pending {
+            context,
+            shown: None,
+            session: None,
+            from: None,
+            back: None,
+        };
+        self.set(agent_id, pending);
+    }
+
+    pub fn has_pending(&self, agent_id: &str) -> bool {
+        self.pending.locked().contains_key(agent_id)
+    }
+
     /// What goes with `agent_id`'s next message, in `session`, once, and the model and agent
     /// it was handed over from. A brief built for another session is let go.
     pub fn take(

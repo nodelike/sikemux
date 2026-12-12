@@ -38,7 +38,7 @@ const MAX_RECENT_FIRED: usize = 128;
 #[serde(rename_all = "camelCase")]
 pub(super) struct CiWatch {
     /// The checkout it was set in, whose origin names the repository.
-    dir: String,
+    pub(super) dir: String,
     repo: Shown,
     on: CiOn,
     /// When it was set, in Unix milliseconds.

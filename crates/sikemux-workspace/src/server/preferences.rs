@@ -101,6 +101,98 @@ impl Prefs {
         }
         self.kept.save_soon(&*values);
     }
+
+    pub fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> bool {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut values = self.values.locked();
+        let mut prefs = read(&values);
+        let mut changed = false;
+
+        let rekey_bool_map = |map: &mut std::collections::BTreeMap<String, bool>| -> bool {
+            let mut moved = false;
+            let entries: Vec<(String, bool)> = std::mem::take(map).into_iter().collect();
+            for (key, val) in entries {
+                if let Some(next) = rebase(&key) {
+                    moved = true;
+                    map.entry(next).or_insert(val);
+                } else {
+                    map.insert(key, val);
+                }
+            }
+            moved
+        };
+        let rekey_str_map =
+            |map: &mut std::collections::BTreeMap<String, String>, rebase_values: bool| -> bool {
+                let mut moved = false;
+                let entries: Vec<(String, String)> = std::mem::take(map).into_iter().collect();
+                for (key, val) in entries {
+                    let next_key = match rebase(&key) {
+                        Some(next) => {
+                            moved = true;
+                            next
+                        }
+                        None => key,
+                    };
+                    let next_val = if rebase_values {
+                        match rebase(&val) {
+                            Some(next) => {
+                                moved = true;
+                                next
+                            }
+                            None => val,
+                        }
+                    } else {
+                        val
+                    };
+                    map.entry(next_key).or_insert(next_val);
+                }
+                moved
+            };
+
+        changed |= rekey_bool_map(&mut prefs.agent_worktree_defaults);
+        changed |= rekey_bool_map(&mut prefs.language_server_trust);
+        changed |= rekey_str_map(&mut prefs.default_git_repos, true);
+        changed |= rekey_str_map(&mut prefs.project_browser_profiles, false);
+        changed |= rekey_str_map(&mut prefs.front_copies, false);
+        changed |= rekey_str_map(&mut prefs.elsewhere_spaces, false);
+
+        for root in &mut prefs.project_roots {
+            if let Some(next) = rebase(&root.path) {
+                root.path = next;
+                changed = true;
+            }
+        }
+        for entry in &mut prefs.project_order {
+            if let Some(next) = rebase(entry) {
+                *entry = next;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return false;
+        }
+        if let Ok(Value::Object(fields)) = serde_json::to_value(within_limits(prefs)) {
+            *values = fields;
+        }
+        self.kept.save(&*values);
+        true
+    }
 }
 
 impl super::part::Part for Prefs {
