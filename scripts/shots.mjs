@@ -48,7 +48,7 @@ const HELP = `Usage:
 Notes:
   - Builds incrementally in ~/Library/Caches/com.nodelike.sikemux/shots after landing (one run at a time).
   - "Before" is the last picture under the same scene name; keep scene names stable for visual changes.
-  - --scene-file shoots an uncommitted/scratch .film file without touching committed "before" baselines.
+  - --scene-file shoots an uncommitted/scratch .film file without touching committed "before" baselines; relative fixtures resolve beside the file and fall back to film/scenes/.
   - Use real-core folded data (recorded showcase chats or film scene replies), never hand-drawn rows.
   - Writes compare.html beside the pictures for page_show.`;
 
@@ -351,25 +351,27 @@ async function shootMac(side) {
       mode: 0o755,
     });
     try {
+      const filmArgs = [
+        scenePath(scene),
+        ...(scene.path ? ["--scenes-dir", join(checkout, "film/scenes")] : []),
+        "--core",
+        join(bin, "sikemux-host"),
+        "--claude",
+        join(bin, "sikemux-fake-claude"),
+        "--work",
+        join(work, "run"),
+        "--lockup",
+        "brand/wordmark/lockup-white-2048.png",
+        "--world",
+        "film/world.json",
+        "--stills",
+        "",
+        "--out",
+        join(out, side, scene.name),
+      ];
       await run(
         join(bin, "examples/film"),
-        [
-          scenePath(scene),
-          "--core",
-          join(bin, "sikemux-host"),
-          "--claude",
-          join(bin, "sikemux-fake-claude"),
-          "--work",
-          join(work, "run"),
-          "--lockup",
-          "brand/wordmark/lockup-white-2048.png",
-          "--world",
-          "film/world.json",
-          "--stills",
-          "",
-          "--out",
-          join(out, side, scene.name),
-        ],
+        filmArgs,
         checkout,
         { SIKEMUX_CONFIG_DIR: join(work, "config") },
         { timeoutMs: SCENE_TIMEOUT_MS },

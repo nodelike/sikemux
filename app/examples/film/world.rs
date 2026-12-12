@@ -12,6 +12,7 @@ pub(super) struct World {
     pub(super) work: PathBuf,
     pub(super) home: PathBuf,
     pub(super) scenes: PathBuf,
+    pub(super) fallback_scenes: Option<PathBuf>,
     pub(super) project: Option<(String, PathBuf)>,
     pub(super) chat: Option<String>,
     /// The chats the scene opened, by the name it gave each.
@@ -229,6 +230,7 @@ impl World {
                 .scene
                 .parent()
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+            fallback_scenes: args.scenes_dir.clone(),
             project: None,
             chat: None,
             named: std::collections::HashMap::new(),
@@ -595,11 +597,15 @@ impl World {
         (self.named.get(name).cloned()).ok_or_else(|| anyhow!("no chat named {name}"))
     }
 
+    fn scene_path(&self, rel: &str) -> PathBuf {
+        resolve_scene_path(&self.scenes, self.fallback_scenes.as_deref(), rel)
+    }
+
     pub(super) fn take(&mut self, step: &Step) -> anyhow::Result<bool> {
         match step.verb.as_str() {
             "project" => {
                 let name = step.text(0)?.to_owned();
-                let from = self.scenes.join(step.text(1)?);
+                let from = self.scene_path(step.text(1)?);
                 let remote = step.text(2).ok().or(self.origin.as_deref());
                 let path = self.add_project(&name, Some(&from), remote)?;
                 if self.project.is_none() {
@@ -730,13 +736,13 @@ impl World {
                         message_id: None,
                         text: match step.text(0)? {
                             file if file.ends_with(".txt") => {
-                                std::fs::read_to_string(self.scenes.join(file))?
+                                std::fs::read_to_string(self.scene_path(file))?
                             }
                             text => text.to_owned(),
                         },
                         paths: (1..)
                             .map_while(|at| step.text(at).ok())
-                            .map(|path| self.scenes.join(path).to_string_lossy().into_owned())
+                            .map(|path| self.scene_path(path).to_string_lossy().into_owned())
                             .collect(),
                         context: Vec::new(),
                     }),
@@ -781,7 +787,7 @@ impl World {
                 let (_, path) = self.project()?.clone();
                 let applied = sikemux_process::user_environment::command("git")
                     .arg("apply")
-                    .arg(self.scenes.join(step.text(0)?))
+                    .arg(self.scene_path(step.text(0)?))
                     .current_dir(&path)
                     .status()?;
                 if !applied.success() {
@@ -792,7 +798,7 @@ impl World {
                 let pages = self.work.join("data").join(sikemux_pages::FOLDER);
                 std::fs::create_dir_all(&pages)?;
                 std::fs::copy(
-                    self.scenes.join(step.text(1)?),
+                    self.scene_path(step.text(1)?),
                     pages.join(format!("{}.html", step.text(0)?)),
                 )?;
             }
@@ -823,7 +829,7 @@ impl World {
                 let path = sikemux_process::files::real_path(&path).unwrap_or(path);
                 let params = match step.text(1)? {
                     file if file.ends_with(".json") => {
-                        std::fs::read_to_string(self.scenes.join(file))?
+                        std::fs::read_to_string(self.scene_path(file))?
                     }
                     text => text.to_owned(),
                 };
