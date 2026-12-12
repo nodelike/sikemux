@@ -7,12 +7,12 @@
 
 Sikemux grew a large cognitive layer inside Rust alongside its process, terminal, and UI runtime:
 
-- `crates/sikemux-core/src/server/memory/dream.rs` (~2,100 lines) ran stop-word, cue-word, and overlap heuristics on a background timer to merge, retire, pin, and flag agent notes.
+- The former `dream.rs` module (~2,100 lines) ran stop-word, cue-word, and overlap heuristics on a background timer to merge, retire, pin, and flag agent notes.
 - `crates/sikemux-core/src/server/chief.rs` hardcoded multi-paragraph delegation coaching (`SEAT`) inside the core binary.
 - `crates/sikemux-corekit/src/cli/manifest.rs` injected a long wall of behavioral workflow tips on every MCP connection.
 - `crates/sikemux-chat/src/server/chat/{cap.rs,rotation.rs,handoff.rs}` enforced fixed character and token constants (`RULES_SHARE = 2_500`, `FULL_TOKENS = 120_000`, `BUDGET_TOKENS = 16_000`), slicing rules mid-word and forcing premature rotations as model windows grew from 200K to 1M+ tokens.
 
-This fails as models improve. Heuristic text-consolidation rules cannot match frontier models at judging relevance or contradiction, hardcoded behavioral prompts freeze workflow design behind Rust releases, and fixed character walls throttle larger windows while fragmenting prompt caches. At the same time, security, authority, secret isolation, workspace integrity, and deterministic verification cannot be delegated to prompts — models can be prompt-injected or mistaken.
+This fails as models improve. Heuristic text-consolidation rules cannot match frontier models at judging relevance or contradiction, hardcoded behavioral prompts freeze workflow design behind Rust releases, and fixed character walls throttle larger windows while fragmenting prompt caches. At the same time, security, authority, secret isolation, workspace integrity, and deterministic verification cannot be delegated to prompts, because models can be prompt-injected or mistaken.
 
 ## Decision
 
@@ -35,10 +35,10 @@ Rust owns **physics, security, authority, transport, and deterministic verificat
 
 The kernel exposes four minimal, composable primitives instead of bespoke cognitive engines:
 
-1. **Shared Space** — A clean local substrate per project (`.sikemux/space/`), starting with the Project Model Memory Tree (`.sikemux/space/memory/` + `index.md` capped at 200 lines) and a zero-LLM linter that flags broken links, oversized indexes, and accidental secrets. Models read, organize, and prune Markdown files directly; the kernel keeps pointers fresh and guards against secret leaks.
-2. **Signed Rooms and Wake Bus** — Append-only message rooms carrying cryptographically attested sender identities and principal classes, paired with reactive event triggers (`process`, `ci`, `agent`, timers) so agents wake on real events instead of polling or background heuristic loops.
-3. **Spec and Verifier Ledger** — One signed, hash-chained **Kernel Spec Ledger** (`crates/sikemux-core/src/server/memory/spec.rs`) unifying `Person Rules` and `Decisions` in a single canonical store with signer attribution (`LocalPerson | OrgAdmin | Agent`), a deterministic cache-stable `prefix_hash`, and mid-session delta streaming (`delta_since`) so active agent prompt prefixes remain byte-identical while Playbook reads both rules and decisions from one ledger (keeping `sikemux-mobile` wire/`Call` compatibility intact). Paired with declarative goals and deterministic verifiers (exit codes, git diffs, code-anchored staleness checks, generated-doc checks) — verification results come from executed checks, never from an LLM guessing in the kernel.
-4. **Capability Sandbox** — Isolated worktrees (`checkout: "own"`), scoped commits (`git_commit`), Vault blind-fill, and non-prose human gates enforced outside the model's context window.
+1. **Shared Space:** A clean local substrate per project (`.sikemux/space/`), starting with the Project Model Memory Tree (`.sikemux/space/memory/` + `index.md` capped at 200 lines) and a zero-LLM linter that flags broken links, oversized indexes, and accidental secrets. Models read, organize, and prune Markdown files directly; the kernel keeps pointers fresh and guards against secret leaks.
+2. **Signed Rooms and Wake Bus:** Append-only message rooms carrying cryptographically attested sender identities and principal classes, paired with reactive event triggers (`process`, `ci`, `agent`, timers) so agents wake on real events instead of polling or background heuristic loops.
+3. **Spec and Verifier Ledger:** One signed, hash-chained **Kernel Spec Ledger** (`crates/sikemux-core/src/server/memory/spec.rs`) unifying `Person Rules` and `Decisions` in a single canonical store with signer attribution (`LocalPerson | OrgAdmin | Agent`), a deterministic cache-stable `prefix_hash`, and mid-session delta streaming (`delta_since`) so active agent prompt prefixes remain byte-identical while Playbook reads both rules and decisions from one ledger (keeping `sikemux-mobile` wire/`Call` compatibility intact). Paired with declarative goals and deterministic verifiers (exit codes, git diffs, code-anchored staleness checks, generated-doc checks), so verification results come from executed checks, never from an LLM guessing in the kernel.
+4. **Capability Sandbox:** Isolated worktrees (`checkout: "own"`), scoped commits (`git_commit`), Vault blind-fill, and non-prose human gates enforced outside the model's context window.
 
 ### 3. Ten Hard Kernel Invariants (Enforced in Rust Outside Context)
 

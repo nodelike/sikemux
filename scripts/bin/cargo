@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+"""
+Cargo wrapper (put scripts/bin first on PATH; Makefile does this automatically):
+- Runs rustup's cargo so rust-toolchain.toml matches CI (Homebrew's Rust ignores it).
+- Shares compiled crates across checkouts via kache or sccache when installed.
+- Paces concurrent builds by free memory (20s admission gap, paused under macOS memory
+  pressure); queued runs start on their own, so never wait with sleep or pgrep.
+- Agent runs execute at utility priority (taskpolicy -c utility) to keep the app smooth.
+- Env: SIKEMUX_CARGO_RUNS overrides concurrency; SIKEMUX_CARGO_PRIORITY=final|normal
+  controls queue priority (clippy/test/nextest default to final, jumping up to 15m ahead).
+"""
 import fcntl
 import os
 import re

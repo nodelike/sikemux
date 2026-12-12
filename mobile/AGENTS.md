@@ -20,8 +20,8 @@ The root `AGENTS.md` applies here too.
   builds `crates/sikemux-mobile` for Android (`cargo-ndk`), generates its UniFFI Kotlin
   bindings, writes `Wire.generated.kt` with `scripts/generate-wire-types.mjs`, and writes
   `PhoneIcons.generated.kt` with `scripts/generate-android-icons.mjs` (which needs the root's
-  `pnpm install`). All generated files live under `mobile/android/app/build/generated/` and are
-  never committed.
+  `pnpm install`). All generated files live under `app/build/generated/` inside `mobile/android`
+  and are never committed.
 - `shared/` holds TypeScript shared with the web share page (`server/app`), imported as
   `@shared/*`. `mobile/scripts/check-shared-imports.mjs` (run by the root `pnpm lint`) checks
   that it stays free of DOM-only packages outside `shared/` and `server/protocol`.
@@ -30,7 +30,7 @@ The root `AGENTS.md` applies here too.
 - Phone builds need rustup's Rust first on `PATH` as well; Homebrew's has no phone
   targets.
 - Any iOS UI change (including daily phone ports) must build and visually inspect rendered
-  iOS Simulator screenshots before landing — never verify Android-only or compile-only.
+  iOS Simulator screenshots before landing; never verify Android-only or compile-only.
   Always drive simulators through `sim attach`, never `simctl boot`, `Simulator.app`, or Xcode;
   when multiple teammates work in parallel, one owns the simulator session (or the lead runs
   the check after merging) so simulators are never booted concurrently.

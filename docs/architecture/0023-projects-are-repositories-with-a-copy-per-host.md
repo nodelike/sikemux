@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Decision date: 2026-11-10
-- Supersedes: [ADR 0019](./0019-projects-belong-to-their-host.md)
+- Supersedes: [ADR 0019](./superseded/0019-projects-belong-to-their-host.md)
 
 ## Context
 

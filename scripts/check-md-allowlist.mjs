@@ -21,7 +21,6 @@ const EXACT = new Set([
 ]);
 
 const PATTERNS = [
-  /^README\.[A-Za-z0-9-]+\.md$/,
   /(?:^|\/)(?:AGENTS|CLAUDE|README|SKILL)\.md$/,
   /^docs\//,
   /^docs-site\//,

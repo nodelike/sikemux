@@ -21,12 +21,12 @@ The account is deleted whatever Apple answers. Each attempt writes `account.appl
 code, never the code or a token. Nothing retries it: Apple's codes last five minutes and work
 once.
 
-| Piece                     | Where                                   |
-| ------------------------- | --------------------------------------- |
-| Client secret and revokes | `server/api/src/account/apple.ts`       |
-| Clerk's Apple tokens      | `server/api/src/account/clerk.ts`       |
-| Route                     | `server/api/src/account/routes.ts`      |
-| Phone                     | `mobile/app/src/app/delete-account.tsx` |
+| Piece                     | Where                                                |
+| ------------------------- | ---------------------------------------------------- |
+| Client secret and revokes | `server/api/src/account/apple.ts`                    |
+| Clerk's Apple tokens      | `server/api/src/account/clerk.ts`                    |
+| Route                     | `server/api/src/account/routes.ts`                   |
+| Phone                     | `mobile/ios/Sikemux/Account/DeleteAccountScreen.swift` |
 
 ## Settings
 

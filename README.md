@@ -17,8 +17,6 @@
 
 **[Install](#install)** · **[Docs →](https://docs.sikemux.com)** · **[sikemux.com](https://sikemux.com/?utm_source=github&utm_medium=readme)** · **[iPhone App](https://apps.apple.com/app/sikemux/id6819588876)**
 
-<sub>English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Français](README.fr.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md)</sub>
-
 </div>
 
 ```bash

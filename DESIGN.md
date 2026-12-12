@@ -45,16 +45,16 @@ made for other apps.
 | Space    | `--space-0` 2 · `-1` 4 · `-1h` 6 · `-2` 8 · `-2h` 10 · `-3` 12 · `-3h` 14 · `-4` 16 · `-5` 20 · `-6` 24                                                              |
 | Motion   | `--dur-1` 90ms · `--dur-2` 140ms · `--dur-3` 220ms, `--ease-out` in, `--ease-in-out` between; zero under reduced motion unless marked `moves_when_reduced`           |
 
-A theme is one entry in the core's `themes/curated.json` or `themes/ghostty.json`,
-or one the person made; the app wears the palette the core resolves from it
-(`theme::apply`), and every token above derives from it.
+A theme is one entry in `crates/sikemux-corekit/src/themes/curated.json` or
+`crates/sikemux-corekit/src/themes/ghostty.json`, or one the person made; the app wears
+the palette the core resolves from it (`theme::apply`), and every token above derives from it.
 
 ## Things that are easy to break
 
 - **Window transparency & pane backdrops.** Below full opacity (`window_opacity < 1.0`)
-  every surface follows the shared four-tier opacity ladder in `see_through.rs` (applied to
-  `Tokens` by `theme.rs`): window ground at `t`, every primary pane (`ui::panel`,
-  `ui::pane_frame` / `pane_fill.wgsl`, `desk::frame`, Settings, Playbook) and inactive tab
+  every surface follows the shared four-tier opacity ladder in `app/src/see_through.rs` (applied to
+  `Tokens` by `app/src/theme.rs`): window ground at `t`, every primary pane (`ui::panel`,
+  `ui::pane_frame` / `app/assets/shaders/pane_fill.wgsl`, `desk::frame`, Settings, Playbook) and inactive tab
   at one unified step deeper (`t^3`) with zero double-stacking (`rows::card_fill` clears),
   lifted/inset in-pane surfaces (composer, bubbles, active tab, cards, inputs, wells) one
   step denser (`t^1.5`), and floating overlays (`--surface-overlay`, tooltips, toasts,

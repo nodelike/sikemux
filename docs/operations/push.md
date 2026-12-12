@@ -59,7 +59,7 @@ CI.
    (`chown root:sikemux`, `chmod 640`), add `FCM_SERVICE_ACCOUNT_FILE` to `api.env`, and
    restart `sikemux-api`. The log line `pushing to Android through FCM` names the project.
 5. For a local dev API, keep the `sikemux-dev` key outside the repository and set
-   `FCM_SERVICE_ACCOUNT_FILE` and `PUSH_APP=dev` in `server/api/.env`.
+   `FCM_SERVICE_ACCOUNT_FILE` and `PUSH_APP=dev` in `server/api`'s `.env`.
 
 To rotate the key, create a new one, replace the file, restart the API, then delete the old
 key in Google Cloud.
@@ -73,7 +73,7 @@ key in Google Cloud.
 2. Put it on citadel as `/etc/sikemux/apns.p8` (`chown root:sikemux`, `chmod 640`), add
    `APNS_KEY_FILE`, `APNS_KEY_ID` and `APNS_TEAM_ID` to `api.env`, and restart
    `sikemux-api`. The log line `pushing to iOS through APNs` names the key and topic.
-3. For a local dev API, set the same three in `server/api/.env` with `PUSH_APP=dev`.
+3. For a local dev API, set the same three in `server/api`'s `.env` with `PUSH_APP=dev`.
 
 Each token says which of Apple's servers issued it: `sandbox` for a Debug build run from
 Xcode, `production` for TestFlight, the App Store and Release builds. The API sends each

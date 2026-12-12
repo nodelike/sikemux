@@ -1,11 +1,11 @@
 # ADR 0008: The phone app is Expo, calling the core's own Rust client
 
-- Status: Accepted for Android. Superseded on iPhone on 2026-11-11 by the native SwiftUI app in `mobile/ios`, which links the same Rust client through UniFFI's Swift bindings.
+- Status: Superseded. Both phone apps are now native: SwiftUI in `mobile/ios` (since 2026-11-11) and Kotlin + Jetpack Compose in `mobile/android`, both linking `crates/sikemux-mobile` directly through UniFFI.
 - Decision date: 2026-10-02
 
 ## Context
 
-The phone app pairs with a Mac and drives its core over iroh ([ADR 0007](./0007-remote-access-over-iroh.md)).
+The phone app pairs with a Mac and drives its core over iroh ([ADR 0007](../0007-remote-access-over-iroh.md)).
 The connection, the pairing exchange and the wire format already exist in Rust, in
 `sikemux-core`, and are tested against the core. iroh has no JavaScript implementation
 that runs in React Native, and a second client written in TypeScript would drift from the
@@ -40,7 +40,7 @@ core every time the protocol changes.
   `pnpm native:ios` and `pnpm native:android`, not committed.
 - `sikemux-mobile` links only `sikemux-wire` and `sikemux-client`, not the core's server,
   so server changes do not change the phone's native code
-  ([ADR 0010](./0010-phone-links-only-the-wire-and-client.md)).
+  ([ADR 0010](../0010-phone-links-only-the-wire-and-client.md)).
 - The phone and the core share one protocol version, so a mismatched pair says so at the
   handshake instead of misreading each other.
 

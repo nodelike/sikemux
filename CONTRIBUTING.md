@@ -4,7 +4,7 @@ Thanks for taking the time to contribute. Sikemux is a Rust desktop app drawn wi
 
 ## Getting started
 
-**Prerequisites:** [rustup](https://www.rust-lang.org/tools/install), which installs the Rust version `rust-toolchain.toml` pins, the same one CI uses (Homebrew Rust ignores that file), Node.js 22+, and pnpm 10.33.0 (the version pinned in `package.json`). macOS bundles require Xcode; Linux builds require the packages in `packaging/linux/build-packages.txt`, and `pnpm build:linux` also needs those in `pack-packages.txt` beside it to make a `.deb`, a tarball and an AppImage. Published releases ship an Apple Silicon DMG and x86_64 and arm64 Linux packages. Windows is a target too: no release ships for it yet, and its `cfg(windows)` code stays.
+**Prerequisites:** [rustup](https://www.rust-lang.org/tools/install), which installs the Rust version `rust-toolchain.toml` pins, the same one CI uses (Homebrew Rust ignores that file), Node.js 22+, and pnpm 10.33.0 (the version pinned in `package.json`). macOS bundles require Xcode; Linux builds require the packages in `packaging/linux/build-packages.txt`, and `pnpm build:linux` also needs those in `packaging/linux/pack-packages.txt` to make a `.deb`, a tarball and an AppImage. Published releases ship an Apple Silicon DMG, x86_64 and arm64 Linux packages, and a Windows installer; `cfg(windows)` code stays.
 
 ```bash
 git clone git@github.com:nodelike/sikemux.git
@@ -31,7 +31,7 @@ them by hand in an existing clone with `make hooks`.
 | `tools/`             | Agent tool declarations (`tools.json`) and the guide agents read                                                                           |
 | `scripts/`           | Code generators, CI checks, icon pipeline and release tooling                                                                              |
 | `docs/architecture/` | How the app fits together, and the decisions behind it                                                                                     |
-| `mobile/`            | The iPhone app (SwiftUI, `mobile/ios`), the Android app (Expo) and `@sikemux/native`; the Android side is its own pnpm workspace           |
+| `mobile/`            | The iPhone app (SwiftUI, `mobile/ios`) and the Android app (Kotlin + Jetpack Compose, `mobile/android`)                                    |
 
 Read [the architecture overview](docs/architecture/overview.md) before a large change, and the decision records beside it before proposing to undo one.
 
@@ -51,7 +51,7 @@ cd mobile/ios && xcodegen generate            # Sikemux.xcodeproj from project.y
 xcodebuild -project Sikemux.xcodeproj -scheme Sikemux -sdk iphonesimulator -derivedDataPath build/derived build
 ```
 
-Run `build-core.sh` again after changing `sikemux-mobile`, `sikemux-client` or the protocol in `sikemux-wire`; without `--sim-only` it adds the device slice, and `--profile mobile` builds with the small profile releases use. The Debug configuration is Sikemux Dev, which installs beside the release app. CI and releases build with the newest Xcode 26 (`.github/actions/setup-xcode-ios`): Xcode 27 dithers the app icon's flattened renditions, so the same icon costs 2.5 MB more there, and an archive made with it locally is that much larger than a release. Everything under `mobile/ios/build/` and the generated project are build output and are not committed. The Swift follows `mobile/ios/.swift-format`, which Mobile CI checks; run `xcrun swift-format format --in-place --configuration .swift-format` in `mobile/ios` on the files you changed; the generated `*.generated.swift` files are left as their generators write them.
+Run `build-core.sh` again after changing `sikemux-mobile`, `sikemux-client` or the protocol in `sikemux-wire`; without `--sim-only` it adds the device slice, and `--profile mobile` builds with the small profile releases use. The Debug configuration is Sikemux Dev, which installs beside the release app. CI and releases build with the newest Xcode 26 (`.github/actions/setup-xcode-ios`): Xcode 27 dithers the app icon's flattened renditions, so the same icon costs 2.5 MB more there, and an archive made with it locally is that much larger than a release. Everything under `build/` inside `mobile/ios` and the generated project are build output and are not committed. The Swift follows `mobile/ios/.swift-format`, which Mobile CI checks; run `xcrun swift-format format --in-place --configuration .swift-format` in `mobile/ios` on the files you changed; the generated `*.generated.swift` files are left as their generators write them.
 
 For Android you need JDK 17, the Android SDK + NDK, and `cargo-ndk`:
 
@@ -73,7 +73,7 @@ Every phone screen is drawn first in `mobile/design/screens.src.html`, with the 
 
 ### The accounts server
 
-`server/` holds the backend behind phone sign-in and the device list: the API at api.sikemux.com and the web app at app.sikemux.com. Like `mobile/`, it is a pnpm workspace of its own. [ADR 0009](docs/architecture/0009-accounts-and-backend.md) records the design.
+`server/` holds the backend behind phone sign-in and the device list: the API at api.sikemux.com and the web app at app.sikemux.com. It is a pnpm workspace of its own. [ADR 0009](docs/architecture/0009-accounts-and-backend.md) records the design.
 
 - `server/protocol` is the contract. Its JSON Schema in `schema/` and the routes in `routes.json` generate the TypeScript types, a bundled schema the API validates with, an OpenAPI document, and the Rust types: those the phone names in `crates/sikemux-wire/src/accounts/protocol.rs`, the rest in `crates/sikemux-corekit/src/accounts/`. Change the schema, then run `pnpm protocol:generate`; never edit the generated files. Every definition needs an example in `fixtures/`, which both the TypeScript and the Rust tests read.
 - `server/api` is the API (Hono on Node, Postgres through Kysely). Schema changes are numbered SQL files in `api/migrations`; a shipped one is never edited, only followed by a new one.
@@ -86,7 +86,7 @@ pnpm install
 pnpm check                  # schema drift, Prettier, ESLint, types, tests and builds
 ```
 
-The API's tests need Postgres 16 or newer installed (`brew install postgresql@17`); they start a throwaway server of their own, or use `TEST_DATABASE_URL` when it is set. To run the API and the web app locally, put `DATABASE_URL=postgresql://localhost/sikemux` (a database you created) in `server/api/.env`, run `pnpm --filter @sikemux/api migrate`, then `pnpm dev`. Development builds of the Mac app and the phone use that local API too: the Mac at 127.0.0.1:4000, the phone at port 4000 of the Mac running Metro, so start the API with `HOST=0.0.0.0` in that `.env` when testing on a phone. Either can be pointed elsewhere, the Mac with `SIKEMUX_API_URL` and the phone with `EXPO_PUBLIC_API_URL`.
+The API's tests need Postgres 16 or newer installed (`brew install postgresql@17`); they start a throwaway server of their own, or use `TEST_DATABASE_URL` when it is set. To run the API and the web app locally, put `DATABASE_URL=postgresql://localhost/sikemux` (a database you created) in `server/api`'s `.env`, run `pnpm --filter @sikemux/api migrate`, then `pnpm dev`. Development builds of the Mac and phone apps use that local API too: the Mac and iOS Simulator at 127.0.0.1:4000 (overridable with `SIKEMUX_API_URL`), and Android dev builds at 10.0.2.2:4000. Start the API with `HOST=0.0.0.0` in that `.env` when testing on a physical phone.
 
 Merging a change under `server/` to `main` deploys it: `.github/workflows/server.yml` runs `pnpm check`, sends the release to the server over SSH, migrates the database, restarts the API, and switches back to the previous release if the new one does not report itself healthy.
 
@@ -116,17 +116,17 @@ Releases publish only from the Release workflow ([docs/releasing.md](docs/releas
 
 Agent tools are declared once in `tools/tools.json`. Add or change one there, run `pnpm agent-tools:generate` and `pnpm docs:reference`, and commit what they regenerate: `crates/sikemux-base/src/cli/methods.rs`, `crates/sikemux-fold/src/tool_rows.rs` and the docs' reference pages. `pnpm agent-tools:check` fails when a declared method has no handler, when a handler is exposed by no tool, or when the generated file is stale. Keep tool descriptions to one line: they are sent on every agent request, so protocol detail belongs in `tools/SIKEMUX_GUIDE.md`, which agents fetch once through `guide`. `pnpm agent-tools:report` prints what the surface currently costs.
 
-- **Scope** — keep PRs focused. One feature or fix per PR is much easier to review.
-- **No regressions** — keep things efficient and performant; if a change touches the editor, terminal, or git panes, verify the affected views still behave.
-- **Screenshots for UI changes** — a PR that changes how something looks (layout, styling, a new screen or control) shows a before and after screenshot of each changed part in its description, cropped to that part. A change that only adds a label or a menu entry can describe it instead.
+- **Scope:** keep PRs focused. One feature or fix per PR is much easier to review.
+- **No regressions:** keep things efficient and performant; if a change touches the editor, terminal, or git panes, verify the affected views still behave.
+- **Screenshots for UI changes:** a PR that changes how something looks (layout, styling, a new screen or control) shows a before and after screenshot of each changed part in its description, cropped to that part. A change that only adds a label or a menu entry can describe it instead.
 
 ## Screenshots
 
-`node scripts/shots.mjs mac <commit> <scene>…` draws the Mac window at a commit from a scene in `film/scenes/`, on a throwaway core, and `--compare` writes a page that stacks each before and after. `pnpm showcase` in `mobile/` renders the phone app's screens on demo data.
+`node scripts/shots.mjs mac <commit> <scene>…` draws the Mac window at a commit from a scene in `film/scenes/`, on a throwaway core, and `--compare` writes a page that stacks each before and after. `node scripts/shots.mjs phone|iphone <commit>` builds the native phone apps in showcase mode from the dataset `node mobile/showcase/export.mjs` writes.
 
 ## Commit messages
 
-Follow [Conventional Commits](https://www.conventionalcommits.org/) — the format already used in this repo:
+Follow [Conventional Commits](https://www.conventionalcommits.org/), the format already used in this repo:
 
 ```
 feat(themes): add custom theme editor

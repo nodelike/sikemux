@@ -1,18 +1,21 @@
 #!/usr/bin/env node
 /*
- * Takes pictures of a commit on throwaway data: no account, no paired device, never the person's
- * core or app. It builds in one checkout kept only for pictures, so each run after the first is
- * incremental. The "before" of each picture is the last one taken under the same scene name.
+ * Takes before/after pictures of a landed commit on throwaway data (stand-in Claude, real core):
+ * no account, no paired device, no signed-in simulator. Builds incrementally in a single shared
+ * checkout (~/Library/Caches/com.nodelike.sikemux/shots), one run at a time, so take shots after
+ * landing rather than from your own checkout.
  *
- *   node scripts/shots.mjs mac <commit> <film scene>...       film/scenes/<scene>.film, its snaps
- *   node scripts/shots.mjs phone <commit>                     builds the native Android app on the showcase's data,
- *                                                             then prints the sim calls that take each picture
- *   node scripts/shots.mjs iphone <commit>                    builds the iPhone app on the showcase's data,
- *                                                             then prints the sim calls that take each picture
- *   node scripts/shots.mjs phone|iphone <commit> --compare    once its pictures are in <out>/after
+ * The "before" of each picture is the last shot taken under the same scene name (keep scene names
+ * stable when changing how something looks). Keep fixture data what a real core folded (showcase's
+ * recorded chats or scene replies played through the core), never hand-drawn rows.
+ *
+ *   node scripts/shots.mjs mac <commit> <scene>...            snap steps of film/scenes/<scene>.film
+ *   node scripts/shots.mjs phone <commit>                     native Android showcase (mobile/android/), prints sim calls
+ *   node scripts/shots.mjs iphone <commit>                    native iPhone showcase (-SikemuxShowcase, Debug only), prints sim calls
+ *   node scripts/shots.mjs phone|iphone <commit> --compare    stacks before/after once pictures are in <out>/after
  *     [--out <folder>]   default ~/Library/Caches/com.nodelike.sikemux/shots/out/<commit>
  *
- * It writes compare.html beside the pictures, each pair stacked at full width, for page_show.
+ * Writes compare.html beside the pictures, each pair stacked at full width, for page_show.
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
@@ -33,10 +36,31 @@ import { parseArgs } from "node:util";
 import { stopProcessTree } from "./dev-process.mjs";
 import { guardCheckout, SAFE_SHOOTER } from "./lib/shots-checkout.mjs";
 
+const HELP = `Usage:
+  node scripts/shots.mjs mac <commit> <scene>...            snap steps of film/scenes/<scene>.film on throwaway core
+  node scripts/shots.mjs phone <commit>                     native Android showcase (mobile/android/), prints sim calls
+  node scripts/shots.mjs iphone <commit>                    native iPhone showcase (-SikemuxShowcase, Debug only), prints sim calls
+  node scripts/shots.mjs phone|iphone <commit> --compare    write compare.html once pictures are in <out>/after
+  [--out <folder>]  default ~/Library/Caches/com.nodelike.sikemux/shots/out/<commit>
+
+Notes:
+  - Builds incrementally in ~/Library/Caches/com.nodelike.sikemux/shots after landing (one run at a time).
+  - "Before" is the last picture under the same scene name; keep scene names stable for visual changes.
+  - Use real-core folded data (recorded showcase chats or film scene replies), never hand-drawn rows.
+  - Writes compare.html beside the pictures for page_show.`;
+
 const { values: options, positionals } = parseArgs({
   allowPositionals: true,
-  options: { out: { type: "string" }, compare: { type: "boolean" } },
+  options: {
+    out: { type: "string" },
+    compare: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+  },
 });
+if (options.help) {
+  console.log(HELP);
+  process.exit(0);
+}
 const [platform, wanted, ...scenes] = positionals;
 const PLATFORMS = { mac: shootMac, phone: shootPhone, iphone: buildIphone };
 if (

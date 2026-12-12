@@ -2,16 +2,16 @@
 
 - Status: Superseded by [ADR 0019](./0019-projects-belong-to-their-host.md)
 - Decision date: 2026-10-20
-- Amended: 2026-10-21, by [ADR 0018](./0018-the-account-is-the-trust.md): the person chooses a host
+- Amended: 2026-10-21, by [ADR 0018](../0018-the-account-is-the-trust.md): the person chooses a host
   as they choose a project, and the tab rail lists what runs on that host
 
 ## Context
 
 Every client is a way in to any host on the account
-([ADR 0014](./0014-agents-run-on-hosts-and-every-client-is-a-way-in.md)), but a project is still
+([ADR 0014](../0014-agents-run-on-hosts-and-every-client-is-a-way-in.md)), but a project is still
 a folder on one host. A person with a laptop and a server would see the same repository twice,
 once per host, and have to remember which copy holds what. Workers on a linked host
-([ADR 0013](./0013-hosts-link-to-run-agents-for-each-other.md)) already get the code they need
+([ADR 0013](../0013-hosts-link-to-run-agents-for-each-other.md)) already get the code they need
 without that: the host clones from the remote, takes commits it lacks as a git bundle, gets the
 lead's uncommitted changes as a commit on top, and sends its own commits back on a branch.
 
@@ -36,7 +36,7 @@ picker over the project list, and so show each project once per machine.
   from and starts once the copy is ready:
   - from the remote, cloned with the person's GitHub or Bitbucket sign-in for a private
     repository, added by the core from the vault
-    ([ADR 0016](./0016-the-account-vault.md)) and never written into the copy;
+    ([ADR 0016](../0016-the-account-vault.md)) and never written into the copy;
   - from the host the person is on, as a git bundle, when there is no remote or the host cannot
     reach it;
   - with the person's uncommitted changes as a commit on top, unless they turn that off.
@@ -58,7 +58,7 @@ picker over the project list, and so show each project once per machine.
   over iroh as a device with full access, as the phone does, not through its own core. Files,
   search, language servers and previews run in the core of the host that holds the copy, as
   methods of the core's `Call`, so every client and the phone share them. The window, its
-  browser tabs ([ADR 0015](./0015-one-browser-per-account-seen-from-every-device.md)) and
+  browser tabs ([ADR 0015](../0015-one-browser-per-account-seen-from-every-device.md)) and
   rendering stay in the app.
 
 ## Consequences
