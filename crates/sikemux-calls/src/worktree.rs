@@ -66,3 +66,18 @@ pub struct MadeAgentWorktree {
     pub cwd: PathBuf,
     pub setup_error: Option<String>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAllWorktreesParams {
+    pub project: String,
+    /// When true, skip any worker worktree with uncommitted local modifications.
+    #[serde(default)]
+    pub skip_dirty: bool,
+    /// When true, include agents currently mid-turn; default false skips busy agents safely.
+    #[serde(default)]
+    pub include_busy: bool,
+    /// When true, fast-forward/fetch origin before syncing worker worktrees.
+    #[serde(default)]
+    pub fetch: bool,
+}

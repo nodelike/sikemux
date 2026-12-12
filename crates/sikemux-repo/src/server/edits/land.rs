@@ -533,6 +533,156 @@ fn sync_from(worktree: &AgentWorktree, signing: &Signing) -> Result<Synced, Stri
     Err("your checkout kept moving while syncing; call this again".into())
 }
 
+/// Structured result for batch worktree sync (`syncAllWorktrees`).
+pub enum SyncOutcome {
+    Synced {
+        onto: String,
+        kept: Vec<String>,
+        merged: Vec<String>,
+        note: Option<String>,
+    },
+    UpToDate {
+        onto: String,
+        note: Option<String>,
+    },
+    Conflict {
+        onto: String,
+        conflicts: Vec<String>,
+        message: String,
+    },
+    SkippedDirty {
+        files: Vec<String>,
+        message: String,
+    },
+}
+
+/// Fetches `base` from origin once for a repository. Returns any fetch error message.
+pub fn fetch_once(repo: &Path, base: &str) -> Option<String> {
+    fetch_base(repo, base)
+}
+
+/// Syncs one git worktree onto its base branch without ever leaving a half-rebased checkout.
+pub fn sync_worktree(
+    worktree: &AgentWorktree,
+    signing: &Signing,
+    unread_fetch: Option<&str>,
+    skip_dirty: bool,
+) -> Result<SyncOutcome, String> {
+    let base = worktree
+        .base
+        .clone()
+        .ok_or("worktree has no base branch on record")?;
+    if in_progress_git_op(&worktree.path) {
+        return Ok(SyncOutcome::SkippedDirty {
+            files: Vec::new(),
+            message: "worktree already has a git rebase or merge in progress".into(),
+        });
+    }
+    if skip_dirty {
+        let dirty = dirty_paths(&worktree.path);
+        if !dirty.is_empty() {
+            return Ok(SyncOutcome::SkippedDirty {
+                files: dirty,
+                message: "skipped because worktree has uncommitted changes".into(),
+            });
+        }
+    }
+    for _ in 0..ATTEMPTS {
+        let at = newest(&worktree.repo, &base)?;
+        let note = sync_note(&base, &at, unread_fetch);
+        let (tip, name) = (at.tip, at.name);
+        let head = line(git(&worktree.path, &["rev-parse", "HEAD"])?);
+        if head == tip || contains(&worktree.path, &head, &tip) {
+            return Ok(SyncOutcome::UpToDate {
+                onto: short(&tip),
+                note,
+            });
+        }
+        let commits = own_commits(&worktree.path, &base, &tip, &head, None)?;
+        let mut onto = tip.clone();
+        for commit in &commits {
+            match replay(
+                signing,
+                &worktree.path,
+                &onto,
+                &[commit],
+                &clash_with(&name, &tip, note.as_deref()),
+            ) {
+                Ok(next) => onto = next,
+                Err(message) => {
+                    let conflicts = super::push::clashes(&worktree.path, &onto, &commit.id);
+                    return Ok(SyncOutcome::Conflict {
+                        onto: short(&tip),
+                        conflicts,
+                        message,
+                    });
+                }
+            }
+        }
+        if onto == head {
+            return Ok(SyncOutcome::UpToDate {
+                onto: short(&tip),
+                note,
+            });
+        }
+        let (steps, clashes) = plan(&worktree.path, &head, &onto)?;
+        if !clashes.is_empty() {
+            let joined = clashes.join(", ");
+            return Ok(SyncOutcome::SkippedDirty {
+                files: clashes,
+                message: format!(
+                    "uncommitted changes in {joined} clash with {name}; commit or stash before syncing"
+                ),
+            });
+        }
+        let reflog = format!("sync: onto {name}");
+        if run(
+            &worktree.path,
+            &["update-ref", "-m", &reflog, "HEAD", &onto, &head],
+            None,
+            None,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        return Ok(SyncOutcome::Synced {
+            onto: short(&tip),
+            kept: listed(&commits),
+            merged: apply(&worktree.path, steps, &head, &onto),
+            note,
+        });
+    }
+    Err("worktree moved repeatedly while syncing; try again".into())
+}
+
+fn in_progress_git_op(tree: &Path) -> bool {
+    let Ok(git_dir) = git(tree, &["rev-parse", "--git-dir"]) else {
+        return false;
+    };
+    let dir = PathBuf::from(git_dir.trim());
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        tree.join(dir)
+    };
+    dir.join("rebase-merge").exists()
+        || dir.join("rebase-apply").exists()
+        || dir.join("MERGE_HEAD").exists()
+        || dir.join("CHERRY_PICK_HEAD").exists()
+}
+
+fn dirty_paths(tree: &Path) -> Vec<String> {
+    let Ok(output) = git(tree, &["status", "--porcelain"]) else {
+        return Vec::new();
+    };
+    output
+        .lines()
+        .filter_map(|line| line.get(3..))
+        .map(|path| path.rsplit(" -> ").next().unwrap_or(path).to_owned())
+        .collect()
+}
+
 pub struct Followed {
     pub stays: Option<String>,
     pub rebased: HashMap<String, String>,

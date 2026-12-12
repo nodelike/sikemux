@@ -1,7 +1,8 @@
 //! What the core keeps of repositories: edits, checks, the person's calls and the code host, and how the rest reads it.
 
 use super::{
-    attention, checks, codehost, collisions, desktop_holds, edits, landing, person_calls, Core,
+    attention, checkpoints, checks, codehost, collisions, desktop_holds, edits, landing,
+    person_calls, Core,
 };
 
 pub struct RepoFields {
@@ -18,6 +19,7 @@ pub struct RepoFields {
     pub code_host_lists: codehost::Lists,
     pub ci: codehost::ci::Ci,
     pub edits: edits::Edits,
+    pub checkpoints: checkpoints::Checkpoints,
     pub collisions: collisions::Collisions,
     pub checks: checks::ProjectChecks,
     pub ports: super::ports::Ports,
@@ -35,6 +37,7 @@ pub trait RepoParts {
     fn code_host_lists(&self) -> &codehost::Lists;
     fn ci(&self) -> &codehost::ci::Ci;
     fn edits(&self) -> &edits::Edits;
+    fn checkpoints(&self) -> &checkpoints::Checkpoints;
     fn collisions(&self) -> &collisions::Collisions;
     fn checks(&self) -> &checks::ProjectChecks;
     fn ports(&self) -> &super::ports::Ports;
@@ -80,6 +83,10 @@ impl RepoParts for Core {
 
     fn edits(&self) -> &edits::Edits {
         &self.kept::<RepoFields>().edits
+    }
+
+    fn checkpoints(&self) -> &checkpoints::Checkpoints {
+        &self.kept::<RepoFields>().checkpoints
     }
 
     fn collisions(&self) -> &collisions::Collisions {

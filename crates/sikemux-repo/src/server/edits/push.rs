@@ -708,7 +708,7 @@ fn push_once(
 }
 
 /// The files `commit` clashes in when made again on `onto`.
-fn clashes(top: &Path, onto: &str, commit: &str) -> Vec<String> {
+pub(super) fn clashes(top: &Path, onto: &str, commit: &str) -> Vec<String> {
     let mut command = sikemux_process::user_environment::command("git");
     command
         .args([

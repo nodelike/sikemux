@@ -12,12 +12,14 @@ use crate::tasks::detect::PERSONAL_TASKS;
 
 pub mod agent;
 pub mod build_output;
+pub mod cow;
 mod left;
 mod own;
 pub mod published;
 pub mod removal;
 pub mod snapshot;
 pub mod stale_builds;
+pub mod sync_all;
 mod uncommitted;
 mod warm;
 

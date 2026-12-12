@@ -45,6 +45,7 @@ mod rename_project_tests;
 #[cfg(test)]
 mod repo_tests;
 pub(crate) use sikemux_chat::server::chat_state;
+pub use sikemux_repo::server::checkpoints;
 pub(crate) use sikemux_repo::server::checks;
 pub(crate) use sikemux_serve::server::catalog;
 pub(crate) use sikemux_serve::server::changed;
@@ -551,6 +552,7 @@ impl ServerCore for Core {
                     code_host_lists: Default::default(),
                     ci: Default::default(),
                     edits: edits::Edits::new(data_dir, me.clone()),
+                    checkpoints: checkpoints::Checkpoints::new(data_dir, me.clone()),
                     collisions: collisions::Collisions::new(me.clone()),
                     checks: Default::default(),
                     ports: ports::Ports::new(data_dir),
