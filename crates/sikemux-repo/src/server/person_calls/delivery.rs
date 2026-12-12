@@ -159,7 +159,7 @@ pub(super) async fn deliver(
             forward_id,
             ..
         } => {
-            let action = sikemux_corekit::peer::ForwardedAskAction::Answer {
+            let action = sikemux_accounts::peer::ForwardedAskAction::Answer {
                 option: answer.option.clone(),
                 options: answer.options.clone(),
                 note: answer.note.clone(),

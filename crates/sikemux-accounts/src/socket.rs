@@ -11,7 +11,7 @@ use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio_websockets::{ClientBuilder, Connector, MaybeTlsStream, Message, WebSocketStream};
 
-use crate::backoff::Backoff;
+use sikemux_corekit::backoff::Backoff;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const CHALLENGE_WAIT: Duration = Duration::from_secs(10);

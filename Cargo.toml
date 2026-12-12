@@ -272,6 +272,8 @@ opt-level = 3
 opt-level = 3
 # Control-plane, I/O-bound, and one-shot decode crates never run per frame or per terminal byte,
 # so they build for the smallest size while hot paths stay at opt-level 3 or default "s".
+[profile.release.package.sikemux-accounts]
+opt-level = "z"
 [profile.release.package.sikemux-agents]
 opt-level = "z"
 [profile.release.package.sikemux-calls]
@@ -289,6 +291,8 @@ opt-level = "z"
 [profile.release.package.sikemux-repo]
 opt-level = "z"
 [profile.release.package.sikemux-serve]
+opt-level = "z"
+[profile.release.package.sikemux-tasks]
 opt-level = "z"
 [profile.release.package.sikemux-voice]
 opt-level = "z"

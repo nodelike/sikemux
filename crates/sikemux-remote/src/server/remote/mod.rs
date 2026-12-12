@@ -1108,10 +1108,10 @@ impl Remote {
     pub fn check_peer(&self, ticket: &PeerTicket, from: &str) -> Result<(), Refusal> {
         let keys = self.join_keys();
         let to = self.core_id().unwrap_or_default();
-        sikemux_corekit::peer::check(
+        sikemux_accounts::peer::check(
             ticket,
             &keys,
-            &sikemux_corekit::peer::Expected {
+            &sikemux_accounts::peer::Expected {
                 from,
                 to: &to,
                 now: epoch_secs() as i64,

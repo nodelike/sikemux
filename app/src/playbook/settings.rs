@@ -14,7 +14,7 @@ use sikemux_calls::playbook::{DismissGraduationParams, GraduateRuleParams};
 use sikemux_calls::setup::{Outcome, SetupParams, SetupRun, SetupState, SetupStep, StepKind};
 use sikemux_calls::triggers::{HoldTriggerParams, TriggerParams};
 use sikemux_calls::workspace::RemoveProjectParams;
-use sikemux_corekit::tasks::config::{ConfigError, ConfigLoad, WorktreeHook};
+use sikemux_tasks::config::{ConfigError, ConfigLoad, WorktreeHook};
 use sikemux_view::attention::{AttentionPolicy, OutboundBudgetRule, OutboundScope, OverflowMode};
 use sikemux_view::chat::TriggerWhen;
 use sikemux_view::playbook::{GraduationCandidate, Lands, Playbook, RunsAlone};

@@ -15,5 +15,6 @@ mod os;
 pub mod server;
 
 use sikemux_agents::{agent_catalog, git, git_guard, skills};
-use sikemux_corekit::{backoff, cli, tasks, text, trailers};
+use sikemux_corekit::{backoff, cli, text, trailers};
 use sikemux_git::files;
+use sikemux_tasks as tasks;

@@ -19,8 +19,8 @@ use crate::workbench::Workbench;
 use sikemux_calls::call;
 use sikemux_calls::tasks::TaskStartParams;
 use sikemux_calls::tasks::TaskStarted;
-use sikemux_corekit::tasks::check::Check;
-use sikemux_corekit::tasks::check::CheckItem;
+use sikemux_tasks::check::Check;
+use sikemux_tasks::check::CheckItem;
 
 /// A task held back by its checks, waiting on the person.
 pub struct RunCheck {

@@ -403,7 +403,7 @@ struct Sharing {
 async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     let registry = crate::server::account::shares::read(core).await?;
     let account = core.account().shown()?;
-    let orgs = sikemux_corekit::accounts::orgs(Some(&account));
+    let orgs = sikemux_accounts::orgs(Some(&account));
     for list in &registry.orgs {
         let shared = !list.shares.is_empty() || !list.mine.is_empty();
         let active = orgs.iter().any(|org| org.id == list.org && org.active);

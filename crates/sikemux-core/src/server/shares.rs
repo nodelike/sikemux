@@ -40,11 +40,11 @@ pub(crate) fn key(identity: &str) -> String {
 }
 
 fn orgs(core: &Core) -> Vec<AccountOrg> {
-    sikemux_corekit::accounts::orgs(core.account().shown().as_ref()).to_vec()
+    sikemux_accounts::orgs(core.account().shown().as_ref()).to_vec()
 }
 
 fn shown_orgs(core: &Core) -> Vec<AccountOrg> {
-    sikemux_corekit::accounts::shown_orgs(core.account().shown().as_ref())
+    sikemux_accounts::shown_orgs(core.account().shown().as_ref())
         .cloned()
         .collect()
 }

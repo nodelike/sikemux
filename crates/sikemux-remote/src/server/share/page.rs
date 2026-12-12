@@ -13,9 +13,7 @@ use std::time::Duration;
 use futures_util::Stream;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
-use sikemux_corekit::accounts::protocol::{
-    PageUploadAssetInput, PageUploadSession, PageUploadStartRequest,
-};
+use sikemux_accounts::protocol::{PageUploadAssetInput, PageUploadSession, PageUploadStartRequest};
 use sikemux_pages::ShareAsset;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;

@@ -16,12 +16,12 @@ use gpui_kit::{
     InteractiveElement, IntoElement, KeyBinding, ParentElement, SharedString, Styled, Window,
 };
 use serde_json::Value;
+use sikemux_accounts::protocol::Device;
 use sikemux_calls::account::{JoinOrgParams, SeatFoldLink};
 use sikemux_calls::call;
 use sikemux_calls::outside::OutsideAnswer;
 use sikemux_calls::outside::OutsideWaiting;
 use sikemux_calls::params::NoParams;
-use sikemux_corekit::accounts::protocol::Device;
 use sikemux_wire::protocol::{AllowedDevice, DeviceAccess, PendingDevice};
 
 use crate::core::{typed_call, Ask, RemoteAsk, Target};
@@ -756,11 +756,10 @@ impl Workbench {
         if self.adding_account.as_ref().is_some_and(|state| state.busy) {
             return;
         }
-        let baseline_orgs = sikemux_corekit::accounts::shown_orgs(
-            self.this_view().and_then(|view| view.account.as_deref()),
-        )
-        .map(|org| org.id.clone())
-        .collect();
+        let baseline_orgs =
+            sikemux_accounts::shown_orgs(self.this_view().and_then(|view| view.account.as_deref()))
+                .map(|org| org.id.clone())
+                .collect();
         let generation = ADD_ACCOUNT_GEN.fetch_add(1, Ordering::Relaxed);
         self.adding_account = Some(AddAccount {
             busy: true,
@@ -954,7 +953,7 @@ fn settle_add_account_note(
     fold_id: Option<&str>,
     account: &sikemux_view::device::AccountInfo,
 ) -> Option<String> {
-    let added: Vec<String> = sikemux_corekit::accounts::shown_orgs(Some(account))
+    let added: Vec<String> = sikemux_accounts::shown_orgs(Some(account))
         .filter(|org| !baseline.contains(&org.id))
         .map(|org| org.name.clone())
         .collect();

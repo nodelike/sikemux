@@ -1,0 +1,28 @@
+[package]
+name = "sikemux-tasks"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Project config, tasks, checks, detection, and test result parsing"
+
+[dependencies]
+globset = "0.4"
+hex = "0.4"
+quick-xml = "0.42"
+regex = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+sikemux-process = { path = "../sikemux-process" }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+toml = "1"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[lints]
+workspace = true

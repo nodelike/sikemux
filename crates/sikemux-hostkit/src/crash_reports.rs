@@ -291,7 +291,7 @@ fn write_crash_autopsy_to(
     let report = CrashAutopsy {
         process: process.name().to_owned(),
         release: release(env!("CARGO_PKG_VERSION")),
-        captured_at: sikemux_corekit::accounts::live::rfc3339(captured_at_ms),
+        captured_at: sikemux_accounts::live::rfc3339(captured_at_ms),
         captured_at_ms,
         event_id: event_id.to_string(),
         signal: stack

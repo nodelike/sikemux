@@ -12,10 +12,9 @@ use crate::server::workspace_state::WorkspaceParts;
 const WORK: &str = "Work";
 
 pub(crate) fn link(core: &Core) {
-    let orgs: Vec<AccountOrg> =
-        sikemux_corekit::accounts::shown_orgs(core.account().shown().as_ref())
-            .cloned()
-            .collect();
+    let orgs: Vec<AccountOrg> = sikemux_accounts::shown_orgs(core.account().shown().as_ref())
+        .cloned()
+        .collect();
     if orgs.is_empty() {
         return;
     }

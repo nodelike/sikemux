@@ -100,7 +100,7 @@ pub struct CheckoutParams {
 
 impl CheckoutAbout {
     pub fn unnamed(&self) -> Option<(u16, u16)> {
-        let block = sikemux_corekit::tasks::checkout::MAX_PORT_NAMES as u16;
+        let block = sikemux_tasks::checkout::MAX_PORT_NAMES as u16;
         let first = self.first_port?;
         let next = first + self.ports.len() as u16;
         (next < first + block).then_some((next, first + block - 1))

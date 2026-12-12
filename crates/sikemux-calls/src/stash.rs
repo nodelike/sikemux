@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use sikemux_corekit::accounts::protocol::StashLink;
-use sikemux_corekit::accounts::protocol::StashTaken;
-use sikemux_corekit::accounts::protocol::{StashItem, StashKind};
+use sikemux_accounts::protocol::StashLink;
+use sikemux_accounts::protocol::StashTaken;
+use sikemux_accounts::protocol::{StashItem, StashKind};
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]

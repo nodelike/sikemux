@@ -7,9 +7,9 @@ use gpui_kit::{
     div, px, AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled,
 };
+use sikemux_accounts as accounts;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
-use sikemux_corekit::accounts;
 use sikemux_view::device::Flag;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::prefs::UpdateChannel;

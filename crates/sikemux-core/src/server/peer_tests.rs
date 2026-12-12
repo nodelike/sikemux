@@ -423,11 +423,11 @@ async fn receive_frame_accepts_large_post_auth_payloads() {
     let big_html = "x".repeat(64 * 1024);
     let msg = PeerSay::GiveItem {
         id: 7,
-        item: Box::new(sikemux_corekit::peer::GiveItemPayload {
+        item: Box::new(sikemux_accounts::peer::GiveItemPayload {
             item_id: "0123456789abcdef0123456789abcdef".into(),
             project_key: String::new(),
             project_name: "demo".into(),
-            kind: sikemux_corekit::peer::GiveItemKind::Artifact,
+            kind: sikemux_accounts::peer::GiveItemKind::Artifact,
             title: "Big".into(),
             note: None,
             html: big_html.clone(),

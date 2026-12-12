@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use sikemux_view::calls::PersonCall;
 use sikemux_view::task_list::TaskRow;
 
-use crate::accounts::protocol::PeerTicket;
-use crate::join::{Refusal, TrustedKeys, CLOCK_SKEW_SECS, MAX_LIFETIME_SECS};
+use crate::protocol::PeerTicket;
+use sikemux_corekit::join::{Refusal, TrustedKeys, CLOCK_SKEW_SECS, MAX_LIFETIME_SECS};
 
 pub const PEER_ALPN: &[u8] = b"sikemux/peer/1";
 

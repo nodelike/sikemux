@@ -7,6 +7,8 @@ export const CORE = "crates/sikemux-core/src";
 /** The crates the core is split into, whose types its calls name as `crate::` paths. */
 export const CORE_PARTS = [
   "crates/sikemux-corekit/src",
+  "crates/sikemux-accounts/src",
+  "crates/sikemux-tasks/src",
   "crates/sikemux-git/src",
   "crates/sikemux-agents/src",
   "crates/sikemux-drivers/src",

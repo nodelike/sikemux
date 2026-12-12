@@ -60,6 +60,7 @@ subtle = { version = "2", default-features = false, features = ["const-generics"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io-util", "rt"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["aws_lc_rs", "client", "getrandom", "rand", "rustls-bring-your-own-connector", "server", "sha1_smol"] }
 toml_datetime = { version = "1", default-features = false, features = ["serde", "std"] }
 toml_parser = { version = "1", default-features = false, features = ["std"] }
 tracing = { version = "0.1" }

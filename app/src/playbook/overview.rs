@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use sikemux_agents::harness::runs::RunStatus;
 use sikemux_calls::tasks::{RunView, Source, TaskView};
-use sikemux_corekit::tasks::config::ConfigLoad;
+use sikemux_tasks::config::ConfigLoad;
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::playbook::Playbook;
 use sikemux_wire::protocol::AgentStatus;

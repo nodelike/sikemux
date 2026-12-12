@@ -59,7 +59,7 @@ fn write_report(
         process: process.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         commit: commit.to_owned(),
-        captured_at: sikemux_corekit::accounts::live::rfc3339(captured_at_ms),
+        captured_at: sikemux_accounts::live::rfc3339(captured_at_ms),
         captured_at_ms,
         thread: std::thread::current()
             .name()

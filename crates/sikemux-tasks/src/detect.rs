@@ -9,8 +9,8 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::tasks::config::CONFIG_FILE;
-use crate::tasks::{read_text, regex};
+use crate::config::CONFIG_FILE;
+use crate::{read_text, regex};
 
 pub const DETECTED_PREFIX: &str = "detected.";
 pub const PERSONAL_PREFIX: &str = "personal.";
@@ -106,7 +106,7 @@ fn regexes(patterns: &[&str]) -> Vec<Regex> {
 
 macro_rules! regex {
     ($pattern:expr) => {{
-        static PATTERN: LazyLock<Regex> = LazyLock::new(|| crate::tasks::regex($pattern));
+        static PATTERN: LazyLock<Regex> = LazyLock::new(|| crate::regex($pattern));
         &*PATTERN
     }};
 }

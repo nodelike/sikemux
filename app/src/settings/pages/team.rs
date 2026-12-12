@@ -11,13 +11,13 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, Window,
 };
+use sikemux_accounts as accounts;
 use sikemux_calls::board::{
     BoardParams, DismissShareSuggestionParams, RequestOrgRepoApprovalParams, SetSharePausedParams,
     SetTeammateAskTrustParams, ShareProjectParams,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
-use sikemux_corekit::accounts;
 use sikemux_view::calls::AnswerCallParams;
 use sikemux_view::device::OrgRole;
 use sikemux_view::teammates::{

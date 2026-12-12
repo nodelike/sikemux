@@ -8,7 +8,7 @@ use tokio::net::TcpStream;
 use tokio_websockets::{CloseCode, Message, ServerBuilder, WebSocketStream};
 
 use super::*;
-use crate::accounts::socket::OVER_LIMIT_WAIT;
+use crate::socket::OVER_LIMIT_WAIT;
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -195,7 +195,7 @@ fn spawn_with(
 ) -> (JoinHandle<()>, watch::Sender<()>) {
     let (changed, watching) = watch::channel(());
     let app = LiveApp {
-        platform: crate::accounts::protocol::Platform::Macos,
+        platform: crate::protocol::Platform::Macos,
         version: "0.0.0-test".into(),
     };
     let task = tokio::spawn(run(
@@ -304,7 +304,7 @@ async fn a_host_over_the_servers_limits_waits_out_the_minute() {
     let account = Fake::new(Want::Stay);
     let (_changed, mut watching) = watch::channel(());
     let app = LiveApp {
-        platform: crate::accounts::protocol::Platform::Macos,
+        platform: crate::protocol::Platform::Macos,
         version: "0.0.0-test".into(),
     };
     let url = url(&server.base());

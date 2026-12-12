@@ -919,7 +919,7 @@ async fn reach_hosts(
             return None;
         }
     };
-    let relays = network::fetch(&sikemux_corekit::accounts::api_base())
+    let relays = network::fetch(&sikemux_accounts::api_base())
         .await
         .and_then(|network| network::usable_relays(&network))
         .unwrap_or_default();

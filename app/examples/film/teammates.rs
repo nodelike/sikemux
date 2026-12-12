@@ -7,9 +7,9 @@ use aws_lc_rs::signature::Ed25519KeyPair;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use sha2::Digest as _;
+use sikemux_accounts::peer::{PeerHear, PeerSay, PEER_ALPN};
+use sikemux_accounts::protocol::PeerTicket;
 use sikemux_client::join;
-use sikemux_corekit::accounts::protocol::PeerTicket;
-use sikemux_corekit::peer::{PeerHear, PeerSay, PEER_ALPN};
 use std::io::{BufRead, BufReader, Read as _};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -265,7 +265,7 @@ impl Teammates {
         };
         ticket.signature = hex::encode(
             self.signer
-                .sign(sikemux_corekit::peer::ticket_message(&ticket).as_bytes()),
+                .sign(sikemux_accounts::peer::ticket_message(&ticket).as_bytes()),
         );
         let project = hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes()));
         for say in [

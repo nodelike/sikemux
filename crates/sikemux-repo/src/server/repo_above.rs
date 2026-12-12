@@ -168,7 +168,7 @@ pub struct RepoAbove {
         String,
         String,
         String,
-        sikemux_corekit::peer::ForwardedAskAction,
+        sikemux_accounts::peer::ForwardedAskAction,
     ) -> Done<'a>,
     /// Notifies a teammate's host that a forwarded ask was reclaimed or settled on the sender's host.
     pub peer_cancel_forwarded_ask: fn(&Arc<Core>, String, String, String),

@@ -12,10 +12,10 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sikemux_client::join;
-use sikemux_corekit::peer::{
+use sikemux_accounts::peer::{
     PeerHear, PeerSay, SharedAgentIntent, SharedBaton, SharedBoard, SharedDecision, PEER_ALPN,
 };
+use sikemux_client::join;
 use sikemux_git::remote::ChildRepo;
 use sikemux_process::clock::{epoch_ms, epoch_secs};
 use sikemux_process::sync::Locked;
@@ -301,7 +301,7 @@ async fn answer(
     said: &mut mpsc::Receiver<PeerSay>,
     writer: &mut SendStream,
 ) -> Option<PeerHear> {
-    let mut until = sikemux_corekit::peer::good_until(&ticket);
+    let mut until = sikemux_accounts::peer::good_until(&ticket);
     let mut changes = core.peer().changed.subscribe();
     let mut asked: Option<String> = None;
     let mut sent: Option<SharedBoard> = None;
@@ -338,7 +338,7 @@ async fn answer(
                 PeerSay::Ticket { ticket: next } => {
                     let same = next.org == ticket.org && next.member == ticket.member;
                     match core.remote().check_peer(&next, from) {
-                        Ok(()) if same => until = sikemux_corekit::peer::good_until(&next),
+                        Ok(()) if same => until = sikemux_accounts::peer::good_until(&next),
                         Ok(()) => return Some(refused("a session keeps one org and one person")),
                         Err(refusal) => return Some(refused(refusal.reason())),
                     }

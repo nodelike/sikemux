@@ -222,7 +222,7 @@ crate::calls! {
     "previewRepoMod" PreviewRepoMod (crate::mods::RepoParams) -> crate::mods::RepoMod;
     "installRepoMod" InstallRepoMod (crate::mods::InstallRepoParams) -> String;
     "stashPrompt" StashPrompt (crate::stash::StashPromptParams) -> crate::stash::StashedPrompt;
-    "seeStash" SeeStash (crate::stash::SeeParams) -> sikemux_corekit::accounts::protocol::StashSeen;
+    "seeStash" SeeStash (crate::stash::SeeParams) -> sikemux_accounts::protocol::StashSeen;
     "stashFile" StashFile (crate::stash::StashItemParams) -> crate::stash::StashKept;
     "stashPicture" StashPicture (crate::stash::StashItemParams) -> crate::remote_image::PictureData;
     "attachStash" AttachStash (crate::stash::AttachStashParams) -> crate::stash::AttachedStash;
@@ -310,7 +310,7 @@ crate::calls! {
     "whatsNew" WhatsNew (crate::params::NoParams) -> crate::about::WhatsNew;
     "cliInstall" CliInstall (crate::params::NoParams) -> crate::cli_install::CliInstallStatus;
     "installCli" InstallCli (crate::params::NoParams) -> crate::cli_install::CliInstallStatus;
-    "accountPhones" AccountPhones (crate::params::NoParams) -> Vec<sikemux_corekit::accounts::protocol::Device>;
+    "accountPhones" AccountPhones (crate::params::NoParams) -> Vec<sikemux_accounts::protocol::Device>;
     "files.list" FilesList (sikemux_git::files::FileListParams) -> Vec<sikemux_git::files::FileListing>;
     "files.kinds" FilesKinds (sikemux_git::files::FileKindsParams) -> Vec<Option<sikemux_git::files::FileKind>>;
     "files.read" FilesRead (sikemux_git::files::FileReadParams) -> sikemux_git::files::FilePiece;

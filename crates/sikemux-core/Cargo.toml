@@ -10,11 +10,13 @@ publish = false
 host-addresses-file = []
 
 [dependencies]
+sikemux-accounts = { path = "../sikemux-accounts" }
 sikemux-agents = { path = "../sikemux-agents" }
 sikemux-base = { path = "../sikemux-base" }
 sikemux-pages = { path = "../sikemux-pages" }
 sikemux-calls = { path = "../sikemux-calls" }
 sikemux-corekit = { path = "../sikemux-corekit" }
+sikemux-tasks = { path = "../sikemux-tasks" }
 sikemux-process = { path = "../sikemux-process" }
 sikemux-release = { path = "../sikemux-release" }
 sikemux-fold = { path = "../sikemux-fold" }

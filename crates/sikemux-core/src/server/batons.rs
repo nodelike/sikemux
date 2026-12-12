@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sikemux_accounts::peer::{SharedBaton, SharedBatonVerification};
 use sikemux_board::server::board::verifier;
 use sikemux_calls::baton::{
     BatonGitRef, BatonPacket, BatonReason, BatonResumed, BatonVerification, CreateBatonParams,
@@ -16,7 +17,6 @@ use sikemux_calls::baton::{
 };
 use sikemux_calls::chat::PromptChatParams;
 use sikemux_chat::server::chat::handoff;
-use sikemux_corekit::peer::{SharedBaton, SharedBatonVerification};
 use sikemux_git::baton as git_baton;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;

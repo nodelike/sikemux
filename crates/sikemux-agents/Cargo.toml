@@ -5,8 +5,10 @@ edition = "2021"
 publish = false
 
 [dependencies]
+sikemux-accounts = { path = "../sikemux-accounts" }
 sikemux-base = { path = "../sikemux-base" }
 sikemux-corekit = { path = "../sikemux-corekit" }
+sikemux-tasks = { path = "../sikemux-tasks" }
 sikemux-fold = { path = "../sikemux-fold" }
 sikemux-git = { path = "../sikemux-git" }
 sikemux-keychain = { path = "../sikemux-keychain" }

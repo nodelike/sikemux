@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+sikemux-accounts = { path = "../sikemux-accounts" }
 sikemux-agents = { path = "../sikemux-agents" }
 sikemux-calls = { path = "../sikemux-calls" }
 sikemux-corekit = { path = "../sikemux-corekit" }

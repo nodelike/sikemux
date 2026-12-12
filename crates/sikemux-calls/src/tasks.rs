@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_agents::harness::runs::Run;
-use sikemux_corekit::tasks::check::Check;
-use sikemux_corekit::tasks::config::ConfigLoad;
-use sikemux_corekit::tasks::config::TrustCommand;
-use sikemux_corekit::tasks::results::TestResults;
+use sikemux_tasks::check::Check;
+use sikemux_tasks::config::ConfigLoad;
+use sikemux_tasks::config::TrustCommand;
+use sikemux_tasks::results::TestResults;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
@@ -160,7 +160,7 @@ pub enum ConfigStatus {
 pub struct TaskList {
     pub project: PathBuf,
     pub config_status: ConfigStatus,
-    pub config_errors: Option<Vec<sikemux_corekit::tasks::config::ConfigError>>,
+    pub config_errors: Option<Vec<sikemux_tasks::config::ConfigError>>,
     pub trusted: bool,
     pub tasks: Vec<TaskView>,
     pub default: Option<String>,

@@ -8,8 +8,8 @@ use sikemux_calls::call;
 use sikemux_calls::tasks::ConfigStatus;
 use sikemux_calls::tasks::ProjectConfigRead;
 use sikemux_calls::tasks::ProjectParams;
-use sikemux_corekit::tasks::config::ConfigLoad;
-use sikemux_corekit::tasks::config::Stated;
+use sikemux_tasks::config::ConfigLoad;
+use sikemux_tasks::config::Stated;
 use sikemux_view::layout::PaneKind;
 use tokio::sync::oneshot;
 

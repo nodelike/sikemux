@@ -3,6 +3,7 @@ gpui-clicks
 gpui-native-view
 gpui-terminal-grid
 gpui-transcript
+sikemux-accounts
 sikemux-agents
 sikemux-app
 sikemux-base
@@ -48,6 +49,7 @@ sikemux-remote
 sikemux-repo
 sikemux-serve
 sikemux-simulator
+sikemux-tasks
 sikemux-trust
 sikemux-view
 sikemux-voice

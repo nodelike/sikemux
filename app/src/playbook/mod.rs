@@ -20,7 +20,7 @@ use sikemux_calls::tasks::{
     ProjectConfigRead, ProjectParams, RemoveTaskParams, SetCheckParams, Source, TaskView,
 };
 use sikemux_calls::workspace::UpdateProjectParams;
-use sikemux_corekit::tasks::config::{ConfigLoad, ProjectCheck, Stated};
+use sikemux_tasks::config::{ConfigLoad, ProjectCheck, Stated};
 use sikemux_view::layout::{At, OpenTab, PaneKind};
 use sikemux_view::playbook::Playbook;
 use sikemux_view::prefs::PreferenceChange;

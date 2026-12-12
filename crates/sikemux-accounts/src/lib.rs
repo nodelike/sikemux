@@ -5,6 +5,7 @@ pub mod hooks;
 pub mod host;
 pub mod live;
 pub mod orgvault;
+pub mod peer;
 pub mod share;
 pub mod socket;
 pub mod vault;
@@ -110,8 +111,8 @@ pub fn client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let unreachable = || "this host cannot reach the accounts server".to_owned();
     let tls = sikemux_client::accounts::tls_config().ok_or_else(unreachable)?;
-    crate::http::shared(&CLIENT, || {
-        crate::http::builder()
+    sikemux_base::http::shared(&CLIENT, || {
+        sikemux_base::http::builder()
             .tls_backend_preconfigured((*tls).clone())
             .timeout(std::time::Duration::from_secs(20))
     })

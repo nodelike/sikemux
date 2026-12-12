@@ -512,7 +512,7 @@ fn git_output(mut git: Command, options: &[String], args: &[&str]) -> Option<Str
 /// a git dependency in its Cargo.lock, such as the project's fork of a crate. git_commit acts only
 /// in the project, so a raw push is the one way to reach it.
 fn pushes_to_git_dependency(remote: &str, options: &[String], git: &dyn Fn() -> Command) -> bool {
-    let Some(root) = std::env::var_os(sikemux_corekit::tasks::checkout::ROOT_VAR) else {
+    let Some(root) = std::env::var_os(sikemux_tasks::checkout::ROOT_VAR) else {
         return false;
     };
     let Ok(lock) = std::fs::read_to_string(Path::new(&root).join("Cargo.lock")) else {

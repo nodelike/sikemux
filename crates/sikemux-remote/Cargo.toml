@@ -9,6 +9,7 @@ publish = false
 testing = []
 
 [dependencies]
+sikemux-accounts = { path = "../sikemux-accounts" }
 sikemux-agents = { path = "../sikemux-agents" }
 sikemux-base = { path = "../sikemux-base" }
 sikemux-pages = { path = "../sikemux-pages" }
