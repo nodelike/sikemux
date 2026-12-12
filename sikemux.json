@@ -65,8 +65,8 @@
     },
     {
       "label": "Prettier",
-      "command": "node_modules/.bin/prettier --check \"$@\"",
-      "fix": "node_modules/.bin/prettier --write \"$@\"",
+      "command": "if [ ! -e node_modules ]; then main=\"$(git rev-parse --path-format=absolute --git-common-dir)/..\"; [ -e \"$main/node_modules\" ] && ln -s \"$main/node_modules\" node_modules; fi; node_modules/.bin/prettier --check \"$@\"",
+      "fix": "if [ ! -e node_modules ]; then main=\"$(git rev-parse --path-format=absolute --git-common-dir)/..\"; [ -e \"$main/node_modules\" ] && ln -s \"$main/node_modules\" node_modules; fi; node_modules/.bin/prettier --write \"$@\"",
       "when": [
         "shared/**/*.{ts,tsx}",
         "scripts/*.mjs",
@@ -79,7 +79,7 @@
     },
     {
       "label": "ESLint",
-      "command": "node_modules/.bin/eslint --max-warnings=0 --no-warn-ignored --cache --cache-location node_modules/.cache/eslint-land/ \"$@\"",
+      "command": "if [ ! -e node_modules ]; then main=\"$(git rev-parse --path-format=absolute --git-common-dir)/..\"; [ -e \"$main/node_modules\" ] && ln -s \"$main/node_modules\" node_modules; fi; node_modules/.bin/eslint --max-warnings=0 --no-warn-ignored --cache --cache-location node_modules/.cache/eslint-land/ \"$@\"",
       "when": ["shared/**/*.{ts,tsx}", "scripts/**/*.mjs"]
     },
     {
