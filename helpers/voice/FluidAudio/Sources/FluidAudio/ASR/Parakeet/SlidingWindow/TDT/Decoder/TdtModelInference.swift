@@ -242,11 +242,14 @@ internal struct TdtModelInference: Sendable {
         let destPtr = out.dataPointer.bindMemory(to: Float.self, capacity: hiddenSize)
         let destStrides = out.strides.map { $0.intValue }
         let destHiddenStride = destStrides[1]
-        let destStrideCblas = try makeBlasIndex(destHiddenStride, label: "Decoder destination stride")
 
-        let count = try makeBlasIndex(hiddenSize, label: "Decoder projection length")
-        let stride = try makeBlasIndex(hiddenStride, label: "Decoder projection stride")
-        cblas_scopy(count, startPtr, stride, destPtr, destStrideCblas)
+        if hiddenStride == 1 && destHiddenStride == 1 {
+            destPtr.update(from: startPtr, count: hiddenSize)
+        } else {
+            for i in 0..<hiddenSize {
+                destPtr[i * destHiddenStride] = startPtr[i * hiddenStride]
+            }
+        }
 
         return out
     }

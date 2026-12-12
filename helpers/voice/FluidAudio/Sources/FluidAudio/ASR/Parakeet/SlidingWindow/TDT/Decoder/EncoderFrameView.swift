@@ -87,14 +87,13 @@ struct EncoderFrameView {
             throw ASRError.processingFailed("Invalid hidden stride: 0")
         }
         let sourcePointer = UnsafePointer<Float>(frameStart)
-        let count = try makeBlasIndex(hiddenSize, label: "Hidden size")
-        let incX = try makeBlasIndex(hiddenStride, label: "Hidden stride")
-        let destStrideCblas = try makeBlasIndex(destinationStride, label: "Destination stride")
 
         if hiddenStride == 1 && destinationStride == 1 {
             destination.update(from: sourcePointer, count: hiddenSize)
         } else {
-            cblas_scopy(count, sourcePointer, incX, destination, destStrideCblas)
+            for i in 0..<hiddenSize {
+                destination[i * destinationStride] = sourcePointer[i * hiddenStride]
+            }
         }
     }
 }

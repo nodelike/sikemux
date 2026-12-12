@@ -406,22 +406,6 @@ struct ChunkProcessor {
         // no-mel uses real-audio warmup plus silence-aligned chunk starts.
         let melChunkContext = await manager.melChunkContext
         let modelVersion = await manager.modelVersion
-        let dualDecodeArbitration = await manager.dualDecodeArbitration
-
-        // Dual-decode opt-in (only effective for v3 + no-mel; other paths
-        // are not changed by the flag).
-        if dualDecodeArbitration, !melChunkContext, modelVersion == .v3 {
-            return try await processWithDualDecodeArbitration(
-                using: manager,
-                workers: workers,
-                decoderLayers: decoderLayers,
-                maxModelSamples: maxModelSamples,
-                modelVersion: modelVersion,
-                startTime: startTime,
-                progressHandler: progressHandler,
-                language: language
-            )
-        }
 
         let layout = chunkLayout(melChunkContext: melChunkContext, modelVersion: modelVersion)
         let melContextSamples = layout.melContextSamples
