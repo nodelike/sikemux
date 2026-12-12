@@ -11,14 +11,13 @@ pub(crate) use files::{delete, folder, save};
 
 pub(crate) use omarchy::{follow_background as follow_omarchy_background, here as on_omarchy};
 
-use super::{Core, CoreResult};
+use super::Core;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
-use serde::Deserialize;
 pub use sikemux_calls::themes::{ThemePaletteParams, ThemeParams};
 pub use sikemux_corekit::themes::default_palette;
 pub(crate) use sikemux_corekit::themes::{
-    by_name, from_colours, palette, palette_of, summaries, terminal_colors,
+    by_name, from_colours, palette, summaries, terminal_colors,
 };
 use sikemux_view::prefs::Preferences;
 use std::sync::{Mutex, MutexGuard};
@@ -99,14 +98,6 @@ impl Look {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ThemeFromColoursParams {
-    name: String,
-    colours: Vec<String>,
-    accent: Option<String>,
-}
-
 pub(crate) fn palette_for(core: &Core, params: ThemeParams) -> Palette {
     match params.id {
         Some(theme_id) => palette(
@@ -131,12 +122,6 @@ impl super::part::Part for Look {
             tokio::spawn(files::follow(core.clone())),
         ]
     }
-}
-
-pub(crate) fn built_from_colours(params: ThemeFromColoursParams) -> CoreResult<Theme> {
-    from_colours(&params.name, &params.colours, params.accent.as_deref()).ok_or_else(|| {
-        "a theme needs 21 colours, each #rrggbb, the selection's may be empty".into()
-    })
 }
 
 #[cfg(test)]

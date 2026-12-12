@@ -14,7 +14,7 @@ use crate::server::ServerCore;
 pub use sikemux_calls::tasks::{ConfigStatus, JavaView, Source, TaskList, TaskView};
 pub use sikemux_calls::tasks::{
     ProjectConfigRead, ProjectParams, RerunParams, RerunStarted, RunView, TrustAnswerParams,
-    TrustProjectParams, TrustQuestion,
+    TrustQuestion,
 };
 pub use sikemux_calls::tasks::{TaskStartParams, TaskStarted};
 use std::collections::HashMap;
@@ -1032,10 +1032,6 @@ pub(crate) async fn publish_runs(core: Arc<Core>) {
 pub(crate) fn answered_by(core: &Core, peer: &Peer) -> Option<String> {
     let device = peer.device_id()?;
     Some(core.remote().device_name(&device).unwrap_or(device))
-}
-
-pub(crate) async fn trust_project_for(_params: TrustProjectParams) -> CoreResult<()> {
-    Ok(())
 }
 
 pub(crate) fn answer_trust_for(

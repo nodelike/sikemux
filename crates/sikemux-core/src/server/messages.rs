@@ -9,7 +9,7 @@ use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
-pub use sikemux_calls::messages::{AgentMessageRows, AgentMessagesParams, MessageKind};
+pub use sikemux_calls::messages::{AgentMessagesParams, MessageKind};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,11 +159,6 @@ pub(crate) async fn hand_task(
 pub(crate) fn logged(core: &Core, project: &str, limit: Option<usize>) -> Vec<MessageEntry> {
     let limit = limit.unwrap_or(log::MAX_READ).min(log::MAX_READ);
     core.harness().mailbox.log.read(project, limit)
-}
-
-/// The project's messages between agents, one row each, newest first.
-pub(crate) fn logged_rows(core: &Core, project: &str) -> Vec<log::MessageRow> {
-    log::rows(&logged(core, project, None), |id| core.names().name(id))
 }
 
 /// Notes in the log of the project of agent `to` what became of messages
@@ -1290,18 +1285,6 @@ pub(crate) async fn agent_messages(
     in_project(core, &params.project, move |core, project| {
         let entries = logged(core, &project, limit);
         json!({ "project": project, "entries": entries })
-    })
-    .await
-}
-
-/// The project's messages between agents folded into one row each, newest first.
-pub(crate) async fn agent_message_rows(
-    core: &Arc<Core>,
-    params: AgentMessagesParams,
-) -> CoreResult<AgentMessageRows> {
-    in_project(core, &params.project, |core, project| {
-        let rows = logged_rows(core, &project);
-        AgentMessageRows { project, rows }
     })
     .await
 }

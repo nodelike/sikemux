@@ -6,14 +6,6 @@ use sikemux_agents::launch::providers::Kind;
 use sikemux_agents::launch::providers::ProviderOrg;
 use std::collections::BTreeMap;
 
-/// The models a provider serves, with what it starts chats on.
-#[derive(Serialize, Deserialize)]
-pub struct ServedModels {
-    pub models: Vec<String>,
-    #[serde(flatten)]
-    pub choices: Choices,
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct Choices {
     /// The coding model it starts helpers and checks on.

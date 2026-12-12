@@ -54,8 +54,6 @@ pub enum Topic {
     Playbook,
     /// The pages agents showed, or how long each is kept.
     Pages,
-    /// A goal's summary, or how writing the next one goes.
-    GoalSummary,
     /// The mods in the person's mods folder; `paths` names those whose files moved.
     Mods,
     /// A mod's own data; `paths` names each collection that changed as `mod/collection`.

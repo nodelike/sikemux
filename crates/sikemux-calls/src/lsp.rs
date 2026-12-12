@@ -98,14 +98,6 @@ pub struct LspChange {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct LspIncrementalChange {
-    #[serde(flatten)]
-    pub document: LspDocument,
-    pub changes: Vec<LspTextChange>,
-    pub version: u32,
-}
-
-#[derive(Serialize, Deserialize)]
 pub struct LspSave {
     #[serde(flatten)]
     pub document: LspDocument,

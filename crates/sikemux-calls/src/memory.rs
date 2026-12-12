@@ -57,21 +57,6 @@ pub struct MemoryParams {
     pub project: String,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MemoryEntryParams {
-    pub project: String,
-    pub id: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeepSeededParams {
-    pub project: String,
-    /// The offered rules to keep; the rest are dropped.
-    pub keep: Vec<u64>,
-}
-
 /// A rule or knowledge to keep, as the person writes it.
 #[derive(Serialize, Deserialize)]
 #[serde(

@@ -8,7 +8,6 @@ use crate::server::board_state::BoardParts;
 use crate::server::changed::ChangedCore;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::board::{AuditEveryParams, AuditNowParams};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,7 +17,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::audit::{AuditDigest, AuditFinding, AuditView};
 use sikemux_view::chat::TriggerWhen;
 
-use super::{add_card, project_at, project_view, Adding, Board, By, CardStatus, ProjectBoard};
+use super::{add_card, Adding, Board, By, CardStatus};
 use crate::git::Git;
 use crate::server::changed::What;
 use crate::server::connection::blocking;
@@ -30,7 +29,6 @@ use sikemux_wire::protocol::Event;
 const TITLE: &str = "Drift audit";
 /// The most audits a project keeps a record of.
 const KEEP: usize = 12;
-const MIN_EVERY_SECONDS: u64 = 60 * 60;
 
 /// A project's audit schedule and the audits that ran.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -59,46 +57,6 @@ struct Run {
     /// The project's commit it audited.
     head: String,
     commits: u32,
-}
-
-/// The person sets when the project's audits run.
-pub async fn person_audit_every(
-    core: &Arc<Core>,
-    params: AuditEveryParams,
-) -> Result<ProjectBoard, String> {
-    match &params.every {
-        None | Some(TriggerWhen::Daily { .. }) => {}
-        Some(TriggerWhen::Every { seconds }) if *seconds >= MIN_EVERY_SECONDS => {}
-        Some(_) => return Err("an audit runs every hour or more, or daily".into()),
-    }
-    let core = core.clone();
-    blocking(move || {
-        let project = project_at(&core, &params.project)?;
-        let mut state = core.boards().state.locked();
-        let board = state.made(&project);
-        let now = epoch_ms();
-        board.audits.next_at = (params.every.as_ref())
-            .and_then(|every| (core.board_above().triggers_next_after)(every, now, now));
-        board.audits.every = params.every;
-        core.boards().save(&mut state, &project);
-        drop(state);
-        Ok(project_view(&core, &project))
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-/// The person starts an audit now, outside its schedule.
-pub async fn person_audit_now(
-    core: &Arc<Core>,
-    params: AuditNowParams,
-) -> Result<ProjectBoard, String> {
-    let project = project_at(core, &params.project)?;
-    if running(core, &project) {
-        return Err("An audit is already reading this project".into());
-    }
-    start(core, &project).await?;
-    Ok(project_view(core, &project))
 }
 
 /// Starts the audits whose time came, and answers when the next is due.
@@ -143,11 +101,6 @@ pub fn due(core: &Arc<Core>) -> Option<u64> {
         });
     }
     next
-}
-
-fn running(core: &Core, project: &str) -> bool {
-    let state = core.boards().state.locked();
-    state.of(project).is_some_and(latest_running)
 }
 
 fn latest_running(board: &Board) -> bool {

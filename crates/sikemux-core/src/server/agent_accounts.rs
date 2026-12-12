@@ -9,8 +9,7 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::agent_accounts::Availability;
 pub use sikemux_calls::agent_accounts::{
     Account, Authenticate, ChatAccounts, ChatAccountsParams, Choosing, Forget, InProject,
-    MoveChatParams, MovedChat, NamedAccount, Picked, Removing, Smart, StayedChat, Stranded,
-    Unpicking,
+    MoveChatParams, MovedChat, NamedAccount, Picked, Removing, Smart, StayedChat, Unpicking,
 };
 pub use sikemux_calls::agent_accounts::{
     AccountUsage, Adding, Installed, KeptReset, Saving, UsedReset, UsingReset,
@@ -1006,8 +1005,13 @@ fn smart_pick(core: &Core, agent_id: &str) -> Option<String> {
     placement(&book, &agent.provider, &chat, |_| true).map(|placed| placed.id)
 }
 
-/// The accounts their provider refuses, each with the chats stranded on it and where they could
-/// carry on, for the person to choose what moves.
+pub(crate) struct Stranded {
+    pub account: NamedAccount,
+    pub why: sikemux_view::chat::FailureKind,
+    pub chats: Vec<String>,
+    pub to: Vec<NamedAccount>,
+}
+
 pub(crate) fn stranded(core: &Core) -> Vec<Stranded> {
     use sikemux_view::chat::FailureKind as Why;
     let named = |account: ChatAccount| NamedAccount {

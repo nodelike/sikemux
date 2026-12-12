@@ -1,7 +1,6 @@
 use crate::params::given;
 use serde::{Deserialize, Serialize};
 pub use sikemux_plugin_api::codehost::PullState;
-use sikemux_view::chat::TriggerWhen;
 use sikemux_view::inbox::InboxRecording;
 use sikemux_view::playbook::RoleRoute;
 use sikemux_view::slice::Decision;
@@ -9,14 +8,6 @@ use sikemux_view::slice::GoalRule;
 use sikemux_view::slice::SliceState;
 use sikemux_view::turn::Landed;
 use sikemux_view::workspace::PullChecks;
-use sikemux_wire::protocol::PermissionMode;
-
-/// The chat a goal's button acts on.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatGoalParams {
-    pub agent_id: String,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -261,34 +252,6 @@ pub struct BoardTicketParams {
     pub provider: Option<Tracker>,
 }
 
-/// A ticket the person puts on a project's board, with the tickets under it and the keys
-/// of the tickets it waits on and holds up.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BoardAddTicketParams {
-    pub project: String,
-    pub title: String,
-    #[serde(default)]
-    pub details: String,
-    pub ticket: BoardTicketParams,
-    #[serde(default)]
-    pub subtasks: Vec<BoardTicketCard>,
-    #[serde(default)]
-    pub blocked_by: Vec<String>,
-    #[serde(default)]
-    pub blocks: Vec<String>,
-}
-
-/// A ticket under the one put on the board, made a card under its card.
-#[derive(Serialize, Deserialize)]
-pub struct BoardTicketCard {
-    pub title: String,
-    #[serde(default)]
-    pub details: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket: Option<BoardTicketParams>,
-}
-
 /// Stops teammates' agents asking about a project's tasks, or lets them again: everyone, or the
 /// one person `member` names.
 #[derive(Serialize, Deserialize)]
@@ -364,21 +327,6 @@ pub struct Arrival {
     /// to what a card keeps.
     pub details: String,
     pub at: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuditEveryParams {
-    pub project: String,
-    /// An `every` of an hour or more, or `daily`; none stops them.
-    #[serde(default)]
-    pub every: Option<TriggerWhen>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuditNowParams {
-    pub project: String,
 }
 
 pub const DEFAULT_SLOTS: u32 = 2;
@@ -559,23 +507,6 @@ pub struct BoardReviewerParams {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DecideParams {
-    pub project: String,
-    pub card: u64,
-    /// The decision to correct or retire; none to record a new one.
-    pub decision: Option<u64>,
-    pub text: Option<String>,
-    pub why: Option<String>,
-    #[serde(default)]
-    pub retire: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supersedes: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct OverruleParams {
     pub project: String,
     /// The goal whose log keeps the decision; none for its project's own log.
@@ -592,36 +523,4 @@ pub struct UndoOverruleParams {
     pub project: String,
     pub goal: Option<u64>,
     pub decision: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BoardHandOffParams {
-    pub project: String,
-    /// What the person typed, which the agent is sent and the slice promises.
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<String>,
-    /// The app's launcher the agent starts with; none for the first that works.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launcher: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// The connected provider it runs on in place of its own account.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    /// Whether it asks before it acts; none for what its launcher does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<PermissionMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-}
-
-/// The slice that tracks the work, and the agent doing it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HandedOff {
-    pub card: u64,
-    pub agent: String,
-    pub board: ProjectBoard,
 }

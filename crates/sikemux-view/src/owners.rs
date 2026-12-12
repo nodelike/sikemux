@@ -154,13 +154,6 @@ pub struct AgentOwner {
     pub lines: Option<Wrote>,
 }
 
-/// Asks which agents each of `commits` has in its footer.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CommitsParams {
-    pub dir: PathBuf,
-    pub commits: Vec<String>,
-}
-
 /// Asks who wrote each line `commit` changed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommitParams {

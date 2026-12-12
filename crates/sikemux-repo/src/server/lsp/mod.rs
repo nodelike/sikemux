@@ -191,11 +191,6 @@ fn close_all(keys: Vec<held::DocKey>) {
 /// connection goes, such as across a hand-over.
 const CLAIM_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Closes every document `client` holds, as its page reloads.
-pub fn release(client: ClientId) {
-    close_all(held::leave(client));
-}
-
 /// The language servers, whose state is the process's own, as a part of the core.
 pub struct Lsp;
 
@@ -338,26 +333,6 @@ pub async fn change(params: LspChange) -> CoreResult<()> {
     )
     .await?;
     held::set_text(&key, kept);
-    Ok(())
-}
-
-pub async fn change_incremental(params: LspIncrementalChange) -> CoreResult<()> {
-    let LspIncrementalChange {
-        document,
-        changes,
-        version,
-    } = params;
-    let key = held_key(&document);
-    let applied = changes.clone();
-    lsp_change_incremental(
-        document.project,
-        document.language,
-        document.path,
-        changes,
-        version,
-    )
-    .await?;
-    held::edit(&key, &applied);
     Ok(())
 }
 

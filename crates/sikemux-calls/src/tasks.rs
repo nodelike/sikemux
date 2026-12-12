@@ -67,12 +67,6 @@ pub struct ProjectParams {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct TrustProjectParams {
-    pub project: String,
-    pub fingerprint: String,
-}
-
-#[derive(Serialize, Deserialize)]
 pub struct TrustAnswerParams {
     pub id: String,
     pub trust: bool,

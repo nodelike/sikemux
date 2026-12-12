@@ -10,7 +10,6 @@ crate::calls! {
     "updateAgents" UpdateAgents (crate::agent_updates::UpdateAgents) -> ();
     "installAgent" InstallAgent (crate::agent_updates::InstallAgent) -> ();
     "chatFile" ChatFile (crate::attachments::ChatFileParams) -> crate::attachments::ChatFile;
-    "chatGoalUndo" ChatGoalUndo (crate::board::ChatGoalParams) -> ();
     "openChief" OpenChief (crate::chief::OpenChiefParams) -> crate::chief::OpenedChief;
     "openSpaceChief" OpenSpaceChief (crate::chief::OpenSpaceChiefParams) -> crate::chief::OpenedSpaceChief;
     "ensureSpaceHome" EnsureSpaceHome (crate::chief::OpenSpaceChiefParams) -> crate::chief::SpaceHome;
@@ -19,7 +18,6 @@ crate::calls! {
     "hostDiagnosis" HostDiagnosis (crate::diagnosis::DiagnosisParams) -> sikemux_view::host_stats::HostDiagnosis;
     "diagramLayout" DiagramLayout (crate::diagrams::DiagramParams) -> crate::diagrams::DiagramLayout;
     "setDiagramLayout" SetDiagramLayout (crate::diagrams::DiagramParams) -> serde_json::Value;
-    "commitStaged" CommitStaged (crate::edits::CommitParams) -> String;
     "commitLines" CommitLines (sikemux_view::owners::CommitParams) -> sikemux_view::owners::CommitLines;
     "setFaceStyle" SetFaceStyle (crate::faces::FaceStyleChange) -> sikemux_view::device::FaceStyle;
     "git.pullRequestUrl" GitPullRequestUrl (crate::git::PullRequestUrlParams) -> String;
@@ -29,15 +27,11 @@ crate::calls! {
     "openOnHost" OpenOnHost (crate::hosts::OpenOnParams) -> serde_json::Value;
     "moveChatToHost" MoveChatToHost (crate::hosts::MoveChatToHostParams) -> crate::hosts::ChatMoved;
     "digest" Digest (crate::inbox::DigestParams) -> sikemux_view::inbox::InboxDigest;
-    "landedMeans" LandedMeans (crate::landing::LandedMeansParams) -> sikemux_view::turn::LandedMeans;
     "mcpApp" ReadMcpApp (crate::mcp_apps::McpAppParams) -> crate::mcp_apps::McpApp;
     "mcpAppRequest" McpAppRequest (crate::mcp_apps::McpAppRequestParams) -> serde_json::Value;
     "memory" Memory (crate::memory::MemoryParams) -> sikemux_view::memory::MemoryView;
     "memoryUpdate" MemoryUpdate (crate::memory::MemoryUpdateParams) -> sikemux_view::memory::MemoryView;
-    "promoteRule" PromoteRule (crate::memory::MemoryEntryParams) -> sikemux_view::memory::MemoryView;
     "promoteRules" PromoteRules (crate::memory::MemoryParams) -> sikemux_view::memory::MemoryView;
-    "keepSeededRules" KeepSeededRules (crate::memory::KeepSeededParams) -> sikemux_view::memory::MemoryView;
-    "seedRules" SeedRules (crate::memory::MemoryParams) -> sikemux_view::memory::MemoryView;
     "memoryCheckStale" MemoryCheckStale (crate::memory::MemoryCheckStaleParams) -> sikemux_view::playbook::Playbook;
     "moveAgentToProject" MoveAgentToProject (crate::move_agent::MoveParams) -> sikemux_view::workspace::WorkspaceAgent;
     "moveAgentToFolder" MoveAgentToFolder (crate::move_agent::MoveToFolder) -> sikemux_view::workspace::WorkspaceAgent;
@@ -73,7 +67,6 @@ crate::calls! {
     "checkDesktopAction" CheckDesktopAction (crate::desktop::DesktopActionParams) -> Option<String>;
     "streamCancel" StreamCancel (crate::streams::StreamParams) -> ();
     "theme" Theme (Option<crate::themes::ThemeParams>) -> sikemux_view::theme::Palette;
-    "themePalette" ThemePalette (crate::themes::ThemePaletteParams) -> sikemux_view::theme::Palette;
     "saveTheme" SaveTheme (crate::themes::ThemePaletteParams) -> ();
     "deleteTheme" DeleteTheme (crate::themes::ThemeIdParams) -> ();
     "triage" Triage (crate::triage::TriageParams) -> sikemux_view::start::Triage;
@@ -96,7 +89,6 @@ crate::calls! {
     "lsp.stop" LspStop (crate::lsp::LspProject) -> ();
     "lsp.open" LspOpen (crate::lsp::LspOpen) -> crate::lsp::LspOpened;
     "lsp.change" LspChange (crate::lsp::LspChange) -> ();
-    "lsp.changeIncremental" LspChangeIncremental (crate::lsp::LspIncrementalChange) -> ();
     "lsp.save" LspSave (crate::lsp::LspSave) -> ();
     "lsp.close" LspClose (crate::lsp::LspDocument) -> ();
     "lsp.symbols" LspSymbols (crate::lsp::LspDocument) -> Vec<crate::lsp::LspDocumentSymbol>;
@@ -109,8 +101,6 @@ crate::calls! {
     "pageVersions" PageVersions (crate::harness::PageVersionsParams) -> crate::harness::PageVersions;
     "pages" ListPages (crate::harness::PagesParams) -> Vec<crate::harness::ListedPage>;
     "pinPage" PinPage (crate::harness::PinPageParams) -> ();
-    // phone-compat: 0.2.0
-    "keepPage" KeepPage (crate::harness::KeepPageParams) -> ();
     "sharePage" SharePage (crate::harness::SharePageParams) -> crate::harness::PageShare;
     "stopPageShare" StopPageShare (crate::harness::PageParams) -> ();
     "renameAgent" RenameAgent (crate::names::RenameAgentParams) -> crate::names::AgentName;
@@ -141,7 +131,6 @@ crate::calls! {
     "agentSessions" AgentSessions (crate::saved::SessionSearchParams) -> Vec<sikemux_agents::sessions::search::SessionMatch>;
     "updateStatus" UpdateStatus (crate::params::NoParams) -> sikemux_view::updates::UpdateStatus;
     "updateCheck" UpdateCheck (crate::params::NoParams) -> sikemux_view::updates::UpdateStatus;
-    "updateCancel" UpdateCancel (crate::params::NoParams) -> sikemux_view::updates::UpdateStatus;
     "removeProject" RemoveProject (crate::workspace::RemoveProjectParams) -> ();
     "updateProject" UpdateProject (crate::workspace::UpdateProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "moveProject" MoveProject (crate::workspace::MoveProjectParams) -> ();
@@ -153,7 +142,6 @@ crate::calls! {
     "closeAgents" CloseAgents (crate::workspace::CloseAgentsParams) -> ();
     "closeChat" CloseChat (crate::params::AgentParams) -> ();
     "agentReview" AgentReview (crate::worktree::WorktreeParams) -> crate::worktree::WorktreeReview;
-    "worktreeMerged" WorktreeMerged (crate::worktree::WorktreeParams) -> bool;
     "worktreeRemoval" WorktreeRemoval (crate::worktree::WorktreeParams) -> crate::worktree::WorktreeRemovalInfo;
     "removeAgentWorktree" RemoveAgentWorktree (crate::worktree::RemoveWorktreeParams) -> crate::worktree::WorktreeRemoved;
     "skillsOverview" SkillsOverview (crate::params::NoParams) -> crate::skill_library::SkillsOverview;
@@ -163,7 +151,6 @@ crate::calls! {
     "removeSkill" RemoveSkill (crate::skill_library::Named) -> ();
     "adoptSkill" AdoptSkill (crate::skill_library::Located) -> sikemux_agents::skills::Skill;
     "agentSignIns" AgentSignIns (crate::params::NoParams) -> Vec<crate::agent_sign_in::Page>;
-    "modelProviderModels" ModelProviderModels (crate::model_providers::ProviderParams) -> crate::model_providers::ServedModels;
     "modelRoutes" ModelRoutes (crate::model_providers::RoutesParams) -> Vec<crate::model_providers::ModelRoute>;
     "modelHelper" ModelHelper (crate::params::NoParams) -> Option<sikemux_agents::launch::providers::Helper>;
     "modelProviderCheck" ModelProviderCheck (crate::model_providers::CheckParams) -> crate::model_providers::Check;
@@ -213,7 +200,6 @@ crate::calls! {
     "discardFailed" DiscardFailed (crate::agent_accounts::ChatAccountsParams) -> ();
     "chatAccounts" ChatAccounts (crate::agent_accounts::ChatAccountsParams) -> crate::agent_accounts::ChatAccounts;
     "moveChatAccount" MoveChatAccount (crate::agent_accounts::MoveChatParams) -> ();
-    "strandedChats" StrandedChats (crate::params::NoParams) -> Vec<crate::agent_accounts::Stranded>;
     "authenticateChat" AuthenticateChat (crate::agent_accounts::Authenticate) -> ();
     "shareChat" ShareChat (crate::share::ShareChatParams) -> crate::share::ShareView;
     "shares" Shares (crate::params::NoParams) -> Vec<crate::share::ShareView>;
@@ -304,15 +290,11 @@ crate::calls! {
     "pinLooksRight" PinLooksRight (sikemux_view::pins::PinParams) -> ();
     "pinAfter" PinAfter (sikemux_view::pins::PinAfterParams) -> ();
     "pinPicture" PinPicture (sikemux_view::pins::PinPictureParams) -> sikemux_view::pins::PinPicture;
-    "agentMessageRows" AgentMessageRows (crate::messages::AgentMessagesParams) -> crate::messages::AgentMessageRows;
-    "goalSummary" GoalSummary (sikemux_view::slice::GoalSummaryParams) -> sikemux_view::slice::GoalSummaryView;
     "setDesks" SetDesks (sikemux_view::goals::DesksParams) -> ();
     "memoryAdd" MemoryAdd (crate::memory::MemoryAddParams) -> sikemux_view::memory::MemoryView;
-    "commitOwners" CommitOwners (sikemux_view::owners::CommitsParams) -> std::collections::BTreeMap<String, Vec<sikemux_view::owners::AgentOwner>>;
     "ports" Ports (crate::ports::PortsParams) -> Vec<crate::ports::ProjectPort>;
     "projectConfig" ProjectConfig (crate::tasks::ProjectParams) -> crate::tasks::ProjectConfigRead;
     "startPreview" StartPreview (crate::tasks::ProjectParams) -> String;
-    "trustProject" TrustProject (crate::tasks::TrustProjectParams) -> ();
     "taskRuns" TaskRuns (crate::params::NoParams) -> Vec<crate::tasks::RunView>;
     "taskRerunFailed" TaskRerunFailed (crate::tasks::RerunParams) -> crate::tasks::RerunStarted;
     "taskStop" TaskStop (crate::harness::RunSelector) -> ();
@@ -335,13 +317,11 @@ crate::calls! {
     "files.create" FilesCreate (sikemux_git::files::FileCreateParams) -> ();
     "files.rename" FilesRename (sikemux_git::files::FileRenameParams) -> ();
     "files.delete" FilesDelete (sikemux_git::files::FilePathParams) -> ();
-    "files.readText" FilesReadText (sikemux_git::files::FileReadTextParams) -> String;
     "files.copyInto" FilesCopyInto (sikemux_git::files::FileCopyIntoParams) -> String;
     "files.writeBytes" FilesWriteBytes (sikemux_git::files::FileWriteBytesParams) -> String;
     "files.preview" FilesPreview (sikemux_git::files::FilePreviewParams) -> sikemux_git::files::FilePreview;
     "files.bytes" FilesBytes (sikemux_git::files::FileBytesParams) -> sikemux_git::files::FileBytes;
     "files.write" FilesWrite (sikemux_git::files::FileWriteParams) -> sikemux_git::files::FileWritten;
-    "lsp.release" LspRelease (crate::params::NoParams) -> ();
     "lsp.languages" LspLanguages (crate::params::NoParams) -> Vec<String>;
     "lsp.locations" LspLocations (crate::lsp::LspLocations) -> Vec<crate::lsp::LspLocation>;
     "promptChat" PromptChat (crate::chat::PromptChatParams) -> ();
@@ -400,17 +380,11 @@ crate::calls! {
     "projectTasks" ProjectTasks (crate::board::BoardParams) -> sikemux_view::task_list::ProjectTasks;
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
-    "boardAdd" BoardAdd (crate::board::BoardAddParams) -> crate::board::ProjectBoard;
-    "boardHandOff" BoardHandOff (crate::board::BoardHandOffParams) -> crate::board::HandedOff;
-    "boardAddTicket" BoardAddTicket (crate::board::BoardAddTicketParams) -> crate::board::ProjectBoard;
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;
     "boardRemove" BoardRemove (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
     "boardSettings" BoardSettings (crate::board::BoardSettingsParams) -> crate::board::ProjectBoard;
-    "boardAuditEvery" BoardAuditEvery (crate::board::AuditEveryParams) -> crate::board::ProjectBoard;
-    "boardAuditNow" BoardAuditNow (crate::board::AuditNowParams) -> crate::board::ProjectBoard;
     "overruleDecision" OverruleDecision (crate::board::OverruleParams) -> crate::board::ProjectBoard;
     "undoOverrule" UndoOverrule (crate::board::UndoOverruleParams) -> crate::board::ProjectBoard;
-    "boardDecide" BoardDecide (crate::board::DecideParams) -> crate::board::ProjectBoard;
     "shareProject" ShareProject (crate::board::ShareProjectParams) -> sikemux_view::teammates::ProjectSharing;
     "unshareProject" UnshareProject (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
     "setProjectSharePaused" SetProjectSharePaused (crate::board::SetSharePausedParams) -> sikemux_view::teammates::ProjectSharing;
@@ -421,7 +395,6 @@ crate::calls! {
     "tasks" Tasks (crate::tasks::ProjectParams) -> crate::tasks::TaskList;
     "plugin" Plugin (crate::plugins::PluginCall) -> crate::plugins::PluginOutcome;
     "chatFind" ChatFind (crate::chat_find::FindParams) -> crate::chat_find::FindAnswer;
-    "browserProfiles" BrowserProfiles (crate::params::NoParams) -> crate::browser_profiles::BrowserProfilesView;
     "browserProfileUpsert" BrowserProfileUpsert (crate::browser_profiles::BrowserProfileUpsertParams) -> crate::browser_profiles::BrowserProfileUpsertAnswer;
     "browserProfileDelete" BrowserProfileDelete (crate::browser_profiles::BrowserProfileDeleteParams) -> crate::browser_profiles::BrowserProfileDeleteAnswer;
     "browserProfileSetGlobal" BrowserProfileSetGlobal (crate::browser_profiles::BrowserProfileSetGlobalParams) -> crate::browser_profiles::BrowserProfilesView;

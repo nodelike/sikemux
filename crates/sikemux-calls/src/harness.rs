@@ -266,13 +266,6 @@ pub struct PinPageParams {
     pub pinned: bool,
 }
 
-// phone-compat: 0.2.0
-#[derive(Deserialize, Serialize)]
-pub struct KeepPageParams {
-    pub id: String,
-    pub keep: bool,
-}
-
 /// The runs that match every field given.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

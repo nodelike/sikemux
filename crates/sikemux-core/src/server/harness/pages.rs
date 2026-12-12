@@ -9,8 +9,8 @@ use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
 use crate::server::share::page::{PutError, Sharing, SIGNED_OUT_PROBLEM};
 pub use sikemux_calls::harness::{
-    KeepPageParams, ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PageVersion,
-    PageVersions, PageVersionsParams, PagesParams, PinPageParams,
+    ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PageVersion, PageVersions,
+    PageVersionsParams, PagesParams, PinPageParams,
 };
 use sikemux_calls::harness::{PageShare, SharePageParams};
 use sikemux_corekit::backoff::Backoff;
@@ -582,18 +582,6 @@ pub(crate) async fn pin_page(core: &Core, params: PinPageParams) -> CoreResult<(
     .await?;
     core.changed(What::Read(Topic::Pages));
     Ok(())
-}
-
-// phone-compat: 0.2.0
-pub(crate) async fn keep_page(core: &Core, params: KeepPageParams) -> CoreResult<()> {
-    pin_page(
-        core,
-        PinPageParams {
-            id: params.id,
-            pinned: params.keep,
-        },
-    )
-    .await
 }
 
 /// Shares a page through a public link of its own, which keeps it until sharing stops.

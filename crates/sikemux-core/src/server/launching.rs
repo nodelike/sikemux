@@ -11,7 +11,6 @@ use crate::server::serving::{ServeCore, ServeParts};
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
-use serde::Deserialize;
 pub use sikemux_calls::launching::{SessionTaken, SmartPickParams, StartParams};
 use sikemux_view::prefs::PreferenceChange;
 use std::collections::BTreeMap;
@@ -1003,24 +1002,6 @@ pub(crate) fn resume_chat(
         Ok(choice) => start_chat(core, client, request_id, choice),
         Err(error) => client.respond(request_id, Err(error)),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TerminalParams {
-    agent_id: String,
-    cols: u16,
-    rows: u16,
-}
-
-/// Starts the agent's terminal at the size the app shows it.
-pub(crate) async fn start_terminal_at(
-    core: &Arc<Core>,
-    params: TerminalParams,
-) -> CoreResult<Value> {
-    let size = (params.cols, params.rows);
-    let pty = start_terminal(core, &params.agent_id, size, None).await?;
-    Ok(json!({ "ptyId": pty }))
 }
 
 /// Whether the terminal would run an agent on an account its terminal cannot be held to.

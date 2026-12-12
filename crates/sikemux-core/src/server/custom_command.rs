@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
-
 use super::connection::blocking;
 use super::{Core, CoreError, CoreResult};
 use crate::tasks::config::{self, ActionPlacement, ConfigLoad};
@@ -21,18 +19,13 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const OUTPUT_LIMIT: usize = 16_000;
 const MAX_COMMAND_CHARS: usize = 8_000;
 
-#[derive(Deserialize)]
-pub(crate) struct CommandParams {
-    pub command: String,
-    pub cwd: Option<PathBuf>,
-    /// Only `SIKEMUX_` variables are passed on.
-    #[serde(default)]
-    pub env: HashMap<String, String>,
+struct CommandParams {
+    command: String,
+    cwd: Option<PathBuf>,
+    env: HashMap<String, String>,
 }
 
-/// Runs `command` in the person's login shell, answering its exit code and
-/// what it printed, cut short after two minutes or 16 KB.
-pub(crate) async fn run(params: CommandParams) -> CoreResult<CommandResult> {
+async fn run(params: CommandParams) -> CoreResult<CommandResult> {
     if params.command.trim().is_empty() || params.command.len() > MAX_COMMAND_CHARS {
         return Err("a background command must be 1 to 8000 characters".into());
     }

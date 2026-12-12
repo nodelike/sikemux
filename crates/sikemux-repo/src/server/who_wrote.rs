@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
-use sikemux_view::owners::{AgentOwner, CommitLines, CommitParams, CommitsParams};
+use sikemux_view::owners::{AgentOwner, CommitLines, CommitParams};
 
 use crate::cli::protocol::HarnessRequest;
 use crate::trailers::{self, Agent};
@@ -30,8 +30,6 @@ mod ci;
 
 /// Commits whose footers are remembered, and sessions whose titles are.
 const MAX_REMEMBERED: usize = 4096;
-/// Commits the app may ask about at once.
-const MAX_ASKED: usize = 200;
 /// Commits one answer names.
 const MAX_COMMITS: usize = 8;
 const LATEST_PER_FILE: usize = 3;
@@ -154,46 +152,6 @@ fn noted<'a>(
         !note.is_empty()
     });
     notes
-}
-
-/// The `commitOwners` call: the agents each of `commits` has a verified
-/// footer for, by commit. Commits without one are left out.
-pub async fn call(
-    core: &Arc<Core>,
-    params: CommitsParams,
-) -> CoreResult<BTreeMap<String, Vec<AgentOwner>>> {
-    let core = core.clone();
-    blocking(move || {
-        let mut found = Vec::new();
-        for commit in params.commits.iter().take(MAX_ASKED) {
-            if !is_hash(commit) {
-                continue;
-            }
-            let agents = verified(&core, &params.dir, commit);
-            if !agents.is_empty() {
-                found.push((commit.clone(), agents));
-            }
-        }
-        if found.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let mut notes = noted(
-            &core,
-            &params.dir,
-            found
-                .iter()
-                .map(|(commit, agents)| (commit.as_str(), agents.as_slice())),
-        );
-        let listed = (core.repo_above().roster_listed)(&core);
-        Ok(found
-            .into_iter()
-            .map(|(commit, agents)| {
-                let owners = owners(&core, agents, &listed, notes.remove(&commit));
-                (commit, owners)
-            })
-            .collect())
-    })
-    .await
 }
 
 /// The `commitLines` call: which agent wrote each line `commit` changed, as its

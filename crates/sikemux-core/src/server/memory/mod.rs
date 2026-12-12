@@ -9,10 +9,8 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::memory::{
-    KeepSeededParams, MemoryEntryParams, MemoryParams, MemoryUpdateParams,
-};
 pub use sikemux_calls::memory::{MemoryAddParams, NewMemory};
+pub use sikemux_calls::memory::{MemoryParams, MemoryUpdateParams};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +44,6 @@ mod personal_sync;
 mod promote;
 mod record;
 mod removed;
-mod seed;
 pub(crate) mod spec;
 mod waiting;
 
@@ -60,7 +57,7 @@ pub(crate) use brief::{
 pub(crate) use check::settle;
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
-pub(crate) use promote::{promote, promote_all};
+pub(crate) use promote::promote_all;
 pub(crate) use record::{
     free_elsewhere, free_here, is_copy, kept_here, merge_in, mirror, moving_to,
     personal as writes_personal, record, record_at, written_at_home,
@@ -69,10 +66,9 @@ pub(crate) use record::{
 pub(crate) use removed::{
     chat_ready, feed_moved, show_on as rules_missing, take_note as take_removed_note,
 };
-pub(crate) use seed::{again as seed_again, keep as keep_seeded};
 pub(crate) use waiting::{answered as waiting_answered, pending_org_approvals};
 
-use mutate::{add, holding, holding_or_personal};
+use mutate::{holding, holding_or_personal};
 use person::run;
 pub(crate) use person::{
     keep_persons_rule, line_entry, person_add, person_update, person_view, retire_persons_rule,
@@ -89,7 +85,6 @@ use {
     tools::{params, words_match_person_turn, ToolAdd},
 };
 const FOLDER: &str = "memory";
-const SEEDING_FOLDER: &str = "memory-seeding";
 const MAX_STORES: usize = 256;
 const PERSONAL: &str = "personal";
 const SPACE_PREFIX: &str = "space:";
@@ -564,8 +559,6 @@ impl State {
 pub(crate) struct Memory {
     state: Mutex<State>,
     db: Mutex<db::Db>,
-    /// Where the model is asked for a project's rules.
-    seeding: Option<PathBuf>,
     /// Held while a rule is promoted, one at a time, so two never write
     /// AGENTS.md over each other.
     promotes: Mutex<()>,
@@ -593,7 +586,10 @@ impl Memory {
         let held = held
             .into_iter()
             .map(|mut held| {
-                held.seeding = seed::settled(held.seeding.take());
+                held.seeding = match held.seeding.take() {
+                    Some(Seeding::Reading { .. }) => None,
+                    seeding => seeding,
+                };
                 (held.key.clone(), held)
             })
             .collect();
@@ -603,7 +599,6 @@ impl Memory {
                 ..State::default()
             }),
             db: Mutex::new(db),
-            seeding: data_dir.map(|dir| dir.join(SEEDING_FOLDER)),
             promotes: Mutex::new(()),
             wake: Wake::default(),
             said_elsewhere: Mutex::default(),

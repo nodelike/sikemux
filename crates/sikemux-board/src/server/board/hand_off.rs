@@ -9,27 +9,19 @@ use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::board::{BoardHandOffParams, HandedOff};
 use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 
-use super::{
-    add_card, claim_card, long_text, project_at, project_view, taken_up, title_of, Adding, By,
-    TriggerCard,
-};
+use super::{add_card, claim_card, project_at, taken_up, Adding, By, TriggerCard};
 use crate::server::connection::blocking;
 use crate::server::names::Starting;
 use crate::server::worktree::agent::{self, Unclaimed};
 use crate::server::worktree::{self, AgentWorktree};
 use crate::server::{chat, workspace, Core};
-use crate::text::clipped_line;
 use sikemux_wire::protocol::{ChatContext, Event, PermissionMode, FOR_AGENT_URI};
-
-/// The longest card title made from what was typed; the whole text goes into its details.
-const TITLE_CHARS: usize = 80;
 
 /// The agent started and the card it holds, before it is sent its task.
 struct Started {
@@ -37,63 +29,6 @@ struct Started {
     card: u64,
     checkout: AgentWorktree,
     cwd: std::path::PathBuf,
-}
-
-/// Starts an agent on what the person typed in a checkout of its own, cut
-/// from where the project is now, with the card that tracks it. Nothing comes
-/// to the front: the work shows on the board, and reaches the person only
-/// when it needs them.
-pub async fn hand_off(core: &Arc<Core>, params: BoardHandOffParams) -> Result<HandedOff, String> {
-    let text = long_text("text", &params.text)?;
-    if text.is_empty() {
-        return Err("Say what should get done".into());
-    }
-    let title = title_of(&clipped_line(&text, TITLE_CHARS))?;
-    let held = HeldCard {
-        project: String::new(),
-        details: if title == text {
-            String::new()
-        } else {
-            text.clone()
-        },
-        title,
-        agent: String::new(),
-    };
-    let worker = Worker {
-        project: params.project,
-        launcher: params.launcher,
-        provider: params.provider,
-        model: params.model,
-        permission_mode: params.permission_mode,
-        effort: params.effort,
-    };
-    let (agent, started) = start_worker(core, worker, text.clone(), move |core, project, agent| {
-        place(
-            core,
-            HeldCard {
-                project: project.to_owned(),
-                agent: agent.to_owned(),
-                ..held
-            },
-        )
-    })
-    .await?;
-    let board = project_view(core, &started.project);
-    let card = started.card;
-    let core = core.clone();
-    let worker = agent.clone();
-    tokio::spawn(async move {
-        hand_task(
-            &core,
-            &worker,
-            started,
-            text,
-            params.files,
-            chat::Whose::PERSON,
-        )
-        .await
-    });
-    Ok(HandedOff { card, agent, board })
 }
 
 /// The card a handed-off agent holds from the start.
@@ -104,17 +39,6 @@ pub struct HeldCard {
     #[serde(default)]
     details: String,
     agent: String,
-}
-
-/// Puts `held` on its project's board, at the project's home when another host keeps the board.
-fn place(core: &Arc<Core>, held: HeldCard) -> Result<u64, String> {
-    let params = serde_json::to_value(&held).map_err(|error| error.to_string())?;
-    match (core.board_above().records_act)(core, &held.project, "boardHeldCard", params) {
-        Some(placed) => placed?
-            .as_u64()
-            .ok_or_else(|| "the project's home answered without a card".into()),
-        None => held_card(core, held),
-    }
 }
 
 fn held_card(core: &Arc<Core>, held: HeldCard) -> Result<u64, String> {

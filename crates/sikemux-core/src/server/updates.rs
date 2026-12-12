@@ -1147,12 +1147,6 @@ pub(crate) async fn set_automatic(
     Ok(core.updates().status())
 }
 
-/// No update waits on agents any more, so there is nothing to cancel; released clients may
-/// still call it.
-pub(crate) fn cancel(core: &Core) -> UpdateStatus {
-    core.updates().status()
-}
-
 struct RemoveOnDrop(Option<PathBuf>);
 
 impl RemoveOnDrop {

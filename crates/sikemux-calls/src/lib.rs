@@ -43,7 +43,6 @@ pub mod desktop;
 pub mod diagnosis;
 pub mod diagrams;
 pub mod drafts;
-pub mod edits;
 pub mod faces;
 pub mod git;
 pub mod harness;

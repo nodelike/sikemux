@@ -10,7 +10,7 @@ use std::sync::Arc;
 use sikemux_process::sync::Locked;
 use sikemux_view::memory::{MemoryRule, MemoryView, Stays, Store};
 
-use super::{project_at, run, tell_clients, view, Core, MemoryEntryParams, MemoryParams};
+use super::{project_at, run, tell_clients, view, Core, MemoryParams};
 use crate::server::access::Peer;
 
 const FILE: &str = "AGENTS.md";
@@ -60,21 +60,6 @@ fn with_rule(file: &str, rule: &str) -> String {
         }
     }
     lines.join(newline) + newline
-}
-
-pub(crate) async fn promote(
-    core: &Arc<Core>,
-    peer: Peer,
-    params: MemoryEntryParams,
-) -> Result<MemoryView, String> {
-    let project = project_at(core, &params.project)?;
-    let core = core.clone();
-    run(move || {
-        promote_one(&core, &project, params.id)?;
-        tell_clients(&core, false);
-        Ok(view(&core, &project, &peer))
-    })
-    .await
 }
 
 /// Moves every rule the person gave the project that can go into its AGENTS.md.

@@ -5,9 +5,7 @@ use sikemux_process::sync::Locked;
 use tokio::task;
 
 use super::discovery::{command_available, install_by_brew, install_gopls, server_command};
-use super::documents::{
-    change_document, change_document_incremental, open_document, restore_last_change,
-};
+use super::documents::{change_document, open_document, restore_last_change};
 use super::limits::{
     server_limit_error, validate_document_language_id, validate_document_path,
     validate_server_identity, MAX_LSP_PATH_BYTES, MAX_LSP_SERVERS,
@@ -20,7 +18,7 @@ use super::registry::{
 };
 use super::server::{shutdown_server, ServerKey};
 use super::transport::{notify, request};
-use super::types::{LspDocumentSymbol, LspKind, LspLocation, LspTextChange};
+use super::types::{LspDocumentSymbol, LspKind, LspLocation};
 use super::{LspError, LspResult, Publish};
 
 pub async fn lsp_languages() -> LspResult<Vec<String>> {
@@ -199,25 +197,6 @@ pub async fn lsp_change(
     let server =
         server_for(&project, &language).ok_or(LspError::new("server not started".into()))?;
     task::spawn_blocking(move || change_document(&server, &path, content, version))
-        .await
-        .map_err(|e| LspError::new(format!("join: {e}")))?
-}
-
-pub async fn lsp_change_incremental(
-    project: String,
-    language: String,
-    path: String,
-    changes: Vec<LspTextChange>,
-    version: u32,
-) -> LspResult<()> {
-    if changes.is_empty() {
-        return Ok(());
-    }
-    validate_server_identity(&project, &language)?;
-    validate_document_path(&path)?;
-    let server =
-        server_for(&project, &language).ok_or(LspError::new("server not started".into()))?;
-    task::spawn_blocking(move || change_document_incremental(&server, &path, changes, version))
         .await
         .map_err(|e| LspError::new(format!("join: {e}")))?
 }

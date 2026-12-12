@@ -22,7 +22,6 @@ pub mod queue;
 use crate::server::chat_state::ChatParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::edits::CommitParams;
 use sikemux_fold::UpdateKind;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
@@ -749,26 +748,6 @@ fn located(file: &str, old: Option<&str>, new: &str) -> Lines {
 pub async fn change_owners(core: &Arc<Core>, params: CheckoutParams) -> CoreResult<Owners> {
     let core = core.clone();
     blocking(move || Ok(owners_at(&core, &params.dir, params.staged)?)).await
-}
-
-/// Commits what the person staged in the git panel, with the footer naming
-/// the agents whose lines it holds. What git said.
-pub async fn commit_staged(core: &Arc<Core>, params: CommitParams) -> CoreResult<String> {
-    let core = core.clone();
-    blocking(move || {
-        let output = footer::commit(&core, &params.dir, &[], &params.message, None)?;
-        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        if output.status.success() {
-            core.activity_log()
-                .record_commit(&params.dir.to_string_lossy());
-            Ok(said(&output.stdout))
-        } else if output.stderr.trim_ascii().is_empty() {
-            Err(said(&output.stdout).into())
-        } else {
-            Err(said(&output.stderr).into())
-        }
-    })
-    .await
 }
 
 /// The files agents changed in a project and the lines they changed, by

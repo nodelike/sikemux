@@ -9,7 +9,6 @@ pub use sikemux_calls::worktree::{AgentWorktreeParams, MadeAgentWorktree};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
 use sikemux_process::vars;
 use sikemux_view::changed::Topic;
 use sikemux_view::host_stats::HostEventKind;
@@ -134,18 +133,6 @@ impl Drop for Unclaimed {
             super::remove(&tree.repo, &tree.path, &tree.branch);
         }
     }
-}
-
-#[derive(Deserialize)]
-pub struct AtParams {
-    cwd: PathBuf,
-}
-
-/// The worktree the core cut that `cwd` lies in, read back from git, for a
-/// saved chat that resumes there. The project's current branch stands in as
-/// its base.
-pub async fn at(params: AtParams) -> CoreResult<Option<AgentWorktree>> {
-    blocking(move || Ok(read_back(&params.cwd))).await
 }
 
 /// Where an agent that ran in `cwd` takes its saved session up again, and its own checkout there.

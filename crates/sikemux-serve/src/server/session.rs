@@ -1395,11 +1395,6 @@ pub fn type_when_asked(
     Ok(json!({}))
 }
 
-pub fn draft_at_prompt(core: &Core, params: SessionParams) -> CoreResult<Value> {
-    let session = core.session(params.id).ok_or(NOT_HERE)?;
-    Ok(json!({ "draft": prompt_draft(&session) }))
-}
-
 const DEFAULT_TERMINAL_TEXT_LINES: usize = 500;
 const MAX_TERMINAL_TEXT_LINES: usize = 2_000;
 

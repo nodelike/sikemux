@@ -4,7 +4,7 @@
 //! one before. Questions asked aside, by this person's agents or a teammate's, are kept the
 //! same way in a log of their own, with their text.
 
-pub use sikemux_calls::messages::{MessageOutcome, MessageRow, MessageTone};
+pub use sikemux_calls::messages::MessageOutcome;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -167,82 +167,4 @@ impl<T: Serialize + DeserializeOwned> MessageLog<T> {
         entries.truncate(limit);
         entries
     }
-}
-
-fn still_going(outcome: MessageOutcome) -> bool {
-    matches!(
-        outcome,
-        MessageOutcome::Typed | MessageOutcome::Waiting | MessageOutcome::Returned
-    )
-}
-
-fn tone(outcome: MessageOutcome) -> Option<MessageTone> {
-    match outcome {
-        MessageOutcome::Waiting | MessageOutcome::Returned => Some(MessageTone::Held),
-        MessageOutcome::Refused | MessageOutcome::Dropped => Some(MessageTone::Failed),
-        _ => None,
-    }
-}
-
-/// The log, newest first, as one row per message. A message is logged when it is sent
-/// and again when one that waited is delivered, taken back or dropped; a later line
-/// belongs to the oldest message still waiting for the same agent from the same sender.
-/// `name_of` gives an open agent's name now, ahead of the one it was logged with.
-pub(crate) fn rows(
-    entries: &[MessageEntry],
-    name_of: impl Fn(&str) -> Option<String>,
-) -> Vec<MessageRow> {
-    let name = |id: Option<&str>, logged: &Option<String>| {
-        let id = id.filter(|id| super::Sender::of(id).is_none())?;
-        name_of(id).or_else(|| logged.clone())
-    };
-    let mut rows: Vec<MessageRow> = Vec::with_capacity(entries.len());
-    let mut going: Vec<usize> = Vec::new();
-    for entry in entries.iter().rev() {
-        let later = matches!(
-            entry.outcome,
-            MessageOutcome::Delivered | MessageOutcome::Returned | MessageOutcome::Dropped
-        );
-        let earlier = later
-            .then(|| {
-                (going.iter().enumerate()).find(|(_, place)| {
-                    rows.get(**place).is_some_and(|row| {
-                        row.to == entry.to
-                            && (entry.from.is_none() || row.from == entry.from)
-                            && (entry.kind.is_none() || row.kind == entry.kind)
-                    })
-                })
-            })
-            .flatten()
-            .map(|(waiting, place)| (waiting, *place));
-        if let Some((waiting, place)) = earlier {
-            if let Some(row) = rows.get_mut(place) {
-                row.waited |= !matches!(row.outcome, MessageOutcome::Typed);
-                row.outcome = entry.outcome;
-                row.tone = tone(entry.outcome);
-                row.at = entry.at;
-            }
-            if !still_going(entry.outcome) {
-                going.remove(waiting);
-            }
-            continue;
-        }
-        if still_going(entry.outcome) {
-            going.push(rows.len());
-        }
-        rows.push(MessageRow {
-            sent_at: entry.at,
-            at: entry.at,
-            from: entry.from.clone(),
-            from_name: name(entry.from.as_deref(), &entry.from_name),
-            to: entry.to.clone(),
-            to_name: name(Some(&entry.to), &entry.to_name),
-            kind: entry.kind,
-            outcome: entry.outcome,
-            waited: false,
-            tone: tone(entry.outcome),
-        });
-    }
-    rows.reverse();
-    rows
 }

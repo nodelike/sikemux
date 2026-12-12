@@ -11,14 +11,13 @@ pub use sikemux_calls::hosts::{HostRow, Reach};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use serde::Deserialize;
 use sikemux_process::sync::Locked;
 use sikemux_pty::shell_protocol::SshLink;
 use sikemux_view::device::HostKind;
 
 use super::super::access::Peer;
 use super::super::changed::Topic;
-use super::super::{Core, CoreResult};
+use super::super::Core;
 
 /// One row per host: the hosts linked with this one in the order they were linked, each with
 /// the SSH host it is reached at from here, then the SSH hosts a terminal is open to or a set-up
@@ -188,23 +187,6 @@ fn rank(reach: Reach) -> u8 {
         Reach::Connecting => 2,
         Reach::Connected => 3,
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InstalledFrom {
-    key: String,
-    alias: String,
-}
-
-/// Notes that the host with `key` was installed on the SSH host `alias` from
-/// here, so the two show as one row.
-pub(crate) fn installed_from(core: &Core, installed: InstalledFrom) -> CoreResult<()> {
-    if installed.alias.is_empty() || installed.alias.starts_with('-') {
-        return Err("that is not an SSH host".into());
-    }
-    note_installed(core, installed.key, installed.alias);
-    Ok(())
 }
 
 /// Notes that `alias` reaches the host `key`, unless another alias of it still does.

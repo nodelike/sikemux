@@ -21,9 +21,9 @@ use super::chat::calls as chat_calls;
 use super::connection::{blocking, ClientConn};
 use super::workspace;
 use super::{
-    agent_accounts, agent_sign_in, attachments, board, edits, goal_summary, goals, inbox, lsp,
-    memory, messages, model_providers, names, person_calls, plugins, questions, remote, saved,
-    saved_sessions, share, skill_library, who_wrote, Core, CoreError, CoreResult,
+    agent_accounts, agent_sign_in, attachments, board, edits, goals, inbox, lsp, memory, messages,
+    model_providers, names, person_calls, plugins, questions, remote, saved, saved_sessions, share,
+    skill_library, who_wrote, Core, CoreError, CoreResult,
 };
 
 /// The app is there to sign this host in, or an account already owns it.
@@ -180,8 +180,6 @@ calls! { core, client, method, params;
     "pageVersions" = PageVersions: Watch, any_program => super::harness::page_versions(&core, params).await?,
     "pages" = ListPages: Watch => super::harness::library(&core, params).await?,
     "pinPage" = PinPage: Owner => super::harness::pin_page(&core, params).await?,
-    // phone-compat: 0.2.0
-    "keepPage" = KeepPage: Owner => super::harness::keep_page(&core, params).await?,
     "sharePage" = SharePage: Owner, signs("Share a page through a link."), counted => super::harness::share_page(&core, params).await?,
     "stopPageShare" = StopPageShare: Owner => super::harness::stop_page_share(&core, params).await?,
     "mcpApp" = ReadMcpApp: Watch, any_program => super::mcp_apps::read(&core, params).await?,
@@ -198,7 +196,6 @@ calls! { core, client, method, params;
     "agentCatalog" = AgentCatalog: Watch, any_program => super::catalog::view(),
     "agentNameTheme" = AgentNameTheme: Full => names::name_theme(&core),
     "setAgentNameTheme" = SetAgentNameTheme: Owner, counted => names::set_name_theme(&core, params),
-    "hostLoad": Watch, any_program => answer(super::host_stats::load(&core)),
     "stopBuild" = StopBuild: Owner => core.line().stop(&core, params.id).map_err(CoreError::from)?,
     "goFirst" = GoFirst: Owner => core.line().go_first(&core, params.id).map_err(CoreError::from)?,
     "askSaid" = AskSaid: Watch => super::now::asks::said(&core, &params.project, params.id),
@@ -206,7 +203,6 @@ calls! { core, client, method, params;
     "switchAgentView" = SwitchAgentView: Owner => super::agent_view::switch(&core, params).await?,
     "sleepAgent" = SleepAgent: Owner, counted => super::lifecycle::sleep_agent(&core, &params.agent_id)?,
     "sleepIdleChats" = SleepIdleChats: NoDevice => json!({ "slept": super::lifecycle::sleep_idle(&core) }),
-    "startTerminalAgent": NoDevice, counted => super::launching::start_terminal_at(&core, parse(params)?).await,
     "commandUsed" = CommandUsed: NoDevice => core.activity_log().command_used(&params.id),
     "composing" = Composing: Owner => super::lifecycle::began_writing(&core, client.id, &params.agent_id),
     "readModels" = ReadModels: Watch => super::chat::read_models(&core, &params.agent_id),
@@ -271,12 +267,10 @@ calls! { core, client, method, params;
         answer(super::agent::explain_of(core, parse::<AgentParams>(params)?.agent_id).await?)
     },
     "trustReport": NoDevice, any_program => answer(super::trust::report()?),
-    "runCommand": NoDevice => answer(super::custom_command::run(parse(params)?).await?),
     "updateStatus" = UpdateStatus: Watch, any_program => core.updates().status(),
     "updateCheck" = UpdateCheck: Owner => super::updates::check(&core).await?,
     "updateInstall" = UpdateInstall: Owner, counted => super::updates::install(&core, params)?,
     "updateApply" = UpdateApply: Owner => super::updates::apply(&core).await?,
-    "updateCancel" = UpdateCancel: Owner => super::updates::cancel(&core),
     "updateHost": NoDevice, any_program => answer(super::updates::update_host(&core).await?),
     "setHostUpdates" = SetHostUpdates: Owner => super::updates::set_automatic(&core, params).await?,
     "runCustomCommand" = RunCustomCommand: Owner, counted => super::custom_command::run_custom(&core, params).await?,
@@ -323,18 +317,11 @@ calls! { core, client, method, params;
         super::worktree::agent::for_agent(&core, params).await?
     },
     "agentReview" = AgentReview: Watch, counted => super::worktree::removal::review(&core, params).await?,
-    "worktreeMerged" = WorktreeMerged: Watch => super::worktree::removal::merged(&core, params).await?,
     "worktreeRemoval" = WorktreeRemoval: Owner => super::worktree::removal::removal(&core, params).await?,
     "removeAgentWorktree" = RemoveAgentWorktree: Owner, counted => super::worktree::removal::remove(&core, params).await?,
     "checkout" = Checkout: Watch => super::ports::checkout::checkout(&core, params).await?,
-    "agentWorktreeAt": Full => answer(super::worktree::agent::at(parse(params)?).await?),
-    "savedSessions": Full, any_program => answer(saved_sessions::list(parse(params)?).await?),
-    "recentSessions": Full, any_program => answer(saved_sessions::recent(parse(params)?).await?),
-    "renameSession": Owner => answer(saved_sessions::rename(parse(params)?).await?),
-    "deleteSession": Owner => answer(saved_sessions::delete(parse(params)?).await?),
     "renameRecent" = RenameRecent: Owner => saved_sessions::rename_recent(&core, params).await?,
     "deleteRecent" = DeleteRecent: Owner => saved_sessions::delete_recent(&core, params).await?,
-    "relocateSession": Owner => answer(saved_sessions::relocate(parse(params)?).await?),
     "skillsOverview" = SkillsOverview: Full, any_program => skill_library::overview(&core).await?,
     "skillsAdded" = SkillsAdded: Full, any_program => skill_library::added(&core).await?,
     "createSkill" = CreateSkill: Owner, counted => skill_library::create(&core, params).await?,
@@ -350,7 +337,6 @@ calls! { core, client, method, params;
     "cancelAgentSignIn" = CancelAgentSignIn: Owner => agent_sign_in::cancel(params),
     "agentSignOut" = AgentSignOut: Owner => agent_sign_in::sign_out(params).await?,
     "modelProviders" = ModelProviders: Full, any_program => model_providers::list(&core).await?,
-    "modelProviderModels" = ModelProviderModels: Full, any_program => model_providers::models(&core, params).await?,
     "modelRoutes" = ModelRoutes: Full, any_program => model_providers::routes(&core, params).await?,
     "modelHelper" = ModelHelper: Full, any_program => model_providers::helper(&core).await?,
     "modelProviderCheck" = ModelProviderCheck: Owner => model_providers::check(&core, params).await?,
@@ -441,7 +427,6 @@ calls! { core, client, method, params;
     "chatAccounts" = ChatAccounts: Full => {
         agent_accounts::chat_accounts(&core, params)?
     },
-    "strandedChats" = StrandedChats: Full => agent_accounts::stranded(&core),
     "moveChatAccount" = MoveChatAccount: Full => super::chat::move_to_account(&core, &params.agent_id, &params.account_id).await?,
     "authenticateChat" = AuthenticateChat: NoDevice => {
         super::chat::authenticate(&core, &params.agent_id, params.method_id).await?
@@ -458,8 +443,6 @@ calls! { core, client, method, params;
     "deviceJoinTicket": Owner, signs("Let a new device join your Sikemux account.") => {
         answer(super::account::devices::device_join_ticket(&core, parse(params)?).await?)
     },
-    "signHostRequest": NoDevice, signs("Sign a request to your Sikemux account as this computer.") => core.remote().host_request_signature(&parse(params)?),
-    "signShareViewer": NoDevice, signs("Let someone open a chat you shared.") => core.remote().share_viewer_signature(parse(params)?),
     "answerPairing" = AnswerPairing: Owner, counted => {
         signs_if(&core, client, params.allow, "Let a device pair with this computer.").await?;
         remote::answer_pairing(&core, params)?
@@ -545,7 +528,6 @@ calls! { core, client, method, params;
     "setDiagramLayout" = SetDiagramLayout: Owner => super::diagrams::set_layout(&core, params)?,
     "setPreference" = SetPreference: Owner => super::preferences::set(&core, params)?,
     "setWorktreeDefault" = SetWorktreeDefault: Owner => super::preferences::set_worktree_default(&core, params)?,
-    "browserProfiles" = BrowserProfiles: Watch, any_program => super::browser_profiles::list(&core),
     "browserProfileUpsert" = BrowserProfileUpsert: Owner, counted => super::browser_profiles::upsert(&core, params)?,
     "browserProfileDelete" = BrowserProfileDelete: Owner, counted => super::browser_profiles::delete(&core, params)?,
     "browserProfileSetGlobal" = BrowserProfileSetGlobal: Owner, counted => super::browser_profiles::set_global(&core, params)?,
@@ -554,7 +536,6 @@ calls! { core, client, method, params;
     "browserProfileResolve" = BrowserProfileResolve: Watch, any_program => super::browser_profiles::resolve(&core, params)?,
     "theme" = Theme: Watch, any_program => super::themes::palette_for(&core, params.unwrap_or_default()),
     "typeWhenReady": Full => super::session::type_when_asked(&core, client, parse(params)?),
-    "promptDraft": Full => super::session::draft_at_prompt(&core, parse(params)?),
     "reconnectSsh" = ReconnectSsh: Full => super::session::reconnect(&core, params).await?,
     "terminalText" = TerminalText: Watch => super::session::terminal_text(&core, params).await?,
     "typeInTerminal" = TypeInTerminal: Full => super::requests::type_in_terminal(&core, client, params).await?,
@@ -562,12 +543,9 @@ calls! { core, client, method, params;
     "showTerminals" = ShowTerminals: Full => super::spare::show_terminals(&core).await?,
     "stripShell" = StripShell: Full => super::spare::strip_shell(&core, params).await?,
     "openSshTerminal" = OpenSshTerminal: Full, counted => super::spare::open_ssh_terminal(&core, params).await?,
-    "takeSpareShell": NoDevice => answer(super::spare::take(&core, parse(params)?)),
     "themes" = Themes: Watch, any_program => super::themes::listed(&core),
-    "themePalette" = ThemePalette: Watch => super::themes::palette_of(params.theme, core.preferences().get().contrast),
     "saveTheme" = SaveTheme: Owner => super::themes::save(&core, params.theme)?,
     "deleteTheme" = DeleteTheme: Owner => super::themes::delete(&core, &params.id)?,
-    "themeFromColours": Watch => answer(super::themes::built_from_colours(parse(params)?)?),
     "themeFromPixels" = ThemeFromPixels: Watch, counted => super::wallpaper::theme_from_pixels(params)?,
     "codeHostPulls" = CodeHostPulls: Watch => super::codehost::pulls(&core, client.id, params).await,
     "codeHostTrackedContext" = CodeHostTrackedContext: Watch => {
@@ -583,7 +561,6 @@ calls! { core, client, method, params;
     "hostStats" = HostStats: Watch => super::host_stats::read(&core, params),
     "hostDiagnosis" = HostDiagnosis: Watch => super::diagnosis::diagnose(&core, params),
     "appIcon" = AppIcon: Watch => super::host_stats::apps::icon(&core, params).await?,
-    "hostInstalledFrom": Owner => answer(super::hosts::installed_from(&core, parse(params)?)?),
     "installHost" = InstallHost: Owner => super::hosts::install::install_host(&core, params).await?,
     "hostSetup" = HostSetup: Owner => super::hosts::install::host_setup(&core, params).await?,
     "dismissHostSetup" = DismissHostSetup: Owner => super::hosts::install::dismiss_host_setup(&core, params)?,
@@ -644,37 +621,19 @@ calls! { core, client, method, params;
     "pinPicture" = PinPicture: Watch => super::pins::picture(&core, params).await?,
     "checkDesktopAction" = CheckDesktopAction: Owner => super::desktop_holds::check(&core, params).await?,
     "agentMessages": Watch, any_program => answer(messages::agent_messages(&core, parse(params)?).await?),
-    "agentMessageRows" = AgentMessageRows: Watch, any_program => {
-        messages::agent_message_rows(&core, params).await?
-    },
     "boards" = Boards: Watch, any_program => board::boards(&core),
     "board" = Board: Watch, any_program => board::board(&core, params).await?,
     "projectTasks" = ProjectTasks: Watch => super::task_list::read(&core, params).await?,
     "teammateAsking" = TeammateAsking: Full, counted => super::teammate_asks::set_asking(&core, params).await?,
     "setTeammateAskTrust" = SetTeammateAskTrust: Full, counted => super::teammate_asks::set_trust(&core, params).await?,
-    "boardAdd" = BoardAdd: Full, counted => board::person_add(&core, params).await?,
-    "boardHandOff" = BoardHandOff: Full => board::hand_off(&core, params).await?,
-    "boardAddTicket" = BoardAddTicket: Full, counted => {
-        board::tickets::person_add_ticket(&core, params).await?
-    },
     "boardUpdate" = BoardUpdate: Full, counted => board::person_update(&core, params).await?,
     "boardRemove" = BoardRemove: Full => board::person_remove(&core, params).await?,
     "takeStep" = TakeStep: Full, counted_by("step") => super::turn_state::take_step(&core, params).await?,
     "turnPicture" = TurnPicture: Watch => super::pictures::picture(&core, params).await?,
-    "landedMeans" = LandedMeans: Watch => super::landing::landed_means(&core, params.project).await?,
     "setLandedMeans" = SetLandedMeans: Full, counted => super::landing::set_landed_means(&core, params).await?,
     "boardSettings" = BoardSettings: Full => {
         signs_if(&core, client, board::raises_spend_ceiling(&core, &params), "Let agents spend more on this project before you hear of it.").await?;
         board::person_settings(&core, params).await?
-    },
-    "goalSummary" = GoalSummary: Full => {
-        goal_summary::read(&core, params).await?
-    },
-    "boardAuditEvery" = BoardAuditEvery: Full => {
-        board::audit::person_audit_every(&core, params).await?
-    },
-    "boardAuditNow" = BoardAuditNow: Full => {
-        board::audit::person_audit_now(&core, params).await?
     },
     "setDesks" = SetDesks: Owner => goals::set_desks(&core, client.id, params),
     "overruleDecision" = OverruleDecision: Full, counted => {
@@ -682,9 +641,6 @@ calls! { core, client, method, params;
     },
     "undoOverrule" = UndoOverrule: Full, counted => {
         board::goal::undo_overrule(&core, params).await?
-    },
-    "boardDecide" = BoardDecide: Full => {
-        board::goal::person_decide(&core, params).await?
     },
     "shareProject" = ShareProject: Full => super::shares::share(&core, params).await?,
     "unshareProject" = UnshareProject: Full => super::shares::unshare(&core, params).await?,
@@ -708,18 +664,10 @@ calls! { core, client, method, params;
     "memory" = Memory: Watch, any_program => memory::person_view(&core, client.peer.clone(), params).await?,
     "memoryAdd" = MemoryAdd: Full => memory::person_add(&core, client.peer.clone(), params).await?,
     "memoryUpdate" = MemoryUpdate: Full => memory::person_update(&core, client.peer.clone(), params).await?,
-    "promoteRule" = PromoteRule: Owner => memory::promote(&core, client.peer.clone(), params).await?,
     "promoteRules" = PromoteRules: Owner => memory::promote_all(&core, client.peer.clone(), params).await?,
-    "keepSeededRules" = KeepSeededRules: Owner => memory::keep_seeded(&core, client.peer.clone(), params).await?,
-    "seedRules" = SeedRules: Owner => memory::seed_again(&core, client.peer.clone(), params).await?,
     "memoryCheckStale" = MemoryCheckStale: Owner => memory::check_stale(&core, client.peer.clone(), params).await?,
-    "chatGoalUndo" = ChatGoalUndo: Full => {
-        board::chat_goal::undo(&core, params.agent_id).await?
-    },
     "edits": Watch, any_program => answer(edits::read_edits(&core, parse(params)?).await?),
     "changeOwners" = ChangeOwners: Watch, any_program => edits::change_owners(&core, params).await?,
-    "commitStaged" = CommitStaged: Owner, counted => edits::commit_staged(&core, params).await?,
-    "commitOwners" = CommitOwners: Watch, any_program => who_wrote::call(&core, params).await?,
     "commitLines" = CommitLines: Watch, any_program => who_wrote::lines(&core, params).await?,
     "inbox": Watch, any_program => answer(inbox::read(&core).await?),
     "digest" = Digest: Watch, any_program => inbox::read_digest(&core, params).await?,
@@ -727,7 +675,6 @@ calls! { core, client, method, params;
     "testResults": Owner => answer(super::tasks::module_tests(&core, parse::<super::tasks::ProjectParams>(params)?.project).await?),
     "projectConfig" = ProjectConfig: Owner => super::tasks::project_config(params.project).await?,
     "startPreview" = StartPreview: Owner, counted => super::tasks::start_preview(&core, params.project).await?,
-    "trustProject" = TrustProject: Owner => super::tasks::trust_project_for(params).await?,
     "tasks" = Tasks: Owner => super::tasks::list(&core, params.project).await?,
     "taskRuns" = TaskRuns: Owner => super::tasks::runs(&core),
     "setupState" = SetupState: Watch => super::setup_check::state(&core, params).await?,
@@ -743,7 +690,6 @@ calls! { core, client, method, params;
     "smartPick" = SmartPick: Watch => super::launching::smart_pick(&core, params).await?,
     "agentModels": NoDevice => answer(super::chat::models_of(&core, &parse::<super::chat::AgentModelsParams>(params)?.agent)),
     "plugin" = Plugin: Owner, counted_by("plugin") => plugins::window_call(&core, params).await,
-    "pluginManifests": Owner => answer(plugins::manifests(&core)),
     "releaseNotes" = ReleaseNotes: Watch => super::about::release_notes(&core, params).await?,
     "releaseAvatars" = ReleaseAvatars: Watch => super::about::release_avatars(params).await,
     "hostTools" = HostTools: Watch => super::about::tools().await?,
@@ -771,13 +717,11 @@ calls! { core, client, method, params;
     "files.create" = FilesCreate: Full => edits::on_disk(move || crate::files::create(params)).await?,
     "files.rename" = FilesRename: Full => edits::on_disk(move || crate::files::rename(params)).await?,
     "files.delete" = FilesDelete: Full => edits::on_disk(move || crate::files::delete(params)).await?,
-    "files.readText" = FilesReadText: Full => edits::on_disk(move || crate::files::read_text(params)).await?,
     "files.copyInto" = FilesCopyInto: Full => edits::on_disk(move || crate::files::copy_into(params)).await?,
     "files.writeBytes" = FilesWriteBytes: Full => edits::on_disk(move || crate::files::write_bytes(params)).await?,
     "files.preview" = FilesPreview: Full => edits::on_disk(move || crate::files::preview(params)).await?,
     "files.bytes" = FilesBytes: Full => edits::on_disk(move || crate::files::bytes(params)).await?,
     "files.write" = FilesWrite: Full => edits::write_file(&core, params).await?,
-    "lsp.release" = LspRelease: Full => super::lsp::release(client.id),
     "lsp.claim" = LspClaim: Full => lsp::claim(client.id, params),
     "lsp.languages" = LspLanguages: Full => lsp::languages().await?,
     "lsp.install" = LspInstall: Full => lsp::install(params).await?,
@@ -785,7 +729,6 @@ calls! { core, client, method, params;
     "lsp.stop" = LspStop: Full => lsp::stop(params).await?,
     "lsp.open" = LspOpen: Full => lsp::open(client.id, params).await?,
     "lsp.change" = LspChange: Full => lsp::change(params).await?,
-    "lsp.changeIncremental" = LspChangeIncremental: Full => lsp::change_incremental(params).await?,
     "lsp.save" = LspSave: Full => lsp::save(params).await?,
     "lsp.close" = LspClose: Full => lsp::close(client.id, params).await?,
     "lsp.locations" = LspLocations: Full => lsp::locations(params).await?,
@@ -870,16 +813,11 @@ pub(crate) async fn record_write(
     params: Value,
 ) -> CoreResult<Value> {
     match method {
-        "boardAdd" => answer(board::person_add(core, parse(params)?).await?),
-        "boardAddTicket" => answer(board::tickets::person_add_ticket(core, parse(params)?).await?),
         "boardUpdate" => answer(board::person_update(core, parse(params)?).await?),
         "boardRemove" => answer(board::person_remove(core, parse(params)?).await?),
         "boardSettings" => answer(board::person_settings(core, parse(params)?).await?),
-        "boardAuditEvery" => answer(board::audit::person_audit_every(core, parse(params)?).await?),
-        "boardAuditNow" => answer(board::audit::person_audit_now(core, parse(params)?).await?),
         "overruleDecision" => answer(board::goal::overrule(core, parse(params)?).await?),
         "undoOverrule" => answer(board::goal::undo_overrule(core, parse(params)?).await?),
-        "boardDecide" => answer(board::goal::person_decide(core, parse(params)?).await?),
         "shareProject" => answer(super::shares::share(core, parse(params)?).await?),
         "unshareProject" => answer(super::shares::unshare(core, parse(params)?).await?),
         "boardHeldCard" => answer(board::hand_off::person_held_card(core, parse(params)?).await?),
@@ -934,12 +872,7 @@ pub(crate) async fn record_write(
                 "memoryUpdate" => {
                     drop(memory::person_update(core, Peer::App, parse(params)?).await?)
                 }
-                "promoteRule" => drop(memory::promote(core, Peer::App, parse(params)?).await?),
-                "promoteRules" => drop(memory::promote_all(core, Peer::App, parse(params)?).await?),
-                "keepSeededRules" => {
-                    drop(memory::keep_seeded(core, Peer::App, parse(params)?).await?)
-                }
-                _ => drop(memory::seed_again(core, Peer::App, parse(params)?).await?),
+                _ => drop(memory::promote_all(core, Peer::App, parse(params)?).await?),
             }
             Ok(memory::record_at(core, &folder).unwrap_or_default())
         }
@@ -1061,7 +994,6 @@ mod tests {
             );
         }
         for method in [
-            "hostInstalledFrom",
             "installHost",
             "hostSetup",
             "dismissHostSetup",

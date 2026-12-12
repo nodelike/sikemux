@@ -8,7 +8,7 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::model_providers::ModelProvider;
 pub use sikemux_calls::model_providers::{
     CheckParams, Choices, ConnectParams, HelperParams, ModelFacts, ModelRoute, ProviderParams,
-    RoutesParams, ServedModels,
+    RoutesParams,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -345,19 +345,15 @@ pub fn on_hand(core: &Core, cwd: &Path) -> Vec<OnHand> {
         .collect()
 }
 
-/// The models a connected provider serves, read with its key.
-pub async fn models(core: &Arc<Core>, params: ProviderParams) -> CoreResult<ServedModels> {
-    let provider = keyed(core, &params.id)?;
-    let id = params.id;
+async fn served_models(core: &Arc<Core>, id: String) -> CoreResult<(Vec<String>, Choices)> {
+    let provider = keyed(core, &id)?;
     let (key, feed) = on_store(core, move |store| (store.key(&id), store.feed())).await?;
     let key = key.ok_or_else(|| format!("Connect {} first", provider.label))?;
     let models = listed_models(&provider, Some(&key), CHECK_TIMEOUT)
         .await
         .ok_or_else(|| format!("{} did not list its models", provider.label))?;
-    Ok(ServedModels {
-        choices: choices(&provider, &feed, Some(&models)),
-        models,
-    })
+    let choices = choices(&provider, &feed, Some(&models));
+    Ok((models, choices))
 }
 
 /// The connected providers `agent` can run on, each with the models it serves. A provider
@@ -385,19 +381,12 @@ pub async fn routes(core: &Arc<Core>, params: RoutesParams) -> CoreResult<Vec<Mo
                 match provider.models.clone() {
                     Some(models) => (provider, models),
                     None => {
-                        let served = models(
-                            &core,
-                            ProviderParams {
-                                id: provider.id.clone(),
-                            },
-                        )
-                        .await
-                        .ok();
+                        let served = served_models(&core, provider.id.clone()).await.ok();
                         let mut provider = provider;
                         let models = match served {
-                            Some(served) => {
-                                provider.choices = served.choices;
-                                served.models
+                            Some((models, choices)) => {
+                                provider.choices = choices;
+                                models
                             }
                             None => Vec::new(),
                         };

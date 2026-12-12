@@ -9,7 +9,7 @@ use crate::server::board_above::Overruled;
 use crate::server::board_state::BoardParts;
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::board::{DecideParams, OverruleParams, UndoOverruleParams};
+pub use sikemux_calls::board::{OverruleParams, UndoOverruleParams};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -943,34 +943,6 @@ fn longer_words(text: &str) -> HashSet<String> {
         .filter(|word| word.chars().count() >= 4)
         .map(str::to_lowercase)
         .collect()
-}
-
-pub async fn person_decide(core: &Arc<Core>, params: DecideParams) -> Result<ProjectBoard, String> {
-    let core = core.clone();
-    blocking(move || {
-        let project = project_at(&core, &params.project)?;
-        let deciding = Change::of_with(
-            List::Decisions,
-            params.decision,
-            params.text.as_deref(),
-            params.why.as_deref(),
-            params.retire,
-            params.pinned,
-            params.supersedes,
-        )?;
-        let by = learned(&core, None);
-        change(
-            &core,
-            &project,
-            Some(params.card),
-            List::Decisions,
-            deciding,
-            by,
-        )?;
-        Ok(project_view(&core, &project))
-    })
-    .await
-    .map_err(|error| error.to_string())
 }
 
 /// Something agents settled without the person.

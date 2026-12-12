@@ -84,6 +84,7 @@ pub enum Request {
     AcpStop(ask::AcpStop),
     AcpSetPermissionMode(ask::AcpSetPermissionMode),
     AcpSetConfig(ask::AcpSetConfig),
+    // phone-compat: 0.2.0
     AcpSwitchAccount(ask::AcpSwitchAccount),
     RemoteStatus,
     SetRemoteAccess(ask::SetRemoteAccess),
