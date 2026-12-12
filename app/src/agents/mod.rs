@@ -468,17 +468,18 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
         Vec::with_capacity(heads.len() + own_rows.len());
     let mut seq = 0usize;
     for (project, chief) in heads {
-        let team = sort_child_trees(chief_teams.remove(&project.id).unwrap_or_default());
+        let mut team = chief_teams.remove(&project.id).unwrap_or_default();
+        sort_children(&mut team);
         let urgency = chief
             .iter()
             .chain(team.iter())
-            .map(AgentRow::urgency_rank)
+            .map(|row| row.urgency)
             .min()
             .unwrap_or(3);
         let activity = chief
             .iter()
             .chain(team.iter())
-            .map(AgentRow::activity_at)
+            .map(|row| row.activity)
             .max()
             .unwrap_or(0);
         let empty_chief = chief.is_none() && team.is_empty();
@@ -519,17 +520,19 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
         ));
         seq += 1;
     }
-    for own_tree in split_ranked_trees(own_rows) {
-        let placed_own = tree::tree(&own_tree.rows, 0, folded);
+    for own_tree in split_trees(own_rows) {
+        let urgency = own_tree.iter().map(|row| row.urgency).min().unwrap_or(3);
+        let activity = own_tree.iter().map(|row| row.activity).max().unwrap_or(0);
+        let placed_own = tree::tree(&own_tree, 0, folded);
         ranked_entries.push((
             TreeSortKey {
-                urgency: own_tree.urgency,
-                activity: std::cmp::Reverse(own_tree.activity),
+                urgency,
+                activity: std::cmp::Reverse(activity),
                 empty_chief: false,
                 seq,
             },
             FeedTree::Own(placed_own),
-            own_tree.rows,
+            own_tree,
         ));
         seq += 1;
     }
@@ -576,161 +579,28 @@ fn by_reach(rows: Vec<AgentRow>) -> (Vec<AgentRow>, Vec<AgentRow>) {
     (rows.into_iter()).partition(|row| !row.reachable)
 }
 
-struct RankedTree {
-    urgency: u8,
-    activity: u64,
-    rows: Vec<AgentRow>,
+fn sort_children(rows: &mut [AgentRow]) {
+    rows.sort_by(|a, b| {
+        (std::cmp::Reverse(a.started_at.unwrap_or(0)), a.id.as_str())
+            .cmp(&(std::cmp::Reverse(b.started_at.unwrap_or(0)), b.id.as_str()))
+    });
 }
 
-fn split_ranked_trees(rows: Vec<AgentRow>) -> Vec<RankedTree> {
-    order_trees(rows, true)
-}
-
-fn sort_child_trees(rows: Vec<AgentRow>) -> Vec<AgentRow> {
-    order_trees(rows, false)
-        .into_iter()
-        .flat_map(|tree| tree.rows)
-        .collect()
-}
-
-fn order_trees(rows: Vec<AgentRow>, rank_roots: bool) -> Vec<RankedTree> {
-    if rows.is_empty() {
-        return Vec::new();
-    }
-    let at: HashMap<&str, usize> = rows
-        .iter()
-        .enumerate()
-        .map(|(ix, row)| (row.id.as_str(), ix))
-        .collect();
-    let lead_of: Vec<Option<usize>> = rows
-        .iter()
-        .enumerate()
-        .map(|(ix, row)| {
-            let lead = row.lead.as_deref()?;
-            at.get(lead).copied().filter(|&lead| lead != ix)
-        })
-        .collect();
-    let mut children = vec![Vec::new(); rows.len()];
-    for (ix, lead) in lead_of.iter().enumerate() {
-        if let Some(team) = lead.and_then(|lead| children.get_mut(lead)) {
-            team.push(ix);
+fn split_trees(rows: Vec<AgentRow>) -> Vec<Vec<AgentRow>> {
+    let mut groups: Vec<Vec<AgentRow>> = Vec::new();
+    for placed in tree::tree(&rows, 0, &HashSet::new()) {
+        if placed.hang.depth == 0 || groups.is_empty() {
+            groups.push(vec![placed.row]);
+        } else if let Some(group) = groups.last_mut() {
+            group.push(placed.row);
         }
     }
-    let mut rollups: Vec<Option<(u8, u64)>> = vec![None; rows.len()];
-    let mut active = vec![false; rows.len()];
-    fn compute_rollup(
-        ix: usize,
-        rows: &[AgentRow],
-        children: &[Vec<usize>],
-        rollups: &mut [Option<(u8, u64)>],
-        active: &mut [bool],
-    ) -> (u8, u64) {
-        if let Some(cached) = rollups.get(ix).copied().flatten() {
-            return cached;
-        }
-        let Some(row) = rows.get(ix) else {
-            return (3, 0);
-        };
-        let own = (row.urgency_rank(), row.activity_at());
-        if active.get(ix) == Some(&true) {
-            return own;
-        }
-        if let Some(flag) = active.get_mut(ix) {
-            *flag = true;
-        }
-        let mut best = own;
-        if let Some(subs) = children.get(ix) {
-            for &child in subs {
-                let sub = compute_rollup(child, rows, children, rollups, active);
-                best.0 = best.0.min(sub.0);
-                best.1 = best.1.max(sub.1);
-            }
-        }
-        if let Some(flag) = active.get_mut(ix) {
-            *flag = false;
-        }
-        if let Some(slot) = rollups.get_mut(ix) {
-            *slot = Some(best);
-        }
-        best
-    }
-    for ix in 0..rows.len() {
-        compute_rollup(ix, &rows, &children, &mut rollups, &mut active);
-    }
-    let sort_key = |ix: usize| {
-        let (urgency, latest) = rollups.get(ix).copied().flatten().unwrap_or((3, 0));
-        let (own_activity, id) = rows
-            .get(ix)
-            .map_or((0, ""), |row| (row.activity_at(), row.id.as_str()));
-        (
-            std::cmp::Reverse(latest),
-            urgency,
-            std::cmp::Reverse(own_activity),
-            id,
-        )
-    };
-    let child_sort_key = |ix: usize| {
-        rows.get(ix).map_or((std::cmp::Reverse(0), ""), |row| {
-            (
-                std::cmp::Reverse(row.started_at.unwrap_or(0)),
-                row.id.as_str(),
-            )
-        })
-    };
-    for team in &mut children {
-        team.sort_by(|&a, &b| child_sort_key(a).cmp(&child_sort_key(b)));
-    }
-    let mut roots: Vec<usize> = lead_of
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, lead)| lead.is_none().then_some(ix))
-        .collect();
-    if rank_roots {
-        roots.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
-    } else {
-        roots.sort_by(|&a, &b| child_sort_key(a).cmp(&child_sort_key(b)));
-    }
-    fn gather(lead: usize, children: &[Vec<usize>], placed: &mut [bool], out: &mut Vec<usize>) {
-        if let Some(seen) = placed.get_mut(lead) {
-            *seen = true;
-        }
-        out.push(lead);
-        for &child in children.get(lead).into_iter().flatten() {
-            if placed.get(child) == Some(&false) {
-                gather(child, children, placed, out);
-            }
+    for group in &mut groups {
+        if group.len() > 1 {
+            sort_children(group);
         }
     }
-    let mut placed = vec![false; rows.len()];
-    let mut groups: Vec<(u8, u64, Vec<usize>)> = Vec::with_capacity(roots.len());
-    for root in roots {
-        if placed.get(root) == Some(&false) {
-            let mut order = Vec::new();
-            gather(root, &children, &mut placed, &mut order);
-            let (urgency, activity) = rollups.get(root).copied().flatten().unwrap_or((3, 0));
-            groups.push((urgency, activity, order));
-        }
-    }
-    for (ix, rollup) in rollups.iter().enumerate() {
-        if placed.get(ix) == Some(&false) {
-            let mut order = Vec::new();
-            gather(ix, &children, &mut placed, &mut order);
-            let (urgency, activity) = rollup.unwrap_or((3, 0));
-            groups.push((urgency, activity, order));
-        }
-    }
-    let mut slots: Vec<Option<AgentRow>> = rows.into_iter().map(Some).collect();
     groups
-        .into_iter()
-        .map(|(urgency, activity, order)| RankedTree {
-            urgency,
-            activity,
-            rows: order
-                .into_iter()
-                .filter_map(|ix| slots.get_mut(ix).and_then(Option::take))
-                .collect(),
-        })
-        .collect()
 }
 
 fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
@@ -3197,6 +3067,13 @@ mod tests {
             turn: None,
             chief,
             tags: Vec::new(),
+            urgency: match group {
+                AgentGroup::Blocked => 0,
+                AgentGroup::Working => 1,
+                AgentGroup::Done => 2,
+                AgentGroup::Idle => 3,
+            },
+            activity: active_at.max(started_at),
         }
     }
 
@@ -3217,8 +3094,9 @@ mod tests {
                 row("wren", "sike", None, false, idle, 200, 0),
                 on_temple(row("kaya", "sike", None, false, idle, 100, 0)),
             ];
-            let (_, listed) = by_reach(listed);
-            tree::tree(&sort_child_trees(listed), 1, &HashSet::new())
+            let (_, mut listed) = by_reach(listed);
+            sort_children(&mut listed);
+            tree::tree(&listed, 1, &HashSet::new())
                 .into_iter()
                 .map(|placed| (placed.row.id, placed.hang.lines))
                 .collect()
@@ -3241,207 +3119,5 @@ mod tests {
             drawn(&[("suzi", &[Tick]), ("wren", &[Corner])])
         );
         assert_eq!(team_drawn(true), reached);
-    }
-
-    #[test]
-    fn all_projects_chief_blocks_rank_by_discrete_boundary_and_keep_children_stable() {
-        let rank_blocks =
-            |blocks: Vec<(&str, Option<AgentRow>, Vec<AgentRow>)>| -> Vec<(String, Vec<String>)> {
-                let mut ranked: Vec<(TreeSortKey, String, Vec<String>)> = blocks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(seq, (name, chief, team))| {
-                        let team = sort_child_trees(team);
-                        let urgency = chief
-                            .iter()
-                            .chain(team.iter())
-                            .map(AgentRow::urgency_rank)
-                            .min()
-                            .unwrap_or(3);
-                        let activity = chief
-                            .iter()
-                            .chain(team.iter())
-                            .map(AgentRow::activity_at)
-                            .max()
-                            .unwrap_or(0);
-                        let empty_chief = chief.is_none() && team.is_empty();
-                        let child_ids = team.into_iter().map(|child| child.id).collect();
-                        (
-                            TreeSortKey {
-                                activity: std::cmp::Reverse(activity),
-                                empty_chief,
-                                urgency,
-                                seq,
-                            },
-                            name.to_owned(),
-                            child_ids,
-                        )
-                    })
-                    .collect();
-                ranked.sort_by_key(|(key, _, _)| *key);
-                ranked
-                    .into_iter()
-                    .map(|(_, name, children)| (name, children))
-                    .collect()
-            };
-
-        let blocks = vec![
-            (
-                "marketingiq",
-                Some(row(
-                    "c-miq",
-                    "miq",
-                    None,
-                    true,
-                    AgentGroup::Idle,
-                    100,
-                    1_000,
-                )),
-                vec![
-                    row("w-suguha", "miq", None, false, AgentGroup::Idle, 200, 1_000),
-                    row(
-                        "w-koshi",
-                        "miq",
-                        None,
-                        false,
-                        AgentGroup::Working,
-                        300,
-                        1_500,
-                    ),
-                ],
-            ),
-            (
-                "sikemux",
-                Some(row(
-                    "c-sike",
-                    "sike",
-                    None,
-                    true,
-                    AgentGroup::Working,
-                    100,
-                    2_000,
-                )),
-                vec![
-                    row(
-                        "w-thorfinn",
-                        "sike",
-                        None,
-                        false,
-                        AgentGroup::Working,
-                        250,
-                        2_100,
-                    ),
-                    row(
-                        "w-bambietta",
-                        "sike",
-                        None,
-                        false,
-                        AgentGroup::Working,
-                        350,
-                        2_050,
-                    ),
-                ],
-            ),
-            (
-                "benchnode",
-                Some(row(
-                    "c-bench",
-                    "bench",
-                    None,
-                    true,
-                    AgentGroup::Idle,
-                    100,
-                    1_200,
-                )),
-                vec![
-                    row(
-                        "w-suika",
-                        "bench",
-                        None,
-                        false,
-                        AgentGroup::Working,
-                        400,
-                        3_000,
-                    ),
-                    row(
-                        "w-burter",
-                        "bench",
-                        None,
-                        false,
-                        AgentGroup::Working,
-                        500,
-                        2_900,
-                    ),
-                ],
-            ),
-        ];
-
-        assert_eq!(
-            rank_blocks(blocks),
-            vec![
-                (
-                    "benchnode".into(),
-                    vec!["w-burter".into(), "w-suika".into()]
-                ),
-                (
-                    "sikemux".into(),
-                    vec!["w-bambietta".into(), "w-thorfinn".into()]
-                ),
-                (
-                    "marketingiq".into(),
-                    vec!["w-koshi".into(), "w-suguha".into()]
-                ),
-            ]
-        );
-
-        // Equal discrete boundary timestamps break ties deterministically by seq.
-        let tied = vec![
-            (
-                "marketingiq",
-                Some(row(
-                    "c-miq",
-                    "miq",
-                    None,
-                    true,
-                    AgentGroup::Working,
-                    100,
-                    5_000,
-                )),
-                Vec::new(),
-            ),
-            (
-                "sikemux",
-                Some(row(
-                    "c-sike",
-                    "sike",
-                    None,
-                    true,
-                    AgentGroup::Working,
-                    100,
-                    5_000,
-                )),
-                Vec::new(),
-            ),
-            (
-                "benchnode",
-                Some(row(
-                    "c-bench",
-                    "bench",
-                    None,
-                    true,
-                    AgentGroup::Working,
-                    100,
-                    5_000,
-                )),
-                Vec::new(),
-            ),
-        ];
-        assert_eq!(
-            rank_blocks(tied)
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect::<Vec<_>>(),
-            vec!["marketingiq", "sikemux", "benchnode"]
-        );
     }
 }

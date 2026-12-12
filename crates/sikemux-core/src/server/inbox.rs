@@ -46,7 +46,7 @@ use sikemux_view::chat::FailureKind;
 use sikemux_view::host_stats::HostAlertKind;
 use sikemux_view::inbox::Celebration;
 use sikemux_view::push::ActivityGlance;
-use sikemux_view::turn::{TurnPhase, TurnState, WorkAt};
+use sikemux_view::turn::{TurnState, WorkAt};
 
 /// How each agent's turn stands, by agent, as one view worked it out.
 type Turned = HashMap<String, TurnState>;
@@ -582,12 +582,6 @@ impl Turns {
         self.keep_read_work(agent_id, work, self.let_go_count(agent_id))
     }
 
-    /// Whether the agent's latest turn ended by itself, with no problem.
-    fn ended_well(&self, agent_id: &str) -> bool {
-        (self.turns.locked().get(agent_id))
-            .is_some_and(|turn| turn.ended_at.is_some() && turn.problem.is_none())
-    }
-
     pub(crate) fn stopped(&self, agent_id: &str) {
         self.change(|turns| {
             if let Some(turn) = turns.get_mut(agent_id) {
@@ -893,32 +887,6 @@ fn checkouts_holding(files: &[String], cwd: &Path) -> BTreeMap<PathBuf, Vec<Stri
         }
     }
     held
-}
-
-/// How an agent's latest turn left things, as a row about the agent says it.
-#[derive(Default)]
-pub(crate) struct Left {
-    /// The turn ended by itself, with no problem.
-    pub ended_well: bool,
-    pub words: Option<String>,
-    pub offer: Option<String>,
-}
-
-pub(crate) fn left(core: &Core, agent_id: &str) -> Left {
-    if !core.inbox().ended_well(agent_id) {
-        return Left::default();
-    }
-    let handoff = handoff(core, agent_id);
-    let words = match (handoff.uncommitted, &handoff.offer) {
-        (true, _) => Some(DONE_UNCOMMITTED.to_owned()),
-        (false, Some(_)) => Some("Done".to_owned()),
-        (false, None) => None,
-    };
-    Left {
-        ended_well: true,
-        words,
-        offer: handoff.offer,
-    }
 }
 
 /// An agent as the inbox names it.
@@ -1654,46 +1622,6 @@ fn kept_agents(
         .collect()
 }
 
-fn urgency_rank(agent: &AgentShown) -> u8 {
-    if agent.group == AgentGroup::Blocked
-        || matches!(
-            agent.turn.as_ref().map(|turn| turn.state),
-            Some(TurnPhase::NeedsYou)
-        )
-    {
-        0
-    } else if agent.group == AgentGroup::Working
-        || matches!(
-            agent.turn.as_ref().map(|turn| turn.state),
-            Some(TurnPhase::Working | TurnPhase::Waiting)
-        )
-    {
-        1
-    } else if agent.group == AgentGroup::Done
-        || agent.unread
-        || agent.failed
-        || matches!(
-            agent.turn.as_ref(),
-            Some(turn)
-                if (turn.state == TurnPhase::Done && !turn.seen)
-                    || turn.state == TurnPhase::Failed
-        )
-    {
-        2
-    } else {
-        3
-    }
-}
-
-fn activity_at(agent: &AgentShown) -> u64 {
-    let turn_since = agent.turn.as_ref().map_or(0, |turn| turn.since);
-    agent
-        .active_at
-        .unwrap_or(0)
-        .max(turn_since)
-        .max(agent.started_at.unwrap_or(0))
-}
-
 fn in_teams_ranked(agents: Vec<AgentShown>, leads: &HashMap<String, String>) -> Vec<AgentShown> {
     let lead_of: Vec<Option<usize>> = {
         let at: HashMap<&str, usize> = agents
@@ -1731,7 +1659,7 @@ fn in_teams_ranked(agents: Vec<AgentShown>, leads: &HashMap<String, String>) -> 
         let Some(agent) = agents.get(ix) else {
             return (3, 0);
         };
-        let own = (urgency_rank(agent), activity_at(agent));
+        let own = (agent.urgency_rank(), agent.activity_at());
         if active.get(ix) == Some(&true) {
             return own;
         }
@@ -1760,7 +1688,7 @@ fn in_teams_ranked(agents: Vec<AgentShown>, leads: &HashMap<String, String>) -> 
     let sort_key = |ix: usize| {
         let (urgency, latest) = rollups.get(ix).copied().flatten().unwrap_or((3, 0));
         let (own_activity, id) = agents.get(ix).map_or((0, ""), |agent| {
-            (activity_at(agent), agent.agent_id.as_str())
+            (agent.activity_at(), agent.agent_id.as_str())
         });
         (
             std::cmp::Reverse(latest),
@@ -2603,7 +2531,7 @@ mod tests {
                     .agents
                     .iter()
                     .filter(|agent| agent.project.as_deref() == Some(project_id))
-                    .map(activity_at)
+                    .map(AgentShown::activity_at)
                     .max()
                     .unwrap_or(0);
                 (latest, label.to_owned())

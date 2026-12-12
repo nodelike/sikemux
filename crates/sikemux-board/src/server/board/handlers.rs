@@ -466,19 +466,6 @@ pub fn landed_set(core: &Core, project: &str) -> Option<sikemux_view::turn::Land
     state.of(project)?.settings.landed
 }
 
-/// What a released client is told when it asks for a part of the board that no longer exists:
-/// Auto, slices and their gates, goal reports and assertions.
-pub fn retired<P>(_: P) -> Result<ProjectBoard, String> {
-    Err("Sikemux's board no longer has this; update the app".into())
-}
-
-/// A goal's reports, which no goal keeps any more.
-pub fn retired_reports(
-    _: sikemux_calls::board::GoalReportsParams,
-) -> Vec<sikemux_view::slice::GoalReport> {
-    Vec::new()
-}
-
 pub async fn person_remove(
     core: &Arc<Core>,
     params: BoardCardParams,

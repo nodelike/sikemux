@@ -6,7 +6,6 @@ use sikemux_calls::workspace::PinnedParams;
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::{AgentShown, RemoteAgent};
 use sikemux_view::layout::PaneKind;
-use sikemux_view::turn::TurnPhase;
 use sikemux_view::workspace::{AgentFace, PinnedChat, ProjectInfo};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
@@ -65,6 +64,8 @@ pub struct AgentRow {
     pub chief: bool,
     /// The person's labels for it, lower case.
     pub tags: Vec<String>,
+    pub urgency: u8,
+    pub activity: u64,
 }
 
 impl AgentRow {
@@ -451,8 +452,8 @@ fn merged(lists: Vec<Vec<AgentRow>>) -> Vec<AgentRow> {
         let next = (teams.iter().enumerate())
             .filter_map(|(at, list)| {
                 let team = list.front()?;
-                let urgency = team.iter().map(AgentRow::urgency_rank).min().unwrap_or(3);
-                let activity = team.iter().map(AgentRow::activity_at).max().unwrap_or(0);
+                let urgency = team.iter().map(|row| row.urgency).min().unwrap_or(3);
+                let activity = team.iter().map(|row| row.activity).max().unwrap_or(0);
                 Some((at, urgency, activity))
             })
             .min_by_key(|&(at, urgency, activity)| (std::cmp::Reverse(activity), urgency, at))
@@ -505,6 +506,8 @@ fn agent_row(row: &AgentShown, place: &Place) -> Option<AgentRow> {
         turn: row.turn.clone(),
         chief: row.chief,
         tags: row.tags.clone(),
+        urgency: row.urgency_rank(),
+        activity: row.activity_at(),
     })
 }
 
@@ -534,42 +537,6 @@ pub fn worker(worker: &RemoteAgent) -> Option<AgentRow> {
 }
 
 impl AgentRow {
-    pub(crate) fn urgency_rank(&self) -> u8 {
-        if self.group == AgentGroup::Blocked
-            || matches!(
-                self.turn.as_ref().map(|turn| turn.state),
-                Some(TurnPhase::NeedsYou)
-            )
-        {
-            0
-        } else if self.group == AgentGroup::Working
-            || matches!(
-                self.turn.as_ref().map(|turn| turn.state),
-                Some(TurnPhase::Working | TurnPhase::Waiting)
-            )
-        {
-            1
-        } else if self.group == AgentGroup::Done
-            || matches!(
-                self.turn.as_ref(),
-                Some(turn)
-                    if (turn.state == TurnPhase::Done && !turn.seen)
-                        || turn.state == TurnPhase::Failed
-            )
-        {
-            2
-        } else {
-            3
-        }
-    }
-
-    pub(crate) fn activity_at(&self) -> u64 {
-        let turn_since = self.turn.as_ref().map_or(0, |turn| turn.since);
-        self.active_at
-            .max(turn_since)
-            .max(self.started_at.unwrap_or(0))
-    }
-
     /// The name drawn beside the title, which an untitled row already shows as its title.
     pub fn handle(&self) -> Option<&str> {
         self.name.as_deref().filter(|_| self.titled)

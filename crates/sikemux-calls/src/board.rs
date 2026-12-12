@@ -4,14 +4,9 @@ pub use sikemux_plugin_api::codehost::PullState;
 use sikemux_view::chat::TriggerWhen;
 use sikemux_view::inbox::InboxRecording;
 use sikemux_view::playbook::RoleRoute;
-use sikemux_view::slice::Collect;
 use sikemux_view::slice::Decision;
-use sikemux_view::slice::Gate;
 use sikemux_view::slice::GoalRule;
-use sikemux_view::slice::NamedFile;
-use sikemux_view::slice::ReportEvery;
 use sikemux_view::slice::SliceState;
-use sikemux_view::slice::Spot;
 use sikemux_view::turn::Landed;
 use sikemux_view::workspace::PullChecks;
 use sikemux_wire::protocol::PermissionMode;
@@ -21,13 +16,6 @@ use sikemux_wire::protocol::PermissionMode;
 #[serde(rename_all = "camelCase")]
 pub struct ChatGoalParams {
     pub agent_id: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GoalReportsParams {
-    pub project: String,
-    pub id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -608,33 +596,6 @@ pub struct UndoOverruleParams {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AnswerCommandParams {
-    pub project: String,
-    pub card: u64,
-    pub assertion: u64,
-    /// The command the person saw, which an answer holds for only while the assertion names it.
-    pub command: String,
-    /// The changed files the person saw, which it holds for only while these are what wait.
-    #[serde(default)]
-    pub files: Vec<NamedFile>,
-    pub accept: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AssertParams {
-    pub project: String,
-    pub card: u64,
-    /// The assertion to correct or retire; none to write a new one.
-    pub assertion: Option<u64>,
-    pub text: Option<String>,
-    pub evidence: Option<Collect>,
-    #[serde(default)]
-    pub retire: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct BoardHandOffParams {
     pub project: String,
     /// What the person typed, which the agent is sent and the slice promises.
@@ -656,20 +617,6 @@ pub struct BoardHandOffParams {
     pub effort: Option<String>,
 }
 
-/// Where the person hands a slice whose owner stalled.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HandOnParams {
-    pub project: String,
-    pub id: u64,
-    /// The agent that takes it; none starts a new one in a checkout of its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<String>,
-    /// The app's launcher a new one starts with; none for the first that works.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launcher: Option<String>,
-}
-
 /// The slice that tracks the work, and the agent doing it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -677,40 +624,4 @@ pub struct HandedOff {
     pub card: u64,
     pub agent: String,
     pub board: ProjectBoard,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReportEveryParams {
-    pub project: String,
-    pub id: u64,
-    /// None stops its reports.
-    #[serde(default)]
-    pub every: Option<ReportEvery>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct BoardPassParams {
-    pub project: String,
-    pub card: u64,
-    pub gate: Gate,
-    /// The project's environment `gate` stands for; a step that is one passes only by this name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment: Option<String>,
-}
-
-/// A change the person asks for on a slice, on a piece of its evidence when given, at `spot`
-/// on it. With `reopens`, they say that change, ticked off, is not done, and `text` may say why.
-#[derive(Serialize, Deserialize)]
-pub struct BoardNoteParams {
-    pub project: String,
-    pub card: u64,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spot: Option<Spot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reopens: Option<u64>,
 }

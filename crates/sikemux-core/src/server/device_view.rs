@@ -19,7 +19,7 @@ use sikemux_process::sync::Locked;
 use tokio::sync::Notify;
 
 use super::connection::{ClientConn, ClientId};
-use super::{access, display, goals, host_stats, inbox, layout, updates, workspace, Core};
+use super::{access, display, host_stats, inbox, layout, updates, workspace, Core};
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::device::{ChiefTarget, DeviceView};
 use sikemux_view::turn::{TurnPhase, TurnState};
@@ -417,7 +417,6 @@ impl DeviceViewCore for Core {
                     .set_shown(self.pictures().turns_of(&agent.agent_id));
             }
         }
-        goals::view_moved(self, &inbox);
         let mut calls = super::person_calls::shown(self);
         super::call_desks::place(self, &mut calls);
         super::person_calls::classify(self, &mut calls);

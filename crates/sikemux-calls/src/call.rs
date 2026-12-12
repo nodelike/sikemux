@@ -10,7 +10,6 @@ crate::calls! {
     "updateAgents" UpdateAgents (crate::agent_updates::UpdateAgents) -> ();
     "installAgent" InstallAgent (crate::agent_updates::InstallAgent) -> ();
     "chatFile" ChatFile (crate::attachments::ChatFileParams) -> crate::attachments::ChatFile;
-    "goalReports" GoalReports (crate::board::GoalReportsParams) -> Vec<sikemux_view::slice::GoalReport>;
     "chatGoalUndo" ChatGoalUndo (crate::board::ChatGoalParams) -> ();
     "openChief" OpenChief (crate::chief::OpenChiefParams) -> crate::chief::OpenedChief;
     "openSpaceChief" OpenSpaceChief (crate::chief::OpenSpaceChiefParams) -> crate::chief::OpenedSpaceChief;
@@ -307,7 +306,6 @@ crate::calls! {
     "pinPicture" PinPicture (sikemux_view::pins::PinPictureParams) -> sikemux_view::pins::PinPicture;
     "agentMessageRows" AgentMessageRows (crate::messages::AgentMessagesParams) -> crate::messages::AgentMessageRows;
     "goalSummary" GoalSummary (sikemux_view::slice::GoalSummaryParams) -> sikemux_view::slice::GoalSummaryView;
-    "goals" Goals (crate::params::NoParams) -> sikemux_view::goals::GoalsView;
     "setDesks" SetDesks (sikemux_view::goals::DesksParams) -> ();
     "memoryAdd" MemoryAdd (crate::memory::MemoryAddParams) -> sikemux_view::memory::MemoryView;
     "commitOwners" CommitOwners (sikemux_view::owners::CommitsParams) -> std::collections::BTreeMap<String, Vec<sikemux_view::owners::AgentOwner>>;
@@ -404,17 +402,12 @@ crate::calls! {
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
     "boardAdd" BoardAdd (crate::board::BoardAddParams) -> crate::board::ProjectBoard;
     "boardHandOff" BoardHandOff (crate::board::BoardHandOffParams) -> crate::board::HandedOff;
-    "boardResumeOwner" BoardResumeOwner (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
-    "boardHandOn" BoardHandOn (crate::board::HandOnParams) -> crate::board::ProjectBoard;
     "boardAddTicket" BoardAddTicket (crate::board::BoardAddTicketParams) -> crate::board::ProjectBoard;
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;
     "boardRemove" BoardRemove (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
     "boardSettings" BoardSettings (crate::board::BoardSettingsParams) -> crate::board::ProjectBoard;
     "boardAuditEvery" BoardAuditEvery (crate::board::AuditEveryParams) -> crate::board::ProjectBoard;
     "boardAuditNow" BoardAuditNow (crate::board::AuditNowParams) -> crate::board::ProjectBoard;
-    "boardReportEvery" BoardReportEvery (crate::board::ReportEveryParams) -> crate::board::ProjectBoard;
-    "boardAssert" BoardAssert (crate::board::AssertParams) -> crate::board::ProjectBoard;
-    "boardAnswerCommand" BoardAnswerCommand (crate::board::AnswerCommandParams) -> crate::board::ProjectBoard;
     "overruleDecision" OverruleDecision (crate::board::OverruleParams) -> crate::board::ProjectBoard;
     "undoOverrule" UndoOverrule (crate::board::UndoOverruleParams) -> crate::board::ProjectBoard;
     "boardDecide" BoardDecide (crate::board::DecideParams) -> crate::board::ProjectBoard;
@@ -425,9 +418,6 @@ crate::calls! {
     "requestOrgRepoApproval" RequestOrgRepoApproval (crate::board::RequestOrgRepoApprovalParams) -> sikemux_view::teammates::TeamSharing;
     "projectSharing" ProjectSharing (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
     "teamSharing" TeamSharing (crate::params::NoParams) -> sikemux_view::teammates::TeamSharing;
-    "boardRetry" BoardRetry (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
-    "boardPass" BoardPass (crate::board::BoardPassParams) -> crate::board::ProjectBoard;
-    "boardNote" BoardNote (crate::board::BoardNoteParams) -> crate::board::ProjectBoard;
     "tasks" Tasks (crate::tasks::ProjectParams) -> crate::tasks::TaskList;
     "plugin" Plugin (crate::plugins::PluginCall) -> crate::plugins::PluginOutcome;
     "chatFind" ChatFind (crate::chat_find::FindParams) -> crate::chat_find::FindAnswer;

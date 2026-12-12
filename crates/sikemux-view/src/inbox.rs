@@ -383,6 +383,48 @@ pub struct AgentShown {
     pub proof: Option<crate::proof::ProofBadge>,
 }
 
+impl AgentShown {
+    pub fn urgency_rank(&self) -> u8 {
+        use crate::turn::TurnPhase;
+        if self.group == AgentGroup::Blocked
+            || matches!(
+                self.turn.as_ref().map(|turn| turn.state),
+                Some(TurnPhase::NeedsYou)
+            )
+        {
+            0
+        } else if self.group == AgentGroup::Working
+            || matches!(
+                self.turn.as_ref().map(|turn| turn.state),
+                Some(TurnPhase::Working | TurnPhase::Waiting)
+            )
+        {
+            1
+        } else if self.group == AgentGroup::Done
+            || self.unread
+            || self.failed
+            || matches!(
+                self.turn.as_ref(),
+                Some(turn)
+                    if (turn.state == TurnPhase::Done && !turn.seen)
+                        || turn.state == TurnPhase::Failed
+            )
+        {
+            2
+        } else {
+            3
+        }
+    }
+
+    pub fn activity_at(&self) -> u64 {
+        let turn_since = self.turn.as_ref().map_or(0, |turn| turn.since);
+        self.active_at
+            .unwrap_or(0)
+            .max(turn_since)
+            .max(self.started_at.unwrap_or(0))
+    }
+}
+
 /// Where an agent's heavy command stands in the host's line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
