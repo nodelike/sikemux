@@ -9,7 +9,9 @@ click 970,862
 open orders.csv
 settle 3
 snap table
-dclick 1011,294
+click 1065,294
+key right
+key enter
 settle 1
 type "Leave with neighbour, side door" 60
 settle 1
@@ -23,7 +25,17 @@ snap edited-text
 open budget.xlsx
 settle 4
 snap workbook
-click 417,92
+move 592,182
+drag 734,302
+settle 1
+snap workbook-range
+click 1001,62
+settle 1
+type "Mark" 30
+settle 1
+snap workbook-find
+key escape
+click 417,875
 settle 2
 snap workbook-monthly
 end 0.5
