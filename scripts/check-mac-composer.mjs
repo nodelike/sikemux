@@ -20,6 +20,7 @@ const ALLOWED_TEXTAREA_FILES = new Set([
 
 const ALLOWED_COMPOSER_STRUCT_FILES = new Set([
   "app/src/chat/composer.rs",
+  "app/src/chat/composer_tests.rs",
   "app/src/chat/composing.rs",
 ]);
 
