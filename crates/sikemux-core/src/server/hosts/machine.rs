@@ -203,15 +203,6 @@ impl HostStatus {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Machine {
-    memory: u64,
-    cores: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct MachineParams {}
-
 #[derive(Serialize, Deserialize)]
 pub(super) struct StatusParams {}
 
@@ -224,19 +215,16 @@ pub(crate) struct PeerStatus {
 #[derive(Default)]
 pub(crate) struct Machines {
     peers: Mutex<HashMap<String, PeerStatus>>,
-    legacy: Mutex<HashMap<String, Machine>>,
     incompatible: Mutex<HashMap<String, u32>>,
 }
 
 impl Machines {
     /// Says `host`'s size, such as `8 GB, 4 cores`, once it has said.
     pub(super) fn of(&self, host: &str) -> Option<String> {
-        if let Some(peer) = self.peers.locked().get(host) {
-            return Some(peer.status.size_label());
-        }
-        let machine = *self.legacy.locked().get(host)?;
-        let memory = (machine.memory + GIB / 2) / GIB;
-        Some(format!("{memory} GB, {} cores", machine.cores))
+        self.peers
+            .locked()
+            .get(host)
+            .map(|peer| peer.status.size_label())
     }
 
     pub(crate) fn get(&self, host: &str) -> Option<HostStatus> {
@@ -277,15 +265,7 @@ impl Machines {
 
     pub(crate) fn forget(&self, host: &str) {
         self.peers.locked().remove(host);
-        self.legacy.locked().remove(host);
         self.incompatible.locked().remove(host);
-    }
-}
-
-pub(super) fn machine_here() -> Machine {
-    Machine {
-        memory: machine::memory().map_or(0, |memory| memory.total),
-        cores: std::thread::available_parallelism().map_or(1, |cores| cores.get() as u32),
     }
 }
 
@@ -699,17 +679,6 @@ async fn fetch_status(core: &Arc<Core>, host: &str) {
             core.hosts()
                 .machines
                 .record_incompatible(host.to_owned(), 1);
-            let legacy = params_of::<asks::Machine>(&MachineParams {});
-            if let Ok(answer) = ask(core, host, asks::Machine::METHOD, legacy, None, ASK_WAIT).await
-            {
-                if let Ok(machine) = serde_json::from_value::<Machine>(answer) {
-                    core.hosts()
-                        .machines
-                        .legacy
-                        .locked()
-                        .insert(host.to_owned(), machine);
-                }
-            }
         }
         Err(_) => {}
     }

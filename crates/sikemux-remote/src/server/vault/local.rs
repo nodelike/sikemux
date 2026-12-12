@@ -46,10 +46,6 @@ pub struct Local {
     pub rules: BTreeMap<String, Rule>,
     #[serde(default)]
     pub floor: Floor,
-    /// This host has opened or written an authenticated v2 key wrap for this vault, so
-    /// unauthenticated v1 wraps are never accepted again.
-    #[serde(default)]
-    pub authenticated_wraps: bool,
 }
 
 /// What an entry holds and who refreshes it, without its secrets.

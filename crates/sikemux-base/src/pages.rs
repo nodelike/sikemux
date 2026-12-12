@@ -20,11 +20,9 @@ use crate::text::one_line;
 pub const FOLDER: &str = "pages";
 
 const ZSTD_LEVEL: i32 = 3;
-const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const BLOBS_FOLDER: &str = "blobs";
 const BLOB_MARKER: &str = ";sikemux-blob=";
 const BLOB_GC_MIN_AGE: Duration = Duration::from_secs(10 * 60);
-const COMPACT_MIN_AGE: Duration = Duration::from_secs(30);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const MIB: u64 = 1024 * 1024;
@@ -167,24 +165,12 @@ pub fn compressed_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.html.zst"))
 }
 
-pub fn plain_file(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("{id}.html"))
-}
-
-/// The stored HTML file for page `id`, preferring the zstd-compressed copy over a legacy `.html`.
 pub fn page_file(dir: &Path, id: &str) -> Option<PathBuf> {
     if !is_page_id(id) {
         return None;
     }
     let compressed = compressed_file(dir, id);
-    if compressed.is_file() {
-        return Some(compressed);
-    }
-    let plain = plain_file(dir, id);
-    if plain.is_file() {
-        return Some(plain);
-    }
-    None
+    compressed.is_file().then_some(compressed)
 }
 
 fn blobs_dir(dir: &Path) -> PathBuf {
@@ -277,31 +263,22 @@ fn hydrate_html<'a>(dir: Option<&Path>, html: &'a str) -> Cow<'a, str> {
 
 fn read_raw_html_file(path: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
-    let decoded = if is_compressed_page(path) || bytes.starts_with(&ZSTD_MAGIC) {
-        zstd::stream::decode_all(bytes.as_slice())?
-    } else {
-        bytes
-    };
+    let decoded = zstd::stream::decode_all(bytes.as_slice())?;
     String::from_utf8(decoded)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-/// Reads a stored page file (zstd-compressed `.html.zst` or legacy `.html`) and restores any
-/// deduplicated inline assets into self-contained HTML.
 pub fn read_file_html(path: &Path) -> std::io::Result<String> {
     let html = read_raw_html_file(path)?;
     Ok(hydrate_html(path.parent(), &html).into_owned())
 }
 
-/// Reads page `id` from `dir`, handling both `.html.zst` and legacy `.html` files transparently.
 pub fn read_html(dir: &Path, id: &str) -> std::io::Result<String> {
     let path = page_file(dir, id)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "page not found"))?;
     read_file_html(&path)
 }
 
-/// Writes page `id` into `dir` as a zstd-compressed `.html.zst` with deduplicated binary blobs,
-/// atomically replacing any previous version and removing a legacy uncompressed `.html`.
 pub fn write_compressed_html(dir: &Path, id: &str, html: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let dehydrated = dehydrate_html(dir, html)?;
@@ -316,66 +293,16 @@ pub fn write_compressed_html(dir: &Path, id: &str, html: &str) -> std::io::Resul
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
-    let _ = std::fs::remove_file(plain_file(dir, id));
     Ok(target)
 }
 
 /// Deletes every file belonging to page `id` in `dir`.
 pub fn remove_page_files(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(compressed_file(dir, id));
-    let _ = std::fs::remove_file(plain_file(dir, id));
     let _ = std::fs::remove_file(dir.join(format!("{id}.jpg")));
     let _ = std::fs::remove_file(written_in_file(dir, id));
     let _ = std::fs::remove_file(source_file(dir, id));
     let _ = std::fs::remove_dir_all(media_folder(dir, id));
-}
-
-/// Compresses legacy uncompressed `{id}.html` files in `dir` into `{id}.html.zst` with
-/// content-addressed asset deduplication. Returns how many pages were compacted.
-pub fn compact_dir(dir: &Path) -> usize {
-    compact_dir_older_than(dir, COMPACT_MIN_AGE)
-}
-
-fn compact_dir_older_than(dir: &Path, min_age: Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut compacted = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(id) = name.strip_suffix(".html").filter(|id| is_page_id(id)) else {
-            continue;
-        };
-        if compressed_file(dir, id).is_file() {
-            let _ = std::fs::remove_file(&path);
-            compacted += 1;
-            continue;
-        }
-        if !min_age.is_zero() {
-            let too_recent = entry
-                .metadata()
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age < min_age);
-            if too_recent {
-                continue;
-            }
-        }
-        let Ok(html) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if write_compressed_html(dir, id, &html).is_ok() {
-            compacted += 1;
-        }
-    }
-    compacted
 }
 
 /// Deletes blobs in `{dir}/blobs/` that no surviving page references and are old enough not to
@@ -424,10 +351,7 @@ fn gc_blobs_older_than(dir: &Path, min_age: Duration) -> usize {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let is_page = name
-            .strip_suffix(".html.zst")
-            .or_else(|| name.strip_suffix(".html"))
-            .is_some_and(is_page_id);
+        let is_page = name.strip_suffix(".html.zst").is_some_and(is_page_id);
         if !is_page {
             continue;
         }
@@ -780,33 +704,19 @@ pub fn written_in(dir: &Path, id: &str) -> Option<PathBuf> {
 /// The title of page `id` kept in `dir`, as its `<title>` names it; none when no such page is kept.
 pub fn title(dir: &Path, id: &str) -> Option<String> {
     let path = page_file(dir, id)?;
-    let page = if is_compressed_page(&path) {
-        let file = std::fs::File::open(&path).ok()?;
-        let mut decoder = zstd::stream::read::Decoder::new(file).ok()?;
-        let mut head = Vec::new();
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(&mut decoder, HEAD_BYTES),
-            &mut head,
-        )
-        .ok()?;
-        let head_text = String::from_utf8_lossy(&head);
-        if head_text.to_ascii_lowercase().contains("</title") {
-            head_text.into_owned()
-        } else {
-            read_raw_html_file(&path).ok()?
-        }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut decoder = zstd::stream::read::Decoder::new(file).ok()?;
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut decoder, HEAD_BYTES),
+        &mut head,
+    )
+    .ok()?;
+    let head_text = String::from_utf8_lossy(&head);
+    let page = if head_text.to_ascii_lowercase().contains("</title") {
+        head_text.into_owned()
     } else {
-        let mut head = Vec::new();
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(std::fs::File::open(&path).ok()?, HEAD_BYTES),
-            &mut head,
-        )
-        .ok()?;
-        let head = String::from_utf8_lossy(&head);
-        match head.to_ascii_lowercase().contains("</title") {
-            true => head.into_owned(),
-            false => std::fs::read_to_string(&path).ok()?,
-        }
+        read_raw_html_file(&path).ok()?
     };
     let start = page.to_ascii_lowercase().find("<title")?;
     let (_, rest) = page.get(start..)?.split_once('>')?;
@@ -2136,7 +2046,7 @@ mod tests {
         let page = publish(&kept, &source, "Draft").unwrap();
         std::fs::remove_file(dir.path().join("ademark.mp4")).unwrap();
         assert!(compressed_file(&kept, &page.id).is_file());
-        assert!(!plain_file(&kept, &page.id).exists());
+        assert!(!kept.join(format!("{}.html", page.id)).exists());
         let html = read_html(&kept, &page.id).unwrap();
         let video = format!("{}/0-ademark.mp4", page.id);
         assert!(html.contains(&format!("src=\"{video}\"")), "{html}");
@@ -2251,16 +2161,6 @@ mod tests {
         assert_eq!(gc_blobs_older_than(&kept, Duration::ZERO), 1);
         assert_eq!(std::fs::read_dir(blobs_dir(&kept)).unwrap().count(), 1);
         assert_eq!(read_html(&kept, &page_b.id).unwrap(), expected_b);
-
-        // Legacy uncompressed `.html` files read cleanly and compact in place.
-        let legacy_id = "0123456789abcdef0123456789abcdef";
-        std::fs::write(plain_file(&kept, legacy_id), &expected_a).unwrap();
-        assert_eq!(read_html(&kept, legacy_id).unwrap(), expected_a);
-        assert_eq!(title(&kept, legacy_id).as_deref(), Some("Report A"));
-        assert_eq!(compact_dir_older_than(&kept, Duration::ZERO), 1);
-        assert!(compressed_file(&kept, legacy_id).is_file());
-        assert!(!plain_file(&kept, legacy_id).exists());
-        assert_eq!(read_html(&kept, legacy_id).unwrap(), expected_a);
     }
 
     #[test]

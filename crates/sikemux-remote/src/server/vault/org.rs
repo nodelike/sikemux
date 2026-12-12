@@ -56,13 +56,7 @@ const SERVICE: &str = if cfg!(debug_assertions) {
     "sikemux-org-vaults"
 };
 const ITEM: &str = "org-vaults";
-/// Where builds that keep the trusted hosts in the same item look for it.
-const ITEM_BEFORE: &str = "org-keys";
-/// Where builds that seal the key for hosts nobody let in look for it.
-const ITEM_FIRST: &str = "orgs";
 const ENTRIES_FOLDER: &str = "org-vault-entries";
-/// Where the first builds keep the entries, and clear away what their key does not open.
-const ENTRIES_FOLDER_BEFORE: &str = "org-vaults";
 
 /// What a model-key entry holds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,9 +180,6 @@ struct KeptKey {
     proved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<String>,
-    /// Kept in an item of its own, and here only by earlier builds.
-    #[serde(default, rename = "pins", skip_serializing)]
-    moving: Option<Pins>,
     #[serde(skip)]
     pins: Pins,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,7 +198,6 @@ impl Copy {
                         vetted: held.vetted,
                         proved: held.proved,
                         made: held.made.clone(),
-                        moving: None,
                         pins: Pins::default(),
                         code: held.code,
                     };
@@ -222,17 +212,6 @@ fn entries_file(data_dir: &Path, org: &str) -> PathBuf {
     data_dir
         .join(ENTRIES_FOLDER)
         .join(URL_SAFE_NO_PAD.encode(org))
-}
-
-/// Moves the entries kept where earlier builds look, unless this one kept its own since.
-fn move_entries(data_dir: &Path) -> std::io::Result<()> {
-    let before = data_dir.join(ENTRIES_FOLDER_BEFORE);
-    let folder = data_dir.join(ENTRIES_FOLDER);
-    match (before.exists(), folder.exists()) {
-        (true, false) => std::fs::rename(before, folder),
-        (true, true) => std::fs::remove_dir_all(before),
-        (false, _) => Ok(()),
-    }
 }
 
 fn entries_context(account: &str, org: &str, generation: i64) -> String {
@@ -530,35 +509,15 @@ fn pins_item(account: &str, org: &str) -> String {
     format!("org-hosts-{}", hex::encode(Sha256::digest(of.as_bytes())))
 }
 
-/// The secret store's copy, moved first from where earlier builds kept it. The first builds' key
-/// may have been sealed for any host, so it counts as not vetted whatever its mark says.
 fn read_keys(service: &str) -> CoreResult<Option<Keys>> {
     let failed = |error: sikemux_keychain::KeychainError| CoreError::from(error.to_string());
-    let read = |item| -> CoreResult<Option<Keys>> {
-        Ok(sikemux_keychain::read(service, item)
-            .map_err(failed)?
-            .and_then(|text| URL_SAFE_NO_PAD.decode(text.trim()).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
-    };
-    let mut keys = read(ITEM)?;
-    let moved = keys.is_none();
-    if moved {
-        keys = read(ITEM_BEFORE)?;
-    }
-    if keys.is_none() {
-        keys = read(ITEM_FIRST)?;
-        for key in keys.iter_mut().flat_map(|keys| keys.orgs.values_mut()) {
-            key.vetted = false;
-        }
-    }
+    let mut keys: Option<Keys> = sikemux_keychain::read(service, ITEM)
+        .map_err(failed)?
+        .and_then(|text| URL_SAFE_NO_PAD.decode(text.trim()).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     if let Some(keys) = &mut keys {
         for (org, key) in &mut keys.orgs {
             let item = pins_item(&keys.account, org);
-            if moved {
-                key.pins = key.moving.take().unwrap_or_default();
-                sikemux_keychain::write(service, &item, &key.pins.text()?).map_err(failed)?;
-                continue;
-            }
             let pins = (sikemux_keychain::read(service, &item).map_err(failed)?)
                 .and_then(|text| Pins::read(&text));
             // Without the hosts it trusted, the key is read again only from a sealed copy.
@@ -567,13 +526,6 @@ fn read_keys(service: &str) -> CoreResult<Option<Keys>> {
             }
             key.pins = pins.unwrap_or_default();
         }
-    }
-    if let Some(keys) = keys.as_ref().filter(|_| moved) {
-        let text = URL_SAFE_NO_PAD.encode(serde_json::to_vec(keys)?);
-        sikemux_keychain::write(service, ITEM, &text).map_err(failed)?;
-    }
-    for item in [ITEM_BEFORE, ITEM_FIRST] {
-        sikemux_keychain::delete(service, item).map_err(failed)?;
     }
     Ok(keys)
 }
@@ -586,9 +538,6 @@ async fn load(core: &Core, account: &str) -> CoreResult<()> {
     let data_dir = core.data_dir().clone();
     let copy = blocking(move || {
         let keys = read_keys(SERVICE)?;
-        if let Some(data_dir) = &data_dir {
-            move_entries(data_dir)?;
-        }
         Ok(keys.map(|keys| Copy {
             orgs: (keys.orgs.iter())
                 .map(|(org, key)| {
@@ -684,7 +633,6 @@ async fn keep(core: &Core, account: Option<&str>) -> CoreResult<()> {
         let Some(data_dir) = data_dir else {
             return Ok(());
         };
-        move_entries(&data_dir)?;
         write_entries(&data_dir, was.as_ref(), now.as_ref())
     })
     .await?;
@@ -2269,7 +2217,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_key_kept_where_earlier_builds_read_it_moves_with_the_hosts_trusted() {
+    fn missing_pins_drops_cached_org_key() {
         let service = format!("sikemux-org-vaults-test-{}", std::process::id());
         let keys = Keys {
             account: "account".to_owned(),
@@ -2281,7 +2229,6 @@ mod tests {
                     vetted: true,
                     proved: true,
                     made: None,
-                    moving: None,
                     pins: Pins::default(),
                     code: None,
                 },
@@ -2289,26 +2236,20 @@ mod tests {
         };
         let mut pins = Pins::default();
         pins.let_in("host", "member", 1);
-        let mut kept = serde_json::to_value(&keys).unwrap();
-        kept["orgs"]["org"]["pins"] = serde_json::to_value(&pins).unwrap();
-        let text = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&kept).unwrap());
-        let first = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&keys).unwrap());
-        for (item, text, vetted, pins) in [
-            (ITEM_BEFORE, text, true, pins),
-            (ITEM_FIRST, first, false, Pins::default()),
-        ] {
-            sikemux_keychain::write(&service, item, &text).unwrap();
-            for _ in 0..2 {
-                let moved = read_keys(&service).unwrap().unwrap();
-                assert_eq!(moved.orgs["org"].key, Some([7; 32]));
-                assert_eq!(moved.orgs["org"].vetted, vetted);
-                assert!(moved.orgs["org"].pins == pins);
-                assert!(sikemux_keychain::read(&service, item).unwrap().is_none());
-            }
-            sikemux_keychain::delete(&service, &pins_item("account", "org")).unwrap();
-            let without = read_keys(&service).unwrap().unwrap();
-            assert_eq!(without.orgs["org"].key, None);
-            sikemux_keychain::delete(&service, ITEM).unwrap();
-        }
+        let text = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&keys).unwrap());
+        sikemux_keychain::write(&service, ITEM, &text).unwrap();
+        sikemux_keychain::write(
+            &service,
+            &pins_item("account", "org"),
+            &pins.text().unwrap(),
+        )
+        .unwrap();
+        let read = read_keys(&service).unwrap().unwrap();
+        assert_eq!(read.orgs["org"].key, Some([7; 32]));
+        assert!(read.orgs["org"].pins == pins);
+        sikemux_keychain::delete(&service, &pins_item("account", "org")).unwrap();
+        let without = read_keys(&service).unwrap().unwrap();
+        assert_eq!(without.orgs["org"].key, None);
+        sikemux_keychain::delete(&service, ITEM).unwrap();
     }
 }

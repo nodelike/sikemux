@@ -8,7 +8,6 @@ use sikemux_view::slice::Decision;
 
 use super::{Core, Held};
 use crate::server::access::Peer;
-use crate::server::board::goal;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::parts::Parts;
 
@@ -277,46 +276,6 @@ pub(super) fn sign_rule(
     held.spec.refresh_prefix_hash(&held.rules, &held.decisions);
 }
 
-/// Hydrates legacy board decisions once into the unified project Kernel Spec ledger if the ledger
-/// has no decisions yet.
-pub(super) fn ensure_hydrated(core: &Core, project: &str) {
-    let needs_hydration = {
-        let state = core.memory().state.locked();
-        let key = state.key_of(project);
-        state
-            .held
-            .get(&key)
-            .is_none_or(|held| held.decisions.is_empty())
-    };
-    if !needs_hydration {
-        return;
-    }
-    let board_decisions = goal::all_raw(core, project);
-    if board_decisions.is_empty() {
-        return;
-    }
-    let mut state = core.memory().state.locked();
-    let key = state.key_of(project);
-    let held = state
-        .held
-        .entry(key.clone())
-        .or_insert_with(|| Held::new(&key, Store::Project));
-    if held.decisions.is_empty() {
-        let count = board_decisions.len() as u64;
-        held.decisions = board_decisions;
-        held.spec.append(
-            SpecKind::Decision,
-            count,
-            SpecAction::Synced,
-            SpecSigner::LocalPerson,
-            epoch_ms(),
-            &format!("hydrated:{count}"),
-        );
-        held.spec.refresh_prefix_hash(&held.rules, &held.decisions);
-        core.memory().save(&mut state, &key);
-    }
-}
-
 /// Syncs a board decision mutation into the unified signed Kernel Spec ledger, advancing the
 /// cache-safe delta stream and notifying Playbook clients.
 pub(crate) fn on_board_decisions_changed(
@@ -369,7 +328,6 @@ pub(crate) fn on_board_decisions_changed(
 
 /// All non-superseded decisions in the unified Kernel Spec ledger for `project`, newest first.
 pub(crate) fn all_decisions(core: &Core, project: &str) -> Vec<Decision> {
-    ensure_hydrated(core, project);
     let state = core.memory().state.locked();
     let key = state.key_of(project);
     let mut decisions: Vec<Decision> = state
@@ -389,7 +347,6 @@ pub(crate) fn all_decisions(core: &Core, project: &str) -> Vec<Decision> {
 
 /// Standing decisions in the unified Kernel Spec ledger for `project`, oldest first.
 pub(crate) fn standing_decisions(core: &Core, project: &str) -> Vec<Decision> {
-    ensure_hydrated(core, project);
     let state = core.memory().state.locked();
     let key = state.key_of(project);
     state
@@ -435,7 +392,6 @@ pub(crate) fn for_playbook(
     project: &str,
     peer: &Peer,
 ) -> (Vec<Entry>, Vec<Entry>, Vec<Decision>, Option<String>) {
-    ensure_hydrated(core, project);
     let (rules, notes) = super::for_playbook(core, project, peer);
     let decisions = all_decisions(core, project);
     let digest = {

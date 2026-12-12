@@ -898,9 +898,6 @@ pub(crate) fn search_index(
     query: &str,
     limit: usize,
 ) -> Vec<index::SearchHit> {
-    if kind.is_none_or(|kind| kind == index::EntryKind::Decision) {
-        spec::ensure_hydrated(core, project);
-    }
     let (own, applying) = {
         let state = core.memory().state.locked();
         let applying: Vec<String> = state

@@ -167,7 +167,7 @@ async fn compressed_pages_are_decompressed_over_loopback() {
     std::fs::write(&source, "<!doctype html><p>zstd page</p>").unwrap();
     let published = sikemux_base::pages::publish(&pages, &source, "Card").unwrap();
     let zst_path = sikemux_base::pages::compressed_file(&pages, &published.id);
-    let legacy_path = sikemux_base::pages::plain_file(&pages, &published.id);
+    let legacy_path = pages.join(format!("{}.html", published.id));
     assert!(zst_path.is_file());
     assert!(!legacy_path.exists());
 

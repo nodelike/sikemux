@@ -118,8 +118,6 @@ pub struct State {
     left_out: BTreeSet<String>,
     /// The key is due to be replaced but this host holds off, as it last read the vault.
     rotation_held: bool,
-    /// This host has opened or written an authenticated v2 key wrap for this vault.
-    authenticated_wraps: bool,
 }
 
 impl State {

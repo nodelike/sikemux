@@ -219,7 +219,7 @@ pub(super) async fn open(
         false
     };
     check_recovery_key(core, account, &vault.recovery_key).await?;
-    let (mut floor, pinned, authenticated_wraps) = check_floor(core, account, &vault).await?;
+    let (mut floor, pinned) = check_floor(core, account, &vault).await?;
     if !pinned || floor.generation < vault.generation {
         floor.generation = vault.generation;
         save_floor(core, account, &vault.recovery_key, floor.clone()).await?;
@@ -228,15 +228,7 @@ pub(super) async fn open(
     let held = held_key(core, account, &vault.recovery_key, vault.generation).await;
     let opened = match (vault.key.as_deref(), held) {
         (Some(_), Some(key)) => Some(OpenedWrap::Kept(key)),
-        (Some(wrapped), None) => open_wrap(
-            wrapped,
-            secret,
-            pq.as_ref(),
-            account,
-            &vault,
-            me,
-            !authenticated_wraps,
-        ),
+        (Some(wrapped), None) => open_wrap(wrapped, secret, pq.as_ref(), account, &vault, me),
         (None, _) => None,
     };
     let key = opened.map(OpenedWrap::key);
@@ -258,9 +250,6 @@ pub(super) async fn open(
             .map(|host| (host.key, host.name))
             .collect();
         state.key = key;
-        if authenticated_wraps {
-            state.authenticated_wraps = true;
-        }
         state.status = if key.is_some() {
             Status::Open
         } else {
@@ -279,10 +268,6 @@ pub(super) async fn open(
     let Some(key) = key else { return Ok(None) };
     if !matches!(opened, Some(OpenedWrap::Kept(_))) {
         keep_key(core, account, &vault.recovery_key, vault.generation, &key).await;
-        if !authenticated_wraps {
-            core.vault().state.locked().authenticated_wraps = true;
-            save_authenticated_wraps(core, account, &vault.recovery_key).await?;
-        }
     }
     let needs_pq_rotation = pq_ready
         && vault
@@ -294,18 +279,6 @@ pub(super) async fn open(
     {
         core.vault().wake();
         return Ok(None);
-    }
-    if matches!(opened, Some(OpenedWrap::LegacyV1(_))) {
-        upgrade_own_wrap(
-            core,
-            account,
-            secret,
-            vault.generation,
-            me,
-            &key,
-            pq_keys.get(me),
-        )
-        .await?;
     }
     if !vault.waiting.is_empty() {
         add_keys(core, account, secret, &vault, &key, &pq_keys).await?;
@@ -348,13 +321,8 @@ async fn check_recovery_key(core: &Core, account: &str, recovery_key: &str) -> C
 }
 
 /// Refuses a vault whose key is an earlier generation than this host last read, and hands
-/// back the floor it holds the vault's entries to, whether it has kept one for this vault, and
-/// whether authenticated v2 wraps have been established for it.
-async fn check_floor(
-    core: &Core,
-    account: &str,
-    vault: &Remote,
-) -> CoreResult<(Floor, bool, bool)> {
+/// back the floor it holds the vault's entries to and whether it has kept one for this vault.
+async fn check_floor(core: &Core, account: &str, vault: &Remote) -> CoreResult<(Floor, bool)> {
     let data_dir = core.data_dir().clone();
     let (account, recovery_key) = (account.to_owned(), vault.recovery_key.clone());
     let kept = blocking(move || {
@@ -363,8 +331,6 @@ async fn check_floor(
     })
     .await?;
     let pinned = kept.is_some();
-    let authenticated_wraps = kept.as_ref().is_some_and(|local| local.authenticated_wraps)
-        || core.vault().state.locked().authenticated_wraps;
     let floor = kept.map(|local| local.floor).unwrap_or_default();
     if !floor.takes_generation(vault.generation) {
         return Err(format!(
@@ -373,7 +339,7 @@ async fn check_floor(
         )
         .into());
     }
-    Ok((floor, pinned, authenticated_wraps))
+    Ok((floor, pinned))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,20 +347,18 @@ enum OpenedWrap {
     Kept(Key),
     V3(Key),
     V2(Key),
-    LegacyV1(Key),
 }
 
 impl OpenedWrap {
     fn key(self) -> Key {
         match self {
-            Self::Kept(key) | Self::V3(key) | Self::V2(key) | Self::LegacyV1(key) => key,
+            Self::Kept(key) | Self::V3(key) | Self::V2(key) => key,
         }
     }
 }
 
 /// Opens the key wrapped for this host. A v3 or v2 wrap naming its sealer is taken only from this
-/// host or one the vault lists as holding the key. Unauthenticated v1 wraps are accepted only while
-/// migrating an existing pre-v2 vault (`allow_v1 = true`).
+/// host or one the vault lists as holding the key.
 fn open_wrap(
     wrapped: &str,
     secret: &Key,
@@ -402,7 +366,6 @@ fn open_wrap(
     account: &str,
     vault: &Remote,
     me: &str,
-    allow_v1: bool,
 ) -> Option<OpenedWrap> {
     if seal::is_v3_envelope(wrapped) {
         let pq = pq?;
@@ -413,19 +376,7 @@ fn open_wrap(
     }
     let context = seal::host_wrap_context(account, vault.generation, me);
     let holders = std::iter::once(me).chain(vault.holders.iter().map(String::as_str));
-    if let Some(key) = seal::unwrap_from_holder(wrapped, secret, &context, holders) {
-        return Some(OpenedWrap::V2(key));
-    }
-    if allow_v1 {
-        if let Some(key) = seal::unwrap(
-            wrapped,
-            secret,
-            &seal::wrap_context(account, vault.generation, me),
-        ) {
-            return Some(OpenedWrap::LegacyV1(key));
-        }
-    }
-    None
+    seal::unwrap_from_holder(wrapped, secret, &context, holders).map(OpenedWrap::V2)
 }
 
 async fn held_key(core: &Core, account: &str, vault: &str, generation: i64) -> Option<Key> {
@@ -463,39 +414,6 @@ async fn keep_key(core: &Core, account: &str, vault: &str, generation: i64, key:
     if let Err(error) = saved {
         eprintln!("sikemux core: the account vault's key was not kept in the keychain: {error}");
     }
-}
-
-async fn save_authenticated_wraps(core: &Core, account: &str, vault: &str) -> CoreResult<()> {
-    let data_dir = core.data_dir().clone();
-    let (account, vault) = (account.to_owned(), vault.to_owned());
-    blocking(move || {
-        let mut local = local::load(data_dir.as_deref(), &account, &vault);
-        if !local.authenticated_wraps {
-            local.authenticated_wraps = true;
-            local::save(data_dir.as_deref(), &local).map_err(CoreError::from)?;
-        }
-        Ok(())
-    })
-    .await
-}
-
-async fn upgrade_own_wrap(
-    core: &Arc<Core>,
-    account: &str,
-    secret: &Key,
-    generation: i64,
-    me: &str,
-    key: &Key,
-    my_pq: Option<&PqPublicKey>,
-) -> CoreResult<()> {
-    let mine = wrap_for(key, secret, account, generation, me, my_pq)
-        .ok_or_else(|| CoreError::from("the vault's key could not be wrapped for this host"))?;
-    let add = VaultKeysAdd {
-        generation,
-        keys: vec![mine],
-    };
-    host_request(core, Method::PUT, "/v1/vault/keys", Some(json!(add))).await?;
-    Ok(())
 }
 
 /// Saves `floor` at once, for when it moves in a round that may not reach its end.
@@ -1647,10 +1565,9 @@ mod tests {
                 account,
                 &vault,
                 &recipient_key,
-                false,
             ),
             Some(OpenedWrap::V2(vault_key)),
-            "v2 wrap from a listed holder must open with v1 disabled"
+            "v2 wrap from a listed holder must open"
         );
 
         let from_rogue =
@@ -1663,7 +1580,6 @@ mod tests {
                 account,
                 &vault,
                 &recipient_key,
-                false,
             ),
             None,
             "v2 wrap from an unlisted sealer must be rejected"
@@ -1683,23 +1599,9 @@ mod tests {
                 account,
                 &vault,
                 &recipient_key,
-                false,
             ),
             None,
-            "unauthenticated v1 wrap must be rejected once v2 is established"
-        );
-        assert_eq!(
-            open_wrap(
-                &v1_downgrade,
-                &recipient_secret,
-                None,
-                account,
-                &vault,
-                &recipient_key,
-                true,
-            ),
-            Some(OpenedWrap::LegacyV1(vault_key)),
-            "pre-v2 vaults still open as LegacyV1 for one-time self-upgrade"
+            "unauthenticated v1 wrap must be rejected"
         );
     }
 
@@ -1761,7 +1663,6 @@ mod tests {
                 account,
                 &vault,
                 &upgraded_key,
-                false,
             ),
             Some(OpenedWrap::V3(vault_key))
         );
@@ -1773,7 +1674,6 @@ mod tests {
                 account,
                 &vault,
                 &upgraded_key,
-                false,
             ),
             None,
             "v3 wrap must not open without host ML-KEM-768 decapsulation key"
@@ -1797,7 +1697,6 @@ mod tests {
                 account,
                 &vault,
                 &legacy_key,
-                false,
             ),
             Some(OpenedWrap::V2(vault_key)),
             "legacy host without PQ key still receives and opens v2 wrap"

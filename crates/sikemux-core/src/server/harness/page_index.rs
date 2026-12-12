@@ -1276,14 +1276,12 @@ fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), Str
 }
 
 /// Indexes the pages kept before the index, then each hour marks the pages whose call settled,
-/// throws away those whose time is up, and reclaims unreferenced deduplicated assets. On startup,
-/// legacy uncompressed `.html` pages are compacted on a background thread.
+/// throws away those whose time is up, and reclaims unreferenced deduplicated assets.
 pub(crate) async fn serve(core: std::sync::Arc<super::Core>, data_dir: PathBuf) {
     let pages = data_dir.join(crate::pages::FOLDER);
     let mut ticker = tokio::time::interval(SWEEP_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut filled = false;
-    let mut compacted = false;
     loop {
         ticker.tick().await;
         let open_calls = core.harness().questions.open_ids();
@@ -1306,18 +1304,6 @@ pub(crate) async fn serve(core: std::sync::Arc<super::Core>, data_dir: PathBuf) 
         .map_err(|error| error.to_string())
         .and_then(|swept| swept);
         filled = true;
-        if !compacted {
-            compacted = true;
-            let pages_dir = pages.clone();
-            let _ = std::thread::Builder::new()
-                .name("pages-compact".into())
-                .spawn(move || {
-                    let count = crate::pages::compact_dir(&pages_dir);
-                    if count > 0 {
-                        crate::pages::gc_blobs(&pages_dir);
-                    }
-                });
-        }
         match swept {
             Ok((true, _)) => core.changed(What::Read(Topic::Pages)),
             Ok((false, _)) => {}

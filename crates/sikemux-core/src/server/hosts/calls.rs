@@ -64,7 +64,6 @@ host_asks! {
     TakeChat "takeChat" chat_move::TakeChat;
     Receipt "receipt" ReceiptParams;
     Workers "workers" route::WorkersParams;
-    Machine "machine" machine::MachineParams;
     Status "status" machine::StatusParams;
     LeadMoved "leadMoved" rehome::LeadMovedParams;
     HandOffChief "handOffChief" rehome::HandOffParams;
@@ -220,10 +219,6 @@ async fn dispatch(
         Permit::METHOD => answered(route::permit_here(core, host, read::<Permit>(params)?)),
         Act::METHOD => answered(route::act_here(core, read::<Act>(params)?).await),
         Workers::METHOD => route::workers_here(core, host, read::<Workers>(params)?),
-        Machine::METHOD => {
-            read::<Machine>(params)?;
-            serde_json::to_value(machine::machine_here()).map_err(|error| error.to_string())
-        }
         Status::METHOD => {
             read::<Status>(params)?;
             machine::status_answer(core).await

@@ -257,15 +257,6 @@ pub fn standing(core: &Core, project: &str) -> Vec<Decision> {
         .unwrap_or_default()
 }
 
-/// All decisions kept on the board for `project` (including retired/superseded), for one-time
-/// hydration into the unified Kernel Spec ledger.
-pub fn all_raw(core: &Core, project: &str) -> Vec<Decision> {
-    let state = core.boards().state.locked();
-    (state.of(project))
-        .map(|board| board.decided.decisions.clone())
-        .unwrap_or_default()
-}
-
 /// The project's decisions (standing and overruled, excluding superseded), newest first.
 pub fn all_decisions(core: &Core, project: &str) -> Vec<Decision> {
     let state = core.boards().state.locked();
