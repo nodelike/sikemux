@@ -39,12 +39,15 @@ settle 10
 key cmd-j
 hold 2
 settle 2
+# Filmed frames let the desk finish sliding out, so the click lands where the button rests.
+wait 0.3
 click "Asks · 1"
 move 900,560 0.2
 settle 3
 snap host-sign-in-asks
 click "Sign in on temple"
 settle 4
+wait 0.3
 click "Paste code"
 settle 1
 type "4821"
