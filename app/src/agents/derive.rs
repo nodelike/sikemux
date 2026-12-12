@@ -1,0 +1,706 @@
+use std::collections::{HashMap, HashSet};
+
+use sikemux_view::device::RecentInfo;
+use sikemux_view::inbox::RemoteAgent;
+use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
+use sikemux_wire::protocol::AgentGroup;
+
+use crate::agents::rows::AgentRow;
+use crate::agents::tree;
+use crate::hosts::Place;
+use crate::workbench::Workbench;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct TreeKey {
+    view_rev: u64,
+    all_projects: bool,
+    all_harnesses: bool,
+    tag: Option<String>,
+    filter: String,
+    launcher_choice: Option<String>,
+    folded_teams_rev: u64,
+    older: Option<(String, String, u64)>,
+}
+
+#[derive(Clone)]
+pub(super) struct Fold {
+    pub(super) open: bool,
+    pub(super) count: usize,
+}
+
+pub(super) struct HeadSection {
+    pub(super) project: ProjectInfo,
+    pub(super) chief: Option<AgentRow>,
+    pub(super) fold_id: String,
+    pub(super) fold: Option<Fold>,
+    pub(super) team_needs_you: bool,
+    pub(super) team: Vec<tree::Placed>,
+}
+
+pub(super) enum FeedTree {
+    Chief(Box<HeadSection>),
+    Own(Vec<tree::Placed>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TreeSortKey {
+    activity: std::cmp::Reverse<u64>,
+    empty_chief: bool,
+    urgency: u8,
+    seq: usize,
+}
+
+pub(crate) struct DerivedAgents {
+    pub(super) key: TreeKey,
+    pub(super) snoozed: Vec<tree::Placed>,
+    pub(super) agents: Vec<AgentRow>,
+    pub(super) chief_led: HashSet<String>,
+    pub(super) trees: Vec<FeedTree>,
+    pub(super) multi_project: bool,
+    pub(super) pinned_teams: HashMap<String, Vec<tree::Placed>>,
+    pub(super) held_ids: HashSet<String>,
+}
+
+pub(super) fn tree_key(bench: &Workbench) -> TreeKey {
+    TreeKey {
+        view_rev: bench.view_rev,
+        all_projects: bench.rails.all_projects,
+        all_harnesses: bench.rails.all_harnesses,
+        tag: bench.rails.tag.clone(),
+        filter: bench.filter_text().to_owned(),
+        launcher_choice: bench.launcher_choice.clone(),
+        folded_teams_rev: bench.rails.folded_teams_rev,
+        older: bench
+            .older
+            .as_ref()
+            .map(|older| (older.project.clone(), older.query.clone(), older.rev)),
+    }
+}
+
+struct TreeInput<'a> {
+    listed: Vec<AgentRow>,
+    pins: &'a [&'a RecentInfo],
+    projects: Vec<ProjectInfo>,
+    scope_copies: Vec<(Place, String)>,
+    all_projects: bool,
+    teams: bool,
+}
+
+struct DerivedTree {
+    snoozed: Vec<tree::Placed>,
+    agents: Vec<AgentRow>,
+    chief_led: HashSet<String>,
+    trees: Vec<FeedTree>,
+    multi_project: bool,
+    pinned_teams: HashMap<String, Vec<tree::Placed>>,
+    held_ids: HashSet<String>,
+    active: Vec<AgentRow>,
+}
+
+pub(crate) struct ProjectAgents {
+    pub open: Vec<AgentRow>,
+    pub(super) trees: Vec<FeedTree>,
+    pub(super) snoozed: Vec<tree::Placed>,
+    pub(super) teams: bool,
+}
+
+impl ProjectAgents {
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+}
+
+fn agent_matches_query(agent: &AgentRow, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    agent.title.to_lowercase().contains(query)
+        || agent
+            .name
+            .as_deref()
+            .is_some_and(|name| name.to_lowercase().contains(query))
+        || agent.provider.to_lowercase().contains(query)
+        || (agent.chief && super::rows::chief_role().to_lowercase().contains(query))
+}
+
+pub(crate) fn project_agents(
+    bench: &Workbench,
+    project: &ProjectInfo,
+    query: &str,
+) -> ProjectAgents {
+    let place = bench.place();
+    let folded = bench.folded_of(&place, &project.id);
+    let scope_copies = match &folded {
+        Some(folded) => (folded.copies.iter())
+            .map(|copy| (copy.place.clone(), copy.project.clone()))
+            .collect(),
+        None => vec![(place.clone(), project.id.clone())],
+    };
+    let mut listed = match &folded {
+        Some(folded) => bench.agents_of_folded(folded),
+        None => bench.agents_at(&place, &project.id),
+    };
+    if !query.is_empty() {
+        listed.retain(|agent| agent_matches_query(agent, query));
+    }
+    let teams = query.is_empty();
+    let projects = if teams || listed.iter().any(|agent| agent.chief) {
+        vec![project.clone()]
+    } else {
+        Vec::new()
+    };
+    let derived = derive_trees(
+        bench,
+        TreeInput {
+            listed,
+            pins: &[],
+            projects,
+            scope_copies,
+            all_projects: false,
+            teams,
+        },
+    );
+    let mut open = derived.active;
+    open.extend(derived.snoozed.iter().map(|placed| placed.row.clone()));
+    ProjectAgents {
+        open,
+        trees: derived.trees,
+        snoozed: derived.snoozed,
+        teams,
+    }
+}
+
+pub(super) fn derive_agents(
+    bench: &Workbench,
+    pins: &[&RecentInfo],
+    key: TreeKey,
+) -> DerivedAgents {
+    let projects: Vec<ProjectInfo> = match bench.rails.all_projects {
+        true => ranked_projects(bench),
+        false => bench.project().cloned().into_iter().collect(),
+    };
+    let scope_copies: Vec<(Place, String)> = (bench.folded_in_front().into_iter())
+        .flat_map(|folded| folded.copies)
+        .map(|copy| (copy.place, copy.project))
+        .collect();
+    let derived = derive_trees(
+        bench,
+        TreeInput {
+            listed: bench.listed_agents(),
+            pins,
+            projects,
+            scope_copies,
+            all_projects: bench.rails.all_projects,
+            teams: bench.filter_text().is_empty(),
+        },
+    );
+    DerivedAgents {
+        key,
+        snoozed: derived.snoozed,
+        agents: derived.agents,
+        chief_led: derived.chief_led,
+        trees: derived.trees,
+        multi_project: derived.multi_project,
+        pinned_teams: derived.pinned_teams,
+        held_ids: derived.held_ids,
+    }
+}
+
+fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
+    let mut listed = input.listed;
+    let chiefs: HashSet<String> = (listed.iter())
+        .filter(|agent| agent.chief)
+        .map(|agent| agent.id.clone())
+        .collect();
+    let mut chief_led = HashSet::new();
+    for agent in &mut listed {
+        if (agent.lead.as_ref()).is_some_and(|lead| chiefs.contains(lead)) {
+            agent.lead = None;
+            chief_led.insert(agent.id.clone());
+        }
+    }
+    let (out_of_reach, listed) = by_reach(listed);
+    let pinned_ids: HashSet<&str> = (input.pins.iter())
+        .filter_map(|pin| pin.agent_id.as_deref())
+        .collect();
+    let held_ids = tree::under(&listed, &pinned_ids);
+    let (held, agents): (Vec<_>, Vec<_>) =
+        (listed.into_iter()).partition(|agent| held_ids.contains(&agent.id));
+    let away = |agent: &AgentRow| agent.snoozed_until.is_some() || agent.settled_at.is_some();
+    let working: HashSet<&str> = (agents.iter())
+        .filter(|agent| !away(agent))
+        .map(|agent| agent.id.as_str())
+        .collect();
+    let leading = tree::above(&agents, &working);
+    let (gone, agents): (Vec<_>, Vec<_>) =
+        (agents.into_iter()).partition(|agent| away(agent) && !leading.contains(&agent.id));
+    let snoozed_rows: Vec<_> = (gone.into_iter())
+        .filter(|agent| agent.settled_at.is_none())
+        .collect();
+    let snoozed = tree::tree(&snoozed_rows, 0, &HashSet::new());
+    let homes = home_projects(bench);
+    let place = bench.place();
+    let mut projects = input.projects;
+    for project in &mut projects {
+        if let Some(home) = home_project(bench, &homes, &place, &project.id) {
+            *project = home.clone();
+        }
+    }
+    let mut seen = HashSet::new();
+    projects.retain(|project| seen.insert(project.id.clone()));
+    let heads: Vec<(ProjectInfo, Option<AgentRow>)> = (projects.into_iter())
+        .map(|project| {
+            let chief = chief_of(&project, &agents)
+                .or_else(|| chief_of(&project, &out_of_reach))
+                .cloned();
+            (project, chief)
+        })
+        .collect();
+    let leading_chiefs: HashSet<&str> = (heads.iter())
+        .filter_map(|(_, chief)| chief.as_ref().map(|chief| chief.id.as_str()))
+        .collect();
+    let agents: Vec<AgentRow> = (agents.into_iter())
+        .filter(|agent| {
+            !agent.chief
+                || (agent.place != Place::This && !leading_chiefs.contains(agent.id.as_str()))
+        })
+        .collect();
+    let teams = input.teams;
+    let mut rows: Vec<AgentRow> = agents.clone();
+    let mut team_chief_led = chief_led.clone();
+    match teams {
+        true => {
+            let workers: Vec<AgentRow> =
+                (remote_workers(bench, &agents, input.all_projects, &input.scope_copies)
+                    .into_iter())
+                .filter_map(|worker| {
+                    let mut row = (agents.iter().chain(&out_of_reach))
+                        .find(|agent| agent.id == worker.shown.agent_id)
+                        .cloned()
+                        .or_else(|| crate::agents::rows::worker(worker))
+                        .filter(|row| row.reachable)?;
+                    row.lead = worker.shown.lead.clone();
+                    if (row.lead.as_ref()).is_some_and(|lead| chiefs.contains(lead)) {
+                        row.lead = None;
+                        team_chief_led.insert(row.id.clone());
+                    }
+                    Some(row)
+                })
+                .collect();
+            let worker_ids: HashSet<&str> = workers.iter().map(|w| w.id.as_str()).collect();
+            rows.retain(|row| !worker_ids.contains(row.id.as_str()));
+            rows.extend(workers);
+        }
+        false => rows.iter_mut().for_each(|row| row.lead = None),
+    }
+    let home: Vec<(String, bool)> = {
+        let at: HashMap<&str, &AgentRow> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
+        (rows.iter())
+            .map(|row| {
+                let mut top = row;
+                for _ in 0..rows.len() {
+                    if let Some(lead) = top.lead.as_deref().and_then(|lead| at.get(lead)) {
+                        top = lead;
+                    } else {
+                        break;
+                    }
+                }
+                (
+                    home_of(&homes, top).to_owned(),
+                    team_chief_led.contains(&top.id),
+                )
+            })
+            .collect()
+    };
+    let head_ids: HashSet<&str> = heads
+        .iter()
+        .map(|(project, _)| project.id.as_str())
+        .collect();
+    let mut distinct_projects: HashSet<String> = heads
+        .iter()
+        .map(|(project, _)| project.id.clone())
+        .collect();
+    let mut chief_teams: HashMap<String, Vec<AgentRow>> = HashMap::new();
+    let mut own_rows: Vec<AgentRow> = Vec::new();
+    for (row, (row_home, is_chief_led)) in rows.into_iter().zip(home) {
+        if !row_home.is_empty() {
+            distinct_projects.insert(row_home.clone());
+        }
+        if is_chief_led && head_ids.contains(row_home.as_str()) {
+            chief_teams.entry(row_home).or_default().push(row);
+        } else {
+            own_rows.push(row);
+        }
+    }
+    let multi_project = input.all_projects && distinct_projects.len() > 1;
+    let folded = &bench.rails.folded_teams;
+    let mut ranked_entries: Vec<(TreeSortKey, FeedTree, Vec<AgentRow>)> =
+        Vec::with_capacity(heads.len() + own_rows.len());
+    let mut seq = 0usize;
+    for (project, chief) in heads {
+        let mut team = chief_teams.remove(&project.id).unwrap_or_default();
+        sort_children(&mut team);
+        let urgency = chief
+            .iter()
+            .chain(team.iter())
+            .map(|row| row.urgency)
+            .min()
+            .unwrap_or(3);
+        let activity = chief
+            .iter()
+            .chain(team.iter())
+            .map(|row| row.activity)
+            .max()
+            .unwrap_or(0);
+        let empty_chief = chief.is_none() && team.is_empty();
+        let fold_id = format!("chief:{}", project.id);
+        let shut = teams && !team.is_empty() && folded.contains(&fold_id);
+        let fold = (teams && !team.is_empty()).then_some(Fold {
+            open: !shut,
+            count: team.len(),
+        });
+        let team_needs_you = shut && team.iter().any(|agent| agent.group == AgentGroup::Blocked);
+        let placed_team = if shut {
+            Vec::new()
+        } else {
+            tree::tree(&team, 1, folded)
+        };
+        let mut entry_rows = Vec::with_capacity(usize::from(chief.is_some()) + team.len());
+        if let Some(chief_row) = &chief {
+            entry_rows.push(chief_row.clone());
+        }
+        entry_rows.extend(team);
+        let section = HeadSection {
+            project,
+            chief,
+            fold_id,
+            fold,
+            team_needs_you,
+            team: placed_team,
+        };
+        ranked_entries.push((
+            TreeSortKey {
+                urgency,
+                activity: std::cmp::Reverse(activity),
+                empty_chief,
+                seq,
+            },
+            FeedTree::Chief(Box::new(section)),
+            entry_rows,
+        ));
+        seq += 1;
+    }
+    for own_tree in split_trees(own_rows) {
+        let urgency = own_tree.iter().map(|row| row.urgency).min().unwrap_or(3);
+        let activity = own_tree.iter().map(|row| row.activity).max().unwrap_or(0);
+        let placed_own = tree::tree(&own_tree, 0, folded);
+        ranked_entries.push((
+            TreeSortKey {
+                urgency,
+                activity: std::cmp::Reverse(activity),
+                empty_chief: false,
+                seq,
+            },
+            FeedTree::Own(placed_own),
+            own_tree,
+        ));
+        seq += 1;
+    }
+    if input.all_projects {
+        ranked_entries.sort_by_key(|(key, _, _)| *key);
+    }
+    let mut trees = Vec::with_capacity(ranked_entries.len());
+    let mut active = Vec::new();
+    for (_, tree, entry_rows) in ranked_entries {
+        trees.push(tree);
+        active.extend(entry_rows);
+    }
+    let mut pinned_teams = HashMap::new();
+    for pin in input.pins {
+        if let Some(id) = pin.agent_id.as_deref() {
+            if held.iter().any(|agent| agent.id == id) {
+                let mine = tree::under(&held, &HashSet::from([id]));
+                let team: Vec<AgentRow> = (held.iter())
+                    .filter(|agent| mine.contains(&agent.id))
+                    .cloned()
+                    .collect();
+                let placed = tree::tree(&team, 0, folded);
+                if placed.first().is_some_and(|top| top.row.id == id) {
+                    pinned_teams.insert(id.to_owned(), placed);
+                }
+            }
+        }
+    }
+    DerivedTree {
+        snoozed,
+        agents,
+        chief_led,
+        trees,
+        multi_project,
+        pinned_teams,
+        held_ids,
+        active,
+    }
+}
+
+/// Splits out agents on unreachable hosts so lists omit them until their host answers again.
+fn by_reach(rows: Vec<AgentRow>) -> (Vec<AgentRow>, Vec<AgentRow>) {
+    (rows.into_iter()).partition(|row| !row.reachable)
+}
+
+fn sort_children(rows: &mut [AgentRow]) {
+    rows.sort_by(|a, b| {
+        (std::cmp::Reverse(a.started_at.unwrap_or(0)), a.id.as_str())
+            .cmp(&(std::cmp::Reverse(b.started_at.unwrap_or(0)), b.id.as_str()))
+    });
+}
+
+fn split_trees(rows: Vec<AgentRow>) -> Vec<Vec<AgentRow>> {
+    let mut groups: Vec<Vec<AgentRow>> = Vec::new();
+    for placed in tree::tree(&rows, 0, &HashSet::new()) {
+        if placed.hang.depth == 0 || groups.is_empty() {
+            groups.push(vec![placed.row]);
+        } else if let Some(group) = groups.last_mut() {
+            group.push(placed.row);
+        }
+    }
+    for group in &mut groups {
+        if group.len() > 1 {
+            sort_children(group);
+        }
+    }
+    groups
+}
+
+fn remote_workers<'a>(
+    bench: &'a Workbench,
+    agents: &[AgentRow],
+    all_projects: bool,
+    shown: &[(Place, String)],
+) -> Vec<&'a RemoteAgent> {
+    let mut places: Vec<&Place> = Vec::new();
+    for agent in agents {
+        if !places.contains(&&agent.place) {
+            places.push(&agent.place);
+        }
+    }
+    let workers: Vec<(&Place, &RemoteAgent)> = (places.into_iter())
+        .filter_map(|place| Some((place, bench.view_at(place)?)))
+        .flat_map(|(place, view)| {
+            (view.inbox.remote_agents.iter()).map(move |worker| (place, worker))
+        })
+        .filter(|(_, worker)| worker.shown.lead.is_some())
+        .collect();
+    if all_projects {
+        return workers.into_iter().map(|(_, worker)| worker).collect();
+    }
+    in_scope(workers, agents, shown)
+}
+
+fn in_scope<'a>(
+    workers: Vec<(&Place, &'a RemoteAgent)>,
+    agents: &[AgentRow],
+    shown: &[(Place, String)],
+) -> Vec<&'a RemoteAgent> {
+    let mut listed: HashSet<&str> = agents.iter().map(|agent| agent.id.as_str()).collect();
+    loop {
+        let more: Vec<&str> = (workers.iter())
+            .filter(|(_, worker)| !listed.contains(worker.shown.agent_id.as_str()))
+            .filter(|(place, worker)| {
+                let lead = worker.shown.lead.as_deref();
+                lead.is_some_and(|lead| listed.contains(lead))
+                    || (shown.iter()).any(|(at, project)| {
+                        at == *place && worker.shown.project.as_ref() == Some(project)
+                    })
+            })
+            .map(|(_, worker)| worker.shown.agent_id.as_str())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        listed.extend(more);
+    }
+    (workers.into_iter())
+        .map(|(_, worker)| worker)
+        .filter(|worker| listed.contains(worker.shown.agent_id.as_str()))
+        .collect()
+}
+
+fn ranked_projects(bench: &Workbench) -> Vec<ProjectInfo> {
+    let rank = |project: &ProjectInfo| match project.standing {
+        ProjectStanding::NeedsYou => 0,
+        ProjectStanding::AtWork => 1,
+        ProjectStanding::AtRest | ProjectStanding::Unknown => 2,
+    };
+    let mut projects: Vec<ProjectInfo> = (bench.projects().iter())
+        .filter(|project| {
+            project.chief.is_some() || project.chief_home.is_some() || project.agents > 0
+        })
+        .cloned()
+        .collect();
+    projects.sort_by_key(rank);
+    projects
+}
+
+fn home_projects(bench: &Workbench) -> HashMap<(Place, String), String> {
+    (bench.folded().into_iter())
+        .filter_map(|folded| Some((folded.own?.id, folded.copies)))
+        .flat_map(|(own, copies)| {
+            (copies.into_iter())
+                .filter(|copy| copy.place != Place::This)
+                .map(move |copy| ((copy.place, copy.project), own.clone()))
+        })
+        .collect()
+}
+
+fn home_project<'a>(
+    bench: &'a Workbench,
+    homes: &HashMap<(Place, String), String>,
+    place: &Place,
+    project: &str,
+) -> Option<&'a ProjectInfo> {
+    let home = homes.get(&(place.clone(), project.to_owned()))?;
+    (bench.this_view()?.workspace.projects.iter()).find(|project| project.id == *home)
+}
+
+fn home_of<'a>(homes: &'a HashMap<(Place, String), String>, agent: &'a AgentRow) -> &'a str {
+    (homes.get(&(agent.place.clone(), agent.project.clone()))).map_or(&agent.project, |home| home)
+}
+
+fn chief_of<'a>(project: &ProjectInfo, agents: &'a [AgentRow]) -> Option<&'a AgentRow> {
+    let home = project
+        .chief_home
+        .as_ref()
+        .map(|home| home.agent_id.as_str());
+    (home.or(project.chief.as_deref())).and_then(|id| agents.iter().find(|agent| agent.id == id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn worker(name: &str, project: &str) -> RemoteAgent {
+        serde_json::from_value(serde_json::json!({
+            "agentId": format!("agent-{name}"), "name": name, "cli": "claude",
+            "title": format!("Theme sync proof on {name}"), "status": "working",
+            "group": "working", "label": "Working", "unread": false, "subagents": 0, "tasks": 0,
+            "busy": true, "failed": false, "background": false, "activeAt": null,
+            "project": project, "lead": "agent-rui",
+            "host": name, "hostId": name, "reachable": true,
+        }))
+        .expect("a worker")
+    }
+
+    #[test]
+    fn a_linked_hosts_worker_shows_only_in_the_rail_of_the_project_it_was_started_in() {
+        let sikemux = "/Users/nodelike/proj/pers/sikemux";
+        let marketingiq = "/Users/nodelike/proj/swishx/marketingiq";
+        let (temple, nexus) = (worker("temple", sikemux), worker("nexus", sikemux));
+        let workers = || vec![(&Place::This, &temple), (&Place::This, &nexus)];
+        let rail = |project: &str| {
+            in_scope(workers(), &[], &[(Place::This, project.to_owned())])
+                .into_iter()
+                .map(|worker| worker.shown.agent_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(rail(marketingiq).is_empty());
+        assert_eq!(rail(sikemux), ["agent-temple", "agent-nexus"]);
+    }
+
+    fn row(
+        id: &str,
+        project: &str,
+        lead: Option<&str>,
+        chief: bool,
+        group: AgentGroup,
+        started_at: u64,
+        active_at: u64,
+    ) -> AgentRow {
+        AgentRow {
+            id: id.into(),
+            provider: "claude".into(),
+            title: id.into(),
+            name: Some(id.into()),
+            titled: true,
+            status: match group {
+                AgentGroup::Working => sikemux_wire::protocol::AgentStatus::Working,
+                AgentGroup::Blocked => sikemux_wire::protocol::AgentStatus::Blocked,
+                AgentGroup::Done => sikemux_wire::protocol::AgentStatus::Done,
+                AgentGroup::Idle => sikemux_wire::protocol::AgentStatus::Idle,
+            },
+            subagents: 0,
+            tasks: 0,
+            project: project.into(),
+            face: None,
+            group,
+            busy: matches!(group, AgentGroup::Working | AgentGroup::Blocked),
+            background: false,
+            active_at,
+            started_at: Some(started_at),
+            next_trigger: None,
+            triggers: 0,
+            line: None,
+            called_at: None,
+            lead: lead.map(str::to_owned),
+            place: Place::This,
+            reachable: true,
+            pressure_hint: None,
+            snoozed_until: None,
+            settled_at: None,
+            turn: None,
+            chief,
+            tags: Vec::new(),
+            urgency: match group {
+                AgentGroup::Blocked => 0,
+                AgentGroup::Working => 1,
+                AgentGroup::Done => 2,
+                AgentGroup::Idle => 3,
+            },
+            activity: active_at.max(started_at),
+        }
+    }
+
+    #[test]
+    fn a_host_out_of_reach_takes_its_agents_off_the_rail_until_it_is_back() {
+        use tree::Line::{Corner, Through, Tick};
+        let team_drawn = |temple_reached: bool| -> Vec<(String, Vec<tree::Line>)> {
+            let on_temple = |mut row: AgentRow| {
+                row.place = Place::Account("temple".into());
+                row.reachable = temple_reached;
+                row
+            };
+            let idle = AgentGroup::Idle;
+            let listed = vec![
+                row("suzi", "sike", None, false, idle, 400, 0),
+                on_temple(row("hinawa", "sike", None, false, idle, 300, 0)),
+                on_temple(row("iggy", "sike", Some("hinawa"), false, idle, 500, 0)),
+                row("wren", "sike", None, false, idle, 200, 0),
+                on_temple(row("kaya", "sike", None, false, idle, 100, 0)),
+            ];
+            let (_, mut listed) = by_reach(listed);
+            sort_children(&mut listed);
+            tree::tree(&listed, 1, &HashSet::new())
+                .into_iter()
+                .map(|placed| (placed.row.id, placed.hang.lines))
+                .collect()
+        };
+        let drawn = |rows: &[(&str, &[tree::Line])]| -> Vec<(String, Vec<tree::Line>)> {
+            (rows.iter())
+                .map(|(id, lines)| ((*id).to_owned(), lines.to_vec()))
+                .collect()
+        };
+        let reached = drawn(&[
+            ("suzi", &[Tick]),
+            ("hinawa", &[Tick]),
+            ("iggy", &[Through, Corner]),
+            ("wren", &[Tick]),
+            ("kaya", &[Corner]),
+        ]);
+        assert_eq!(team_drawn(true), reached);
+        assert_eq!(
+            team_drawn(false),
+            drawn(&[("suzi", &[Tick]), ("wren", &[Corner])])
+        );
+        assert_eq!(team_drawn(true), reached);
+    }
+}
