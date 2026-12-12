@@ -22,6 +22,9 @@ use sikemux_calls::harness::PageParams;
 
 const ROW_HEIGHT: f32 = 72.;
 pub(super) const THUMB_WIDTH: f32 = 136.;
+/// The least a row's picture and its title are left with where the row is short of room.
+const THUMB_NARROW: f32 = 48.;
+const TITLE_NARROW: f32 = 88.;
 /// How tall a row's framed picture is.
 pub(super) const THUMB_HEIGHT: f32 = THUMB_WIDTH / THUMB_KEPT_SHAPE;
 /// How wide the picture a row shows is kept, sharp on a Retina screen.
@@ -209,9 +212,10 @@ impl Row {
             open,
             open_pinned,
         } = self;
+        // In a narrow pane the picture gives up width so the title keeps room to read.
         let thumb = div()
-            .flex_none()
             .w(px(THUMB_WIDTH))
+            .min_w(px(THUMB_NARROW))
             .h(px(THUMB_HEIGHT))
             .rounded(px(6.))
             .overflow_hidden()
@@ -274,7 +278,7 @@ impl Row {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(TITLE_NARROW))
                     .flex()
                     .flex_col()
                     .gap(px(2.))

@@ -591,11 +591,8 @@ fn people_row(
 ) -> Option<AnyElement> {
     let t = Tokens::get(cx);
     let team = bench.team.read(cx);
-    let people = team.people_in(&org.org);
-    if people.is_empty() {
-        return None;
-    }
-    let online = match team.online_in(&org.org) {
+    let shown = team.presence_in(&org.org)?;
+    let online = match shown.online() {
         0 => t!("Nobody online").to_owned(),
         count => t!("{count} online", count = count),
     };
@@ -606,7 +603,7 @@ fn people_row(
         .flex_wrap()
         .gap(px(6.))
         .children(
-            (people.iter())
+            (shown.people.iter())
                 .map(|teammate| crate::team_presence::chip(teammate, &handle, bench, cx)),
         )
         .into_any_element();

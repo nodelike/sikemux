@@ -48,11 +48,8 @@ impl Team {
     }
 
     /// Org `org`'s people where each stands now, known while the window has that org in front.
-    pub(crate) fn people_in(&self, org: &str) -> &[TeammatePresence] {
-        match &self.shown {
-            Some(shown) if shown.org == org => &shown.people,
-            _ => &[],
-        }
+    pub(crate) fn presence_in(&self, org: &str) -> Option<&TeamPresence> {
+        (self.shown.as_ref()).filter(|shown| shown.org == org && !shown.people.is_empty())
     }
 
     fn opened(&self) -> Option<&TeammatePresence> {
