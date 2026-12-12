@@ -9,7 +9,7 @@ title "Host chrome mockups for rails"
 host throne
 project-on throne invoice-parser https://github.com/acme/invoice-parser
 settle 6
-rclick 90,176
+rclick 90,322
 settle 2
 snap project-menu
 move "Move to Workspace"
