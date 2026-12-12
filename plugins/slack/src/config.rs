@@ -5,34 +5,25 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sikemux_plugin_api::store::{self, Secrets};
-use sikemux_plugin_api::{accounts, keychain_service};
+use sikemux_plugin_api::keychain_service;
+use sikemux_plugin_api::store::{self, Secrets, WorkspaceBook};
+use sikemux_plugin_api::vault::Listed;
 
 use crate::error::SlackResult;
 
-/// Each workspace's token, under the workspace's id.
 pub const KEYCHAIN: Secrets = Secrets::new(keychain_service!("sikemux-slack-token"));
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
-    /// Slack's team id, `T…`.
     pub id: String,
     pub name: String,
-    /// The workspace's address, `acme.slack.com`, which its message links use.
     pub domain: String,
     pub user_id: String,
     pub user: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SlackConfig {
-    #[serde(default)]
-    pub workspaces: Vec<Workspace>,
-    #[serde(default)]
-    pub default: Option<String>,
-}
+pub type SlackConfig = WorkspaceBook<Workspace>;
 
 impl store::Account for Workspace {
     fn id(&self) -> &str {
@@ -40,15 +31,11 @@ impl store::Account for Workspace {
     }
 }
 
-accounts!(SlackConfig, Workspace, workspaces, default);
-
-impl SlackConfig {
-    /// The workspace a message link points into, by its address.
-    pub fn by_domain(&self, domain: &str) -> Option<&Workspace> {
-        self.workspaces
-            .iter()
-            .find(|workspace| workspace.domain.eq_ignore_ascii_case(domain))
-    }
+pub fn by_domain<'a>(config: &'a SlackConfig, domain: &str) -> Option<&'a Workspace> {
+    config
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.domain.eq_ignore_ascii_case(domain))
 }
 
 pub fn load(data_dir: &Path) -> SlackResult<SlackConfig> {
@@ -65,14 +52,7 @@ impl sikemux_plugin_api::vault::Listing for Workspace {
     }
 }
 
-pub static BOOK: sikemux_plugin_api::vault::Listed<Workspace> =
-    sikemux_plugin_api::vault::Listed::new(
-        "config.json",
-        "workspaces",
-        "id",
-        Some("default"),
-        KEYCHAIN,
-    );
+pub static BOOK: Listed<Workspace> = Listed::workspaces(KEYCHAIN);
 
 #[cfg(test)]
 mod tests {
@@ -98,7 +78,7 @@ mod tests {
             default: Some("T1".into()),
         };
         assert_eq!(
-            config.by_domain("SwishX.slack.com").map(|w| w.id.as_str()),
+            by_domain(&config, "SwishX.slack.com").map(|w| w.id.as_str()),
             Some("T2")
         );
     }

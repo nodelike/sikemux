@@ -121,4 +121,4 @@ impl sikemux_plugin_api::vault::Whole for VercelConfig {
 }
 
 pub static BOOK: sikemux_plugin_api::vault::Single<VercelConfig> =
-    sikemux_plugin_api::vault::Single::new("config.json");
+    sikemux_plugin_api::vault::Single::config();

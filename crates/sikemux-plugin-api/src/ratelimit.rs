@@ -27,6 +27,13 @@ pub struct LimitHeaders {
     pub reset: Option<&'static str>,
 }
 
+impl LimitHeaders {
+    pub const RETRY_AFTER: Self = Self {
+        remaining: None,
+        reset: None,
+    };
+}
+
 #[derive(Clone, Copy, Default)]
 struct State {
     /// Requests are held back until this, in seconds since the epoch.

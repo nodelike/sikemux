@@ -62,12 +62,33 @@ impl crate::SignedInAs for Signed {
     }
 }
 
+impl Signed {
+    pub fn from_host_account(account: Option<&crate::store::HostAccount>) -> Self {
+        Self {
+            account: account.map(|account| account.id.clone()),
+            host: account.map(|account| account.host.clone()),
+            login: account
+                .map(|account| account.login.clone())
+                .unwrap_or_default(),
+            display_name: account.and_then(|account| account.display_name.clone()),
+            avatar_url: account.and_then(|account| account.avatar_url.clone()),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Repo {
     pub host: String,
     pub owner: String,
     pub name: String,
+}
+
+impl Repo {
+    pub fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -262,6 +283,16 @@ pub struct JobLog {
     pub truncated: bool,
 }
 
+impl JobLog {
+    pub fn empty() -> Self {
+        Self {
+            lines: Vec::new(),
+            expired: false,
+            truncated: false,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogExcerpt {
@@ -440,6 +471,32 @@ pub struct TimelineItem {
     /// Where the host says which issue or pull request mentioned this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Mention>,
+}
+
+impl TimelineItem {
+    pub fn event(kind: &str) -> Self {
+        Self {
+            kind: kind.into(),
+            id: None,
+            actor: None,
+            avatar_url: None,
+            association: None,
+            at: None,
+            body: None,
+            state: None,
+            sha: None,
+            message: None,
+            subject: None,
+            source: None,
+        }
+    }
+
+    pub fn about(kind: &str, subject: Option<String>) -> Self {
+        Self {
+            subject,
+            ..Self::event(kind)
+        }
+    }
 }
 
 /// Who wrote a commit, by the email in it, and the account the host matched that email to.

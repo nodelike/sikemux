@@ -10,6 +10,7 @@ mod oauth;
 mod projects;
 
 use serde_json::Value;
+use sikemux_plugin_api::signin;
 use sikemux_plugin_api::{
     answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture, StreamSink,
 };
@@ -59,13 +60,13 @@ impl Plugin for Vercel {
     ) -> PluginFuture<'a, ()> {
         Box::pin(async move {
             let data_dir = ctx.data_dir();
-            match method {
-                "signInWithBrowser" => {
-                    auth::sign_in_with_browser(data_dir, &sink).await?;
-                    sink.send(reply(auth::status(data_dir).await)?)
-                }
-                _ => Err(PluginError::unknown_method(method)),
-            }
+            signin::browser_stream(
+                method,
+                &sink,
+                auth::sign_in_with_browser(data_dir, &sink),
+                || auth::status(data_dir),
+            )
+            .await
         })
     }
 

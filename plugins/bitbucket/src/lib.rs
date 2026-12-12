@@ -20,46 +20,31 @@ use std::path::Path;
 use serde_json::Value;
 use sikemux_plugin_api::account::{as_account, named_in};
 use sikemux_plugin_api::codehost::asks::{
-    AccountQuery, Answers, CommitRef, CommitsQuery, Dispatch, ExcerptQuery, FeedbackQuery,
-    FilesQuery, ImageRef, InboxQuery, IssueQuery, IssueRef, JobRef, Merge, MineQuery, NewComment,
-    NewIssue, NewPull, NewReview, PictureFile, PullEdit, PullQuery, PullRef, RemoteQuery, RepoRef,
-    Rerun, RunQuery, RunRef, SetIssueState, SetPullState, ThreadOf, ThreadRef, WorkflowRef,
+    AccountQuery, Answers, CommitRef, CommitsQuery, Dispatch, FeedbackQuery, FilesQuery, ImageRef,
+    InboxQuery, IssueQuery, IssueRef, JobRef, Merge, MineQuery, NewComment, NewIssue, NewPull,
+    NewReview, PictureFile, PullEdit, PullQuery, PullRef, RemoteQuery, RepoRef, Rerun, RunQuery,
+    RunRef, SetIssueState, SetPullState, ThreadOf, ThreadRef, WorkflowRef,
 };
 use sikemux_plugin_api::codehost::{
-    self, work, Attached, ChangedFile, CodeHost, Comment, CommitAuthor, Issue, IssuePage, JobLog,
-    LogExcerpt, Notification, Pull, PullCommit, Release, RepoListing, Resolved, Review,
-    ReviewFeedback, RunDetail, RunPage, RunTiming, TimelineItem, Workflow, WorkflowFile,
+    self, answers, work, Attached, ChangedFile, CodeHost, Comment, CommitAuthor, Issue, IssuePage,
+    JobLog, Notification, Pull, PullCommit, Release, RepoListing, Resolved, Review, ReviewFeedback,
+    RunDetail, RunPage, RunTiming, TimelineItem, Workflow, WorkflowFile,
 };
 use sikemux_plugin_api::credential::{Acting, Ask, Credential};
 use sikemux_plugin_api::host_work;
-use sikemux_plugin_api::store;
 use sikemux_plugin_api::{
     answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture, StreamSink,
 };
-
-use crate::error::BitbucketResult;
+use sikemux_plugin_api::{signin, store};
 
 sikemux_plugin_api::plugin!(Bitbucket);
 
 fn resolve(query: RemoteQuery) -> Resolved {
-    let found = repo::from_remote(&query.url);
-    Resolved {
-        same_host: found.as_ref().is_some_and(|repo| repo.host == repo::HOST),
-        slug: found.as_ref().map(repo::slug),
-        repo: found,
-    }
+    answers::resolve_remote(&query.url, repo::from_remote, |repo| {
+        repo.host == repo::HOST
+    })
 }
 
-async fn signed_in(
-    data_dir: &Path,
-    outcome: BitbucketResult<String>,
-) -> Result<Value, PluginError> {
-    let id = outcome?;
-    reply(as_account(Some(id), auth::status(data_dir)).await)
-}
-
-/// Whether an account is signed in. Its tools name the repository they act on, so they work
-/// from any folder, and a person who connected Bitbucket expects their agents to have them.
 fn has_account(data_dir: &Path) -> bool {
     store::has_account::<config::BitbucketConfig>(data_dir)
 }
@@ -128,10 +113,9 @@ async fn dispatch(
             .await
         }
         "signInWithToken" => {
-            signed_in(
-                data_dir,
-                auth::sign_in_with_token(data_dir, params(input)?).await,
-            )
+            signin::account_signed_in(auth::sign_in_with_token(data_dir, params(input)?), || {
+                auth::status(data_dir)
+            })
             .await
         }
         "signOut" => answer(auth::sign_out(data_dir)).await,
@@ -201,7 +185,6 @@ impl CodeHost for Bitbucket {
         rerun(dir, ask: Rerun) -> () = pipelines::rerun(dir, ask);
         cancel(dir, ask: RunRef) -> () = pipelines::cancel(dir, ask);
         job_log(dir, ask: JobRef) -> JobLog = pipelines::log(dir, ask);
-        job_log_excerpt(dir, ask: ExcerptQuery) -> LogExcerpt = pipelines::excerpt(dir, ask);
         pulls(dir, ask: PullQuery) -> Vec<Pull> = pulls::list(dir, ask);
         pull_files(dir, ask: FilesQuery) -> Vec<ChangedFile> = pulls::files(dir, ask);
         pull_commits(dir, ask: PullRef) -> Vec<PullCommit> = pulls::commits(dir, ask);

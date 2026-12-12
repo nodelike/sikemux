@@ -1,22 +1,17 @@
-// The HTTP side of the GitLab API: one warm client, a cap on how much a single
-// answer may be, the server and token each account uses, GitLab's paging, and
-// its error shapes turned into ours.
-
 use std::path::Path;
 
-use reqwest::header::HeaderMap;
 use reqwest::{Client, Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use sikemux_plugin_api::account::chosen;
-use sikemux_plugin_api::http::{self, Api, Calls, Http, Redirects};
+pub use sikemux_plugin_api::http::Page;
+use sikemux_plugin_api::http::{Api, Calls, Http, Paging, Redirects, TokenSession};
 use sikemux_plugin_api::ratelimit::LimitHeaders;
-use sikemux_plugin_api::store::{Accounts, Held};
+use sikemux_plugin_api::store::Held;
 
-use crate::config::{self, Account};
-use crate::error::{Gitlab, GitlabError, GitlabResult};
+use crate::config::{self, Account, GitlabConfig};
+use crate::error::{Gitlab, GitlabResult};
 
-const PER_PAGE: u32 = 100;
+const PAGING: Paging = Paging::Headers { max: 100 };
 
 pub static HTTP: Http<Gitlab> = Http::with_limits(
     Redirects::SameHost,
@@ -33,36 +28,22 @@ pub fn api_base(host: &str) -> String {
     format!("https://{host}/api/v4")
 }
 
-/// Drops the token held in memory for one account, or for all of them, so the
-/// next request reads the Keychain again.
 pub fn forget(account: Option<&str>) {
     TOKENS.forget(account);
 }
 
-pub struct Session {
-    pub account: Account,
-    pub token: String,
+pub type Session = TokenSession<Account>;
+
+pub async fn current_session(data_dir: &Path) -> GitlabResult<Session> {
+    Session::current::<GitlabConfig, Gitlab>(
+        data_dir,
+        &TOKENS,
+        config::KEYCHAIN,
+        Account::keychain_account,
+    )
+    .await
 }
 
-impl Session {
-    pub async fn current(data_dir: &Path) -> GitlabResult<Session> {
-        let account = config::load(data_dir)?
-            .account(chosen().as_deref())
-            .cloned()
-            .ok_or(GitlabError::Unconfigured)?;
-        let token = TOKENS
-            .secret(config::KEYCHAIN, &account.id, account.keychain_account())
-            .await?;
-        Ok(Session { account, token })
-    }
-
-    pub fn base(&self) -> String {
-        api_base(&self.account.host)
-    }
-}
-
-/// GitLab says what went wrong as `message` (a sentence, a list, or a field
-/// name with its complaints) or as `error` with `error_description`.
 pub fn error_message(bytes: &[u8]) -> Option<String> {
     let body: Value = serde_json::from_slice(bytes).ok()?;
     let flatten = |value: &Value| -> Option<String> {
@@ -116,7 +97,7 @@ impl Api for Gitlab {
     }
 
     async fn session(data_dir: &Path) -> GitlabResult<Session> {
-        Session::current(data_dir).await
+        current_session(data_dir).await
     }
 
     fn account(session: &Session) -> &str {
@@ -125,24 +106,13 @@ impl Api for Gitlab {
 
     fn request(session: &Session, client: &Client, method: Method, path: &str) -> RequestBuilder {
         client
-            .request(method, format!("{}{path}", session.base()))
+            .request(method, format!("{}{path}", api_base(&session.account.host)))
             .bearer_auth(&session.token)
     }
 
     async fn turned_down(session: &Session) {
         forget(Some(&session.account.id));
     }
-}
-
-fn header_number(headers: &HeaderMap, name: &str) -> Option<u64> {
-    headers.get(name)?.to_str().ok()?.trim().parse().ok()
-}
-
-/// One page of a list, with the page after it and the total when GitLab says them.
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub next: Option<u32>,
-    pub total: Option<u64>,
 }
 
 pub async fn get_page<T: DeserializeOwned>(
@@ -152,15 +122,8 @@ pub async fn get_page<T: DeserializeOwned>(
     page: u32,
     per_page: u32,
 ) -> GitlabResult<Page<T>> {
-    let mut query = query.to_vec();
-    query.push(("page", page.max(1).to_string()));
-    query.push(("per_page", per_page.clamp(1, PER_PAGE).to_string()));
-    let answer = API.fetch(data_dir, Method::GET, path, &query, None).await?;
-    Ok(Page {
-        items: answer.parsed()?,
-        next: header_number(&answer.headers, "x-next-page").map(|next| next as u32),
-        total: header_number(&answer.headers, "x-total"),
-    })
+    API.get_page(data_dir, path, query, page, per_page, PAGING)
+        .await
 }
 
 pub async fn get_all<T: DeserializeOwned>(
@@ -169,11 +132,7 @@ pub async fn get_all<T: DeserializeOwned>(
     query: &[(&str, String)],
     max_pages: u32,
 ) -> GitlabResult<Vec<T>> {
-    http::collect_pages(1, max_pages, |page| async move {
-        let found: Page<T> = get_page(data_dir, path, query, page, PER_PAGE).await?;
-        Ok((found.items, found.next.filter(|next| *next > page)))
-    })
-    .await
+    API.get_all(data_dir, path, query, max_pages, PAGING).await
 }
 
 #[cfg(test)]

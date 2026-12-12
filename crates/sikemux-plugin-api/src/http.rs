@@ -439,6 +439,14 @@ pub fn quoted(body: &[u8]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+pub fn said_json(body: &[u8], extract: impl FnOnce(&Value) -> Option<String>) -> Option<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(extract)
+        .or_else(|| quoted(body))
+}
+
 /// A service whose calls name only a folder and a path: a session comes from
 /// the folder, and from that its address and its credential.
 pub trait Api: Service {
@@ -619,6 +627,177 @@ impl<A: Api> Calls<A> {
         }
         answer.succeeded()?.parsed()
     }
+
+    pub async fn get_page<T: DeserializeOwned>(
+        &self,
+        data_dir: &Path,
+        path: &str,
+        query: &[(&str, String)],
+        page: u32,
+        per_page: u32,
+        paging: Paging,
+    ) -> Result<Page<T>, ServiceError<A>> {
+        let page = page.max(1);
+        let mut query = query.to_vec();
+        query.push(("page", page.to_string()));
+        match paging {
+            Paging::Limit {
+                max,
+                param,
+                total_header,
+            } => {
+                let per_page = per_page.clamp(1, max);
+                query.push((param, per_page.to_string()));
+                let answer = self
+                    .fetch(data_dir, Method::GET, path, &query, None)
+                    .await?;
+                let items: Vec<T> = answer.parsed()?;
+                let total = header_u64(&answer.headers, total_header);
+                Ok(Page {
+                    next: next_page(page, per_page, items.len(), total),
+                    items,
+                    total,
+                })
+            }
+            Paging::Headers { max } => {
+                query.push(("per_page", per_page.clamp(1, max).to_string()));
+                let answer = self
+                    .fetch(data_dir, Method::GET, path, &query, None)
+                    .await?;
+                Ok(Page {
+                    items: answer.parsed()?,
+                    next: header_u64(&answer.headers, "x-next-page").map(|next| next as u32),
+                    total: header_u64(&answer.headers, "x-total"),
+                })
+            }
+        }
+    }
+
+    pub async fn get_all<T: DeserializeOwned>(
+        &self,
+        data_dir: &Path,
+        path: &str,
+        query: &[(&str, String)],
+        max_pages: u32,
+        paging: Paging,
+    ) -> Result<Vec<T>, ServiceError<A>> {
+        let per_page = match paging {
+            Paging::Limit { max, .. } | Paging::Headers { max } => max,
+        };
+        collect_pages(1, max_pages, |page| async move {
+            let found: Page<T> = self
+                .get_page(data_dir, path, query, page, per_page, paging)
+                .await?;
+            let next = match paging {
+                Paging::Limit { .. } => found.next,
+                Paging::Headers { .. } => found.next.filter(|next| *next > page),
+            };
+            Ok((found.items, next))
+        })
+        .await
+    }
+
+    pub async fn get_all_numbered<P: DeserializeOwned, T>(
+        &self,
+        data_dir: &Path,
+        path: &str,
+        query: &[(&str, String)],
+        per_page: usize,
+        max_pages: u32,
+        items: impl Fn(P) -> Vec<T>,
+    ) -> Result<Vec<T>, ServiceError<A>> {
+        let items = &items;
+        collect_pages(1, max_pages, |page: u32| {
+            let mut paged = query.to_vec();
+            paged.push(("per_page", per_page.to_string()));
+            paged.push(("page", page.to_string()));
+            async move {
+                let batch = items(self.get::<P>(data_dir, path, &paged).await?);
+                let next = (batch.len() >= per_page).then_some(page + 1);
+                Ok((batch, next))
+            }
+        })
+        .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Paging {
+    Limit {
+        max: u32,
+        param: &'static str,
+        total_header: &'static str,
+    },
+    Headers {
+        max: u32,
+    },
+}
+
+#[derive(Clone)]
+pub struct TokenSession<A> {
+    pub account: A,
+    pub token: String,
+}
+
+impl<A: crate::store::Account> TokenSession<A> {
+    pub async fn load<C, S>(
+        data_dir: &Path,
+        name: Option<&str>,
+        tokens: &crate::store::Held<String>,
+        keychain: crate::store::Secrets,
+        entry: impl FnOnce(&A) -> String,
+    ) -> Result<Self, ServiceError<S>>
+    where
+        C: crate::store::Accounts<Account = A> + DeserializeOwned + Default,
+        S: 'static,
+    {
+        let account = crate::store::load::<C>(data_dir)?
+            .account(name)
+            .cloned()
+            .ok_or(ServiceError::Unconfigured)?;
+        let token = tokens
+            .secret(keychain, account.id(), entry(&account))
+            .await?;
+        Ok(Self { account, token })
+    }
+
+    pub async fn current<C, S>(
+        data_dir: &Path,
+        tokens: &crate::store::Held<String>,
+        keychain: crate::store::Secrets,
+        entry: impl FnOnce(&A) -> String,
+    ) -> Result<Self, ServiceError<S>>
+    where
+        C: crate::store::Accounts<Account = A> + DeserializeOwned + Default,
+        S: 'static,
+    {
+        Self::load::<C, S>(
+            data_dir,
+            crate::account::chosen().as_deref(),
+            tokens,
+            keychain,
+            entry,
+        )
+        .await
+    }
+}
+
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next: Option<u32>,
+    pub total: Option<u64>,
+}
+
+pub fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+pub fn next_page(page: u32, per_page: u32, got: usize, total: Option<u64>) -> Option<u32> {
+    let more = match total {
+        Some(total) => u64::from(page) * u64::from(per_page) < total,
+        None => got >= per_page as usize,
+    };
+    (more && got > 0).then_some(page + 1)
 }
 
 #[derive(Debug)]

@@ -1,14 +1,11 @@
-// Signing in through the browser with a Linear account. The app proves it asked
-// for the code with PKCE, so no client secret is compiled in.
-
-use sikemux_plugin_api::http;
 use sikemux_plugin_api::oauth::{Authorize, OAuthApp, Refreshing, Secret, TokenRequest};
+use sikemux_plugin_api::vault::Listed;
 
 use crate::client::HTTP;
 use crate::config;
-use crate::error::{Linear, LinearResult};
+use crate::error::Linear;
 
-const REVOKE_URL: &str = "https://api.linear.app/oauth/revoke";
+pub const REVOKE_URL: &str = "https://api.linear.app/oauth/revoke";
 
 pub static APP: OAuthApp = OAuthApp {
     icon: include_str!("../../../app/assets/icons/linear.svg"),
@@ -28,38 +25,5 @@ pub fn bearer(access_token: &str) -> String {
     format!("Bearer {access_token}")
 }
 
-async fn post_revoke(refresh_token: &str) -> LinearResult<()> {
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
-            ("token", refresh_token),
-            ("token_type_hint", "refresh_token"),
-        ])
-        .finish();
-    let response = HTTP
-        .send(
-            HTTP.client()?
-                .post(REVOKE_URL)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(body),
-        )
-        .await?;
-    http::read_body(response, 64 * 1024).await?;
-    Ok(())
-}
-
-/// Signing out tells Linear to forget the sign-in too; it is gone here either way.
-pub async fn revoke(refresh_token: &str) {
-    if let Err(error) = post_revoke(refresh_token).await {
-        eprintln!("linear: revoking the sign-in: {error}");
-    }
-}
-
-pub static BOOK: sikemux_plugin_api::vault::Listed<config::Workspace> =
-    sikemux_plugin_api::vault::Listed::new(
-        "config.json",
-        "workspaces",
-        "id",
-        Some("default"),
-        config::KEYCHAIN,
-    )
-    .renewed_by(&ACCESS);
+pub static BOOK: Listed<config::Workspace> =
+    Listed::workspaces(config::KEYCHAIN).renewed_by(&ACCESS);

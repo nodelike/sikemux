@@ -15,10 +15,6 @@ use crate::error::{GithubError, GithubResult};
 
 const MAX_NAME: usize = 100;
 
-pub fn slug(repo: &Repo) -> String {
-    format!("{}/{}", repo.owner, repo.name)
-}
-
 pub fn validate(owner: &str, name: &str) -> GithubResult<()> {
     if answers::valid_name(owner, MAX_NAME) && answers::valid_name(name, MAX_NAME) {
         return Ok(());

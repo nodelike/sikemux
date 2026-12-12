@@ -1,11 +1,11 @@
-use sikemux_plugin_api::http;
 use sikemux_plugin_api::oauth::{Authorize, OAuthApp, Refreshing, Secret, TokenRequest};
+use sikemux_plugin_api::vault::Listed;
 
 use crate::client::HTTP;
 use crate::config;
-use crate::error::{Cloudflare, CloudflareResult};
+use crate::error::Cloudflare;
 
-const REVOKE_URL: &str = "https://dash.cloudflare.com/oauth2/revoke";
+pub const REVOKE_URL: &str = "https://dash.cloudflare.com/oauth2/revoke";
 
 pub const SCOPES: &str = "user-details.read account-settings.read zone.read zone.write dns.read \
     dns.write cache.purge workers-scripts.metadata_read workers-routes.read page.read \
@@ -25,44 +25,7 @@ pub static APP: OAuthApp = OAuthApp {
 
 pub static ACCESS: Refreshing<Cloudflare> = Refreshing::new(&APP, &HTTP, config::KEYCHAIN);
 
-async fn post_revoke(refresh_token: &str) -> CloudflareResult<()> {
-    if APP.client_id.is_empty() {
-        return Ok(());
-    }
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
-            ("client_id", APP.client_id),
-            ("token", refresh_token),
-            ("token_type_hint", "refresh_token"),
-        ])
-        .finish();
-    let response = HTTP
-        .send(
-            HTTP.client()?
-                .post(REVOKE_URL)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(body),
-        )
-        .await?;
-    http::read_body(response, 64 * 1024).await?;
-    Ok(())
-}
-
-pub async fn revoke(refresh_token: &str) {
-    if let Err(error) = post_revoke(refresh_token).await {
-        eprintln!("cloudflare: revoking the sign-in: {error}");
-    }
-}
-
-pub static BOOK: sikemux_plugin_api::vault::Listed<config::Account> =
-    sikemux_plugin_api::vault::Listed::new(
-        "config.json",
-        "accounts",
-        "id",
-        Some("default"),
-        config::KEYCHAIN,
-    )
-    .renewed_by(&ACCESS);
+pub static BOOK: Listed<config::Account> = Listed::accounts(config::KEYCHAIN).renewed_by(&ACCESS);
 
 #[cfg(test)]
 mod tests {

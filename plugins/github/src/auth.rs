@@ -215,11 +215,13 @@ pub async fn sign_out(data_dir: &Path) -> GithubResult<()> {
     Ok(())
 }
 
-/// The first account, default first, that can see the repository, so a
-/// project owned by a work organisation opens as the work account by itself.
 pub async fn account_for(data_dir: &Path, repo: RepoRef) -> GithubResult<Option<String>> {
-    let accounts = answers::ids_in_order(&config::load(data_dir)?);
-    answers::first_that_sees(&client::API, data_dir, accounts, &repo.path("")?).await
+    answers::account_for::<crate::error::Github, GithubConfig>(
+        &client::API,
+        data_dir,
+        &repo.path("")?,
+    )
+    .await
 }
 
 #[cfg(test)]

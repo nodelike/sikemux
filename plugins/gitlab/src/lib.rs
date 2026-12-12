@@ -20,62 +20,32 @@ use std::path::Path;
 use serde_json::Value;
 use sikemux_plugin_api::account::as_account;
 use sikemux_plugin_api::codehost::asks::*;
-use sikemux_plugin_api::codehost::{self, CodeHost};
+use sikemux_plugin_api::codehost::{self, answers, CodeHost};
 use sikemux_plugin_api::codehost::{
-    Attached, ChangedFile, Comment, Issue, IssuePage, JobLog, LogExcerpt, Notification, Pull,
-    PullCommit, Release, RepoListing, Resolved, Review, ReviewFeedback, RunDetail, RunPage,
-    RunTiming, TimelineItem, Workflow, WorkflowFile,
+    Attached, ChangedFile, Comment, Issue, IssuePage, JobLog, Notification, Pull, PullCommit,
+    Release, RepoListing, Resolved, Review, ReviewFeedback, RunDetail, RunPage, RunTiming,
+    TimelineItem, Workflow, WorkflowFile,
 };
 use sikemux_plugin_api::host_work;
-use sikemux_plugin_api::store;
+use sikemux_plugin_api::signin;
+use sikemux_plugin_api::store::{self, HostConfig};
 use sikemux_plugin_api::{answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture};
-
-use crate::error::GitlabResult;
 
 sikemux_plugin_api::plugin!(Gitlab);
 
-/// A remote is GitLab's when it is on gitlab.com or on a server an account is signed in to.
 fn resolve(data_dir: &Path, query: RemoteQuery) -> Resolved {
-    let found = repo::from_remote(&query.url);
-    let hosts = config::load(data_dir).unwrap_or_default().hosts();
-    Resolved {
-        same_host: found.as_ref().is_some_and(|repo| {
-            hosts
-                .iter()
-                .any(|host| config::same_server(host, &repo.host))
-        }),
-        slug: found.as_ref().map(repo::slug),
-        repo: found,
-    }
+    let hosts = config::load(data_dir)
+        .unwrap_or_default()
+        .hosts(&[config::GITLAB_COM]);
+    answers::resolve_remote(&query.url, repo::from_remote, |repo| {
+        hosts
+            .iter()
+            .any(|host| config::same_server(host, &repo.host))
+    })
 }
 
-async fn signed_in(data_dir: &Path, outcome: GitlabResult<String>) -> Result<Value, PluginError> {
-    let id = outcome?;
-    reply(as_account(Some(id), auth::status(data_dir)).await)
-}
-
-/// Whether an account is signed in. Its tools name the project they act on, so they work from
-/// any folder, and a person who connected GitLab expects their agents to have them.
 fn has_account(data_dir: &Path) -> bool {
-    config::load(data_dir).is_ok_and(|config| !config.accounts.is_empty())
-}
-
-/// Which account a call is for: the one it names, or else the first on the
-/// server it names, or with neither, the default one.
-fn account_of(data_dir: &Path, input: &Value) -> Option<String> {
-    let text = |field: &str| {
-        input
-            .get(field)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-    };
-    if let Some(account) = text("account") {
-        return Some(account.to_string());
-    }
-    config::load(data_dir)
-        .ok()?
-        .account_on(text("host")?)
-        .map(|account| account.id)
+    store::has_account::<config::GitlabConfig>(data_dir)
 }
 
 impl Plugin for Gitlab {
@@ -89,7 +59,7 @@ impl Plugin for Gitlab {
         method: &'a str,
         input: Value,
     ) -> PluginFuture<'a, Value> {
-        let account = account_of(ctx.data_dir(), &input);
+        let account = HostConfig::account_in(ctx.data_dir(), &input);
         Box::pin(as_account(account, dispatch(self, ctx, method, input)))
     }
 
@@ -119,10 +89,9 @@ async fn dispatch(
             .await
         }
         "signInWithToken" => {
-            signed_in(
-                data_dir,
-                auth::sign_in_with_token(data_dir, params(input)?).await,
-            )
+            signin::account_signed_in(auth::sign_in_with_token(data_dir, params(input)?), || {
+                auth::status(data_dir)
+            })
             .await
         }
         "signOut" => answer(auth::sign_out(data_dir)).await,
@@ -152,7 +121,6 @@ impl CodeHost for Gitlab {
         cancel(dir, ask: RunRef) -> () = pipelines::cancel(dir, ask);
         delete_run(dir, ask: RunRef) -> () = pipelines::delete(dir, ask);
         job_log(dir, ask: JobRef) -> JobLog = pipelines::log(dir, ask);
-        job_log_excerpt(dir, ask: ExcerptQuery) -> LogExcerpt = pipelines::excerpt(dir, ask);
         pulls(dir, ask: PullQuery) -> Vec<Pull> = pulls::list(dir, ask);
         pull(dir, ask: PullRef) -> Pull = pulls::get(dir, ask);
         commit_pulls(dir, ask: CommitRef) -> Vec<Pull> = pulls::of_commit(dir, ask);
@@ -274,11 +242,11 @@ mod tests {
         }
         sikemux_plugin_api::store::save(&dir, &config).expect("saves");
         assert_eq!(
-            account_of(&dir, &json!({ "host": "git.acme.dev" })).as_deref(),
+            HostConfig::account_in(&dir, &json!({ "host": "git.acme.dev" })).as_deref(),
             Some("git.acme.dev:8443#2")
         );
         assert_eq!(
-            account_of(
+            HostConfig::account_in(
                 &dir,
                 &json!({ "host": "git.acme.dev", "account": "gitlab.com#1" })
             )
@@ -286,10 +254,10 @@ mod tests {
             Some("gitlab.com#1")
         );
         assert_eq!(
-            account_of(&dir, &json!({ "host": "gitlab.other.dev" })),
+            HostConfig::account_in(&dir, &json!({ "host": "gitlab.other.dev" })),
             None
         );
-        assert_eq!(account_of(&dir, &json!({})), None);
+        assert_eq!(HostConfig::account_in(&dir, &json!({})), None);
         std::fs::remove_dir_all(dir).ok();
     }
 

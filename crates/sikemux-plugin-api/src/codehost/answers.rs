@@ -1,18 +1,21 @@
 //! What every code host works out the same way from what it fetched.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
 
 use crate::account::as_account;
-use crate::http::{Api, Calls};
-use crate::store::{Account, Accounts};
+use crate::http::{Api, Calls, Read};
+use crate::store::{self, Account, Accounts, HostConfig};
 use crate::{Service, ServiceError};
 
 use super::asks::{LinePick, PatchQuery};
-use super::{ChangedFile, JobLog, LogExcerpt, LogLine, Pull, PullStage};
+use super::{ChangedFile, JobLog, LogExcerpt, LogLine, Pull, PullStage, Repo, Resolved};
 
 const PATCH_LINES: usize = 400;
 const MAX_PATCH_LINES: usize = 1000;
@@ -300,6 +303,174 @@ pub fn ids_in_order<C: Accounts>(config: &C) -> Vec<String> {
         .iter()
         .map(|account| account.id().to_owned())
         .collect()
+}
+
+pub fn resolve_remote(
+    url: &str,
+    parse: impl FnOnce(&str) -> Option<Repo>,
+    same_host: impl FnOnce(&Repo) -> bool,
+) -> Resolved {
+    let repo = parse(url);
+    Resolved {
+        same_host: repo.as_ref().is_some_and(same_host),
+        slug: repo.as_ref().map(Repo::slug),
+        repo,
+    }
+}
+
+pub fn parse_owner_repo(remote: &str, max_len: usize) -> Option<Repo> {
+    let (host, path) = split_remote(remote)?;
+    let (owner, name) = path.split_once('/')?;
+    if !valid_name(owner, max_len) || !valid_name(name, max_len) {
+        return None;
+    }
+    Some(Repo {
+        host,
+        owner: owner.to_string(),
+        name: name.to_string(),
+    })
+}
+
+pub async fn account_for<A, C>(
+    calls: &Calls<A>,
+    data_dir: &Path,
+    path: &str,
+) -> Result<Option<String>, ServiceError<A>>
+where
+    A: Api,
+    C: Accounts + DeserializeOwned + Default,
+{
+    let accounts = ids_in_order(&store::load::<C>(data_dir)?);
+    first_that_sees(calls, data_dir, accounts, path).await
+}
+
+pub async fn account_for_host<A: Api>(
+    calls: &Calls<A>,
+    data_dir: &Path,
+    host: Option<String>,
+    path: &str,
+) -> Result<Option<String>, ServiceError<A>> {
+    let on_server: Vec<_> = store::load::<HostConfig>(data_dir)?
+        .in_order()
+        .into_iter()
+        .filter(|account| {
+            host.as_deref()
+                .is_none_or(|wanted| store::same_server(wanted, &account.host))
+        })
+        .collect();
+    let ids = on_server.iter().map(|account| account.id.clone()).collect();
+    let seen = first_that_sees(calls, data_dir, ids, path).await?;
+    if seen.is_some() {
+        return Ok(seen);
+    }
+    Ok(host
+        .and(on_server.into_iter().next())
+        .map(|account| account.id))
+}
+
+pub fn unified_diff_patches(diff: &str) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let diff = diff.strip_prefix("diff --git ").unwrap_or(diff);
+    for chunk in diff
+        .split("\ndiff --git ")
+        .filter(|chunk| !chunk.is_empty())
+    {
+        let mut lines = chunk.lines();
+        let header = lines.next().unwrap_or_default();
+        let mut old = None;
+        let mut new = None;
+        let mut hunks: Vec<&str> = Vec::new();
+        for line in lines {
+            if !hunks.is_empty() || line.starts_with("@@") {
+                hunks.push(line);
+            } else if let Some(path) = line.strip_prefix("+++ b/") {
+                new = Some(path.to_string());
+            } else if let Some(path) = line.strip_prefix("--- a/") {
+                old = Some(path.to_string());
+            }
+        }
+        let path = new
+            .or(old)
+            .or_else(|| header.rsplit_once(" b/").map(|(_, path)| path.to_string()));
+        if let (Some(path), false) = (path, hunks.is_empty()) {
+            found.insert(path, hunks.join("\n"));
+        }
+    }
+    found
+}
+
+const SHORTEST_STAMP: usize = "2026-01-01T00:00:00Z".len();
+
+pub fn split_iso_stamp(line: &str) -> (Option<String>, &str) {
+    let Some((head, rest)) = line.split_once(' ') else {
+        return (None, line);
+    };
+    let looks_like_a_stamp = head.len() >= SHORTEST_STAMP
+        && head.ends_with('Z')
+        && head.get(4..5) == Some("-")
+        && head.get(10..11) == Some("T");
+    if looks_like_a_stamp {
+        (Some(head.to_string()), rest)
+    } else {
+        (None, line)
+    }
+}
+
+pub fn tail_text(bytes: &[u8], truncated: bool) -> String {
+    let start = if truncated {
+        bytes
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(bytes.len(), |at| at + 1)
+    } else {
+        0
+    };
+    String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
+}
+
+pub async fn fetch_job_log<A: Api>(
+    calls: &Calls<A>,
+    data_dir: &Path,
+    path: &str,
+    max_bytes: usize,
+    parse: impl FnOnce(&str) -> Vec<LogLine>,
+) -> Result<JobLog, ServiceError<A>> {
+    let answer = calls
+        .send(
+            data_dir,
+            Method::GET,
+            path,
+            &[],
+            None,
+            Read::Tail(max_bytes),
+        )
+        .await?;
+    if answer.status.as_u16() == 404 {
+        return Ok(JobLog::empty());
+    }
+    let answer = answer.succeeded()?;
+    let text = tail_text(&answer.bytes, answer.cut);
+    Ok(JobLog {
+        lines: parse(&text),
+        expired: false,
+        truncated: answer.cut,
+    })
+}
+
+pub async fn add_comment<A: Api>(
+    calls: &Calls<A>,
+    data_dir: &Path,
+    path: &str,
+    body: &str,
+    empty_message: &str,
+) -> Result<(), ServiceError<A>> {
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(ServiceError::BadArg(empty_message.into()));
+    }
+    calls
+        .write(data_dir, Method::POST, path, Some(&json!({ "body": body })))
+        .await
 }
 
 #[cfg(test)]

@@ -338,34 +338,6 @@ pub async fn get(data_dir: &Path, input: PullRef) -> BitbucketResult<PullWithBui
     Ok(PullWithBuilds { pull, builds })
 }
 
-/// Each file's hunks out of one unified diff, keyed by the path it ends up
-/// at, or the path it had when it was deleted. A binary file has no hunks.
-fn patches_of(diff: &str) -> BTreeMap<String, String> {
-    let mut found = BTreeMap::new();
-    for section in diff
-        .split("\ndiff --git ")
-        .map(|section| section.strip_prefix("diff --git ").unwrap_or(section))
-    {
-        let mut old = None;
-        let mut new = None;
-        let mut hunks = None;
-        for (index, line) in section.lines().enumerate() {
-            if let Some(path) = line.strip_prefix("--- a/") {
-                old = Some(path.to_string());
-            } else if let Some(path) = line.strip_prefix("+++ b/") {
-                new = Some(path.to_string());
-            } else if line.starts_with("@@") {
-                hunks = Some(section.lines().skip(index).collect::<Vec<_>>().join("\n"));
-                break;
-            }
-        }
-        if let (Some(path), Some(hunks)) = (new.or(old), hunks) {
-            found.insert(path, hunks);
-        }
-    }
-    found
-}
-
 fn changed_file(stat: DiffStat) -> Option<ChangedFile> {
     let old = stat.old.map(|file| file.path);
     let path = stat.new.map(|file| file.path).or_else(|| old.clone())?;
@@ -402,7 +374,7 @@ pub async fn files(data_dir: &Path, input: FilesQuery) -> BitbucketResult<Vec<Ch
         diffstat(data_dir, &pull.repo, pull.number),
         client::API.get_text(data_dir, &diff_path, &[])
     )?;
-    let mut patches = patches_of(&diff);
+    let mut patches = answers::unified_diff_patches(&diff);
     let files = stats
         .into_iter()
         .filter_map(changed_file)
@@ -602,22 +574,8 @@ pub async fn add_comment(data_dir: &Path, pull: &PullRef, body: &str) -> Bitbuck
     Ok(())
 }
 
-/// A timeline item that says only what kind it is, for the rest to be filled in.
 pub fn timeline_item(kind: &str) -> TimelineItem {
-    TimelineItem {
-        kind: kind.into(),
-        id: None,
-        actor: None,
-        avatar_url: None,
-        association: None,
-        at: None,
-        body: None,
-        state: None,
-        sha: None,
-        message: None,
-        subject: None,
-        source: None,
-    }
+    TimelineItem::event(kind)
 }
 
 #[derive(Deserialize)]
@@ -1146,7 +1104,7 @@ mod tests {
     #[test]
     fn splits_one_diff_into_each_files_hunks() {
         let diff = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\ndiff --git a/logo.png b/logo.png\nBinary files differ\n";
-        let patches = patches_of(diff);
+        let patches = answers::unified_diff_patches(diff);
         assert_eq!(
             patches.get("src/a.rs").map(String::as_str),
             Some("@@ -1 +1 @@\n-old\n+new")

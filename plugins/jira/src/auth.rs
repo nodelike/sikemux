@@ -139,11 +139,13 @@ pub async fn sign_in(data_dir: &Path, request: SignIn) -> JiraResult<()> {
     };
     let entry = site.keychain_account();
     let forgotten = entry.clone();
-    store::update(data_dir, move |config: &mut JiraConfig| {
-        config::KEYCHAIN.write(&entry, &token)?;
-        config.upsert(site);
-        Ok(())
-    })
+    store::save_account::<JiraConfig, crate::error::Jira>(
+        data_dir,
+        config::KEYCHAIN,
+        entry,
+        token,
+        site,
+    )
     .await?;
     TOKENS.forget(Some(&forgotten));
     Ok(())

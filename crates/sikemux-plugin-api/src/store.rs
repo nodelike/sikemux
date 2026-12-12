@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 
-use crate::service::ServiceError;
+use crate::service::{Service, ServiceError};
 use crate::vault;
 
 pub use sikemux_keychain::KeychainError;
@@ -382,6 +382,239 @@ where
         Ok(Some((account, forgotten)))
     })
     .await
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountBook<A> {
+    #[serde(default = "Vec::new")]
+    pub accounts: Vec<A>,
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+impl<A> Default for AccountBook<A> {
+    fn default() -> Self {
+        Self {
+            accounts: Vec::new(),
+            default: None,
+        }
+    }
+}
+
+impl<A: Account> Accounts for AccountBook<A> {
+    type Account = A;
+
+    fn accounts(&self) -> &[A] {
+        &self.accounts
+    }
+    fn accounts_mut(&mut self) -> &mut Vec<A> {
+        &mut self.accounts
+    }
+    fn default_id(&self) -> Option<&str> {
+        self.default.as_deref()
+    }
+    fn default_id_mut(&mut self) -> &mut Option<String> {
+        &mut self.default
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBook<W> {
+    #[serde(default = "Vec::new")]
+    pub workspaces: Vec<W>,
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+impl<W> Default for WorkspaceBook<W> {
+    fn default() -> Self {
+        Self {
+            workspaces: Vec::new(),
+            default: None,
+        }
+    }
+}
+
+impl<W: Account> Accounts for WorkspaceBook<W> {
+    type Account = W;
+
+    fn accounts(&self) -> &[W] {
+        &self.workspaces
+    }
+    fn accounts_mut(&mut self) -> &mut Vec<W> {
+        &mut self.workspaces
+    }
+    fn default_id(&self) -> Option<&str> {
+        self.default.as_deref()
+    }
+    fn default_id_mut(&mut self) -> &mut Option<String> {
+        &mut self.default
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct HostAccount {
+    pub id: String,
+    pub host: String,
+    pub login: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+impl HostAccount {
+    pub fn id_for(host: &str, user_id: u64) -> String {
+        format!("{host}#{user_id}")
+    }
+
+    pub fn from_user<S: Service>(
+        host: &str,
+        user_id: Option<u64>,
+        login: Option<String>,
+        display_name: Option<String>,
+        avatar_url: Option<String>,
+        missing_id: &str,
+    ) -> Result<Self, ServiceError<S>> {
+        let user_id = user_id.ok_or_else(|| ServiceError::Response(missing_id.into()))?;
+        Ok(Self {
+            id: Self::id_for(host, user_id),
+            host: host.to_string(),
+            login: login.unwrap_or_else(|| format!("user {user_id}")),
+            display_name,
+            avatar_url,
+        })
+    }
+
+    pub fn keychain_account(&self) -> String {
+        self.id.replace('#', ".")
+    }
+}
+
+impl Account for HostAccount {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl vault::Listing for HostAccount {
+    fn secret_account(&self) -> Option<String> {
+        Some(self.keychain_account())
+    }
+
+    fn label(&self) -> String {
+        format!("{} on {}", self.login, self.host)
+    }
+}
+
+pub type HostConfig = AccountBook<HostAccount>;
+
+pub fn same_server(one: &str, other: &str) -> bool {
+    let name = |host: &str| {
+        host.split(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    name(one) == name(other)
+}
+
+pub fn host_of<S: Service>(
+    typed: &str,
+    default: &str,
+    service_label: &str,
+) -> Result<String, ServiceError<S>> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Ok(default.into());
+    }
+    if typed.starts_with("http://") {
+        return Err(ServiceError::BadArg(format!(
+            "{} is reached over https only, since the token goes with every request",
+            S::NAME
+        )));
+    }
+    crate::http::bare_host(typed)
+        .filter(|host| host.contains('.') && !typed.contains('@'))
+        .ok_or_else(|| {
+            ServiceError::BadArg(format!("`{typed}` is not a {service_label} server address"))
+        })
+}
+
+impl HostConfig {
+    pub fn account_on(&self, host: &str) -> Option<HostAccount> {
+        self.in_order()
+            .into_iter()
+            .find(|account| same_server(&account.host, host))
+    }
+
+    pub fn hosts(&self, public: &[&str]) -> Vec<String> {
+        let mut hosts: Vec<String> = public.iter().map(|host| (*host).to_string()).collect();
+        for account in &self.accounts {
+            if !hosts.iter().any(|host| same_server(host, &account.host)) {
+                hosts.push(account.host.clone());
+            }
+        }
+        hosts
+    }
+
+    pub fn account_in(data_dir: &Path, input: &serde_json::Value) -> Option<String> {
+        let text = |field: &str| {
+            input
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+        };
+        if let Some(account) = text("account") {
+            return Some(account.to_string());
+        }
+        load::<Self>(data_dir)
+            .ok()?
+            .account_on(text("host")?)
+            .map(|account| account.id)
+    }
+}
+
+pub async fn save_account<C, S>(
+    data_dir: &Path,
+    keychain: Secrets,
+    entry: String,
+    secret: String,
+    account: C::Account,
+) -> Result<(), ServiceError<S>>
+where
+    C: Accounts + Serialize + DeserializeOwned + Default,
+    C::Account: Send + 'static,
+    S: 'static,
+{
+    update(data_dir, move |config: &mut C| {
+        keychain.write(&entry, &secret)?;
+        config.upsert(account);
+        Ok(())
+    })
+    .await
+}
+
+pub async fn sign_out_secret<C, S>(
+    data_dir: &Path,
+    name: Option<String>,
+    keychain: Secrets,
+    entry_of: impl FnOnce(&C::Account) -> String + Send + 'static,
+) -> Result<Option<C::Account>, ServiceError<S>>
+where
+    C: Accounts + Serialize + DeserializeOwned + Default,
+    C::Account: Send + 'static,
+    S: 'static,
+{
+    let removed = sign_out::<C, _, S>(data_dir, name, move |account| {
+        keychain.delete(&entry_of(account))?;
+        Ok(())
+    })
+    .await?;
+    Ok(removed.map(|(account, ())| account))
 }
 
 #[derive(Deserialize)]

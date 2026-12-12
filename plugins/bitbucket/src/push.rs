@@ -90,7 +90,7 @@ impl Drop for Looking {
 
 fn key_of(remote: &str) -> Option<String> {
     let found = repo::from_remote(remote).filter(|found| found.host == repo::HOST)?;
-    Some(repo::slug(&found).to_ascii_lowercase())
+    Some(found.slug().to_ascii_lowercase())
 }
 
 /// Whether the core pushes to `remote` with the person's sign-in. A repository not looked at

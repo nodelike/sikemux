@@ -431,6 +431,95 @@ impl<S: Service> Refreshing<S> {
             answered => answered,
         }
     }
+
+    pub async fn with_token<T, F, Fut>(
+        &self,
+        token: Option<&str>,
+        account: &str,
+        send: F,
+    ) -> Result<T, ServiceError<S>>
+    where
+        F: Fn(String, bool) -> Fut,
+        Fut: Future<Output = Result<T, ServiceError<S>>>,
+    {
+        match token {
+            Some(token) => send(token.to_owned(), false).await,
+            None => {
+                self.with_access(
+                    account,
+                    || account.to_owned(),
+                    |access| send(access.token, true),
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn sign_out_dual<C>(
+        &self,
+        data_dir: &std::path::Path,
+        name: Option<String>,
+        is_browser: impl FnOnce(&C::Account) -> bool + Send + 'static,
+        revoke_target: (&str, &[(&str, &str)]),
+        forget: impl FnOnce(&str),
+    ) -> Result<(), ServiceError<S>>
+    where
+        C: crate::store::Accounts + serde::Serialize + serde::de::DeserializeOwned + Default,
+        C::Account: Send + 'static,
+        S: 'static,
+    {
+        let keychain = self.secrets;
+        let removed = crate::store::sign_out::<C, _, S>(data_dir, name, move |account| {
+            let id = crate::store::Account::id(account);
+            let refresh_token = if is_browser(account) {
+                keychain.read(id)?
+            } else {
+                None
+            };
+            keychain.delete(id)?;
+            Ok(refresh_token)
+        })
+        .await?;
+        if let Some((account, refresh_token)) = removed {
+            let id = crate::store::Account::id(&account);
+            forget(id);
+            self.forget(Some(id)).await;
+            if let Some(refresh_token) = refresh_token {
+                revoke(self.http, revoke_target.0, revoke_target.1, &refresh_token).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn revoke<S: Service>(
+    http: &Http<S>,
+    url: &str,
+    extra: &[(&str, &str)],
+    refresh_token: &str,
+) {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(extra)
+        .extend_pairs([
+            ("token", refresh_token),
+            ("token_type_hint", "refresh_token"),
+        ])
+        .finish();
+    let run = async {
+        let response = http
+            .send(
+                http.client()?
+                    .post(url)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body),
+            )
+            .await?;
+        crate::http::read_body(response, 64 * 1024).await?;
+        Ok::<(), ServiceError<S>>(())
+    };
+    if let Err(error) = run.await {
+        eprintln!("{}: revoking the sign-in: {error}", S::ID);
+    }
 }
 
 impl<S: Service + Sync> Renew for Refreshing<S> {

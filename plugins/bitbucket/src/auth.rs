@@ -12,6 +12,7 @@ use sikemux_plugin_api::codehost::asks::RepoRef;
 use sikemux_plugin_api::codehost::Signed;
 use sikemux_plugin_api::http::Read;
 use sikemux_plugin_api::oauth::Tokens;
+use sikemux_plugin_api::signin::require_token;
 use sikemux_plugin_api::store::{self, Accounts};
 use sikemux_plugin_api::{SignInStatus, StreamSink};
 
@@ -129,14 +130,11 @@ pub struct TokenSignIn {
 }
 
 pub async fn sign_in_with_token(data_dir: &Path, input: TokenSignIn) -> BitbucketResult<String> {
-    let token = input.token.trim().to_string();
+    let token = require_token(&input.token, "no token was given")?;
     let email = input
         .email
         .map(|email| email.trim().to_string())
         .filter(|email| !email.is_empty());
-    if token.is_empty() {
-        return Err(BitbucketError::BadArg("no token was given".into()));
-    }
     let secret = store::entered_secret(token.clone()).await?;
     let credential = match &email {
         Some(email) => Credential::Basic {
@@ -198,22 +196,27 @@ async fn keep_browser_sign_in(data_dir: &Path, tokens: Tokens) -> BitbucketResul
 }
 
 pub async fn sign_out(data_dir: &Path) -> BitbucketResult<()> {
-    let removed = store::sign_out::<BitbucketConfig, _, _>(data_dir, chosen(), |account| {
-        Ok(config::KEYCHAIN.delete(&account.keychain_account())?)
-    })
+    let removed = store::sign_out_secret::<BitbucketConfig, crate::error::Bitbucket>(
+        data_dir,
+        chosen(),
+        config::KEYCHAIN,
+        Account::keychain_account,
+    )
     .await?;
-    if let Some((account, ())) = removed {
+    if let Some(account) = removed {
         client::forget(Some(&account.id)).await;
         crate::push::forget(data_dir, &account.id);
     }
     Ok(())
 }
 
-/// The first account, default first, that can see the repository, so a
-/// project on a work workspace opens as the work account by itself.
 pub async fn account_for(data_dir: &Path, repo: RepoRef) -> BitbucketResult<Option<String>> {
-    let accounts = answers::ids_in_order(&config::load(data_dir)?);
-    answers::first_that_sees(&client::API, data_dir, accounts, &repo.path("")?).await
+    answers::account_for::<crate::error::Bitbucket, BitbucketConfig>(
+        &client::API,
+        data_dir,
+        &repo.path("")?,
+    )
+    .await
 }
 
 #[cfg(test)]

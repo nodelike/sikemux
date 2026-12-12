@@ -1,11 +1,8 @@
-use sikemux_plugin_api::{Service, ServiceError, Unreachable};
+use sikemux_plugin_api::Unreachable;
 
-pub struct Rundeck;
-
-impl Service for Rundeck {
-    const ID: &'static str = "rundeck";
-    const NAME: &'static str = "Rundeck";
-
+sikemux_plugin_api::service!(Rundeck(RundeckError, RundeckResult) {
+    id: "rundeck",
+    name: "Rundeck",
     fn unreachable(kind: Unreachable, host: Option<&str>) -> String {
         let how = match kind {
             Unreachable::Timeout => "it did not answer in time",
@@ -16,7 +13,4 @@ impl Service for Rundeck {
             host.unwrap_or("its address")
         )
     }
-}
-
-pub type RundeckError = ServiceError<Rundeck>;
-pub type RundeckResult<T> = Result<T, RundeckError>;
+});

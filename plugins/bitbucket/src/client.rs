@@ -21,14 +21,8 @@ pub const BASE: &str = "https://api.bitbucket.org/2.0";
 /// Logs and file contents are redirected to storage on another host, which
 /// reqwest reaches without the credential. Bitbucket counts requests over a
 /// rolling hour and says nothing of how many are left.
-pub static HTTP: Http<Bitbucket> = Http::with_limits(
-    Redirects::Follow,
-    8,
-    LimitHeaders {
-        remaining: None,
-        reset: None,
-    },
-);
+pub static HTTP: Http<Bitbucket> =
+    Http::with_limits(Redirects::Follow, 8, LimitHeaders::RETRY_AFTER);
 pub static API: Calls<Bitbucket> = Calls::new();
 static API_TOKENS: Held<String> = Held::secrets();
 

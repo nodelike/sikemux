@@ -25,7 +25,7 @@ use sikemux_plugin_api::{
 };
 
 use crate::config::AuthMode;
-use crate::error::{SignozError, SignozResult};
+use crate::error::SignozError;
 
 /// Which SigNoz the plugin is signed in to, and as whom.
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -90,14 +90,8 @@ async fn status(data_dir: &Path) -> Status {
     Status::checked(true, found, &check)
 }
 
-/// Whether a call could find a credential, judged without the Keychain.
 fn has_credentials(config: &config::SignozConfig) -> bool {
     !config.url.is_empty() && (config::env_api_key().is_some() || !config.account.is_empty())
-}
-
-async fn signed_in(data_dir: &Path, outcome: SignozResult<()>) -> Result<Value, PluginError> {
-    outcome?;
-    reply(status(data_dir).await)
 }
 
 impl Plugin for Signoz {
@@ -117,10 +111,12 @@ impl Plugin for Signoz {
             match method {
                 "status" => reply(status(data_dir).await),
                 "signIn" => {
-                    signed_in(data_dir, auth::sign_in(data_dir, params(input)?).await).await
+                    auth::sign_in(data_dir, params(input)?).await?;
+                    reply(status(data_dir).await)
                 }
                 "useApiKey" => {
-                    signed_in(data_dir, auth::use_api_key(data_dir, params(input)?).await).await
+                    auth::use_api_key(data_dir, params(input)?).await?;
+                    reply(status(data_dir).await)
                 }
                 "signOut" => answer(auth::sign_out(data_dir)).await,
                 "searchLogs" => answer(logs::search(data_dir, params(input)?)).await,

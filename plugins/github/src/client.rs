@@ -8,7 +8,7 @@ use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sikemux_plugin_api::account::chosen;
-use sikemux_plugin_api::http::{self, Api, Calls, Http, Read, Redirects};
+use sikemux_plugin_api::http::{Api, Calls, Http, Read, Redirects};
 use sikemux_plugin_api::ratelimit::LimitHeaders;
 use sikemux_plugin_api::store;
 
@@ -138,9 +138,6 @@ impl Api for Github {
     }
 }
 
-/// Every page of a list GitHub splits into pages of a hundred, up to
-/// `max_pages` of them. `items` takes the list out of a page, for the
-/// endpoints that wrap it in an object.
 pub async fn get_all<P: DeserializeOwned, T>(
     data_dir: &Path,
     path: &str,
@@ -148,19 +145,8 @@ pub async fn get_all<P: DeserializeOwned, T>(
     max_pages: u32,
     items: impl Fn(P) -> Vec<T>,
 ) -> GithubResult<Vec<T>> {
-    const PAGE: usize = 100;
-    let items = &items;
-    http::collect_pages(1, max_pages, |page: u32| {
-        let mut paged = query.to_vec();
-        paged.push(("per_page", PAGE.to_string()));
-        paged.push(("page", page.to_string()));
-        async move {
-            let batch = items(API.get::<P>(data_dir, path, &paged).await?);
-            let next = (batch.len() >= PAGE).then_some(page + 1);
-            Ok((batch, next))
-        }
-    })
-    .await
+    API.get_all_numbered(data_dir, path, query, 100, max_pages, items)
+        .await
 }
 
 /// Logs, artifacts and release files are served as a redirect to storage,

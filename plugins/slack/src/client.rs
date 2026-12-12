@@ -6,24 +6,17 @@ use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use sikemux_plugin_api::http::{self, Http, Read, Redirects};
+use sikemux_plugin_api::http::{self, Http, Read, Redirects, TokenSession};
 use sikemux_plugin_api::ratelimit::LimitHeaders;
-use sikemux_plugin_api::store::{Accounts, Held};
+use sikemux_plugin_api::store::Held;
 
-use crate::config::{self, Workspace};
+use crate::config::{self, SlackConfig, Workspace};
 use crate::error::{Slack, SlackError, SlackResult};
 
 pub const API: &str = "https://slack.com/api";
 
 /// Slack says how long to hold off in `retry-after` alone.
-static HTTP: Http<Slack> = Http::with_limits(
-    Redirects::Follow,
-    8,
-    LimitHeaders {
-        remaining: None,
-        reset: None,
-    },
-);
+static HTTP: Http<Slack> = Http::with_limits(Redirects::Follow, 8, LimitHeaders::RETRY_AFTER);
 static TOKENS: Held<String> = Held::secrets();
 
 pub fn forget(workspace: &str) {
@@ -37,14 +30,18 @@ pub struct Session {
 
 impl Session {
     pub async fn of(data_dir: &Path, workspace: Option<&str>) -> SlackResult<Session> {
-        let workspace = config::load(data_dir)?
-            .account(workspace)
-            .cloned()
-            .ok_or(SlackError::Unconfigured)?;
-        let token = TOKENS
-            .secret(config::KEYCHAIN, &workspace.id, workspace.id.clone())
-            .await?;
-        Ok(Session { workspace, token })
+        let TokenSession { account, token } = TokenSession::load::<SlackConfig, Slack>(
+            data_dir,
+            workspace,
+            &TOKENS,
+            config::KEYCHAIN,
+            |workspace: &Workspace| workspace.id.clone(),
+        )
+        .await?;
+        Ok(Session {
+            workspace: account,
+            token,
+        })
     }
 }
 

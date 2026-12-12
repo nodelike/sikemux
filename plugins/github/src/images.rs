@@ -12,24 +12,10 @@ use sikemux_plugin_api::images;
 
 use crate::client::{self, Session};
 use crate::config::{self, DEFAULT_HOST};
-use crate::error::{GithubError, GithubResult};
+use crate::error::{Github, GithubError, GithubResult};
 
-fn authority(url: &Url) -> Option<String> {
-    let host = url.host_str()?;
-    Some(match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
-    })
-}
-
-/// Whether an image may be fetched, and if so whether it gets the token. Only
-/// GitHub's own image hosts are reached, and the token only goes to the GitHub
-/// signed in to, which is where private attachments are kept.
 fn access(url: &Url, signed_in: &str) -> Option<bool> {
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return None;
-    }
-    let at = authority(url)?;
+    let (_, at) = images::https_authority(url)?;
     if at == DEFAULT_HOST {
         return url
             .path()
@@ -44,12 +30,11 @@ fn access(url: &Url, signed_in: &str) -> Option<bool> {
 }
 
 pub async fn image(data_dir: &Path, input: ImageRef) -> GithubResult<String> {
-    let refused = || GithubError::BadArg("that is not an image GitHub serves".into());
     let signed_in = &config::load(data_dir)?.host_of(chosen().as_deref());
-    let url = Url::parse(&input.url).map_err(|_| refused())?;
+    let url = Url::parse(&input.url).map_err(|_| images::refused::<Github>())?;
     let token_owner = &OnceLock::new();
     let response = images::follow(&client::HTTP, url, move |url, request| async move {
-        if !access(&url, signed_in).ok_or_else(refused)? {
+        if !access(&url, signed_in).ok_or_else(images::refused::<Github>)? {
             return Ok(request);
         }
         // With nobody signed in, a public image is still fetched, only without a token.

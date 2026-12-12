@@ -16,14 +16,8 @@ const API: &str = "https://api.cloudflare.com/client/v4";
 
 pub use sikemux_plugin_api::json::{at, number, some_text, text};
 
-pub static HTTP: Http<Cloudflare> = Http::with_limits(
-    Redirects::Follow,
-    8,
-    LimitHeaders {
-        remaining: None,
-        reset: None,
-    },
-);
+pub static HTTP: Http<Cloudflare> =
+    Http::with_limits(Redirects::Follow, 8, LimitHeaders::RETRY_AFTER);
 
 static TOKENS: Held<String> = Held::secrets();
 
@@ -130,59 +124,31 @@ impl Session {
         body: Option<&Value>,
     ) -> CloudflareResult<Value> {
         let account_id = self.account.id.clone();
-        match &self.token {
-            Some(token) => request_json(&account_id, token, method, path, query, body).await,
-            None => {
-                let query = query.to_vec();
-                let body = body.cloned();
-                oauth::ACCESS
-                    .with_access(
-                        &self.account.id,
-                        || self.account.id.clone(),
-                        |access| {
-                            let account_id = account_id.clone();
-                            let method = method.clone();
-                            let query = query.clone();
-                            let body = body.clone();
-                            async move {
-                                request_json(
-                                    &account_id,
-                                    &access.token,
-                                    method,
-                                    path,
-                                    &query,
-                                    body.as_ref(),
-                                )
-                                .await
-                            }
-                        },
-                    )
-                    .await
-            }
-        }
+        let query = query.to_vec();
+        let body = body.cloned();
+        oauth::ACCESS
+            .with_token(self.token.as_deref(), &self.account.id, |token, _| {
+                let account_id = account_id.clone();
+                let method = method.clone();
+                let query = query.clone();
+                let body = body.clone();
+                async move {
+                    request_json(&account_id, &token, method, path, &query, body.as_ref()).await
+                }
+            })
+            .await
     }
 
     pub async fn get_text(&self, path: &str, query: &[(&str, String)]) -> CloudflareResult<String> {
         let account_id = self.account.id.clone();
-        match &self.token {
-            Some(token) => request_text(&account_id, token, path, query).await,
-            None => {
-                let query = query.to_vec();
-                oauth::ACCESS
-                    .with_access(
-                        &self.account.id,
-                        || self.account.id.clone(),
-                        |access| {
-                            let account_id = account_id.clone();
-                            let query = query.clone();
-                            async move {
-                                request_text(&account_id, &access.token, path, &query).await
-                            }
-                        },
-                    )
-                    .await
-            }
-        }
+        let query = query.to_vec();
+        oauth::ACCESS
+            .with_token(self.token.as_deref(), &self.account.id, |token, _| {
+                let account_id = account_id.clone();
+                let query = query.clone();
+                async move { request_text(&account_id, &token, path, &query).await }
+            })
+            .await
     }
 
     pub async fn list_accounts(&self) -> CloudflareResult<Vec<CloudflareAccount>> {

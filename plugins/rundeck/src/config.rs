@@ -128,7 +128,7 @@ impl sikemux_plugin_api::vault::Whole for Settings {
 }
 
 pub static BOOK: sikemux_plugin_api::vault::Single<Settings> =
-    sikemux_plugin_api::vault::Single::new("config.json");
+    sikemux_plugin_api::vault::Single::config();
 
 #[cfg(test)]
 pub fn validate_base_url(raw: &str) -> RundeckResult<Url> {

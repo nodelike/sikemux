@@ -4,14 +4,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
+use sikemux_plugin_api::codehost::answers;
 use sikemux_plugin_api::codehost::asks::{NewComment, PullRef, ThreadOf, ThreadRef};
 use sikemux_plugin_api::codehost::{Comment, Mention, TimelineItem};
 
 use crate::client;
-use crate::error::{ForgejoError, ForgejoResult};
+use crate::error::ForgejoResult;
 use crate::pulls::{self, LabelRow};
 use crate::repo::{avatar_of, login_of, ApiPath, User};
 
@@ -43,18 +42,14 @@ pub async fn comments(data_dir: &Path, thread: ThreadRef) -> ForgejoResult<Vec<C
 }
 
 pub async fn add_comment(data_dir: &Path, input: NewComment) -> ForgejoResult<()> {
-    let body = input.body.trim();
-    if body.is_empty() {
-        return Err(ForgejoError::BadArg("a comment needs some text".into()));
-    }
-    client::API
-        .write(
-            data_dir,
-            Method::POST,
-            &input.thread.path("/comments")?,
-            Some(&json!({ "body": body })),
-        )
-        .await
+    answers::add_comment(
+        &client::API,
+        data_dir,
+        &input.thread.path("/comments")?,
+        &input.body,
+        "a comment needs some text",
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -110,31 +105,9 @@ struct Pushed {
     commit_ids: Vec<String>,
 }
 
-fn event(kind: &str) -> TimelineItem {
-    TimelineItem {
-        kind: kind.into(),
-        id: None,
-        actor: None,
-        avatar_url: None,
-        association: None,
-        at: None,
-        body: None,
-        state: None,
-        sha: None,
-        message: None,
-        subject: None,
-        source: None,
-    }
-}
-
-/// The events one entry of the server's history stands for. A push names each
-/// commit it added, so it can stand for several. `verdicts` holds each review's
-/// verdict by its id, which the history itself leaves out.
 fn events_of(row: &EventRow, verdicts: &HashMap<u64, &'static str>) -> Vec<TimelineItem> {
-    let about = |kind: &str, subject: Option<String>| TimelineItem {
-        subject,
-        ..event(kind)
-    };
+    let event = TimelineItem::event;
+    let about = TimelineItem::about;
     let assignee = || {
         login_of(row.assignee.as_ref()).or_else(|| {
             row.assignee_team
@@ -260,6 +233,7 @@ pub async fn timeline(data_dir: &Path, thread: ThreadRef) -> ForgejoResult<Vec<T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn rows(value: serde_json::Value) -> Vec<EventRow> {
         serde_json::from_value(value).expect("history parses")

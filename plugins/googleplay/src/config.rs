@@ -69,4 +69,4 @@ impl sikemux_plugin_api::vault::Whole for PlayConfig {
 }
 
 pub static BOOK: sikemux_plugin_api::vault::Single<PlayConfig> =
-    sikemux_plugin_api::vault::Single::new("config.json");
+    sikemux_plugin_api::vault::Single::config();

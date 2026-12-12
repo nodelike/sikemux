@@ -67,6 +67,28 @@ pub enum ServiceError<S> {
 
 pub type ServiceResult<T, S> = Result<T, ServiceError<S>>;
 
+#[macro_export]
+macro_rules! service {
+    (
+        $name:ident ($err:ident, $res:ident) {
+            id: $id:literal,
+            name: $display:literal,
+            $($body:item)*
+        }
+    ) => {
+        pub struct $name;
+
+        impl $crate::Service for $name {
+            const ID: &'static str = $id;
+            const NAME: &'static str = $display;
+            $($body)*
+        }
+
+        pub type $err = $crate::ServiceError<$name>;
+        pub type $res<T> = $crate::ServiceResult<T, $name>;
+    };
+}
+
 impl<S: Service> fmt::Display for ServiceError<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let id = S::ID;
