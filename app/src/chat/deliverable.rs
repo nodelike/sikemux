@@ -335,12 +335,19 @@ impl Tile<'_> {
             .into_any_element();
         // A lone item's share is the set's, so its badge says so here; a set's is in its header.
         let status = shared.then(|| shared_badge(cx));
+        // A narrow tile has room for the badge or for what the item holds, in its shorter words.
+        let meta = match (self.roomy, shared) {
+            (true, _) => item.summary.clone(),
+            (false, false) => item.short_summary.clone(),
+            (false, true) => String::new(),
+        };
         Row {
             id,
             thumb,
             title: item.name.clone().into(),
+            wraps: false,
             mark: Some(crate::file_icons::glyph(&self.named(), 13., cx)),
-            meta: item.summary.clone().into(),
+            meta: meta.into(),
             status,
             actions: Some(actions),
             button: (open.is_some() && self.roomy).then(|| (t!("Open").into(), glyph)),
@@ -399,21 +406,22 @@ impl Tile<'_> {
             }
             _ => None,
         };
-        match thumb {
-            Some(Thumb::Picture(picture)) => img(picture)
-                .size_full()
-                .rounded(px(6.))
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
+        let inset = 2. * SLIDE_INSET;
+        let drawn = match thumb {
+            Some(Thumb::Picture(picture)) => Some(
+                img(picture)
+                    .size_full()
+                    .rounded(px(6.))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+            ),
             // The whole slide, clear of the frame: a child is not cut to its rounded corners.
-            Some(Thumb::Slide(cover)) => {
-                let inset = 2. * SLIDE_INSET;
-                (cover.draw(page::THUMB_WIDTH - inset, page::THUMB_HEIGHT - inset))
-                    .rounded(px(2.))
-                    .into_any_element()
-            }
-            None => crate::file_icons::glyph(&self.named(), 22., cx),
-        }
+            Some(Thumb::Slide(cover)) => cover
+                .draw(page::THUMB_WIDTH - inset, page::THUMB_HEIGHT - inset)
+                .map(|slide| slide.rounded(px(2.)).into_any_element()),
+            None => None,
+        };
+        drawn.unwrap_or_else(|| crate::file_icons::glyph(&self.named(), 22., cx))
     }
 }
 

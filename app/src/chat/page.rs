@@ -160,6 +160,7 @@ pub(crate) fn tab_row_with_pin(
         id: format!("page-card-{}", page.id).into(),
         thumb,
         title: page.title.clone().into(),
+        wraps: true,
         mark: None,
         meta: place,
         status: None,
@@ -174,11 +175,13 @@ pub(crate) fn tab_row_with_pin(
 
 /// A row in the look of a page's: `thumb` framed at the left, `title` over `mark`, `meta` and
 /// `status`, then `actions` and `button`, which runs `open`, as a click anywhere on the row
-/// does. With no `open`, the row only shows. The row is a hover group named by its `id`.
+/// does. With no `open`, the row only shows. The row is a hover group named by its `id`. A
+/// long `title` goes on to a second line where it `wraps`, and is cut short where it does not.
 pub(crate) struct Row {
     pub id: SharedString,
     pub thumb: AnyElement,
     pub title: SharedString,
+    pub wraps: bool,
     pub mark: Option<AnyElement>,
     pub meta: SharedString,
     pub status: Option<AnyElement>,
@@ -196,6 +199,7 @@ impl Row {
             id,
             thumb,
             title,
+            wraps,
             mark,
             meta,
             status,
@@ -275,10 +279,10 @@ impl Row {
                     .flex_col()
                     .gap(px(2.))
                     .child(
-                        ui::text(title, 14., FontWeight::MEDIUM)
-                            .whitespace_normal()
-                            .line_clamp(2)
-                            .text_ellipsis(),
+                        ui::text(title, 14., FontWeight::MEDIUM).map(|title| match wraps {
+                            true => title.whitespace_normal().line_clamp(2).text_ellipsis(),
+                            false => title.truncate(),
+                        }),
                     )
                     .child(
                         div()
@@ -293,7 +297,9 @@ impl Row {
                                     .items_center()
                                     .gap(px(6.))
                                     .children(mark)
-                                    .child(ui::meta(meta, cx).min_w_0().truncate()),
+                                    .when(!meta.is_empty(), |line| {
+                                        line.child(ui::meta(meta, cx).min_w_0().truncate())
+                                    }),
                             )
                             .children(status),
                     ),
