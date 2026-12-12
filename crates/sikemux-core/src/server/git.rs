@@ -20,9 +20,7 @@ use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::workspace::{ProjectCodeHost, ProjectGit, ProjectPull, PullChecks};
 
 use super::changed::Topic;
-use crate::git::{
-    ai, blame, branches, changes, commit, log, remote, revisions, stash, status, watch, worktree,
-};
+use crate::git::{blame, changes, commit, remote, revisions, status, watch, worktree};
 
 use super::access::{Needs, Peer, Program};
 use super::calls::Row;
@@ -132,31 +130,9 @@ methods!(
     "git.status" Status, Watch, any_program => status::git_status { repo },
     "git.discoverRepos" DiscoverRepos, Watch, any_program => status::git_discover_repos { root },
     "git.projectRepo" ProjectRepo, Watch, any_program; core => project_repo { project },
-    "git.overview" Overview, Watch, any_program => log::git_overview { repo },
-    "git.log" Log, Watch, any_program => log::git_log { repo },
-    "git.commitsNaming" CommitsNaming, Watch, any_program => log::git_commits_naming { repo, key },
     "git.diff" Diff, Watch, any_program => changes::git_diff { repo, path, staged },
-    "git.stage" Stage, Full => changes::git_stage { repo, path },
-    "git.unstage" Unstage, Full => changes::git_unstage { repo, path },
-    "git.stagePaths" StagePaths, Full, counted => changes::git_stage_paths { repo, paths },
-    "git.unstagePaths" UnstagePaths, Full => changes::git_unstage_paths { repo, paths },
-    "git.stageAll" StageAll, Full => changes::git_stage_all { repo },
-    "git.unstageAll" UnstageAll, Full => changes::git_unstage_all { repo },
-    "git.discardFiles" DiscardFiles, Full, counted => changes::git_discard_files { repo, paths, mode },
-    "git.branches" Branches, Watch, any_program => branches::git_branches { repo },
-    "git.checkout" Checkout, Full => branches::git_checkout { repo, branch },
-    "git.checkoutSmart" CheckoutSmart, Full, counted => branches::git_checkout_smart { repo, branch },
-    "git.branchCreate" BranchCreate, Full, counted => branches::git_branch_create { repo, name, start_point },
-    "git.branchDelete" BranchDelete, Full => branches::git_branch_delete { repo, name, force },
-    "git.branchRename" BranchRename, Full => branches::git_branch_rename { repo, old_name, new_name },
-    "git.merge" Merge, Full, counted => branches::git_merge { repo, branch },
-    "git.mergeSquash" MergeSquash, Full => branches::git_merge_squash { repo, branch },
-    "git.reset" Reset, Full => branches::git_reset { repo, rev, mode },
-    "git.revert" Revert, Full => branches::git_revert { repo, rev },
     "git.worktrees" Worktrees, Watch, any_program => worktree::git_worktree_list { repo },
-    "git.worktreeCreate" WorktreeCreate, Full => worktree::git_worktree_create { repo, path, branch, create_branch, start_point },
     "git.worktreeRemove" WorktreeRemove, Full; core => remove_worktree { repo, path, force },
-    "git.show" Show, Watch, any_program => revisions::git_show { repo, rev },
     "git.fileAt" FileAt, Watch, any_program => revisions::git_file_at { repo, rev, path },
     "git.fileDiff" FileDiff, Watch, any_program => revisions::git_file_diff { repo, path, base_rev, head_rev, full },
     "git.commitFiles" CommitFiles, Watch, any_program => revisions::git_commit_files { repo, rev },
@@ -164,25 +140,7 @@ methods!(
     "git.blame" Blame, Watch, any_program => blame::git_blame { repo, path, contents },
     "git.push" Push, Owner, counted => commit::git_push { repo },
     "git.pull" Pull, Full, counted => commit::git_pull { repo },
-    "git.aiMessage" AiMessage, Full, counted => ai::git_ai_message { repo, provider, model },
-    "git.stashList" StashList, Watch, any_program => stash::git_stash_list { repo },
-    "git.stashPush" StashPush, Full, counted => stash::git_stash_push { repo, message, mode },
-    "git.stashApply" StashApply, Full => stash::git_stash_apply { repo, refname, sha },
-    "git.stashPop" StashPop, Full => stash::git_stash_pop { repo, refname, sha },
-    "git.stashDrop" StashDrop, Full => stash::git_stash_drop { repo, refname, sha },
-    "git.stashBranch" StashBranch, Full => stash::git_stash_branch { repo, refname, sha, name },
-    "git.stashRename" StashRename, Full => stash::git_stash_rename { repo, refname, sha, new_message },
-    "git.remotes" Remotes, Watch, any_program => remote::git_remotes { repo },
-    "git.remoteAdd" RemoteAdd, Full => remote::git_remote_add { repo, name, url },
-    "git.remoteRemove" RemoteRemove, Full => remote::git_remote_remove { repo, name },
-    "git.remoteRename" RemoteRename, Full => remote::git_remote_rename { repo, old_name, new_name },
-    "git.remoteSetUrl" RemoteSetUrl, Full => remote::git_remote_set_url { repo, name, url },
     "git.fetch" Fetch, Full => remote::git_fetch { repo, remote },
-    "git.fetchRef" FetchRef, Full => remote::git_fetch_ref { repo, remote, source, branch },
-    "git.remoteBranches" RemoteBranches, Watch, any_program => remote::git_remote_branches { repo, remote },
-    "git.checkoutRemoteBranch" CheckoutRemoteBranch, Full => remote::git_checkout_remote_branch { repo, remote, branch, local_name },
-    "git.deleteRemoteBranch" DeleteRemoteBranch, Full => remote::git_delete_remote_branch { repo, remote, branch },
-    "git.setUpstream" SetUpstream, Full => remote::git_set_upstream { repo, branch, upstream },
 );
 
 /// Whether `asked` lies inside one of the projects, or is a worktree of one

@@ -1,6 +1,5 @@
 pub mod baton;
 pub mod blame;
-pub mod branches;
 pub mod changes;
 pub mod commit;
 pub mod diff;
@@ -8,7 +7,6 @@ pub mod files;
 pub mod log;
 pub mod remote;
 pub mod revisions;
-pub mod stash;
 pub mod status;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -443,18 +441,6 @@ fn has_upstream(repo: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn path_in_index(repo: &str, path: &str) -> bool {
-    run_git(repo, &["ls-files", "--error-unmatch", "--", path])
-        .map(|(ok, so, _)| ok && !so.trim().is_empty())
-        .unwrap_or(false)
-}
-
-fn path_in_head(repo: &str, path: &str) -> bool {
-    run_git(repo, &["ls-tree", "-r", "--name-only", "HEAD", "--", path])
-        .map(|(ok, so, _)| ok && so.lines().any(|line| line == path))
-        .unwrap_or(false)
-}
-
 /// Which of these paths, inside the repository at `repo`, git ignores, by git's own rules read in
 /// this process rather than by asking git, so a folder of thousands lists at once. A folder's path
 /// may end in `/`, which saves looking at the disk. A file git tracks is not ignored, as git says.
@@ -494,9 +480,6 @@ pub fn ignored_paths(repo: &str, paths: &[String]) -> std::collections::HashSet<
 
 #[cfg(test)]
 mod tests {
-    use super::branches::{git_branch_delete, git_checkout, git_merge, git_reset};
-    use super::remote::git_delete_remote_branch;
-    use super::revisions::git_show;
     use super::testing::{commit_base, git, init_repo, repo_arg};
     use super::*;
     use std::fs;
@@ -626,55 +609,5 @@ mod tests {
         let error =
             run(&mut flood(33, false), None).expect_err("oversized output must be rejected");
         assert!(error.contains("output exceeds"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn refs_that_look_like_options_are_only_ever_refs() {
-        let td = init_repo();
-        commit_base(td.path());
-        let repo = repo_arg(td.path());
-        let main = git(td.path(), &["branch", "--show-current"])
-            .trim()
-            .to_string();
-        git(td.path(), &["update-ref", "refs/heads/-q", "HEAD"]);
-
-        git_checkout(repo.clone(), "-q".into())
-            .await
-            .expect("checkout");
-        assert_eq!(git(td.path(), &["branch", "--show-current"]).trim(), "-q");
-        git_checkout(repo.clone(), main)
-            .await
-            .expect("checkout back");
-        git_merge(repo.clone(), "-q".into()).await.expect("merge");
-        git_branch_delete(repo.clone(), "-q".into(), true)
-            .await
-            .expect("delete");
-        assert!(Repository::open(td.path())
-            .expect("open")
-            .find_reference("refs/heads/-q")
-            .is_err());
-
-        let written = td.path().join("written");
-        let flag = format!("--output={}", written.display());
-        assert!(git_show(repo.clone(), flag.clone()).await.is_err());
-        assert!(git_reset(repo.clone(), flag.clone(), "soft".into())
-            .await
-            .is_err());
-        assert!(!written.exists());
-
-        let remote = tempdir().expect("remote");
-        git(remote.path(), &["init", "--bare"]);
-        git(
-            td.path(),
-            &["remote", "add", "origin", &repo_arg(remote.path())],
-        );
-        git(td.path(), &["push", "origin", "HEAD:refs/heads/-q"]);
-        git_delete_remote_branch(repo.clone(), "origin".into(), "-q".into())
-            .await
-            .expect("delete remote branch");
-        assert!(Repository::open(remote.path())
-            .expect("open remote")
-            .find_reference("refs/heads/-q")
-            .is_err());
     }
 }

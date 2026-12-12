@@ -1,13 +1,6 @@
 use git2::{BranchType, Repository};
 use serde::{Deserialize, Serialize};
 
-use super::branches::{read_branches, GitBranch};
-use super::status::{
-    cached_status, cached_walk, moves_only_itself, read_status, store_walk, stored_walk,
-    watched_generation, watched_status, GitStatus, WalkCache,
-};
-use super::{flight_key, git_walk_permit, open_repo, run_blocking, shared, Flights};
-
 #[derive(Serialize, Deserialize, Clone)]
 pub struct GitCommit {
     /// Short, human-facing id (`8b075bd`).
@@ -33,13 +26,6 @@ pub struct GitCommit {
     /// (reachable from HEAD but not from `@{u}`) — i.e. not yet pushed.
     /// Drives the unpushed-vs-pushed lane colour in the graph.
     pub unpushed: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct GitOverview {
-    pub status: GitStatus,
-    pub branches: Vec<GitBranch>,
-    pub log: Vec<GitCommit>,
 }
 
 pub(super) fn relative_time(secs: i64) -> String {
@@ -201,28 +187,6 @@ pub(super) fn children_before_parents(commits: Vec<git2::Commit<'_>>) -> Vec<git
         .collect()
 }
 
-fn read_log(repo: &Repository, limit: usize) -> Result<Vec<GitCommit>, String> {
-    let mut revwalk = repo.revwalk().map_err(|e| e.message().to_string())?;
-    if revwalk.push_head().is_err() {
-        return Ok(Vec::new());
-    }
-    // Newest first by commit time. Adding TOPOLOGICAL makes libgit2 enumerate
-    // every reachable commit before it can hand back even the first one.
-    revwalk
-        .set_sorting(git2::Sort::TIME)
-        .map_err(|e| e.message().to_string())?;
-    let mut commits = Vec::with_capacity(limit);
-    for oid in revwalk.flatten() {
-        if commits.len() >= limit {
-            break;
-        }
-        if let Ok(commit) = repo.find_commit(oid) {
-            commits.push(commit);
-        }
-    }
-    Ok(describe_commits(repo, children_before_parents(commits)))
-}
-
 pub(super) fn describe_commits(
     repo: &Repository,
     commits: Vec<git2::Commit<'_>>,
@@ -257,117 +221,32 @@ pub(super) fn describe_commits(
     out
 }
 
-pub async fn git_log(repo: String) -> Result<Vec<GitCommit>, String> {
-    let _permit = git_walk_permit().await?;
-    run_blocking(move || read_log(&open_repo(&repo)?, 60)).await
-}
-
-/// The repository's recent commits whose subject names `key`, such as an issue's `ABC-12`.
-pub async fn git_commits_naming(repo: String, key: String) -> Result<Vec<GitCommit>, String> {
-    let log = git_log(repo).await?;
-    Ok(log
-        .into_iter()
-        .filter(|commit| names(&commit.subject, &key))
-        .collect())
-}
-
-/// Whether `text` names `key` as a whole word, in any case, so ABC-12 is not ABC-123.
-fn names(text: &str, key: &str) -> bool {
-    let (text, key) = (text.to_lowercase(), key.to_lowercase());
-    !key.is_empty()
-        && text.match_indices(&key).any(|(at, _)| {
-            let before = text.get(..at).and_then(|text| text.chars().next_back());
-            let after = (text.get(at + key.len()..)).and_then(|text| text.chars().next());
-            !before.is_some_and(|c| c.is_ascii_alphanumeric())
-                && !after.is_some_and(|c| c.is_ascii_digit())
-        })
-}
-
-/// The branches and recent commits, which only a change under `.git` moves.
-#[derive(Clone)]
-struct History {
-    branches: Vec<GitBranch>,
-    log: Vec<GitCommit>,
-}
-
-impl History {
-    fn read(repo: &Repository) -> Result<Self, String> {
-        Ok(Self {
-            branches: read_branches(repo)?,
-            log: read_log(repo, 60)?,
-        })
-    }
-
-    fn with_status(mut self, status: GitStatus) -> GitOverview {
-        for commit in &mut self.log {
-            commit.date = relative_time(commit.time);
-        }
-        GitOverview {
-            status,
-            branches: self.branches,
-            log: self.log,
-        }
-    }
-}
-
-fn history_cache() -> &'static WalkCache<History> {
-    static C: std::sync::OnceLock<WalkCache<History>> = std::sync::OnceLock::new();
-    C.get_or_init(Default::default)
-}
-
-fn overview_flights() -> &'static Flights<GitOverview> {
-    static F: std::sync::OnceLock<Flights<GitOverview>> = std::sync::OnceLock::new();
-    F.get_or_init(Default::default)
-}
-
-/// The watched repo `key`'s history at `generation`, read again only when
-/// something other than its working tree moved since the last read.
-fn watched_history(repo: &Repository, key: &str, generation: u64) -> Result<History, String> {
-    let kept = stored_walk(history_cache(), key).filter(|(read_at, _)| {
-        *read_at == generation
-            || super::watch::changed_paths_since(key, *read_at)
-                .is_some_and(|moved| moved.iter().all(|path| moves_only_itself(path)))
-    });
-    let history = match kept {
-        Some((_, history)) => history,
-        None => History::read(repo)?,
-    };
-    store_walk(history_cache(), key.to_owned(), generation, history.clone());
-    Ok(history)
-}
-
-pub async fn git_overview(repo: String) -> Result<GitOverview, String> {
-    let watched = watched_generation(&repo);
-    if let Some((key, generation)) = &watched {
-        let status = cached_status(key, *generation);
-        let history = cached_walk(history_cache(), key, *generation);
-        if let (Some(status), Some(history)) = (status, history) {
-            return Ok(history.with_status(status));
-        }
-    }
-    let flight = flight_key(&repo, watched.as_ref());
-    shared(overview_flights(), flight, async move {
-        let _permit = git_walk_permit().await?;
-        run_blocking(move || -> Result<GitOverview, String> {
-            let r = open_repo(&repo)?;
-            match watched {
-                Some((key, generation)) => {
-                    let status = watched_status(&r, &key, generation)?;
-                    Ok(watched_history(&r, &key, generation)?.with_status(status))
-                }
-                None => Ok(History::read(&r)?.with_status(read_status(&r)?)),
-            }
-        })
-        .await
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::open_repo;
     use crate::testing::{commit_base, git, git_at, init_repo, repo_arg};
     use std::fs;
+
+    fn read_log(repo: &Repository, limit: usize) -> Result<Vec<GitCommit>, String> {
+        let mut revwalk = repo.revwalk().map_err(|e| e.message().to_string())?;
+        if revwalk.push_head().is_err() {
+            return Ok(Vec::new());
+        }
+        revwalk
+            .set_sorting(git2::Sort::TIME)
+            .map_err(|e| e.message().to_string())?;
+        let mut commits = Vec::with_capacity(limit);
+        for oid in revwalk.flatten() {
+            if commits.len() >= limit {
+                break;
+            }
+            if let Ok(commit) = repo.find_commit(oid) {
+                commits.push(commit);
+            }
+        }
+        Ok(describe_commits(repo, children_before_parents(commits)))
+    }
 
     /// A branch or tag that decorates a commit outside the window must not cost
     /// anything, and the ones inside it must still be labelled.

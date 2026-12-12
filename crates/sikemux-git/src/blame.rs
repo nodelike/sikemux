@@ -310,7 +310,6 @@ pub async fn git_blame(
 mod tests {
     use super::*;
     use crate::changes::git_diff;
-    use crate::revisions::git_show;
     use crate::status::git_status;
     use crate::testing::{commit_base, git, init_repo, repo_arg};
     use std::fs;
@@ -440,7 +439,6 @@ mod tests {
             .await
             .expect("untracked diff");
         assert!(diff.contains("+hi"), "{diff}");
-        git_show(repo.clone(), "HEAD".into()).await.expect("show");
         git_status(repo.clone()).await.expect("status");
 
         assert_eq!(markers_left(markers.path()), Vec::<String>::new());

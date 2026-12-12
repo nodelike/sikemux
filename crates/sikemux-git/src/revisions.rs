@@ -7,32 +7,12 @@ use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 
 use super::log::{children_before_parents, describe_commits, GitCommit};
-use super::{default_remote, git_ok, git_walk_permit, open_repo, run_blocking};
+use super::{default_remote, git_walk_permit, open_repo, run_blocking};
 
 fn revparse_commit<'a>(repo: &'a Repository, rev: &str) -> Result<git2::Commit<'a>, String> {
     repo.revparse_single(rev)
         .and_then(|o| o.peel_to_commit())
         .map_err(|e| e.message().to_string())
-}
-
-pub async fn git_show(repo: String, rev: String) -> Result<String, String> {
-    // git2's diff doesn't render the message + stat block the way `git show`
-    // does — shelling out here costs us nothing and keeps the UI identical.
-    run_blocking(move || {
-        git_ok(
-            &repo,
-            &[
-                "show",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--stat",
-                "-p",
-                "--end-of-options",
-                &rev,
-            ],
-        )
-    })
-    .await
 }
 
 // Content-addressed cache for immutable revs.
