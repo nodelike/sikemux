@@ -43,8 +43,8 @@ fn main() {
     use objc2_web_kit::WKWebView;
 
     use sikemux_browser::macos::{
-        call_async, forget, full_page_jpeg, keep_running_when_covered, open, snapshot_png, Parent,
-        Start, World,
+        call_async, forget, full_page_jpeg, keep_running_when_covered, load, open, snapshot_png,
+        Parent, Start, World,
     };
     use sikemux_browser::{DocumentEvent, Opener, PageDialog, PageLoad, Tab, TabEvents, TabStall};
 
@@ -400,10 +400,175 @@ fn main() {
         "expected magenta masked card on short page fast path, got rgb({r:.2}, {g:.2}, {b:.2})"
     );
 
+    // 4. Off-viewport large CSS background-images served over HTTP (matching page_preview) must
+    // finish decoding before tiled capture, both inside WebKit's near-viewport tile margin and
+    // far below the fold.
+    let bg_png = make_large_magenta_png(3600, 1800);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let html_body = format!(
+        r#"<!doctype html>
+<html>
+<head><style>
+  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  body {{ background: #141418; }}
+  .spacer-top {{ height: 700px; background: #181820; }}
+  .near-bg {{
+    width: 600px; height: 200px; margin-left: 40px;
+    background: url("http://{addr}/bg-near.png") 0 0 / 600px 200px no-repeat;
+  }}
+  .spacer-mid {{ height: 1600px; background: #181820; }}
+  .far-bg {{
+    width: 600px; height: 200px; margin-left: 40px;
+    background: url("http://{addr}/bg-far.png") 0 0 / 600px 200px no-repeat;
+  }}
+</style></head>
+<body>
+  <div class="spacer-top"></div>
+  <div class="near-bg"></div>
+  <div class="spacer-mid"></div>
+  <div class="far-bg"></div>
+</body>
+</html>"#
+    );
+    let server = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let _ = listener.set_nonblocking(false);
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req = [0u8; 2048];
+            let n = stream.read(&mut req).unwrap_or(0);
+            let head = String::from_utf8_lossy(req.get(..n).unwrap_or_default());
+            let (status, content_type, body): (&str, &str, &[u8]) =
+                if head.starts_with("GET /bg-near.png ") || head.starts_with("GET /bg-far.png ") {
+                    ("200 OK", "image/png", &bg_png)
+                } else if head.starts_with("GET /page.html ") {
+                    ("200 OK", "text/html; charset=utf-8", html_body.as_bytes())
+                } else {
+                    ("404 Not Found", "text/plain", b"not found")
+                };
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    let page_url = format!("http://{addr}/page.html");
+    load(&wv, &page_url);
+    assert!(
+        spin(
+            &|| {
+                // SAFETY: main thread, and `wv` is alive for this call.
+                let url = unsafe { wv.URL() }
+                    .and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                // SAFETY: main thread, and `wv` is alive for this call.
+                let loading = unsafe { wv.isLoading() };
+                url.contains("/page.html") && !loading
+            },
+            Duration::from_secs(5),
+        ),
+        "bg webview did not finish loading"
+    );
+    assert_eq!(
+        eval_helper(
+            &wv,
+            "return document.querySelector('.far-bg') ? document.readyState : 'missing';",
+        ),
+        "complete"
+    );
+    let bg_slot: BytesSlot = Arc::default();
+    let bg_sink = Arc::clone(&bg_slot);
+    full_page_jpeg(
+        &wv,
+        2700.0,
+        14_400.0,
+        Box::new(move |res| {
+            *bg_sink.lock().expect("lock") = Some(res);
+        }),
+    );
+    assert!(
+        spin(
+            &|| bg_slot.lock().expect("lock").is_some(),
+            Duration::from_secs(10)
+        ),
+        "offscreen background-image full_page_jpeg timed out"
+    );
+    drop(server);
+    let bg_jpg = bg_slot
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("bg jpg")
+        .expect("bg jpg bytes");
+    let bg_rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&bg_jpg))
+        .expect("bg jpeg bitmap rep");
+    let (r, g, b) = sample_rgb(&bg_rep, 340.0, 800.0, 800.0);
+    assert!(
+        r > 0.7 && g < 0.35 && b > 0.55,
+        "expected decoded magenta near-off-viewport CSS background-image at y=800, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+    let (r, g, b) = sample_rgb(&bg_rep, 340.0, 2600.0, 800.0);
+    assert!(
+        r > 0.7 && g < 0.35 && b > 0.55,
+        "expected decoded magenta far-off-viewport CSS background-image at y=2600, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+
     forget(&tab_id);
     wv.removeFromSuperview();
     win.orderOut(None);
     println!("test {TEST} ... ok");
+}
+
+#[cfg(target_os = "macos")]
+fn make_large_magenta_png(width: usize, height: usize) -> Vec<u8> {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
+        CGImageByteOrderInfo,
+    };
+    use objc2_foundation::{NSDictionary, NSString};
+
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let jitter = ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 31) as u8;
+            rgba.extend_from_slice(&[
+                220u8.saturating_add(jitter),
+                20u8.saturating_add(jitter),
+                180u8.saturating_add(jitter),
+                255,
+            ]);
+        }
+    }
+    let space = CGColorSpace::new_device_rgb();
+    let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    // SAFETY: `rgba` stays alive through `CGBitmapContextCreateImage`, which copies the pixels.
+    let ctx = unsafe {
+        CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            width,
+            height,
+            8,
+            width * 4,
+            space.as_deref(),
+            bitmap_info,
+        )
+    }
+    .expect("bitmap context");
+    let cg = CGBitmapContextCreateImage(Some(&ctx)).expect("cg image");
+    let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &cg);
+    let props: objc2::rc::Retained<NSDictionary<NSString, objc2::runtime::AnyObject>> =
+        NSDictionary::new();
+    // SAFETY: empty properties dictionary is valid for PNG encoding.
+    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
+        .expect("png bytes");
+    png.to_vec()
 }
 
 #[cfg(not(target_os = "macos"))]
