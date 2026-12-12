@@ -288,6 +288,7 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::pairing::install(cx);
     crate::editor::install(cx);
     crate::settings::install(cx);
+    crate::hosts::page::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);
     crate::chat::model_picker::install(cx);

@@ -221,12 +221,12 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
             Some(page) => page.focus(window, cx),
             None => bench.keys.focus.focus(window, cx),
         },
+        PaneKind::Hosts => bench.hosts_page.focus.focus(window, cx),
         PaneKind::Files
         | PaneKind::Git
         | PaneKind::ProjectSettings
         | PaneKind::InstallSikemux
         | PaneKind::Stash
-        | PaneKind::Hosts
         | PaneKind::Unknown => bench.keys.focus.focus(window, cx),
     }
 }

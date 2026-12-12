@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    div, AnyElement, AppContext, Context, Entity, Hsla, Image, ImageFormat, InteractiveElement,
-    IntoElement, ParentElement, StatefulInteractiveElement, Styled, Subscription, Window,
+    actions, div, px, AnyElement, App, AppContext, Context, Entity, FocusHandle, Hsla, Image,
+    ImageFormat, InteractiveElement, IntoElement, KeyBinding, ParentElement,
+    StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::host_stats::AppIconParams;
@@ -24,10 +25,19 @@ use sikemux_view::layout::{OpenTab, PaneKind};
 
 use crate::core::Target;
 use crate::hosts::Place;
+use crate::icons::Icon;
 use crate::reads::Read;
 use crate::theme::Tokens;
 use crate::ui;
-use crate::workbench::Workbench;
+use crate::workbench::{actions, Workbench};
+
+actions!(hosts_page, [Leave]);
+
+const CONTEXT: &str = "HostsPage";
+
+pub fn install(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Leave, Some(CONTEXT))]);
+}
 
 /// What this window keeps of the Hosts page while it is open: which host is chosen, how the
 /// hosts are laid out and narrowed, and what is watched for it.
@@ -37,6 +47,8 @@ pub struct Page {
     pub needs_you: bool,
     pub span: StatsSpan,
     pub search: Entity<InputState>,
+    /// Holds the keys while the page is in front, so Escape reaches it.
+    pub focus: FocusHandle,
     pub top_open: bool,
     pub top_by_memory: bool,
     pub history_open: bool,
@@ -67,6 +79,7 @@ impl Page {
             needs_you: false,
             span: StatsSpan::Hour,
             search,
+            focus: cx.focus_handle(),
             top_open: false,
             top_by_memory: false,
             history_open: false,
@@ -108,9 +121,20 @@ pub fn pane(
         .find(|host| Some(&host.key) == chosen.as_ref());
     let detail = host.map(|host| detail::detail(bench, host, &listed, cx));
     let board = board::board(bench, &listed, chosen.as_deref(), cx);
+    let close_keys = crate::keymap::hint(actions::CloseTab::ID, cx)
+        .map_or_else(|| "Esc".to_owned(), |keys| t!("Esc / {keys}", keys = keys));
+    let close = ui::IconButton::new(
+        "hosts-close",
+        Icon::Close,
+        t!("Close Devices ({close_keys})", close_keys = close_keys),
+    )
+    .on_click(cx.listener(|bench, _, _, _| bench.close_hosts_page()));
     ui::pane(cx)
         .child(
             div()
+                .key_context(CONTEXT)
+                .track_focus(&bench.hosts_page.focus)
+                .on_action(cx.listener(|bench, _: &Leave, _, cx| bench.leave_hosts_page(cx)))
                 .size_full()
                 .relative()
                 .flex()
@@ -124,6 +148,7 @@ pub fn pane(
                         .overflow_y_scroll()
                         .child(board.body),
                 )
+                .child(div().absolute().top(px(12.)).right(px(12.)).child(close))
                 .children(
                     detail.map(|detail| ui::floating_panel("hosts-detail", cx).child(detail)),
                 ),
@@ -157,6 +182,29 @@ impl Workbench {
             self.open_in_front(OpenTab::new(strip.at(), PaneKind::Hosts, ""));
         }
         self.watch_hosts_page();
+    }
+
+    /// Closes the page in front: its tab, or its pane alone where it sits beside others.
+    fn close_hosts_page(&self) {
+        let (Some(strip), Some(tab)) = (self.strip(), self.tab()) else {
+            return;
+        };
+        let views: Vec<_> = crate::panes::views(&tab.pane).collect();
+        let Some(page) = views.iter().find(|view| view.kind == PaneKind::Hosts) else {
+            return;
+        };
+        match views.len() {
+            1 => self.close_tabs(&strip, std::slice::from_ref(&tab.id)),
+            _ => self.close_pane(&self.target(), &strip, &tab.id, page.id),
+        }
+    }
+
+    /// What Escape does on the page: closes the host's detail while one floats, else the page.
+    fn leave_hosts_page(&mut self, cx: &mut Context<Self>) {
+        match chosen_key(self, &model::hosts(self)) {
+            Some(_) => self.close_on_page(cx),
+            None => self.close_hosts_page(),
+        }
     }
 
     pub fn hosts_page_in_front(&self) -> bool {

@@ -947,15 +947,14 @@ impl Workbench {
 
     /// Puts the keys in the view `id` of the tab in front: a terminal's screen or a chat's draft.
     pub(crate) fn focus_view(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.place() != crate::hosts::Place::This {
-            return self.keys.focus.focus(window, cx);
+        let here = self.place() == crate::hosts::Place::This;
+        match self.tab().and_then(|tab| view_in(&tab.pane, id)) {
+            Some(Pane::View { kind, target, .. }) if here || *kind == PaneKind::Hosts => {
+                crate::pane_kind::focus(*kind, self, target, window, cx)
+            }
+            _ if !here => self.keys.focus.focus(window, cx),
+            _ => {}
         }
-        let Some(Pane::View { kind, target, .. }) =
-            self.tab().and_then(|tab| view_in(&tab.pane, id))
-        else {
-            return;
-        };
-        crate::pane_kind::focus(*kind, self, target, window, cx);
     }
 
     /// Moves the divider beside the view in focus `towards`, growing the view: along the
