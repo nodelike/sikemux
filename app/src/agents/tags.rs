@@ -109,26 +109,21 @@ pub(crate) fn menu_item(
                 let on = had.contains(tag);
                 let (bench, id, had, tag) = (bench.clone(), id.clone(), had.clone(), tag.clone());
                 let place = place.clone();
-                menu = menu.item(PopupMenuItem::new(capitalised(&tag)).checked(on).on_click(
-                    move |_, _, cx| {
-                        let tags = match on {
-                            true => had.iter().filter(|kept| **kept != tag).cloned().collect(),
-                            false => had.iter().cloned().chain([tag.clone()]).collect(),
-                        };
-                        let _ = bench.update(cx, |bench, _| retag(bench, &place, &id, tags));
-                    },
-                ));
+                menu = menu.item(
+                    PopupMenuItem::new(ui::sentence_case(&tag))
+                        .checked(on)
+                        .on_click(move |_, _, cx| {
+                            let tags = match on {
+                                true => had.iter().filter(|kept| **kept != tag).cloned().collect(),
+                                false => had.iter().cloned().chain([tag.clone()]).collect(),
+                            };
+                            let _ = bench.update(cx, |bench, _| retag(bench, &place, &id, tags));
+                        }),
+                );
             }
             menu
         }),
     )
-}
-
-fn capitalised(tag: &str) -> String {
-    let mut letters = tag.chars();
-    letters.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(letters).collect()
-    })
 }
 
 /// The rail head's button that lists the tags in use, each with its count, to show only one's
@@ -151,7 +146,7 @@ pub(crate) fn button(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<A
                     let (this, tag) = (this.clone(), tag.clone());
                     let on = chosen.as_ref() == Some(&tag);
                     popup = popup.item(
-                        ui::MenuRow::new(capitalised(&tag))
+                        ui::MenuRow::new(ui::sentence_case(&tag))
                             .hint(count.to_string())
                             .item(cx)
                             .checked(on)

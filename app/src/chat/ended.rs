@@ -143,7 +143,12 @@ fn ended(task: &EndedTask, looks: &Drawn, t: &Tokens) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(SPACE_2H)
-                .child(div().min_w_0().truncate().child(sentence_case(&task.name)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(ui::sentence_case(&task.name)),
+                )
                 .children((task.times > 1).then(|| {
                     div()
                         .flex_none()
@@ -166,12 +171,4 @@ fn ended(task: &EndedTask, looks: &Drawn, t: &Tokens) -> AnyElement {
                 .child(word)
         }))
         .into_any_element()
-}
-
-fn sentence_case(name: &str) -> String {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
 }

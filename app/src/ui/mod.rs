@@ -450,6 +450,14 @@ pub fn caps(value: &str, cx: &App) -> Div {
         .text_color(Tokens::get(cx).text_tertiary)
 }
 
+/// `words` starting with a capital, for words from elsewhere shown as a line of their own.
+pub fn sentence_case(words: &str) -> String {
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
 /// `value` with the letters a search for `query` found in it in the primary ink at semibold,
 /// as every list that narrows to what is typed shows why a row is there.
 pub fn found(value: impl Into<SharedString>, query: &str, cx: &App) -> StyledText {

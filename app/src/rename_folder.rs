@@ -129,7 +129,7 @@ impl Workbench {
                     }
                     (Err(error), Some(renaming)) => {
                         renaming.working = false;
-                        renaming.refused = Some(error.into());
+                        renaming.refused = Some(ui::sentence_case(&error).into());
                     }
                     (Err(error), None) => bench.notify(
                         toast::error(t!("The folder was not renamed: {error}", error = error))
