@@ -1,0 +1,846 @@
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::schema::v1::{
+    CancelNotification, ContentBlock, InitializeResponse, LoadSessionRequest, McpServer, Meta,
+    NewSessionRequest, PromptRequest, ResumeSessionRequest, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, AGENT_METHOD_NAMES,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sikemux_process::sync::Locked;
+use sikemux_view::chat::StopReason;
+
+use crate::acp::failure::sounds_offline;
+use crate::acp::pickers;
+use crate::acp::{air, native, permission_mode_id};
+use crate::agent_accounts::antigravity as accounts;
+use crate::launch::PermissionMode;
+use crate::server::chat::prompt::prompt_blocks;
+use sikemux_wire::protocol::ChatLaunch;
+
+use super::super::super::Respond;
+use super::super::antigravity;
+use super::super::pending::{Purpose, STOPPED_BEFORE_ANSWERING};
+use super::super::process::{self, Lines, Process, Reading, Released, Writer};
+use super::super::rpc::{Rpc, RpcState, Sent, ANSWER_WAIT};
+use super::super::servers;
+use super::super::session::{Backend, Opened, Prompt, Sink, Steered};
+use super::helpers::{
+    account_of, antigravity_compact_focus, compact_word, describe, initialize, is_antigravity,
+    on_free_models, params, server_names, set, spawn, with_pictures, Refused, IDLE_COMPACT_WAIT,
+};
+use super::prompt::{Driver, PromptTarget};
+use super::turns::{reconcile_adopted_turns, Turns};
+use super::Asked;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Kept {
+    pub(super) session_id: String,
+    pub(super) setup: Value,
+    pub(super) steering: bool,
+    pub(super) embedded_context: bool,
+    pub(super) images: bool,
+    pub(super) can_load: bool,
+    /// True when models are picked via `session/set_model` rather than `configOptions`.
+    pub(super) model_outside_config: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) brief: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AcpState {
+    pub(super) rpc: RpcState,
+    pub(super) turns: Turns,
+    #[serde(default)]
+    pub(super) gateway_calls: Vec<(String, String, Option<Value>)>,
+    #[serde(flatten)]
+    pub(super) kept: Kept,
+}
+
+#[derive(Clone, Copy)]
+enum Reopens {
+    Load,
+    Resume,
+    No,
+}
+
+enum Steering {
+    Done(Steered),
+    Answering(Sent),
+}
+
+enum BeginError {
+    McpPreloadFailed,
+    Other(String),
+}
+
+impl From<String> for BeginError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+pub struct Acp {
+    process: Process,
+    driver: Driver,
+    reading: Reading<Driver>,
+    launch: ChatLaunch,
+    kept: Kept,
+    mcp_ready_after: Option<tokio::time::Instant>,
+}
+
+impl Acp {
+    async fn begin(
+        launch: &ChatLaunch,
+        brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        for attempt in 0..2 {
+            match Self::begin_once(launch, brief, sink.clone()).await {
+                Ok(started) => return Ok(started),
+                Err(BeginError::McpPreloadFailed) if attempt == 0 => {
+                    eprintln!(
+                        "sikemux core: Antigravity failed to preload {} for {}; retrying once",
+                        crate::launch::tools::TOOLS_SERVER,
+                        launch.agent_id
+                    );
+                    tokio::time::sleep(antigravity::MCP_RETRY_BACKOFF).await;
+                }
+                Err(BeginError::McpPreloadFailed) => {
+                    return Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned());
+                }
+                Err(BeginError::Other(error)) => return Err(error),
+            }
+        }
+        Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned())
+    }
+
+    async fn begin_once(
+        launch: &ChatLaunch,
+        brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), BeginError> {
+        let account = account_of(launch).inspect_err(|_| sink.needs_sign_in())?;
+        let servers = server_names(launch);
+        let offers_tools = servers
+            .iter()
+            .any(|server| server == crate::launch::tools::TOOLS_SERVER);
+        let startup_log = (is_antigravity(launch) && account.is_none() && offers_tools)
+            .then(accounts::StartupLog::new);
+        let (process, writer, lines) = spawn(launch, account.as_ref(), startup_log.as_ref())?;
+        let driver = Driver {
+            rpc: Rpc::new(writer, true),
+            sink,
+            turns: Arc::default(),
+            servers,
+            compact: compact_word(launch),
+            free_models: on_free_models(launch),
+            antigravity: is_antigravity(launch),
+            account_config: crate::launch::named_account("antigravity", &launch.env)
+                .map(str::to_owned),
+            subagents: Default::default(),
+            gateway_calls: Arc::default(),
+            asked_questions: Arc::default(),
+        };
+        let (reading, _) = Reading::start(driver.clone(), lines);
+        let failed = |error: String| process.start_error(error);
+
+        let initialized = tokio::select! {
+            biased;
+            result = driver.call(
+                AGENT_METHOD_NAMES.initialize,
+                initialize(driver.antigravity),
+                Some(ANSWER_WAIT),
+            ) => match result {
+                Err(error)
+                    if driver.rpc.is_closed() && error.contains(STOPPED_BEFORE_ANSWERING) =>
+                {
+                    Err(process.exit_or(error).await)
+                }
+                other => other,
+            },
+            ended = process.exited() => Err(ended),
+        }
+        .map_err(failed)?;
+        let command =
+            crate::agent_catalog::agent(&launch.provider).map_or("", |entry| entry.command);
+        let sign_in = match account {
+            Some(_) => Vec::new(),
+            None => crate::acp::sign_in::methods(&initialized, command),
+        };
+        let key_sign_in = crate::agent_catalog::AgentKind::from_name(&launch.provider)
+            .filter(|_| account.is_none())
+            .and_then(|agent| agent.ops().key_sign_in(&launch.env));
+        let signs_in = !sign_in.is_empty() || account.is_some();
+        let initialized: InitializeResponse =
+            serde_json::from_value(initialized).map_err(|error| failed(error.to_string()))?;
+        if let Some(agent) = &initialized.agent_info {
+            driver.sink.cli_version(&agent.version);
+        }
+        let mut capabilities = params(&initialized.agent_capabilities)?;
+        let steering = driver.antigravity || air::steering_supported(&params(&initialized.meta)?);
+        set(&mut capabilities, "steering", json!(steering));
+        set(&mut capabilities, "signInMethods", json!(sign_in));
+        let reopens = if initialized.agent_capabilities.load_session {
+            Reopens::Load
+        } else if initialized
+            .agent_capabilities
+            .session_capabilities
+            .resume
+            .is_some()
+        {
+            Reopens::Resume
+        } else {
+            Reopens::No
+        };
+
+        let opening = async {
+            match Self::open(&driver, launch, brief, reopens).await {
+                Err(Refused::SignIn(_)) if key_sign_in.is_some() => {
+                    let method = json!({ "methodId": key_sign_in });
+                    driver
+                        .call(AGENT_METHOD_NAMES.authenticate, method, Some(ANSWER_WAIT))
+                        .await
+                        .map_err(Refused::Other)?;
+                    Self::open(&driver, launch, brief, reopens).await
+                }
+                opened => opened,
+            }
+        };
+        let opened = tokio::select! {
+            biased;
+            result = opening => match result {
+                Err(Refused::Other(error))
+                    if driver.rpc.is_closed() && error.contains(STOPPED_BEFORE_ANSWERING) =>
+                {
+                    Err(Refused::Other(process.exit_or(error).await))
+                }
+                other => other,
+            },
+            ended = process.exited() => Err(Refused::Other(ended)),
+        };
+        let (session_id, setup) = match opened {
+            Ok(opened) => opened,
+            Err(Refused::SignIn(said)) if signs_in => {
+                driver.sink.needs_sign_in();
+                return Err(BeginError::Other(said));
+            }
+            Err(Refused::SignIn(error) | Refused::Other(error)) => {
+                return Err(BeginError::Other(failed(error)));
+            }
+        };
+        let opened_at = tokio::time::Instant::now();
+        let embedded_context = initialized
+            .agent_capabilities
+            .prompt_capabilities
+            .embedded_context;
+        let images = initialized.agent_capabilities.prompt_capabilities.image;
+        {
+            let mut turns = driver.turns.locked();
+            turns.session_id = session_id.clone();
+            turns.embedded_context = embedded_context;
+            turns.images = images;
+            if driver.antigravity {
+                turns.context_window = crate::server::chat::cap::effective_window(
+                    "antigravity",
+                    launch.model.as_deref(),
+                );
+            }
+        }
+        if let Some(account) = &account {
+            if !account.confirmed().await {
+                return Err(BeginError::Other(accounts::WRONG_STORE.to_owned()));
+            }
+        }
+        let preload_failed = driver.antigravity
+            && offers_tools
+            && account.as_ref().map_or_else(
+                || {
+                    startup_log
+                        .as_ref()
+                        .is_some_and(accounts::StartupLog::mcp_preload_failed)
+                },
+                accounts::OnAccount::mcp_preload_failed,
+            );
+        if preload_failed {
+            process.stop().await;
+            return Err(BeginError::McpPreloadFailed);
+        }
+        driver.sink.loaded();
+        if driver.antigravity
+            && launch
+                .resume_id
+                .as_ref()
+                .is_some_and(|id| *id != session_id)
+            && driver.sink.account_moved()
+        {
+            let detail = if driver.sink.has_answered() {
+                "Antigravity could not open the conversation on this account, so Sikemux carried your rules, decisions, and recent exchanges into a fresh session."
+            } else {
+                "Antigravity could not open the conversation on this account, so it started a fresh session."
+            };
+            driver.sink.update(
+                &session_id,
+                sikemux_fold::update::notice(
+                    "warning",
+                    "This chat starts fresh on this account",
+                    Some(detail),
+                ),
+            );
+        }
+
+        let mut acp = Self {
+            process,
+            driver,
+            reading,
+            launch: launch.clone(),
+            kept: Kept {
+                session_id,
+                model_outside_config: native::models_outside_config(&setup),
+                setup: native::with_model_config(setup),
+                steering,
+                embedded_context,
+                images,
+                can_load: !matches!(reopens, Reopens::No),
+                brief: brief.map(str::to_owned),
+            },
+            mcp_ready_after: (is_antigravity(launch) && offers_tools)
+                .then(|| opened_at + antigravity::MCP_SETTLE),
+        };
+
+        if let Some(mode_id) = permission_mode_id(
+            &acp.launch.provider,
+            launch.permission_mode,
+            &acp.kept.setup,
+        )? {
+            acp.set_mode(mode_id).await?;
+        }
+        acp.apply_saved_choices(launch.model.as_deref(), launch.effort.as_deref())
+            .await;
+        if acp.driver.antigravity {
+            acp.driver.turns.locked().model_catalog_empty =
+                !pickers::offers_any(&acp.kept.setup, "model");
+        }
+
+        let opened = Opened {
+            session_id: acp.kept.session_id.clone(),
+            capabilities,
+            setup: acp.kept.setup.clone(),
+        };
+        Ok((acp, opened))
+    }
+
+    /// Relaunches agy on the same session because its approval mode is a startup flag.
+    async fn relaunch(&mut self, mode: PermissionMode) -> Result<(), String> {
+        let mut launch = self.launch.clone();
+        launch.resume_id = Some(self.kept.session_id.clone());
+        launch.permission_mode = mode;
+        launch.model = pickers::current_choice(&self.kept.setup, "model").or(launch.model);
+        launch.effort = pickers::effort_config_id(&self.kept.setup)
+            .and_then(|id| pickers::current_choice(&self.kept.setup, id))
+            .or(launch.effort);
+        self.process.stop().await;
+        self.driver.sink.hush();
+        let brief = self.kept.brief.clone();
+        *self = Self::begin(&launch, brief.as_deref(), self.driver.sink.clone())
+            .await?
+            .0;
+        Ok(())
+    }
+
+    pub(super) fn antigravity_system_prompt(
+        tools: Option<&str>,
+        extras: &[&str],
+        brief: Option<&str>,
+    ) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(tools) = tools.filter(|text| !text.trim().is_empty()) {
+            parts.push(tools);
+        }
+        for extra in extras {
+            if !extra.trim().is_empty() {
+                parts.push(extra);
+            }
+        }
+        if let Some(brief) = brief.filter(|text| !text.trim().is_empty()) {
+            parts.push(brief);
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    pub(super) fn session_meta(
+        driver: &Driver,
+        launch: &ChatLaunch,
+        servers: &[McpServer],
+        brief: Option<&str>,
+    ) -> Option<Meta> {
+        let mut meta = native::session_meta(&launch.provider);
+        if driver.antigravity {
+            let offers = servers::offers_sikemux_tools(servers);
+            let tools = offers.then(|| driver.sink.tool_instructions()).flatten();
+            let extras: &[&str] = if offers {
+                &[
+                    crate::server::gestures::PERSONALITY,
+                    crate::server::gestures::CHAT_VISUALS,
+                    antigravity::COLLISIONS,
+                ]
+            } else {
+                &[]
+            };
+            let mut ag = serde_json::Map::new();
+            if let Some(append) = Self::antigravity_system_prompt(tools, extras, brief) {
+                ag.insert("systemPrompt".into(), json!({ "append": append }));
+            }
+            if offers {
+                ag.insert(
+                    "eagerMcpServers".into(),
+                    json!([crate::launch::tools::TOOLS_SERVER]),
+                );
+            }
+            if !ag.is_empty() {
+                meta.get_or_insert_with(Meta::new)
+                    .insert("antigravity".into(), Value::Object(ag));
+            }
+        }
+        meta
+    }
+
+    async fn open_new(
+        driver: &Driver,
+        launch: &ChatLaunch,
+        brief: Option<&str>,
+        servers: Vec<McpServer>,
+    ) -> Result<(String, Value), Refused> {
+        let meta = Self::session_meta(driver, launch, &servers, brief);
+        let request = NewSessionRequest::new(&launch.cwd)
+            .mcp_servers(servers)
+            .meta(meta);
+        let setup = driver
+            .rpc
+            .start(AGENT_METHOD_NAMES.session_new, params(request)?)
+            .map_err(|error| describe(&error))?
+            .answer(Some(ANSWER_WAIT))
+            .await
+            .map_err(|error| Refused::of(&error))?;
+        let session_id = setup
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or("The agent opened a session without an id")?
+            .to_owned();
+        Ok((session_id, setup))
+    }
+
+    async fn open(
+        driver: &Driver,
+        launch: &ChatLaunch,
+        brief: Option<&str>,
+        reopens: Reopens,
+    ) -> Result<(String, Value), Refused> {
+        let servers = servers::tool_servers(launch);
+        let Some(existing) = launch.resume_id.clone() else {
+            return Self::open_new(driver, launch, brief, servers).await;
+        };
+        let meta = Self::session_meta(driver, launch, &servers, brief);
+        let (method, request) = match reopens {
+            Reopens::Load => (
+                AGENT_METHOD_NAMES.session_load,
+                params(
+                    LoadSessionRequest::new(existing.clone(), &launch.cwd)
+                        .mcp_servers(servers.clone())
+                        .meta(meta),
+                )?,
+            ),
+            Reopens::Resume => {
+                driver.sink.hush();
+                (
+                    AGENT_METHOD_NAMES.session_resume,
+                    params(
+                        ResumeSessionRequest::new(existing.clone(), &launch.cwd)
+                            .mcp_servers(servers.clone())
+                            .meta(meta),
+                    )?,
+                )
+            }
+            Reopens::No => return Err("This agent cannot load existing sessions".into()),
+        };
+        let loaded = driver
+            .rpc
+            .start(method, request)
+            .map_err(|error| describe(&error))?
+            .answer(Some(ANSWER_WAIT))
+            .await;
+        match loaded {
+            Ok(setup) => Ok((existing, setup)),
+            // Fall back to a new session when all prior turns failed and nothing was saved.
+            Err(_) if driver.sink.reloading() && !driver.sink.has_answered() => {
+                Self::open_new(driver, launch, brief, servers).await
+            }
+            Err(error) => match Refused::of(&error) {
+                Refused::Other(said)
+                    if driver.antigravity
+                        && driver.sink.account_moved()
+                        && !sounds_offline(&said) =>
+                {
+                    Self::open_new(driver, launch, brief, servers).await
+                }
+                refused => Err(refused),
+            },
+        }
+    }
+
+    async fn set_model(&mut self, model: &str) -> Result<(), String> {
+        self.driver
+            .call(
+                native::SetSessionModel::METHOD,
+                native::SetSessionModel {
+                    session_id: self.kept.session_id.clone(),
+                    model_id: model.to_owned(),
+                },
+                Some(ANSWER_WAIT),
+            )
+            .await?;
+        native::select_model(&mut self.kept.setup, model);
+        Ok(())
+    }
+
+    async fn set_option(&mut self, config_id: &str, value: &str) -> Result<(), String> {
+        let answer = self
+            .driver
+            .call(
+                AGENT_METHOD_NAMES.session_set_config_option,
+                SetSessionConfigOptionRequest::new(
+                    self.kept.session_id.clone(),
+                    config_id.to_owned(),
+                    value,
+                ),
+                Some(ANSWER_WAIT),
+            )
+            .await?;
+        if let Some(options) = answer.get("configOptions") {
+            set(&mut self.kept.setup, "configOptions", options.clone());
+        }
+        Ok(())
+    }
+
+    /// Applies saved model and effort when still offered, skipping stale choices.
+    async fn apply_saved_choices(&mut self, model: Option<&str>, effort: Option<&str>) {
+        if let Some(model) = model.filter(|model| pickers::offers(&self.kept.setup, "model", model))
+        {
+            let applied = if self.kept.model_outside_config {
+                self.set_model(model).await
+            } else {
+                self.set_option("model", model).await
+            };
+            if let Err(error) = applied {
+                eprintln!("The agent did not take the saved model {model}: {error}");
+            }
+        }
+        let Some(effort) = effort else {
+            return;
+        };
+        let Some(config_id) = pickers::effort_config_id(&self.kept.setup)
+            .filter(|id| pickers::offers(&self.kept.setup, id, effort))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if let Err(error) = self.set_option(&config_id, effort).await {
+            eprintln!("The agent did not take the saved effort {effort}: {error}");
+        }
+    }
+
+    fn prompt_into_turn(&self, prompt: Prompt) -> Result<Steered, String> {
+        self.driver.steer_into_turn(
+            &self.kept.session_id,
+            self.kept.embedded_context,
+            self.kept.images,
+            prompt,
+        )
+    }
+
+    /// Writes a steer immediately so any following cancel stays ordered after it.
+    fn send_steer(&self, prompt: Prompt) -> Result<Sent, String> {
+        if !self.kept.steering {
+            return Err("this agent cannot take a message mid-turn".to_owned());
+        }
+        let purpose = Purpose::Steer {
+            text: prompt.text.clone(),
+            paths: prompt.paths.clone(),
+            person: !prompt.letter,
+        };
+        let blocks = prompt_blocks(
+            prompt.text,
+            prompt.paths,
+            prompt.context,
+            self.kept.embedded_context,
+        )?;
+        let blocks = with_pictures(blocks, self.kept.images);
+        let steer = air::Steer::new(self.kept.session_id.clone(), blocks);
+        self.driver
+            .rpc
+            .start_for(air::Steer::METHOD, params(steer)?, Some(purpose))
+            .map_err(|error| describe(&error))
+    }
+
+    async fn set_mode(&self, mode_id: &str) -> Result<(), String> {
+        self.driver
+            .call(
+                AGENT_METHOD_NAMES.session_set_mode,
+                SetSessionModeRequest::new(self.kept.session_id.clone(), mode_id.to_owned()),
+                Some(ANSWER_WAIT),
+            )
+            .await
+            .map(drop)
+    }
+}
+
+impl Backend for Acp {
+    type Reply = Asked;
+
+    fn supports_instructions(launch: &ChatLaunch) -> bool {
+        is_antigravity(launch)
+    }
+
+    async fn start(
+        launch: &ChatLaunch,
+        brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        Self::begin(launch, brief, sink).await
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        self.driver.begin_prompt(
+            turn,
+            PromptTarget {
+                session_id: self.kept.session_id.clone(),
+                embedded_context: self.kept.embedded_context,
+                images: self.kept.images,
+                ready_at: self.mcp_ready_after.take(),
+                compact_wait: IDLE_COMPACT_WAIT,
+            },
+            prompt,
+        )
+    }
+
+    async fn compact(&mut self) -> Result<(), String> {
+        if !self.driver.antigravity {
+            return Err("this agent cannot compact quietly".to_owned());
+        }
+        {
+            let mut turns = self.driver.turns.locked();
+            if !turns.native_compact {
+                return Err("this Antigravity version does not advertise /compact".to_owned());
+            }
+            if self.driver.sink.running() || turns.unanswered > 0 || turns.unprompted {
+                return Err("the chat is working".to_owned());
+            }
+            if turns.compacting {
+                return Ok(());
+            }
+            turns.compacting = true;
+        }
+        let focus = antigravity_compact_focus(&self.driver.sink.keep_list());
+        let text = format!("/{} {focus}", self.driver.compact);
+        let request =
+            PromptRequest::new(self.kept.session_id.clone(), vec![ContentBlock::from(text)]);
+        self.driver
+            .rpc
+            .send_for(
+                AGENT_METHOD_NAMES.session_prompt,
+                params(request)?,
+                Purpose::Compact(0),
+            )
+            .inspect_err(|_| {
+                let mut turns = self.driver.turns.locked();
+                turns.compacting = false;
+                turns.compact_done.notify_waiters();
+            })
+    }
+
+    fn steer(
+        &mut self,
+        prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        let steering = if self.driver.antigravity {
+            self.prompt_into_turn(prompt).map(Steering::Done)
+        } else {
+            self.send_steer(prompt).map(Steering::Answering)
+        };
+        async move {
+            let sent = match steering? {
+                Steering::Done(steered) => return Ok(steered),
+                Steering::Answering(sent) => sent,
+            };
+            let answer = sent.answer(None).await.map_err(|error| describe(&error))?;
+            match answer.get("outcome").unwrap_or(&Value::Null) {
+                outcome if outcome == Steered::Injected.word() => Ok(Steered::Injected),
+                outcome if outcome == Steered::PromptRequired.word() => Ok(Steered::PromptRequired),
+                outcome => Err(format!("The agent answered a steer with {outcome}")),
+            }
+        }
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        let sent = self.driver.rpc.notify(
+            AGENT_METHOD_NAMES.session_cancel,
+            params(CancelNotification::new(self.kept.session_id.clone()))?,
+        );
+        if self.driver.sink.running() {
+            let mut turns = self.driver.turns.locked();
+            turns.cancelled = turns.prompted;
+            turns.prompt_settled.notify_waiters();
+        }
+        if std::mem::take(&mut self.driver.turns.locked().unprompted) {
+            self.driver.sink.work_ended(StopReason::Cancelled);
+        }
+        sent
+    }
+
+    async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
+        if self.driver.antigravity
+            && antigravity::launch_args(mode)
+                != antigravity::launch_args(self.launch.permission_mode)
+        {
+            return self.relaunch(mode).await;
+        }
+        if let Some(mode_id) = permission_mode_id(&self.launch.provider, mode, &self.kept.setup)? {
+            self.set_mode(mode_id).await?;
+        }
+        self.launch.permission_mode = mode;
+        Ok(())
+    }
+
+    async fn set_config(&mut self, config_id: &str, value: &str) -> Result<Value, String> {
+        if config_id == "model" && self.kept.model_outside_config {
+            self.set_model(value).await?;
+        } else {
+            self.set_option(config_id, value).await?;
+        }
+        Ok(self
+            .kept
+            .setup
+            .get("configOptions")
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
+    async fn authenticate(&mut self, method_id: &str) -> Result<(), String> {
+        self.driver
+            .call(
+                AGENT_METHOD_NAMES.authenticate,
+                json!({ "methodId": method_id }),
+                None,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn stop_task(&mut self, task_id: &str) -> Result<(), String> {
+        let stop = air::StopAsyncTask {
+            session_id: self.kept.session_id.clone(),
+            async_task_id: task_id.to_owned(),
+        };
+        self.driver.rpc.send_for(
+            air::StopAsyncTask::METHOD,
+            params(stop)?,
+            Purpose::StopTask(task_id.to_owned()),
+        )
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Err("This agent cannot edit a sent message".into())
+    }
+
+    async fn closed(&self) -> String {
+        self.process.ended().await
+    }
+
+    fn pid(&self) -> u32 {
+        self.process.pid()
+    }
+
+    fn reloadable(&self) -> bool {
+        self.kept.can_load
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        let Self {
+            process,
+            driver,
+            reading,
+            launch: _,
+            kept,
+            mcp_ready_after: _,
+        } = self;
+        process::hand_over(process, reading, "The agent", |_| AcpState {
+            rpc: driver.rpc.state(),
+            turns: std::mem::take(&mut *driver.turns.locked()),
+            gateway_calls: driver.gateway_calls.snapshot(),
+            kept,
+        })
+        .await
+    }
+
+    fn adopt(
+        launch: &ChatLaunch,
+        sink: Sink,
+        state: Value,
+        (process, writer, lines): (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        let mut state: AcpState =
+            serde_json::from_value(state).map_err(|error| error.to_string())?;
+        if state.turns.session_id.is_empty() {
+            state.turns.session_id = state.kept.session_id.clone();
+        }
+        state.turns.embedded_context = state.kept.embedded_context;
+        state.turns.images = state.kept.images;
+        state.turns.model_catalog_empty =
+            is_antigravity(launch) && !pickers::offers_any(&state.kept.setup, "model");
+        let adopted = reconcile_adopted_turns(&mut state.turns, &state.rpc.waiting, sink.running());
+        let driver = Driver {
+            rpc: Rpc::restored(writer, state.rpc),
+            sink,
+            turns: Arc::new(Mutex::new(state.turns)),
+            servers: server_names(launch),
+            compact: compact_word(launch),
+            free_models: on_free_models(launch),
+            antigravity: is_antigravity(launch),
+            account_config: crate::launch::named_account("antigravity", &launch.env)
+                .map(str::to_owned),
+            subagents: Default::default(),
+            gateway_calls: Arc::new(antigravity::GatewayCalls::restored(state.gateway_calls)),
+            asked_questions: Arc::default(),
+        };
+        let (reading, _) = Reading::start(driver.clone(), lines);
+        if adopted.stale_compacting {
+            driver.sink.compaction_over();
+        }
+        if let Some((turn, session_id)) = adopted.resume_mid_turn_compact {
+            let resuming = driver.clone();
+            tokio::spawn(async move {
+                resuming.run_mid_turn_compact(turn, session_id).await;
+            });
+        }
+        if let Some((turn, end)) = adopted.orphaned_turn {
+            let ending = driver.clone();
+            tokio::spawn(async move {
+                ending.sink.end_turn(turn, end);
+            });
+        }
+        Ok(Self {
+            process,
+            driver,
+            reading,
+            launch: launch.clone(),
+            kept: state.kept,
+            mcp_ready_after: None,
+        })
+    }
+
+    fn responder(&self, reply: Asked) -> Respond {
+        self.driver.responder(reply)
+    }
+}
