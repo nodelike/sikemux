@@ -2,6 +2,7 @@
 //! long Sikemux keeps them. Each opens as a tab on an agent's desk.
 
 pub(crate) mod list;
+mod versions;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -9,7 +10,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
 use sikemux_calls::harness::{
-    ListedPage, PageLife, PageParams, PageShare, PagesParams, PinPageParams, ReceivedKind,
+    ListedPage, PageLife, PageParams, PageShare, PageVersion, PagesParams, PinPageParams,
+    ReceivedKind,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -21,6 +23,8 @@ use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
 
+pub(crate) use versions::Standing;
+
 /// The pages of each project held, by host and folder, plus per-agent session lists (agent + workers).
 pub(crate) struct Pages {
     listed: HashMap<(Place, String), Option<Vec<ListedPage>>>,
@@ -29,6 +33,11 @@ pub(crate) struct Pages {
     session_gen: HashMap<String, u64>,
     next_gen: u64,
     missing_refresh: HashSet<(Place, String, String)>,
+    /// Snapshots a desk shows that a newer version replaced, by id: the lists hold only an
+    /// artifact's newest.
+    older: HashMap<String, ListedPage>,
+    /// An artifact's snapshots, newest first, by its newest one's id; none while they are read.
+    versions: HashMap<String, Option<Vec<PageVersion>>>,
     search: Search,
     /// Each artifact in a desk's tab: its agent, its id and whether its tab is in front.
     on_desks: BTreeSet<(String, String, bool)>,
@@ -66,6 +75,8 @@ impl Pages {
             session_gen: HashMap::new(),
             next_gen: 0,
             missing_refresh: HashSet::new(),
+            older: HashMap::new(),
+            versions: HashMap::new(),
             search: Search::new(t!("Find an artifact"), window, cx),
             on_desks: BTreeSet::new(),
             pointed: false,
@@ -98,8 +109,15 @@ impl Pages {
 
     /// Upserts a freshly read page into cached project and session lists, keeping newest-first
     /// order and deduplicating versions of the same `(agent_id, title)`. Answers whether the
-    /// project list and session list already knew this exact page id.
+    /// project list and session list already knew this exact page id. A snapshot a newer
+    /// version replaced is kept beside the lists, which answer for that newest one instead.
     fn upsert_page(&mut self, place: &Place, agent: &str, page: ListedPage) -> (bool, bool) {
+        if versions::superseded(&page) {
+            let listed = self.page(&page.latest_id).is_some();
+            self.older.insert(page.id.clone(), page);
+            return (listed, listed);
+        }
+        self.older.remove(&page.id);
         let had_project = if !page.project.is_empty() {
             let key = (place.clone(), page.project.clone());
             if let Some(Some(pages)) = self.listed.get_mut(&key) {
@@ -126,7 +144,8 @@ impl Pages {
         self.session_listed.contains_key(agent)
     }
 
-    /// Page `id`, as its project's or session's list last said.
+    /// Page `id`, as its project's or session's list last said, or as it was read when a
+    /// newer version has taken its place there.
     pub(crate) fn page(&self, id: &str) -> Option<&ListedPage> {
         self.listed
             .values()
@@ -134,6 +153,7 @@ impl Pages {
             .flatten()
             .flatten()
             .find(|page| page.id == id)
+            .or_else(|| self.older.get(id))
     }
 
     /// The link page `id` is shared through, as its project's list last said.
@@ -370,6 +390,7 @@ impl Workbench {
         let mut open: HashMap<String, String> = HashMap::new();
         for agent in agents {
             for (page, _) in desks.artifacts_on(&agent.id) {
+                let page = self.pages.listed_as(page);
                 if front.as_ref() == Some(&agent.id) || !open.contains_key(page) {
                     open.insert(page.to_owned(), agent.id.clone());
                 }
@@ -422,6 +443,7 @@ impl Workbench {
         for (agent, target) in agents {
             self.reload_session_pages(&agent, target, cx);
         }
+        self.reread_older_versions(place, cx);
     }
 
     /// Reads the pages of the project in `folder` once, to keep them from then on.
@@ -434,17 +456,20 @@ impl Workbench {
         self.reload_pages(folder, target, cx);
     }
 
-    /// Refreshes the project's pages when an open artifact `id` is missing from a stale cache.
+    /// Refreshes the project's pages when an open artifact `id` is missing from a stale cache,
+    /// and reads the artifact itself for `agent`'s desk: the lists leave out a version a newer
+    /// one replaced.
     pub(crate) fn refresh_pages_if_missing(
         &mut self,
         folder: &str,
         id: &str,
-        target: Target,
+        agent: &str,
         cx: &mut Context<Self>,
     ) {
         if self.pages.page(id).is_some() {
             return;
         }
+        let target = self.chat_target(agent);
         let place = target.place().clone();
         if !self
             .pages
@@ -458,6 +483,7 @@ impl Workbench {
             .entry((place, folder.to_owned()))
             .or_insert(None);
         self.reload_pages(folder, target, cx);
+        self.read_page_standing(agent, id, cx);
     }
 
     /// Refreshes the front project's pages without clearing cached rows.

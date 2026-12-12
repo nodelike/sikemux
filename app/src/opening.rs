@@ -840,6 +840,11 @@ impl Workbench {
             .read(cx)
             .displayed_page(&agent)
             .map(|page| page.tab().id.clone());
+        let reading_older_of = active_page
+            .as_deref()
+            .filter(|_| desk_open)
+            .and_then(|shown| self.pages.older_version(shown))
+            .map(|page| (page.agent_id.clone(), page.title.clone()));
         let plan = plan_show_page(ShowPageInput {
             picture,
             quiet,
@@ -870,24 +875,34 @@ impl Workbench {
                     .then(|| (owner_agent.clone(), resolved_title.clone()));
                 let url = files.kept_url(&id, &page, true)?;
                 let engine = files.engine()?;
-                let outcome = engine
-                    .open_artifact(
-                        &agent,
-                        sikemux_browser::ArtifactOpen {
-                            url: &url,
-                            title: &resolved_title,
-                            group,
-                            front: plan.front,
-                            pin: false,
-                            update_existing_only,
-                            reuse_preview: false,
-                            preserve_tab_id: preserve_tab_id.as_deref(),
-                        },
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                // The person reading an older version of this artifact stays on it.
+                let outcome = if group.is_some() && group == reading_older_of {
+                    None
+                } else {
+                    let opened = engine
+                        .open_artifact(
+                            &agent,
+                            sikemux_browser::ArtifactOpen {
+                                url: &url,
+                                title: &resolved_title,
+                                group,
+                                front: plan.front,
+                                pin: false,
+                                update_existing_only,
+                                reuse_preview: false,
+                                preserve_tab_id: preserve_tab_id.as_deref(),
+                                into_tab: None,
+                            },
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Some(opened)
+                };
                 if !update_existing_only
-                    && matches!(outcome, sikemux_browser::ArtifactOutcome::Shown { .. })
+                    && matches!(
+                        outcome,
+                        Some(sikemux_browser::ArtifactOutcome::Shown { .. })
+                    )
                     && (plan.turn_to_pages || !desk_open)
                 {
                     let _ = told.send(crate::desk::Heard::ArtifactShown {
@@ -895,7 +910,8 @@ impl Workbench {
                         turn_to_pages: plan.turn_to_pages,
                     });
                 }
-                let shut = shut || matches!(outcome, sikemux_browser::ArtifactOutcome::Skipped);
+                let shut =
+                    shut || matches!(outcome, Some(sikemux_browser::ArtifactOutcome::Skipped));
                 if !picture {
                     return Ok(json!({ "shut": shut }));
                 }

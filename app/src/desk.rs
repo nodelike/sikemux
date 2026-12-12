@@ -12,6 +12,7 @@ mod pins;
 mod render;
 mod snip;
 mod tabs;
+mod versions;
 mod width;
 
 use std::collections::{HashMap, HashSet};

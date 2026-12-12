@@ -28,6 +28,7 @@ use super::tabs::{
     frame, pill, pill_with_options, tab_menu, tab_pin_button, tab_row, tab_strip, ArtifactTabMenu,
     DeskTab,
 };
+use super::versions;
 use super::width;
 use super::{DeskItem, DeskKind, DisplayedPage, Page, BLIND_FILL_BADGE_TTL, PAGE_TAB, SIM_TAB};
 use crate::icons::Icon;
@@ -952,6 +953,16 @@ fn pages_desk(
                 Some((id.to_owned(), title, Some(tab.id.clone())))
             })
         });
+    let older_bar = artifact.as_ref().and_then(|(id, _, tab)| {
+        let standing = bench.pages.standing(id).filter(|standing| standing.older)?;
+        let shown = versions::Shown {
+            agent: agent.to_owned(),
+            id: id.clone(),
+            tab: tab.clone()?,
+        };
+        let narrow = desks.bar_narrow(agent);
+        Some(versions::banner(shown, &standing, narrow, cx))
+    });
     let shown = opening
         .as_ref()
         .map(|pending| pending.id.clone())
@@ -1110,6 +1121,7 @@ fn pages_desk(
         .flex_col()
         .when(show_bar, |content| content.child(bar))
         .children(ribbon)
+        .children(older_bar)
         .children(dialog_bar)
         .child(body)
         .into_any_element()

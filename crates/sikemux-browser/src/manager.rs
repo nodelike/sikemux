@@ -113,6 +113,8 @@ pub struct ArtifactOpen<'a> {
     pub update_existing_only: bool,
     pub reuse_preview: bool,
     pub preserve_tab_id: Option<&'a str>,
+    /// The tab to load it into while that tab is open, ahead of its artifact's own.
+    pub into_tab: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2255,8 +2257,15 @@ impl BrowserManager {
                         .and_then(|group| agent.strip.tab_for_artifact_group(group))
                         .filter(|id| !preserved(id));
 
+                    let named_tab = req
+                        .into_tab
+                        .filter(|id| agent.strip.pages.contains_key(*id))
+                        .map(str::to_owned);
+
                     let target = if let Some(id) = exact_tab {
                         Some((id.clone(), true))
+                    } else if let Some(id) = named_tab {
+                        Some((id, false))
                     } else if let Some(id) = group_tab.filter(|_| !req.pin) {
                         Some((id, false))
                     } else if req.update_existing_only {
@@ -4158,6 +4167,7 @@ mod tests {
                     update_existing_only: false,
                     reuse_preview: false,
                     preserve_tab_id: Some("tab-multihost"),
+                    into_tab: None,
                 },
             )
             .await
@@ -4185,6 +4195,7 @@ mod tests {
                     update_existing_only: false,
                     reuse_preview: false,
                     preserve_tab_id: Some("tab-multihost"),
+                    into_tab: None,
                 },
             )
             .await;
@@ -4207,6 +4218,7 @@ mod tests {
                     update_existing_only: false,
                     reuse_preview: false,
                     preserve_tab_id: Some("tab-multihost"),
+                    into_tab: None,
                 },
             )
             .await;

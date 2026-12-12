@@ -50,6 +50,14 @@ pub(crate) async fn show_once(
     Ok(tab)
 }
 
+/// Which tab on a desk an artifact loads into.
+struct ArtifactTab {
+    pin: bool,
+    reuse_preview: bool,
+    preserve_tab: Option<String>,
+    into_tab: Option<String>,
+}
+
 impl Workbench {
     /// A new page on the nearest agent's desk, opening `@Chief` first when the project has no open
     /// agent tab yet.
@@ -527,13 +535,57 @@ impl Workbench {
     where
         Url: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
-        let Some(engine) = self.desks.read(cx).engine.clone() else {
-            return Task::ready(Err("this window has no browser".to_owned()));
-        };
         let preserve_tab = self.protected_preview_artifact_tab(agent, cx);
         self.bring_pages_forward(agent, cx);
         self.ensure_desk_open(agent, cx);
         cx.notify();
+        let into = ArtifactTab {
+            pin,
+            reuse_preview: preserve_tab.is_none(),
+            preserve_tab,
+            into_tab: None,
+        };
+        self.open_artifact_tab(agent, title, group, into, cx, url)
+    }
+
+    /// Loads the artifact at `url` into tab `tab` on `agent`'s desk in place of the version of
+    /// it there, leaving the desk and the keyboard focus as they are.
+    pub(crate) fn swap_artifact_version<Url>(
+        &mut self,
+        agent: &str,
+        tab: &str,
+        title: String,
+        group: Option<(String, String)>,
+        cx: &mut Context<Self>,
+        url: impl FnOnce(&BrowserManager) -> Url,
+    ) -> Task<Result<(), String>>
+    where
+        Url: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let into = ArtifactTab {
+            pin: false,
+            reuse_preview: false,
+            preserve_tab: None,
+            into_tab: Some(tab.to_owned()),
+        };
+        self.open_artifact_tab(agent, title, group, into, cx, url)
+    }
+
+    fn open_artifact_tab<Url>(
+        &self,
+        agent: &str,
+        title: String,
+        group: Option<(String, String)>,
+        into: ArtifactTab,
+        cx: &App,
+        url: impl FnOnce(&BrowserManager) -> Url,
+    ) -> Task<Result<(), String>>
+    where
+        Url: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return Task::ready(Err("this window has no browser".to_owned()));
+        };
         let (agent, url) = (agent.to_owned(), url(&engine));
         let shown = runtime().spawn(async move {
             let url = url.await?;
@@ -545,10 +597,11 @@ impl Workbench {
                         title: &title,
                         group,
                         front: true,
-                        pin,
+                        pin: into.pin,
                         update_existing_only: false,
-                        reuse_preview: preserve_tab.is_none(),
-                        preserve_tab_id: preserve_tab.as_deref(),
+                        reuse_preview: into.reuse_preview,
+                        preserve_tab_id: into.preserve_tab.as_deref(),
+                        into_tab: into.into_tab.as_deref(),
                     },
                 )
                 .await

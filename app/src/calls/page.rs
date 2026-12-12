@@ -1348,7 +1348,18 @@ impl Render for Foot {
                 Some(call) => t!("Message @{name} about this ask", name = call.asker.name),
                 None => {
                     let name = bench.agent_by_id(&self.agent)?.name.unwrap_or_default();
-                    t!("Message @{name} about this artifact", name = name)
+                    match bench
+                        .pages
+                        .standing(&page)
+                        .filter(|standing| standing.older)
+                    {
+                        Some(standing) => t!(
+                            "Message @{name} about v{version}",
+                            name = name,
+                            version = standing.version
+                        ),
+                        None => t!("Message @{name} about this artifact", name = name),
+                    }
                 }
             };
             let owner = reply::page_owner(&page, &self.agent);

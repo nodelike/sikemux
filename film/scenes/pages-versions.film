@@ -1,0 +1,33 @@
+# An artifact's versions: no chip on a single version, the switcher and its menu on the newest of
+# several, and an older one with its bar and composer cue, which stays put while a newer one lands.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies pages-versions.json
+project storefront shop
+patch pages-notes.diff
+patch pages-versions.diff
+chat Wren
+title "Cache the product pages"
+say "Show me the cache plan."
+settle 10
+front Wren
+settle 2
+click 1083,69
+settle 4
+snap pages-versions-single
+say "Chart the checkout latency since the cache went in."
+settle 14
+click 620,98
+settle 2
+snap pages-versions-menu
+click 720,216
+settle 4
+snap pages-versions-older
+click 1090,63
+settle 3
+snap pages-versions-older-narrow
+say "List the failed checkouts by hour."
+settle 10
+snap pages-versions-parked

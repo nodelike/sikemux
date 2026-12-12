@@ -126,6 +126,24 @@ fn context_chip(icon: Icon, text: impl Into<SharedString>, t: &Tokens) -> AnyEle
         .into_any_element()
 }
 
+/// [`context_chip`] for a note on a version a newer one has replaced, in the tint its switcher
+/// wears.
+fn older_version_chip(version: u64, t: &Tokens) -> AnyElement {
+    div()
+        .h(px(22.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(radius_2())
+        .bg(t.warn.opacity(0.14))
+        .text_size(theme::ui_text(11.5))
+        .text_color(t.warn)
+        .child(ui::icon(Icon::History, 11.5).text_color(t.warn))
+        .child(t!("Commenting on v{version}", version = version))
+        .into_any_element()
+}
+
 fn bound_pick_chip(
     id_suffix: &str,
     label: SharedString,
@@ -217,7 +235,11 @@ fn composer_binding(
     };
     match about {
         About::Page { id, agent } => {
-            let chip = chip_row(context_chip(Icon::File, t!("On this artifact"), t));
+            let older = (bench.pages.standing(id)).filter(|standing| standing.older);
+            let chip = chip_row(match older {
+                Some(standing) => older_version_chip(standing.version, t),
+                None => context_chip(Icon::File, t!("On this artifact"), t),
+            });
             let sum = match bench.asked_about(id, agent, cx) {
                 Some(call) => t!("Note to @{name}, ask stays open", name = call.asker.name),
                 None => {

@@ -67,6 +67,7 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
         false => rail_empty(Icon::Search, t!("No artifact matches"), None, cx),
     });
     let in_front = bench.front_page_id(cx);
+    let in_front = in_front.as_deref().map(|id| bench.pages.listed_as(id));
     let open = bench.open_pages(&project.id, cx);
     let sections = partition_sections(found, &open);
     let [from_teammates, pinned, working, shared, going] =
@@ -74,7 +75,7 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     let mut rows = |pages: Vec<&ListedPage>| {
         (pages.into_iter())
             .map(|page| {
-                let chosen = in_front.as_deref() == Some(page.id.as_str());
+                let chosen = in_front == Some(page.id.as_str());
                 let open_on = open.get(&page.id).map(String::as_str);
                 row(bench, page, open_on, chosen, cx)
             })

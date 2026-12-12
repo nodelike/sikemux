@@ -1,5 +1,5 @@
 //! Artifact header bar: clickable title opening the session-scoped artifact switcher,
-//! version badge, quiet accent update pill, Pin review notes, Export, and Share controls.
+//! version switcher, quiet accent update pill, Pin review notes, Export, and Share controls.
 
 use gpui_kit::base::Selectable;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -10,10 +10,10 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window,
 };
 
+use super::versions;
 use crate::icons::Icon;
 use crate::theme::{
-    radius_2, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS, TEXT_3XS_H, TEXT_SM,
-    TEXT_XS,
+    radius_2, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS, TEXT_SM, TEXT_XS,
 };
 use crate::ui::{self, Clicks, IconButton, MenuRow};
 use crate::workbench::Workbench;
@@ -52,8 +52,7 @@ pub(super) fn populate(
             let (this, agent_id, page_id) = (cx.weak_entity(), agent.to_owned(), input.id.clone());
             cx.defer(move |cx| {
                 let _ = this.update(cx, |bench, cx| {
-                    let target = bench.chat_target(&agent_id);
-                    bench.refresh_pages_if_missing(&folder, &page_id, target, cx)
+                    bench.refresh_pages_if_missing(&folder, &page_id, &agent_id, cx)
                 });
             });
         }
@@ -64,24 +63,32 @@ pub(super) fn populate(
     let pinning = desks.pinning(agent);
     let draft_pins = desks.draft_pin_count(agent);
 
-    let versions = bench
-        .pages
-        .page(&input.id)
-        .map(|page| page.versions)
-        .or_else(|| {
-            bench
-                .session_artifacts(agent, cx)
-                .into_iter()
-                .find(|item| item.id == input.id || item.is_active)
-                .map(|item| item.versions)
-        })
-        .unwrap_or(1)
-        .max(1);
+    let standing = (bench.pages.standing(&input.id)).filter(|standing| standing.versions > 1);
+    if let Some(standing) = &standing {
+        if !bench.pages.has_versions_of(&standing.latest_id) {
+            let (this, agent_id, page_id) = (cx.weak_entity(), agent.to_owned(), input.id.clone());
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |bench, cx| {
+                    bench.want_page_versions(&agent_id, &page_id, cx);
+                });
+            });
+        }
+    }
+    let version = standing.map(|standing| match &input.tab_id {
+        Some(tab) => {
+            let shown = versions::Shown {
+                agent: agent.to_owned(),
+                id: input.id.clone(),
+                tab: tab.clone(),
+            };
+            versions::switcher(shown, &standing, narrow, cx)
+        }
+        None => versions::still(&standing),
+    });
 
     let title_cluster = title_cluster(
         title_switcher(agent, &input.id, &input.title, input.tab_id.clone(), cx),
-        versions,
-        narrow,
+        version,
         cx,
     );
 
@@ -429,21 +436,7 @@ fn switcher_menu(
         .max_h(px(360.))
         .scrollable(true);
 
-    let header_label = t!("This chat · {count}", count = count);
-    popup = popup.item(
-        PopupMenuItem::element(move |_, cx| {
-            let t = Tokens::get(cx);
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(ui::caps(&header_label, cx))
-                .child(div().flex_1().h(crate::theme::border()).bg(t.border))
-        })
-        .disabled(true),
-    );
+    popup = popup.item(menu_heading(t!("This chat · {count}", count = count)));
 
     if items.is_empty() {
         popup = popup.item(PopupMenuItem::label(t!("No artifacts in this chat yet")));
@@ -472,7 +465,6 @@ fn switcher_menu(
             popup = popup.item(
                 PopupMenuItem::element(move |_, cx| {
                     let t = Tokens::get(cx);
-                    let side = px(8.);
                     div()
                         .id(row_id.clone())
                         .relative()
@@ -482,18 +474,7 @@ fn switcher_menu(
                         .flex()
                         .items_center()
                         .gap(SPACE_2)
-                        .when(chosen, |row| {
-                            row.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(-side)
-                                    .right(-side)
-                                    .rounded(radius_2())
-                                    .bg(t.surface_chosen),
-                            )
-                        })
+                        .when(chosen, |row| row.child(chosen_ground(cx)))
                         .child(ui::mono(num.clone(), TEXT_3XS, cx).w(px(16.)).flex_none())
                         .child(
                             div()
@@ -560,6 +541,36 @@ fn switcher_menu(
         )
 }
 
+/// A menu group's spaced capitals, ruled off to the menu's edge.
+pub(super) fn menu_heading(label: impl Into<SharedString>) -> PopupMenuItem {
+    let label: SharedString = label.into();
+    PopupMenuItem::element(move |_, cx| {
+        let t = Tokens::get(cx);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .child(ui::caps(&label, cx))
+            .child(div().flex_1().h(crate::theme::border()).bg(t.border))
+    })
+    .disabled(true)
+}
+
+/// The ground under the menu row of what is on screen, out to the menu's own padding.
+pub(super) fn chosen_ground(cx: &App) -> Div {
+    let side = px(8.);
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(-side)
+        .right(-side)
+        .rounded(radius_2())
+        .bg(Tokens::get(cx).surface_chosen)
+}
+
 fn back_to_ask_button(id: String, agent: &str, cx: &Context<Workbench>) -> IconButton {
     let agent_id = agent.to_owned();
     IconButton::new(
@@ -604,7 +615,7 @@ fn share_button(
     )
 }
 
-fn title_cluster(switcher: impl IntoElement, versions: u64, narrow: bool, cx: &App) -> Div {
+fn title_cluster(switcher: impl IntoElement, version: Option<AnyElement>, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex_1()
@@ -621,9 +632,7 @@ fn title_cluster(switcher: impl IntoElement, versions: u64, narrow: bool, cx: &A
         )
         .child(div().flex_none().text_color(t.text_tertiary).child("·"))
         .child(div().min_w_0().flex_shrink(1.).ml(px(-4.)).child(switcher))
-        .when(!narrow, |row| {
-            row.child(ui::mono(format!("v{versions}"), TEXT_3XS_H, cx).flex_none())
-        })
+        .children(version)
 }
 
 #[cfg(test)]
@@ -656,7 +665,6 @@ mod tests {
         bar_width: f32,
         right_width: f32,
         title: &'static str,
-        narrow: bool,
         measured: Rc<RefCell<Measured>>,
     }
 
@@ -682,7 +690,15 @@ mod tests {
             }
             .dropdown_menu_with_anchor(Anchor::TopLeft, ui::menu(|popup, _, _| popup));
 
-            let cluster = title_cluster(trigger, 2, self.narrow, cx)
+            let standing = crate::pages::Standing {
+                version: 2,
+                versions: 2,
+                latest_id: String::new(),
+                older: false,
+                shown_at: 0,
+            };
+            let version = versions::still(&standing);
+            let cluster = title_cluster(trigger, Some(version), cx)
                 .relative()
                 .child(probe(cs));
             let version_probe = div().w(px(1.)).h(px(1.)).relative().child(probe(vs));
@@ -728,17 +744,12 @@ mod tests {
             gpui_kit::init(cx);
             crate::theme::install(cx);
         });
-        for (bar_width, right_width, narrow) in [
-            (720., 540., false),
-            (480., 340., true),
-            (1100., 540., false),
-        ] {
+        for (bar_width, right_width) in [(720., 540.), (480., 340.), (1100., 540.)] {
             let measured = Rc::new(RefCell::new(Measured::default()));
             let (_, view_cx) = cx.add_window_view(|_, _| BarHarness {
                 bar_width,
                 right_width,
                 title: "Mobile UX Simplification Review",
-                narrow,
                 measured: measured.clone(),
             });
             let _ = view_cx.refresh();
@@ -771,7 +782,6 @@ mod tests {
             bar_width: 1100.,
             right_width: 540.,
             title: "Plan",
-            narrow: false,
             measured: measured.clone(),
         });
         let _ = view_cx.refresh();
