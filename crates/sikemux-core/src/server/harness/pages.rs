@@ -107,6 +107,66 @@ pub(crate) async fn show_page(
     core: &Arc<Core>,
     mut request: HarnessRequest,
 ) -> Result<Value, String> {
+    if let Some(paths_val) = request.params.get("paths").and_then(Value::as_array) {
+        let paths: Vec<String> = paths_val
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if paths.is_empty() {
+            return Err("paths must hold at least one absolute file path".into());
+        }
+        let title = request
+            .params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let deliverables = super::deliverables::deliverable_info(
+            core,
+            sikemux_calls::harness::DeliverableInfoParams {
+                paths,
+                page_ids: Vec::new(),
+                title,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        return Ok(json!({
+            "deliverables": deliverables,
+            "note": "Your reply shows a deliverable card for these files. Do not restate their raw paths.",
+        }));
+    }
+    if request.params.get("id").is_none() {
+        if let Some(path_str) = request.params.get("path").and_then(Value::as_str) {
+            let candidate = Path::new(path_str);
+            if !sikemux_pages::is_artifact_source(candidate) {
+                let title = request
+                    .params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                let deliverables = super::deliverables::deliverable_info(
+                    core,
+                    sikemux_calls::harness::DeliverableInfoParams {
+                        paths: vec![path_str.to_owned()],
+                        page_ids: Vec::new(),
+                        title,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                return Ok(json!({
+                    "deliverables": deliverables,
+                    "note": "Your reply shows a deliverable card for this file. Do not restate its raw path.",
+                }));
+            }
+        }
+    }
     let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let asker = request.agent_id.clone();
@@ -385,16 +445,121 @@ pub(crate) async fn list_pages(
     }))
 }
 
-/// Shares a kept page through a sealed link, or stops sharing it, for an agent's `page_share` tool.
+/// Shares a kept page, workspace deliverable file, or multi-item bundle through a sealed link,
+/// or stops sharing it, for an agent's `page_share` tool.
 pub(super) async fn share_page_tool(
     core: &Core,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
+    let stop = request.params.get("stop").and_then(Value::as_bool) == Some(true);
+    let has_deliverable_params = request.params.get("path").is_some()
+        || request.params.get("paths").is_some()
+        || request.params.get("ids").is_some()
+        || request.params.get("shareId").is_some();
+
+    if has_deliverable_params {
+        let mut sources = Vec::new();
+        if let Some(path) = request
+            .params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            sources.push(sikemux_calls::harness::ShareSource::File {
+                path: path.to_owned(),
+                title: None,
+            });
+        }
+        if let Some(paths) = request.params.get("paths").and_then(Value::as_array) {
+            for entry in paths {
+                if let Some(path) = entry.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                    sources.push(sikemux_calls::harness::ShareSource::File {
+                        path: path.to_owned(),
+                        title: None,
+                    });
+                }
+            }
+        }
+        if let Some(id) = request
+            .params
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            sources.push(sikemux_calls::harness::ShareSource::Page {
+                id: id.to_owned(),
+                title: None,
+            });
+        }
+        if let Some(ids) = request.params.get("ids").and_then(Value::as_array) {
+            for entry in ids {
+                if let Some(id) = entry.as_str().map(str::trim).filter(|id| !id.is_empty()) {
+                    sources.push(sikemux_calls::harness::ShareSource::Page {
+                        id: id.to_owned(),
+                        title: None,
+                    });
+                }
+            }
+        }
+        let share_id = request
+            .params
+            .get("shareId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+
+        if stop {
+            super::deliverables::stop_deliverable_share(
+                core,
+                sikemux_calls::harness::StopDeliverableShareParams {
+                    share_id: share_id.clone(),
+                    path: None,
+                    items: sources,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok(json!({ "shareId": share_id, "stopped": true }));
+        }
+        if sources.is_empty() {
+            return Err("page_share needs id, path, paths, or ids".into());
+        }
+        let title = request
+            .params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let result = super::deliverables::share_deliverable(
+            core,
+            sikemux_calls::harness::ShareDeliverableParams {
+                items: sources,
+                title,
+                told: true,
+                strip_speaker_notes: true,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        return Ok(json!({
+            "shareId": result.share.share_id,
+            "url": result.share.url,
+            "title": result.share.title,
+            "kind": result.share.kind,
+            "itemCount": result.share.item_count,
+            "items": result.items,
+        }));
+    }
+
     let id = required_text(&request.params, "id")?.trim().to_owned();
     if !crate::pages::is_page_id(&id) {
         return Err("id must be a 32-character page id from page_show or page_list".into());
     }
-    if request.params.get("stop").and_then(Value::as_bool) == Some(true) {
+    if stop {
         stop_page_share(core, PageParams::new(&id))
             .await
             .map_err(|error| error.to_string())?;
@@ -741,7 +906,10 @@ async fn upload_prepared(
 ) -> Result<(), PutError> {
     let html = crate::pages::network_closed(&crate::pages::prepare(&prepared.html), &[]);
     let at = (link.id.as_str(), link.key.as_str());
-    let sharing = Sharing { told: link.told };
+    let sharing = Sharing {
+        told: link.told,
+        kind: None,
+    };
     if prepared.assets.is_empty() {
         return crate::server::share::page::put(core, at, title, &html, sharing).await;
     }
@@ -751,7 +919,10 @@ async fn upload_prepared(
         title,
         &html,
         &prepared.assets,
-        Sharing { told: sharing.told },
+        Sharing {
+            told: sharing.told,
+            kind: None,
+        },
     )
     .await
     {

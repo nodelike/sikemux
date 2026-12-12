@@ -376,6 +376,7 @@ impl Fold {
                     diff: None,
                     output: None,
                     page: None,
+                    deliverables: None,
                     app: None,
                     gif: None,
                     sent: None,
@@ -457,6 +458,7 @@ impl Fold {
                 diff: None,
                 output: None,
                 page: None,
+                deliverables: None,
                 app: None,
                 gif: Some(gif),
                 sent: None,
@@ -640,6 +642,7 @@ impl Fold {
                 diff,
                 output,
                 page,
+                deliverables,
                 app,
                 sent,
                 failure,
@@ -651,6 +654,7 @@ impl Fold {
                 *diff = settled.diff.as_ref().map(tools::summary);
                 *output = settled.output.as_ref().map(tools::output_summary);
                 *page = settled.page;
+                *deliverables = settled.deliverables.map(Box::new);
                 *app = settled.app;
                 *sent = settled.sent;
                 *failure = settled.failure;

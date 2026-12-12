@@ -7,8 +7,9 @@ use std::borrow::Cow;
 use serde_json::{Map, Value};
 
 use sikemux_view::chat::{
-    DiffLine, DiffSummary, McpAppRef, OutputImage, OutputPage, OutputSummary, PageRef, PartTree,
-    TeammateAskDetail, TeammateAskStatus, ToolCall, ToolDetail, ToolDiff, ToolOutput,
+    DeliverableSet, DiffLine, DiffSummary, McpAppRef, OutputImage, OutputPage, OutputSummary,
+    PageRef, PartTree, TeammateAskDetail, TeammateAskStatus, ToolCall, ToolDetail, ToolDiff,
+    ToolOutput,
 };
 
 use super::tool_rows::FAMILIES;
@@ -612,6 +613,21 @@ pub(super) fn tool_page(
     })
 }
 
+/// Deliverable files handed over by a finished `page_show` call, read from what it printed.
+pub(super) fn tool_deliverables(
+    title: &str,
+    status: Option<&str>,
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+) -> Option<DeliverableSet> {
+    if sikemux_tool_name(title) != "page_show" || status != Some("completed") {
+        return None;
+    }
+    let raw = printed(raw_output, content)?.get("deliverables")?.clone();
+    let set: DeliverableSet = serde_json::from_value(raw).ok()?;
+    (!set.items.is_empty()).then_some(set)
+}
+
 /// The line Claude writes beside a shell command to say what it is for.
 fn description(kind: Option<&str>, input: Option<&Value>) -> Option<String> {
     if kind != Some("execute") {
@@ -734,6 +750,7 @@ pub(super) struct Settled {
     pub output: Option<ToolOutput>,
     pub teammate_ask: Option<TeammateAskDetail>,
     pub page: Option<PageRef>,
+    pub deliverables: Option<DeliverableSet>,
     pub app: Option<McpAppRef>,
     pub sent: Option<PartTree>,
     pub failure: Option<String>,
@@ -751,15 +768,19 @@ pub(super) fn settle(raw: &Map<String, Value>) -> Settled {
     let output = tool_output(title, kind, raw_output, content);
     let teammate_ask = tool_teammate_ask(title, raw_input, raw_output, content);
     let page = tool_page(title, status, raw_output, content);
+    let deliverables = tool_deliverables(title, status, raw_output, content);
     Settled {
         diff: tool_diff(content, raw_input),
         failure: output
             .is_none()
             .then(|| tool_failure(status, raw_output))
             .flatten(),
-        output: page.is_none().then_some(output).flatten(),
+        output: (page.is_none() && deliverables.is_none())
+            .then_some(output)
+            .flatten(),
         teammate_ask,
         page,
+        deliverables,
         app: tool_app(raw),
         sent: (!matches!(status, Some("failed")))
             .then(|| sent(title, raw_input))

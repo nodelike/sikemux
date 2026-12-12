@@ -1136,6 +1136,8 @@ pub enum ChatPart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page: Option<PageRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        deliverables: Option<Box<DeliverableSet>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<McpAppRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gif: Option<GifRef>,
@@ -1476,6 +1478,112 @@ pub struct McpAppRef {
 pub struct PageRef {
     pub id: String,
     pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliverableKind {
+    Workbook,
+    Deck,
+    Pdf,
+    Document,
+    Image,
+    Table,
+    Markdown,
+    Html,
+    Artifact,
+    Code,
+    Audio,
+    Video,
+    Archive,
+    #[default]
+    #[serde(other)]
+    File,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableMeta {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes_stripped: bool,
+}
+
+impl DeliverableMeta {
+    pub fn is_empty(&self) -> bool {
+        self.sheets.is_empty()
+            && self.sheet_count.is_none()
+            && self.slide_count.is_none()
+            && self.page_count.is_none()
+            && self.row_count.is_none()
+            && self.column_count.is_none()
+            && self.width.is_none()
+            && self.height.is_none()
+            && self.line_count.is_none()
+            && !self.notes_stripped
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableShare {
+    pub share_id: String,
+    pub url: String,
+    pub title: String,
+    pub kind: String,
+    pub item_count: u32,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    pub name: String,
+    pub kind: DeliverableKind,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
+    pub size: u64,
+    pub summary: String,
+    pub short_summary: String,
+    #[serde(default, skip_serializing_if = "DeliverableMeta::is_empty")]
+    pub meta: DeliverableMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<DeliverableShare>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub items: Vec<DeliverableRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<DeliverableShare>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

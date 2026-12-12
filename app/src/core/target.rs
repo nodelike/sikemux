@@ -325,4 +325,34 @@ impl Target {
             target: self.clone(),
         }
     }
+
+    pub fn deliverable_info(
+        &self,
+        params: sikemux_calls::harness::DeliverableInfoParams,
+    ) -> impl Future<Output = Result<sikemux_view::chat::DeliverableSet, String>> + use<> {
+        self.request_typed::<call::DeliverableInfo>(params)
+    }
+
+    pub fn share_deliverable(
+        &self,
+        params: sikemux_calls::harness::ShareDeliverableParams,
+    ) -> impl Future<Output = Result<sikemux_calls::harness::DeliverableShareResult, String>> + use<>
+    {
+        self.request_typed::<call::ShareDeliverable>(params)
+    }
+
+    pub fn stop_deliverable_share(
+        &self,
+        params: sikemux_calls::harness::StopDeliverableShareParams,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        self.request_typed::<call::StopDeliverableShare>(params)
+    }
+
+    pub fn deliverable_shares(
+        &self,
+        params: sikemux_calls::harness::DeliverableSharesParams,
+    ) -> impl Future<Output = Result<Vec<sikemux_view::chat::DeliverableShare>, String>> + use<>
+    {
+        self.request_typed::<call::DeliverableShares>(params)
+    }
 }

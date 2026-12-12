@@ -23,6 +23,7 @@ const SCHEMA_VERSION: i64 = 2;
 const BACKFILLED_VERSION: i64 = 3;
 const PINNED_VERSION: i64 = 4;
 const FROM_TEAMMATE_VERSION: i64 = 5;
+const DELIVERABLE_SHARES_VERSION: i64 = 6;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const CALL_PAGE_STAYS_MS: u64 = DAY_MS;
@@ -61,6 +62,22 @@ pub(crate) struct Link {
     pub theme: String,
     /// Whether the page's title and the sharer's name go with it unsealed, for the link's preview.
     pub told: bool,
+}
+
+/// A shared deliverable file or multi-item bundle recorded in the local pages index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredDeliverableShare {
+    pub target_key: String,
+    pub share_id: String,
+    pub key: String,
+    pub title: String,
+    pub kind: String,
+    pub item_count: u32,
+    pub items_json: String,
+    pub told: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub problem: Option<String>,
 }
 
 /// A shared page whose stored copy on the server is behind its latest version.
@@ -864,6 +881,114 @@ impl PageIndex {
         })
     }
 
+    pub(crate) fn deliverable_share_by_key(
+        &self,
+        target_key: &str,
+    ) -> Result<Option<StoredDeliverableShare>, String> {
+        self.with(|connection| {
+            connection
+                .query_row(
+                    "SELECT target_key, share_id, key, title, kind, item_count, items_json,
+                            told, created_at, updated_at, problem
+                     FROM deliverable_shares
+                     WHERE target_key = ?1",
+                    [target_key],
+                    deliverable_share_row,
+                )
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(crate) fn deliverable_share_by_id(
+        &self,
+        share_id: &str,
+    ) -> Result<Option<StoredDeliverableShare>, String> {
+        self.with(|connection| {
+            connection
+                .query_row(
+                    "SELECT target_key, share_id, key, title, kind, item_count, items_json,
+                            told, created_at, updated_at, problem
+                     FROM deliverable_shares
+                     WHERE share_id = ?1",
+                    [share_id],
+                    deliverable_share_row,
+                )
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(crate) fn upsert_deliverable_share(
+        &self,
+        record: &StoredDeliverableShare,
+    ) -> Result<(), String> {
+        self.with(|connection| {
+            connection
+                .execute(
+                    "INSERT INTO deliverable_shares
+                        (target_key, share_id, key, title, kind, item_count, items_json,
+                         told, created_at, updated_at, problem)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(target_key) DO UPDATE SET
+                        share_id = excluded.share_id,
+                        key = excluded.key,
+                        title = excluded.title,
+                        kind = excluded.kind,
+                        item_count = excluded.item_count,
+                        items_json = excluded.items_json,
+                        told = excluded.told,
+                        updated_at = excluded.updated_at,
+                        problem = excluded.problem",
+                    params![
+                        record.target_key,
+                        record.share_id,
+                        record.key,
+                        record.title,
+                        record.kind,
+                        record.item_count as i64,
+                        record.items_json,
+                        record.told,
+                        record.created_at as i64,
+                        record.updated_at as i64,
+                        record.problem,
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn delete_deliverable_share_by_id(&self, share_id: &str) -> Result<bool, String> {
+        self.with(|connection| {
+            let deleted = connection
+                .execute(
+                    "DELETE FROM deliverable_shares WHERE share_id = ?1",
+                    [share_id],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(deleted > 0)
+        })
+    }
+
+    pub(crate) fn list_deliverable_shares(&self) -> Result<Vec<StoredDeliverableShare>, String> {
+        self.with(|connection| {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT target_key, share_id, key, title, kind, item_count, items_json,
+                            told, created_at, updated_at, problem
+                     FROM deliverable_shares
+                     ORDER BY updated_at DESC",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map([], deliverable_share_row)
+                .map_err(|error| error.to_string())?;
+            rows.collect::<rusqlite::Result<_>>()
+                .map_err(|error| error.to_string())
+        })
+    }
+
     /// Indexes the pages kept before there was an index, by their title and when they were written.
     fn backfill(&self, pages: &Path) -> Result<(), String> {
         self.with(|connection| {
@@ -907,8 +1032,10 @@ impl PageIndex {
                     let _ = insert.execute(params![id, title, at, now]);
                 }
             }
-            tx.execute_batch(&format!("PRAGMA user_version = {FROM_TEAMMATE_VERSION};"))
-                .map_err(|error| error.to_string())?;
+            tx.execute_batch(&format!(
+                "PRAGMA user_version = {DELIVERABLE_SHARES_VERSION};"
+            ))
+            .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
         })
     }
@@ -984,26 +1111,67 @@ fn open(path: &Path) -> Result<Connection, String> {
         add_told(&mut connection).map_err(failed)?;
         add_pinned(&mut connection).map_err(failed)?;
         add_from_teammate(&mut connection).map_err(failed)?;
+        add_deliverable_shares(&mut connection).map_err(failed)?;
         let next = if version == 1 {
-            FROM_TEAMMATE_VERSION
+            DELIVERABLE_SHARES_VERSION
         } else {
             SCHEMA_VERSION
         };
         connection
             .execute_batch(&format!("PRAGMA user_version = {next};"))
             .map_err(failed)?;
-    } else if version < FROM_TEAMMATE_VERSION {
+    } else if version < DELIVERABLE_SHARES_VERSION {
         if version < PINNED_VERSION {
             add_pinned(&mut connection).map_err(failed)?;
         }
-        add_from_teammate(&mut connection).map_err(failed)?;
+        if version < FROM_TEAMMATE_VERSION {
+            add_from_teammate(&mut connection).map_err(failed)?;
+        }
+        add_deliverable_shares(&mut connection).map_err(failed)?;
         if version >= BACKFILLED_VERSION {
             connection
-                .execute_batch(&format!("PRAGMA user_version = {FROM_TEAMMATE_VERSION};"))
+                .execute_batch(&format!(
+                    "PRAGMA user_version = {DELIVERABLE_SHARES_VERSION};"
+                ))
                 .map_err(failed)?;
         }
     }
     Ok(connection)
+}
+
+fn add_deliverable_shares(connection: &mut Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS deliverable_shares (
+            target_key TEXT PRIMARY KEY,
+            share_id TEXT NOT NULL UNIQUE,
+            key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            item_count INTEGER NOT NULL,
+            items_json TEXT NOT NULL,
+            told INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            problem TEXT
+        );
+        CREATE INDEX IF NOT EXISTS deliverable_shares_by_id ON deliverable_shares(share_id);",
+    )
+}
+
+fn deliverable_share_row(row: &rusqlite::Row) -> rusqlite::Result<StoredDeliverableShare> {
+    Ok(StoredDeliverableShare {
+        target_key: row.get(0)?,
+        share_id: row.get(1)?,
+        key: row.get(2)?,
+        title: row.get(3)?,
+        kind: row.get(4)?,
+        item_count: row.get::<_, i64>(5)? as u32,
+        items_json: row.get(6)?,
+        told: row.get(7)?,
+        created_at: row.get::<_, i64>(8)? as u64,
+        updated_at: row.get::<_, i64>(9)? as u64,
+        problem: row.get(10)?,
+    })
 }
 
 fn add_from_teammate(connection: &mut Connection) -> rusqlite::Result<()> {

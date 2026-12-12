@@ -7,6 +7,7 @@ description = "HTML and Markdown page building, compression, sharing, and asset 
 
 [dependencies]
 base64.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"

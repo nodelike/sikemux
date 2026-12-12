@@ -48,6 +48,7 @@ use crate::launch::PermissionMode;
 use crate::skills;
 
 mod code_mode;
+pub(crate) mod deliverables;
 mod inspect;
 mod methods;
 mod opened;
@@ -58,6 +59,9 @@ mod skills_tool;
 mod tally;
 mod waits;
 
+pub(crate) use deliverables::{
+    deliverable_info, deliverable_shares, share_deliverable, stop_deliverable_share,
+};
 use inspect::*;
 use methods::tool_word;
 use pages::*;

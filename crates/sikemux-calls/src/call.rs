@@ -101,6 +101,10 @@ crate::calls! {
     "pinPage" PinPage (crate::harness::PinPageParams) -> ();
     "sharePage" SharePage (crate::harness::SharePageParams) -> crate::harness::PageShare;
     "stopPageShare" StopPageShare (crate::harness::PageParams) -> ();
+    "deliverableInfo" DeliverableInfo (crate::harness::DeliverableInfoParams) -> sikemux_view::chat::DeliverableSet;
+    "shareDeliverable" ShareDeliverable (crate::harness::ShareDeliverableParams) -> crate::harness::DeliverableShareResult;
+    "stopDeliverableShare" StopDeliverableShare (crate::harness::StopDeliverableShareParams) -> ();
+    "deliverableShares" DeliverableShares (crate::harness::DeliverableSharesParams) -> Vec<sikemux_view::chat::DeliverableShare>;
     "renameAgent" RenameAgent (crate::names::RenameAgentParams) -> crate::names::AgentName;
     "hireAgent" HireAgent (crate::names::HireAgentParams) -> crate::names::AgentName;
     "startSideChat" StartSideChat (crate::chat::SideChatParams) -> crate::chat::SideChat;

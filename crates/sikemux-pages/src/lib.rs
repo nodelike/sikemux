@@ -2,8 +2,10 @@
 
 mod assets;
 mod build;
+mod deliverables;
 mod html;
 mod markdown_page;
+mod ooxml;
 mod share;
 mod storage;
 
@@ -30,10 +32,15 @@ pub struct PageRef {
 
 pub use assets::{read_lazy_html, read_page_asset, safe_relative, PageAssetChunk};
 pub use build::{build, publish, refresh};
+pub use deliverables::{
+    classify, extension_of, format_bytes, inspect_file, is_artifact_source, DeliverableKind,
+    DeliverableMeta, InspectedDeliverable,
+};
 pub use html::{
     insert_head, network_closed, network_closed_lazy, prepare, text_excerpt, theme_rule,
     themed_panel, title,
 };
+pub use ooxml::strip_pptx_speaker_notes;
 pub use share::{for_share, for_standalone, prepare_for_share, PreparedShare, ShareAsset};
 pub use storage::{
     compressed_file, gc_blobs, is_compressed_page, is_internal_page_url, is_page_id, media_folder,

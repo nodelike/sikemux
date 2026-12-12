@@ -29,6 +29,8 @@ pub const UNREACHABLE_PROBLEM: &str =
 const TOO_LARGE_PROBLEM: &str = "This artifact is too large to share (limit is 25 MiB).";
 const MAX_SEALED_BYTES: usize = 25 * 1024 * 1024;
 const HEADER_CHARS: usize = 200;
+const KIND_CHARS: usize = 40;
+const MAX_INLINE_ASSETS_PLAIN_BYTES: u64 = 18 * 1024 * 1024;
 const UPLOAD_CONCURRENCY: usize = 4;
 const UPLOAD_ATTEMPTS: usize = 3;
 const DIRECT_PUT_MIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -121,6 +123,8 @@ pub fn url(id: &str, key: &str) -> String {
 pub struct Sharing {
     /// Whether the title and the sharer's name go unsealed, for the link's preview.
     pub told: bool,
+    /// Optional human-readable kind label for link preview cards (e.g. "Workbook", "4 files").
+    pub kind: Option<String>,
 }
 
 /// The start of `words`, as a header may carry it.
@@ -155,6 +159,14 @@ pub async fn put(
     let mut headers = vec![("x-page-viewer-check", seal.viewer_check().to_owned())];
     if sharing.told {
         headers.push(("x-page-title", encoded(title)));
+        if let Some(kind) = sharing
+            .kind
+            .as_deref()
+            .filter(|k| !k.is_empty() && !k.contains('@'))
+        {
+            let short: String = kind.chars().take(KIND_CHARS).collect();
+            headers.push(("x-page-kind", encoded(&short)));
+        }
         let name = core.account().shown().and_then(|person| person.name);
         if let Some(name) = name.filter(|name| !name.contains('@')) {
             headers.push(("x-page-shared-by", encoded(&name)));
@@ -501,6 +513,16 @@ pub async fn put_chunked(
                 .map(|name| name.chars().take(HEADER_CHARS).collect::<String>())
         })
         .flatten();
+    let preview_kind = sharing
+        .told
+        .then(|| {
+            sharing
+                .kind
+                .as_deref()
+                .filter(|kind| !kind.is_empty() && !kind.contains('@'))
+                .map(|kind| kind.chars().take(KIND_CHARS).collect::<String>())
+        })
+        .flatten();
 
     let start_req = PageUploadStartRequest {
         viewer_check: seal.viewer_check().to_owned(),
@@ -508,6 +530,7 @@ pub async fn put_chunked(
         expires_at: None,
         title: preview_title,
         shared_by: preview_shared_by,
+        kind: preview_kind,
         manifest_size: sealed_manifest.len() as i64,
         assets: Some(upload_inputs),
     };
@@ -642,6 +665,344 @@ pub async fn put_chunked(
     let hint = retry_after(&commit_resp);
     let body = commit_resp.text().await.unwrap_or_default();
     Err(map_api_error(commit_status, hint, &body, false))
+}
+
+/// Uploads a v3 universal deliverable/bundle manifest and all its chunked-AEAD file/media assets
+/// directly to R2 via presigned PUT URLs.
+#[allow(clippy::too_many_arguments)]
+pub async fn put_universal_chunked(
+    core: &Core,
+    (id, key): (&str, &str),
+    title: &str,
+    kind: &str,
+    html: &str,
+    items: &[Value],
+    assets: &[ShareAsset],
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    if core.remote().signed_in_api().is_none() {
+        return Err(PutError::SignedOut);
+    }
+    let seal = Seal::new(id, key)
+        .ok_or_else(|| PutError::Refused("the share link holds no key".into()))?;
+
+    let mut manifest_assets = BTreeMap::new();
+    let mut upload_inputs = Vec::with_capacity(assets.len());
+    let mut by_asset_id: HashMap<String, (&ShareAsset, Arc<AssetSeal>)> =
+        HashMap::with_capacity(assets.len());
+
+    for (index, asset) in assets.iter().enumerate() {
+        let asset_id = format!("a{index}");
+        let cipher_size = seal::chunked_cipher_size(asset.size, CHUNK_PLAIN_BYTES);
+        let size_i64 = i64::try_from(cipher_size)
+            .map_err(|_| PutError::Refused("asset is too large to share".into()))?;
+        let asset_seal = Arc::new(
+            seal.asset(&asset_id)
+                .ok_or_else(|| PutError::Refused("could not derive asset key".into()))?,
+        );
+        manifest_assets.insert(
+            asset.reference.clone(),
+            json!({
+                "id": asset_id,
+                "mime": asset.mime,
+                "size": asset.size,
+            }),
+        );
+        upload_inputs.push(PageUploadAssetInput {
+            id: asset_id.clone(),
+            size: size_i64,
+        });
+        by_asset_id.insert(asset_id, (asset, asset_seal));
+    }
+
+    let plain_manifest = serde_json::to_vec(&json!({
+        "version": 3,
+        "title": title,
+        "kind": kind,
+        "html": html,
+        "chunkSize": CHUNK_PLAIN_BYTES,
+        "assets": manifest_assets,
+        "items": items,
+    }))
+    .map_err(|error| PutError::Refused(error.to_string()))?;
+    let sealed_manifest = seal
+        .seal(&plain_manifest)
+        .ok_or_else(|| PutError::Refused("the share manifest could not be sealed".into()))?;
+    if sealed_manifest.len() > MAX_SEALED_BYTES {
+        return Err(PutError::Refused(TOO_LARGE_PROBLEM.into()));
+    }
+
+    let preview_title = sharing
+        .told
+        .then(|| title.chars().take(HEADER_CHARS).collect::<String>());
+    let preview_shared_by = sharing
+        .told
+        .then(|| {
+            core.account()
+                .shown()
+                .and_then(|person| person.name)
+                .filter(|name| !name.contains('@'))
+                .map(|name| name.chars().take(HEADER_CHARS).collect::<String>())
+        })
+        .flatten();
+    let preview_kind = sharing
+        .told
+        .then(|| {
+            sharing
+                .kind
+                .as_deref()
+                .unwrap_or(kind)
+                .chars()
+                .take(KIND_CHARS)
+                .collect::<String>()
+        })
+        .filter(|value| !value.is_empty() && !value.contains('@'));
+
+    let start_req = PageUploadStartRequest {
+        viewer_check: seal.viewer_check().to_owned(),
+        anyone: None,
+        expires_at: None,
+        title: preview_title,
+        shared_by: preview_shared_by,
+        kind: preview_kind,
+        manifest_size: sealed_manifest.len() as i64,
+        assets: Some(upload_inputs),
+    };
+    let start_bytes =
+        serde_json::to_vec(&start_req).map_err(|error| PutError::Refused(error.to_string()))?;
+    let start_upload = Upload {
+        bytes: start_bytes,
+        content_type: "application/json".into(),
+        headers: Vec::new(),
+    };
+
+    let start_resp = match host_send_any(
+        core,
+        Method::POST,
+        &format!("/v1/pages/{id}/uploads"),
+        Some(start_upload),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) if error.is_unreachable() => {
+            return Err(PutError::Transient {
+                message: error.message,
+                retry_after: None,
+                unreachable: true,
+            });
+        }
+        Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
+        Err(error) => return Err(PutError::Refused(error.message)),
+    };
+    let start_status = start_resp.status();
+    if !start_status.is_success() {
+        let hint = retry_after(&start_resp);
+        let body = start_resp.text().await.unwrap_or_default();
+        if start_status == StatusCode::SERVICE_UNAVAILABLE
+            && error_code(&body).as_deref() == Some("unavailable")
+        {
+            return Err(PutError::DirectUnavailable);
+        }
+        if start_status == StatusCode::NOT_FOUND
+            && error_message(start_status, &body).starts_with("No route matches")
+        {
+            return Err(PutError::DirectUnavailable);
+        }
+        return Err(map_api_error(start_status, hint, &body, false));
+    }
+    let session: PageUploadSession = start_resp
+        .json()
+        .await
+        .map_err(|error| PutError::Refused(format!("invalid upload session: {error}")))?;
+
+    let client = crate::accounts::client().map_err(PutError::Refused)?;
+
+    put_bytes_direct(
+        client,
+        &session.manifest.url,
+        &session.manifest.content_type,
+        sealed_manifest.into_bytes(),
+    )
+    .await?;
+
+    let semaphore = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
+    let mut set = JoinSet::new();
+    for target in session.assets {
+        let Some((asset, asset_seal)) = by_asset_id.get(&target.id) else {
+            return Err(PutError::Refused(format!(
+                "server returned unexpected asset target {}",
+                target.id
+            )));
+        };
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| PutError::Refused("upload cancelled".into()))?;
+        let client = client.clone();
+        let path = asset.path.clone();
+        let plain_size = asset.size;
+        let asset_seal = asset_seal.clone();
+        set.spawn(async move {
+            let _permit = permit;
+            put_asset_stream(
+                client,
+                target.url,
+                target.content_type,
+                path,
+                plain_size,
+                asset_seal,
+            )
+            .await
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                set.abort_all();
+                return Err(error);
+            }
+            Err(error) => {
+                set.abort_all();
+                return Err(PutError::Refused(format!(
+                    "asset upload task failed: {error}"
+                )));
+            }
+        }
+    }
+
+    let commit_resp = match host_send_any(
+        core,
+        Method::POST,
+        &format!("/v1/pages/{id}/uploads/{}/commit", session.revision),
+        None,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) if error.is_unreachable() => {
+            return Err(PutError::Transient {
+                message: error.message,
+                retry_after: None,
+                unreachable: true,
+            });
+        }
+        Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
+        Err(error) => return Err(PutError::Refused(error.message)),
+    };
+    let commit_status = commit_resp.status();
+    if commit_status.is_success() {
+        return Ok(());
+    }
+    let hint = retry_after(&commit_resp);
+    let body = commit_resp.text().await.unwrap_or_default();
+    Err(map_api_error(commit_status, hint, &body, false))
+}
+
+/// Fallback single-blob upload for v3 universal shares when direct-to-R2 uploads are unavailable.
+#[allow(clippy::too_many_arguments)]
+pub async fn put_universal_inline(
+    core: &Core,
+    (id, key): (&str, &str),
+    title: &str,
+    kind: &str,
+    html: &str,
+    items: &[Value],
+    assets: &[ShareAsset],
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    use base64::Engine as _;
+
+    if core.remote().signed_in_api().is_none() {
+        return Err(PutError::SignedOut);
+    }
+    let seal = Seal::new(id, key)
+        .ok_or_else(|| PutError::Refused("the share link holds no key".into()))?;
+
+    let total_plain: u64 = assets.iter().map(|asset| asset.size).sum();
+    if total_plain > MAX_INLINE_ASSETS_PLAIN_BYTES {
+        return Err(PutError::Refused(TOO_LARGE_PROBLEM.into()));
+    }
+
+    let assets_owned = assets.to_vec();
+    let inline_assets = tokio::task::spawn_blocking(move || {
+        let mut map = BTreeMap::new();
+        for asset in assets_owned {
+            let bytes = std::fs::read(&asset.path)
+                .map_err(|error| format!("could not read {}: {error}", asset.reference))?;
+            map.insert(
+                asset.reference,
+                json!({
+                    "mime": asset.mime,
+                    "size": bytes.len(),
+                    "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                }),
+            );
+        }
+        Ok::<_, String>(map)
+    })
+    .await
+    .map_err(|error| PutError::Refused(error.to_string()))?
+    .map_err(PutError::Refused)?;
+
+    let plain = serde_json::to_vec(&json!({
+        "version": 3,
+        "title": title,
+        "kind": kind,
+        "html": html,
+        "chunkSize": CHUNK_PLAIN_BYTES,
+        "assets": {},
+        "inlineAssets": inline_assets,
+        "items": items,
+    }))
+    .map_err(|error| PutError::Refused(error.to_string()))?;
+    let sealed = seal
+        .seal(&plain)
+        .ok_or_else(|| PutError::Refused("the share could not be sealed".into()))?;
+    if sealed.len() > MAX_SEALED_BYTES {
+        return Err(PutError::Refused(TOO_LARGE_PROBLEM.into()));
+    }
+
+    let mut headers = vec![("x-page-viewer-check", seal.viewer_check().to_owned())];
+    if sharing.told {
+        headers.push(("x-page-title", encoded(title)));
+        let label = sharing.kind.as_deref().unwrap_or(kind);
+        if !label.is_empty() && !label.contains('@') {
+            let short: String = label.chars().take(KIND_CHARS).collect();
+            headers.push(("x-page-kind", encoded(&short)));
+        }
+        let name = core.account().shown().and_then(|person| person.name);
+        if let Some(name) = name.filter(|name| !name.contains('@')) {
+            headers.push(("x-page-shared-by", encoded(&name)));
+        }
+    }
+    let upload = Upload {
+        bytes: sealed.into_bytes(),
+        content_type: "application/octet-stream".into(),
+        headers,
+    };
+    let response =
+        match host_send_any(core, Method::PUT, &format!("/v1/pages/{id}"), Some(upload)).await {
+            Ok(response) => response,
+            Err(error) if error.is_unreachable() => {
+                return Err(PutError::Transient {
+                    message: error.message,
+                    retry_after: None,
+                    unreachable: true,
+                });
+            }
+            Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
+            Err(error) => return Err(PutError::Refused(error.message)),
+        };
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let hint = retry_after(&response);
+    let body = response.text().await.unwrap_or_default();
+    Err(map_api_error(status, hint, &body, true))
 }
 
 /// Ends link `id`. One the server no longer holds has ended already.
