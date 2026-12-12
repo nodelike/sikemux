@@ -257,14 +257,11 @@ try {
         omit: PHONE_RUST_OMITS,
       },
     ),
-    [join(repo, "crates/sikemux-accounts/src/protocol.rs")]: rust(
-      definitions,
-      {
-        include: (definition) =>
-          !PHONE_RUST.has(definition.name) && !CORE_ONLY.has(definition.file),
-        imports: FROM_THE_WIRE,
-      },
-    ),
+    [join(repo, "crates/sikemux-accounts/src/protocol.rs")]: rust(definitions, {
+      include: (definition) =>
+        !PHONE_RUST.has(definition.name) && !CORE_ONLY.has(definition.file),
+      imports: FROM_THE_WIRE,
+    }),
   };
   for (const [file, { module, imports }] of CORE_ONLY)
     outputs[join(repo, "crates/sikemux-accounts/src", module)] = rust(
