@@ -17,3 +17,7 @@ The agent asks what went wrong, reads the logs, and checks Sikemux's source for 
 - `--print` only gathers the logs, then prints the folder and a prompt to hand to any other agent.
 
 The agent never opens the folders that hold your sign-ins, keys and chats.
+
+## Filing a bug report
+
+Agents also have the `bug` MCP tool (`bug diagnose` to collect pre-scrubbed diagnostics, and `bug report` to draft a bug report), and the CLI offers `sikemux bug` (`diagnose`, `pending`, `submit`, `cancel`). Diagnostics are scrubbed locally to strip host and workspace paths, Vault values, secrets and PII, and no bug report is ever sent without your explicit approval, even in YOLO mode.

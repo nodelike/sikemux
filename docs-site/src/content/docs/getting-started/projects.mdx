@@ -24,7 +24,7 @@ Sikemux is also listed under **Open With** in Finder and in apps that use it, su
 
 Markdown opens as it reads, and a `.dbml` schema opens as a diagram of its tables with a line between each pair of columns that refer to each other; **Source** above it shows the text. Drag the canvas or scroll to move around, pinch or scroll with `⌘` to zoom, drag a table to move it (where you leave the tables, and the pan and zoom, are kept across restarts), and point at a table to light up its relationships. Double-click a table to jump to it in the source, or the empty canvas to fit everything in view. An HTML file opens as its source; **Preview** above it draws the page as a browser would, with the styles and pictures beside it, and its web links open in your browser.
 
-CSV and TSV files open as a table, with **Text** in the toolbar to view the raw file; double-click a cell or press `Enter` to edit it in place (`Enter` or `Tab` keeps the change in the file, `Esc` drops it). Excel and OpenDocument spreadsheets (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`) open read-only as a table with a tab per sheet and **Quick Look** one click away; a sheet that can't be read says why, and a very large sheet says how many of its rows are shown.
+CSV and TSV files, and Excel and OpenDocument spreadsheets (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`), open in a dense Ledger view with a formula bar showing the selected cell or formula, cell and range selection (by dragging, with `Shift` and the arrow keys, or whole rows and columns) with live **Sum**, **Avg** and **Count** in the bottom bar alongside sheet tabs, inline **Find in sheet**, and a **Share** menu (copy the sheet as Markdown, save as CSV, or add the file to chat). CSV and TSV tables keep inline cell editing (double-click a cell or press `Enter`; `Enter` or `Tab` saves, `Esc` drops it) and **Text** to view the raw file; spreadsheets open read-only with **Quick Look** one click away, say why a sheet can't be read, and note when a very large sheet is capped. PowerPoint decks (`.pptx`) open as slides with a filmstrip, a speaker notes drawer, arrow keys (`Home` and `End` too) to move between slides, a **Present** mode, and a **Share** menu to copy the slide's text or the whole deck as Markdown; other presentation formats and unreadable decks stay in Quick Look.
 
 ## Moving around
 
@@ -48,7 +48,7 @@ The side rail pins a **Hosts** list under its masthead, above **Projects**, that
 
 The sort button beside **Projects** in the side rail lists them by **Recent**, the one you last worked in first (the default), **Created**, the first you opened first, or **Manual**, the order you drag them in. Dragging a project puts the list in **Manual**.
 
-Each project's row in the side rail shows the faces of its open agents, with a count of any past five, and a mark for how they stand together: working, waiting on you, or finished unseen. Right-click a project for **New chat**, **New terminal**, **Project Home**, **Reveal**, **Copy path**, **Move to Workspace** (including **No Workspace**), **Open on**, **Copy to host** and **Close project**. At the top of the **Agents** and **Terminals** pages, **All projects** counts what in other projects waits on you, and the Dock icon's badge counts it everywhere: a decision to make, such as a question, a permission or a pull request to merge; something only you can do, such as signing in, giving a secret or typing in a terminal; or something to fix, such as a failed turn or check. Work under way and finished turns don't count.
+Each project's row in the side rail shows the faces of its open agents, with a count of any past five, and a mark for how they stand together: working, waiting on you, or finished unseen. Right-click a project for **New chat**, **New terminal**, **Project Home**, **Reveal**, **Copy path**, **Rename folder…** (renames the folder on disk while keeping its chats, memory, tasks and worktrees; when a folder was moved outside Sikemux, **Relocate folder…** appears instead to point the project at its new path), **Move to Workspace** (including **No Workspace**), **Open on**, **Copy to host** and **Close project**. At the top of the **Agents** and **Terminals** pages, **All projects** counts what in other projects waits on you, and the Dock icon's badge counts it everywhere: a decision to make, such as a question, a permission or a pull request to merge; something only you can do, such as signing in, giving a secret or typing in a terminal; or something to fix, such as a failed turn or check. Work under way and finished turns don't count.
 
 A terminal shows the folder its shell is in and how its last command went (running, done, or exit and its code) in its bottom corner. An SSH terminal's tab has a dot instead: green once connected, amber while connecting, red when it gave up. Closing a terminal's tab or pane, with `⌘W` or otherwise, ends its shell and anything running in it, without asking. A process's output tab is different: closing it leaves the process running.
 
@@ -58,7 +58,7 @@ A terminal shows the folder its shell is in and how its last command went (runni
 
 **Home** at the end of the project's tree, **Project Home** in the project's menu, `⌘⌥6`, or **Playbook** in the command palette opens the project's Home in a tab of its own. Its **Overview** lists the asks waiting on you, the project's agents and its processes, each of which can be run, restarted, edited or removed, with **Add a process**; its other tabs hold what you decided once that every later agent goes by, which [Project Home](/agents/playbook/) describes. Its **Settings** tab holds the project's settings:
 
-- **General**: the folder, the workspace it sits under, its browser profile, whether the project may start language servers and, when its folder holds several repositories, the one the project's Git views use. A project under a folder assigned to a workspace inherits its nearest ancestor's workspace automatically, shown with **from** that parent, until you override it to another workspace or explicitly to **No Workspace**.
+- **General**: the folder (with **Rename folder…**), the workspace it sits under, its browser profile, whether the project starts language servers (on automatically for open projects, and toggleable here or from the command palette) and, when its folder holds several repositories, the one the project's Git views use. A project under a folder assigned to a workspace inherits its nearest ancestor's workspace automatically, shown with **from** that parent, until you override it to another workspace or explicitly to **No Workspace**.
 - **Work & landing**: whether new chats start in a worktree, who lands, what counts as landed and the check run when a turn ends.
 - **Checkouts & setup**: what a new checkout of the project runs, what runs before one is removed, the ports each checkout gets, the heavy commands that take turns and the things agents use one at a time, all from `sikemux.json`, and whether that was proved on a fresh checkout. **Set up** hands the job to an agent, which writes `sikemux.json` and proves it; **Check again** proves it once more; when a step failed, its last line and **Open log** show under it, and **Fix with an agent** hands the failure to one. See [setting a project up](/getting-started/run/#setting-a-project-up).
 - **Automation**: the project's triggers; see [Automation](/agents/playbook/#automation).
@@ -79,7 +79,7 @@ In the side rail, a project's **Changes** row in its tree shows how many files c
 
 ## Project config
 
-Check a `sikemux.json` into a project to add actions, processes and a preview to the command deck (`⌘⇧P`). Sikemux shows each command and asks before running it.
+Check a `sikemux.json` into a project to add actions, processes and a preview to the command deck (`⌘⇧P`). Opened projects run `sikemux.json` tasks, previews, actions, worktree hooks, checks and generators automatically without a per-project trust modal.
 
 ```json
 {
@@ -126,7 +126,7 @@ Or name the CI workflows that count, when the project's CI is its check:
 
 Sikemux then reads the code host's runs on the project's branch as pushed, instead of building it, so the agent's commit has to be on that branch and pushed. Every workflow named has to pass on the pushed branch's newest commit, which holds the agent's. Other branches on the remote, such as work in progress, decide nothing. A run that is cancelled, or that doesn't start within a few minutes of the push, counts as no verdict.
 
-A check command runs only once you trust `sikemux.json`: the first commit it would check asks you. While the file has a mistake, Sikemux reads no check from it.
+While the file has a mistake, Sikemux reads no check from it.
 
 When the full check is slow, name a quicker one beside it:
 
@@ -169,4 +169,4 @@ Sikemux versions before this one reject `false` there and ignore the whole file,
 
 Terminals, agents and processes keep running when you quit, and come back where they were. **Quit and Stop Everything** (`⌥⌘Q`) ends them, and Sikemux stays stopped. Chats stay open asleep, each on its saved conversation with its name and tab, and start again only when you open or write to one: messages from agents and triggers wait for it until then. A turn they were in shows as stopped. Sikemux's window says it is stopped, with **Start Sikemux**, and nothing starts it again until you press that or start it another way. If Sikemux ever stops answering, its window says so, with **Restart Sikemux**: that ends it and starts it again. Terminals end; chats pick up where they were.
 
-On a Mac, the window's close button hides Sikemux as `⌘H` does. Click it in the Dock, follow a `sikemux://` link or run `sikemux open` to bring the window back as you left it.
+On a Mac, the window's close button hides Sikemux as `⌘H` does. Click it in the Dock, follow a `sikemux://` link or run `sikemux open` to bring the window back as you left it. The desktop app remembers its window size, position, display, and maximized or fullscreen state across relaunches and updates.

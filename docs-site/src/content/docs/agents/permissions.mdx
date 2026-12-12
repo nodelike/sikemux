@@ -29,6 +29,7 @@ Sikemux doesn't hold an agent's pushes, deploys, publishes or writes to websites
 - **Remote MCP guardrails**: in YOLO mode, non-destructive Remote MCP write tools run without per-call prompts, while **Read-Only** servers stay blocked and destructive tools, changed tool definitions (schema drift), outbound budget holds and external-publish confirmations still ask you ([Connectors](/agents/connectors/#remote-mcp)).
 - **Bringing an app to the front** with `desktop_drive`: the card asks "Allow … in …?" with **Allow once** or **Refuse**, and the agent carries on with other work meanwhile.
 - **A new device pairing** with a host that has **Require approval for new devices** on ([Phone](/getting-started/phone/)).
+- **Filing a bug report** with `bug report`: diagnostics are scrubbed locally and never sent without your explicit approval, even in YOLO mode.
 - **Anything the agent asks you** with its `ask` tool (such as a choice that is yours or a live browser or simulator handoff) or a Vault entry it requests through `vault_request`.
 
 ## How agents push
