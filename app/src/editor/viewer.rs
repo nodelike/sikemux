@@ -716,7 +716,7 @@ fn card(viewer: &Viewer, key: &FileKey, t: &Tokens) -> AnyElement {
                     t!("Open in default app"),
                     ui::Variant::Outline,
                 )
-                .icon(Icon::Share)
+                .icon(Icon::ExternalLink)
                 .on_click(move |_, _, cx| cx.open_with_system(&open)),
             )
         }))
@@ -947,7 +947,7 @@ fn bar(this: &Entity<Workbench>, key: &FileKey, viewer: &Viewer, cx: &App) -> im
                 }),
         )
         .children(open.map(|open| {
-            ui::IconButton::new("viewer-open", Icon::Share, t!("Open in its own app"))
+            ui::IconButton::new("viewer-open", Icon::ExternalLink, t!("Open in its own app"))
                 .small()
                 .on_click(move |_, _, cx| cx.open_with_system(&open))
         }))

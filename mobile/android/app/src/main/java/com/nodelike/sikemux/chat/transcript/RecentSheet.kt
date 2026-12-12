@@ -153,7 +153,7 @@ fun ChatMenuSheet(
                 onRecent?.let { action ->
                     SheetMenuItem(
                         label = "Recent prompts",
-                        leadingIcon = { BrandMark(vector = PhoneIcons.Clock, size = 18.dp) },
+                        leadingIcon = { BrandMark(vector = PhoneIcons.History, size = 18.dp) },
                         onClick = {
                             onDismiss()
                             action()
@@ -172,7 +172,7 @@ fun ChatMenuSheet(
                 }
                 SheetMenuItem(
                     label = "Copy link",
-                    leadingIcon = { BrandMark(vector = PhoneIcons.Copy, size = 18.dp) },
+                    leadingIcon = { BrandMark(vector = PhoneIcons.Link, size = 18.dp) },
                     onClick = {
                         Haptics.copy()
                         onCopyLink()

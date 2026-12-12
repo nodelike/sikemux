@@ -772,7 +772,7 @@ pub fn tile(
                 .border_color(t.border_strong)
                 .opacity(0.)
                 .group_hover(group, |open| open.opacity(1.))
-                .child(ui::icon(Icon::Maximize, 13.).text_color(t.text_secondary)),
+                .child(ui::icon(Icon::Resize, 13.).text_color(t.text_secondary)),
         )
         .into_any_element()
 }
@@ -813,7 +813,7 @@ impl Workbench {
                 let (this, picture, name, project) =
                     (this.clone(), picture.clone(), name.clone(), project.clone());
                 Button::new("picture-send", t!("Send"), Variant::Outline)
-                    .icon(Icon::Share)
+                    .icon(Icon::Send)
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
                         this.update(cx, |bench, cx| {

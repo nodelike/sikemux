@@ -780,7 +780,7 @@ fn profile_menu(profile: &BrowserProfile, is_global: bool, this: &Entity<Workben
             popup = popup
                 .item(
                     MenuRow::new(t!("Clear its site data…"))
-                        .icon(Icon::Discard)
+                        .icon(Icon::Trash)
                         .danger(true)
                         .item(cx)
                         .on_click(move |_, _, cx| {

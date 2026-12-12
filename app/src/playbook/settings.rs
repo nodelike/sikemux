@@ -2279,7 +2279,7 @@ const OUTBOUND_CHANNELS: [OutboundChannelSpec; 4] = [
         fallback_id: "default:release",
         scope: OutboundScope::Release,
         target_pattern: "*",
-        icon: Icon::Rocket,
+        icon: Icon::Shield,
         name: n!("Stable releases"),
         hint: "",
         presets: &[(1, 72 * 3600), (1, 48 * 3600), (1, 24 * 3600)],

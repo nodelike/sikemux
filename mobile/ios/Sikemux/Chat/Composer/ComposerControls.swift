@@ -73,7 +73,7 @@ struct YoloToggle: View {
 
     private var look: some View {
         HStack(spacing: 4) {
-            IconView(icon: on ? Icons.shieldBolt : Icons.shield, size: 13)
+            IconView(icon: on ? Icons.boltFill : Icons.shield, size: 13)
                 .foregroundStyle(on ? palette.accent : palette.inkFaint)
             Text(on ? "YOLO" : "SAFE")
                 .font(Theme.ui(11, .semibold))

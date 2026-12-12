@@ -194,7 +194,7 @@ private fun GenericAgentNoticeRow(notice: AgentNotice) {
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
         BrandMark(
-            vector = if (notice.severity == NoticeSeverity.INFO) PhoneIcons.Inbox else PhoneIcons.Warning,
+            vector = if (notice.severity == NoticeSeverity.INFO) PhoneIcons.Info else PhoneIcons.Warning,
             size = 12.dp,
             tint = tint,
         )

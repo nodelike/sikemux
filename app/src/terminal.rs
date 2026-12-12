@@ -2017,12 +2017,12 @@ fn terminal_menu(
             )
             .item(
                 PopupMenuItem::new(t!("Paste"))
-                    .icon(Icon::Text)
+                    .icon(Icon::ClipboardPaste)
                     .action(Box::new(Paste)),
             )
             .item(
                 PopupMenuItem::new(t!("Select All"))
-                    .icon(Icon::Text)
+                    .icon(Icon::TextSelect)
                     .action(Box::new(SelectAll)),
             );
         if selected && in_project {
@@ -2056,7 +2056,7 @@ fn terminal_menu(
             .separator()
             .item(
                 PopupMenuItem::new(t!("Clear Terminal"))
-                    .icon(Icon::Discard)
+                    .icon(Icon::Eraser)
                     .on_click(ask(|| TerminalAsk::Clear)),
             )
     }

@@ -35,7 +35,7 @@ pub(crate) fn workspace_menu(
             popup
                 .item(item(
                     t!("Open @Chief"),
-                    Icon::User,
+                    Icon::Agent,
                     |bench, space, _, cx| bench.open_space_chief(&space, cx),
                 ))
                 .item(item(

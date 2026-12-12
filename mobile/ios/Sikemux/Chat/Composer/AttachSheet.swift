@@ -173,7 +173,7 @@ struct AttachSheet: ViewModifier {
                 withAnimation(.snappy) { stashing = true }
             } label: {
                 HStack(spacing: 10) {
-                    IconView(icon: Icons.stack, size: 17).foregroundStyle(palette.secondary)
+                    IconView(icon: Icons.stash, size: 17).foregroundStyle(palette.secondary)
                     Text("From stash")
                         .font(Theme.ui(15, .medium))
                         .foregroundStyle(palette.ink)
@@ -199,7 +199,7 @@ struct AttachSheet: ViewModifier {
                     onStashPrompt()
                 } label: {
                     HStack(spacing: 10) {
-                        IconView(icon: Icons.stack, size: 17).foregroundStyle(palette.secondary)
+                        IconView(icon: Icons.stash, size: 17).foregroundStyle(palette.secondary)
                         Text("Stash this prompt")
                             .font(Theme.ui(15, .medium))
                             .foregroundStyle(palette.ink)

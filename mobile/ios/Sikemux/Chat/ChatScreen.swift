@@ -93,7 +93,7 @@ private struct ChatPane: View {
                         Haptics.tap()
                         browserOpen = true
                     } label: {
-                        IconView(icon: Icons.monitor, size: 16).foregroundStyle(palette.tertiary)
+                        IconView(icon: Icons.globe, size: 16).foregroundStyle(palette.tertiary)
                             .overlay(alignment: .topTrailing) {
                                 if !browserTabs.tabs.isEmpty {
                                     Circle().fill(palette.live)

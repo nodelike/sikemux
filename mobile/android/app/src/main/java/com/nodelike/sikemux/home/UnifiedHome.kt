@@ -278,7 +278,7 @@ private fun DefaultUnifiedAsksTab(
             }.sortedByDescending { it.second.raisedAt }
         }
     if (openAll.isEmpty()) {
-        HomeEmptyState(icon = PhoneIcons.Message, text = "Nothing waits on you.")
+        HomeEmptyState(icon = PhoneIcons.Bell, text = "Nothing waits on you.")
         return
     }
     val bottomClearance = LocalBottomBarClearance.current

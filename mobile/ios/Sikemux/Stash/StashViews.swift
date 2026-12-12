@@ -9,9 +9,10 @@ struct StashFace: View {
 
     private var icon: IconDef {
         switch item.kind {
-        case .link: Icons.link
+        case .link: Icons.globe
         case .text: Icons.text
-        case .image, .video: Icons.image
+        case .image: Icons.image
+        case .video: Icons.video
         case .file, .unknown: Icons.file
         case .prompt: Icons.message
         }

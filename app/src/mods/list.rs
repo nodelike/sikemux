@@ -152,7 +152,7 @@ fn folder_footer(folder: &Path, cx: &mut Context<Workbench>) -> AnyElement {
         .child(
             ui::IconButton::new(
                 "mods-folder-reveal",
-                Icon::ExternalLink,
+                Icon::Folder,
                 crate::i18n::tr(ui::REVEAL),
             )
             .compact()

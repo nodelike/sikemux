@@ -1592,7 +1592,7 @@
     },
     {
       "name": "mod_read",
-      "row": {"verb": "read", "kind": "read", "icon": "dashboard", "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"]},
+      "row": {"verb": "read", "kind": "read", "icon": "puzzle", "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"]},
       "method": "mod.read",
       "description": "Read mod collections or documents.",
       "properties": {
@@ -1615,7 +1615,7 @@
     },
     {
       "name": "mod_write",
-      "row": {"verb": "change", "kind": "edit", "icon": "dashboard", "target": ["{mod}"]},
+      "row": {"verb": "change", "kind": "edit", "icon": "puzzle", "target": ["{mod}"]},
       "method": "mod.write",
       "description": "Write a mod's data, all or none.",
       "properties": {
@@ -1697,7 +1697,7 @@
     },
     {
       "name": "page_show",
-      "row": {"verb": "show", "kind": "read", "icon": "image", "target": ["{title}"]},
+      "row": {"verb": "show", "kind": "read", "icon": "presentation", "target": ["{title}"]},
       "method": "page.show",
       "description": "Show a .md/HTML artifact (plan, spec, report, mockup; not images).",
       "properties": {
@@ -1723,7 +1723,7 @@
     },
     {
       "name": "page_list",
-      "row": {"verb": "list", "kind": "read", "icon": "image", "target": ["pages with {words}", "pages"]},
+      "row": {"verb": "list", "kind": "read", "icon": "presentation", "target": ["pages with {words}", "pages"]},
       "method": "page.list",
       "description": "Search previously shown artifacts.",
       "properties": {
@@ -2189,7 +2189,7 @@
     },
     {
       "name": "agent_hire",
-      "row": {"verb": "hire", "kind": "edit", "icon": "user", "target": ["{agent}", "as @{name}"], "detail": ["{role}"]},
+      "row": {"verb": "hire", "kind": "edit", "icon": "briefcase", "target": ["{agent}", "as @{name}"], "detail": ["{role}"]},
       "method": "agent.hire",
       "description": "@Chief only: hire for a standing role.",
       "properties": {
@@ -2251,7 +2251,7 @@
     },
     {
       "name": "ask",
-      "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["{question}"]},
+      "row": {"verb": "ask", "kind": "think", "icon": "bell", "target": ["{question}"]},
       "method": "agent.ask",
       "description": "Ask lead/person; no prose.",
       "properties": {

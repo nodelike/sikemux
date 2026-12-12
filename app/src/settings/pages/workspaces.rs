@@ -675,7 +675,7 @@ fn open_shared_context(space: &SpaceInfo, this: &Entity<Workbench>) -> AnyElemen
         t!("Open in Playbook"),
         Variant::Outline,
     )
-    .icon(Icon::ExternalLink)
+    .icon(Icon::ArrowRight)
     .on_click(move |_, window, cx| {
         let id = id.clone();
         this.update(cx, |bench, cx| {

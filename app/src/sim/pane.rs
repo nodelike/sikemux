@@ -1267,7 +1267,11 @@ pub fn picker(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> Op
                         let (this, agent, chosen) = (this.clone(), agent.clone(), device.clone());
                         popup = popup.item(
                             PopupMenuItem::new(device.name.clone())
-                                .icon(Icon::Phone)
+                                .icon(if is_android(&device.udid) {
+                                    Icon::Android
+                                } else {
+                                    Icon::Apple
+                                })
                                 .checked(current.as_deref() == Some(device.udid.as_str()))
                                 .on_click(move |_, _, cx| {
                                     let _ = this.update(cx, |sims, cx| {
@@ -1297,7 +1301,7 @@ pub fn picker(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> Op
                         let (this, agent) = (this.clone(), agent.clone());
                         popup = popup.label(t!("Android")).item(
                             PopupMenuItem::new(t!("Set up Android Emulator"))
-                                .icon(Icon::Phone)
+                                .icon(Icon::Android)
                                 .on_click(move |_, _, cx| {
                                     let _ = this.update(cx, |sims, cx| {
                                         sims.set_up_android(Some(&agent), cx)
@@ -1397,7 +1401,7 @@ pub fn tools(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> Any
         ))
         .child(button(
             "sim-lock",
-            Icon::Phone,
+            Icon::Lock,
             t!("Lock"),
             "button",
             fields([("button", "lock".into())]),

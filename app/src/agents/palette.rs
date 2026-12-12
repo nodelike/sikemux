@@ -47,7 +47,7 @@ impl Workbench {
         ));
         let choice = Choice {
             options: vec![
-                (Icon::Lock, t!("safe").into()),
+                (Icon::Shield, t!("safe").into()),
                 (Icon::ShieldBolt, t!("auto").into()),
                 (Icon::BoltFill, t!("yolo").into()),
             ],

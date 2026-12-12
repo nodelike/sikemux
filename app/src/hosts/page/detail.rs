@@ -1053,7 +1053,7 @@ fn resources(
         (
             HostAlertKind::Cpu,
             t!("CPU"),
-            Icon::Activity,
+            Icon::Cpu,
             t!("{used} / {all} cores", used = cores_used, all = about.cores),
             t!("{idle} cores idle", idle = cores_idle),
             series(HostAlertKind::Cpu, &|sample| sample.cpu as f32 / 1000.),
@@ -1061,7 +1061,7 @@ fn resources(
         (
             HostAlertKind::Memory,
             t!("Memory"),
-            Icon::Stack,
+            Icon::MemoryStick,
             format!("{memory_used} / {memory_of}"),
             match now.swap_used {
                 0 => t!("No swap").to_owned(),
@@ -1074,7 +1074,7 @@ fn resources(
         (
             HostAlertKind::Disk,
             t!("Disk"),
-            Icon::Database,
+            Icon::HardDrive,
             format!("{disk_used} / {disk_of}"),
             t!(
                 "{size} free",
@@ -1285,7 +1285,7 @@ fn disk_parts(stats: &HostStats, t: &Tokens, cx: &mut Context<Workbench>) -> Opt
         div()
             .flex()
             .flex_col()
-            .child(section(Icon::Database, t!("Disk use"), None, None, t, cx))
+            .child(section(Icon::HardDrive, t!("Disk use"), None, None, t, cx))
             .child(
                 div()
                     .px(SPACE_4)

@@ -1410,7 +1410,7 @@ fn why_words(chip: &WhyChip) -> (Icon, String, String) {
             t!("your rule").into(),
             t!("said {day}", day = day(false)),
         ),
-        WhyKind::Decision => (Icon::Merge, t!("decided").into(), day(false)),
+        WhyKind::Decision => (Icon::Gavel, t!("decided").into(), day(false)),
         WhyKind::Unknown => (Icon::Message, t!("source").into(), day(false)),
     }
 }

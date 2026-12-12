@@ -328,7 +328,7 @@ pub(crate) fn handoff_menu(
             let icon = if target.host.is_some() {
                 Icon::Server
             } else {
-                Icon::Resume
+                Icon::Run
             };
             let label = t!("Pick up on {target}", target = target.label.as_str());
             popup = popup.item(
@@ -478,7 +478,7 @@ pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<A
                 .w(px(22.))
                 .h(px(22.))
                 .tooltip(t!("Pick up baton"))
-                .child(ui::icon(Icon::Resume, 12.).text_color(t.text_secondary))
+                .child(ui::icon(Icon::Run, 12.).text_color(t.text_secondary))
                 .dropdown_menu_with_anchor(
                     Anchor::TopRight,
                     ui::menu(move |mut popup, _, _| {
@@ -486,7 +486,7 @@ pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<A
                             let (weak, id) = (weak_menu.clone(), id_menu.clone());
                             popup = popup.item(
                                 PopupMenuItem::new(t!("Pick up in fresh worktree"))
-                                    .icon(Icon::Resume)
+                                    .icon(Icon::Run)
                                     .on_click(move |_, _, cx| {
                                         let _ = weak.update(cx, |bench, cx| {
                                             bench.resume_baton(&id, ResumeTarget::default(), cx);
@@ -502,7 +502,7 @@ pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<A
                                 let icon = if target.host.is_some() {
                                     Icon::Server
                                 } else {
-                                    Icon::Resume
+                                    Icon::Run
                                 };
                                 let label =
                                     t!("Pick up on {target}", target = target.label.as_str());

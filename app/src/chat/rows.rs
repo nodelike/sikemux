@@ -2213,7 +2213,7 @@ pub(super) fn part(
         ChatPart::AgentNotice { notice, .. } => {
             let t = Tokens::get(cx);
             let (icon, tint, state) = match notice.severity {
-                NoticeSeverity::Info => (Icon::Inbox, looks.quiet, looks.quiet),
+                NoticeSeverity::Info => (Icon::InfoCircle, looks.quiet, looks.quiet),
                 NoticeSeverity::Warning => (Icon::Warning, t.warn, looks.quiet),
                 NoticeSeverity::Error => (Icon::Warning, t.danger, t.danger),
             };

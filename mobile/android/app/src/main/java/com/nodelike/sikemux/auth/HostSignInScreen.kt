@@ -108,7 +108,7 @@ private fun EnterCode(
                 value = typed,
                 onValueChange = onTyped,
                 placeholder = "BCDF-GHJK",
-                icon = PhoneIcons.Terminal,
+                icon = PhoneIcons.Key,
                 keyboard =
                     KeyboardOptions(
                         capitalization = KeyboardCapitalization.Characters,

@@ -703,7 +703,7 @@ fn alone_toggle(
         .find(|view| view.kind == sikemux_view::layout::PaneKind::Desk && view.target == agent)
         .is_some_and(|desk| bench.panes.zoomed.as_deref() == Some(desk.id.as_str()));
     let agent = agent.to_owned();
-    IconButton::new("desk-alone", Icon::Maximize, label)
+    IconButton::new("desk-alone", Icon::Resize, label)
         .glyph(12.)
         .pressed(alone)
         .on_click(cx.listener(move |bench, _, _, cx| {

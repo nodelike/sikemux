@@ -616,7 +616,7 @@ fn detail_header(
                             );
                         });
                     })
-                    .child(ui::icon(Icon::Share, 12.5).text_color(t.text_tertiary))
+                    .child(ui::icon(Icon::Send, 12.5).text_color(t.text_tertiary))
                     .child(t!("Send"))
             });
             let page_snz = page.clone();
@@ -1833,7 +1833,7 @@ fn hero_preview(
                         bench.open_call_page_with_window(&id, &page_id, window, cx)
                     });
                 })
-                .child(ui::icon(Icon::Maximize, 11.5).text_color(t.text_secondary))
+                .child(ui::icon(Icon::Resize, 11.5).text_color(t.text_secondary))
                 .child(t!("Open"))
         });
         return Some(

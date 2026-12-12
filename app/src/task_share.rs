@@ -238,7 +238,7 @@ pub(crate) fn button(
                                 t!("Pause")
                             })
                             .icon(if shared.paused {
-                                Icon::Resume
+                                Icon::Run
                             } else {
                                 Icon::Pause
                             })
@@ -248,7 +248,7 @@ pub(crate) fn button(
                     }
                     popup = popup.item(
                         ui::MenuRow::new(t!("Disconnect"))
-                            .icon(Icon::Close)
+                            .icon(Icon::Unlink)
                             .item(cx)
                             .on_click(choose(None, None)),
                     );

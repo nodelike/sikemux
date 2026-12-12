@@ -332,7 +332,7 @@ fn row(
                     })
                     .ok();
             })
-            .child(ui::icon(Icon::Share, 12.5).text_color(t.text_secondary))
+            .child(ui::icon(Icon::Send, 12.5).text_color(t.text_secondary))
     });
     div()
         .id(SharedString::from(format!("team-row-{member}")))

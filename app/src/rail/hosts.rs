@@ -26,7 +26,7 @@ use crate::workbench::Workbench;
 /// "Host details" at the top of a host's menu, opening the Hosts page on `host`.
 fn details_item(bench: WeakEntity<Workbench>, host: String) -> PopupMenuItem {
     PopupMenuItem::new(t!("Host details"))
-        .icon(Icon::Gauge)
+        .icon(Icon::Laptop)
         .on_click(move |_, _, cx| {
             let host = host.clone();
             let _ = bench.update(cx, |bench, _| {

@@ -199,7 +199,7 @@ struct BusyRow: View {
             store.openApp()
         } label: {
             HStack(spacing: 10) {
-                IconView(icon: Icons.server, size: 16)
+                IconView(icon: Icons.gauge, size: 16)
                     .foregroundStyle(Theme.warn)
                     .frame(width: 20, height: 20)
                 Text("Mac busy").font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1)

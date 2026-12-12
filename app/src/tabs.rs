@@ -842,7 +842,7 @@ impl TabMenu {
             let (strip, tab) = (strip.clone(), tab.clone());
             popup = popup.item(
                 PopupMenuItem::new(t!("Duplicate"))
-                    .icon(Icon::SquarePlus)
+                    .icon(Icon::CopyPlus)
                     .on_click(on_bench(&self.bench, move |bench, _| {
                         bench.duplicate_tab(&strip, &tab)
                     })),

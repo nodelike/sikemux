@@ -351,7 +351,7 @@ pub(super) fn page(
                             });
                         })
                         .child(t!("Open Decisions"))
-                        .child(ui::icon(Icon::ExternalLink, 11.)),
+                        .child(ui::icon(Icon::ArrowRight, 11.)),
                 )
                 .into_any_element(),
         );

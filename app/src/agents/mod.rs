@@ -1561,7 +1561,7 @@ fn recent_row(bench: &Workbench, recent: &RecentInfo, cx: &mut Context<Workbench
             .child(
                 IconButton::new(
                     SharedString::from(format!("unpin-{}", recent.id)),
-                    Icon::Pin,
+                    Icon::PinOff,
                     t!("Unpin {title}", title = recent.title),
                 )
                 .small()
@@ -2361,10 +2361,14 @@ fn agent_row(
                 true => t!("Unpin {title}", title = agent.title),
                 false => t!("Pin {title}", title = agent.title),
             };
-            IconButton::new(surface.id(format!("pin-{}", agent.id)), Icon::Pin, label)
-                .small()
-                .pressed(pinned)
-                .on_click(move |_, window, cx| pin(window, cx))
+            IconButton::new(
+                surface.id(format!("pin-{}", agent.id)),
+                if pinned { Icon::PinOff } else { Icon::Pin },
+                label,
+            )
+            .small()
+            .pressed(pinned)
+            .on_click(move |_, window, cx| pin(window, cx))
         }))
         .child(ui::close_button(
             surface.id(format!("close-{}", agent.id)),

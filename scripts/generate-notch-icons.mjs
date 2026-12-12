@@ -29,16 +29,19 @@ const LINE_ICONS = {
   file: "IconFile",
   shield: "IconShield",
   shieldBolt: "IconShieldBolt",
+  boltFill: "IconBoltFill",
   chevron: "IconChevron",
   check: "IconCheck",
   arrowUp: "IconArrowUp",
   agent: "IconAgent",
   command: "IconCommand",
   stack: "IconStack",
+  stash: "IconStash",
   globe: "IconGlobe",
   timer: "IconTimer",
   hourglass: "IconHourglass",
   server: "IconServer",
+  gauge: "IconGauge",
   pencil: "IconPencil",
   clock: "IconClock",
   message: "IconMessage",
@@ -293,14 +296,17 @@ for (const [key, name] of Object.entries(LINE_ICONS)) {
   );
   if (!match) throw new Error(`shared/ui/Icons.tsx has no ${name}`);
   const options = match[2] ?? "";
-  const style =
-    FILLED_ICONS.has(key) || options.includes('fill: "currentColor"')
-      ? "fill"
-      : "stroke";
-  const body = shapes(match[1]).map((shape) => {
-    const literal = shapeLiteral(shape, style, null, {});
-    return `        ${literal.slice(0, -1)}, lineWidth: ${LINE_WIDTH}),`;
-  });
+  const styles = FILLED_ICONS.has(key)
+    ? ["fill"]
+    : options.includes('fill: "currentColor"')
+      ? ["fill", "stroke"]
+      : ["stroke"];
+  const body = shapes(match[1]).flatMap((shape) =>
+    styles.map((style) => {
+      const literal = shapeLiteral(shape, style, null, {});
+      return `        ${literal.slice(0, -1)}, lineWidth: ${LINE_WIDTH}),`;
+    }),
+  );
   lines.push(
     `    static let ${key} = IconDef(viewBox: ${viewBox(LINE_VIEWBOX)}, shapes: [\n${body.join("\n")}\n    ])`,
   );
@@ -394,6 +400,7 @@ const PHONE_ICONS = [
   "IconBell",
   "IconBoard",
   "IconBook",
+  "IconBriefcase",
   "IconBolt",
   "IconCamera",
   "IconCheck",
@@ -423,17 +430,20 @@ const PHONE_ICONS = [
   "IconGrok",
   "IconHermes",
   "IconHighlighter",
+  "IconHistory",
   "IconHomeButton",
   "IconHourglass",
   "IconImage",
   "IconInbox",
   "IconInfo",
+  "IconKey",
   "IconIssue",
   "IconKeyboard",
   "IconLink",
   "IconLock",
   "IconLogLines",
   "IconLogOut",
+  "IconMail",
   "IconMenu",
   "IconMerge",
   "IconMessage",
@@ -457,10 +467,12 @@ const PHONE_ICONS = [
   "IconPower",
   "IconPresentation",
   "IconPullRequest",
+  "IconPuzzle",
   "IconPush",
   "IconRecord",
   "IconRefresh",
   "IconReply",
+  "IconRestore",
   "IconResize",
   "IconRocket",
   "IconRotate",
@@ -490,6 +502,7 @@ const PHONE_ICONS = [
   "IconUnlink",
   "IconUpload",
   "IconUser",
+  "IconVideo",
   "IconWarning",
   "IconWaterfall",
   "IconWindow",

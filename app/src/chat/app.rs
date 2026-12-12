@@ -444,7 +444,7 @@ pub(super) fn expanded(agent: &str, cx: &mut App) -> Option<AnyElement> {
                     .child(ui::meta("esc", cx))
                     .child(
                         ui::Button::new("app-collapse", t!("Collapse"), ui::Variant::Outline)
-                            .icon(Icon::Resize)
+                            .icon(Icon::Minimize)
                             .sized(22., 8., 11.5)
                             .on_click(|_, _, cx| collapse(cx)),
                     ),

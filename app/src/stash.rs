@@ -180,7 +180,7 @@ pub fn glyph(item: &StashItem, size: f32, cx: &App) -> AnyElement {
         StashKind::Text => Icon::Text,
         StashKind::Prompt => Icon::Message,
         StashKind::Image => Icon::Image,
-        StashKind::Video => Icon::Camera,
+        StashKind::Video => Icon::Video,
         _ => Icon::File,
     };
     ui::icon(icon, size).text_color(ink).into_any_element()
@@ -480,7 +480,7 @@ pub fn tray(
         .flex()
         .items_center()
         .gap(SPACE_2)
-        .child(ui::icon(Icon::Stack, 13.).text_color(t.text_tertiary))
+        .child(ui::icon(Icon::Stash, 13.).text_color(t.text_tertiary))
         .child(
             ui::text(t!("STASH"), TEXT_3XS_H, FontWeight::SEMIBOLD)
                 .letter_spacing(0.1)
@@ -555,7 +555,7 @@ pub fn tray(
                 bench.dismiss_menu(&agent, cx);
                 bench.stash_prompt(&agent, cx);
             }))
-            .child(ui::icon(Icon::Download, 13.).text_color(t.text_tertiary))
+            .child(ui::icon(Icon::Stash, 13.).text_color(t.text_tertiary))
             .child(t!("Stash this prompt"))
             .child(div().flex_1())
             .child(ui::kbd("⌘S", cx))
@@ -1232,7 +1232,7 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(SPACE_2)
-                .child(ui::icon(Icon::Stack, 15.).text_color(t.text_secondary))
+                .child(ui::icon(Icon::Stash, 15.).text_color(t.text_secondary))
                 .child(ui::text(t!("Stash"), 15., FontWeight::SEMIBOLD).text_color(t.text_primary))
                 .when(stash.signed_in && count > 0, |head| {
                     head.child(
@@ -1376,7 +1376,7 @@ fn empty(signed_in: bool, t: &Tokens) -> Div {
                 .bg(t.surface_raised)
                 .border(crate::theme::border())
                 .border_color(t.line)
-                .child(ui::icon(Icon::Stack, 18.).text_color(t.text_tertiary)),
+                .child(ui::icon(Icon::Stash, 18.).text_color(t.text_tertiary)),
         )
         .child(ui::text(head, TEXT_MD, FontWeight::MEDIUM).text_color(t.text_primary))
         .child(

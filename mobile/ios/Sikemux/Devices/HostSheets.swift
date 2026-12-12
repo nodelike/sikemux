@@ -115,7 +115,7 @@ struct ProjectSheet<Tail: View>: View {
                         VStack(spacing: 0) {
                             if showAll {
                                 row(on: chosen == nil, divided: false, action: { choose(nil) }) {
-                                    IconView(icon: Icons.folders, size: 16).foregroundStyle(palette.live)
+                                    IconView(icon: Icons.stack, size: 16).foregroundStyle(palette.live)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text("All projects").font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
                                         Text(all ?? "").metaStyle(palette)
@@ -359,7 +359,7 @@ struct AwaySheet: View {
             }
             Group {
                 if settled {
-                    MenuItem(icon: Icons.rotate, label: "Restore") {
+                    MenuItem(icon: Icons.restore, label: "Restore") {
                         let ids = [shown.agentId]
                         act(
                             { try await Self.settle($0, ids, false) },

@@ -617,7 +617,7 @@ fn team_menu(
                                 false => t!("Pause"),
                             })
                             .icon(match shared.paused {
-                                true => Icon::Resume,
+                                true => Icon::Run,
                                 false => Icon::Pause,
                             })
                             .item(cx)

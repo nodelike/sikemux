@@ -183,7 +183,7 @@ struct YoloToggle: View {
             on.toggle()
         } label: {
             HStack(spacing: 5) {
-                IconView(icon: on ? Icons.shieldBolt : Icons.shield, size: 12)
+                IconView(icon: on ? Icons.boltFill : Icons.shield, size: 12)
                     .foregroundStyle(on ? Theme.accent : Theme.inkFaint)
                 label
             }

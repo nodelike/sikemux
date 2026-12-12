@@ -958,7 +958,7 @@ fn stash_button(fresh: usize, open: bool, toggle: Act, room: Room, cx: &App) -> 
         .hover(move |button| button.bg(t.surface_hover).text_color(t.text_primary))
         .tooltip(ui::tooltip(format!("{} · &", t!("Stash"))))
         .on_click(move |_, window, cx| toggle(window, cx))
-        .child(ui::icon(Icon::Stack, 14.).text_color(if open {
+        .child(ui::icon(Icon::Stash, 14.).text_color(if open {
             t.text_primary
         } else {
             t.text_secondary
@@ -1189,7 +1189,7 @@ fn mode_icon(mode: PermissionMode) -> Icon {
     match mode {
         PermissionMode::Bypass => Icon::BoltFill,
         PermissionMode::Auto => Icon::ShieldBolt,
-        PermissionMode::WorkspaceWrite => Icon::Lock,
+        PermissionMode::WorkspaceWrite => Icon::Shield,
     }
 }
 

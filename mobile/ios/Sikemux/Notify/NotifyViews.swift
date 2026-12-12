@@ -46,7 +46,7 @@ struct NotificationsOffer: ViewModifier {
         content.sheet(shown: $notify.offered) {
             VStack(spacing: 0) {
                 VStack(spacing: 12) {
-                    PromptGlyph(icon: Icons.inbox, small: true)
+                    PromptGlyph(icon: Icons.bell, small: true)
                     Text("Turn on notifications?").font(Theme.ui(17, .semibold)).tracking(-0.35).foregroundStyle(
                         palette.ink)
                 }

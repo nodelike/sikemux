@@ -384,8 +384,8 @@ fn when(
         Segmented::new(
             "new-trigger-kind",
             vec![
-                (Icon::Clock, t!("Schedule").into()),
-                (Icon::Link, t!("Webhook").into()),
+                (Icon::Timer, t!("Schedule").into()),
+                (Icon::Bolt, t!("Webhook").into()),
             ],
             usize::from(form.hook),
         )

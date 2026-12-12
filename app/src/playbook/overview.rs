@@ -651,7 +651,7 @@ fn proc_row(
             let (this, folder, task_id) = (this.clone(), folder.to_owned(), task.id.clone());
             IconButton::new(
                 SharedString::from(format!("home-proc-restart-{ix}")),
-                Icon::Rotate,
+                Icon::Fetch,
                 t!("Restart"),
             )
             .small()

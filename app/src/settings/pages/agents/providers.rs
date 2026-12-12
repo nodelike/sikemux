@@ -1631,7 +1631,7 @@ fn org_menu(
                 }
                 popup = popup.item(
                     MenuRow::new(t!("Reset org vault…"))
-                        .icon(crate::icons::Icon::Rotate)
+                        .icon(crate::icons::Icon::Resume)
                         .danger(true)
                         .item(cx)
                         .disabled(!resets)

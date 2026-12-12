@@ -558,7 +558,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         Spec {
             verb: "read",
             kind: "read",
-            icon: "dashboard",
+            icon: "puzzle",
             target: &["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"],
             detail: &[],
             plugin: None,
@@ -569,7 +569,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         Spec {
             verb: "change",
             kind: "edit",
-            icon: "dashboard",
+            icon: "puzzle",
             target: &["{mod}"],
             detail: &[],
             plugin: None,
@@ -591,7 +591,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         Spec {
             verb: "show",
             kind: "read",
-            icon: "image",
+            icon: "presentation",
             target: &["{title}"],
             detail: &[],
             plugin: None,
@@ -602,7 +602,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         Spec {
             verb: "list",
             kind: "read",
-            icon: "image",
+            icon: "presentation",
             target: &["pages with {words}", "pages"],
             detail: &[],
             plugin: None,
@@ -761,7 +761,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         Spec {
             verb: "hire",
             kind: "edit",
-            icon: "user",
+            icon: "briefcase",
             target: &["{agent}", "as @{name}"],
             detail: &["{role}"],
             plugin: None,
@@ -783,7 +783,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         Spec {
             verb: "ask",
             kind: "think",
-            icon: "message",
+            icon: "bell",
             target: &["{question}"],
             detail: &[],
             plugin: None,

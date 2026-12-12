@@ -548,7 +548,7 @@ fn pinned_tag(
         .child(ui::icon(Icon::Pin, 11.).text_color(t.accent))
         .child(t!("Pinned"))
         .child(
-            IconButton::new(SharedString::from(id), Icon::Discard, t!("Back to auto"))
+            IconButton::new(SharedString::from(id), Icon::Undo, t!("Back to auto"))
                 .small()
                 .on_click(move |_, _, cx| {
                     let (folder, card) = (folder.clone(), card.clone());

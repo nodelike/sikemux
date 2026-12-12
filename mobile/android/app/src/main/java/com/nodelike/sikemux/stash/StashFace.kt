@@ -20,10 +20,11 @@ private val StashKind.icon: ImageVector
     get() =
         when (this) {
             StashKind.LINK -> PhoneIcons.Globe
-            StashKind.TEXT -> PhoneIcons.Message
-            StashKind.IMAGE, StashKind.VIDEO -> PhoneIcons.Image
+            StashKind.TEXT -> PhoneIcons.Text
+            StashKind.IMAGE -> PhoneIcons.Image
+            StashKind.VIDEO -> PhoneIcons.Video
             StashKind.FILE -> PhoneIcons.File
-            StashKind.PROMPT -> PhoneIcons.Stash
+            StashKind.PROMPT -> PhoneIcons.Message
         }
 
 /** A square naming what kind of thing an item is, beside its title in a list. */

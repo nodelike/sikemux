@@ -11,6 +11,7 @@ import { formatDay } from "@shared/lib/format";
 import {
   IconCheck,
   IconChevron,
+  IconClose,
   IconCopy,
   IconHourglass,
   IconLink,
@@ -18,10 +19,9 @@ import {
   IconMore,
   IconPause,
   IconPlus,
-  IconRefresh,
+  IconSend,
   IconTag,
   IconTrash,
-  IconUndo,
   IconUsers,
 } from "@shared/ui/Icons";
 import { useEffect, useId, useState, type MouseEvent } from "react";
@@ -828,7 +828,7 @@ function InviteRow({
             key: "resend",
             name: "Resend",
             detail: "Emails a fresh link",
-            icon: <IconRefresh size={14} />,
+            icon: <IconSend size={14} />,
             choose: () => {
               onProblem(undefined);
               void action.run(
@@ -867,7 +867,7 @@ function InviteRow({
             key: "revoke",
             name: "Revoke",
             detail: "Frees the seat",
-            icon: <IconUndo size={14} />,
+            icon: <IconClose size={14} />,
             bad: true,
             choose: () => {
               action.clear();

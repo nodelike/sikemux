@@ -172,7 +172,7 @@ private fun YoloLook(
                 .semantics { contentDescription = if (on) "Runs without asking" else "Asks before acting" },
     ) {
         Icon(
-            if (on) PhoneIcons.ShieldBolt else PhoneIcons.Shield,
+            if (on) PhoneIcons.BoltFill else PhoneIcons.Shield,
             contentDescription = null,
             tint = if (on) palette.accent else palette.inkFaint,
             modifier = Modifier.size(13.dp),

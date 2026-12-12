@@ -42,7 +42,8 @@ enum PartGroup: Identifiable {
 
 private let toolIcons: [String: String] = [
     "activity": "IconActivity", "agent": "IconAgent", "agents": "IconAgents", "aws": "IconAws",
-    "bitbucket": "IconBitbucket", "board": "IconBoard", "bolt": "IconBolt", "book": "IconBook",
+    "bell": "IconBell", "bitbucket": "IconBitbucket", "board": "IconBoard", "bolt": "IconBolt", "book": "IconBook",
+    "briefcase": "IconBriefcase",
     "camera": "IconCamera", "check": "IconCheck", "click": "IconClick", "clock": "IconClock", "close": "IconClose",
     "code": "IconCode", "command": "IconCommand", "commit": "IconCommit", "cube": "IconCube",
     "dashboard": "IconDashboard", "download": "IconDownload", "eye": "IconEye", "file": "IconFile",
@@ -53,8 +54,9 @@ private let toolIcons: [String: String] = [
     "jira": "IconJira", "keyboard": "IconKeyboard", "linear": "IconLinear", "link": "IconLink",
     "log-lines": "IconLogLines", "logo": "Logo", "message": "IconMessage", "mouse": "IconMouse", "move": "IconMove",
     "network": "IconNetwork", "panel": "IconPanel", "pencil": "IconPencil", "phone": "IconPhone",
-    "pinch": "IconPinch", "plug": "IconPlug", "pointer": "IconPointer", "pull-request": "IconPullRequest",
-    "push": "IconPush", "record": "IconRecord", "refresh": "IconRefresh", "resize": "IconResize",
+    "pinch": "IconPinch", "plug": "IconPlug", "pointer": "IconPointer", "presentation": "IconPresentation",
+    "pull-request": "IconPullRequest", "push": "IconPush", "puzzle": "IconPuzzle",
+    "record": "IconRecord", "refresh": "IconRefresh", "resize": "IconResize",
     "rocket": "IconRocket", "rotate": "IconRotate", "run": "IconRun", "rundeck": "IconRundeck",
     "search": "IconSearch", "server": "IconServer", "share": "IconShare", "slack": "IconSlack",
     "square-plus": "IconSquarePlus", "status": "IconStatus", "steps": "IconSteps", "stop": "IconStop",

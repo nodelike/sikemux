@@ -4,7 +4,7 @@ import {
   IconChevron,
   IconClose,
   IconCommand,
-  IconMessage,
+  IconLink,
   IconTimer,
   IconWorkflow,
 } from "@shared/ui/Icons";
@@ -231,13 +231,13 @@ function WaitingGuests({
       fold={{
         folded: folds.folded.has("guests"),
         onToggle: () => folds.toggle("guests"),
-        icon: <IconMessage size={12} />,
+        icon: <IconLink size={12} />,
         peek: guests.map((guest) => guest.text),
       }}
     >
       {guests.map((guest) => (
         <div className="chat-task" key={guest.id}>
-          <IconMessage size={12} />
+          <IconLink size={12} />
           <span className="chat-task-name">
             {guest.name ? `${guest.name} · guest` : "Guest"}
           </span>

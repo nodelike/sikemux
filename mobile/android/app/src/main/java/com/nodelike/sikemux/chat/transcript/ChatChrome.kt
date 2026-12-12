@@ -120,7 +120,7 @@ private fun BrowserHeaderButton(
     val label = if (tabCount == 0) "Browser" else "Browser, $tabCount open tabs"
     IconActionButton(onClick = onClick, contentDescription = label, tint = palette.tertiary) {
         Box {
-            BrandMark(vector = PhoneIcons.Monitor, size = 16.dp)
+            BrandMark(vector = PhoneIcons.Globe, size = 16.dp)
             if (tabCount > 0) {
                 Box(
                     modifier =

@@ -1115,7 +1115,7 @@ fn header(
                 .child(
                     ui::IconButton::new(
                         SharedString::from(format!("{prefix}-open-{path}")),
-                        Icon::ExternalLink,
+                        Icon::Editor,
                         t!("Open in the editor"),
                     )
                     .compact()

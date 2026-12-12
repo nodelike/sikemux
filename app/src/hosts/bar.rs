@@ -30,7 +30,7 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     let bench = cx.entity().downgrade();
     let trigger = crate::tabs::glyph_chip(
         "devices",
-        Icon::Gauge,
+        Icon::Laptop,
         match keymap::hint(actions::FocusHosts::ID, cx) {
             Some(keys) => t!("Devices — {keys}", keys = keys),
             None => t!("Devices").to_owned(),

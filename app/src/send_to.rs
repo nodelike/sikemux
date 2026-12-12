@@ -753,7 +753,7 @@ impl Workbench {
 fn subject_head(subject: &SendSubject, bench: &Workbench) -> (Icon, &'static str, String) {
     match subject {
         SendSubject::Ask { asker_name, .. } => (
-            Icon::Hand,
+            Icon::Bell,
             t!("Send ask"),
             t!("Ask from @{asker}", asker = asker_name),
         ),
@@ -1155,7 +1155,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         )
         .child(
             ui::Button::new("send-tm-send", send_label, ui::Variant::Primary)
-                .icon(Icon::Share)
+                .icon(Icon::Send)
                 .sized(34., 14., 13.)
                 .disabled(!can_send)
                 .on_click(cx.listener(|bench, _, window, cx| bench.send_to_chosen(window, cx))),

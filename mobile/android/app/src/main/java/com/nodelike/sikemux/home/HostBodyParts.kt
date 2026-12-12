@@ -155,7 +155,7 @@ internal fun DefaultSingleHostAsksTab(
                 .sortedByDescending { it.raisedAt }
         }
     if (openCalls.isEmpty()) {
-        HomeEmptyState(icon = PhoneIcons.Message, text = "Nothing waits on you.")
+        HomeEmptyState(icon = PhoneIcons.Bell, text = "Nothing waits on you.")
         return
     }
     val bottomClearance = LocalBottomBarClearance.current
