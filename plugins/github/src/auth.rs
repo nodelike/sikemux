@@ -216,12 +216,14 @@ pub async fn sign_out(data_dir: &Path) -> GithubResult<()> {
 }
 
 pub async fn account_for(data_dir: &Path, repo: RepoRef) -> GithubResult<Option<String>> {
-    answers::account_for::<crate::error::Github, GithubConfig>(
-        &client::API,
-        data_dir,
-        &repo.path("")?,
-    )
-    .await
+    let config = config::load(data_dir)?;
+    let mut accounts = answers::ids_in_order(&config);
+    if accounts.is_empty() {
+        if let Some(ambient) = config.ambient_account_id() {
+            accounts.push(ambient);
+        }
+    }
+    answers::first_that_sees(&client::API, data_dir, accounts, &repo.path("")?).await
 }
 
 #[cfg(test)]
