@@ -34,7 +34,7 @@ use crate::picture::Picture;
 use crate::tabs::shows;
 use crate::theme::{
     self, radius_2, radius_4, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3,
-    SPACE_3H, SPACE_4, TEXT_2XS, TEXT_SM, TEXT_XS,
+    SPACE_4, TEXT_2XS, TEXT_SM, TEXT_XS,
 };
 use crate::toast;
 use crate::ui;
@@ -1232,46 +1232,24 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
 
     let (mark, kind, title) = subject_head(&state.subject, bench);
     let head = div()
-        .px(SPACE_4)
-        .pt(SPACE_3H)
-        .pb(SPACE_3)
+        .h(px(44.))
+        .pl(SPACE_4)
+        .pr(SPACE_2H)
         .flex()
         .items_center()
-        .gap(SPACE_2H)
-        .child(
-            div()
-                .size(px(32.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(radius_2())
-                .bg(t.surface_sunken)
-                .border(theme::border())
-                .border_color(t.border)
-                .child(ui::icon(mark, 15.).text_color(t.text_secondary)),
-        )
+        .gap(SPACE_2)
+        .text_size(ui_text(TEXT_SM))
+        .child(ui::icon(mark, 14.).text_color(t.text_tertiary))
+        .child(div().flex_none().text_color(t.text_secondary).child(kind))
+        .child(div().flex_none().text_color(t.text_disabled).child("·"))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .text_size(ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(kind),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(ui_text(TEXT_SM))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child(title),
-                ),
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .child(title),
         )
         .child(ui::close_button(
             "send-tm-close",
@@ -1392,44 +1370,44 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         .can_send_empty(true)
         .hold_send(!can_send)
         .text_scale(TEXT_XS / 14.5);
+    // A work request's title heads the card, ruled off from its details like a letter's subject.
     let composer = match &state.work {
         None => composer,
         Some(work) => {
             let on_add: Act = Rc::new(move |_: &mut Window, cx: &mut App| {
                 this.update(cx, |bench, cx| bench.add_work_files(cx)).ok();
             });
-            composer.attachments(
-                work_attached(state, work, &t, cx),
+            let attached = work_attached(state, work, &t, cx);
+            let title = div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .text_size(ui_text(TEXT_XS))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(Input::new(&work.title).appearance(false)),
+                )
+                .child(
+                    div()
+                        .mx(-SPACE_2)
+                        .mt(SPACE_1)
+                        .when(attached.is_some(), |rule| rule.mb(SPACE_2))
+                        .h(px(1.))
+                        .bg(t.border),
+                );
+            composer.header(title.into_any_element()).attachments(
+                attached,
                 on_add,
                 Rc::new(|_, _, _| false),
                 |_, _, _| div(),
             )
         }
     };
-    let title = state.work.as_ref().map(|work| {
-        div()
-            .mx(SPACE_4)
-            .mb(SPACE_2)
-            .h(px(34.))
-            .px(SPACE_2)
-            .rounded(radius_2())
-            .bg(t.surface_sunken)
-            .border(theme::border())
-            .border_color(t.border)
-            .flex()
-            .items_center()
-            .text_size(ui_text(TEXT_XS))
-            .child(Input::new(&work.title).appearance(false))
-    });
     // The composer brings its own room at the sides and under it.
-    let note_bar = div()
-        .pt(SPACE_4)
-        .border_t(theme::border())
-        .border_color(t.border)
-        .flex()
-        .flex_col()
-        .children(title)
-        .child(composer);
+    let note_bar = div().pt(SPACE_2).child(composer);
 
     let error_line = state.error.as_deref().map(|err| {
         div()
@@ -1516,13 +1494,12 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             ]
         }
     };
+    // The foot's words end at the card's edge, as each teammate's status does.
     let foot = (!secondary_actions.is_empty()).then(|| {
         div()
-            .px(SPACE_3)
-            .py(SPACE_2)
-            .border_t(theme::border())
-            .border_color(t.border)
-            .bg(t.surface_sunken)
+            .px(SPACE_2)
+            .pb(SPACE_2)
+            .when(error_line.is_none(), |foot| foot.mt(-SPACE_2))
             .flex()
             .items_center()
             .justify_end()
