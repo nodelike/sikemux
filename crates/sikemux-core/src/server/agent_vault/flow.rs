@@ -233,6 +233,7 @@ pub(crate) async fn submit_request(
                 .upsert_ephemeral(upsert, EPHEMERAL_ENTRY_TTL_MS)
                 .map_err(CoreError::from)?
         } else {
+            core.agent_vault().personal_wake.notify_one();
             store.upsert(upsert, "person").map_err(CoreError::from)?
         }
     };
@@ -501,6 +502,7 @@ pub(crate) async fn resolve_for_browser(
             vec!["document".to_owned()],
         )
         .await?;
+        super::personal::fetch_doc(core, &entry.id).await?;
         let staged = {
             let mut store = core.agent_vault().store.locked();
             let result = store.stage_document_file(&entry.id);

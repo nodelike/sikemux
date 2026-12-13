@@ -4,6 +4,7 @@ import { Hono, type Context } from "hono";
 import { requireIdentity, type AuthEnv } from "../auth.ts";
 import { ApiFailure, badRequest, limitBody, readBody } from "../http.ts";
 import { perUser } from "../limits.ts";
+import type { StashFiles } from "../stash/files.ts";
 import {
   addKeys,
   addUses,
@@ -14,10 +15,22 @@ import {
   rotateVault,
   setVaultPqKey,
 } from "./change.ts";
+import {
+  MAX_PERSONAL_ENTRY_BYTES,
+  personalState,
+  putPersonalDoc,
+  putPersonalEntry,
+  readPersonalDoc,
+  removePersonalDoc,
+  removePersonalEntry,
+  setHostMode,
+} from "./personal.ts";
 import { vaultState, vaultUses } from "./state.ts";
 
 const ENTRY_ID = /^[0-9a-f]{32}$/;
 const REVISION = /^[1-9][0-9]{0,8}$/;
+const PERSONAL_ID = /^[0-9a-f]{64}$/;
+const PERSONAL_REVISION = /^(0|[1-9][0-9]{0,8})$/;
 
 /** The most one sealed value takes in a body, with room for the fields around it. */
 const SEALED_BYTES = 87_400 + 256;
@@ -36,6 +49,22 @@ function entryId(c: Context): string {
   return id;
 }
 
+function personalId(c: Context): string {
+  const id = c.req.param("id") ?? "";
+  if (!PERSONAL_ID.test(id))
+    throw badRequest(
+      "A personal vault item's id is 64 lowercase hex characters.",
+    );
+  return id;
+}
+
+function revisionOf(c: Context, pattern = REVISION): number {
+  const revision = c.req.query("revision") ?? "";
+  if (!pattern.test(revision))
+    throw badRequest("Send the current revision as ?revision=<number>.");
+  return Number(revision);
+}
+
 /**
  * The account's vault: sign-ins its hosts share, sealed under a key only they hold. The server
  * keeps the sealed entries and the key sealed for each host, and reads neither.
@@ -44,8 +73,22 @@ export function vaultRoutes({
   database: { db },
   verifier,
   limiter,
-}: Pick<Services, "database" | "verifier" | "limiter">) {
+  stash,
+}: Pick<Services, "database" | "verifier" | "limiter" | "stash">) {
   const asHost = requireIdentity(verifier, db, { accept: ["host"] });
+  const asUploadingHost = requireIdentity(verifier, db, {
+    accept: ["host"],
+    streamed: () => true,
+  });
+  const stored = (): StashFiles => {
+    if (!stash)
+      throw new ApiFailure(
+        503,
+        "unavailable",
+        "This server keeps no documents for the vault.",
+      );
+    return stash;
+  };
   const onAccount = requireIdentity(verifier, db, {
     accept: ["session", "host", "device"],
   });
@@ -100,7 +143,9 @@ export function vaultRoutes({
     )
     .post(
       "/rotate",
-      limitBody<AuthEnv>(552 * SEALED_BYTES),
+      limitBody<AuthEnv>(
+        552 * SEALED_BYTES + MAX_PERSONAL_ENTRY_BYTES + 5000 * 256,
+      ),
       asHost,
       perUser(limiter, "vault-rotate", 10),
       async (c) => {
@@ -131,6 +176,106 @@ export function vaultRoutes({
             "Send the entry's current revision as ?revision=<number>.",
           );
         await removeEntry(db, asker(c), id, Number(revision));
+        return c.body(null, 204);
+      },
+    )
+    .get(
+      "/personal",
+      asHost,
+      perUser(limiter, "vault-personal-get", 120),
+      async (c) => c.json(await personalState(db, asker(c))),
+    )
+    .put(
+      "/personal/entries/:id",
+      limitBody<AuthEnv>(2 * SEALED_BYTES),
+      asHost,
+      perUser(limiter, "vault-personal-put", 120),
+      async (c) => {
+        const id = personalId(c);
+        const body = await readBody(c, "VaultPersonalEntryPut");
+        return c.json(await putPersonalEntry(db, asker(c), id, body));
+      },
+    )
+    .delete(
+      "/personal/entries/:id",
+      asHost,
+      perUser(limiter, "vault-personal-delete", 120),
+      async (c) => {
+        const id = personalId(c);
+        const revision = revisionOf(c);
+        await removePersonalEntry(
+          db,
+          stash,
+          asker(c),
+          id,
+          revision,
+          c.get("log"),
+        );
+        return c.body(null, 204);
+      },
+    )
+    .put(
+      "/personal/docs/:id",
+      asUploadingHost,
+      perUser(limiter, "vault-personal-doc-put", 60),
+      async (c) => {
+        const id = personalId(c);
+        const revision = revisionOf(c, PERSONAL_REVISION);
+        return c.json(
+          await putPersonalDoc(db, stored(), asker(c), id, revision, {
+            declared: Number(c.req.header("content-length") ?? 0),
+            body: c.req.raw.body ?? (async function* () {})(),
+            checkBody: c.get("checkBody"),
+            log: c.get("log"),
+          }),
+        );
+      },
+    )
+    .get(
+      "/personal/docs/:id",
+      asHost,
+      perUser(limiter, "vault-personal-doc-get", 240),
+      async (c) => {
+        const id = personalId(c);
+        const stream = await readPersonalDoc(
+          db,
+          stored(),
+          asker(c),
+          id,
+          c.get("log"),
+        );
+        return c.body(stream, 200, {
+          "content-type": "application/octet-stream",
+          "cache-control": "private, no-store",
+        });
+      },
+    )
+    .delete(
+      "/personal/docs/:id",
+      asHost,
+      perUser(limiter, "vault-personal-doc-delete", 120),
+      async (c) => {
+        const id = personalId(c);
+        const revision = revisionOf(c);
+        await removePersonalDoc(
+          db,
+          stash,
+          asker(c),
+          id,
+          revision,
+          c.get("log"),
+        );
+        return c.body(null, 204);
+      },
+    )
+    .put(
+      "/hosts/:key/mode",
+      limitBody<AuthEnv>(1024),
+      asHost,
+      perUser(limiter, "vault-host-mode", 30),
+      async (c) => {
+        const body = await readBody(c, "VaultHostModePut");
+        await setHostMode(db, asker(c), c.req.param("key"), body);
         return c.body(null, 204);
       },
     )

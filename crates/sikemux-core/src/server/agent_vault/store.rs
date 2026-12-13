@@ -62,23 +62,61 @@ pub(crate) struct StoredEntry {
     pub(crate) updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_used_at: Option<u64>,
+    /// Stays on this host, out of the person's own vault on the account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_only: bool,
+    /// Where the person's own vault keeps it, as this host last wrote or read it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) synced: Option<Synced>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Synced {
+    /// The random id the account knows it by.
+    pub(crate) id: String,
+    pub(crate) revision: i64,
+    /// The entry's `updated_at` when it was last the same here and on the account.
+    pub(crate) at: u64,
+    /// The key its document is sealed under, which travels inside the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) doc_key: Option<String>,
+    /// The document sealed under `doc_key` is on the account.
+    #[serde(default)]
+    pub(crate) doc_sent: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntriesFile {
     entries: BTreeMap<String, StoredEntry>,
+    /// The account whose own vault this host keeps its entries in, once the person moved them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    personal: Option<String>,
+    /// Items deleted here, by their id on the account, with the revision this host last read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    removed: BTreeMap<String, i64>,
 }
 
 pub(crate) struct VaultStore {
     root: Option<PathBuf>,
     key: Option<Key>,
-    entries: BTreeMap<String, StoredEntry>,
+    pub(crate) entries: BTreeMap<String, StoredEntry>,
     ephemeral_entries: BTreeMap<String, (StoredEntry, u64)>,
     ephemeral_docs: BTreeMap<String, Vec<u8>>,
     in_memory_docs: BTreeMap<String, Vec<u8>>,
     audit: Vec<VaultAuditEntry>,
     loaded: bool,
+    pub(crate) personal: Option<String>,
+    pub(crate) removed: BTreeMap<String, i64>,
+    /// This host keeps the person's own vault on demand: what is on the account stays off disk.
+    pub(crate) memory_only: bool,
+    /// Documents read from the account for one use, by entry.
+    pub(crate) fetched_docs: BTreeMap<String, Vec<u8>>,
+    /// Entries changed here and on the account since this host last read it.
+    pub(crate) conflicts: std::collections::BTreeSet<String>,
+    /// Bytes the person's own vault holds on the account, and how many it may.
+    pub(crate) usage: (i64, i64),
 }
 
 impl VaultStore {
@@ -92,6 +130,12 @@ impl VaultStore {
             in_memory_docs: BTreeMap::new(),
             audit: Vec::new(),
             loaded: false,
+            personal: None,
+            removed: BTreeMap::new(),
+            memory_only: false,
+            fetched_docs: BTreeMap::new(),
+            conflicts: Default::default(),
+            usage: (0, 0),
         }
     }
 
@@ -139,6 +183,8 @@ impl VaultStore {
             let parsed: EntriesFile = serde_json::from_slice(&plain)
                 .map_err(|error| format!("could not parse Agentic Vault: {error}"))?;
             self.entries = parsed.entries;
+            self.personal = parsed.personal;
+            self.removed = parsed.removed;
         }
         let audit_path = root.join(AUDIT_FILE);
         if audit_path.is_file() {
@@ -153,15 +199,22 @@ impl VaultStore {
         Ok(())
     }
 
-    fn persist_entries(&mut self) -> Result<(), String> {
+    pub(crate) fn persist_entries(&mut self) -> Result<(), String> {
         let Some(root) = self.root.clone() else {
             return Ok(());
         };
         let key = self.ensure_key()?;
         std::fs::create_dir_all(&root)
             .map_err(|error| format!("could not create Agentic Vault folder: {error}"))?;
+        let memory_only = self.memory_only;
+        let entries = (self.entries.iter())
+            .filter(|(_, entry)| !(memory_only && entry.in_step()))
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
         let payload = serde_json::to_vec(&EntriesFile {
-            entries: self.entries.clone(),
+            entries,
+            personal: self.personal.clone(),
+            removed: self.removed.clone(),
         })
         .map_err(|error| format!("could not encode Agentic Vault: {error}"))?;
         let sealed = seal(&key, ENTRIES_AAD, &payload)?;
@@ -186,13 +239,13 @@ impl VaultStore {
         format!("sikemux-agent-vault-doc|v1|{id}")
     }
 
-    fn doc_path(&self, id: &str) -> Option<PathBuf> {
+    pub(crate) fn doc_path(&self, id: &str) -> Option<PathBuf> {
         self.root
             .as_ref()
             .map(|root| root.join(DOCS_DIR).join(format!("{id}.enc")))
     }
 
-    fn save_document_bytes(&mut self, id: &str, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn save_document_bytes(&mut self, id: &str, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > MAX_DOCUMENT_BYTES {
             return Err(format!(
                 "document exceeds the {} MB vault limit",
@@ -216,6 +269,9 @@ impl VaultStore {
 
     pub(crate) fn read_document_bytes(&mut self, id: &str) -> Result<Vec<u8>, String> {
         self.ensure_loaded()?;
+        if let Some(bytes) = self.fetched_docs.get(id) {
+            return Ok(bytes.clone());
+        }
         let key = self.ensure_key()?;
         let sealed = if let Some(path) = self.doc_path(id) {
             std::fs::read(&path)
@@ -272,6 +328,7 @@ impl VaultStore {
         let staged = nonce_dir.join(&safe_name);
         sikemux_process::files::write_atomic(&staged, &bytes, true)
             .map_err(|error| format!("could not stage private document: {error}"))?;
+        self.fetched_docs.remove(id);
         Ok((staged, safe_name))
     }
 
@@ -399,6 +456,8 @@ impl VaultStore {
             created_at: now,
             updated_at: now,
             last_used_at: None,
+            local_only: false,
+            synced: None,
         };
         let summary = entry.summary();
         self.ephemeral_entries
@@ -475,6 +534,7 @@ impl VaultStore {
         };
         let is_new = existing.is_none();
         let fields = build_fields(params.category, params.fields, existing.as_ref())?;
+        let new_document = params.document.is_some();
         let document = match params.document {
             Some(doc_input) => {
                 let (bytes, doc_summary) = read_document_input(doc_input)?;
@@ -493,6 +553,14 @@ impl VaultStore {
         });
         let created_at = existing.as_ref().map_or(now, |e| e.created_at);
         let last_used_at = existing.as_ref().and_then(|e| e.last_used_at);
+        let local_only = existing.as_ref().is_some_and(|e| e.local_only);
+        let mut synced = existing.as_ref().and_then(|e| e.synced.clone());
+        if new_document {
+            if let Some(synced) = synced.as_mut() {
+                synced.doc_key = None;
+                synced.doc_sent = false;
+            }
+        }
         let subtitle = params
             .subtitle
             .map(|s| s.trim().to_owned())
@@ -515,6 +583,8 @@ impl VaultStore {
             created_at,
             updated_at: now,
             last_used_at,
+            local_only,
+            synced,
         };
         let summary = entry.summary();
         let field_keys: Vec<String> = entry.fields.iter().map(|f| f.key.clone()).collect();
@@ -548,6 +618,11 @@ impl VaultStore {
             let _ = std::fs::remove_file(path);
         }
         self.in_memory_docs.remove(id);
+        self.fetched_docs.remove(id);
+        self.conflicts.remove(id);
+        if let (Some(_), Some(synced)) = (&self.personal, &removed.synced) {
+            self.removed.insert(synced.id.clone(), synced.revision);
+        }
         self.persist_entries()?;
         self.record_audit_inner(
             &removed.id,
@@ -688,6 +763,14 @@ impl VaultStore {
 }
 
 impl StoredEntry {
+    /// The same here as on the account, document and all, so a host that keeps the person's
+    /// own vault on demand holds it in memory only.
+    pub(crate) fn in_step(&self) -> bool {
+        self.synced.as_ref().is_some_and(|synced| {
+            synced.at == self.updated_at && (self.document.is_none() || synced.doc_sent)
+        })
+    }
+
     pub(crate) fn summary(&self) -> VaultEntrySummary {
         VaultEntrySummary {
             id: self.id.clone(),

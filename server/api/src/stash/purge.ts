@@ -106,6 +106,12 @@ export async function purgeStash(
                 .where("stored_as", "in", ids)
                 .where("expires_at", ">", new Date()),
             )
+            .union(
+              db
+                .selectFrom("vault_personal_docs")
+                .select("stored_as as id")
+                .where("stored_as", "in", ids),
+            )
             .execute()
         ).map((row) => row.id),
       ),

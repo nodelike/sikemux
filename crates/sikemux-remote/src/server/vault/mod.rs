@@ -23,6 +23,7 @@ mod floor;
 mod hosts;
 mod local;
 pub mod org;
+pub mod personal;
 mod seal;
 pub mod shown;
 mod sync;
@@ -123,6 +124,8 @@ pub struct State {
     pins: Option<trust::Pins>,
     /// The secret half of the code this host shows while it waits for the key.
     code: Option<trust::Secret>,
+    /// How this host keeps the person's own vault, as it last read the vault.
+    mode: Option<crate::accounts::vault::VaultHostMode>,
     /// A code the person pasted here, for the next round to let its host in.
     letting_in: Option<String>,
     /// What letting in the last pasted code came to: the computer's name, or why not.

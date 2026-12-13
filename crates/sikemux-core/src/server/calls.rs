@@ -530,7 +530,7 @@ calls! { core, client, method, params;
     "vaultApprovals" = VaultApprovals: Owner => super::agent_vault::approvals(&core, params.unwrap_or_default()),
     "vaultApprovalAnswer" = VaultApprovalAnswer: Owner, counted => super::agent_vault::answer_approval(&core, &client.peer, params).await?,
     "vaultResolveBrowser" = VaultResolveBrowser: NoDevice => super::agent_vault::resolve_for_browser(&core, params).await?,
-    "vaultStageDocument" = VaultStageDocument: Owner => super::agent_vault::stage_document(&core, params)?,
+    "vaultStageDocument" = VaultStageDocument: Owner => super::agent_vault::stage_document(&core, params).await?,
     "bugReportDiagnose" = BugReportDiagnose: Full, any_program => super::bug_reports::diagnose(&core, params.unwrap_or_default()),
     "bugReportsPending" = BugReportsPending: Full, any_program => super::bug_reports::list_pending(&core, params.unwrap_or_default()),
     "bugReportSubmit" = BugReportSubmit: Owner, counted => super::bug_reports::submit(&core, params).await?,

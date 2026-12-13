@@ -23,6 +23,7 @@ use crate::server::{Core, CoreError, CoreResult};
 
 pub(crate) mod crypto;
 mod flow;
+pub mod personal;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,10 @@ pub(crate) struct FlowState {
 pub(crate) struct AgentVault {
     pub(crate) store: Mutex<store::VaultStore>,
     pub(crate) flows: Mutex<FlowState>,
+    /// Something the person's own vault on the account depends on changed.
+    pub(crate) personal_wake: tokio::sync::Notify,
+    /// One round with the account at a time.
+    personal_turn: tokio::sync::Mutex<()>,
 }
 
 impl AgentVault {
@@ -47,6 +52,8 @@ impl AgentVault {
         Self {
             store: Mutex::new(store::VaultStore::new(data_dir, None)),
             flows: Mutex::new(FlowState::default()),
+            personal_wake: tokio::sync::Notify::new(),
+            personal_turn: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -128,7 +135,11 @@ impl AgentVault {
     }
 }
 
-impl Part for AgentVault {}
+impl Part for AgentVault {
+    fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
+        vec![tokio::spawn(personal::run(core.clone()))]
+    }
+}
 
 pub(crate) fn list(core: &Core, params: VaultListParams) -> CoreResult<Vec<VaultEntrySummary>> {
     core.agent_vault()
@@ -183,6 +194,7 @@ pub(crate) fn upsert(core: &Core, params: VaultUpsertParams) -> CoreResult<Vault
         .locked()
         .upsert(params, "person")
         .map_err(CoreError::from)?;
+    core.agent_vault().personal_wake.notify_one();
     core.changed(What::Read(Topic::Vault));
     Ok(summary)
 }
@@ -193,6 +205,7 @@ pub(crate) fn delete(core: &Core, params: VaultDeleteParams) -> CoreResult<()> {
         .locked()
         .delete(&params.id, "person")
         .map_err(CoreError::from)?;
+    core.agent_vault().personal_wake.notify_one();
     core.changed(What::Read(Topic::Vault));
     Ok(())
 }
@@ -245,10 +258,11 @@ pub(crate) async fn resolve_for_browser(
     flow::resolve_for_browser(core, params).await
 }
 
-pub(crate) fn stage_document(
-    core: &Core,
+pub(crate) async fn stage_document(
+    core: &Arc<Core>,
     params: VaultStageDocumentParams,
 ) -> CoreResult<VaultStagedDocument> {
+    personal::fetch_doc(core, &params.id).await?;
     let (path, filename) = core
         .agent_vault()
         .store

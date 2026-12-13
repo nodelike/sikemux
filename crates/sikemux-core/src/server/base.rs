@@ -425,7 +425,9 @@ pub(super) fn remote_above() -> RemoteAbove {
         account_heard: |core, events| {
             stash::heard(core, events);
             mods::heard(core, events);
+            super::agent_vault::personal::heard(core, events);
         },
+        vault_left: super::agent_vault::personal::left,
         shares_heard: shares::heard,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {

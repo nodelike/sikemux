@@ -193,6 +193,7 @@ mod tests {
             ended: None,
             host_pq_keys: None,
             vouches: None,
+            mode: None,
         }
     }
 

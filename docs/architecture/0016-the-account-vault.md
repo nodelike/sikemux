@@ -161,6 +161,25 @@ when its home goes away.
   token into the entry before the old one runs out, and the other hosts use that token rather than
   refreshing. Whichever host writes a newer token for the same identity becomes the one that
   refreshes it.
+- **The Agentic Vault's personal entries can move into the account's vault.** It is opt in per
+  host. Each entry becomes one item, sealed whole under the vault key and bound to a random id,
+  the key's generation and its revision, then padded to a power-of-two size from 1 to 32 KiB.
+  The server sees only the id, that size, the revision and when it changed, never a title, field
+  name or domain. A document is sealed under a key of its own, carried inside its item, and padded
+  to a power of two from 64 KiB to 32 MiB. The account holds up to 100 MiB on Free and 1 GiB on
+  Pro. Writes are compare-and-set on the revision. A host that changed an entry the account also
+  changed keeps both apart as a conflict until the person picks one, and takes in only items
+  that open under the current key at a revision newer than it last read. An entry marked local
+  only, or kept for an org, never leaves the host.
+- **Each host keeps the person's own vault in full or on demand.** A full host keeps the vault key
+  in its keychain and a sealed copy of every entry and document on disk. An on-demand host, the
+  default, holds the key in memory only, keeps nothing the account holds on disk, and reads a
+  document from the account each time it is used. When the vault key is replaced, the host that
+  replaces it reseals every item under the new key at the same revision, or the server refuses
+  the replacement. Documents keep their own keys, so they are not resealed. Removing a host
+  replaces the key, so the host it removed cannot open anything written after. That host drops
+  its kept key and every entry it took from the account the next time it hears from the server.
+  The uses it logged stay on the account.
 
 ## Consequences
 

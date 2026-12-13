@@ -19,8 +19,8 @@ use time::OffsetDateTime;
 
 use crate::accounts::protocol::DeviceList;
 use crate::accounts::vault::{
-    Vault as Remote, VaultCreate, VaultEntry, VaultEntryPut, VaultEntryReseal, VaultKeysAdd,
-    VaultRotate, VaultState, VaultUse, VaultUsesAdd, VaultVouches, WrappedKey,
+    Vault as Remote, VaultCreate, VaultEntry, VaultEntryPut, VaultEntryReseal, VaultHostMode,
+    VaultKeysAdd, VaultRotate, VaultState, VaultUse, VaultUsesAdd, VaultVouches, WrappedKey,
 };
 
 use super::super::account::api::{as_host, host_request};
@@ -257,6 +257,7 @@ pub(super) async fn open(
             .map(|host| (host.key, host.name))
             .collect();
         state.key = key;
+        state.mode = vault.mode;
         state.status = if key.is_some() {
             Status::Open
         } else {
@@ -273,7 +274,12 @@ pub(super) async fn open(
         announce(core);
     }
     let Some(key) = key else { return Ok(None) };
-    if !matches!(opened, Some(OpenedWrap::Kept(_))) {
+    let kept = matches!(opened, Some(OpenedWrap::Kept(_)));
+    if vault.mode != Some(VaultHostMode::Full) {
+        if kept {
+            forget_key(core, account).await;
+        }
+    } else if !kept {
         keep_key(core, account, &vault.recovery_key, vault.generation, &key).await;
     }
     let mut pins = pins;
@@ -568,6 +574,21 @@ async fn keep_key(core: &Core, account: &str, vault: &str, generation: i64, key:
     }
 }
 
+/// Drops the key kept in the keychain: a host that keeps the person's own vault on demand
+/// holds the key in memory only, opening its wrap again each time it starts.
+async fn forget_key(core: &Core, account: &str) {
+    let data_dir = core.data_dir().clone();
+    let account = account.to_owned();
+    let forgot =
+        blocking(move || local::forget_key(data_dir.as_deref(), &account).map_err(CoreError::from))
+            .await;
+    if let Err(error) = forgot {
+        eprintln!(
+            "sikemux core: the account vault's key was not dropped from the keychain: {error}"
+        );
+    }
+}
+
 /// Saves `floor` at once, for when it moves in a round that may not reach its end.
 async fn save_floor(core: &Core, account: &str, vault: &str, floor: Floor) -> CoreResult<()> {
     let data_dir = core.data_dir().clone();
@@ -783,14 +804,19 @@ pub(super) async fn rotate(
             revision: entry.revision,
         });
     }
+    let personal = super::personal::read(core).await?.entries;
+    let personal = super::personal::resealed(&personal, key, &next, generation)?;
     let rotate = VaultRotate {
         from: vault.generation,
         recovery_wrap: recovery,
         keys,
         entries,
+        personal: (!personal.is_empty()).then_some(personal),
     };
     host_request(core, Method::POST, "/v1/vault/rotate", Some(json!(rotate))).await?;
-    keep_key(core, account, &vault.recovery_key, generation, &next).await;
+    if vault.mode == Some(VaultHostMode::Full) {
+        keep_key(core, account, &vault.recovery_key, generation, &next).await;
+    }
     floor.generation = generation;
     save_floor(core, account, &vault.recovery_key, floor).await?;
     Ok(true)
