@@ -2440,6 +2440,31 @@
       }
     },
     {
+      "method": "put",
+      "path": "/v1/vault/vouches",
+      "operationId": "putVaultVouches",
+      "summary": "Keep what this host signed of the account's other hosts, so each host can check who may hold the vault key",
+      "auth": "host",
+      "request": "VaultVouches",
+      "responses": {
+        "204": {
+          "description": "Kept. Every host hears vault.changed."
+        },
+        "400": {
+          "description": "A vouch is for a device that is not a host on the account, for this host itself, or two are for one host.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "post",
       "path": "/v1/vault/rotate",
       "operationId": "rotateVault",

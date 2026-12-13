@@ -237,6 +237,7 @@ crate::calls! {
     "orgModelKeyRemove" OrgModelKeyRemove (crate::vault::OrgEntryParams) -> ();
     "orgVaultRemake" OrgVaultRemake (crate::vault::OrgParams) -> ();
     "orgVaultLetIn" OrgVaultLetIn (crate::vault::OrgLetIn) -> crate::vault::OrgLetInAnswer;
+    "vaultLetIn" VaultLetIn (crate::vault::LetIn) -> crate::vault::LetInAnswer;
     "vaultRecoverySaved" VaultRecoverySaved (crate::params::NoParams) -> ();
     "vaultShowRecovery" VaultShowRecovery (crate::params::NoParams) -> ();
     "vaultList" VaultList (Option<crate::vault::VaultListParams>) -> Vec<crate::vault::VaultEntrySummary>;

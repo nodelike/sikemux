@@ -3,7 +3,7 @@
 
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::vault::{KeepNewParams, KeepParams, RecoverParams};
+pub use sikemux_calls::vault::{KeepNewParams, KeepParams, LetIn, LetInAnswer, RecoverParams};
 pub use sikemux_calls::vault::{ShownSignIn, ShownStatus, ShownVault};
 use std::sync::Arc;
 
@@ -76,6 +76,42 @@ pub fn vault(core: &Core) -> ShownVault {
             })
             .collect(),
         keep_new: state.marks.keep_new,
+        code: match (&state.status, &state.account, &state.me, &state.code) {
+            (Status::Waiting, Some(account), Some(me), Some(secret)) => {
+                Some(super::hosts::code(account, me, secret))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Lets in the account's host that shows `code`: trusts it with the vault's key, which this host
+/// then seals for it, and tells the account's other hosts this host vouches for it.
+pub async fn let_in(core: &Arc<Core>, params: LetIn) -> CoreResult<LetInAnswer> {
+    {
+        let mut state = core.vault().state.locked();
+        if state.status != Status::Open {
+            return Err(
+                "This computer does not hold the vault's key, so it lets no other in".into(),
+            );
+        }
+        state.letting_in = Some(params.code);
+        state.let_in = None;
+    }
+    let ended = core.vault().next_round().await;
+    let answer = {
+        let mut state = core.vault().state.locked();
+        state.letting_in = None;
+        state.let_in.take()
+    };
+    ended?;
+    match answer {
+        Some(Ok(computer)) => {
+            core.vault().wake();
+            Ok(LetInAnswer { computer })
+        }
+        Some(Err(why)) => Err(why.into()),
+        None => Err("The vault could not be read. Try again".into()),
     }
 }
 

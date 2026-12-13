@@ -29,6 +29,9 @@ pub struct ShownVault {
     pub sign_ins: Vec<ShownSignIn>,
     pub kept: Vec<ShownSignIn>,
     pub keep_new: bool,
+    /// What this host shows while it waits for the key, to paste on a computer that holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -114,6 +117,16 @@ pub struct OrgModelKeyAdd {
 #[derive(Serialize, Deserialize)]
 pub struct OrgParams {
     pub org: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct LetIn {
+    pub code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LetInAnswer {
+    pub computer: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

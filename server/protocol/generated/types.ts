@@ -2671,6 +2671,8 @@ export interface Vault {
   ended?: VaultEnded[];
   /** The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping. */
   hostPqKeys?: VaultHostPqKey[];
+  /** What the account's hosts signed of each other. Absent means none. */
+  vouches?: VaultVouch[];
 }
 
 /** A host makes the account's vault, holding its key at generation 1. */
@@ -2728,6 +2730,9 @@ export interface VaultHostPqKey {
   pqKey: VaultPqKey;
   signature: VaultPqKeySignature;
 }
+
+/** The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64. */
+export type VaultIntroduction = string;
 
 /** A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself. */
 export interface VaultKeysAdd {
@@ -2805,6 +2810,36 @@ export interface VaultUses {
 export interface VaultUsesAdd {
   uses: VaultUse[];
 }
+
+/** What one of the account's hosts signed of another: that it may hold the vault key. Hosts seal the key only for hosts they let in themselves, by a code or the person's approval, or reach through these, and check each signature: the server only passes them on. */
+export interface VaultVouch {
+  hostKey: DeviceKey;
+  by: DeviceKey;
+  at: VaultVouchAt;
+  signature: VaultVouchSignature;
+  /** The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed. */
+  introduction?: VaultIntroduction;
+}
+
+/** When it was signed, in milliseconds since 1970 by the signing host's clock. */
+export type VaultVouchAt = number;
+
+/** A holder adds what it signed of the account's other hosts. Each replaces what it signed of that host before; an introduction stays until another comes. */
+export interface VaultVouches {
+  vouches: VaultVouchPut[];
+}
+
+/** A host that holds the vault key says it trusts another of the account's hosts with it. */
+export interface VaultVouchPut {
+  hostKey: DeviceKey;
+  at: VaultVouchAt;
+  signature: VaultVouchSignature;
+  /** The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed. */
+  introduction?: VaultIntroduction;
+}
+
+/** The signing host's Ed25519 signature, in URL-safe base64, over the account, both hosts and the time. */
+export type VaultVouchSignature = string;
 
 /** A work address the person proved they hold, kept as a keyed hash: the address itself is never stored, so only its domain is shown. */
 export interface WorkAddress {
@@ -3194,6 +3229,7 @@ export interface Definitions {
   VaultEntryReseal: VaultEntryReseal;
   VaultGeneration: VaultGeneration;
   VaultHostPqKey: VaultHostPqKey;
+  VaultIntroduction: VaultIntroduction;
   VaultKeysAdd: VaultKeysAdd;
   VaultPqKey: VaultPqKey;
   VaultPqKeyPut: VaultPqKeyPut;
@@ -3207,6 +3243,11 @@ export interface Definitions {
   VaultUseRow: VaultUseRow;
   VaultUses: VaultUses;
   VaultUsesAdd: VaultUsesAdd;
+  VaultVouch: VaultVouch;
+  VaultVouchAt: VaultVouchAt;
+  VaultVouches: VaultVouches;
+  VaultVouchPut: VaultVouchPut;
+  VaultVouchSignature: VaultVouchSignature;
   WorkAddress: WorkAddress;
   WorkAddressList: WorkAddressList;
   WorkAddressProven: WorkAddressProven;
