@@ -136,6 +136,22 @@ pub struct Marked<'a> {
     pub bg: Hsla,
 }
 
+/// The cell under `position` on a grid of `cell`-sized cells, measured from its top left;
+/// points past an edge give the cell at that edge.
+pub fn cell_at(
+    cell: Size<Pixels>,
+    position: Point<Pixels>,
+    (columns, rows): (u16, u16),
+) -> (u16, u16) {
+    let index = |offset: Pixels, cell: Pixels, count: u16| {
+        ((offset / cell).floor().max(0.) as u16).min(count.saturating_sub(1))
+    };
+    (
+        index(position.x, cell.width, columns),
+        index(position.y, cell.height, rows),
+    )
+}
+
 /// A font's cell, snapped to whole device pixels so rows and columns tile.
 #[derive(Clone, Debug)]
 pub struct Metrics {
@@ -208,18 +224,6 @@ impl Metrics {
         (
             count(area.width, self.cell.width),
             count(area.height, self.cell.height),
-        )
-    }
-
-    /// The cell under `position`, measured from the grid's top left; points
-    /// past an edge give the cell at that edge.
-    pub fn cell_at(&self, position: Point<Pixels>, (columns, rows): (u16, u16)) -> (u16, u16) {
-        let index = |offset: Pixels, cell: Pixels, count: u16| {
-            ((offset / cell).floor().max(0.) as u16).min(count.saturating_sub(1))
-        };
-        (
-            index(position.x, self.cell.width, columns),
-            index(position.y, self.cell.height, rows),
         )
     }
 
