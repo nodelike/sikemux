@@ -10,7 +10,8 @@ use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, relative, AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, RenderOnce, SharedString, Styled, Window,
+    MouseButton, ParentElement, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window,
 };
 
 use super::icon as ui_icon;
@@ -111,6 +112,8 @@ pub struct DockMenu {
     heading: Option<(Lead, SharedString)>,
     /// What was typed to narrow it, whose letters its rows mark.
     query: SharedString,
+    /// Where the menu's rows are scrolled, so arrow keys keep the picked row in sight.
+    scroll: Option<ScrollHandle>,
 }
 
 enum Lead {
@@ -120,6 +123,8 @@ enum Lead {
 
 /// How wide each loading row's last bar is, as the Mac draws them.
 const LOADING_ROWS: [f32; 3] = [0.72, 0.54, 0.63];
+/// How tall the menu's row list grows before it scrolls vertically.
+const ROWS_MAX_HEIGHT: f32 = 300.;
 
 impl DockMenu {
     pub fn new(rows: Vec<DockRow>, selected: usize) -> Self {
@@ -130,12 +135,19 @@ impl DockMenu {
             loading: false,
             heading: None,
             query: SharedString::default(),
+            scroll: None,
         }
     }
 
     /// Marks in each row the letters `query` found there.
     pub fn found(mut self, query: impl Into<SharedString>) -> Self {
         self.query = query.into();
+        self
+    }
+
+    /// Tracks scroll on the menu's row list so keyboard stepping keeps the picked row visible.
+    pub fn scroll(mut self, scroll: ScrollHandle) -> Self {
+        self.scroll = Some(scroll);
         self
     }
 
@@ -175,95 +187,128 @@ impl RenderOnce for DockMenu {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = Tokens::get(cx).clone();
         let (query, mark) = (self.query.clone(), super::found_mark(cx));
-        let rows = self.rows.into_iter().enumerate().flat_map(|(index, row)| {
-            let hairline = (row.divided && index > 0).then(|| {
-                div()
-                    .mx(SPACE_2H)
-                    .my(SPACE_1)
-                    .h(crate::theme::border())
-                    .bg(t.line_soft)
-                    .into_any_element()
-            });
-            let choose = row.choose;
-            let aligned = row.place.is_some() || row.state.is_some();
-            let line = div()
-                .id(("dock-row", index))
-                .min_h(px(30.))
-                .px(SPACE_2H)
-                .py(px(3.))
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .cursor_pointer()
-                .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                .when(index == self.selected, |line| line.bg(t.surface_chosen))
-                .hover(move |line| line.bg(t.surface_hover))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    choose(window, cx);
-                })
-                .child(
+        let rows: Vec<AnyElement> = self
+            .rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let hairline = (row.divided && index > 0).then(|| {
                     div()
-                        .w(px(18.))
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .children(row.mark),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(row.code, |name| name.font_family(theme::mono_font()))
-                        .text_color(t.text_primary)
-                        .child(super::found_with(row.name, &query, mark)),
-                )
-                .children(row.detail.map(|detail| {
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_color(t.text_tertiary)
-                        .child(super::found_with(detail, &query, mark))
-                }))
-                .children(row.place.map(|project| {
-                    div()
-                        .flex_none()
-                        .max_w(px(140.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(crate::theme::ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(crate::rail::project_glyph(11., cx))
-                        .child(div().min_w_0().truncate().child(project))
-                }))
-                .child(div().flex_1())
-                .children(row.aside.map(|aside| {
-                    div()
-                        .flex_shrink(1.)
-                        .min_w_0()
-                        .max_w(relative(0.4))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(crate::theme::ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(aside)
-                }))
-                .when(aligned, |line| {
-                    line.child(
+                        .mx(SPACE_2H)
+                        .my(SPACE_1)
+                        .h(crate::theme::border())
+                        .bg(t.line_soft)
+                });
+                let (name_query, place_query) = match row.place.is_some() {
+                    true => query
+                        .split_once([':', '/'])
+                        .unwrap_or((query.as_str(), query.as_str())),
+                    false => (query.as_str(), query.as_str()),
+                };
+                let choose = row.choose;
+                let aligned = row.place.is_some() || row.state.is_some();
+                let line = div()
+                    .id(("dock-row", index))
+                    .flex_none()
+                    .min_h(px(30.))
+                    .px(SPACE_2H)
+                    .py(px(3.))
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .cursor_pointer()
+                    .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                    .when(index == self.selected, |line| line.bg(t.surface_chosen))
+                    .hover(move |line| line.bg(t.surface_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        choose(window, cx);
+                    })
+                    .child(
                         div()
-                            .w(px(14.))
+                            .w(px(18.))
                             .flex_none()
                             .flex()
                             .justify_center()
-                            .children(row.state),
+                            .children(row.mark),
                     )
-                })
-                .into_any_element();
-            hairline.into_iter().chain([line])
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(row.code, |name| name.font_family(theme::mono_font()))
+                            .text_color(t.text_primary)
+                            .child(super::found_with(row.name, name_query, mark)),
+                    )
+                    .children(row.detail.map(|detail| {
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_color(t.text_tertiary)
+                            .child(super::found_with(detail, name_query, mark))
+                    }))
+                    .children(row.place.map(|project| {
+                        div()
+                            .flex_none()
+                            .max_w(px(140.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(crate::theme::ui_text(TEXT_2XS))
+                            .text_color(t.text_tertiary)
+                            .child(crate::rail::project_glyph(11., cx))
+                            .child(div().min_w_0().truncate().child(super::found_with(
+                                project,
+                                place_query,
+                                mark,
+                            )))
+                    }))
+                    .child(div().flex_1())
+                    .children(row.aside.map(|aside| {
+                        div()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .max_w(relative(0.4))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(crate::theme::ui_text(TEXT_2XS))
+                            .text_color(t.text_tertiary)
+                            .child(aside)
+                    }))
+                    .when(aligned, |line| {
+                        line.child(
+                            div()
+                                .w(px(14.))
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .children(row.state),
+                        )
+                    });
+                match hairline {
+                    Some(hairline) => div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .child(hairline)
+                        .child(line)
+                        .into_any_element(),
+                    None => line.into_any_element(),
+                }
+            })
+            .collect();
+        let list = (!rows.is_empty()).then(|| {
+            div()
+                .id("dock-menu-rows")
+                .max_h(px(ROWS_MAX_HEIGHT))
+                .overflow_y_scroll()
+                .when_some(self.scroll, |list, scroll| list.track_scroll(&scroll))
+                .flex()
+                .flex_col()
+                .children(rows)
         });
         let loading = self.loading;
         let heading = self.heading.map(|(lead, aside)| {
@@ -383,7 +428,7 @@ impl RenderOnce for DockMenu {
             .py(SPACE_1)
             .children(heading)
             .children(placeholders)
-            .children(rows)
+            .children(list)
             .children(empty)
     }
 }
