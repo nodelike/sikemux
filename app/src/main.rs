@@ -12,7 +12,10 @@ fn main() {
     #[cfg(target_os = "linux")]
     forget_stale_appimage_runtime();
     #[cfg(unix)]
-    sikemux_process::files::forget_stale_tmpdir();
+    {
+        sikemux_process::files::forget_stale_tmpdir();
+        sikemux_process::files::raise_open_file_limit();
+    }
     #[cfg(windows)]
     start_core_at_sign_in();
     let began = std::time::SystemTime::now();

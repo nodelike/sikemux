@@ -273,6 +273,37 @@ pub fn forget_stale_tmpdir() {
     }
 }
 
+/// Lifts the open-file limit, which launchd sets to 256: windows, WebViews, sockets,
+/// terminals, watchers and Metal libraries hold files, and past the limit system bundles,
+/// git, new terminals and file reads fail with "Too many open files".
+#[cfg(unix)]
+pub fn raise_open_file_limit() {
+    // SAFETY: `rlimit` is a plain C struct, valid as zeroes, and both calls only touch it.
+    unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        // macOS refuses a limit above its per-process ceiling, so smaller ones are tried next.
+        for wanted in [131_072, 65_536, 16_384, 10_240] {
+            let wanted = match limit.rlim_max {
+                libc::RLIM_INFINITY => wanted,
+                hard => wanted.min(hard),
+            };
+            if wanted <= limit.rlim_cur {
+                return;
+            }
+            let raised = libc::rlimit {
+                rlim_cur: wanted,
+                rlim_max: limit.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                return;
+            }
+        }
+    }
+}
+
 fn is_single_normal_component(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(std::path::Component::Normal(_)))
