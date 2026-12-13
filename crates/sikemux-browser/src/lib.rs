@@ -72,14 +72,14 @@ pub(crate) const DIALOG_WINDOW: std::time::Duration = std::time::Duration::from_
 pub const PARKED_ORIGIN: f64 = -100_000.0;
 /// Injected into every document before its own scripts, so a page's calls are
 /// already recorded by the time an agent asks about them.
-pub const RECORDER_SCRIPT: &str = include_str!("recorder.js");
+pub static RECORDER_SCRIPT: &str = include_str!("recorder.js");
 /// The agents' helpers, run in a world of their own beside the page.
-pub const PAGE_SCRIPT: &str = include_str!("page.js");
-pub const RECORDS_SCRIPT: &str = include_str!("records.js");
+pub static PAGE_SCRIPT: &str = include_str!("page.js");
+pub static RECORDS_SCRIPT: &str = include_str!("records.js");
 /// Called with whether the page an agent works in is told it has focus.
-pub(crate) const PAGE_FOCUS_SCRIPT: &str = include_str!("page_focus.js");
+pub(crate) static PAGE_FOCUS_SCRIPT: &str = include_str!("page_focus.js");
 /// Called with how much room a page leaves at its end for what the app draws over it.
-pub(crate) const PAGE_FOOT_SCRIPT: &str = include_str!("page_foot.js");
+pub(crate) static PAGE_FOOT_SCRIPT: &str = include_str!("page_foot.js");
 
 /// WebKit's own agent string names no browser at all, and sites answer that
 /// with an "unsupported browser" page, so tabs — and the fetch that goes after

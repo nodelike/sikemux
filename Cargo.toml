@@ -52,9 +52,10 @@ strip = "none"
 [profile.mobile.package."*"]
 opt-level = "z"
 
-# Built for size, which takes about 1.8 MB off the DMG.
+# Cold code defaults to smallest size ("z") so LTO post-link and minor crates stay lean;
+# hot paths below stay at full speed (3) or fast+compact ("s").
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
@@ -64,22 +65,31 @@ strip = "symbols"
 # release runner's memory, which was most of a release build. The link's LTO still joins them.
 [profile.release.package.sikemux-core]
 codegen-units = 16
-opt-level = "z"
 # Cargo drops the profile's strip from a package with an override, so the app's names it again.
 [profile.release.package.sikemux-gpui]
 codegen-units = 16
-opt-level = "z"
-strip = "symbols"
-[profile.release.package.sikemux-host]
-opt-level = "z"
 strip = "symbols"
 
-# Layout and drawing run every frame.
+# Layout, input and drawing run every frame.
 [profile.release.package.gpui-pre]
 opt-level = 3
 [profile.release.package.gpui-pre-apple]
 opt-level = 3
 [profile.release.package.gpui-pre-macos]
+opt-level = 3
+[profile.release.package.gpui-pre-platform]
+opt-level = 3
+[profile.release.package.gpui-pre-collections]
+opt-level = 3
+[profile.release.package.gpui-pre-scheduler]
+opt-level = 3
+[profile.release.package.gpui-pre-sum-tree]
+opt-level = 3
+[profile.release.package.gpui-pre-util]
+opt-level = 3
+[profile.release.package.gpui-pre-shared-string]
+opt-level = 3
+[profile.release.package.gpui-clicks]
 opt-level = 3
 [profile.release.package.taffy]
 opt-level = 3
@@ -88,126 +98,7 @@ opt-level = 3
 [profile.release.package.gpui-terminal-grid]
 opt-level = 3
 
-# Accounts, pairing, sharing, sign-in keys, config files and web addresses are
-# read on a person's action, never per byte or per frame, so they are built for
-# the smallest size too.
-[profile.release.package.sikemux-remote]
-opt-level = "z"
-[profile.release.package.sikemux-hostkit]
-opt-level = "z"
-[profile.release.package.sikemux-trust]
-opt-level = "z"
-[profile.release.package.sikemux-trust-service]
-opt-level = "z"
-[profile.release.package.sikemux-keychain]
-opt-level = "z"
-[profile.release.package.toml_edit]
-opt-level = "z"
-[profile.release.package.toml_writer]
-opt-level = "z"
-[profile.release.package.url]
-opt-level = "z"
-[profile.release.package.idna]
-opt-level = "z"
-[profile.release.package.idna_adapter]
-opt-level = "z"
-[profile.release.package.icu_normalizer]
-opt-level = "z"
-[profile.release.package.icu_properties]
-opt-level = "z"
-[profile.release.package.icu_collections]
-opt-level = "z"
-[profile.release.package.icu_locale_core]
-opt-level = "z"
-[profile.release.package.icu_provider]
-opt-level = "z"
-# The board's cards change when the person or an agent acts on one.
-[profile.release.package.sikemux-board]
-opt-level = "z"
-
-# Diagrams and formulas are drawn once each, off the main thread.
-[profile.release.package.mermaid-svg]
-opt-level = "z"
-[profile.release.package.latex-rust]
-opt-level = "z"
-
-# Crash reports are written once, after a crash.
-[profile.release.package.sentry]
-opt-level = "z"
-[profile.release.package.sentry-core]
-opt-level = "z"
-[profile.release.package.sentry-types]
-opt-level = "z"
-[profile.release.package.sentry-contexts]
-opt-level = "z"
-[profile.release.package.sentry-debug-images]
-opt-level = "z"
-[profile.release.package.sentry-minidump]
-opt-level = "z"
-[profile.release.package.minidump-writer]
-opt-level = "z"
-[profile.release.package.minidump-common]
-opt-level = "z"
-[profile.release.package.minidumper]
-opt-level = "z"
-[profile.release.package.minidumper-child]
-opt-level = "z"
-[profile.release.package.framehop]
-opt-level = "z"
-[profile.release.package.pe-unwind-info]
-opt-level = "z"
-[profile.release.package.object]
-opt-level = "z"
-# Phone simulators are driven at an agent's or the person's request, never per frame.
-[profile.release.package.sikemux-simulator]
-opt-level = "z"
-[profile.release.package.sikemux-desktop]
-opt-level = "z"
-[profile.release.package.sikemux-desktop-helper]
-opt-level = "z"
-# The browser's tabs and tools act on a click or an agent's call; WebKit draws the pages.
-[profile.release.package.sikemux-browser]
-opt-level = "z"
-[profile.release.package.rquickjs]
-opt-level = "z"
-[profile.release.package.rquickjs-core]
-opt-level = "z"
-[profile.release.package.rquickjs-sys]
-opt-level = "z"
-
-# Plugins never sit on a hot path, so they go further and are built for the
-# smallest size.
-[profile.release.package.sikemux-plugin-aws]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-bitbucket]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-cloudflare]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-database]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-forgejo]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-github]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-gitlab]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-googleplay]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-jira]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-linear]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-rundeck]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-signoz]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-slack]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-vercel]
-opt-level = "z"
-[profile.release.package.sikemux-plugin-api]
-opt-level = "z"
-# Terminal output, serialization and search run through these for every byte,
+# Terminal output, serialization, search and hashing run through these for every byte,
 # so they stay at full speed: built for size, parsing a terminal flood took 55%
 # longer and encoding JSON 48% longer.
 [profile.release.package.sikemux-pty]
@@ -216,11 +107,15 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.sikemux-wire]
 opt-level = 3
+[profile.release.package.alacritty_terminal]
+opt-level = 3
 [profile.release.package.vte]
 opt-level = 3
 [profile.release.package.unicode-width]
 opt-level = 3
 [profile.release.package.arrayvec]
+opt-level = 3
+[profile.release.package.smallvec]
 opt-level = 3
 [profile.release.package.itoa]
 opt-level = 3
@@ -262,6 +157,14 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.base64]
 opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.simd-adler32]
+opt-level = 3
+[profile.release.package.simdutf8]
+opt-level = 3
 [profile.release.package.rayon]
 opt-level = 3
 [profile.release.package.rayon-core]
@@ -272,336 +175,30 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.crossbeam-utils]
 opt-level = 3
-# Control-plane, I/O-bound, and one-shot decode crates never run per frame or per terminal byte,
-# so they build for the smallest size while hot paths stay at opt-level 3 or default "s".
-[profile.release.package.sikemux-accounts]
-opt-level = "z"
-[profile.release.package.sikemux-agents]
-opt-level = "z"
-[profile.release.package.sikemux-calls]
-opt-level = "z"
-[profile.release.package.sikemux-chat]
-opt-level = "z"
-[profile.release.package.sikemux-corekit]
-opt-level = "z"
-[profile.release.package.sikemux-drivers]
-opt-level = "z"
-[profile.release.package.sikemux-linked]
-opt-level = "z"
-[profile.release.package.sikemux-loopback]
-opt-level = "z"
-[profile.release.package.sikemux-repo]
-opt-level = "z"
-[profile.release.package.sikemux-serve]
-opt-level = "z"
-[profile.release.package.sikemux-tasks]
-opt-level = "z"
-[profile.release.package.sikemux-voice]
-opt-level = "z"
-[profile.release.package.sikemux-workspace]
-opt-level = "z"
-[profile.release.package.gpui-base]
-opt-level = "z"
-[profile.release.package.gpui-component]
-opt-level = "z"
-[profile.release.package.html5ever]
-opt-level = "z"
-[profile.release.package.markup5ever_rcdom]
-opt-level = "z"
-[profile.release.package.image]
-opt-level = "z"
-[profile.release.package.image-webp]
-opt-level = "z"
-[profile.release.package.zune-jpeg]
-opt-level = "z"
-[profile.release.package.tiff]
-opt-level = "z"
-[profile.release.package.gif]
-opt-level = "z"
-[profile.release.package.png]
-opt-level = "z"
-[profile.release.package.resvg]
-opt-level = "z"
-[profile.release.package.usvg]
-opt-level = "z"
-[profile.release.package.tiny-skia]
-opt-level = "z"
-[profile.release.package.fontdb]
-opt-level = "z"
-[profile.release.package.skrifa]
-opt-level = "z"
-[profile.release.package.rustybuzz]
-opt-level = "z"
-[profile.release.package.iroh]
-opt-level = "z"
-[profile.release.package.iroh-base]
-opt-level = "z"
-[profile.release.package.iroh-relay]
-opt-level = "z"
-[profile.release.package.noq]
-opt-level = "z"
-[profile.release.package.noq-proto]
-opt-level = "z"
-[profile.release.package.noq-udp]
-opt-level = "z"
-[profile.release.package.reqwest]
-opt-level = "z"
-[profile.release.package.rustls]
-opt-level = "z"
-[profile.release.package.rustls-webpki]
-opt-level = "z"
-[profile.release.package.hyper]
-opt-level = "z"
-[profile.release.package.hyper-util]
-opt-level = "z"
-[profile.release.package.h2]
-opt-level = "z"
-[profile.release.package.agent-client-protocol]
-opt-level = "z"
-[profile.release.package.agent-client-protocol-schema]
-opt-level = "z"
-[profile.release.package.serde_with]
-opt-level = "z"
-[profile.release.package.clap]
-opt-level = "z"
-[profile.release.package.clap_builder]
-opt-level = "z"
-[profile.release.package.schemars]
-opt-level = "z"
-[profile.release.package.zstd]
-opt-level = "z"
-[profile.release.package.zstd-safe]
-opt-level = "z"
-[profile.release.package.zstd-sys]
-opt-level = "z"
-[profile.release.package.plist]
-opt-level = "z"
-[profile.release.package.minisign-verify]
-opt-level = "z"
-[profile.release.package.quick-xml]
-opt-level = "z"
-[profile.release.package.toml]
-opt-level = "z"
-[profile.release.package.toml_parser]
-opt-level = "z"
-[profile.release.package.time]
-opt-level = "z"
-[profile.release.package.iroh-dns]
-opt-level = "z"
-[profile.release.package.n0-dns-resolver]
-opt-level = "z"
-[profile.release.package.netwatch]
-opt-level = "z"
-[profile.release.package.netdev]
-opt-level = "z"
-[profile.release.package.simple-dns]
-opt-level = "z"
-[profile.release.package.mysql_async]
-opt-level = "z"
-[profile.release.package.mysql_common]
-opt-level = "z"
-[profile.release.package.tokio-postgres]
-opt-level = "z"
-[profile.release.package.postgres-protocol]
-opt-level = "z"
-[profile.release.package.postgres-types]
-opt-level = "z"
-[profile.release.package.sikemux-base]
-opt-level = "z"
-[profile.release.package.sikemux-pages]
-opt-level = "z"
-[profile.release.package.sikemux-buildinfo]
-opt-level = "z"
-[profile.release.package.sikemux-client]
-opt-level = "z"
-[profile.release.package.sikemux-kernel]
-opt-level = "z"
-[profile.release.package.sikemux-process]
-opt-level = "z"
-[profile.release.package.sikemux-release]
-opt-level = "z"
-[profile.release.package.gpui-kit]
-opt-level = "z"
-[profile.release.package.gpui-kit-assets]
-opt-level = "z"
-[profile.release.package.gpui-native-view]
-opt-level = "z"
-[profile.release.package.naga]
-opt-level = "z"
-[profile.release.package.read-fonts]
-opt-level = "z"
-[profile.release.package.ttf-parser]
-opt-level = "z"
-[profile.release.package.lsp-types]
-opt-level = "z"
-[profile.release.package.moxcms]
-opt-level = "z"
-[profile.release.package.goblin]
-opt-level = "z"
-[profile.release.package.gimli]
-opt-level = "z"
-[profile.release.package.serde-saphyr]
-opt-level = "z"
-[profile.release.package.jpeg-decoder]
-opt-level = "z"
-[profile.release.package.xml5ever]
-opt-level = "z"
-[profile.release.package.roxmltree]
-opt-level = "z"
-[profile.release.package.simplecss]
-opt-level = "z"
-[profile.release.package.svgtypes]
-opt-level = "z"
-[profile.release.package.chrono]
-opt-level = "z"
-[profile.release.package.tokio-rustls]
-opt-level = "z"
-[profile.release.package.tokio-websockets]
-opt-level = "z"
-[profile.release.package.hyper-rustls]
-opt-level = "z"
-[profile.release.package.tower-http]
-opt-level = "z"
-[profile.release.package.rustls-platform-verifier]
-opt-level = "z"
-[profile.release.package.security-framework]
-opt-level = "z"
-[profile.release.package.iroh-metrics]
-opt-level = "z"
-[profile.release.package.crash-handler]
-opt-level = "z"
-[profile.release.package.crash-context]
-opt-level = "z"
-[profile.release.package.objc2-web-kit]
-opt-level = "z"
-[profile.release.package.objc2-user-notifications]
-opt-level = "z"
-[profile.release.package.objc2-quick-look-ui]
-opt-level = "z"
-[profile.release.package.objc2-av-foundation]
-opt-level = "z"
-[profile.release.package.objc2-core-video]
-opt-level = "z"
-[profile.release.package.objc2-security]
-opt-level = "z"
-[profile.release.package.objc2-system-configuration]
-opt-level = "z"
-[profile.release.package.objc2-core-media]
-opt-level = "z"
-[profile.release.package.objc2-cloud-kit]
-opt-level = "z"
-[profile.release.package.objc2-core-data]
-opt-level = "z"
-[profile.release.package.objc2-core-image]
-opt-level = "z"
-[profile.release.package.aws-lc-sys]
-opt-level = "z"
-[profile.release.package.aws-lc-rs]
-opt-level = "z"
-[profile.release.package.rustls-pki-types]
-opt-level = "z"
-[profile.release.package.webpki-roots]
-opt-level = "z"
-[profile.release.package.ed25519-dalek]
-opt-level = "z"
-[profile.release.package.curve25519-dalek]
-opt-level = "z"
-[profile.release.package.pkcs8]
-opt-level = "z"
-[profile.release.package.der]
-opt-level = "z"
-[profile.release.package.spki]
-opt-level = "z"
-[profile.release.package.pem-rfc7468]
-opt-level = "z"
-[profile.release.package.aes]
-opt-level = "z"
-[profile.release.package.aes-gcm]
-opt-level = "z"
-[profile.release.package.chacha20]
-opt-level = "z"
-[profile.release.package.sha1]
-opt-level = "z"
-[profile.release.package.sha2]
-opt-level = "z"
-[profile.release.package.hmac]
-opt-level = "z"
-[profile.release.package.md-5]
-opt-level = "z"
-[profile.release.package.num-bigint]
-opt-level = "z"
-[profile.release.package.markup5ever]
-opt-level = "z"
-[profile.release.package.markdown]
-opt-level = "z"
-[profile.release.package.pulldown-cmark]
-opt-level = "z"
-[profile.release.package.sikemux-markdown]
-opt-level = "z"
-[profile.release.package.sikemux-fold]
-opt-level = "z"
-[profile.release.package.regex-syntax]
-opt-level = "z"
-[profile.release.package.accesskit]
-opt-level = "z"
-[profile.release.package.accesskit_consumer]
-opt-level = "z"
-[profile.release.package.accesskit_macos]
-opt-level = "z"
-[profile.release.package.flate2]
-opt-level = "z"
-[profile.release.package.miniz_oxide]
-opt-level = "z"
-[profile.release.package.fdeflate]
-opt-level = "z"
-[profile.release.package.async-compression]
-opt-level = "z"
-[profile.release.package.compression-codecs]
-opt-level = "z"
-[profile.release.package.notify]
-opt-level = "z"
-[profile.release.package.fsevent-sys]
-opt-level = "z"
-[profile.release.package.trash]
-opt-level = "z"
-[profile.release.package.tracing]
-opt-level = "z"
-[profile.release.package.tracing-core]
-opt-level = "z"
-[profile.release.package.backtrace]
-opt-level = "z"
-[profile.release.package.addr2line]
-opt-level = "z"
-[profile.release.package.findshlibs]
-opt-level = "z"
-[profile.release.package.encoding_rs]
-opt-level = "z"
-[profile.release.package.unicode-normalization]
-opt-level = "z"
-[profile.release.package.unicode-bidi]
-opt-level = "z"
-[profile.release.package.stringprep]
-opt-level = "z"
-[profile.release.package.lyon_tessellation]
-opt-level = "z"
-[profile.release.package.lyon_path]
-opt-level = "z"
-[profile.release.package.lyon_geom]
-opt-level = "z"
-[profile.release.package.lyon_algorithms]
-opt-level = "z"
-[profile.release.package.kurbo]
-opt-level = "z"
-[profile.release.package.pxfm]
-opt-level = "z"
-[profile.release.package.granit-parser]
-opt-level = "z"
-[profile.release.package.codespan-reporting]
-opt-level = "z"
-[profile.release.package.annotate-snippets]
-opt-level = "z"
-[profile.release.package.zed-font-kit]
-opt-level = "z"
+
+# Git, SQLite, diffs and syntax highlighting stay at "s" (fast without C/loop-unroll bloat).
+[profile.release.package.sikemux-git]
+opt-level = "s"
+[profile.release.package.git2]
+opt-level = "s"
+[profile.release.package.libgit2-sys]
+opt-level = "s"
+[profile.release.package.rusqlite]
+opt-level = "s"
+[profile.release.package.libsqlite3-sys]
+opt-level = "s"
+[profile.release.package.irosashi]
+opt-level = "s"
+[profile.release.package.onig]
+opt-level = "s"
+[profile.release.package.onig_sys]
+opt-level = "s"
+[profile.release.package.textmate-highlight]
+opt-level = "s"
+[profile.release.package.ropey]
+opt-level = "s"
+[profile.release.package.similar]
+opt-level = "s"
 
 # GPUI from our fork of sonorahq/gpui, published under the gpui-pre names GPUI Kit pins.
 [patch.crates-io]

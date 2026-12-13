@@ -16,8 +16,8 @@ use sikemux_view::theme::{Palette, ThemeEditor, ThemeHighlight, UiStyle};
 
 /// The interface's own face, bundled, which a theme's font falls back to.
 pub const BUNDLED_UI: &str = "Figtree";
-pub const UI_REGULAR: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_400Regular.ttf");
-pub const UI_SEMIBOLD: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_600SemiBold.ttf");
+pub static UI_REGULAR: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_400Regular.ttf");
+pub static UI_SEMIBOLD: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_600SemiBold.ttf");
 
 /// How much lighter-than-mid-grey text is thinned, as the power its glyphs' coverage is raised to
 /// for white text: the person's pick, nearer WebKit's weight on a dark ground. Retina screens

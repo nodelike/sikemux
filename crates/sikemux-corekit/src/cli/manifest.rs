@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 use sikemux_base::cli::protocol::{RESOURCES_OFFER, SETUP_OFFER};
 
-pub const TOOLS: &str = include_str!("../../../../tools/tools.json");
-pub const GUIDE: &str = include_str!("../../../../tools/SIKEMUX_GUIDE.md");
+pub static TOOLS: &str = include_str!("../../../../tools/tools.json");
+pub static GUIDE: &str = include_str!("../../../../tools/SIKEMUX_GUIDE.md");
 pub const GATEWAY_CALL: &str = "call";
 /// Top hot tools whose compact parameter signatures are inlined in gateway instructions so
 /// models avoid extra `guide` round-trips and schema-mismatch retries.
