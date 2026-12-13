@@ -11100,6 +11100,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "hex",
+ "mermaid-svg",
  "pulldown-cmark",
  "regex",
  "serde",

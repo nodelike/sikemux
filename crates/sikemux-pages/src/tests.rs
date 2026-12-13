@@ -468,3 +468,85 @@ fn internal_page_url_matches_loopback_shares_and_excludes_dev_servers_and_extern
         );
     }
 }
+
+const KISHORE_FLOWCHART: &str = r#"flowchart LR
+    Req["Anyone or Columbus"] --> Work["@Chief + Subagents (Research / Prototypes / Build)"]
+    Work --> Gate["Group Ask (@Product or @Engineering, quorum=1)"]
+    Gate -->|"1st Yes settles all"| Work
+    Gate -->|"Later"| Park["Park (Backlog)"]
+    Gate -.->|"30m idle"| SLA["Teams/Slack Nudge"]
+    Gate -.->|"cc"| FYI["Quiet FYI Card"]
+    Work -.->|"Done + Proof"| Done["Requester Ping"]
+"#;
+
+#[test]
+fn markdown_mermaid_renders_flowchart_as_inline_svg() {
+    let md = format!("# Routing\n\n```mermaid\n{KISHORE_FLOWCHART}```\n");
+    let html = crate::markdown_page::render(&md);
+    let body = html.split_once("<main class=\"md-doc\">").unwrap().1;
+
+    assert!(
+        body.contains("<figure class=\"md-mermaid md-mermaid-svg md-mermaid-wide\"><svg "),
+        "{body}"
+    );
+    assert!(!body.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(body.contains("Anyone or Columbus"));
+    assert!(body.contains("@Chief + Subagents (Research / Prototypes / Build)"));
+    assert!(body.contains("Group Ask (@Product or @Engineering, quorum=1)"));
+    assert!(body.contains("1st Yes settles all"));
+    assert!(body.contains("30m idle"));
+    assert!(body.contains("Done + Proof"));
+    assert!(body.contains("Requester Ping"));
+    // Light theme uses light editorial palette and omits dark theme attr on <html>.
+    assert!(body.contains("#18181b"));
+    assert!(body.contains("#f4f4f5"));
+    assert!(html.contains("<html lang=\"en\" data-sikemux-raw>"));
+}
+
+#[test]
+fn markdown_mermaid_dark_frontmatter_uses_dark_palette() {
+    let md =
+        format!("---\ntitle: Dark Flow\ntheme: dark\n---\n\n```mermaid\n{KISHORE_FLOWCHART}```\n");
+    let html = crate::markdown_page::render(&md);
+    let body = html.split_once("<main class=\"md-doc\">").unwrap().1;
+
+    assert!(html.contains("<html lang=\"en\" data-sikemux-raw data-theme=\"dark\">"));
+    assert!(body.contains("<figure class=\"md-mermaid md-mermaid-svg md-mermaid-wide\"><svg "));
+    assert!(!body.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(body.contains("#eceef2"));
+    assert!(body.contains("#181a1f"));
+    assert!(body.contains("#22252c"));
+}
+
+#[test]
+fn markdown_mermaid_invalid_source_falls_back_gracefully() {
+    let md = "# Broken\n\n```mermaid\nnotADiagramType %%%\n    ??? -> !!!\n```\n";
+    let html = crate::markdown_page::render(md);
+    let body = html.split_once("<main class=\"md-doc\">").unwrap().1;
+
+    assert!(
+        body.contains(
+            "<figure class=\"md-mermaid\"><figcaption>Mermaid diagram</figcaption><pre><code class=\"language-mermaid\">"
+        ),
+        "{body}"
+    );
+    assert!(body.contains("notADiagramType %%%"));
+    assert!(!body.contains("md-mermaid-svg"));
+}
+
+#[test]
+fn markdown_mermaid_multiple_diagrams_scope_svg_ids() {
+    let md = "```mermaid\nflowchart LR\n    A --> B\n```\n\n```mermaid\nflowchart LR\n    C --> D\n```\n";
+    let html = crate::markdown_page::render(md);
+    let body = html.split_once("<main class=\"md-doc\">").unwrap().1;
+
+    assert_eq!(
+        body.matches("<figure class=\"md-mermaid md-mermaid-svg\"><svg ")
+            .count(),
+        2
+    );
+    assert!(body.contains("id=\"mmd-1-"));
+    assert!(body.contains("url(#mmd-1-"));
+    assert!(body.contains("id=\"mmd-2-"));
+    assert!(body.contains("url(#mmd-2-"));
+}
