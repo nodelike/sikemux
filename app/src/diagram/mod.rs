@@ -1072,44 +1072,8 @@ impl Frame {
     }
 
     fn paint_dots(&self, bounds: Bounds<Pixels>, seen: Bounds<Pixels>, window: &mut Window) {
-        let mut step = 24. * self.zoom;
-        while step < 12. {
-            step *= 2.;
-        }
-        let dot = Hsla {
-            a: self.t.line_soft.a.max(0.08) * 1.6,
-            ..self.t.line_soft
-        };
-        let Some(tile) = dot_tile(dot) else {
-            return;
-        };
-        let span = step * TILE_DOTS as f32;
-        let origin = bounds.origin + point(px(self.pan.x - step / 2.), px(self.pan.y - step / 2.));
-        let from = seen.origin - origin;
-        let first = |offset: Pixels| (f32::from(offset) / span).floor();
-        let (columns, rows) = (first(from.x), first(from.y));
-        let (right, bottom) = (seen.right(), seen.bottom());
-        let mut row = rows;
-        loop {
-            let y = origin.y + px(row * span);
-            if y >= bottom {
-                break;
-            }
-            let mut column = columns;
-            loop {
-                let x = origin.x + px(column * span);
-                if x >= right {
-                    break;
-                }
-                let at = Bounds {
-                    origin: point(x, y),
-                    size: gpui_kit::size(px(span), px(span)),
-                };
-                let _ = window.paint_image(at, at, Corners::default(), tile.clone(), 0, false);
-                column += 1.;
-            }
-            row += 1.;
-        }
+        let (pan, step) = (self.pan, 24. * self.zoom);
+        paint_dot_grid(bounds, seen, pan, step, self.t.line_soft, window);
     }
 
     fn paint_groups(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -2111,6 +2075,55 @@ fn paint_key(bounds: Bounds<Pixels>, ink: Hsla, window: &mut Window) {
     path.line_to(at(11.2, 8.));
     if let Ok(path) = path.build() {
         window.paint_path(path, ink);
+    }
+}
+
+/// A canvas's background dots in `ink`, `step` apart and moved by `pan`, over the part of
+/// `bounds` that is `seen`. Zoomed far out, every other dot is left out.
+pub(crate) fn paint_dot_grid(
+    bounds: Bounds<Pixels>,
+    seen: Bounds<Pixels>,
+    pan: Point<f32>,
+    mut step: f32,
+    ink: Hsla,
+    window: &mut Window,
+) {
+    while step < 12. {
+        step *= 2.;
+    }
+    let dot = Hsla {
+        a: ink.a.max(0.08) * 1.6,
+        ..ink
+    };
+    let Some(tile) = dot_tile(dot) else {
+        return;
+    };
+    let span = step * TILE_DOTS as f32;
+    let origin = bounds.origin + point(px(pan.x - step / 2.), px(pan.y - step / 2.));
+    let from = seen.origin - origin;
+    let first = |offset: Pixels| (f32::from(offset) / span).floor();
+    let (columns, rows) = (first(from.x), first(from.y));
+    let (right, bottom) = (seen.right(), seen.bottom());
+    let mut row = rows;
+    loop {
+        let y = origin.y + px(row * span);
+        if y >= bottom {
+            break;
+        }
+        let mut column = columns;
+        loop {
+            let x = origin.x + px(column * span);
+            if x >= right {
+                break;
+            }
+            let at = Bounds {
+                origin: point(x, y),
+                size: gpui_kit::size(px(span), px(span)),
+            };
+            let _ = window.paint_image(at, at, Corners::default(), tile.clone(), 0, false);
+            column += 1.;
+        }
+        row += 1.;
     }
 }
 

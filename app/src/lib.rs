@@ -83,6 +83,7 @@ mod snapshot;
 mod spaces;
 pub mod star;
 mod stash;
+mod swarm;
 mod swipe;
 mod syntax;
 mod tabs;

@@ -253,7 +253,7 @@ impl Workbench {
             return false;
         };
         crate::panes::views(&tab.pane).any(|view| match view.kind {
-            PaneKind::Hosts => true,
+            PaneKind::Hosts | PaneKind::Swarm => true,
             PaneKind::Agent => shown_agent(prev, view.target) != shown_agent(next, view.target),
             _ => false,
         })
@@ -468,6 +468,7 @@ impl Workbench {
         self.note_visit();
         self.note_front_copy();
         self.watch_hosts_page();
+        self.watch_swarm();
         self.publish_on_screen();
         if !dirty.is_empty() {
             self.redraw(dirty, cx);

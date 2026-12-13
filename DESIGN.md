@@ -20,6 +20,8 @@ made for other apps.
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
+- Freeze all, the one control that stops everyone's work, is pressed and held; it
+  fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
 - Chat transcript text is reading text at full ink; don't mute it.

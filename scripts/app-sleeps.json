@@ -41,6 +41,7 @@
   "app/src/share.rs": 1,
   "app/src/sim/pane.rs": 1,
   "app/src/stash.rs": 1,
+  "app/src/swarm/bar.rs": 1,
   "app/src/terminal.rs": 2,
   "app/src/track.rs": 1,
   "app/src/ui/clock.rs": 1,

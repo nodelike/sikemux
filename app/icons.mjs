@@ -117,6 +117,8 @@ const DRAWN = {
   highlighter: [ICONS, "IconHighlighter"],
   "home-button": [ICONS, "IconHomeButton"],
   hourglass: [ICONS, "IconHourglass"],
+  flame: [ICONS, "IconFlame"],
+  snowflake: [ICONS, "IconSnowflake"],
   bell: [ICONS, "IconBell"],
   gauge: [ICONS, "IconGauge"],
   issue: [ICONS, "IconIssue"],

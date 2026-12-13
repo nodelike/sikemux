@@ -36,7 +36,7 @@ impl Choice {
     }
 }
 
-fn choices() -> [Choice; 8] {
+fn choices() -> [Choice; 9] {
     [
         Choice::of(
             PaneKind::Terminal,
@@ -80,6 +80,12 @@ fn choices() -> [Choice; 8] {
             PaneKind::Hosts,
             actions::FocusHosts::ID,
             t!("Hosts and paired phones"),
+            false,
+        ),
+        Choice::of(
+            PaneKind::Swarm,
+            actions::FocusSwarm::ID,
+            t!("Your agents at a glance, what they spend, and the brake"),
             false,
         ),
         Choice {

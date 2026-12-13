@@ -112,6 +112,10 @@ commands! {
     FocusFiles = "window.files" opens |bench, _, cx| bench.focus_files(cx);
     FocusAgents = "window.agents" opens Workbench::focus_agents;
     FocusHosts = "window.hosts" opens |bench, _, _| bench.open_hosts(None);
+    /// Every agent on every host, as a wall or a map.
+    FocusSwarm = "window.swarm" opens |bench, _, _| bench.open_swarm();
+    /// Stops every agent on every host, or lets them work again.
+    ToggleFreeze = "swarm.freeze" acts |bench, _, cx| bench.toggle_freeze(cx);
     FocusPlaybook = "window.playbook" opens |bench, _, _| bench.open_playbook();
     /// The pages agents showed in the project in front, on the tab rail.
     FocusPages = "window.pages" opens |bench, _, cx| bench.open_rail_on(sikemux_view::prefs::TabRailPage::Pages, cx);
@@ -293,6 +297,7 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::editor::install(cx);
     crate::settings::install(cx);
     crate::hosts::page::install(cx);
+    crate::swarm::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);
     crate::chat::model_picker::install(cx);

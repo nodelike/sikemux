@@ -77,6 +77,7 @@ pub struct Workbench {
     /// What the per-project and worktree watches were last made for.
     pub(crate) watched: feed::Watched,
     pub hosts_page: crate::hosts::page::Page,
+    pub swarm: crate::swarm::Page,
     pub battery: Option<Battery>,
     pub agent_setup: crate::agents::setup::Setup,
     /// A connector's sign-in, while it is open over the window.
@@ -413,6 +414,7 @@ impl Workbench {
             on_screen: None,
             watched: feed::Watched::default(),
             hosts_page: crate::hosts::page::Page::new(window, cx),
+            swarm: crate::swarm::Page::new(cx),
             battery: crate::battery::read(),
             agent_setup: Default::default(),
             connector_sign_in: None,
