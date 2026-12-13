@@ -64,7 +64,7 @@ mod tests {
             name: id.into(),
             domain: domain.into(),
             user_id: "U1".into(),
-            user: "ankit".into(),
+            user: "alex".into(),
         }
     }
 
@@ -73,12 +73,12 @@ mod tests {
         let config = SlackConfig {
             workspaces: vec![
                 workspace("T1", "acme.slack.com"),
-                workspace("T2", "swishx.slack.com"),
+                workspace("T2", "northstar.slack.com"),
             ],
             default: Some("T1".into()),
         };
         assert_eq!(
-            by_domain(&config, "SwishX.slack.com").map(|w| w.id.as_str()),
+            by_domain(&config, "Northstar.slack.com").map(|w| w.id.as_str()),
             Some("T2")
         );
     }

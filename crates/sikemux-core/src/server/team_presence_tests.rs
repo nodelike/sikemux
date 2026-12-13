@@ -97,13 +97,13 @@ async fn the_bar_shows_only_the_front_projects_org() {
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
-        orgs: vec![org("org-swishx", "SwishX"), org("org-acme", "Acme")],
+        orgs: vec![org("org-northstar", "Northstar"), org("org-acme", "Acme")],
     });
-    let marketing = project(&core, dir.path(), "marketingiq", Some("org-swishx")).await;
+    let northstar = project(&core, dir.path(), "northstar-web", Some("org-northstar")).await;
     let acme = project(&core, dir.path(), "acme-api", Some("org-acme")).await;
     let personal = project(&core, dir.path(), "sikemux", None).await;
     core.peer().set_registry_for_test(ShareRegistry {
-        orgs: vec![members("org-swishx", "Vikas"), members("org-acme", "Ada")],
+        orgs: vec![members("org-northstar", "Alex"), members("org-acme", "Ada")],
     });
     workspace::set_spaces(
         &core,
@@ -113,7 +113,7 @@ async fn the_bar_shows_only_the_front_projects_org() {
                 name: "Work".into(),
                 icon: String::new(),
                 browser_profile: None,
-                org_id: Some("org-swishx".into()),
+                org_id: Some("org-northstar".into()),
                 chief: None,
                 overlap_spaces: Vec::new(),
             }],
@@ -124,13 +124,13 @@ async fn the_bar_shows_only_the_front_projects_org() {
     assert_eq!(shown(&core, Some(&personal), None), None);
     assert_eq!(shown(&core, Some(&personal), Some("space-work")), None);
     assert_eq!(
-        shown(&core, Some(&marketing), None).as_deref(),
-        Some("org-swishx")
+        shown(&core, Some(&northstar), None).as_deref(),
+        Some("org-northstar")
     );
     assert_eq!(shown(&core, Some(&acme), None).as_deref(), Some("org-acme"));
     assert_eq!(
         shown(&core, None, Some("space-work")).as_deref(),
-        Some("org-swishx")
+        Some("org-northstar")
     );
     assert_eq!(shown(&core, None, None), None);
 }
@@ -149,7 +149,7 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
-        orgs: vec![org("org-swishx", "SwishX")],
+        orgs: vec![org("org-northstar", "Northstar")],
     });
     workspace::set_spaces(
         &core,
@@ -159,7 +159,7 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
                 name: "Work".into(),
                 icon: String::new(),
                 browser_profile: None,
-                org_id: Some("org-swishx".into()),
+                org_id: Some("org-northstar".into()),
                 chief: None,
                 overlap_spaces: Vec::new(),
             }],
@@ -168,7 +168,7 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
     .unwrap();
 
     let legacy_member: ShareMember =
-        serde_json::from_str(r#"{"id":"member-Sujal","name":"Sujal","imageUrl":null,"you":false}"#)
+        serde_json::from_str(r#"{"id":"member-Sam","name":"Sam","imageUrl":null,"you":false}"#)
             .unwrap();
     assert_eq!(legacy_member.online, None);
 
@@ -179,7 +179,7 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
 
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
-            org: "org-swishx".into(),
+            org: "org-northstar".into(),
             members: vec![
                 ShareMember {
                     id: "member-me".into(),
@@ -204,31 +204,31 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
     assert_eq!(
         online(&core),
         vec![OrgOnline {
-            org: "org-swishx".into(),
+            org: "org-northstar".into(),
             online: 0
         }]
     );
 
-    peer::note_member_online(&core, "org-swishx".into(), "member-Sujal".into(), true);
+    peer::note_member_online(&core, "org-northstar".into(), "member-Sam".into(), true);
     let active = team_presence(&core, params.clone()).unwrap();
     assert_eq!(active.people[0].state, PresenceState::Active);
     assert!(active.people[0].work.is_empty());
     assert_eq!(
         online(&core),
         vec![OrgOnline {
-            org: "org-swishx".into(),
+            org: "org-northstar".into(),
             online: 1
         }]
     );
 
-    peer::note_member_online(&core, "org-swishx".into(), "member-Sujal".into(), false);
+    peer::note_member_online(&core, "org-northstar".into(), "member-Sam".into(), false);
     let away = team_presence(&core, params).unwrap();
     assert_eq!(away.people[0].state, PresenceState::Away);
     assert!(away.people[0].work.is_empty());
     assert_eq!(
         online(&core),
         vec![OrgOnline {
-            org: "org-swishx".into(),
+            org: "org-northstar".into(),
             online: 0
         }]
     );
@@ -242,19 +242,19 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    let parent = dir.path().join("marketingiq");
+    let parent = dir.path().join("northstar");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::create_dir_all(parent.join("marketingiq-web")).unwrap();
+    std::fs::create_dir_all(parent.join("northstar-web")).unwrap();
     let core = Core::new(Default::default(), Some(&data)).unwrap();
     core.account().stand_in(AccountInfo {
-        name: Some("Sujal".into()),
+        name: Some("Sam".into()),
         email: None,
         picture_hash: None,
         staff: false,
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
-        orgs: vec![org("org-swishx", "SwishX")],
+        orgs: vec![org("org-northstar", "Northstar")],
     });
     workspace::set_spaces(
         &core,
@@ -281,26 +281,26 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
     )
     .unwrap();
 
-    let child_identity = "bitbucket.org/benplat/marketingiq-web".to_owned();
+    let child_identity = "bitbucket.org/northstar/northstar-web".to_owned();
     let child_key = shares::key(&child_identity);
     shares::set_identities(
         &core,
         &[(
             added.path.clone(),
             Some(ProjectIdentities::Children(vec![ChildRepo {
-                name: "marketingiq-web".into(),
-                rel_path: "marketingiq-web".into(),
+                name: "northstar-web".into(),
+                rel_path: "northstar-web".into(),
                 identity: child_identity,
             }])),
         )],
     );
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
-            org: "org-swishx".into(),
+            org: "org-northstar".into(),
             members: vec![
                 ShareMember {
-                    id: "member-sujal".into(),
-                    name: "Sujal".into(),
+                    id: "member-sam".into(),
+                    name: "Sam".into(),
                     image_url: None,
                     you: true,
                     online: Some(true),
@@ -327,7 +327,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
     let folder = added.path.to_string_lossy().into_owned();
     assert_eq!(
         peer::connected_org(&core, &folder).as_deref(),
-        Some("org-swishx")
+        Some("org-northstar")
     );
     let presence = team_presence(
         &core,
@@ -337,7 +337,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
         },
     )
     .unwrap();
-    assert_eq!(presence.org, "org-swishx");
+    assert_eq!(presence.org, "org-northstar");
     assert_eq!(presence.people.len(), 1);
     assert_eq!(presence.people[0].person.name, "Kishore");
     assert_eq!(presence.people[0].state, PresenceState::Active);
@@ -346,5 +346,5 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
     let spaces = core.workspaces().spaces();
     assert_eq!(spaces.len(), 1);
     assert_eq!(spaces[0].id, "space-client");
-    assert_eq!(spaces[0].org_id.as_deref(), Some("org-swishx"));
+    assert_eq!(spaces[0].org_id.as_deref(), Some("org-northstar"));
 }

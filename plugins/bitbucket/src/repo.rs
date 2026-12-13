@@ -196,17 +196,17 @@ mod tests {
     #[test]
     fn reads_every_way_a_bitbucket_remote_is_written() {
         for remote in [
-            "git@bitbucket.org:swishx/api-docs.git",
-            "git@ssh.bitbucket.org:swishx/api-docs.git",
-            "ssh://git@ssh.bitbucket.org/swishx/api-docs.git",
-            "https://nodelike@bitbucket.org/swishx/api-docs.git",
-            "https://bitbucket.org/swishx/api-docs",
-            "ssh://git@bitbucket.org/swishx/api-docs.git",
-            "https://bitbucket.org/swishx/api-docs/",
+            "git@bitbucket.org:acme/api-docs.git",
+            "git@ssh.bitbucket.org:acme/api-docs.git",
+            "ssh://git@ssh.bitbucket.org/acme/api-docs.git",
+            "https://nodelike@bitbucket.org/acme/api-docs.git",
+            "https://bitbucket.org/acme/api-docs",
+            "ssh://git@bitbucket.org/acme/api-docs.git",
+            "https://bitbucket.org/acme/api-docs/",
         ] {
             assert_eq!(
                 slug(remote).as_deref(),
-                Some("bitbucket.org swishx/api-docs"),
+                Some("bitbucket.org acme/api-docs"),
                 "{remote}"
             );
         }

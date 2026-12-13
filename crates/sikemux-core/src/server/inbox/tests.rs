@@ -68,12 +68,12 @@ fn in_teams_ranked_sorts_globally_by_tree_recency_with_urgency_tiebreak() {
     idle_old.active_at = Some(500);
 
     let mut blocked_stale = agent_shown(
-        "a-blocked-miq".into(),
+        "a-blocked-shop".into(),
         "claude".into(),
-        "Blocked marketingiq".into(),
+        "Blocked shop-web".into(),
         AgentStatus::Blocked,
     );
-    blocked_stale.project = Some("marketingiq".into());
+    blocked_stale.project = Some("shop-web".into());
     blocked_stale.active_at = Some(100);
 
     let mut parent_idle = agent_shown(
@@ -130,21 +130,21 @@ fn in_teams_ranked_sorts_globally_by_tree_recency_with_urgency_tiebreak() {
             "a-child-working",
             "a-child-idle",
             "a-idle-sike",
-            "a-blocked-miq",
+            "a-blocked-shop",
         ]
     );
 }
 
 #[test]
 fn in_teams_ranked_puts_just_messaged_working_chat_above_stale_open_asks() {
-    let mut chief_miq = agent_shown(
-        "c-miq".into(),
+    let mut chief_shop = agent_shown(
+        "c-shop".into(),
         "claude".into(),
-        "@Chief marketingiq".into(),
+        "@Chief shop-web".into(),
         AgentStatus::Blocked,
     );
-    chief_miq.project = Some("marketingiq".into());
-    chief_miq.active_at = Some(2_000);
+    chief_shop.project = Some("shop-web".into());
+    chief_shop.active_at = Some(2_000);
 
     let mut bakugo = agent_shown(
         "a-bakugo".into(),
@@ -164,12 +164,12 @@ fn in_teams_ranked_puts_just_messaged_working_chat_above_stale_open_asks() {
     chief_sikemux.project = Some("sikemux".into());
     chief_sikemux.active_at = Some(10_000);
 
-    let ordered = in_teams_ranked(vec![chief_miq, bakugo, chief_sikemux], &HashMap::new());
+    let ordered = in_teams_ranked(vec![chief_shop, bakugo, chief_sikemux], &HashMap::new());
     let ids: Vec<&str> = ordered
         .iter()
         .map(|agent| agent.agent_id.as_str())
         .collect();
-    assert_eq!(ids, vec!["c-sikemux", "c-miq", "a-bakugo"]);
+    assert_eq!(ids, vec!["c-sikemux", "c-shop", "a-bakugo"]);
 }
 
 #[test]
@@ -179,13 +179,13 @@ fn in_teams_ranked_keeps_child_teammates_stable_on_activity_ticks() {
         ("w-newer".into(), "c-sikemux".into()),
     ]);
     let run = |older_active: u64, newer_active: u64, older_status: AgentStatus| {
-        let mut chief_miq = agent_shown(
-            "c-miq".into(),
+        let mut chief_shop = agent_shown(
+            "c-shop".into(),
             "claude".into(),
-            "@Chief marketingiq".into(),
+            "@Chief shop-web".into(),
             AgentStatus::Blocked,
         );
-        chief_miq.active_at = Some(1_000);
+        chief_shop.active_at = Some(1_000);
 
         let mut chief_sikemux = agent_shown(
             "c-sikemux".into(),
@@ -213,7 +213,7 @@ fn in_teams_ranked_keeps_child_teammates_stable_on_activity_ticks() {
         newer.started_at = Some(3_000);
         newer.active_at = Some(newer_active);
 
-        in_teams_ranked(vec![chief_miq, older, chief_sikemux, newer], &leads)
+        in_teams_ranked(vec![chief_shop, older, chief_sikemux, newer], &leads)
             .into_iter()
             .map(|agent| agent.agent_id)
             .collect::<Vec<_>>()
@@ -221,15 +221,15 @@ fn in_teams_ranked_keeps_child_teammates_stable_on_activity_ticks() {
 
     assert_eq!(
         run(50_000, 10_000, AgentStatus::Blocked),
-        vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        vec!["c-sikemux", "w-newer", "w-older", "c-shop"]
     );
     assert_eq!(
         run(50_000, 60_000, AgentStatus::Working),
-        vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        vec!["c-sikemux", "w-newer", "w-older", "c-shop"]
     );
     assert_eq!(
         run(70_000, 60_000, AgentStatus::Working),
-        vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        vec!["c-sikemux", "w-newer", "w-older", "c-shop"]
     );
 }
 
@@ -254,16 +254,16 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
         std::fs::create_dir_all(&path).unwrap();
         path
     };
-    let miq_dir = make_project("marketingiq");
+    let shop_dir = make_project("shop-web");
     let sike_dir = make_project("sikemux");
     let bench_dir = make_project("benchnode");
 
-    let miq = crate::server::workspace::add_project(
+    let shop = crate::server::workspace::add_project(
         &core,
-        crate::server::workspace::AddProjectParams::at(miq_dir.clone()),
+        crate::server::workspace::AddProjectParams::at(shop_dir.clone()),
     )
     .await
-    .expect("marketingiq");
+    .expect("shop-web");
     let sike = crate::server::workspace::add_project(
         &core,
         crate::server::workspace::AddProjectParams::at(sike_dir.clone()),
@@ -320,13 +320,13 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
         inserted.chat
     };
 
-    let chief_miq = register("c-miq", &miq.id, &miq_dir, "Chief", None, "sess-c-miq");
+    let chief_shop = register("c-shop", &shop.id, &shop_dir, "Chief", None, "sess-c-shop");
     let koshi = register(
         "w-koshi",
-        &miq.id,
-        &miq_dir,
-        "Investigate ElevenLabs Music",
-        Some("c-miq"),
+        &shop.id,
+        &shop_dir,
+        "Investigate audio synthesis",
+        Some("c-shop"),
         "sess-koshi",
     );
     let chief_sike = register("c-sike", &sike.id, &sike_dir, "Chief", None, "sess-c-sike");
@@ -371,13 +371,13 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
         "sess-burter",
     );
 
-    core.workspaces().set_chief(&miq.id, "c-miq", 1).unwrap();
+    core.workspaces().set_chief(&shop.id, "c-shop", 1).unwrap();
     core.workspaces().set_chief(&sike.id, "c-sike", 1).unwrap();
     core.workspaces()
         .set_chief(&bench.id, "c-bench", 1)
         .unwrap();
 
-    // Start turns in deterministic order: marketingiq oldest, then sikemux, then benchnode.
+    // Start turns in deterministic order: shop-web oldest, then sikemux, then benchnode.
     koshi.begin_turn();
     chief_sike.begin_turn();
     thorfinn.begin_turn();
@@ -387,7 +387,7 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
 
     let chief_block_order = |view: &sikemux_view::device::DeviceView| -> Vec<String> {
         let mut blocks: Vec<(u64, String)> = [
-            ("marketingiq", miq.id.as_str()),
+            ("shop-web", shop.id.as_str()),
             ("sikemux", sike.id.as_str()),
             ("benchnode", bench.id.as_str()),
         ]
@@ -429,7 +429,7 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
         .collect();
     assert_eq!(
         chief_block_order(&before),
-        vec!["benchnode", "sikemux", "marketingiq"]
+        vec!["benchnode", "sikemux", "shop-web"]
     );
 
     // Wait briefly so wall-clock epoch_ms() moves past the initial boundary timestamps.
@@ -443,10 +443,10 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
             sikemux_agents::sessions::recent::RecentSession {
                 agent: "claude",
                 id: "sess-koshi".into(),
-                title: "Investigate ElevenLabs Music".into(),
+                title: "Investigate audio synthesis".into(),
                 mtime: u64::MAX / 4_000,
-                project: miq_dir.to_string_lossy().into_owned(),
-                cwd: Some(miq_dir.to_string_lossy().into_owned()),
+                project: shop_dir.to_string_lossy().into_owned(),
+                cwd: Some(shop_dir.to_string_lossy().into_owned()),
                 said: None,
             },
         )],
@@ -463,9 +463,9 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
         koshi.emit(ChatEventKind::SessionUpdate, chunk.clone());
         core.seen().used_tool("w-koshi");
         core.note_activity("w-koshi", Activity::Working);
-        core.seen().active("c-miq");
+        core.seen().active("c-shop");
         core.seen()
-            .show(1, ["c-miq".to_owned(), "w-koshi".to_owned()], true);
+            .show(1, ["c-shop".to_owned(), "w-koshi".to_owned()], true);
 
         thorfinn.emit(ChatEventKind::SessionUpdate, chunk.clone());
         core.seen().used_tool("w-thorfinn");
@@ -498,19 +498,19 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
             .collect();
         assert_eq!(
             chief_block_order(&during),
-            vec!["benchnode", "sikemux", "marketingiq"],
+            vec!["benchnode", "sikemux", "shop-web"],
             "mid-turn streaming, tool calls, heartbeats, and viewing must not reorder @Chief blocks"
         );
         assert_eq!(during_agents, initial_agents);
         assert_eq!(during_actives, initial_actives);
     }
 
-    // Discrete boundary #1: @Koshi finishes its turn -> @Chief marketingiq moves to #1.
+    // Discrete boundary #1: @Koshi finishes its turn -> @Chief shop-web moves to #1.
     core.note_activity("w-koshi", Activity::Finished { cancelled: false });
     let (after_finish, _) = core.build_device_view();
     assert_eq!(
         chief_block_order(&after_finish),
-        vec!["marketingiq", "benchnode", "sikemux"]
+        vec!["shop-web", "benchnode", "sikemux"]
     );
 
     // Discrete boundary #2: person writes to @Chief sikemux -> @Chief sikemux moves to #1.
@@ -518,7 +518,7 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
     let (after_wrote, _) = core.build_device_view();
     assert_eq!(
         chief_block_order(&after_wrote),
-        vec!["sikemux", "marketingiq", "benchnode"]
+        vec!["sikemux", "shop-web", "benchnode"]
     );
 
     // Discrete boundary #3: @Suika asks / needs you -> @Chief benchnode moves to #1.
@@ -526,15 +526,15 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
     let (after_ask, _) = core.build_device_view();
     assert_eq!(
         chief_block_order(&after_ask),
-        vec!["benchnode", "sikemux", "marketingiq"]
+        vec!["benchnode", "sikemux", "shop-web"]
     );
 
-    // Discrete boundary #4: @Chief marketingiq starts a new turn -> @Chief marketingiq moves to #1.
-    chief_miq.begin_turn();
+    // Discrete boundary #4: @Chief shop-web starts a new turn -> @Chief shop-web moves to #1.
+    chief_shop.begin_turn();
     let (after_start, _) = core.build_device_view();
     assert_eq!(
         chief_block_order(&after_start),
-        vec!["marketingiq", "benchnode", "sikemux"]
+        vec!["shop-web", "benchnode", "sikemux"]
     );
 
     // Suppress unused binding warning for burter while keeping it live in the team.

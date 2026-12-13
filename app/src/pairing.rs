@@ -1003,14 +1003,20 @@ mod add_account_tests {
 
     #[test]
     fn settles_when_fold_completes_for_existing_org() {
-        let baseline = HashSet::from([String::from("org-swishx")]);
-        let before = account(vec![org("org-swishx", "SwishX")], Some("fold-previous"));
+        let baseline = HashSet::from([String::from("org-northstar")]);
+        let before = account(
+            vec![org("org-northstar", "Northstar")],
+            Some("fold-previous"),
+        );
         assert_eq!(
             settle_add_account_note(&baseline, Some("fold-current"), &before),
             None
         );
 
-        let after = account(vec![org("org-swishx", "SwishX")], Some("fold-current"));
+        let after = account(
+            vec![org("org-northstar", "Northstar")],
+            Some("fold-current"),
+        );
         assert_eq!(
             settle_add_account_note(&baseline, Some("fold-current"), &after),
             Some("Seat linked to your account".into())
@@ -1019,9 +1025,9 @@ mod add_account_tests {
 
     #[test]
     fn names_new_org_when_fold_adds_one() {
-        let baseline = HashSet::from([String::from("org-swishx")]);
+        let baseline = HashSet::from([String::from("org-northstar")]);
         let after = account(
-            vec![org("org-swishx", "SwishX"), org("org-acme", "Acme")],
+            vec![org("org-northstar", "Northstar"), org("org-acme", "Acme")],
             Some("fold-current"),
         );
         assert_eq!(

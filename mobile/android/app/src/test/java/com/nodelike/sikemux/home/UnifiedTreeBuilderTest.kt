@@ -29,12 +29,12 @@ import org.junit.jupiter.api.Test
 class UnifiedTreeBuilderTest {
     @Test
     fun `interleaves projects globally by tree recency while keeping chief-led trees nested`() {
-        val swishx =
+        val acme =
             makeProject(
-                id = "p-swishx",
-                name = "swishx",
+                id = "p-acme",
+                name = "acme",
                 standing = ProjectStanding.AT_REST,
-                chief = "c-swishx",
+                chief = "c-acme",
                 agents = 2,
             )
         val sikemux =
@@ -45,33 +45,33 @@ class UnifiedTreeBuilderTest {
                 chief = "c-sikemux",
                 agents = 3,
             )
-        val miq =
+        val shop =
             makeProject(
-                id = "p-miq",
-                name = "marketingiq",
+                id = "p-shop",
+                name = "shop-web",
                 standing = ProjectStanding.NEEDS_YOU,
-                chief = "c-miq",
+                chief = "c-shop",
                 agents = 2,
             )
 
         val view =
             makeView(
-                projects = listOf(swishx, sikemux, miq),
+                projects = listOf(acme, sikemux, shop),
                 agents =
                     listOf(
                         makeAgent(
-                            agentId = "c-swishx",
+                            agentId = "c-acme",
                             title = "@Chief",
                             chief = true,
-                            project = "p-swishx",
+                            project = "p-acme",
                             activeAt = 100L,
                         ),
                         makeAgent(
-                            agentId = "a-swish-1",
-                            title = "Pharma Ads",
+                            agentId = "a-acme-1",
+                            title = "Billing UI",
                             name = "Nakazato",
-                            project = "p-swishx",
-                            lead = "c-swishx",
+                            project = "p-acme",
+                            lead = "c-acme",
                             group = AgentGroup.WORKING,
                             activeAt = 300L,
                         ),
@@ -108,19 +108,19 @@ class UnifiedTreeBuilderTest {
                             activeAt = 1000L,
                         ),
                         makeAgent(
-                            agentId = "c-miq",
+                            agentId = "c-shop",
                             title = "@Chief",
                             chief = true,
-                            project = "p-miq",
+                            project = "p-shop",
                             group = AgentGroup.BLOCKED,
                             activeAt = 500L,
                         ),
                         makeAgent(
-                            agentId = "a-miq-1",
+                            agentId = "a-shop-1",
                             title = "Glossy sheet",
                             name = "Judeau",
-                            project = "p-miq",
-                            lead = "c-miq",
+                            project = "p-shop",
+                            lead = "c-shop",
                             activeAt = 400L,
                         ),
                     ),
@@ -129,7 +129,7 @@ class UnifiedTreeBuilderTest {
         val result = buildUnifiedTeams(listOf(makeHost("throne", "throne", view)))
 
         assertEquals(
-            listOf(null, "sikemux", "marketingiq", "swishx"),
+            listOf(null, "sikemux", "shop-web", "acme"),
             result.teams.map { it.project?.name },
         )
         assertTrue(result.multiProject)
@@ -156,10 +156,10 @@ class UnifiedTreeBuilderTest {
     @Test
     fun `hoists idle parent tree by descendant recency and keeps single-project clean`() {
         val sikemux = makeProject(id = "p-sike", name = "sikemux", chief = "c-sike", agents = 3)
-        val miq = makeProject(id = "p-miq", name = "marketingiq", chief = "c-miq", agents = 1)
+        val shop = makeProject(id = "p-shop", name = "shop-web", chief = "c-shop", agents = 1)
         val view =
             makeView(
-                projects = listOf(sikemux, miq),
+                projects = listOf(sikemux, shop),
                 agents =
                     listOf(
                         makeAgent(
@@ -179,10 +179,10 @@ class UnifiedTreeBuilderTest {
                             activeAt = 800L,
                         ),
                         makeAgent(
-                            agentId = "c-miq",
+                            agentId = "c-shop",
                             title = "@Chief",
                             chief = true,
-                            project = "p-miq",
+                            project = "p-shop",
                             activeAt = 900L,
                         ),
                     ),
@@ -190,7 +190,7 @@ class UnifiedTreeBuilderTest {
 
         val all = buildSingleHostTeams(makeHost("throne", "throne", view), scope = null, provider = "all")
         assertTrue(all.multiProject)
-        assertEquals(listOf("p-miq", "own:throne:a-parent", "p-sike"), all.teams.map { it.id })
+        assertEquals(listOf("p-shop", "own:throne:a-parent", "p-sike"), all.teams.map { it.id })
         assertEquals(listOf("a-parent", "a-child"), all.teams[1].items.map { it.id })
 
         val scoped = buildSingleHostTeams(makeHost("throne", "throne", view), scope = sikemux, provider = "all")
@@ -210,25 +210,25 @@ class UnifiedTreeBuilderTest {
                 chief = "c-sikemux",
                 agents = 2,
             )
-        val miq =
+        val shop =
             makeProject(
-                id = "p-miq",
-                name = "marketingiq",
+                id = "p-shop",
+                name = "shop-web",
                 standing = ProjectStanding.NEEDS_YOU,
-                chief = "c-miq",
+                chief = "c-shop",
                 agents = 2,
             )
 
         val view =
             makeView(
-                projects = listOf(miq, sikemux),
+                projects = listOf(shop, sikemux),
                 agents =
                     listOf(
                         makeAgent(
-                            agentId = "c-miq",
+                            agentId = "c-shop",
                             title = "@Chief",
                             chief = true,
-                            project = "p-miq",
+                            project = "p-shop",
                             group = AgentGroup.BLOCKED,
                             activeAt = now - 5 * dayMs,
                         ),
@@ -236,8 +236,8 @@ class UnifiedTreeBuilderTest {
                             agentId = "a-soujiro",
                             title = "Stale worker",
                             name = "Soujiro",
-                            project = "p-miq",
-                            lead = "c-miq",
+                            project = "p-shop",
+                            lead = "c-shop",
                             group = AgentGroup.WORKING,
                             activeAt = now - 5 * dayMs,
                         ),
@@ -262,13 +262,13 @@ class UnifiedTreeBuilderTest {
 
         val result = buildUnifiedTeams(listOf(makeHost("throne", "throne", view)))
         assertEquals(
-            listOf("throne:p-sikemux", "throne:p-miq", "own:throne:a-bakugo"),
+            listOf("throne:p-sikemux", "throne:p-shop", "own:throne:a-bakugo"),
             result.teams.map { it.id },
         )
 
         val childActiveView =
             makeView(
-                projects = listOf(miq, sikemux),
+                projects = listOf(shop, sikemux),
                 agents =
                     view.inbox.agents.map { agent ->
                         if (agent.agentId == "a-soujiro") agent.copy(activeAt = now + 1_000L) else agent
@@ -276,7 +276,7 @@ class UnifiedTreeBuilderTest {
             )
         val rolledUp = buildUnifiedTeams(listOf(makeHost("throne", "throne", childActiveView)))
         assertEquals(
-            listOf("throne:p-miq", "throne:p-sikemux", "own:throne:a-bakugo"),
+            listOf("throne:p-shop", "throne:p-sikemux", "own:throne:a-bakugo"),
             rolledUp.teams.map { it.id },
         )
     }
@@ -293,12 +293,12 @@ class UnifiedTreeBuilderTest {
                 chief = "c-sikemux",
                 agents = 4,
             )
-        val miq =
+        val shop =
             makeProject(
-                id = "p-miq",
-                name = "marketingiq",
+                id = "p-shop",
+                name = "shop-web",
                 standing = ProjectStanding.NEEDS_YOU,
-                chief = "c-miq",
+                chief = "c-shop",
                 agents = 1,
             )
 
@@ -311,14 +311,14 @@ class UnifiedTreeBuilderTest {
         ): UnifiedTreeResult {
             val view =
                 makeView(
-                    projects = listOf(miq, sikemux),
+                    projects = listOf(shop, sikemux),
                     agents =
                         listOf(
                             makeAgent(
-                                agentId = "c-miq",
+                                agentId = "c-shop",
                                 title = "@Chief",
                                 chief = true,
-                                project = "p-miq",
+                                project = "p-shop",
                                 group = AgentGroup.BLOCKED,
                                 activeAt = now - 5 * dayMs,
                             ),
@@ -402,7 +402,7 @@ class UnifiedTreeBuilderTest {
             )
 
         for (tick in listOf(tick1, tick2, tick3)) {
-            assertEquals(listOf("throne:p-sikemux", "throne:p-miq"), tick.teams.map { it.id })
+            assertEquals(listOf("throne:p-sikemux", "throne:p-shop"), tick.teams.map { it.id })
             assertEquals(expectedOrder, tick.teams.first().items.map { it.id })
         }
     }

@@ -568,7 +568,7 @@ mod tests {
 
     fn repo() -> RepoRef {
         RepoRef {
-            owner: "swishx".into(),
+            owner: "acme".into(),
             name: "api".into(),
         }
     }
@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(run.conclusion.as_deref(), Some("success"));
         assert_eq!(
             run.url,
-            "https://bitbucket.org/swishx/api/pipelines/results/42"
+            "https://bitbucket.org/acme/api/pipelines/results/42"
         );
     }
 
@@ -714,7 +714,7 @@ mod tests {
         );
         let query = |value: Value| -> RunQuery {
             let mut value = value;
-            value["owner"] = json!("swishx");
+            value["owner"] = json!("acme");
             value["name"] = json!("api");
             serde_json::from_value(value).expect("a query")
         };
@@ -814,7 +814,7 @@ pipelines:
     #[test]
     fn starting_a_custom_pipeline_passes_its_variables() -> BitbucketResult<()> {
         let input: Dispatch = serde_json::from_value(json!({
-            "owner": "swishx", "name": "api", "workflowId": "custom:deploy-prod",
+            "owner": "acme", "name": "api", "workflowId": "custom:deploy-prod",
             "gitRef": "main", "inputs": { "ENV": "prod" }
         }))?;
         assert_eq!(
@@ -828,7 +828,7 @@ pipelines:
             })
         );
         let default: Dispatch = serde_json::from_value(json!({
-            "owner": "swishx", "name": "api", "workflowId": "default:", "gitRef": "main"
+            "owner": "acme", "name": "api", "workflowId": "default:", "gitRef": "main"
         }))?;
         assert!(dispatch_body(&default)?["target"].get("selector").is_none());
         Ok(())

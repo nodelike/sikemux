@@ -236,11 +236,11 @@ mod tests {
             .call(
                 &ctx,
                 "resolveRemote",
-                json!({ "url": "git@bitbucket.org:swishx/api-docs.git" }),
+                json!({ "url": "git@bitbucket.org:acme/api-docs.git" }),
             )
             .await
             .expect("resolves");
-        assert_eq!(resolved["slug"], "swishx/api-docs");
+        assert_eq!(resolved["slug"], "acme/api-docs");
         assert_eq!(resolved["sameHost"], true);
 
         let elsewhere = plugin

@@ -171,10 +171,10 @@ async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
                 },
                 SpaceInfo {
                     id: "space-work".into(),
-                    name: "SwishX".into(),
+                    name: "Acme".into(),
                     icon: "briefcase".into(),
                     browser_profile: None,
-                    org_id: Some("org-swishx".into()),
+                    org_id: Some("org-acme".into()),
                     chief: None,
                     overlap_spaces: Vec::new(),
                 },
@@ -198,7 +198,7 @@ async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
     let sikemux = add_project(&core, AddProjectParams::at(make("sikemux")))
         .await
         .unwrap();
-    let work = add_project(&core, AddProjectParams::at(make("marketingiq-web")))
+    let work = add_project(&core, AddProjectParams::at(make("acme-web")))
         .await
         .unwrap();
 
@@ -298,7 +298,7 @@ async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
     let blocked = resolve_for(
         &core,
         &all_agents,
-        "chief:marketingiq-web",
+        "chief:acme-web",
         &bench_path,
         "agent-chief-bench",
         AccessMode::Read,

@@ -552,7 +552,7 @@ describe("org repo allowlist enforcement and approval queue", () => {
 
     const added = await asUser(ARJUN, `/v1/orgs/${orgId}/repos`, {
       method: "POST",
-      json: { target: "bitbucket.org/benplat" },
+      json: { target: "bitbucket.org/acme" },
     });
     expect(added.status).toBe(201);
 

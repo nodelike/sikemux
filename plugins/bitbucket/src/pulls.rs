@@ -960,7 +960,7 @@ mod tests {
 
     fn repo() -> RepoRef {
         RepoRef {
-            owner: "swishx".into(),
+            owner: "acme".into(),
             name: "api-docs".into(),
         }
     }
@@ -1057,7 +1057,7 @@ mod tests {
         assert_eq!(pull.author.as_deref(), Some("someone"));
         assert_eq!(
             pull.url,
-            "https://bitbucket.org/swishx/api-docs/pull-requests/1"
+            "https://bitbucket.org/acme/api-docs/pull-requests/1"
         );
     }
 

@@ -9,7 +9,7 @@ fn bitbucket_and_dev_tools_are_not_rate_capped_by_default() {
     let core = Core::new(Default::default(), None).unwrap();
     let now = 1_700_000_000_000u64;
     let pr_args = json!({
-        "owner": "benplat",
+        "owner": "acme",
         "repo": "ai-service",
         "title": "Fix pipeline",
         "body": "Updated tests"
@@ -23,7 +23,7 @@ fn bitbucket_and_dev_tools_are_not_rate_capped_by_default() {
         "bitbucket_merge",
     ] {
         assert!(
-            classify_tool_call(&core, tool, &pr_args, "agent-dev", "/repo/content-iq").is_none(),
+            classify_tool_call(&core, tool, &pr_args, "agent-dev", "/repo/acme-app").is_none(),
             "{tool} must not be classified for OutboundBudget by default"
         );
     }
@@ -33,11 +33,11 @@ fn bitbucket_and_dev_tools_are_not_rate_capped_by_default() {
         plugin: "sikemux.bitbucket".into(),
         tool: "bitbucket_comment".into(),
         scope: OutboundScope::Channel,
-        target: "channel:sikemux.bitbucket:benplat/ai-service".into(),
-        display_target: "sikemux.bitbucket (benplat/ai-service)".into(),
-        summary: "sikemux.bitbucket.comment -> sikemux.bitbucket (benplat/ai-service)".into(),
+        target: "channel:sikemux.bitbucket:acme/ai-service".into(),
+        display_target: "sikemux.bitbucket (acme/ai-service)".into(),
+        summary: "sikemux.bitbucket.comment -> sikemux.bitbucket (acme/ai-service)".into(),
         agent_id: "agent-dev".into(),
-        project: "/repo/content-iq".into(),
+        project: "/repo/acme-app".into(),
     };
     for offset in 0..5 {
         core.attention().record_send(OutboundSendRecord {
@@ -100,8 +100,7 @@ fn bitbucket_and_dev_tools_are_not_rate_capped_by_default() {
         "context7_update",
     ] {
         assert!(
-            classify_tool_call(&core, dev_tool, &pr_args, "agent-dev", "/repo/content-iq")
-                .is_none(),
+            classify_tool_call(&core, dev_tool, &pr_args, "agent-dev", "/repo/acme-app").is_none(),
             "{dev_tool} must not be classified for OutboundBudget by default"
         );
     }
@@ -220,13 +219,13 @@ fn gmail_and_slack_caps_and_explicit_rules_still_apply() {
         core.attention().check_outbound(&gmail_cand, now + 60_000),
         OutboundDecision::Allow
     ));
-    let bb_args = json!({ "owner": "benplat", "repo": "ai-service", "body": "LGTM" });
+    let bb_args = json!({ "owner": "acme", "repo": "ai-service", "body": "LGTM" });
     let explicit_bb = classify_tool_call(
         &core,
         "bitbucket_comment",
         &bb_args,
         "agent-dev",
-        "/repo/content-iq",
+        "/repo/acme-app",
     )
     .expect("explicit non-wildcard bitbucket:* rule must be respected");
     assert_eq!(explicit_bb.scope, OutboundScope::Channel);

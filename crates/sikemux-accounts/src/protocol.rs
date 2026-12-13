@@ -1762,7 +1762,7 @@ pub struct OrgRepoRuleList {
     pub rules: Vec<OrgRepoRule>,
 }
 
-/// A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.
+/// A Git org prefix (such as github.com/acme) or single repository URL or slug entered by an admin.
 pub type OrgRepoRuleTarget = String;
 
 /// What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.

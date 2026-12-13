@@ -77,17 +77,17 @@ fn claude_titles_prefer_the_stored_title_over_the_generated_one() {
     std::fs::write(
         sessions_dir.join("renamed.jsonl"),
         concat!(
-            "{\"type\":\"user\",\"message\":{\"content\":\"Rate this ContentIQ project codebase\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":\"Rate this ExampleApp project codebase\"}}\n",
             "{\"type\":\"ai-title\",\"aiTitle\":\"Codebase rating\"}\n",
-            "{\"type\":\"custom-title\",\"customTitle\":\"ContentIQ codebase quality assessment\"}\n",
+            "{\"type\":\"custom-title\",\"customTitle\":\"ExampleApp codebase quality assessment\"}\n",
         ),
     )
     .unwrap();
     std::fs::write(
         sessions_dir.join("generated.jsonl"),
         concat!(
-            "{\"type\":\"user\",\"message\":{\"content\":\"check jira whats amitoj working on?\"}}\n",
-            "{\"type\":\"ai-title\",\"aiTitle\":\"Amitoj work status\"}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":\"check jira whats alex working on?\"}}\n",
+            "{\"type\":\"ai-title\",\"aiTitle\":\"Alex work status\"}\n",
         ),
     )
     .unwrap();
@@ -107,9 +107,9 @@ fn claude_titles_prefer_the_stored_title_over_the_generated_one() {
 
     assert_eq!(
         title("renamed"),
-        Some("ContentIQ codebase quality assessment")
+        Some("ExampleApp codebase quality assessment")
     );
-    assert_eq!(title("generated"), Some("Amitoj work status"));
+    assert_eq!(title("generated"), Some("Alex work status"));
     assert_eq!(title("untitled"), Some("What happens in this stage?"));
 }
 
@@ -124,14 +124,13 @@ fn claude_titles_find_a_rename_past_the_head_of_a_long_transcript() {
     while transcript.len() < (CLAUDE_HEAD_BYTES as usize) + 4096 {
         transcript.push_str("{\"type\":\"assistant\",\"message\":{\"content\":\"filler\"}}\n");
     }
-    transcript.push_str(
-        "{\"type\":\"custom-title\",\"customTitle\":\"SwishX ContentIQ V2 manual test pass\"}\n",
-    );
+    transcript
+        .push_str("{\"type\":\"custom-title\",\"customTitle\":\"Acme App V2 manual test pass\"}\n");
     std::fs::write(sessions_dir.join("long.jsonl"), transcript).unwrap();
 
     let sessions = claude_sessions("/repo", root.path().to_str());
     assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].title, "SwishX ContentIQ V2 manual test pass");
+    assert_eq!(sessions[0].title, "Acme App V2 manual test pass");
 }
 
 fn claude_line(id: &str, input: u64, output: u64, read: u64, write: u64) -> String {

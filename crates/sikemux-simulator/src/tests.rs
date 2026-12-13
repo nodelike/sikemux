@@ -890,16 +890,16 @@ done
     #[test]
     fn sim_type_dispatches_newlines_control_keys_and_submit_as_key_events() {
         assert_eq!(
-            type_steps("mobile-e2e@swishx.com\n", false),
+            type_steps("mobile-e2e@example.com\n", false),
             vec![
-                TypeStep::Text("mobile-e2e@swishx.com".into()),
+                TypeStep::Text("mobile-e2e@example.com".into()),
                 TypeStep::Key("Enter"),
             ]
         );
         assert_eq!(
-            type_steps("mobile-e2e@swishx.com", true),
+            type_steps("mobile-e2e@example.com", true),
             vec![
-                TypeStep::Text("mobile-e2e@swishx.com".into()),
+                TypeStep::Text("mobile-e2e@example.com".into()),
                 TypeStep::Key("Enter"),
             ]
         );
@@ -927,11 +927,11 @@ done
             "CRLF at a 40-char chunk boundary still sends a single Enter"
         );
         assert_eq!(
-            type_steps(r"mobile-e2e@swishx.com\n", false),
-            vec![TypeStep::Text(r"mobile-e2e@swishx.com\n".into())],
+            type_steps(r"mobile-e2e@example.com\n", false),
+            vec![TypeStep::Text(r"mobile-e2e@example.com\n".into())],
             "literal backslash-n is not silently rewritten"
         );
-        assert!(trailing_escaped_newline(r"mobile-e2e@swishx.com\n"));
+        assert!(trailing_escaped_newline(r"mobile-e2e@example.com\n"));
         assert!(trailing_escaped_newline(r"\n"));
         assert!(!trailing_escaped_newline(r"path\\n"));
         assert!(!trailing_escaped_newline(r"C:\new\file"));
@@ -970,17 +970,17 @@ done
         };
         call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
 
-        let ok = call("sim.type", json!({ "text": "mobile-e2e@swishx.com\n" })).expect("newline");
+        let ok = call("sim.type", json!({ "text": "mobile-e2e@example.com\n" })).expect("newline");
         assert!(ok.get("warning").is_none());
 
         let submitted = call(
             "sim.type",
-            json!({ "text": "next@swishx.com", "submit": true }),
+            json!({ "text": "next@example.com", "submit": true }),
         )
         .expect("submit");
         assert!(submitted.get("warning").is_none());
 
-        let escaped = call("sim.type", json!({ "text": r"literal@swishx.com\n" }))
+        let escaped = call("sim.type", json!({ "text": r"literal@example.com\n" }))
             .expect("escaped newline still types");
         assert!(
             escaped["warning"]
@@ -1008,11 +1008,11 @@ done
         assert_eq!(
             sent,
             vec![
-                ("text".into(), json!("mobile-e2e@swishx.com")),
+                ("text".into(), json!("mobile-e2e@example.com")),
                 ("key".into(), json!("Enter")),
-                ("text".into(), json!("next@swishx.com")),
+                ("text".into(), json!("next@example.com")),
                 ("key".into(), json!("Enter")),
-                ("text".into(), json!(r"literal@swishx.com\n")),
+                ("text".into(), json!(r"literal@example.com\n")),
             ]
         );
     }
@@ -1579,8 +1579,8 @@ done
             assert_eq!(custom_url_scheme(system), None, "{system}");
         }
 
-        let url_types = json!([{ "CFBundleURLSchemes": ["SwishXAcademy", "com.swishx.academy"] }]);
-        assert!(url_types_handle_scheme(&url_types, "swishxacademy"));
+        let url_types = json!([{ "CFBundleURLSchemes": ["ExampleApp", "com.example.app"] }]);
+        assert!(url_types_handle_scheme(&url_types, "exampleapp"));
         assert!(!url_types_handle_scheme(&url_types, "otherapp"));
 
         let springboard = read_from(&home_screen());
@@ -1641,9 +1641,9 @@ done
             run_now(&manager, "agent-url", "/tmp", method, &params)
         };
         call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
-        let missing = call("sim.openUrl", json!({ "url": "swishxacademy://open" })).unwrap_err();
+        let missing = call("sim.openUrl", json!({ "url": "exampleapp://open" })).unwrap_err();
         assert!(
-            missing.contains("no installed app handles scheme 'swishxacademy://'")
+            missing.contains("no installed app handles scheme 'exampleapp://'")
                 && missing.contains("sim install"),
             "{missing}"
         );
@@ -1655,52 +1655,43 @@ done
     fn duplicate_custom_url_scheme_warns_on_open_and_install_and_uninstall_removes_bundle() {
         let conflicts = duplicate_scheme_conflicts_from(
             &[
-                (
-                    "com.swishx.salesacademy".into(),
-                    vec!["swishxacademy".into()],
-                ),
-                ("com.swishx.academy".into(), vec!["swishxacademy".into()]),
+                ("com.example.app.legacy".into(), vec!["exampleapp".into()]),
+                ("com.example.app".into(), vec!["exampleapp".into()]),
                 ("com.example.other".into(), vec!["other".into()]),
             ],
-            "com.swishx.academy",
-            &["swishxacademy".into()],
+            "com.example.app",
+            &["exampleapp".into()],
         );
         assert_eq!(
             conflicts,
             vec![(
-                "swishxacademy".into(),
-                vec![
-                    "com.swishx.academy".into(),
-                    "com.swishx.salesacademy".into()
-                ]
+                "exampleapp".into(),
+                vec!["com.example.app".into(), "com.example.app.legacy".into()]
             )]
         );
         let install_warn =
             duplicate_scheme_install_warning(&conflicts).expect("install should warn");
         assert!(
-            install_warn.contains("swishxacademy://")
-                && install_warn.contains("com.swishx.academy")
-                && install_warn.contains("com.swishx.salesacademy")
+            install_warn.contains("exampleapp://")
+                && install_warn.contains("com.example.app")
+                && install_warn.contains("com.example.app.legacy")
                 && install_warn.contains("sim uninstall"),
             "{install_warn}"
         );
         assert_eq!(duplicate_scheme_install_warning(&[]), None);
 
         let open_warn = duplicate_scheme_open_warning(
-            "swishxacademy",
-            &[
-                "com.swishx.academy".into(),
-                "com.swishx.salesacademy".into(),
-            ],
-            Some("com.swishx.salesacademy"),
-            "Sales Academy",
+            "exampleapp",
+            &["com.example.app".into(), "com.example.app.legacy".into()],
+            Some("com.example.app.legacy"),
+            "Example App Legacy",
         )
         .expect("open should warn");
         assert!(
-            open_warn.contains("swishxacademy://")
-                && open_warn.contains("com.swishx.academy")
-                && open_warn.contains("com.swishx.salesacademy")
-                && open_warn.contains("opened com.swishx.salesacademy in the foreground")
+            open_warn.contains("exampleapp://")
+                && open_warn.contains("com.example.app")
+                && open_warn.contains("com.example.app.legacy")
+                && open_warn.contains("opened com.example.app.legacy in the foreground")
                 && open_warn.contains("sim uninstall"),
             "{open_warn}"
         );
@@ -1723,8 +1714,8 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
     *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":402,\"height\":874,\"scale\":3}}" ;;
-    *'"type":"openUrl"'*) echo "{{\"id\":$id,\"type\":\"result\",\"scheme\":\"swishxacademy\",\"matchingBundleIds\":[\"com.swishx.academy\",\"com.swishx.salesacademy\"]}}" ;;
-    *'"type":"tree"'*) echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Sales Academy\",\"bundleId\":\"com.swishx.salesacademy\",\"pid\":999,\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Welcome\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}" ;;
+    *'"type":"openUrl"'*) echo "{{\"id\":$id,\"type\":\"result\",\"scheme\":\"exampleapp\",\"matchingBundleIds\":[\"com.example.app\",\"com.example.app.legacy\"]}}" ;;
+    *'"type":"tree"'*) echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Example App Legacy\",\"bundleId\":\"com.example.app.legacy\",\"pid\":999,\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Welcome\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}" ;;
     *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
   esac
 done
@@ -1738,28 +1729,28 @@ done
         call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
         let opened = call(
             "sim.openUrl",
-            json!({ "url": "swishxacademy://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081" }),
+            json!({ "url": "exampleapp://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081" }),
         )
         .expect("openUrl with duplicate scheme succeeds with warning");
         let warning = opened["warning"].as_str().expect("duplicate warning");
         assert!(
-            warning.contains("com.swishx.academy")
-                && warning.contains("com.swishx.salesacademy")
-                && warning.contains("opened com.swishx.salesacademy in the foreground")
+            warning.contains("com.example.app")
+                && warning.contains("com.example.app.legacy")
+                && warning.contains("opened com.example.app.legacy in the foreground")
                 && warning.contains("sim uninstall"),
             "{opened}"
         );
 
         let removed = call(
             "sim.uninstall",
-            json!({ "bundleId": "com.swishx.salesacademy" }),
+            json!({ "bundleId": "com.example.app.legacy" }),
         )
         .expect("uninstall");
-        assert_eq!(removed["uninstalled"], json!("com.swishx.salesacademy"));
+        assert_eq!(removed["uninstalled"], json!("com.example.app.legacy"));
         let sent = std::fs::read_to_string(&log).unwrap();
         assert!(
             sent.contains(r#""type":"uninstall""#)
-                && sent.contains(r#""bundleId":"com.swishx.salesacademy""#),
+                && sent.contains(r#""bundleId":"com.example.app.legacy""#),
             "{sent}"
         );
     }
@@ -2283,7 +2274,7 @@ case "$1" in
           id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
           case "$line" in
             *'"type":"tree"'*)
-              echo "{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{\"class\":\"android.widget.Button\",\"text\":\"Home\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}],\"display\":{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}"
+              echo "{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.app\",\"bounds\":[0,0,1344,2992],\"nodes\":[{\"class\":\"android.widget.Button\",\"text\":\"Home\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}],\"display\":{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}"
               ;;
             *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
           esac
@@ -2459,16 +2450,16 @@ case "$1" in
                   c=$((c + 1))
                   printf '%s' "$c" > '{reads}'
                   if [ "$c" -le 3 ]; then
-                    echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.FrameLayout\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[0,0,1344,2992]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                    echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.app\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.FrameLayout\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[0,0,1344,2992]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
                   else
-                    echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Welcome Home\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,180,900,260]}},{{\"class\":\"android.widget.Button\",\"text\":\"Start Lesson\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                    echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.app\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Welcome Home\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,180,900,260]}},{{\"class\":\"android.widget.Button\",\"text\":\"Start Lesson\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
                   fi
                   ;;
                 blank)
-                  echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.app\",\"bounds\":[0,0,1344,2992],\"nodes\":[],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
                   ;;
                 *)
-                  echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Start Lesson\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.app\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Start Lesson\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
                   ;;
               esac
               ;;
@@ -2499,7 +2490,7 @@ esac
         // 1. Happy path: populated screen does zero extra retries and sends no refresh flag.
         std::fs::write(&tree_log, "").unwrap();
         let ready = call("sim.state", json!({})).expect("ready state");
-        assert_eq!(ready["app"], json!("com.swishx.academy"));
+        assert_eq!(ready["app"], json!("com.example.app"));
         let happy_log = std::fs::read_to_string(&tree_log).unwrap();
         assert_eq!(
             happy_log.lines().count(),
@@ -2513,7 +2504,7 @@ esac
         std::fs::write(&reads, "0").unwrap();
         std::fs::write(&tree_log, "").unwrap();
         let recovered = call("sim.state", json!({})).expect("recovered state");
-        assert_eq!(recovered["app"], json!("com.swishx.academy"));
+        assert_eq!(recovered["app"], json!("com.example.app"));
         let elements: Vec<&str> = recovered["elements"]
             .as_array()
             .unwrap()
@@ -2535,7 +2526,7 @@ esac
         std::fs::write(&mode, "blank").unwrap();
         std::fs::write(&tree_log, "").unwrap();
         let blank = call("sim.state", json!({})).expect("blank state");
-        assert_eq!(blank["app"], json!("com.swishx.academy"));
+        assert_eq!(blank["app"], json!("com.example.app"));
         assert_eq!(blank["elements"], json!([]));
         let blank_reads = std::fs::read_to_string(&tree_log).unwrap().lines().count();
         assert_eq!(
@@ -2606,7 +2597,7 @@ case "$1" in
           id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
           case "$line" in
             *'"type":"tree"'*)
-              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Home\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.app\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Home\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
               ;;
             *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
           esac
@@ -2638,7 +2629,7 @@ esac
         .expect("stopLogs");
         let app_logs = call(
             "sim.logs",
-            json!({ "process": "com.swishx.academy", "level": "warn" }),
+            json!({ "process": "com.example.app", "level": "warn" }),
         )
         .expect("app logs");
         assert!(

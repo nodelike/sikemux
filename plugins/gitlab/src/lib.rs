@@ -183,8 +183,8 @@ mod tests {
                     .expect("resolves")
             }
         };
-        let com = claimed("git@gitlab.com:swishx/api-docs.git").await;
-        assert_eq!(com["slug"], "swishx/api-docs");
+        let com = claimed("git@gitlab.com:acme/api-docs.git").await;
+        assert_eq!(com["slug"], "acme/api-docs");
         assert_eq!(com["sameHost"], true);
         assert_eq!(
             claimed("git@gitlab.acme.dev:platform/api.git").await["sameHost"],

@@ -127,8 +127,8 @@ async function startSeatFold(intoUser: string) {
 
 describe("seat fold with pending email invites", () => {
   it("merges a pending email invite into an account that already owns the org", async () => {
-    const orgId = await createOrgWithPlan(PERSONAL, "SwishX", 4);
-    const workEmail = "owner@swishx.example";
+    const orgId = await createOrgWithPlan(PERSONAL, "Northstar", 4);
+    const workEmail = "owner@northstar.example";
     const invite = await createEmailInvite(orgId, PERSONAL, workEmail, "owner");
     setSignUp(WORK, workEmail);
 
@@ -143,8 +143,8 @@ describe("seat fold with pending email invites", () => {
     );
     expect(previewResponse.status).toBe(200);
     const preview = await body(previewResponse, "FoldPreview");
-    expect(preview.seats).toEqual(["SwishX"]);
-    expect(preview.words).toContain("SwishX");
+    expect(preview.seats).toEqual(["Northstar"]);
+    expect(preview.words).toContain("Northstar");
     expect(preview.words).not.toContain("made with the address above");
 
     const confirmResponse = await call(
@@ -178,7 +178,7 @@ describe("seat fold with pending email invites", () => {
       .executeTakeFirstOrThrow();
     expect(proof).toEqual({
       user_id: PERSONAL,
-      domain: "swishx.example",
+      domain: "northstar.example",
       org_id: orgId,
     });
 
@@ -349,8 +349,8 @@ describe("seat fold with pending email invites", () => {
   });
 
   it("marks host-started seat folds as fromApp and notifies the host with the fold id", async () => {
-    const orgId = await createOrgWithPlan(PERSONAL, "SwishX", 4);
-    const workEmail = "owner@swishx.example";
+    const orgId = await createOrgWithPlan(PERSONAL, "Northstar", 4);
+    const workEmail = "owner@northstar.example";
     await createEmailInvite(orgId, PERSONAL, workEmail, "owner");
     setSignUp(WORK, workEmail);
 
@@ -408,8 +408,8 @@ describe("seat fold with pending email invites", () => {
   });
 
   it("leaves fromApp unset for web-started seat folds", async () => {
-    const orgId = await createOrgWithPlan(PERSONAL, "SwishX", 4);
-    const workEmail = "owner@swishx.example";
+    const orgId = await createOrgWithPlan(PERSONAL, "Northstar", 4);
+    const workEmail = "owner@northstar.example";
     await createEmailInvite(orgId, PERSONAL, workEmail, "owner");
     setSignUp(WORK, workEmail);
 
@@ -428,8 +428,8 @@ describe("seat fold with pending email invites", () => {
 
   it("records seat_email on org_users without attaching the work email onto the personal Clerk account", async () => {
     await admitUser(PERSONAL);
-    const orgId = await createOrgWithPlan(OTHER_OWNER, "SwishX", 4);
-    const workEmail = "founder@swishx.example";
+    const orgId = await createOrgWithPlan(OTHER_OWNER, "Northstar", 4);
+    const workEmail = "founder@northstar.example";
     await createEmailInvite(orgId, OTHER_OWNER, workEmail, "user");
     setSignUp(PERSONAL, "kishore@personal.example");
     setSignUp(WORK, workEmail);

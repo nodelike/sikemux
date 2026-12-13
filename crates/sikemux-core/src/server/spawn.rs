@@ -730,10 +730,10 @@ mod tests {
     /// its lead only as a line in the person's next message.
     const FAILED_APPLY: &str = "I didn't apply PR #88. The dev apply failed before it changed \
         anything, and I didn't touch production.\n\n\
-        **Fix:** remove the parentheses. It needs a small terraform PR (Irwan wrote #88).\n\n\
+        **Fix:** remove the parentheses. It needs a small terraform PR (Jordan wrote #88).\n\n\
         **Decision for you:** should I open the one-line fix PR and, once it's merged, redo the \
-        dev targeted plan and apply? Or does it go back to Irwan? The plan files and logs are \
-        next to the worktree, in `~/proj/swishx/worktrees/`.";
+        dev targeted plan and apply? Or does it go back to Jordan? The plan files and logs are \
+        next to the worktree, in `~/proj/acme/worktrees/`.";
 
     #[test]
     fn a_turn_that_changed_nothing_reaches_its_lead_at_once() {

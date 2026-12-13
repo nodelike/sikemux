@@ -2869,7 +2869,7 @@ export const schema = {
     },
     OrgRepoRuleTarget: {
       description:
-        "A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.",
+        "A Git org prefix (such as github.com/acme) or single repository URL or slug entered by an admin.",
       type: "string",
       minLength: 1,
       maxLength: 512,

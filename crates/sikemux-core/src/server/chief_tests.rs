@@ -113,10 +113,10 @@ async fn workspace_directory_dedups_caps_at_1200_chars_and_isolates_org_spaces()
                 },
                 SpaceInfo {
                     id: "space-work".into(),
-                    name: "SwishX".into(),
+                    name: "Acme".into(),
                     icon: "briefcase".into(),
                     browser_profile: None,
-                    org_id: Some("org-swishx".into()),
+                    org_id: Some("org-acme".into()),
                     chief: None,
                     overlap_spaces: vec!["space-personal".into()],
                 },
@@ -141,10 +141,10 @@ async fn workspace_directory_dedups_caps_at_1200_chars_and_isolates_org_spaces()
     .unwrap();
     let lab_dir = make_proj("toy-lab");
     std::fs::write(lab_dir.join("CNAME"), "lab.nodelike.com\n").unwrap();
-    let work_dir = make_proj("marketingiq-web");
-    std::fs::write(work_dir.join("CNAME"), "internal.swishx.com\n").unwrap();
-    let work_sibling_dir = make_proj("swishx-api");
-    std::fs::write(work_sibling_dir.join("CNAME"), "api.swishx.com\n").unwrap();
+    let work_dir = make_proj("acme-web");
+    std::fs::write(work_dir.join("CNAME"), "internal.acme.example\n").unwrap();
+    let work_sibling_dir = make_proj("acme-api");
+    std::fs::write(work_sibling_dir.join("CNAME"), "api.acme.example\n").unwrap();
 
     let benchnode = add_project(&core, AddProjectParams::at(benchnode_dir))
         .await
@@ -183,7 +183,7 @@ async fn workspace_directory_dedups_caps_at_1200_chars_and_isolates_org_spaces()
         .set_chief(&work.id, "chief-work", 1)
         .unwrap();
 
-    // Personal chief sees Personal sibling + non-org overlap sibling, NEVER SwishX org project.
+    // Personal chief sees Personal sibling + non-org overlap sibling, NEVER Acme org project.
     let first = super::workspace_directory_untold(&core, "chief-benchnode")
         .expect("personal chief receives directory");
     assert_eq!(first.uri, "sikemux://for-agent/workspace-directory");
@@ -196,12 +196,12 @@ async fn workspace_directory_dedups_caps_at_1200_chars_and_isolates_org_spaces()
     assert!(first.text.contains("kishorely.com"), "{}", first.text);
     assert!(first.text.contains("chief:toy-lab"), "{}", first.text);
     assert!(
-        !first.text.contains("marketingiq-web"),
+        !first.text.contains("acme-web"),
         "org leaked: {}",
         first.text
     );
     assert!(
-        !first.text.contains("swishx.com"),
+        !first.text.contains("acme.example"),
         "org domain leaked: {}",
         first.text
     );
@@ -220,7 +220,7 @@ async fn workspace_directory_dedups_caps_at_1200_chars_and_isolates_org_spaces()
     let work_dir_ctx = super::workspace_directory_untold(&core, "chief-work")
         .expect("work chief receives work directory");
     assert!(
-        work_dir_ctx.text.contains("chief:swishx-api"),
+        work_dir_ctx.text.contains("chief:acme-api"),
         "{}",
         work_dir_ctx.text
     );

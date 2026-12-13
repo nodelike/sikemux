@@ -26,7 +26,7 @@ fn a_line_others_may_have_written_does_not_split_an_agents_change() {
     assert!(tally.left.is_empty());
 }
 
-/// 13 `git_commit` calls from ~/proj/swishx, whose repositories lie one level down, failed with
+/// 13 `git_commit` calls from ~/proj/acme, whose repositories lie one level down, failed with
 /// ".../lib/ads/ads.types.ts is not in a git checkout".
 fn author(agent_id: &str, shared: &[&str]) -> super::super::owners::Author {
     super::super::owners::Author {

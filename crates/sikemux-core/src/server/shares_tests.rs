@@ -139,17 +139,17 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    let parent = dir.path().join("marketingiq");
+    let parent = dir.path().join("shop");
     let single = dir.path().join("terraform");
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::create_dir_all(parent.join("marketingiq-web")).unwrap();
-    std::fs::create_dir_all(parent.join("pharma-video-lab")).unwrap();
+    std::fs::create_dir_all(parent.join("shop-web")).unwrap();
+    std::fs::create_dir_all(parent.join("video-lab")).unwrap();
     std::fs::create_dir_all(&single).unwrap();
 
     let core = Core::new(Default::default(), Some(&data)).unwrap();
-    let swishx = AccountOrg {
-        id: "org-swishx".into(),
-        name: "SwishX".into(),
+    let acme = AccountOrg {
+        id: "org-acme".into(),
+        name: "Acme".into(),
         role: OrgRole::User,
         active: true,
         preview: false,
@@ -157,14 +157,14 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
         logo: None,
     };
     core.account().stand_in(AccountInfo {
-        name: Some("Sujal".into()),
+        name: Some("Sam".into()),
         email: None,
         picture_hash: None,
         staff: false,
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
-        orgs: vec![swishx.clone()],
+        orgs: vec![acme.clone()],
     });
 
     let poly = crate::server::workspace::add_project(&core, AddProjectParams::at(parent))
@@ -179,7 +179,7 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
         &[(
             single_proj.path.clone(),
             Some(ProjectIdentities::Single(
-                "bitbucket.org/benplat/terraform".into(),
+                "bitbucket.org/acme/terraform".into(),
             )),
         )],
     );
@@ -187,13 +187,13 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
 
     let poly_identities = ProjectIdentities::Children(vec![
         ChildRepo {
-            name: "marketingiq-web".into(),
-            rel_path: "marketingiq-web".into(),
-            identity: "bitbucket.org/benplat/marketingiq-web".into(),
+            name: "shop-web".into(),
+            rel_path: "shop-web".into(),
+            identity: "bitbucket.org/acme/shop-web".into(),
         },
         ChildRepo {
-            name: "pharma-video-lab".into(),
-            rel_path: "pharma-video-lab".into(),
+            name: "video-lab".into(),
+            rel_path: "video-lab".into(),
             identity: "deadbeef0123456789abcdef0123456789abcdef".into(),
         },
     ]);
@@ -203,7 +203,7 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
 
     let registry = ShareRegistry {
         orgs: vec![OrgShareList {
-            org: "org-swishx".into(),
+            org: "org-acme".into(),
             members: Vec::new(),
             shares: Vec::new(),
             mine: Vec::new(),
@@ -211,7 +211,7 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
                 id: "rule-1".into(),
                 kind: OrgRepoRuleKind::GitOrg,
                 host: "bitbucket.org".into(),
-                owner: "benplat".into(),
+                owner: "acme".into(),
                 repo: None,
                 created_at: "2026-12-07T00:00:00Z".into(),
             }]),
@@ -219,9 +219,9 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
         }],
     };
 
-    let shown = vec![swishx];
+    let shown = vec![acme];
     let detection = DetectionContext::build(&core, Some(&registry), &shown);
-    let (status, blocked) = detection.project_allow_status("org-swishx", Some(&poly_identities));
+    let (status, blocked) = detection.project_allow_status("org-acme", Some(&poly_identities));
     assert_eq!(status, RepoAllowStatus::Allowed);
     assert!(blocked.is_empty());
 
@@ -230,13 +230,13 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
         &core,
         &shown,
         &folder,
-        "marketingiq",
+        "shop",
         Some(&poly_identities),
         None,
     );
     assert_eq!(suggestions.len(), 1);
-    assert_eq!(suggestions[0].name, "marketingiq-web");
-    assert_eq!(suggestions[0].child_rel.as_deref(), Some("marketingiq-web"));
+    assert_eq!(suggestions[0].name, "shop-web");
+    assert_eq!(suggestions[0].child_rel.as_deref(), Some("shop-web"));
 }
 
 struct MockSharesServer {
@@ -445,31 +445,31 @@ async fn auto_connects_single_and_polyrepo_children_matching_org_allowed_repos()
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let single_dir = dir.path().join("analytics-service");
-    let poly_dir = dir.path().join("swishx-poly");
+    let poly_dir = dir.path().join("acme-poly");
     std::fs::create_dir_all(&data).unwrap();
     init_git_repo(
         &single_dir,
-        Some("git@bitbucket.org:benplat/analytics-service.git"),
+        Some("git@bitbucket.org:acme/analytics-service.git"),
     );
     init_git_repo(
-        &poly_dir.join("marketingiq-web"),
-        Some("git@bitbucket.org:benplat/marketingiq-web.git"),
+        &poly_dir.join("shop-web"),
+        Some("git@bitbucket.org:acme/shop-web.git"),
     );
-    init_git_repo(&poly_dir.join("pharma-video-lab"), None);
+    init_git_repo(&poly_dir.join("video-lab"), None);
 
-    let swishx = account_org("org-swishx", "SwishX", true, false);
+    let acme = account_org("org-acme", "Acme", true, false);
     let initial_registry = ShareRegistry {
         orgs: vec![OrgShareList {
-            org: "org-swishx".into(),
+            org: "org-acme".into(),
             members: Vec::new(),
             shares: Vec::new(),
             mine: Vec::new(),
-            allowed_repos: Some(vec![org_rule("rule-1", "bitbucket.org", "benplat", None)]),
+            allowed_repos: Some(vec![org_rule("rule-1", "bitbucket.org", "acme", None)]),
             pending_repo_requests: None,
         }],
     };
     let server_state = Arc::new(Mutex::new(MockSharesServer::new(
-        std::slice::from_ref(&swishx),
+        std::slice::from_ref(&acme),
         initial_registry.clone(),
     )));
     let base = spawn_mock_shares_server(server_state.clone()).await;
@@ -484,8 +484,8 @@ async fn auto_connects_single_and_polyrepo_children_matching_org_allowed_repos()
         .unwrap();
 
     let single_identity =
-        sikemux_git::remote::normalized_remote("git@bitbucket.org:benplat/analytics-service.git");
-    assert_eq!(single_identity, "bitbucket.org/benplat/analytics-service");
+        sikemux_git::remote::normalized_remote("git@bitbucket.org:acme/analytics-service.git");
+    assert_eq!(single_identity, "bitbucket.org/acme/analytics-service");
 
     set_identities(
         &core,
@@ -498,13 +498,13 @@ async fn auto_connects_single_and_polyrepo_children_matching_org_allowed_repos()
                 poly_proj.path.clone(),
                 Some(ProjectIdentities::Children(vec![
                     ChildRepo {
-                        name: "marketingiq-web".into(),
-                        rel_path: "marketingiq-web".into(),
-                        identity: "bitbucket.org/benplat/marketingiq-web".into(),
+                        name: "shop-web".into(),
+                        rel_path: "shop-web".into(),
+                        identity: "bitbucket.org/acme/shop-web".into(),
                     },
                     ChildRepo {
-                        name: "pharma-video-lab".into(),
-                        rel_path: "pharma-video-lab".into(),
+                        name: "video-lab".into(),
+                        rel_path: "video-lab".into(),
                         identity: "deadbeef0123456789abcdef0123456789abcdef".into(),
                     },
                 ])),
@@ -522,15 +522,15 @@ async fn auto_connects_single_and_polyrepo_children_matching_org_allowed_repos()
 
     assert_eq!(
         shared_with(&core, &single_folder).as_deref(),
-        Some("org-swishx")
+        Some("org-acme")
     );
     assert_eq!(
         shared_with(&core, &poly_folder).as_deref(),
-        Some("org-swishx")
+        Some("org-acme")
     );
     assert_eq!(
         board::shared_children(&core, &poly_folder),
-        Some(vec!["marketingiq-web".to_owned()])
+        Some(vec!["shop-web".to_owned()])
     );
 
     let regs = &server_state.locked().registrations;
@@ -538,7 +538,7 @@ async fn auto_connects_single_and_polyrepo_children_matching_org_allowed_repos()
     assert!(regs.iter().any(|r| r.project == key(&single_identity)));
     assert!(regs
         .iter()
-        .any(|r| r.project == key("bitbucket.org/benplat/marketingiq-web")));
+        .any(|r| r.project == key("bitbucket.org/acme/shop-web")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -552,30 +552,30 @@ async fn explicit_disconnect_and_child_uncheck_opt_out_until_reconnected() {
     std::fs::create_dir_all(&data).unwrap();
     init_git_repo(
         &single_dir,
-        Some("git@bitbucket.org:benplat/analytics-service.git"),
+        Some("git@bitbucket.org:acme/analytics-service.git"),
     );
     init_git_repo(
         &poly_dir.join("api-gateway"),
-        Some("git@bitbucket.org:benplat/api-gateway.git"),
+        Some("git@bitbucket.org:acme/api-gateway.git"),
     );
     init_git_repo(
         &poly_dir.join("cart-service"),
-        Some("git@bitbucket.org:benplat/cart-service.git"),
+        Some("git@bitbucket.org:acme/cart-service.git"),
     );
 
-    let swishx = account_org("org-swishx", "SwishX", true, false);
+    let acme = account_org("org-acme", "Acme", true, false);
     let initial_registry = ShareRegistry {
         orgs: vec![OrgShareList {
-            org: "org-swishx".into(),
+            org: "org-acme".into(),
             members: Vec::new(),
             shares: Vec::new(),
             mine: Vec::new(),
-            allowed_repos: Some(vec![org_rule("rule-1", "bitbucket.org", "benplat", None)]),
+            allowed_repos: Some(vec![org_rule("rule-1", "bitbucket.org", "acme", None)]),
             pending_repo_requests: None,
         }],
     };
     let server_state = Arc::new(Mutex::new(MockSharesServer::new(
-        std::slice::from_ref(&swishx),
+        std::slice::from_ref(&acme),
         initial_registry.clone(),
     )));
     let base = spawn_mock_shares_server(server_state.clone()).await;
@@ -595,7 +595,7 @@ async fn explicit_disconnect_and_child_uncheck_opt_out_until_reconnected() {
             (
                 single_proj.path.clone(),
                 Some(ProjectIdentities::Single(
-                    "bitbucket.org/benplat/analytics-service".into(),
+                    "bitbucket.org/acme/analytics-service".into(),
                 )),
             ),
             (
@@ -604,12 +604,12 @@ async fn explicit_disconnect_and_child_uncheck_opt_out_until_reconnected() {
                     ChildRepo {
                         name: "api-gateway".into(),
                         rel_path: "api-gateway".into(),
-                        identity: "bitbucket.org/benplat/api-gateway".into(),
+                        identity: "bitbucket.org/acme/api-gateway".into(),
                     },
                     ChildRepo {
                         name: "cart-service".into(),
                         rel_path: "cart-service".into(),
-                        identity: "bitbucket.org/benplat/cart-service".into(),
+                        identity: "bitbucket.org/acme/cart-service".into(),
                     },
                 ])),
             ),
@@ -619,11 +619,11 @@ async fn explicit_disconnect_and_child_uncheck_opt_out_until_reconnected() {
     let single_folder = single_proj.path.to_string_lossy().into_owned();
     let poly_folder = poly_proj.path.to_string_lossy().into_owned();
 
-    // First reconcile auto-connects everything matching bitbucket.org/benplat.
+    // First reconcile auto-connects everything matching bitbucket.org/acme.
     reconcile(&core, initial_registry).await;
     assert_eq!(
         shared_with(&core, &single_folder).as_deref(),
-        Some("org-swishx")
+        Some("org-acme")
     );
     assert_eq!(
         board::shared_children(&core, &poly_folder),
@@ -643,7 +643,7 @@ async fn explicit_disconnect_and_child_uncheck_opt_out_until_reconnected() {
         &core,
         sikemux_calls::board::ShareProjectParams {
             project: poly_folder.clone(),
-            org: "org-swishx".into(),
+            org: "org-acme".into(),
             children: Some(vec!["api-gateway".to_owned()]),
         },
     )
@@ -670,7 +670,7 @@ async fn explicit_disconnect_and_child_uncheck_opt_out_until_reconnected() {
         &core,
         sikemux_calls::board::ShareProjectParams {
             project: single_folder.clone(),
-            org: "org-swishx".into(),
+            org: "org-acme".into(),
             children: None,
         },
     )
@@ -678,11 +678,11 @@ async fn explicit_disconnect_and_child_uncheck_opt_out_until_reconnected() {
     .unwrap();
     assert_eq!(
         shared_with(&core, &single_folder).as_deref(),
-        Some("org-swishx")
+        Some("org-acme")
     );
     assert!(!core.peer().shares.opt_out_snapshot().contains(&(
-        "org-swishx".to_owned(),
-        key("bitbucket.org/benplat/analytics-service"),
+        "org-acme".to_owned(),
+        key("bitbucket.org/acme/analytics-service"),
     )));
 }
 
@@ -703,7 +703,7 @@ async fn auto_connect_skips_ambiguous_multi_org_existing_org_and_inactive_or_hid
     );
     init_git_repo(
         &existing_dir,
-        Some("git@bitbucket.org:benplat/owned-by-beta.git"),
+        Some("git@bitbucket.org:acme/owned-by-beta.git"),
     );
     init_git_repo(&inactive_dir, Some("git@github.com:inactive-org/repo.git"));
     init_git_repo(&hidden_dir, Some("git@github.com:hidden-org/repo.git"));
@@ -713,7 +713,7 @@ async fn auto_connect_skips_ambiguous_multi_org_existing_org_and_inactive_or_hid
     let org_inactive = account_org("org-inactive", "PausedOrg", false, false);
     let org_hidden = account_org("org-hidden", "HiddenOrg", true, true);
 
-    let existing_identity = "bitbucket.org/benplat/owned-by-beta";
+    let existing_identity = "bitbucket.org/acme/owned-by-beta";
     let initial_registry = ShareRegistry {
         orgs: vec![
             OrgShareList {
@@ -723,7 +723,7 @@ async fn auto_connect_skips_ambiguous_multi_org_existing_org_and_inactive_or_hid
                 mine: Vec::new(),
                 allowed_repos: Some(vec![
                     org_rule("r-a1", "github.com", "overlap", None),
-                    org_rule("r-a2", "bitbucket.org", "benplat", None),
+                    org_rule("r-a2", "bitbucket.org", "acme", None),
                 ]),
                 pending_repo_requests: None,
             },

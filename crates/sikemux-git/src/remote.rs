@@ -53,8 +53,8 @@ pub fn normalized_remote(url: &str) -> String {
     format!("{host}/{path}").to_lowercase()
 }
 
-/// The `(host, owner)` of a normalized repository identity, such as `("github.com", "swishx")`
-/// from `"github.com/swishx/infra"` or `"github.com/swishx/mono//pkg"`. Returns `None` for
+/// The `(host, owner)` of a normalized repository identity, such as `("github.com", "acme")`
+/// from `"github.com/acme/infra"` or `"github.com/acme/mono//pkg"`. Returns `None` for
 /// root-commit identities or identities without both a host and an owner.
 pub fn identity_git_org(identity: &str) -> Option<(String, String)> {
     let (host, owner, _) = identity_git_repo(identity)?;
@@ -62,8 +62,8 @@ pub fn identity_git_org(identity: &str) -> Option<(String, String)> {
 }
 
 /// The `(host, owner, repo)` of a normalized repository identity, such as
-/// `("github.com", "swishx", "infra")` from `"github.com/swishx/infra"` or
-/// `"github.com/swishx/mono//pkg"`. Returns `None` for root-commit identities or
+/// `("github.com", "acme", "infra")` from `"github.com/acme/infra"` or
+/// `"github.com/acme/mono//pkg"`. Returns `None` for root-commit identities or
 /// identities missing host, owner, or repository name.
 pub fn identity_git_repo(identity: &str) -> Option<(String, String, String)> {
     let repo = identity.split("//").next().unwrap_or(identity);

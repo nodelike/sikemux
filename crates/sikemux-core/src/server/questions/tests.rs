@@ -1532,7 +1532,7 @@ async fn hand_browser_tab_wakes_agent_for_takeover_ask_idle_working_and_transfer
         &core,
         BrowserProfileUpsertParams {
             id: None,
-            name: "SwishX".into(),
+            name: "Acme".into(),
             slug: Some("profile-2".into()),
             description: None,
             access: None,
@@ -1734,7 +1734,7 @@ async fn hand_browser_tab_wakes_agent_for_takeover_ask_idle_working_and_transfer
         );
         assert!(text.contains("Dashboard"), "missing title: {text}");
         assert!(
-            text.contains(&format!("{profile_slug} (SwishX)")),
+            text.contains(&format!("{profile_slug} (Acme)")),
             "missing profile label: {text}"
         );
     }

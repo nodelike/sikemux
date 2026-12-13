@@ -13,7 +13,7 @@ fn fake_sdk(adb_script: &str) -> (TempDir, Android) {
     write_exec(&dir.path().join("platform-tools/adb"), adb_script);
     write_exec(
         &dir.path().join("build-tools/37.0.0/aapt"),
-        "#!/bin/sh\necho \"package: name='com.swishx.academy' versionCode='1'\"\n",
+        "#!/bin/sh\necho \"package: name='com.example.academy' versionCode='1'\"\n",
     );
     let android = Android::with_sdk(dir.path().to_path_buf());
     (dir, android)
@@ -58,7 +58,7 @@ case "$1" in
               echo "{{\"id\":$id,\"type\":\"result\"}}"
               ;;
             *'"type":"tree"'*)
-              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[]}}"
+              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[]}}"
               ;;
             *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
           esac
@@ -96,7 +96,7 @@ esac
         "follow-up tree took {:?}",
         started.elapsed()
     );
-    assert_eq!(tree["elements"][0]["label"], json!("com.swishx.academy"));
+    assert_eq!(tree["elements"][0]["label"], json!("com.example.academy"));
     android.drain();
 }
 
@@ -115,7 +115,7 @@ case "$1" in
   shell)
     shift
     case "$*" in
-      *"resolve-activity"*"LAUNCHER"*) echo "com.swishx.academy/.MainActivity" ;;
+      *"resolve-activity"*"LAUNCHER"*) echo "com.example.academy/.MainActivity" ;;
       *"pidof"*)
         step=$(cat '{step}')
         step=$((step + 1))
@@ -126,7 +126,7 @@ case "$1" in
           echo "2002"
         fi
         ;;
-      *"am start"*) echo "Stopping: com.swishx.academy" ;;
+      *"am start"*) echo "Stopping: com.example.academy" ;;
     esac
     ;;
 esac
@@ -138,7 +138,7 @@ esac
     let launched = android
         .request(
             "launch",
-            fields(json!({ "udid": "adb:pixel", "bundleId": "com.swishx.academy" })),
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
             Duration::from_secs(5),
         )
         .await
@@ -146,7 +146,7 @@ esac
     assert_eq!(launched["pid"], json!(2002));
     let ran = std::fs::read_to_string(&log).unwrap();
     assert!(
-        ran.contains("am start -S -n 'com.swishx.academy/.MainActivity'"),
+        ran.contains("am start -S -n 'com.example.academy/.MainActivity'"),
         "launch must pass -S to force-stop and relaunch: {ran}"
     );
 }
@@ -173,7 +173,7 @@ case "$1" in
         ;;
       *"pm path"*)
         if [ "$(cat '{state}')" != "not-installed" ]; then
-          echo "package:/data/app/com.swishx.academy/base.apk"
+          echo "package:/data/app/com.example.academy/base.apk"
         else
           exit 1
         fi
@@ -208,7 +208,7 @@ esac
         )
         .await
         .expect("reinstall fallback");
-    assert_eq!(reinstalled["bundleId"], json!("com.swishx.academy"));
+    assert_eq!(reinstalled["bundleId"], json!("com.example.academy"));
     assert_eq!(reinstalled["reinstalled"], json!(true));
     assert!(
         reinstalled["note"]
@@ -294,12 +294,12 @@ case "$1" in
             c=$((c + 1))
             printf '%s' "$c" > '{checks}'
             if [ "$c" -ge 3 ]; then
-              echo "package:/data/app/com.swishx.academy/base.apk"
+              echo "package:/data/app/com.example.academy/base.apk"
             else
               exit 1
             fi
             ;;
-          present) echo "package:/data/app/com.swishx.academy/base.apk" ;;
+          present) echo "package:/data/app/com.example.academy/base.apk" ;;
           *) exit 1 ;;
         esac
         ;;
@@ -345,7 +345,7 @@ esac
         )
         .await
         .expect("should settle once pm path appears");
-    assert_eq!(settled["bundleId"], json!("com.swishx.academy"));
+    assert_eq!(settled["bundleId"], json!("com.example.academy"));
     assert!(settled.get("reinstalled").is_none(), "{settled}");
     assert!(!std::fs::read_to_string(&log).unwrap().contains("uninstall"));
 
@@ -360,7 +360,7 @@ esac
         )
         .await
         .expect("should recover via clean reinstall");
-    assert_eq!(recovered["bundleId"], json!("com.swishx.academy"));
+    assert_eq!(recovered["bundleId"], json!("com.example.academy"));
     assert_eq!(recovered["reinstalled"], json!(true));
     assert!(
         recovered["note"]
@@ -369,7 +369,7 @@ esac
         "{recovered}"
     );
     let ran = std::fs::read_to_string(&log).unwrap();
-    assert!(ran.contains("uninstall com.swishx.academy"), "{ran}");
+    assert!(ran.contains("uninstall com.example.academy"), "{ran}");
     assert!(ran.contains("install --no-streaming -t -g"), "{ran}");
 
     // Case C: even after clean reinstall, package stays missing -> errors instead of lying with Success.
@@ -418,7 +418,7 @@ case "$1" in
           t=$((t + 1))
           printf '%s' "$t" > '{tries}'
           if [ "$t" -ge 3 ]; then
-            echo "com.swishx.academy/.MainActivity"
+            echo "com.example.academy/.MainActivity"
           else
             echo "No activity found"
           fi
@@ -431,7 +431,7 @@ case "$1" in
         if [ "$m" = "not-installed" ]; then
           exit 1
         else
-          echo "package:/data/app/com.swishx.academy/base.apk"
+          echo "package:/data/app/com.example.academy/base.apk"
         fi
         ;;
       *"pidof"*) echo "3030" ;;
@@ -451,7 +451,7 @@ esac
     let launched = android
         .request(
             "launch",
-            fields(json!({ "udid": "adb:pixel", "bundleId": "com.swishx.academy" })),
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
             Duration::from_secs(5),
         )
         .await
@@ -464,7 +464,7 @@ esac
     let missing = android
         .request(
             "launch",
-            fields(json!({ "udid": "adb:pixel", "bundleId": "com.swishx.academy" })),
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
             Duration::from_secs(5),
         )
         .await
@@ -481,7 +481,7 @@ esac
     let no_launcher = android
         .request(
             "launch",
-            fields(json!({ "udid": "adb:pixel", "bundleId": "com.swishx.academy" })),
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
             Duration::from_secs(5),
         )
         .await
@@ -604,7 +604,7 @@ case "$*" in
           if [ "$count" -eq 2 ]; then
             echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"\",\"bounds\":[0,0,1080,2400],\"nodes\":[]}}"
           else
-            echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Open PDF\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1080,\"height\":2400,\"density\":420,\"rotation\":0}}}}"
+            echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Open PDF\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1080,\"height\":2400,\"density\":420,\"rotation\":0}}}}"
           fi
           ;;
         *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
@@ -641,7 +641,7 @@ esac
         )
         .await
         .expect("tree recovers after stale System reader");
-    assert_eq!(tree["elements"][0]["label"], json!("com.swishx.academy"));
+    assert_eq!(tree["elements"][0]["label"], json!("com.example.academy"));
     assert_eq!(tree["elements"][0]["children"].as_array().unwrap().len(), 1);
     assert_eq!(std::fs::read_to_string(&starts).unwrap().trim(), "3");
 }
@@ -649,18 +649,18 @@ esac
 #[test]
 fn package_sizes_sort_format_and_enrich_storage_error() {
     let raw = "\
-98144 com.swishx.academy
+98144 com.example.academy
 512 com.example.tiny
 0 com.example.unknown
 262144 com.nodelike.sikemux.mobile.dev
-104820 com.swishx.app
+104820 com.example.app
 204800 com.nodelike.sikemux.mobile
 15360 com.example.extra
 ";
     let packages = parse_package_sizes(raw);
     assert_eq!(
         format_package_sizes(&packages),
-        "com.nodelike.sikemux.mobile.dev (256 MB), com.nodelike.sikemux.mobile (200 MB), com.swishx.app (102 MB), com.swishx.academy (96 MB), com.example.extra (15 MB), +2 more"
+        "com.nodelike.sikemux.mobile.dev (256 MB), com.nodelike.sikemux.mobile (200 MB), com.example.app (102 MB), com.example.academy (96 MB), com.example.extra (15 MB), +2 more"
     );
     assert_eq!(
         format_package_sizes(&[
@@ -719,7 +719,7 @@ case "$1" in
       *"pm list packages -3 -f"*)
         echo probe >> '{pkg_probes}'
         printf '262144 com.nodelike.sikemux.mobile.dev\n'
-        printf '104820 com.swishx.app\n'
+        printf '104820 com.example.app\n'
         ;;
       "pm trim-caches 1G") ;;
       *"pm path"*) exit 1 ;;
@@ -752,7 +752,7 @@ esac
         warning.contains("149 MB free")
             && warning.contains("98% used")
             && warning.contains("com.nodelike.sikemux.mobile.dev (256 MB)")
-            && warning.contains("com.swishx.app (102 MB)"),
+            && warning.contains("com.example.app (102 MB)"),
         "{warning}"
     );
 
@@ -768,7 +768,7 @@ esac
         err.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE")
             && err.contains("149 MB free")
             && err.contains("com.nodelike.sikemux.mobile.dev (256 MB)")
-            && err.contains("com.swishx.app (102 MB)")
+            && err.contains("com.example.app (102 MB)")
             && err.contains("sim uninstall <bundleId>"),
         "{err}"
     );
@@ -836,7 +836,7 @@ esac
     android
         .request(
             "terminate",
-            fields(json!({ "udid": "adb:pixel", "bundleId": "com.swishx.academy" })),
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
             Duration::from_secs(5),
         )
         .await
@@ -868,7 +868,7 @@ esac
     let unplugged = android
         .request(
             "terminate",
-            fields(json!({ "udid": "adb:pixel", "bundleId": "com.swishx.academy" })),
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
             Duration::from_secs(5),
         )
         .await
@@ -884,7 +884,7 @@ esac
     let unauth = android
         .request(
             "terminate",
-            fields(json!({ "udid": "adb:pixel", "bundleId": "com.swishx.academy" })),
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
             Duration::from_secs(5),
         )
         .await
@@ -953,7 +953,7 @@ esac
             .request(
                 "logs",
                 fields(
-                    json!({ "udid": "adb:pixel", "process": "com.swishx.academy", "limit": 50 }),
+                    json!({ "udid": "adb:pixel", "process": "com.example.academy", "limit": 50 }),
                 ),
                 Duration::from_secs(5),
             )
@@ -1016,7 +1016,7 @@ case "$1" in
           d=$(cat '{density}')
           case "$line" in
             *'"type":"tree"'*)
-              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[],\"display\":{{\"width\":1080,\"height\":2400,\"density\":$d,\"rotation\":0}}}}"
+              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[],\"display\":{{\"width\":1080,\"height\":2400,\"density\":$d,\"rotation\":0}}}}"
               ;;
             *'"type":"screenshot"'*)
               printf '%s\n' "$line" > '{last_shot_req}'
@@ -1228,7 +1228,7 @@ case "$1" in
     shift
     case "$*" in
       "true") ;;
-      *"pm path"*) echo "package:/data/app/com.swishx.academy/base.apk" ;;
+      *"pm path"*) echo "package:/data/app/com.example.academy/base.apk" ;;
     esac
     ;;
   install)
@@ -1256,7 +1256,7 @@ esac
         )
         .await
         .expect("install should recover from transient device offline");
-    assert_eq!(installed["bundleId"], json!("com.swishx.academy"));
+    assert_eq!(installed["bundleId"], json!("com.example.academy"));
     assert_eq!(std::fs::read_to_string(&tries).unwrap(), "2");
 
     // Unplugged device still fails fast without spinning.
@@ -1499,7 +1499,7 @@ case "$1" in
           id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
           case "$line" in
             *'"type":"tree"'*)
-              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Continue\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1080,\"height\":2400,\"density\":420,\"rotation\":0}}}}"
+              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.example.academy\",\"bounds\":[0,0,1080,2400],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Continue\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1080,\"height\":2400,\"density\":420,\"rotation\":0}}}}"
               ;;
             *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
           esac
@@ -1521,7 +1521,7 @@ esac
         )
         .await
         .expect("tree should transparently respawn helper across LMK/UiAutomation contention");
-    assert_eq!(tree["elements"][0]["label"], json!("com.swishx.academy"));
+    assert_eq!(tree["elements"][0]["label"], json!("com.example.academy"));
     assert_eq!(std::fs::read_to_string(&starts).unwrap(), "3");
     android.drain();
 }

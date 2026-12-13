@@ -594,7 +594,7 @@ mod tests {
     #[test]
     fn a_linked_hosts_worker_shows_only_in_the_rail_of_the_project_it_was_started_in() {
         let sikemux = "/Users/nodelike/proj/pers/sikemux";
-        let marketingiq = "/Users/nodelike/proj/swishx/marketingiq";
+        let other = "/Users/nodelike/proj/acme/shop-web";
         let (temple, nexus) = (worker("temple", sikemux), worker("nexus", sikemux));
         let workers = || vec![(&Place::This, &temple), (&Place::This, &nexus)];
         let rail = |project: &str| {
@@ -603,7 +603,7 @@ mod tests {
                 .map(|worker| worker.shown.agent_id.clone())
                 .collect::<Vec<_>>()
         };
-        assert!(rail(marketingiq).is_empty());
+        assert!(rail(other).is_empty());
         assert_eq!(rail(sikemux), ["agent-temple", "agent-nexus"]);
     }
 

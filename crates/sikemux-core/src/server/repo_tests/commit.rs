@@ -731,7 +731,7 @@ async fn a_watched_shared_checkout_flushes_the_callers_bash_edit_before_grace() 
     assert_eq!(left[0]["path"], "UntouchedByBash.kt");
 }
 
-/// @Ashiro worked in child-repo worktree `marketingiq-web.worktrees/story-in-input` under a
+/// @Ashiro worked in child-repo worktree `acme-web.worktrees/story-in-input` under a
 /// non-git polyrepo parent while its session cwd briefly moved to non-git
 /// `notes/ads-studio/story-in-input`: `git_commit` with `paths` fell back to snapshotting the
 /// large non-git folder ("folder exceeds 512 MB") instead of resolving the git worktree.

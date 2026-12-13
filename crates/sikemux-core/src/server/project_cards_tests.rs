@@ -336,14 +336,14 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
                     org_id: None,
                     chief: None,
                     // Even if a fenced org space is listed in overlap_spaces, it must be ignored.
-                    overlap_spaces: vec!["space-swishx".into()],
+                    overlap_spaces: vec!["space-acme".into()],
                 },
                 SpaceInfo {
-                    id: "space-swishx".into(),
-                    name: "SwishX".into(),
+                    id: "space-acme".into(),
+                    name: "Acme".into(),
                     icon: "briefcase".into(),
                     browser_profile: None,
-                    org_id: Some("org-swishx".into()),
+                    org_id: Some("org-acme".into()),
                     chief: None,
                     overlap_spaces: vec!["space-personal".into()],
                 },
@@ -371,11 +371,11 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
         "export default { async redirects() { return [{ destination: 'https://nodelike.com', has: [{ type: 'host', value: 'kishorely.com' }] }]; } };",
     )
     .unwrap();
-    let swishx_dir = make_proj("swishx-secret-api");
-    std::fs::write(swishx_dir.join("CNAME"), "secret.swishx.internal.com\n").unwrap();
+    let acme_dir = make_proj("acme-secret-api");
+    std::fs::write(acme_dir.join("CNAME"), "secret.acme.internal.example\n").unwrap();
     std::fs::write(
-        swishx_dir.join("README.md"),
-        "# swishx-secret-api\n\nConfidential org backend.\n",
+        acme_dir.join("README.md"),
+        "# acme-secret-api\n\nConfidential org backend.\n",
     )
     .unwrap();
 
@@ -388,7 +388,7 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
     let portfolio = add_project(&core, AddProjectParams::at(portfolio_dir.clone()))
         .await
         .unwrap();
-    let swishx = add_project(&core, AddProjectParams::at(swishx_dir.clone()))
+    let acme = add_project(&core, AddProjectParams::at(acme_dir.clone()))
         .await
         .unwrap();
 
@@ -396,7 +396,7 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
         (&sikemux, "space-personal"),
         (&benchnode, "space-personal"),
         (&portfolio, "space-personal"),
-        (&swishx, "space-swishx"),
+        (&acme, "space-acme"),
     ] {
         update_project(
             &core,
@@ -410,7 +410,7 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
         .set_chief(&sikemux.id, "chief-sikemux", 1)
         .unwrap();
 
-    // Add Personal space memory and SwishX org space memory.
+    // Add Personal space memory and Acme org space memory.
     person_add(
         &core,
         Peer::App,
@@ -450,9 +450,9 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
         &core,
         Peer::App,
         MemoryAddParams {
-            project: swishx.path.to_string_lossy().into_owned(),
+            project: acme.path.to_string_lossy().into_owned(),
             entry: NewMemory::Knowledge {
-                text: "SwishX internal production secret policy.".into(),
+                text: "Acme internal production secret policy.".into(),
                 about: Vec::new(),
                 sensitive: false,
                 check: None,
@@ -480,7 +480,7 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
     assert_eq!(ctx.space_id, "space-personal");
     assert_eq!(ctx.name, "Personal");
     assert!(!ctx.is_org_fenced);
-    assert_eq!(ctx.fenced_spaces, vec!["SwishX".to_owned()]);
+    assert_eq!(ctx.fenced_spaces, vec!["Acme".to_owned()]);
     assert!(ctx.overlap_spaces.is_empty());
     assert_eq!(ctx.preview_for_project.as_deref(), Some("sikemux"));
     assert_eq!(
@@ -516,7 +516,7 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
     );
 
     // Verify chief_preview contains exact workspace_directory_untold text + Space (Personal): block,
-    // omits sikemux itself, and excludes all fenced SwishX details.
+    // omits sikemux itself, and excludes all fenced Acme details.
     let untold = super::super::chief::workspace_directory_untold(&core, "chief-sikemux")
         .expect("first chief turn receives workspace directory");
     assert!(ctx.chief_preview.starts_with(&untold.text));
@@ -526,12 +526,12 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
         .chief_preview
         .contains("nodelike.com belongs to react-portfolio."));
     assert!(!ctx.chief_preview.contains("(chief:sikemux)"));
-    assert!(!ctx.chief_preview.contains("swishx-secret-api"));
-    assert!(!ctx.chief_preview.contains("secret.swishx.internal.com"));
+    assert!(!ctx.chief_preview.contains("acme-secret-api"));
+    assert!(!ctx.chief_preview.contains("secret.acme.internal.example"));
     assert!(!ctx.chief_preview.contains("Confidential org backend"));
     assert!(!ctx
         .chief_preview
-        .contains("SwishX internal production secret policy"));
+        .contains("Acme internal production secret policy"));
     assert_eq!(
         ctx.preview_tokens,
         ctx.chief_preview.chars().count().div_ceil(4) as u32
@@ -668,23 +668,23 @@ async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
         vec!["next.config.mjs".to_owned()]
     );
 
-    // Verify SwishX org-fenced context stays isolated from Personal.
+    // Verify Acme org-fenced context stays isolated from Personal.
     let org_ctx = read_space_context(
         &core,
         SpaceContextParams {
-            space_id: Some("space-swishx".into()),
+            space_id: Some("space-acme".into()),
             project: None,
         },
     )
     .await
     .unwrap()
-    .expect("SwishX space exists");
+    .expect("Acme space exists");
     assert!(org_ctx.is_org_fenced);
-    assert_eq!(org_ctx.org_id.as_deref(), Some("org-swishx"));
+    assert_eq!(org_ctx.org_id.as_deref(), Some("org-acme"));
     assert_eq!(org_ctx.fenced_spaces, vec!["Personal".to_owned()]);
     assert!(org_ctx
         .chief_preview
-        .contains("SwishX internal production secret policy"));
+        .contains("Acme internal production secret policy"));
     assert!(!org_ctx.chief_preview.contains("benchnode"));
     assert!(!org_ctx.chief_preview.contains("Ask before buying a domain"));
 

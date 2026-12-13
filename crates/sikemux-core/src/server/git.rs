@@ -622,9 +622,7 @@ mod tests {
     fn git_config_moved_detects_root_child_and_rescan() {
         assert!(git_config_moved(None));
         assert!(git_config_moved(Some(&[".git/config".to_owned()])));
-        assert!(git_config_moved(Some(&[
-            "marketingiq-web/.git/config".to_owned()
-        ])));
+        assert!(git_config_moved(Some(&["acme-web/.git/config".to_owned()])));
         assert!(!git_config_moved(Some(&[
             "nested/deep/.git/config".to_owned()
         ])));
