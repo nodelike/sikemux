@@ -115,8 +115,20 @@ pub(crate) struct Copies {
 impl Copies {
     pub(super) fn new(data_dir: Option<&Path>) -> Self {
         let kept = Kept::new(data_dir, KEPT_FILE);
+        let mut heard: BTreeMap<String, Vec<Held>> = kept.load();
+        let mut pruned = false;
+        for projects in heard.values_mut() {
+            let before = projects.len();
+            projects.retain(|held| !crate::server::workspace::is_managed_host_mirror(&held.path));
+            if projects.len() != before {
+                pruned = true;
+            }
+        }
+        if pruned {
+            kept.save(&heard);
+        }
         Self {
-            heard: Mutex::new(kept.load()),
+            heard: Mutex::new(heard),
             mirrors: Mutex::default(),
             kept,
             told: Mutex::default(),
@@ -251,6 +263,9 @@ impl Copies {
             };
             let away = core.hosts().connected(&link.id).is_none();
             for project in held {
+                if crate::server::workspace::is_managed_host_mirror(&project.path) {
+                    continue;
+                }
                 let copy = ProjectCopy {
                     host: link.id.clone(),
                     host_name: link.name.clone(),
@@ -356,6 +371,7 @@ pub(super) fn holds_copy(core: &Core, identity: &str) -> bool {
 fn held_here(core: &Core) -> Vec<Held> {
     let ids_from = crate::server::memory::free_here(core);
     (core.workspaces().projects().into_iter())
+        .filter(|project| !crate::server::workspace::is_managed_host_mirror(&project.path))
         .map(|project| {
             let path_str = project.path.to_string_lossy();
             let git = core.git().shown(&path_str).1;
@@ -431,7 +447,10 @@ pub(crate) fn share(core: &Arc<Core>) {
 }
 
 /// `host` told this one what it holds.
-pub(super) fn heard(core: &Core, host: &str, params: HeldParams) -> Answer {
+pub(super) fn heard(core: &Core, host: &str, mut params: HeldParams) -> Answer {
+    params
+        .projects
+        .retain(|held| !crate::server::workspace::is_managed_host_mirror(&held.path));
     let copies = &core.hosts().copies;
     copies
         .mirrors
@@ -503,5 +522,181 @@ fn stand_down(core: &Core) {
             "sikemux core: @Chief of {} stood down for {}'s",
             project.name, home.host_name
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::remote::StoredLink;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+    use sikemux_calls::remote::AdmittedBy;
+
+    fn held(id: &str, name: &str, path: &str, identity: Option<&str>, copy: bool) -> Held {
+        Held {
+            id: id.into(),
+            name: name.into(),
+            path: PathBuf::from(path),
+            identity: identity.map(str::to_owned),
+            root_commit: None,
+            git: None,
+            chief: None,
+            chief_count: 0,
+            chief_wrote: 0,
+            ids_from: 0,
+            copy,
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_host_mirrors_never_leak_into_elsewhere_or_copies_while_remote_projects_stay() {
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let peer_id = "e541fbff2eccd2bc8776ecb571f812085bdef2b5e5017851645c99eac13de4c3";
+
+        // Seed a stale host-copies.json containing a leaked host-projects mirror with a fresh
+        // ws: identity and copy: false, alongside a legitimate remote-only project.
+        let stale: BTreeMap<String, Vec<Held>> = BTreeMap::from([(
+            peer_id.to_owned(),
+            vec![
+                held(
+                    "leaked-id",
+                    "personal-records-2943e4a3f0a9",
+                    "/home/nodelike/.local/share/com.nodelike.sikemux/host-projects/personal-records-2943e4a3f0a9",
+                    Some("ws:11111111-2222-3333-4444-555555555555"),
+                    false,
+                ),
+                held(
+                    "solo-id",
+                    "solo-remote",
+                    "/home/nodelike/proj/pers/solo-remote",
+                    Some("ws:99999999-aaaa-bbbb-cccc-dddddddddddd"),
+                    false,
+                ),
+            ],
+        )]);
+        std::fs::write(
+            data_dir.path().join(KEPT_FILE),
+            serde_json::to_vec(&stale).expect("encode stale host-copies"),
+        )
+        .expect("write stale host-copies");
+
+        let core = Core::new(Default::default(), Some(data_dir.path())).expect("core");
+        {
+            let mut inner = core.remote().inner.locked();
+            inner.stored.owner = Some("user_2test".into());
+            inner.stored.enabled = true;
+        }
+        core.remote()
+            .add_link(
+                StoredLink {
+                    id: peer_id.to_owned(),
+                    name: "nexus".into(),
+                    platform: "linux".into(),
+                    kind: None,
+                    addresses: Vec::new(),
+                    linked_at: 0,
+                    last_seen: None,
+                },
+                AdmittedBy::Ticket,
+            )
+            .expect("add link");
+
+        let local_repo = data_dir.path().join("personal-records");
+        std::fs::create_dir_all(&local_repo).expect("local repo dir");
+        let added =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(local_repo.clone()))
+                .await
+                .expect("add local project");
+        core.workspaces().set_identities(vec![(
+            added.path.clone(),
+            Some("github.com/nodelike/personal-records".into()),
+        )]);
+
+        // Startup load must self-heal the persisted host-copies.json immediately.
+        let mut on_boot = core.workspaces().view();
+        core.hosts().copies.fold(&core, &mut on_boot);
+        assert_eq!(on_boot.elsewhere.len(), 1);
+        assert_eq!(on_boot.elsewhere[0].name, "solo-remote");
+        let persisted: BTreeMap<String, Vec<Held>> = serde_json::from_slice(
+            &std::fs::read(data_dir.path().join(KEPT_FILE)).expect("read cleaned host-copies"),
+        )
+        .expect("decode cleaned host-copies");
+        assert_eq!(persisted[peer_id].len(), 1);
+        assert_eq!(persisted[peer_id][0].name, "solo-remote");
+
+        // An un-upgraded peer re-sending managed mirrors (Unix, Windows, host-workspaces) must
+        // never re-introduce duplicates into elsewhere or project.copies, while legitimate
+        // remote projects (both matching-identity copies and remote-only ws: projects) remain.
+        heard(
+            &core,
+            peer_id,
+            HeldParams {
+                projects: vec![
+                    held(
+                        "leaked-unix",
+                        "personal-records-2943e4a3f0a9",
+                        "/home/nodelike/.local/share/com.nodelike.sikemux/host-projects/personal-records-2943e4a3f0a9",
+                        Some("ws:22222222-3333-4444-5555-666666666666"),
+                        false,
+                    ),
+                    held(
+                        "leaked-win",
+                        "personal-records-2943e4a3f0a9",
+                        r"C:\Users\dev\AppData\Roaming\com.nodelike.sikemux\host-projects\personal-records-2943e4a3f0a9",
+                        Some("github.com/nodelike/personal-records"),
+                        true,
+                    ),
+                    held(
+                        "leaked-ws",
+                        "agent-1",
+                        "/home/nodelike/.local/share/com.nodelike.sikemux/host-workspaces/scratch-0123456789ab/agent-1",
+                        Some("ws:33333333-4444-5555-6666-777777777777"),
+                        false,
+                    ),
+                    held(
+                        "real-copy",
+                        "personal-records",
+                        "/home/nodelike/proj/pers/personal-records",
+                        Some("github.com/nodelike/personal-records"),
+                        false,
+                    ),
+                    held(
+                        "solo-id",
+                        "solo-remote",
+                        "/home/nodelike/proj/pers/solo-remote",
+                        Some("ws:99999999-aaaa-bbbb-cccc-dddddddddddd"),
+                        false,
+                    ),
+                ],
+                mirrors: Vec::new(),
+            },
+        )
+        .expect("heard");
+
+        let mut folded = core.workspaces().view();
+        core.hosts().copies.fold(&core, &mut folded);
+
+        assert_eq!(folded.elsewhere.len(), 1);
+        assert_eq!(folded.elsewhere[0].name, "solo-remote");
+        assert_eq!(folded.projects.len(), 1);
+        assert_eq!(folded.projects[0].copies.len(), 1);
+        assert_eq!(
+            folded.projects[0].copies[0].path,
+            PathBuf::from("/home/nodelike/proj/pers/personal-records")
+        );
+
+        // Producer-side held_here must also exclude any managed mirror even if added directly.
+        let mirror_dir = data_dir
+            .path()
+            .join("host-projects")
+            .join("personal-records-2943e4a3f0a9");
+        std::fs::create_dir_all(&mirror_dir).expect("mirror dir");
+        let _ = crate::server::workspace::add_project(&core, AddProjectParams::at(mirror_dir))
+            .await
+            .expect("add mirror directly");
+        let advertised = held_here(&core);
+        assert_eq!(advertised.len(), 1);
+        assert_eq!(advertised[0].path, local_repo);
     }
 }

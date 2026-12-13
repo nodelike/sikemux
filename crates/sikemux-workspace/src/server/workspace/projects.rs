@@ -256,6 +256,9 @@ impl Workspaces {
     /// started there.
     pub fn project_for(&self, cwd: &Path) -> CoreResult<String> {
         let path = PathBuf::from(self.project_of(cwd));
+        if is_managed_host_mirror(cwd) || is_managed_host_mirror(&path) {
+            return Err("managed host mirrors are not standalone projects".into());
+        }
         Ok(self.add_project(path, None, None, None)?.id)
     }
 
@@ -731,6 +734,38 @@ impl Workspaces {
 /// The project an agent working in `cwd` belongs to: the app's project that
 /// holds it, else `cwd` itself. A folder in a git worktree counts as the same
 /// folder in the main checkout.
+/// Whether `name` matches `<slug>-<12-lowercase-hex>` (or its `.worktrees` sibling),
+/// the directory shape created for managed remote mirrors under `host-projects/` and
+/// `host-workspaces/`.
+fn is_managed_mirror_folder(name: &str) -> bool {
+    let stem = name.strip_suffix(".worktrees").unwrap_or(name);
+    let Some((prefix, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && hash.len() == 12
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `path` points to or inside a managed remote host mirror under
+/// `host-projects/<slug>-<12-hex>` or `host-workspaces/<slug>-<12-hex>`.
+pub fn is_managed_host_mirror(path: &Path) -> bool {
+    // Split on both separators so remote Windows paths match on Unix peers and vice versa.
+    let raw = path.to_string_lossy();
+    let mut prev: Option<&str> = None;
+    for part in raw.split(['/', '\\']).filter(|part| !part.is_empty()) {
+        if matches!(prev, Some("host-projects" | "host-workspaces"))
+            && is_managed_mirror_folder(part)
+        {
+            return true;
+        }
+        prev = Some(part);
+    }
+    false
+}
+
 pub fn project_of(cwd: &Path, projects: &[PathBuf]) -> String {
     let canonical =
         |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
