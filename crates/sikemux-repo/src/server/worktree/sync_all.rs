@@ -28,20 +28,17 @@ pub async fn sync_all(
 }
 
 fn sync_all_blocking(core: &Core, params: &SyncAllWorktreesParams) -> SyncAllWorktreesResult {
-    let resolved_project = {
-        let by_path = core.workspaces().project_of(Path::new(&params.project));
-        if by_path.is_empty() {
-            params.project.clone()
-        } else {
-            by_path
+    // The caller names the project by its id or by a folder in it; an agent carries its id.
+    let workspaces = core.workspaces();
+    let (project_id, project_path) = match workspaces.project_info(&params.project) {
+        Some(info) => (info.id, info.path),
+        None => {
+            let folder = workspaces.project_of(Path::new(&params.project));
+            workspaces
+                .project_holding(&folder)
+                .unwrap_or_else(|_| (params.project.clone(), PathBuf::from(folder)))
         }
     };
-
-    let project_path = core
-        .workspaces()
-        .project_info(&resolved_project)
-        .map(|info| info.path)
-        .unwrap_or_else(|| PathBuf::from(&resolved_project));
 
     let base_branch = Git::quick(&project_path)
         .trimmed(&["symbolic-ref", "--short", "-q", "HEAD"])
@@ -56,7 +53,7 @@ fn sync_all_blocking(core: &Core, params: &SyncAllWorktreesParams) -> SyncAllWor
         let Some(agent) = core.workspaces().agent(&agent_id) else {
             continue;
         };
-        if agent.project != resolved_project {
+        if agent.project != project_id {
             continue;
         }
         let Some(worktree) = agent.worktree.clone() else {
@@ -167,7 +164,7 @@ fn sync_all_blocking(core: &Core, params: &SyncAllWorktreesParams) -> SyncAllWor
     }
 
     SyncAllWorktreesResult {
-        project: resolved_project,
+        project: project_path.to_string_lossy().into_owned(),
         base_branch,
         base_sha,
         synced,
