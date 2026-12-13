@@ -403,6 +403,16 @@ async function mergeVaultAndMods(
     .set({ user_id: targetUserId })
     .where("user_id", "=", sourceUserId)
     .execute();
+  for (const table of [
+    "vault_personal_entries",
+    "vault_personal_docs",
+    "vault_host_modes",
+  ] as const)
+    await trx
+      .updateTable(table)
+      .set({ user_id: targetUserId })
+      .where("user_id", "=", sourceUserId)
+      .execute();
 
   if (sourceModCounter) {
     await trx

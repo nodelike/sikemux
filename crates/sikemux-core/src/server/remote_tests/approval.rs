@@ -64,6 +64,10 @@ pub(super) async fn accounts_server(hosts: Vec<String>) -> (String, Asked) {
                     let (status, answer) = match request.as_str() {
                         "GET /v1/devices?role=host" => ("200 OK", listed),
                         "GET /v1/devices?role=client" => ("200 OK", r#"{"devices":[]}"#.into()),
+                        "GET /v1/vault/personal" => (
+                            "200 OK",
+                            r#"{"entries":[],"docs":[],"used":0,"quota":0,"modes":[]}"#.into(),
+                        ),
                         path if path.starts_with("DELETE ") => ("404 Not Found", "{}".into()),
                         path if path.ends_with("/join") => ("503 Service Unavailable", "{}".into()),
                         _ => ("200 OK", "{}".into()),
@@ -383,6 +387,10 @@ async fn account_vault_automatically_rotates_v2_wrap_to_v3_and_converges() {
                                 .collect();
                             ("200 OK", json!({ "devices": devices }).to_string())
                         }
+                        "GET /v1/vault/personal" => (
+                            "200 OK",
+                            r#"{"entries":[],"docs":[],"used":0,"quota":0,"modes":[]}"#.into(),
+                        ),
                         "PUT /v1/vault/pq-key" => {
                             let pq = parsed["pqKey"].as_str().unwrap().to_owned();
                             let sig = parsed["signature"].as_str().unwrap().to_owned();

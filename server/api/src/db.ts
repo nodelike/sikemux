@@ -33,6 +33,7 @@ import type {
   StashLink,
   StashPreview,
   StashTarget,
+  VaultHostMode,
 } from "@sikemux/protocol";
 import pg from "pg";
 
@@ -384,6 +385,31 @@ export interface Tables {
     at: ColumnType<string, number, number>;
     signature: string;
     introduction: string | null;
+  };
+  vault_personal_entries: {
+    user_id: string;
+    id: string;
+    generation: number;
+    sealed: string;
+    revision: number;
+    updated_by: string;
+    updated_at: ColumnType<Date, never, Date>;
+  };
+  vault_personal_docs: {
+    user_id: string;
+    id: string;
+    stored_as: string;
+    size: ColumnType<string, number, number>;
+    revision: number;
+    updated_by: string;
+    updated_at: ColumnType<Date, never, Date>;
+  };
+  vault_host_modes: {
+    user_id: string;
+    host_key: string;
+    mode: VaultHostMode;
+    set_by: string;
+    set_at: ColumnType<Date, never, Date>;
   };
   org_vault_vouches: {
     org_id: string;

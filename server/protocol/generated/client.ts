@@ -133,7 +133,11 @@ import type {
   VaultEntry,
   VaultEntryId,
   VaultEntryPut,
+  VaultHostModePut,
   VaultKeysAdd,
+  VaultPersonal,
+  VaultPersonalEntry,
+  VaultPersonalEntryPut,
   VaultPqKeyPut,
   VaultRevisionParam,
   VaultRotate,
@@ -619,6 +623,40 @@ export function apiClient(send: Send) {
     /** Which agents on which hosts used the vault's entries in the last 30 days. */
     listVaultUses: (query: { entry?: VaultEntryId } = {}) =>
       send<VaultUses>("GET", `/v1/vault/uses${search(query)}`),
+    /** The person's own vault: its sealed items, its sealed documents' sizes, how much it uses and may use, and how each host keeps it. */
+    getVaultPersonal: () => send<VaultPersonal>("GET", `/v1/vault/personal`),
+    /** Add an item to the person's own vault, or replace one. */
+    putVaultPersonalEntry: (id: string, body: VaultPersonalEntryPut) =>
+      send<VaultPersonalEntry>(
+        "PUT",
+        `/v1/vault/personal/entries/${encodeURIComponent(id)}`,
+        body,
+      ),
+    /** Take an item out of the person's own vault, with its document. */
+    deleteVaultPersonalEntry: (
+      id: string,
+      query: { revision?: VaultRevisionParam } = {},
+    ) =>
+      send<void>(
+        "DELETE",
+        `/v1/vault/personal/entries/${encodeURIComponent(id)}${search(query)}`,
+      ),
+    /** Take a document out of the person's own vault. */
+    deleteVaultPersonalDoc: (
+      id: string,
+      query: { revision?: VaultRevisionParam } = {},
+    ) =>
+      send<void>(
+        "DELETE",
+        `/v1/vault/personal/docs/${encodeURIComponent(id)}${search(query)}`,
+      ),
+    /** Set how one of the account's hosts keeps the person's own vault. */
+    setVaultHostMode: (key: string, body: VaultHostModePut) =>
+      send<void>(
+        "PUT",
+        `/v1/vault/hosts/${encodeURIComponent(key)}/mode`,
+        body,
+      ),
     /** An org's vault as this member's host sees it: its entries, the org's key sealed for this host, and the members' hosts still waiting for it. */
     getOrgVault: (
       orgId: string,

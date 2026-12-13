@@ -21,17 +21,17 @@ import { ENTRY_COLUMNS, toEntry } from "./state.ts";
 
 const MAX_ENTRIES = 500;
 
-interface Asker {
+export interface Asker {
   userId: string;
   hostKey: string;
 }
 
-function conflict(message: string): ApiFailure {
+export function conflict(message: string): ApiFailure {
   return new ApiFailure(409, "conflict", message);
 }
 
 /** The account's vault, locked until the transaction ends so its changes happen one at a time. */
-async function lockedVault(trx: Transaction<Tables>, userId: string) {
+export async function lockedVault(trx: Transaction<Tables>, userId: string) {
   const vault = await trx
     .selectFrom("vaults")
     .select("generation")
@@ -42,15 +42,15 @@ async function lockedVault(trx: Transaction<Tables>, userId: string) {
   return vault;
 }
 
-function atCurrent(current: number, generation: number) {
+export function atCurrent(current: number, generation: number) {
   if (generation !== current)
     throw conflict(
       `The vault's key is at generation ${current}, not ${generation}.`,
     );
 }
 
-async function requireHolder(
-  trx: Transaction<Tables>,
+export async function requireHolder(
+  trx: Kysely<Tables>,
   { userId, hostKey }: Asker,
   generation: number,
 ) {
@@ -287,7 +287,7 @@ export async function putVaultVouches(
 export async function rotateVault(
   db: Kysely<Tables>,
   asker: Asker,
-  { from, recoveryWrap, keys, entries }: VaultRotate,
+  { from, recoveryWrap, keys, entries, personal = [] }: VaultRotate,
 ): Promise<void> {
   const { userId, hostKey } = asker;
   if (!keys.some((key) => key.hostKey === hostKey))
@@ -310,6 +310,20 @@ export async function rotateVault(
     )
       throw conflict(
         "The entries are not every entry in the vault at its current revision.",
+      );
+    const items = await trx
+      .selectFrom("vault_personal_entries")
+      .select(["id", "revision"])
+      .where("user_id", "=", userId)
+      .execute();
+    const itemRevisions = new Map(items.map((row) => [row.id, row.revision]));
+    if (
+      new Set(personal.map((item) => item.id)).size !== personal.length ||
+      personal.length !== items.length ||
+      personal.some((item) => itemRevisions.get(item.id) !== item.revision)
+    )
+      throw conflict(
+        "The personal items are not every item in the vault at its current revision.",
       );
     const next = from + 1;
     await trx
@@ -337,12 +351,26 @@ export async function rotateVault(
         where vault_entries.id = resealed.id and vault_entries.user_id = ${userId}`.execute(
         trx,
       );
+    if (personal.length)
+      await sql`
+        update vault_personal_entries
+        set sealed = resealed.sealed, generation = ${next}, revision = revision + 1,
+          updated_by = ${hostKey}, updated_at = now()
+        from unnest(${personal.map((item) => item.id)}::text[], ${personal.map((item) => item.sealed)}::text[])
+          as resealed (id, sealed)
+        where vault_personal_entries.id = resealed.id
+          and vault_personal_entries.user_id = ${userId}`.execute(trx);
     await appendEvent(trx, { userId, type: "vault.changed" });
     await audit(trx, {
       userId,
       actor: `device:${hostKey}`,
       action: "vault.rotated",
-      detail: { generation: next, hosts: keys.length, entries: entries.length },
+      detail: {
+        generation: next,
+        hosts: keys.length,
+        entries: entries.length,
+        personal: personal.length,
+      },
     });
   });
 }

@@ -4892,6 +4892,11 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/VaultVouch" },
         },
+        mode: {
+          description:
+            "How the asking host keeps the person's own vault. Absent means on_demand.",
+          $ref: "#/$defs/VaultHostMode",
+        },
       },
       required: [
         "generation",
@@ -5004,6 +5009,31 @@ export const schema = {
       minimum: 1,
       maximum: 999999999,
     },
+    VaultHostMode: {
+      description:
+        "How a host keeps the person's own vault: full keeps a sealed copy on disk to work offline, on_demand holds the key and items in memory only and keeps nothing on disk.",
+      type: "string",
+      enum: ["full", "on_demand"],
+    },
+    VaultHostModePut: {
+      description:
+        "A host that holds the vault key sets how one of the account's hosts keeps the person's own vault.",
+      type: "object",
+      properties: { mode: { $ref: "#/$defs/VaultHostMode" } },
+      required: ["mode"],
+      additionalProperties: false,
+    },
+    VaultHostModeRow: {
+      description:
+        "How one of the account's hosts keeps the person's own vault. A host with no row is on_demand.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        mode: { $ref: "#/$defs/VaultHostMode" },
+      },
+      required: ["hostKey", "mode"],
+      additionalProperties: false,
+    },
     VaultHostPqKey: {
       description:
         "One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.",
@@ -5039,6 +5069,130 @@ export const schema = {
       },
       required: ["generation", "keys"],
       additionalProperties: false,
+    },
+    VaultPersonal: {
+      description: "The person's own vault, as hosts holding the key sync it.",
+      type: "object",
+      properties: {
+        entries: {
+          type: "array",
+          items: { $ref: "#/$defs/VaultPersonalEntry" },
+          maxItems: 5000,
+        },
+        docs: {
+          type: "array",
+          items: { $ref: "#/$defs/VaultPersonalDoc" },
+          maxItems: 5000,
+        },
+        used: {
+          description: "Bytes stored, items and documents together.",
+          type: "integer",
+          minimum: 0,
+        },
+        quota: {
+          description:
+            "Bytes the account may store: 1 GiB on Pro, 100 MiB on Free.",
+          type: "integer",
+          minimum: 0,
+        },
+        modes: {
+          description:
+            "How each host keeps it, for hosts that chose; the rest keep it on demand.",
+          type: "array",
+          items: { $ref: "#/$defs/VaultHostModeRow" },
+        },
+      },
+      required: ["entries", "docs", "used", "quota", "modes"],
+      additionalProperties: false,
+    },
+    VaultPersonalDoc: {
+      description:
+        "A document of the person's own vault: a padded blob sealed under its own key, which only its item holds.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/VaultPersonalId" },
+        size: {
+          description: "The sealed blob's padded size in bytes.",
+          type: "integer",
+          minimum: 1,
+          maximum: 33554432,
+        },
+        revision: { $ref: "#/$defs/VaultRevision" },
+        updatedBy: { $ref: "#/$defs/DeviceKey" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: ["id", "size", "revision", "updatedBy", "updatedAt"],
+      additionalProperties: false,
+    },
+    VaultPersonalEntry: {
+      description:
+        "One item of the person's own vault, padded and sealed under the vault key of its generation. Its title, fields, values and document names are all inside the seal.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/VaultPersonalId" },
+        generation: { $ref: "#/$defs/VaultGeneration" },
+        sealed: { $ref: "#/$defs/VaultSealed" },
+        revision: { $ref: "#/$defs/VaultRevision" },
+        updatedBy: { $ref: "#/$defs/DeviceKey" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: [
+        "id",
+        "generation",
+        "sealed",
+        "revision",
+        "updatedBy",
+        "updatedAt",
+      ],
+      additionalProperties: false,
+    },
+    VaultPersonalEntryPut: {
+      description: "A host adds or replaces an item of the person's own vault.",
+      type: "object",
+      properties: {
+        generation: {
+          description:
+            "The generation of the key it is sealed under, which must be current.",
+          $ref: "#/$defs/VaultGeneration",
+        },
+        sealed: { $ref: "#/$defs/VaultSealed" },
+        revision: {
+          description:
+            "The item's revision as the writer last saw it, or 0 to add it.",
+          type: "integer",
+          minimum: 0,
+          maximum: 999999999,
+        },
+      },
+      required: ["generation", "sealed", "revision"],
+      additionalProperties: false,
+    },
+    VaultPersonalId: {
+      description:
+        "A personal vault item's id: an HMAC-SHA256, in lowercase hex, of the host's own id for it under a key only hosts holding the vault key can make, so the server cannot link it to anything.",
+      type: "string",
+      pattern: "^[0-9a-f]{64}$",
+    },
+    VaultPersonalReseal: {
+      description:
+        "An item of the person's own vault sealed again under the new key.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/VaultPersonalId" },
+        sealed: { $ref: "#/$defs/VaultSealed" },
+        revision: {
+          description: "The item's current revision.",
+          $ref: "#/$defs/VaultRevision",
+        },
+      },
+      required: ["id", "sealed", "revision"],
+      additionalProperties: false,
+    },
+    VaultPersonalRevisionParam: {
+      description:
+        "A personal vault item's revision, as the writer last saw it, or 0 to add it, in a query string.",
+      type: "string",
+      pattern: "^(0|[1-9][0-9]{0,8})$",
     },
     VaultPqKey: {
       description:
@@ -5099,6 +5253,13 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/VaultEntryReseal" },
           maxItems: 500,
+        },
+        personal: {
+          description:
+            "Every item of the person's own vault, each once, sealed under the new key. Required while it has any. Documents keep their own keys, so they stay as they are.",
+          type: "array",
+          items: { $ref: "#/$defs/VaultPersonalReseal" },
+          maxItems: 5000,
         },
       },
       required: ["from", "recoveryWrap", "keys", "entries"],

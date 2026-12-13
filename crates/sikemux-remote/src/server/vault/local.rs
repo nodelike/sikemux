@@ -223,6 +223,15 @@ pub fn kept_key(
     (kept.vault == vault && kept.generation == generation).then_some(kept.key)
 }
 
+/// Drops the vault key kept in the keychain, for a host that keeps it in memory only or left
+/// the account.
+pub fn forget_key(data_dir: Option<&Path>, account: &str) -> Result<(), String> {
+    if data_dir.is_none() {
+        return Ok(());
+    }
+    sikemux_keychain::delete(KEY_SERVICE, account).map_err(|error| error.to_string())
+}
+
 pub fn host_pq_key(
     data_dir: Option<&Path>,
     host_key: &str,

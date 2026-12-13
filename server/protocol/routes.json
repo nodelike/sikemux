@@ -2574,6 +2574,202 @@
     },
     {
       "method": "get",
+      "path": "/v1/vault/personal",
+      "operationId": "getVaultPersonal",
+      "summary": "The person's own vault: its sealed items, its sealed documents' sizes, how much it uses and may use, and how each host keeps it",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "The person's own vault.",
+          "body": "VaultPersonal"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/vault/personal/entries/{id}",
+      "operationId": "putVaultPersonalEntry",
+      "summary": "Add an item to the person's own vault, or replace one",
+      "auth": "host",
+      "request": "VaultPersonalEntryPut",
+      "responses": {
+        "200": {
+          "description": "The item as it is now. Every host hears vault.changed.",
+          "body": "VaultPersonalEntry"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The revision is not the item's current one or the generation is not current. Read the vault again and merge.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "The account's vault is full.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/vault/personal/entries/{id}",
+      "operationId": "deleteVaultPersonalEntry",
+      "summary": "Take an item out of the person's own vault, with its document",
+      "auth": "host",
+      "query": {
+        "revision": "VaultRevisionParam"
+      },
+      "responses": {
+        "204": {
+          "description": "Removed. Every host hears vault.changed."
+        },
+        "400": {
+          "description": "The revision is missing.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No item with that id is in the vault.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The revision is not the item's current one.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/vault/personal/docs/{id}",
+      "operationId": "putVaultPersonalDoc",
+      "summary": "Add a sealed document to the person's own vault, or replace one",
+      "auth": "host",
+      "bytes": "request",
+      "query": {
+        "revision": "VaultPersonalRevisionParam"
+      },
+      "responses": {
+        "200": {
+          "description": "The document as it is now. Every host hears vault.changed.",
+          "body": "VaultPersonalDoc"
+        },
+        "400": {
+          "description": "The revision is missing or the body is empty or over 32 MiB.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The revision is not the document's current one.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "The account's vault is full.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/vault/personal/docs/{id}",
+      "operationId": "getVaultPersonalDoc",
+      "summary": "A sealed document of the person's own vault",
+      "auth": "host",
+      "bytes": "response",
+      "responses": {
+        "200": {
+          "description": "The sealed blob."
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No document with that id is in the vault.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/vault/personal/docs/{id}",
+      "operationId": "deleteVaultPersonalDoc",
+      "summary": "Take a document out of the person's own vault",
+      "auth": "host",
+      "query": {
+        "revision": "VaultRevisionParam"
+      },
+      "responses": {
+        "204": {
+          "description": "Removed. Every host hears vault.changed."
+        },
+        "400": {
+          "description": "The revision is missing.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No document with that id is in the vault.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The revision is not the document's current one.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/vault/hosts/{key}/mode",
+      "operationId": "setVaultHostMode",
+      "summary": "Set how one of the account's hosts keeps the person's own vault",
+      "auth": "host",
+      "request": "VaultHostModePut",
+      "responses": {
+        "204": {
+          "description": "Set. Every host hears vault.changed."
+        },
+        "400": {
+          "description": "The key is not a host on the account.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
       "path": "/v1/orgs/{orgId}/vault",
       "operationId": "getOrgVault",
       "summary": "An org's vault as this member's host sees it: its entries, the org's key sealed for this host, and the members' hosts still waiting for it",

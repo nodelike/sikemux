@@ -162,6 +162,9 @@ pub struct Vault {
     /// What the account's hosts signed of each other. Absent means none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vouches: Option<Vec<VaultVouch>>,
+    /// How the asking host keeps the person's own vault. Absent means on_demand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<VaultHostMode>,
 }
 
 /// A host makes the account's vault, holding its key at generation 1.
@@ -223,6 +226,33 @@ pub struct VaultEntryReseal {
 /// Which vault key is current. It starts at 1 and goes up by one each time a host replaces the key.
 pub type VaultGeneration = i64;
 
+/// How a host keeps the person's own vault: full keeps a sealed copy on disk to work offline, on_demand holds the key and items in memory only and keeps nothing on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VaultHostMode {
+    #[serde(rename = "full")]
+    Full,
+    #[serde(rename = "on_demand")]
+    OnDemand,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A host that holds the vault key sets how one of the account's hosts keeps the person's own vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultHostModePut {
+    pub mode: VaultHostMode,
+}
+
+/// How one of the account's hosts keeps the person's own vault. A host with no row is on_demand.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultHostModeRow {
+    pub host_key: DeviceKey,
+    pub mode: VaultHostMode,
+}
+
 /// One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -242,6 +272,71 @@ pub struct VaultKeysAdd {
     pub generation: VaultGeneration,
     pub keys: Vec<WrappedKey>,
 }
+
+/// The person's own vault, as hosts holding the key sync it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultPersonal {
+    pub entries: Vec<VaultPersonalEntry>,
+    pub docs: Vec<VaultPersonalDoc>,
+    /// Bytes stored, items and documents together.
+    pub used: i64,
+    /// Bytes the account may store: 1 GiB on Pro, 100 MiB on Free.
+    pub quota: i64,
+    /// How each host keeps it, for hosts that chose; the rest keep it on demand.
+    pub modes: Vec<VaultHostModeRow>,
+}
+
+/// A document of the person's own vault: a padded blob sealed under its own key, which only its item holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultPersonalDoc {
+    pub id: VaultPersonalId,
+    /// The sealed blob's padded size in bytes.
+    pub size: i64,
+    pub revision: VaultRevision,
+    pub updated_by: DeviceKey,
+    pub updated_at: String,
+}
+
+/// One item of the person's own vault, padded and sealed under the vault key of its generation. Its title, fields, values and document names are all inside the seal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultPersonalEntry {
+    pub id: VaultPersonalId,
+    pub generation: VaultGeneration,
+    pub sealed: VaultSealed,
+    pub revision: VaultRevision,
+    pub updated_by: DeviceKey,
+    pub updated_at: String,
+}
+
+/// A host adds or replaces an item of the person's own vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultPersonalEntryPut {
+    /// The generation of the key it is sealed under, which must be current.
+    pub generation: VaultGeneration,
+    pub sealed: VaultSealed,
+    /// The item's revision as the writer last saw it, or 0 to add it.
+    pub revision: i64,
+}
+
+/// A personal vault item's id: an HMAC-SHA256, in lowercase hex, of the host's own id for it under a key only hosts holding the vault key can make, so the server cannot link it to anything.
+pub type VaultPersonalId = String;
+
+/// An item of the person's own vault sealed again under the new key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultPersonalReseal {
+    pub id: VaultPersonalId,
+    pub sealed: VaultSealed,
+    /// The item's current revision.
+    pub revision: VaultRevision,
+}
+
+/// A personal vault item's revision, as the writer last saw it, or 0 to add it, in a query string.
+pub type VaultPersonalRevisionParam = String;
 
 /// A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url.
 pub type VaultPqKey = String;
@@ -274,6 +369,9 @@ pub struct VaultRotate {
     pub keys: Vec<WrappedKey>,
     /// Every entry in the vault, each once.
     pub entries: Vec<VaultEntryReseal>,
+    /// Every item of the person's own vault, each once, sealed under the new key. Required while it has any. Documents keep their own keys, so they stay as they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal: Option<Vec<VaultPersonalReseal>>,
 }
 
 /// What a host encrypted, in unpadded base64url. Only hosts holding the vault key can read it; the server cannot.
@@ -405,9 +503,19 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "VaultEntryPut" => through::<VaultEntryPut>(json),
         "VaultEntryReseal" => through::<VaultEntryReseal>(json),
         "VaultGeneration" => through::<VaultGeneration>(json),
+        "VaultHostMode" => through::<VaultHostMode>(json),
+        "VaultHostModePut" => through::<VaultHostModePut>(json),
+        "VaultHostModeRow" => through::<VaultHostModeRow>(json),
         "VaultHostPqKey" => through::<VaultHostPqKey>(json),
         "VaultIntroduction" => through::<VaultIntroduction>(json),
         "VaultKeysAdd" => through::<VaultKeysAdd>(json),
+        "VaultPersonal" => through::<VaultPersonal>(json),
+        "VaultPersonalDoc" => through::<VaultPersonalDoc>(json),
+        "VaultPersonalEntry" => through::<VaultPersonalEntry>(json),
+        "VaultPersonalEntryPut" => through::<VaultPersonalEntryPut>(json),
+        "VaultPersonalId" => through::<VaultPersonalId>(json),
+        "VaultPersonalReseal" => through::<VaultPersonalReseal>(json),
+        "VaultPersonalRevisionParam" => through::<VaultPersonalRevisionParam>(json),
         "VaultPqKey" => through::<VaultPqKey>(json),
         "VaultPqKeyPut" => through::<VaultPqKeyPut>(json),
         "VaultPqKeySignature" => through::<VaultPqKeySignature>(json),

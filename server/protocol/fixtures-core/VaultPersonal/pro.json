@@ -1,0 +1,37 @@
+{
+  "entries": [
+    {
+      "id": "5c0e8f3a9d1b2e4f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5b6c7d",
+      "generation": 2,
+      "sealed": "q8Lw0sVb3mZ-_pX4yT2nH1aKcE7uRjF9",
+      "revision": 4,
+      "updatedBy": "a3f1c2d4e5b60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+      "updatedAt": "2026-12-01T08:15:00.000Z"
+    },
+    {
+      "id": "e1d2c3b4a5968778695a4b3c2d1e0f1f2e3d4c5b6a79881726354a5b6c7d8e9f",
+      "generation": 2,
+      "sealed": "q8Lw0sVb3mZ-_pX4yT2nH1aKcE7uRjF9",
+      "revision": 1,
+      "updatedBy": "a3f1c2d4e5b60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+      "updatedAt": "2026-12-01T08:15:00.000Z"
+    }
+  ],
+  "docs": [
+    {
+      "id": "5c0e8f3a9d1b2e4f60718293a4b5c6d7e8f9a0b1c2d3e4f5061728394a5b6c7d",
+      "size": 65536,
+      "revision": 2,
+      "updatedBy": "a3f1c2d4e5b60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+      "updatedAt": "2026-12-01T08:15:00.000Z"
+    }
+  ],
+  "used": 65600,
+  "quota": 1073741824,
+  "modes": [
+    {
+      "hostKey": "a3f1c2d4e5b60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+      "mode": "full"
+    }
+  ]
+}
