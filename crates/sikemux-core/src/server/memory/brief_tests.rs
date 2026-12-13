@@ -186,3 +186,90 @@ fn cap_lines_enforces_worker_and_chief_char_and_count_budgets() {
     assert!(chief.len() <= MAX_CHIEF_AGENT_NOTES + 1);
     assert!(chief.last().unwrap().contains("more in memory_list"));
 }
+
+#[tokio::test]
+async fn org_section_stays_within_its_budget_and_org_notes_ride_the_notes_lane() {
+    use crate::server::ServerCore as _;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/acme-api";
+    {
+        let mut state = core.memory().state.locked();
+        let shared = super::super::org::Shared::wide("org-acme", "Acme", "member-me", true, true);
+        let key = shared.key();
+        state.wide.insert("org-acme".to_owned(), shared);
+        state.keys.insert(project.to_owned(), project.to_owned());
+        state
+            .spaces
+            .insert(project.to_owned(), "space-acme".to_owned());
+        (state.space_orgs).insert("space-acme".to_owned(), Some("org-acme".to_owned()));
+        let mut wide = Held::new(&key, Store::Org);
+        for id in 1..=20u64 {
+            wide.rules.push(MemoryRule {
+                id,
+                text: format!(
+                    "Org rule {id}: {}",
+                    "every service ships behind a flag ".repeat(4)
+                ),
+                sensitive: false,
+                learned: person_learned(id),
+                was: None,
+                moved: None,
+                pinned: false,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+                stale: None,
+            });
+        }
+        wide.knowledge.push(Knowledge {
+            id: 50,
+            text: "Kafka consumers in billing lag during the nightly reindex".to_owned(),
+            about: Vec::new(),
+            sensitive: false,
+            check: None,
+            learned: agent_learned(50),
+            was: None,
+            checked: None,
+            stale: None,
+            moved: None,
+            pinned: false,
+            supersedes: None,
+            superseded_by: None,
+            sync_id: None,
+            updated_at: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+        });
+        state.held.insert(key.clone(), wide);
+        core.memory().save(&mut state, &key);
+    }
+    let reader = Reader {
+        project: project.to_owned(),
+        goal: None,
+        read: "why does kafka lag in billing".to_owned(),
+        task: "why does kafka lag in billing".to_owned(),
+        on_board: Vec::new(),
+        is_chief: false,
+    };
+    let brief = body(&core, reader).unwrap();
+    let org = (brief.split("\n\n"))
+        .find(|section| section.starts_with("Org (Acme):"))
+        .expect("an Org section");
+    let lines = org.strip_prefix("Org (Acme):\n").unwrap();
+    assert!(
+        lines.chars().count() <= MAX_ORG_CHARS,
+        "{} chars",
+        lines.chars().count()
+    );
+    assert!(lines.ends_with("more of the org's in memory_list scope org)"));
+    assert!(
+        !brief.contains("Rules:\n- #1 "),
+        "org rules stay out of the project's Rules"
+    );
+    let notes = (brief.split("\n\n")).find(|section| section.starts_with(AGENT_NOTES));
+    assert!(notes.is_some_and(|notes| notes.contains("#50")), "{brief}");
+}

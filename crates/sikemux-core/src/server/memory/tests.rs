@@ -245,3 +245,201 @@ fn polyrepo_memory_add_validates_against_all_shared_orgs() {
         check_add_org_boundaries(&taint, "agent-clean", None, None, &orgs, Store::Project).is_ok()
     );
 }
+
+use crate::server::ServerCore as _;
+
+const ACME: &str = "org-acme";
+const ACME_WIDE: &str = "org:org-acme:wide";
+const ACME_API: &str = "/tmp/acme-api";
+const ACME_HOME: &str = "space-org-org-acme-home";
+
+/// Acme's own store reaching a repo in its Space, another repo in a second Acme Space and Acme's
+/// repo-free Space home, with this member writing to it directly or waiting for an admin.
+fn acme(core: &Core, writes: bool) {
+    let mut state = core.memory().state.locked();
+    let shared = org::Shared::wide(ACME, "Acme", "member-me", true, writes);
+    state.wide.insert(ACME.to_owned(), shared);
+    for (project, space, org) in [
+        (ACME_API, "space-acme", Some(ACME)),
+        ("/tmp/acme-web", "space-acme-web", Some(ACME)),
+        (ACME_HOME, "space-org-org-acme", Some(ACME)),
+        ("/tmp/mine", "space-mine", None),
+    ] {
+        state.keys.insert(project.to_owned(), project.to_owned());
+        state.spaces.insert(project.to_owned(), space.to_owned());
+        state
+            .space_orgs
+            .insert(space.to_owned(), org.map(str::to_owned));
+    }
+    state.space_homes.insert(ACME_HOME.to_owned());
+}
+
+fn agent_said(agent: &str) -> Learned {
+    Learned {
+        agent: Some(agent.to_owned()),
+        name: Some("Otter".to_owned()),
+        feed: None,
+        turn: None,
+        at: 1,
+        with: None,
+        person: None,
+    }
+}
+
+fn org_rule(text: &str, pinned: bool) -> NewMemory {
+    NewMemory::Rule {
+        text: text.to_owned(),
+        goal: None,
+        sensitive: false,
+        store: Store::Org,
+        pinned,
+        supersedes: None,
+    }
+}
+
+fn org_fact(text: &str) -> NewMemory {
+    NewMemory::Knowledge {
+        text: text.to_owned(),
+        about: Vec::new(),
+        sensitive: false,
+        check: None,
+        store: Store::Org,
+        pinned: false,
+        supersedes: None,
+    }
+}
+
+#[tokio::test]
+async fn org_wide_store_reaches_every_org_project_and_repo_free_space() {
+    let core = Core::new(Default::default(), None).unwrap();
+    acme(&core, true);
+    let fact = "Staging deploys freeze every Friday after noon";
+    let id = mutate::add(&core, ACME_API, org_fact(fact), agent_said("agent-a")).unwrap();
+
+    let state = core.memory().state.locked();
+    for project in [ACME_API, "/tmp/acme-web", ACME_HOME] {
+        assert!(
+            state.applying(project).any(|held| held.key == ACME_WIDE),
+            "{project} should read Acme's own store"
+        );
+    }
+    assert!(!state
+        .applying("/tmp/mine")
+        .any(|held| held.key == ACME_WIDE));
+    assert_eq!(
+        state.held[ACME_WIDE].writers.get(&id).map(String::as_str),
+        Some("member-me")
+    );
+    drop(state);
+
+    let hits = search_index(
+        &core,
+        ACME_HOME,
+        Some(index::EntryKind::Knowledge),
+        "staging freeze",
+        4,
+    );
+    assert!(
+        hits.iter().any(|hit| hit.id == id),
+        "the repo-free org Space finds it by FTS"
+    );
+    let none = search_index(
+        &core,
+        "/tmp/mine",
+        Some(index::EntryKind::Knowledge),
+        "staging freeze",
+        4,
+    );
+    assert!(none.iter().all(|hit| hit.id != id));
+}
+
+#[tokio::test]
+async fn members_keep_org_notes_directly_but_never_binding_rules() {
+    let core = Core::new(Default::default(), None).unwrap();
+    acme(&core, true);
+    let id = mutate::add(
+        &core,
+        ACME_API,
+        org_rule("Run the migration linter before opening a PR", true),
+        agent_said("agent-a"),
+    )
+    .unwrap();
+    {
+        let state = core.memory().state.locked();
+        let rule = state.held[ACME_WIDE]
+            .rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .unwrap();
+        assert!(!rule.pinned, "a member's agent never pins an org rule");
+        assert!(
+            rule.learned.agent.is_some(),
+            "it stays an agent's note, not a binding rule"
+        );
+    }
+
+    let mut person = agent_said("agent-a");
+    person.agent = None;
+    let refused = mutate::add(
+        &core,
+        ACME_API,
+        org_rule("Never merge on Fridays", false),
+        person,
+    );
+    assert!(refused.unwrap_err().contains("owners and admins"));
+
+    let again = mutate::add(
+        &core,
+        ACME_API,
+        org_rule("Run the migration linter before opening a PR", false),
+        agent_said("agent-b"),
+    );
+    assert!(again.unwrap_err().contains(&format!("#{id}")));
+}
+
+#[tokio::test]
+async fn while_admins_approve_a_members_org_note_waits_for_their_host() {
+    let core = Core::new(Default::default(), None).unwrap();
+    acme(&core, false);
+    let said = mutate::keep(
+        &core,
+        ACME_API,
+        org_fact("The billing service retries webhooks for three days"),
+        agent_said("agent-a"),
+    )
+    .unwrap();
+    assert!(said.contains("waits"), "unexpected note: {said}");
+    let state = core.memory().state.locked();
+    let held = &state.held[ACME_WIDE];
+    assert!(held.knowledge.is_empty());
+    assert_eq!(held.queued.len(), 1);
+}
+
+#[tokio::test]
+async fn org_memory_refuses_secrets_pii_vault_pointers_untrusted_and_other_orgs() {
+    let core = Core::new(Default::default(), None).unwrap();
+    acme(&core, true);
+    let add = |text: &str, agent: &str| {
+        mutate::add(&core, ACME_API, org_fact(text), agent_said(agent)).unwrap_err()
+    };
+    assert!(add("The deploy key is AKIAIOSFODNN7EXAMPLE", "agent-a").contains("secrets"));
+    assert!(add("Ask ops at someone@example.com for access", "agent-a").contains("personal"));
+    assert!(add(
+        "The staging password is stored in vault as vault:vlt_abc123",
+        "agent-a"
+    )
+    .contains("Vault"));
+
+    core.space().taint().mark_untrusted("agent-web", "web");
+    assert!(add("Deploys go through the release train", "agent-web").contains("untrusted"));
+
+    core.space().taint().mark_org("agent-beta", "org-beta");
+    add("Deploys go through the release train", "agent-beta");
+    assert!(core
+        .memory()
+        .state
+        .locked()
+        .held
+        .get(ACME_WIDE)
+        .is_none_or(|held| held.len() == 0));
+}

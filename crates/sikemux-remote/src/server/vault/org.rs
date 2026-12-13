@@ -972,7 +972,7 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
                             .entry(entry.id.clone())
                             .or_insert_with(|| kept.clone());
                     }
-                    None if !is_project(&entry.kind) => {
+                    None if !is_memory(&entry.kind) => {
                         unreadable.insert(entry.id.clone());
                     }
                     None => {}
@@ -1149,8 +1149,16 @@ fn set(core: &Core, org: &str, value: Org) {
     }
 }
 
-fn is_project(kind: &str) -> bool {
-    [PROJECT_MEMORY, PROJECT_MEMORY_WAITING, PROJECT_MEMORY_DROPS].contains(&kind)
+fn is_memory(kind: &str) -> bool {
+    [
+        PROJECT_MEMORY,
+        PROJECT_MEMORY_WAITING,
+        PROJECT_MEMORY_DROPS,
+        ORG_MEMORY,
+        ORG_MEMORY_WAITING,
+        ORG_MEMORY_DROPS,
+    ]
+    .contains(&kind)
 }
 
 /// What `entry` holds, as it was sealed and as read, when it opens under this generation's key
@@ -1388,7 +1396,7 @@ async fn rotate(
         };
         let resealed = match open_current(key, org, vault, held, &ended, entry) {
             Some((plain, body)) => Some((seal(&plain)?, body)),
-            None if is_project(&entry.kind) => match held
+            None if is_memory(&entry.kind) => match held
                 .copy_of(&ended, entry)
                 .filter(|kept| kept.kind == entry.kind && held.made == vault.remade_at)
             {
@@ -1993,6 +2001,12 @@ pub const PROJECT_MEMORY: &str = "project-memory";
 pub const PROJECT_MEMORY_WAITING: &str = "project-memory-waiting";
 /// The waiting rules of a project that an owner or admin dropped; only they may write it.
 pub const PROJECT_MEMORY_DROPS: &str = "project-memory-drops";
+/// The org's own store of rules and knowledge, which agents read in every project of the org.
+pub const ORG_MEMORY: &str = "org-memory";
+/// One member's notes for the org's own store, waiting while its owners and admins approve rules.
+pub const ORG_MEMORY_WAITING: &str = "org-memory-waiting";
+/// The waiting notes for the org's own store that an owner's or admin's host dropped.
+pub const ORG_MEMORY_DROPS: &str = "org-memory-drops";
 
 /// Where the org's vault keeps `kind` of the project the server knows as `project`, as the
 /// server works it out.
@@ -2000,10 +2014,10 @@ pub fn project_entry_id(kind: &str, project: &str) -> String {
     entry_id(&format!("{kind}|{project}"))
 }
 
-/// Where the org's vault keeps the waiting rules of `member`, a membership in the org, for the
-/// project the server knows as `project`.
-pub fn waiting_entry_id(project: &str, member: &str) -> String {
-    entry_id(&format!("{PROJECT_MEMORY_WAITING}|{project}|{member}"))
+/// Where the org's vault keeps the waiting rules of `kind` of `member`, a membership in the org,
+/// for the project the server knows as `project`.
+pub fn waiting_entry_id(kind: &str, project: &str, member: &str) -> String {
+    entry_id(&format!("{kind}|{project}|{member}"))
 }
 
 fn entry_id(of: &str) -> String {
@@ -2105,8 +2119,8 @@ pub async fn put_project(
     body: &Value,
     checked: &[(String, i64)],
 ) -> CoreResult<Put> {
-    if !is_project(kind) {
-        return Err(format!("a project's entry is never of kind {kind}").into());
+    if !is_memory(kind) {
+        return Err(format!("a store of rules is never of kind {kind}").into());
     }
     let _busy = core.vault().orgs().busy.lock().await;
     let (generation, key, revision) = {
