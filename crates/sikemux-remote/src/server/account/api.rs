@@ -100,9 +100,24 @@ pub async fn host_send(
     if !response.status().is_success() {
         let status = response.status();
         let said = response.text().await.unwrap_or_default();
-        return Err(format!("the accounts server answered {status}: {said}").into());
+        return Err(error_message(status, &said).into());
     }
     Ok(response)
+}
+
+fn error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<crate::accounts::protocol::ApiError>(body) {
+        let message = parsed.error.message.trim();
+        if !message.is_empty() {
+            return message.to_owned();
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        format!("the accounts server answered {status}")
+    } else {
+        format!("the accounts server answered {status}: {trimmed}")
+    }
 }
 
 /// Like [`host_send`], answering with whatever the server answered.
@@ -165,4 +180,31 @@ pub fn retry_after(response: &reqwest::Response) -> Option<Duration> {
         .parse()
         .ok()?;
     Some(Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_message;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn error_message_extracts_server_api_error_reason() {
+        let json = r#"{"error":{"code":"bad_request","message":"A stashed prompt needs text or at least one file.","requestId":"req_123"}}"#;
+        assert_eq!(
+            error_message(StatusCode::BAD_REQUEST, json),
+            "A stashed prompt needs text or at least one file."
+        );
+    }
+
+    #[test]
+    fn error_message_falls_back_for_non_json_and_empty_bodies() {
+        assert_eq!(
+            error_message(StatusCode::BAD_GATEWAY, "upstream unavailable"),
+            "the accounts server answered 502 Bad Gateway: upstream unavailable"
+        );
+        assert_eq!(
+            error_message(StatusCode::SERVICE_UNAVAILABLE, "  "),
+            "the accounts server answered 503 Service Unavailable"
+        );
+    }
 }

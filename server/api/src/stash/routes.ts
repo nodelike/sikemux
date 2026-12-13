@@ -32,7 +32,9 @@ const protocol = validator();
 function isUpload(c: Context): boolean {
   return (
     c.req.method === "POST" &&
-    !/^application\/json\b/i.test(c.req.header("content-type") ?? "")
+    (c.req.header(STASH_HEADERS.name) !== undefined ||
+      c.req.header(STASH_HEADERS.prompt) !== undefined ||
+      !/^application\/json\b/i.test(c.req.header("content-type") ?? ""))
   );
 }
 

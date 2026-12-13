@@ -316,15 +316,91 @@ pub(crate) async fn stash_prompt(
             "a stashed prompt can carry at most 20 files",
         ));
     }
+    let check = files.clone();
+    blocking(move || {
+        for path in check {
+            let size = std::fs::metadata(&path)
+                .map_err(|error| CoreError::from(format!("{}: {error}", path.display())))?
+                .len();
+            if size > MAX_ITEM_BYTES {
+                return Err(CoreError::from(format!(
+                    "{} is larger than the 25 MB a stash item can be",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    })
+    .await?;
     let body = json!({ "kind": "prompt", "text": text, "attachmentCount": files.len() });
     let prompt: StashItem = as_host(core, Method::POST, "/v1/stash", Some(body)).await?;
     for file in files {
-        upload(core, &prompt.id, file).await?;
+        if let Err(error) = upload(core, &prompt.id, file).await {
+            if let Ok(path) = item_path(&prompt.id) {
+                let _ = host_request(core, Method::DELETE, &path, None).await;
+            }
+            return Err(error);
+        }
     }
     core.drafts().set(&key, String::new(), None)?;
     super::drafts::changed(core, vec![key]);
     core.changed(What::Read(Topic::Stash));
     Ok(StashedPrompt { id: prompt.id })
+}
+
+const MAX_STASH_NAME_UTF16: usize = 255;
+
+/// Encodes a filename for `x-stash-name` so `decodeURIComponent` on the accounts server
+/// recovers spaces and Unicode intact while meeting its 255 UTF-16 code unit and control-char rules.
+fn encode_stash_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let base = if trimmed.is_empty() { "file" } else { trimmed };
+    let fitted = clamp_stash_name(base, MAX_STASH_NAME_UTF16);
+    let mut encoded = String::with_capacity(fitted.len());
+    for byte in fitted.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*byte as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+fn clamp_stash_name(name: &str, max_utf16: usize) -> String {
+    if name.encode_utf16().count() <= max_utf16 {
+        return name.to_owned();
+    }
+    let ext = name
+        .rfind('.')
+        .filter(|&dot| dot > 0 && dot + 1 < name.len())
+        .and_then(|dot| name.get(dot..))
+        .filter(|ext| ext.encode_utf16().count() <= 32);
+    let budget = max_utf16.saturating_sub(ext.map_or(0, |ext| ext.encode_utf16().count()));
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in name.chars() {
+        let len = ch.len_utf16();
+        if used + len > budget {
+            break;
+        }
+        out.push(ch);
+        used += len;
+    }
+    if let Some(ext) = ext {
+        out.push_str(ext);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "file".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Sends one of a prompt's files to the Stash, as part of prompt `id`.
@@ -354,10 +430,7 @@ async fn upload(core: &Core, id: &str, file: PathBuf) -> CoreResult<()> {
         bytes,
         content_type: mime,
         headers: vec![
-            (
-                "x-stash-name",
-                url::form_urlencoded::byte_serialize(name.as_bytes()).collect(),
-            ),
+            ("x-stash-name", encode_stash_name(&name)),
             ("x-stash-prompt", id.to_owned()),
         ],
     };
@@ -442,4 +515,24 @@ async fn file(core: &Core, item: &StashItem, most: u64) -> CoreResult<Vec<u8>> {
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_stash_name, encode_stash_name, MAX_STASH_NAME_UTF16};
+
+    #[test]
+    fn encode_stash_name_uses_percent_20_strips_controls_and_clamps_preserving_extension() {
+        assert_eq!(
+            encode_stash_name("Dushyant recording (1).mp3"),
+            "Dushyant%20recording%20%281%29.mp3"
+        );
+        assert_eq!(encode_stash_name("  \n\t\x00  "), "file");
+        assert_eq!(encode_stash_name("track\r\nname.mp3"), "trackname.mp3");
+
+        let long = format!("{}.mp3", "a".repeat(300));
+        let clamped = clamp_stash_name(&long, MAX_STASH_NAME_UTF16);
+        assert!(clamped.ends_with(".mp3"));
+        assert!(clamped.encode_utf16().count() <= MAX_STASH_NAME_UTF16);
+    }
 }
