@@ -1123,7 +1123,7 @@ pub(super) fn signed_in(account: &str) -> String {
 /// A signed-out agent CLI, such as agy, opens its sign-in page with `open`, which would land
 /// in the person's own browser: the world's `open` goes nowhere.
 const SIGNED_OUT: &str = r#"
-if [ "$1 $2" = 'acp --login' ]; then
+if [ "$1" = login ]; then
   printf 'Open this page to sign in to your Google account:\n\n  https://accounts.example.com/o/oauth2/v2/auth?response_type=code&client_id=stand-in&redirect_uri=https%%3A%%2F%%2Fexample.com%%2Fcallback&scope=openid+email+profile\n\nPaste the code it gives you: '
   read -r code
   [ "$code" = 0000 ] && echo 'Login closed.' && exit 0

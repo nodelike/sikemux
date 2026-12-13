@@ -676,7 +676,7 @@ pub const AGENTS: &[AgentEntry] = &[
         efforts: &["low", "medium", "high", "xhigh"],
         install: Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
         install_windows: Some("irm https://antigravity.google/cli/install.ps1 | iex"),
-        login: Some(&["acp", "--login"]),
+        login: Some(&["login"]),
         update: Some(&["update"]),
         models_since: &[],
         latest: None,

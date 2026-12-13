@@ -180,13 +180,13 @@ pub fn withheld(provider: &str, env: &BTreeMap<String, String>) -> &'static [&'s
     }
 }
 
-/// Whether this host is Linux without an X11 or Wayland display session.
-pub fn is_headless_linux() -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
-    }
-    let has_display = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    !has_display("DISPLAY") && !has_display("WAYLAND_DISPLAY")
+/// Whether agy can reach a keyring here. On Linux the keyring is the session D-Bus, which a
+/// desktop runs even for a core started before it and so without its display.
+fn keyring_reachable(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    !cfg!(target_os = "linux")
+        || set("DBUS_SESSION_BUS_ADDRESS").is_some()
+        || set("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists())
 }
 
 fn default_token_present() -> bool {
@@ -200,13 +200,27 @@ fn default_token_present() -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
-/// Keeps agy on the file store, for an added account, on headless Linux where no D-Bus keyring
-/// runs, or on Linux when remote sign-in already stored the default token as a file.
+/// Keeps agy on the file store, for an added account, where no keyring is reachable, or on
+/// Linux when agy already keeps the first account's sign-in as a file. Every agy Sikemux starts,
+/// its sign-in included, follows this one rule, so none looks for a sign-in where another did
+/// not keep it.
 pub fn file_store(config_path: Option<&str>) -> Option<(&'static str, &'static str)> {
-    (config_path.is_some_and(|path| !path.trim().is_empty())
-        || is_headless_linux()
-        || (cfg!(target_os = "linux") && default_token_present()))
+    uses_file_store(
+        config_path,
+        |name| std::env::var_os(name),
+        cfg!(target_os = "linux") && default_token_present(),
+    )
     .then_some(FILE_STORE)
+}
+
+fn uses_file_store(
+    config_path: Option<&str>,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    token_on_file: bool,
+) -> bool {
+    config_path.is_some_and(|path| !path.trim().is_empty())
+        || !keyring_reachable(var)
+        || token_on_file
 }
 
 /// Restricts the default Antigravity OAuth token file to owner-only permissions when present.
@@ -407,6 +421,24 @@ pub fn remove(config_path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Linux core started at boot, before the desktop, has the session D-Bus and keyring but
+    /// no display. A sign-in from a terminal there keeps the token in the keyring, so checking
+    /// the file store instead read the account as signed out.
+    #[test]
+    fn first_account_stays_on_the_keyring_with_a_session_bus_and_no_display() {
+        let core = |name: &str| {
+            (name == "DBUS_SESSION_BUS_ADDRESS").then(|| "unix:path=/run/user/1000/bus".into())
+        };
+        assert!(!uses_file_store(None, core, false));
+        assert!(uses_file_store(None, core, true));
+        assert!(uses_file_store(Some("~/.gemini-work"), core, false));
+        let server = |_: &str| None;
+        assert_eq!(
+            uses_file_store(None, server, false),
+            cfg!(target_os = "linux")
+        );
+    }
 
     #[test]
     fn startup_log_detects_mcp_preload_failure_and_cleans_up_on_drop() {

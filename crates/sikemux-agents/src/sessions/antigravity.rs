@@ -892,7 +892,7 @@ impl AgentOps for Antigravity {
     fn account_sign_in(&self, config_path: Option<&str>, _remote: bool) -> Option<Vec<String>> {
         match antigravity::added(config_path).ok()? {
             Some(added) => Some(added.sign_in_args()),
-            None => Some(["acp", "--login"].map(str::to_owned).to_vec()),
+            None => Some(vec!["login".to_owned()]),
         }
     }
 

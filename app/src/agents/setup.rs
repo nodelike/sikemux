@@ -1127,6 +1127,14 @@ fn terminal_room() -> Size<Pixels> {
 fn start(bench: &mut Workbench, sheet: Sheet, cx: &mut Context<Workbench>) {
     let (startup, mut env) = sheet_startup(&sheet.command);
     env.extend(sheet.env);
+    // This host's core may have started before its desktop, so a sign-in could open no browser.
+    if cfg!(target_os = "linux") {
+        for name in ["DISPLAY", "WAYLAND_DISPLAY"] {
+            if let Some(value) = std::env::var(name).ok().filter(|value| !value.is_empty()) {
+                env.entry(name.to_owned()).or_insert(value);
+            }
+        }
+    }
     let spawn = TerminalSpawn {
         cwd: sikemux_process::paths::home().map(|home| home.to_string_lossy().into_owned()),
         startup: Some(startup),

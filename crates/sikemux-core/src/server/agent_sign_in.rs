@@ -388,14 +388,13 @@ async fn run(
     };
     let mut command = account.command().await?;
     command.args(args);
-    let headless_linux = antigravity::is_headless_linux();
-    if remote || headless_linux {
-        command.env("BROWSER", "true");
+    let desktop = desktop().await;
+    if let Some(display) = &desktop {
+        command.envs(display.iter().cloned());
     }
-    if AgentKind::from(account.agent) == AgentKind::Antigravity
-        && (headless_linux || (remote && cfg!(target_os = "linux")))
-    {
-        command.env(sikemux_process::vars::ANTIGRAVITY_FILE_STORE, "1");
+    // Its page then goes to the person's own browser, which hands the callback back here.
+    if remote || desktop.is_none() {
+        command.env("BROWSER", "true");
     }
     command
         .stdin(sikemux_process::command::Stdio::piped())
@@ -585,6 +584,34 @@ async fn run(
         Ok(None) => Err("Sign-in stopped".into()),
         Err(_) => Err("Sign-in timed out".into()),
     }
+}
+
+/// The display a sign-in opens its page on, so the CLI takes the sign-in that calls back to this
+/// host rather than asking for a pasted code; none when the host shows no desktop. A Linux core
+/// starts at boot, before the desktop, so it reads the display the session gave systemd.
+async fn desktop() -> Option<Vec<(String, String)>> {
+    const DISPLAYS: [&str; 2] = ["DISPLAY", "WAYLAND_DISPLAY"];
+    let own = DISPLAYS
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if own || !cfg!(target_os = "linux") {
+        return Some(Vec::new());
+    }
+    let mut systemctl = sikemux_process::user_environment::command("systemctl").into_async();
+    systemctl
+        .args(["--user", "show-environment"])
+        .stdin(sikemux_process::command::Stdio::null())
+        .stdout(sikemux_process::command::Stdio::piped())
+        .stderr(sikemux_process::command::Stdio::null())
+        .kill_on_drop(true);
+    let shown = tokio::time::timeout(Duration::from_secs(2), systemctl.output()).await;
+    let shown = shown.ok()?.ok().filter(|shown| shown.status.success())?;
+    let display: Vec<(String, String)> = (String::from_utf8_lossy(&shown.stdout).lines())
+        .filter_map(|line| line.split_once('='))
+        .filter(|(name, value)| DISPLAYS.contains(name) && !value.is_empty())
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    (!display.is_empty()).then_some(display)
 }
 
 /// Signs in through agy's agent server, which opens the page itself and answers once the page
