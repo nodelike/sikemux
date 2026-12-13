@@ -430,6 +430,30 @@ impl Edits {
             .collect()
     }
 
+    /// Touched `(project, agent_id, path, last_at_ms)` tuples from in-memory logs only.
+    /// Never reads `.jsonl` files from disk so callers stay O(in-memory edits) with zero I/O.
+    pub fn in_memory_touched(&self) -> Vec<(String, String, String, u64)> {
+        let logs = self.store.logs.locked();
+        let mut latest: HashMap<(String, String, String), u64> = HashMap::new();
+        for (project, log) in logs.iter() {
+            for edit in &log.edits {
+                if edit.agent_id.is_empty() || edit.path.is_empty() {
+                    continue;
+                }
+                let entry = latest
+                    .entry((project.clone(), edit.agent_id.clone(), edit.path.clone()))
+                    .or_insert(0);
+                if edit.at > *entry {
+                    *entry = edit.at;
+                }
+            }
+        }
+        latest
+            .into_iter()
+            .map(|((project, agent_id, path), at)| (project, agent_id, path, at))
+            .collect()
+    }
+
     /// The edits in a project to `path`, oldest first, up to but not
     /// including `until` when given.
     pub fn of_file(&self, project: &str, path: &str, until: Option<&Edit>) -> Vec<Edit> {

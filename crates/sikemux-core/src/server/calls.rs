@@ -323,7 +323,11 @@ calls! { core, client, method, params;
     "agentReview" = AgentReview: Watch, counted => super::worktree::removal::review(&core, params).await?,
     "worktreeRemoval" = WorktreeRemoval: Owner => super::worktree::removal::removal(&core, params).await?,
     "removeAgentWorktree" = RemoveAgentWorktree: Owner, counted => super::worktree::removal::remove(&core, params).await?,
-    "syncAllWorktrees" = SyncAllWorktrees: Owner, counted => super::worktree::sync_all::sync_all(&core, params).await?,
+    "syncAllWorktrees" = SyncAllWorktrees: Owner, counted => {
+        let result = super::worktree::sync_all::sync_all(&core, params).await?;
+        super::swarm_safety::record_sync_result(&core, &result);
+        result
+    },
     "checkout" = Checkout: Watch => super::ports::checkout::checkout(&core, params).await?,
     "renameRecent" = RenameRecent: Owner => saved_sessions::rename_recent(&core, params).await?,
     "deleteRecent" = DeleteRecent: Owner => saved_sessions::delete_recent(&core, params).await?,

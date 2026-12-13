@@ -769,6 +769,25 @@ async fn carry(
             }
         }
     }
+    if Sender::of(&letter.from_id).is_none()
+        && letter.from_id != target.agent_id
+        && !matches!(
+            outcome,
+            MessageOutcome::Refused | MessageOutcome::Repeat | MessageOutcome::Dropped
+        )
+    {
+        super::swarm_safety::record_message_edge(
+            core,
+            letter.from_id.clone(),
+            (!letter.from_name.is_empty()).then(|| letter.from_name.clone()),
+            target.agent_id.clone(),
+            target.name.clone(),
+            letter.kind,
+            &letter.text,
+            letter.at,
+            true,
+        );
+    }
     log(core, &target.agent_id, [&queued], outcome);
     sent
 }

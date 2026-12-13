@@ -177,6 +177,22 @@ impl HostWatch {
         (state.now, state.memory_total, state.disk_total)
     }
 
+    /// Wakes the per-agent process sampler for a short window while a view watches it.
+    pub(crate) fn watch_agents(&self) {
+        self.watch();
+    }
+
+    /// Cached `(memory_bytes, cpu_tenths)` per local agent from the latest watched sample.
+    /// Pure in-memory read with zero syscalls.
+    pub(crate) fn cached_agent_usage(&self) -> HashMap<String, (u64, u16)> {
+        let state = self.state.locked();
+        state
+            .agents
+            .iter()
+            .map(|agent| (agent.agent_id.clone(), (agent.memory, agent.cpu)))
+            .collect()
+    }
+
     pub(crate) fn heaviest_agent(&self, core: &Core, by_cpu: bool) -> Option<HeaviestAgentSample> {
         if self.watched() {
             let state = self.state.locked();
@@ -511,6 +527,9 @@ async fn run(core: Arc<Core>) {
             }
             if moved.shown || moved.view {
                 core.changed(What::Read(Topic::HostStats));
+                if watched_due && moved.shown {
+                    core.changed(What::Read(Topic::SwarmSafety));
+                }
             }
         }
         let wake = if core.host_watch().watched() {

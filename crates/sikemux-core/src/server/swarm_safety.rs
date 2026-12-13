@@ -1,13 +1,15 @@
 //! Swarm safety core: RAM & concurrency spawn governor, global emergency freeze/resume across
 //! all open projects and linked hosts, and live rolling $/hr burn-rate + spend circuit breaker.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sikemux_calls::messages::MessageKind;
 use sikemux_calls::swarm_safety::{
     FreezeAllParams, FreezeAllResult, QueuedSpawnParams, RemoteFreezeResult,
     SwarmSafetyConfigParams, UnfreezeAllParams,
@@ -19,26 +21,33 @@ use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::swarm_safety::{
-    FreezeReason, FrozenProjectCount, MemoryPressureLevel, ProjectBurnView, QueuedSpawnView,
-    SpawnGovernorView, SwarmFreezeView, SwarmSafetySummary, SwarmSafetyView, SwarmSpendView,
+    AgentBurnView, FreezeReason, FrozenProjectCount, MemoryPressureLevel, ProjectBurnView,
+    QueuedSpawnView, SpawnGovernorView, SwarmAgentState, SwarmAgentView, SwarmClashEdge,
+    SwarmClashKind, SwarmFreezeView, SwarmHostView, SwarmMessageEdge, SwarmMessageKind,
+    SwarmProjectSyncView, SwarmSafetySummary, SwarmSafetyView, SwarmSpendView, SwarmWorktreeView,
 };
-use sikemux_wire::protocol::{AgentState, ChatState};
+use sikemux_view::worktree::{SyncAllWorktreesResult, WorkerSyncOutcome, WorkerSyncStatus};
+use sikemux_wire::protocol::{AgentState, AgentStatus, ChatState};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;
+use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::repo_state::RepoParts;
 use crate::server::serving::ServeCore;
 use crate::server::workspace_state::WorkspaceParts;
 
 use super::agent;
 use super::agent_now::AgentNowCore;
 use super::chat;
+use super::host;
 use super::hosts;
 use super::part::Part;
 use super::preferences;
+use super::roster;
 use super::session;
 use super::Core;
 
@@ -50,6 +59,10 @@ const ROLLING_WINDOW_SECS: u64 = ROLLING_WINDOW_MS / 1000;
 const MIN_BURN_ELAPSED_MS: u64 = 60 * 1000;
 const MAX_SPEND_EVENTS: usize = 4096;
 const MAX_QUEUED_SPAWNS: usize = 64;
+const MAX_RECENT_MESSAGES: usize = 32;
+const MAX_MESSAGE_SUMMARY_CHARS: usize = 96;
+const MAX_CLASH_PATHS: usize = 8;
+const CLASH_WINDOW_MS: u64 = 30 * 60 * 1000;
 const REMOTE_FREEZE_WAIT: Duration = Duration::from_secs(6);
 const ESCAPE: &[u8] = b"\x1b";
 
@@ -78,9 +91,12 @@ struct State {
     session_spend_usd: f64,
     breaker_baseline_usd: f64,
     project_session_spend: HashMap<String, f64>,
+    agent_session_spend: HashMap<String, f64>,
     soft_warn_tripped: bool,
     hard_limit_tripped: bool,
     last_summary_sig: Option<SummarySig>,
+    recent_messages: VecDeque<SwarmMessageEdge>,
+    last_sync_by_project: HashMap<String, SwarmProjectSyncView>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -971,6 +987,10 @@ fn record_spend_delta(core: &Arc<Core>, agent_id: &str, project: &str, delta_usd
             .project_session_spend
             .entry(project.to_owned())
             .or_default() += delta_usd;
+        *state
+            .agent_session_spend
+            .entry(agent_id.to_owned())
+            .or_default() += delta_usd;
 
         let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
         if let Some(warn) = prefs.swarm_spend_warn_usd {
@@ -1057,6 +1077,104 @@ fn evaluate_spend_after_config(core: &Arc<Core>) {
     }
 }
 
+/// Records a live inter-agent message edge into the bounded in-memory ring buffer (O(1), zero I/O).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_message_edge(
+    core: &Core,
+    from_agent_id: String,
+    from_name: Option<String>,
+    to_agent_id: String,
+    to_name: Option<String>,
+    kind: MessageKind,
+    body: &str,
+    at_ms: u64,
+    cross_host: bool,
+) {
+    if from_agent_id.is_empty() || to_agent_id.is_empty() || from_agent_id == to_agent_id {
+        return;
+    }
+    let from_name = from_name
+        .filter(|name| !name.is_empty())
+        .or_else(|| core.names().get(&from_agent_id).map(|named| named.name));
+    let to_name = to_name
+        .filter(|name| !name.is_empty())
+        .or_else(|| core.names().get(&to_agent_id).map(|named| named.name));
+    let edge = SwarmMessageEdge {
+        from_agent_id,
+        from_name,
+        to_agent_id,
+        to_name,
+        at_ms: if at_ms > 0 { at_ms } else { epoch_ms() },
+        kind: map_message_kind(kind),
+        summary: clip_message_summary(body),
+        cross_host,
+    };
+    {
+        let mut state = core.swarm_safety().state.locked();
+        if state.recent_messages.len() >= MAX_RECENT_MESSAGES {
+            state.recent_messages.pop_front();
+        }
+        state.recent_messages.push_back(edge);
+    }
+    core.changed(What::Read(Topic::SwarmSafety));
+}
+
+/// Caches the latest `syncAllWorktrees` outcome per project for Wall/Canvas telemetry.
+pub(crate) fn record_sync_result(core: &Core, result: &SyncAllWorktreesResult) {
+    let entry = SwarmProjectSyncView {
+        project: result.project.clone(),
+        synced_at_ms: epoch_ms(),
+        result: result.clone(),
+    };
+    {
+        let mut state = core.swarm_safety().state.locked();
+        state
+            .last_sync_by_project
+            .insert(result.project.clone(), entry);
+    }
+    core.changed(What::Read(Topic::SwarmSafety));
+}
+
+fn map_message_kind(kind: MessageKind) -> SwarmMessageKind {
+    match kind {
+        MessageKind::Message => SwarmMessageKind::Message,
+        MessageKind::Report => SwarmMessageKind::Report,
+        MessageKind::Question => SwarmMessageKind::Question,
+        MessageKind::Answer => SwarmMessageKind::Answer,
+        MessageKind::Notice => SwarmMessageKind::Notice,
+    }
+}
+
+fn clip_message_summary(body: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for ch in body.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if chars + 1 >= MAX_MESSAGE_SUMMARY_CHARS {
+                out.push('…');
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars + 1 >= MAX_MESSAGE_SUMMARY_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    out
+}
+
 fn prune_spend_locked(state: &mut State, now: u64) {
     let cutoff = now.saturating_sub(ROLLING_WINDOW_MS);
     while state
@@ -1068,6 +1186,29 @@ fn prune_spend_locked(state: &mut State, now: u64) {
     }
 }
 
+fn spend_window_rate_locked(state: &mut State, now: u64) -> (f64, f64, f64) {
+    prune_spend_locked(state, now);
+    let mut window_spend_usd = 0.0;
+    let mut earliest_ms: Option<u64> = None;
+    for event in &state.spend_events {
+        window_spend_usd += event.usd;
+        earliest_ms = Some(earliest_ms.map_or(event.at_ms, |first| first.min(event.at_ms)));
+    }
+    let elapsed_ms = earliest_ms
+        .map(|first| {
+            now.saturating_sub(first)
+                .clamp(MIN_BURN_ELAPSED_MS, ROLLING_WINDOW_MS)
+        })
+        .unwrap_or(ROLLING_WINDOW_MS);
+    let hours = elapsed_ms as f64 / 3_600_000.0;
+    let burn_rate_usd_per_hour = if window_spend_usd > 0.0 && hours > 0.0 {
+        round2(window_spend_usd / hours)
+    } else {
+        0.0
+    };
+    (window_spend_usd, hours, burn_rate_usd_per_hour)
+}
+
 fn spend_view_locked(core: &Core, state: &mut State, now: u64) -> SwarmSpendView {
     prune_spend_locked(state, now);
     let prefs = core.preferences().get();
@@ -1076,12 +1217,16 @@ fn spend_view_locked(core: &Core, state: &mut State, now: u64) -> SwarmSpendView
     let mut earliest_ms: Option<u64> = None;
     let mut spend_agents: HashSet<&str> = HashSet::new();
     let mut project_window: HashMap<&str, f64> = HashMap::new();
+    let mut agent_window: HashMap<&str, f64> = HashMap::new();
+    let mut agent_projects: HashMap<&str, &str> = HashMap::new();
 
     for event in &state.spend_events {
         window_spend_usd += event.usd;
         earliest_ms = Some(earliest_ms.map_or(event.at_ms, |first| first.min(event.at_ms)));
         spend_agents.insert(event.agent_id.as_str());
         *project_window.entry(event.project.as_str()).or_default() += event.usd;
+        *agent_window.entry(event.agent_id.as_str()).or_default() += event.usd;
+        agent_projects.insert(event.agent_id.as_str(), event.project.as_str());
     }
 
     let elapsed_ms = earliest_ms
@@ -1142,6 +1287,44 @@ fn spend_view_locked(core: &Core, state: &mut State, now: u64) -> SwarmSpendView
             .then_with(|| a.project.cmp(&b.project))
     });
 
+    let mut all_agents: HashSet<String> = state.agent_session_spend.keys().cloned().collect();
+    all_agents.extend(spend_agents.iter().map(|id| (*id).to_owned()));
+    let mut agents: Vec<AgentBurnView> = all_agents
+        .into_iter()
+        .map(|agent_id| {
+            let session_spend = state
+                .agent_session_spend
+                .get(&agent_id)
+                .copied()
+                .unwrap_or(0.0);
+            let win = agent_window.get(agent_id.as_str()).copied().unwrap_or(0.0);
+            let rate = if win > 0.0 && hours > 0.0 {
+                round2(win / hours)
+            } else {
+                0.0
+            };
+            let project = agent_projects
+                .get(agent_id.as_str())
+                .map(|p| (*p).to_owned())
+                .unwrap_or_else(|| agent_project(core, &agent_id));
+            let name = core.names().get(&agent_id).map(|named| named.name);
+            AgentBurnView {
+                agent_id,
+                name,
+                project,
+                session_spend_usd: round4(session_spend),
+                window_spend_usd: round4(win),
+                burn_rate_usd_per_hour: rate,
+            }
+        })
+        .collect();
+    agents.sort_by(|a, b| {
+        b.burn_rate_usd_per_hour
+            .total_cmp(&a.burn_rate_usd_per_hour)
+            .then_with(|| b.session_spend_usd.total_cmp(&a.session_spend_usd))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+
     let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
 
     SwarmSpendView {
@@ -1156,30 +1339,34 @@ fn spend_view_locked(core: &Core, state: &mut State, now: u64) -> SwarmSpendView
         soft_warn_tripped: state.soft_warn_tripped,
         hard_limit_tripped: state.hard_limit_tripped,
         projects,
+        agents,
     }
 }
 
 pub(crate) fn view(core: &Core) -> SwarmSafetyView {
     let now = epoch_ms();
-    let mut state = core.swarm_safety().state.locked();
-    let eval = evaluate(core, &state);
-    let queued_spawns = state
-        .queued
-        .iter()
-        .map(|entry| QueuedSpawnView {
-            id: entry.id.clone(),
-            lead_id: entry.lead_id.clone(),
-            lead_name: entry.lead_name.clone(),
-            project: entry.project.clone(),
-            title: entry.title.clone(),
-            cli: entry.cli.clone(),
-            enqueued_at: entry.enqueued_at,
-            reason: entry.reason.clone(),
-        })
-        .collect();
-    let spend = spend_view_locked(core, &mut state, now);
-    SwarmSafetyView {
-        governor: SpawnGovernorView {
+    // Wake the lightweight 3s per-agent RSS/CPU sampler while Wall/Canvas actively reads telemetry.
+    core.host_watch().watch_agents();
+
+    let (governor, freeze, spend, recent_messages, sync_by_project) = {
+        let mut state = core.swarm_safety().state.locked();
+        let eval = evaluate(core, &state);
+        let queued_spawns = state
+            .queued
+            .iter()
+            .map(|entry| QueuedSpawnView {
+                id: entry.id.clone(),
+                lead_id: entry.lead_id.clone(),
+                lead_name: entry.lead_name.clone(),
+                project: entry.project.clone(),
+                title: entry.title.clone(),
+                cli: entry.cli.clone(),
+                enqueued_at: entry.enqueued_at,
+                reason: entry.reason.clone(),
+            })
+            .collect();
+        let spend = spend_view_locked(core, &mut state, now);
+        let governor = SpawnGovernorView {
             active_workers: eval.active_workers,
             active_agents: eval.active_agents,
             configured_cap: eval.configured_cap,
@@ -1192,8 +1379,8 @@ pub(crate) fn view(core: &Core) -> SwarmSafetyView {
             memory_total_bytes: eval.memory_total_bytes,
             memory_free_bytes: eval.memory_free_bytes,
             queued_spawns,
-        },
-        freeze: SwarmFreezeView {
+        };
+        let freeze = SwarmFreezeView {
             frozen: state.frozen,
             frozen_at: state.frozen_at,
             reason: state.freeze_reason,
@@ -1201,27 +1388,658 @@ pub(crate) fn view(core: &Core) -> SwarmSafetyView {
             frozen_agents: state.frozen_agents,
             halted_queued: state.halted_queued,
             projects: state.frozen_projects.clone(),
-        },
+        };
+        let recent_messages: Vec<SwarmMessageEdge> =
+            state.recent_messages.iter().rev().cloned().collect();
+        let sync_by_project = state.last_sync_by_project.clone();
+        (governor, freeze, spend, recent_messages, sync_by_project)
+    };
+
+    let (agents, hosts, clashes) = assemble_graph_telemetry(
+        core,
+        now,
+        &governor,
+        freeze.frozen,
+        &spend,
+        &sync_by_project,
+    );
+    let mut sync_runs: Vec<SwarmProjectSyncView> = sync_by_project.into_values().collect();
+    sync_runs.sort_by(|a, b| {
+        b.synced_at_ms
+            .cmp(&a.synced_at_ms)
+            .then_with(|| a.project.cmp(&b.project))
+    });
+
+    SwarmSafetyView {
+        governor,
+        freeze,
         spend,
+        agents,
+        hosts,
+        recent_messages,
+        clashes,
+        sync_runs,
+    }
+}
+
+fn assemble_graph_telemetry(
+    core: &Core,
+    now: u64,
+    governor: &SpawnGovernorView,
+    frozen: bool,
+    spend: &SwarmSpendView,
+    sync_by_project: &HashMap<String, SwarmProjectSyncView>,
+) -> (Vec<SwarmAgentView>, Vec<SwarmHostView>, Vec<SwarmClashEdge>) {
+    let local_host_id = hosts::machine::LOCAL_KEY.to_owned();
+    let local_host_name = host::shown_name(core);
+    let local_info = host::info();
+    let links = core.remote().links();
+    let link_names: HashMap<String, String> = links
+        .iter()
+        .map(|link| (link.id.clone(), link.name.clone()))
+        .collect();
+
+    let project_names: HashMap<String, String> = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .map(|p| (p.path.to_string_lossy().into_owned(), p.name))
+        .collect();
+    let chiefs = core.workspaces().chiefs();
+    let usage_by_agent = core.host_watch().cached_agent_usage();
+
+    let burn_by_agent: HashMap<&str, (f64, f64)> = spend
+        .agents
+        .iter()
+        .map(|entry| {
+            (
+                entry.agent_id.as_str(),
+                (entry.burn_rate_usd_per_hour, entry.session_spend_usd),
+            )
+        })
+        .collect();
+
+    let mut sync_by_agent: HashMap<String, (u64, WorkerSyncStatus)> = HashMap::new();
+    for run in sync_by_project.values() {
+        for worker in &run.result.workers {
+            let replace = sync_by_agent
+                .get(&worker.agent_id)
+                .is_none_or(|(prev_at, _)| run.synced_at_ms >= *prev_at);
+            if replace {
+                sync_by_agent.insert(worker.agent_id.clone(), (run.synced_at_ms, worker.clone()));
+            }
+        }
+    }
+
+    let listed = roster::listed(core);
+    let mut name_by_id: HashMap<String, String> = HashMap::new();
+    for item in &listed {
+        if let Some(name) = &item.name {
+            if !name.is_empty() {
+                name_by_id.insert(item.agent_id.clone(), name.clone());
+            }
+        }
+    }
+
+    let open_ids: HashSet<String> = listed.iter().map(|item| item.agent_id.clone()).collect();
+    let mut checkout_root_by_agent: HashMap<String, String> = HashMap::new();
+    let mut project_by_agent: HashMap<String, String> = HashMap::new();
+
+    for item in &listed {
+        project_by_agent.insert(item.agent_id.clone(), item.project.clone());
+        if let Some(ws) = core.workspaces().agent(&item.agent_id) {
+            let root = ws
+                .worktree
+                .as_ref()
+                .map(|wt| wt.path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| {
+                    if !item.project.is_empty() {
+                        item.project.clone()
+                    } else {
+                        ws.cwd.to_string_lossy().into_owned()
+                    }
+                });
+            checkout_root_by_agent.insert(item.agent_id.clone(), root);
+        } else if !item.project.is_empty() {
+            checkout_root_by_agent.insert(item.agent_id.clone(), item.project.clone());
+        }
+    }
+
+    // Collect in-memory touched relative paths per open agent (zero disk I/O).
+    let touched_raw = core.edits().in_memory_touched();
+    let mut touched_by_agent: HashMap<String, HashSet<String>> = HashMap::new();
+    // (project, rel_path) -> Vec<(agent_id, at_ms)>
+    let mut file_owners: HashMap<(String, String), Vec<(String, u64)>> = HashMap::new();
+    let clash_cutoff = now.saturating_sub(CLASH_WINDOW_MS);
+
+    for (project, agent_id, raw_path, at_ms) in touched_raw {
+        if !open_ids.contains(&agent_id) {
+            continue;
+        }
+        let checkout_root = checkout_root_by_agent.get(&agent_id).map(String::as_str);
+        let rel = normalize_relative_path(&raw_path, checkout_root, &project);
+        touched_by_agent
+            .entry(agent_id.clone())
+            .or_default()
+            .insert(rel.clone());
+        if at_ms >= clash_cutoff {
+            let proj_key = if project.is_empty() {
+                project_by_agent.get(&agent_id).cloned().unwrap_or_default()
+            } else {
+                project
+            };
+            file_owners
+                .entry((proj_key, rel))
+                .or_default()
+                .push((agent_id, at_ms));
+        }
+    }
+
+    let clashes = build_clash_edges(
+        core,
+        clash_cutoff,
+        &open_ids,
+        &name_by_id,
+        &project_by_agent,
+        &checkout_root_by_agent,
+        &file_owners,
+        sync_by_project,
+    );
+
+    let mut host_counts: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut agents: Vec<SwarmAgentView> = Vec::with_capacity(listed.len());
+
+    for item in listed {
+        let is_remote = item.reach == roster::Reach::Remote;
+        let ws = (!is_remote)
+            .then(|| core.workspaces().agent(&item.agent_id))
+            .flatten();
+        let foreign = is_remote
+            .then(|| core.hosts().team.get(&item.agent_id))
+            .flatten();
+
+        let host_id = if is_remote {
+            foreign
+                .as_ref()
+                .map(|f| f.host.clone())
+                .or_else(|| core.hosts().peers.host(&item.agent_id))
+                .unwrap_or_else(|| "remote".to_owned())
+        } else {
+            local_host_id.clone()
+        };
+        let host_name = if is_remote {
+            link_names
+                .get(&host_id)
+                .cloned()
+                .unwrap_or_else(|| hosts::name_of(core, &host_id))
+        } else {
+            local_host_name.clone()
+        };
+
+        let is_chief =
+            chiefs.contains(&item.agent_id) || super::chief::is_chief(core, &item.agent_id);
+        let parent_agent_id = ws
+            .as_ref()
+            .and_then(|agent| agent.lead.clone())
+            .or_else(|| item.parent.clone());
+        let parent_name = parent_agent_id.as_ref().and_then(|pid| {
+            name_by_id
+                .get(pid)
+                .cloned()
+                .or_else(|| core.names().get(pid).map(|named| named.name))
+        });
+
+        let standing = roster::standing(&item, core);
+        let needs_person = !is_remote && core.needs_person(&item.agent_id);
+        let state = if !is_remote && frozen && !is_chief {
+            SwarmAgentState::Frozen
+        } else if needs_person || standing == AgentStatus::Blocked {
+            SwarmAgentState::NeedsYou
+        } else {
+            match standing {
+                AgentStatus::Working => SwarmAgentState::Working,
+                AgentStatus::Starting => SwarmAgentState::Starting,
+                AgentStatus::Done => SwarmAgentState::Done,
+                AgentStatus::Idle => SwarmAgentState::Idle,
+                AgentStatus::Asleep => SwarmAgentState::Asleep,
+                AgentStatus::Stopped => SwarmAgentState::Stopped,
+                AgentStatus::Blocked => SwarmAgentState::NeedsYou,
+            }
+        };
+
+        let counts = host_counts.entry(host_id.clone()).or_default();
+        if matches!(
+            state,
+            SwarmAgentState::Working | SwarmAgentState::NeedsYou | SwarmAgentState::Starting
+        ) {
+            counts.1 += 1;
+            if !is_chief {
+                counts.0 += 1;
+            }
+        }
+
+        let model = ws
+            .as_ref()
+            .and_then(|agent| agent.model.clone())
+            .or_else(|| {
+                (!is_remote)
+                    .then(|| core.chats().get(&item.agent_id))
+                    .flatten()
+                    .and_then(|chat| chat.current_launch().model)
+            });
+
+        let (burn_rate_usd_per_hour, session_spend_usd) = burn_by_agent
+            .get(item.agent_id.as_str())
+            .copied()
+            .unwrap_or((0.0, 0.0));
+
+        let (memory_rss_bytes, cpu_tenths) = if !is_remote {
+            usage_by_agent
+                .get(&item.agent_id)
+                .map(|&(mem, cpu)| (Some(mem), Some(cpu)))
+                .unwrap_or((None, None))
+        } else {
+            core.hosts()
+                .machines
+                .get(&host_id)
+                .and_then(|status| status.heaviest_agent)
+                .filter(|culprit| culprit.agent_id == item.agent_id)
+                .map(|culprit| {
+                    (
+                        (culprit.memory_bytes > 0).then_some(culprit.memory_bytes),
+                        (culprit.cpu_pct > 0).then_some(culprit.cpu_pct.saturating_mul(10)),
+                    )
+                })
+                .unwrap_or((None, None))
+        };
+
+        let sync_entry = sync_by_agent.get(&item.agent_id);
+        let worktree = ws
+            .as_ref()
+            .and_then(|agent| agent.worktree.as_ref())
+            .map(|wt| SwarmWorktreeView {
+                is_snapshot: wt.branch.starts_with("snapshot/"),
+                branch: wt.branch.clone(),
+                base: wt.base.clone(),
+                path: wt.path.to_string_lossy().into_owned(),
+                last_sync_outcome: sync_entry.map(|(_, s)| s.outcome),
+                last_sync_conflicts: sync_entry
+                    .map(|(_, s)| s.conflicts.clone())
+                    .unwrap_or_default(),
+                last_sync_at_ms: sync_entry.map(|(at, _)| *at),
+            })
+            .or_else(|| {
+                foreign.as_ref().and_then(|f| {
+                    let branch = f
+                        .branch
+                        .clone()
+                        .or_else(|| f.landed.as_ref().map(|(b, _)| b.clone()))?;
+                    Some(SwarmWorktreeView {
+                        is_snapshot: branch.starts_with("snapshot/"),
+                        branch,
+                        base: None,
+                        path: f
+                            .repo
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        last_sync_outcome: sync_entry.map(|(_, s)| s.outcome),
+                        last_sync_conflicts: sync_entry
+                            .map(|(_, s)| s.conflicts.clone())
+                            .unwrap_or_default(),
+                        last_sync_at_ms: sync_entry.map(|(at, _)| *at),
+                    })
+                })
+            });
+
+        let project_name = project_names.get(&item.project).cloned().or_else(|| {
+            Path::new(&item.project)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        let created_at = ws
+            .as_ref()
+            .map(|agent| agent.created_at)
+            .filter(|&at| at > 0);
+        let touched_files = touched_by_agent
+            .get(&item.agent_id)
+            .map_or(0, |paths| paths.len() as u32);
+
+        agents.push(SwarmAgentView {
+            agent_id: item.agent_id,
+            name: item.name,
+            title: item.title,
+            project: item.project,
+            project_name,
+            cli: item.cli,
+            model,
+            state,
+            is_chief,
+            parent_agent_id,
+            parent_name,
+            host_id,
+            host_name,
+            is_remote,
+            created_at,
+            active_at: item.active_at,
+            burn_rate_usd_per_hour,
+            session_spend_usd,
+            memory_rss_bytes,
+            cpu_tenths,
+            touched_files,
+            worktree,
+        });
+    }
+
+    let (local_sample, _, _) = core.host_watch().latest_sample();
+    let local_cpu =
+        (local_sample.at > 0).then(|| u32::from(local_sample.cpu.div_ceil(10).min(100)));
+    let local_cores = std::thread::available_parallelism()
+        .ok()
+        .map(|n| n.get() as u32);
+
+    let mut hosts_out = Vec::with_capacity(1 + links.len());
+    hosts_out.push(SwarmHostView {
+        host_id: local_host_id,
+        name: local_host_name,
+        is_local: true,
+        kind: local_info.kind,
+        reachable: true,
+        active_workers: governor.active_workers,
+        active_agents: governor.active_agents,
+        queued_spawns: governor.queued_spawns.len() as u32,
+        memory_pressure: governor.memory_pressure,
+        memory_used_bytes: governor.memory_used_bytes,
+        memory_total_bytes: governor.memory_total_bytes,
+        cpu_percent: local_cpu,
+        cores: local_cores,
+        pressure_hint: governor.throttle_reason.clone(),
+    });
+
+    for link in links {
+        let reachable = core.remote().endpoint().is_some() && core.hosts().is_connected(&link.id);
+        let status = core.hosts().machines.get(&link.id);
+        let (counted_workers, counted_agents) =
+            host_counts.get(&link.id).copied().unwrap_or((0, 0));
+        let (
+            memory_pressure,
+            memory_used_bytes,
+            memory_total_bytes,
+            cores,
+            pressure_hint,
+            reported_agents,
+        ) = match status {
+            Some(ref st) => (
+                match st.pressure.memory {
+                    hosts::machine::PressureLevel::Severe => MemoryPressureLevel::Critical,
+                    hosts::machine::PressureLevel::Elevated => MemoryPressureLevel::Warn,
+                    hosts::machine::PressureLevel::None => MemoryPressureLevel::Normal,
+                },
+                st.memory_used,
+                st.memory_total,
+                Some(st.cores),
+                st.pressure_hint(),
+                st.active_agents,
+            ),
+            None => (MemoryPressureLevel::Normal, 0, 0, None, None, 0),
+        };
+        hosts_out.push(SwarmHostView {
+            host_id: link.id,
+            name: link.name,
+            is_local: false,
+            kind: link.kind.unwrap_or_default(),
+            reachable,
+            active_workers: counted_workers,
+            active_agents: counted_agents.max(reported_agents),
+            queued_spawns: 0,
+            memory_pressure,
+            memory_used_bytes,
+            memory_total_bytes,
+            cpu_percent: None,
+            cores,
+            pressure_hint,
+        });
+    }
+
+    (agents, hosts_out, clashes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_clash_edges(
+    core: &Core,
+    clash_cutoff: u64,
+    open_ids: &HashSet<String>,
+    name_by_id: &HashMap<String, String>,
+    project_by_agent: &HashMap<String, String>,
+    checkout_root_by_agent: &HashMap<String, String>,
+    file_owners: &HashMap<(String, String), Vec<(String, u64)>>,
+    sync_by_project: &HashMap<String, SwarmProjectSyncView>,
+) -> Vec<SwarmClashEdge> {
+    struct Acc {
+        project: String,
+        paths: BTreeSet<String>,
+        kind: SwarmClashKind,
+        last_at_ms: u64,
+    }
+
+    let mut pairs: HashMap<(String, String), Acc> = HashMap::new();
+    let mut record_pair =
+        |project: String, a: &str, b: &str, rel_path: String, kind: SwarmClashKind, at_ms: u64| {
+            if a == b || !open_ids.contains(a) || !open_ids.contains(b) || rel_path.is_empty() {
+                return;
+            }
+            let key = if a < b {
+                (a.to_owned(), b.to_owned())
+            } else {
+                (b.to_owned(), a.to_owned())
+            };
+            let entry = pairs.entry(key).or_insert_with(|| Acc {
+                project: project.clone(),
+                paths: BTreeSet::new(),
+                kind,
+                last_at_ms: at_ms,
+            });
+            if entry.project.is_empty() && !project.is_empty() {
+                entry.project = project;
+            }
+            entry.paths.insert(rel_path);
+            if clash_priority(kind) > clash_priority(entry.kind) {
+                entry.kind = kind;
+            }
+            if at_ms > entry.last_at_ms {
+                entry.last_at_ms = at_ms;
+            }
+        };
+
+    // 1. Direct shared-checkout collisions already tracked in memory by `core.collisions()`.
+    for overlap in core.collisions().active_overlaps(clash_cutoff) {
+        let project = overlap
+            .project
+            .or_else(|| project_by_agent.get(&overlap.agents.0).cloned())
+            .or_else(|| project_by_agent.get(&overlap.agents.1).cloned())
+            .unwrap_or_default();
+        let root_a = checkout_root_by_agent
+            .get(&overlap.agents.0)
+            .map(String::as_str);
+        let rel = normalize_relative_path(&overlap.path, root_a, &project);
+        record_pair(
+            project,
+            &overlap.agents.0,
+            &overlap.agents.1,
+            rel,
+            SwarmClashKind::SharedFileEdit,
+            overlap.at,
+        );
+    }
+
+    // 2. Active repo-relative edit overlaps across shared checkouts and separate worktrees.
+    for ((project, rel_path), owners) in file_owners {
+        if owners.len() < 2 {
+            continue;
+        }
+        for i in 0..owners.len() {
+            for j in (i + 1)..owners.len() {
+                let (ref a, at_a) = owners[i];
+                let (ref b, at_b) = owners[j];
+                if a == b {
+                    continue;
+                }
+                let same_checkout = checkout_root_by_agent.get(a) == checkout_root_by_agent.get(b);
+                let kind = if same_checkout {
+                    SwarmClashKind::SharedFileEdit
+                } else {
+                    SwarmClashKind::WorktreeOverlap
+                };
+                record_pair(
+                    project.clone(),
+                    a,
+                    b,
+                    rel_path.clone(),
+                    kind,
+                    at_a.max(at_b),
+                );
+            }
+        }
+    }
+
+    // 3. Unresolved `syncAllWorktrees` conflict paths paired against other open agents touching them.
+    for run in sync_by_project.values() {
+        let conflicting: Vec<&WorkerSyncStatus> = run
+            .result
+            .workers
+            .iter()
+            .filter(|w| w.outcome == WorkerSyncOutcome::Conflict && !w.conflicts.is_empty())
+            .collect();
+        for worker in &conflicting {
+            for conflict_path in &worker.conflicts {
+                let rel = normalize_relative_path(conflict_path, None, &run.project);
+                if let Some(owners) = file_owners.get(&(run.project.clone(), rel.clone())) {
+                    for (other_id, _) in owners {
+                        if other_id != &worker.agent_id {
+                            record_pair(
+                                run.project.clone(),
+                                &worker.agent_id,
+                                other_id,
+                                rel.clone(),
+                                SwarmClashKind::SyncConflict,
+                                run.synced_at_ms,
+                            );
+                        }
+                    }
+                }
+                for other in &conflicting {
+                    if other.agent_id != worker.agent_id
+                        && other
+                            .conflicts
+                            .iter()
+                            .any(|p| normalize_relative_path(p, None, &run.project) == rel)
+                    {
+                        record_pair(
+                            run.project.clone(),
+                            &worker.agent_id,
+                            &other.agent_id,
+                            rel.clone(),
+                            SwarmClashKind::SyncConflict,
+                            run.synced_at_ms,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut edges: Vec<SwarmClashEdge> = pairs
+        .into_iter()
+        .map(|((agent_a, agent_b), acc)| {
+            let path_count = acc.paths.len() as u32;
+            let paths: Vec<String> = acc.paths.into_iter().take(MAX_CLASH_PATHS).collect();
+            let agent_a_name = name_by_id
+                .get(&agent_a)
+                .cloned()
+                .or_else(|| core.names().get(&agent_a).map(|n| n.name));
+            let agent_b_name = name_by_id
+                .get(&agent_b)
+                .cloned()
+                .or_else(|| core.names().get(&agent_b).map(|n| n.name));
+            SwarmClashEdge {
+                project: acc.project,
+                agent_a,
+                agent_a_name,
+                agent_b,
+                agent_b_name,
+                paths,
+                path_count,
+                kind: acc.kind,
+                last_at_ms: acc.last_at_ms,
+            }
+        })
+        .collect();
+    edges.sort_by(|a, b| {
+        clash_priority(b.kind)
+            .cmp(&clash_priority(a.kind))
+            .then_with(|| b.last_at_ms.cmp(&a.last_at_ms))
+            .then_with(|| a.agent_a.cmp(&b.agent_a))
+            .then_with(|| a.agent_b.cmp(&b.agent_b))
+    });
+    edges
+}
+
+fn clash_priority(kind: SwarmClashKind) -> u8 {
+    match kind {
+        SwarmClashKind::WorktreeOverlap => 1,
+        SwarmClashKind::SharedFileEdit => 2,
+        SwarmClashKind::SyncConflict => 3,
+    }
+}
+
+fn normalize_relative_path(raw: &str, checkout_root: Option<&str>, project: &str) -> String {
+    let strip_base = |path: &str, base: &str| -> Option<String> {
+        if base.is_empty() {
+            return None;
+        }
+        let p = path.strip_prefix("/private").unwrap_or(path);
+        let b = base
+            .strip_prefix("/private")
+            .unwrap_or(base)
+            .trim_end_matches(['/', '\\']);
+        let rest = p.strip_prefix(b)?;
+        let rest = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\'))?;
+        (!rest.is_empty()).then(|| rest.replace('\\', "/"))
+    };
+    if let Some(root) = checkout_root {
+        if let Some(rel) = strip_base(raw, root) {
+            return rel;
+        }
+    }
+    if let Some(rel) = strip_base(raw, project) {
+        return rel;
+    }
+    raw.trim_start_matches("./").replace('\\', "/")
+}
+
+fn build_summary_locked(core: &Core, state: &mut State, now: u64) -> SwarmSafetySummary {
+    let eval = evaluate(core, state);
+    let (_, _, burn_rate_usd_per_hour) = spend_window_rate_locked(state, now);
+    SwarmSafetySummary {
+        frozen: state.frozen,
+        freeze_reason: state.freeze_reason,
+        active_workers: eval.active_workers,
+        effective_cap: eval.effective_cap,
+        queued_spawns: state.queued.len() as u32,
+        throttled: eval.throttled,
+        memory_pressure: eval.memory_pressure,
+        burn_rate_usd_per_hour,
+        session_spend_usd: round4(state.session_spend_usd),
+        soft_warn_tripped: state.soft_warn_tripped,
+        hard_limit_tripped: state.hard_limit_tripped,
     }
 }
 
 pub(crate) fn summary(core: &Core) -> SwarmSafetySummary {
-    let full = view(core);
-    let summary = SwarmSafetySummary {
-        frozen: full.freeze.frozen,
-        freeze_reason: full.freeze.reason,
-        active_workers: full.governor.active_workers,
-        effective_cap: full.governor.effective_cap,
-        queued_spawns: full.governor.queued_spawns.len() as u32,
-        throttled: full.governor.throttled,
-        memory_pressure: full.governor.memory_pressure,
-        burn_rate_usd_per_hour: full.spend.burn_rate_usd_per_hour,
-        session_spend_usd: full.spend.session_spend_usd,
-        soft_warn_tripped: full.spend.soft_warn_tripped,
-        hard_limit_tripped: full.spend.hard_limit_tripped,
-    };
-    core.swarm_safety().state.locked().last_summary_sig = Some(SummarySig::of(&summary));
+    let now = epoch_ms();
+    let mut state = core.swarm_safety().state.locked();
+    let summary = build_summary_locked(core, &mut state, now);
+    state.last_summary_sig = Some(SummarySig::of(&summary));
     summary
 }
 
@@ -1238,21 +2056,7 @@ fn publish(core: &Core, emit_topic: bool) {
     let current = {
         let now = epoch_ms();
         let mut state = core.swarm_safety().state.locked();
-        let eval = evaluate(core, &state);
-        let spend = spend_view_locked(core, &mut state, now);
-        let summary = SwarmSafetySummary {
-            frozen: state.frozen,
-            freeze_reason: state.freeze_reason,
-            active_workers: eval.active_workers,
-            effective_cap: eval.effective_cap,
-            queued_spawns: state.queued.len() as u32,
-            throttled: eval.throttled,
-            memory_pressure: eval.memory_pressure,
-            burn_rate_usd_per_hour: spend.burn_rate_usd_per_hour,
-            session_spend_usd: spend.session_spend_usd,
-            soft_warn_tripped: spend.soft_warn_tripped,
-            hard_limit_tripped: spend.hard_limit_tripped,
-        };
+        let summary = build_summary_locked(core, &mut state, now);
         let sig = SummarySig::of(&summary);
         let changed = state.last_summary_sig.as_ref() != Some(&sig);
         if changed {

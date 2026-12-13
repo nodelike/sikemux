@@ -190,6 +190,14 @@ pub struct Pair {
     pub since: u64,
 }
 
+/// An in-memory file clash between two agents in a shared checkout.
+pub struct ActiveOverlap {
+    pub project: Option<String>,
+    pub agents: (String, String),
+    pub path: String,
+    pub at: u64,
+}
+
 struct Claim {
     agent: String,
     at: u64,
@@ -1091,6 +1099,33 @@ impl Collisions {
         }
         pairs.retain(|pair| pair.times >= REPEAT_LIMIT);
         pairs
+    }
+
+    /// In-memory active overlaps and recent collision hits since `since_ms` (zero disk I/O).
+    pub fn active_overlaps(&self, since_ms: u64) -> Vec<ActiveOverlap> {
+        let state = self.state.locked();
+        let mut out = Vec::new();
+        for ((path, a, b), overlap) in &state.overlaps {
+            if overlap.last >= since_ms && a != b {
+                out.push(ActiveOverlap {
+                    project: (!overlap.project.is_empty()).then(|| overlap.project.clone()),
+                    agents: (a.clone(), b.clone()),
+                    path: path.to_string_lossy().into_owned(),
+                    at: overlap.last,
+                });
+            }
+        }
+        for hit in &state.hits {
+            if hit.at >= since_ms && hit.agents.0 != hit.agents.1 {
+                out.push(ActiveOverlap {
+                    project: None,
+                    agents: hit.agents.clone(),
+                    path: hit.path.clone(),
+                    at: hit.at,
+                });
+            }
+        }
+        out
     }
 
     /// `project`'s git state may have moved. When its branch is at another

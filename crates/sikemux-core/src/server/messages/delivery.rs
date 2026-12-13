@@ -59,10 +59,41 @@ pub(super) async fn deliver_as(
         mark: letter.puts.clone(),
         paths: letter.paths.clone(),
     };
+    let edge =
+        (Sender::of(&letter.from_id).is_none() && letter.from_id != target.agent_id).then(|| {
+            let cross_host = core.hosts().team.get(&letter.from_id).is_some()
+                || core.hosts().peers.get(&letter.from_id).is_some();
+            (
+                letter.from_id.clone(),
+                (!letter.from_name.is_empty()).then(|| letter.from_name.clone()),
+                letter.kind,
+                letter.text.clone(),
+                letter.at,
+                cross_host,
+            )
+        });
     let handed = handed(core, target, letter, &queued).await;
     let outcome = handed
         .as_ref()
         .map_or(MessageOutcome::Refused, |(_, outcome)| *outcome);
+    if !matches!(
+        outcome,
+        MessageOutcome::Refused | MessageOutcome::Repeat | MessageOutcome::Dropped
+    ) {
+        if let Some((from_id, from_name, kind, body, at_ms, cross_host)) = edge {
+            crate::server::swarm_safety::record_message_edge(
+                core,
+                from_id,
+                from_name,
+                target.agent_id.clone(),
+                target.name.clone(),
+                kind,
+                &body,
+                at_ms,
+                cross_host,
+            );
+        }
+    }
     log(core, &target.agent_id, [&queued], outcome);
     handed.map(|(answer, _)| answer)
 }
