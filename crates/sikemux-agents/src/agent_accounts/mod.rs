@@ -71,19 +71,20 @@ pub fn account_in(book: &Book, provider: &str, folder: Option<&str>) -> Option<P
         })
 }
 
-/// Whether `profile` is signed in as `provider`: reads its account file, falling back to
-/// the last status check when the file cannot be read (e.g. caught mid-write).
+/// Whether `profile` is signed in as `provider`: respects a remembered sign-out, otherwise
+/// reads its account file and falls back to the last status check if the file cannot be read.
 pub fn profile_signed_in(provider: &str, profile: &Profile) -> bool {
+    let cached = status::cached(provider, profile.config_path.as_deref());
+    if matches!(cached, Some(status::AgentStatus::SignedOut)) {
+        return false;
+    }
     let env = account_environment(provider, profile.config_path.as_deref())
         .into_iter()
         .collect();
     match sign_in::signed_in(provider, &env) {
         Some(sign_in::SignIn::Account(_)) => true,
         Some(sign_in::SignIn::SignedOut) => false,
-        None => matches!(
-            status::cached(provider, profile.config_path.as_deref()),
-            Some(status::AgentStatus::Ready { .. })
-        ),
+        None => matches!(cached, Some(status::AgentStatus::Ready { .. })),
     }
 }
 
@@ -354,6 +355,57 @@ mod tests {
         assert!(
             takers.others.iter().any(|other| other.id == "kishore"),
             "half-written .claude.json must not drop a signed-in account from takers"
+        );
+    }
+
+    #[test]
+    fn takers_drops_account_marked_signed_out_even_with_account_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(a.join("projects")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        crate::os::symlink(&a.join("projects"), &b.join("projects")).unwrap();
+        std::fs::write(
+            a.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"a-uuid"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            b.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"b-uuid"}}"#,
+        )
+        .unwrap();
+        let a_path = a.to_string_lossy().into_owned();
+        let b_path = b.to_string_lossy().into_owned();
+        status::remember("claude", Some(&b_path), status::AgentStatus::SignedOut);
+        let book = Book {
+            profiles: vec![
+                Profile {
+                    id: "vikas".into(),
+                    name: "Vikas".into(),
+                    provider: "claude".into(),
+                    accent: "#d97757".into(),
+                    executable_path: None,
+                    config_path: Some(a_path),
+                    environment_keys: Vec::new(),
+                },
+                Profile {
+                    id: "ankit".into(),
+                    name: "Ankit".into(),
+                    provider: "claude".into(),
+                    accent: "#e0a030".into(),
+                    executable_path: None,
+                    config_path: Some(b_path),
+                    environment_keys: Vec::new(),
+                },
+            ],
+            ..Book::default()
+        };
+        let takers = takers(&book, "claude", Some("vikas"), true);
+        assert!(
+            !takers.others.iter().any(|other| other.id == "ankit"),
+            "an account remembered as SignedOut must not be offered as a taker"
         );
     }
 }
