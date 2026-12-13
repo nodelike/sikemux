@@ -20,4 +20,6 @@ The agent never opens the folders that hold your sign-ins, keys and chats.
 
 ## Filing a bug report
 
-Agents also have the `bug` MCP tool (`bug diagnose` to collect pre-scrubbed diagnostics, and `bug report` to draft a bug report), and the CLI offers `sikemux bug` (`diagnose`, `pending`, `submit`, `cancel`). Diagnostics are scrubbed locally to strip host and workspace paths, Vault values, secrets and PII, and no bug report is ever sent without your explicit approval, even in YOLO mode.
+Report a bug from **Help → Report a Bug…**, **Settings → About**, the command palette, or **Report this** on a failed chat, dropped session or error notice. Agents also have the `bug` MCP tool (`bug diagnose` to collect pre-scrubbed diagnostics, and `bug report`, which agents only call when you ask, to draft a report), and the CLI offers `sikemux bug` (`diagnose`, `pending`, `submit`, `cancel`).
+
+A report an agent drafts waits above its composer (and on the **Asks** page) as a preview of the public GitHub issue: switch **Preview / Edit** to change the title, description or area, see locally scrubbed values highlighted in green, unfold or switch off the diagnostics, then choose **Submit to GitHub** or **Cancel**. Diagnostics are scrubbed locally to strip host and workspace paths, Vault values, secrets and PII, nothing is public until you submit (even in YOLO mode), and no GitHub account is needed.
