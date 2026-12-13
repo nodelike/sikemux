@@ -33,6 +33,15 @@ export const PROJECT_KINDS = [
   PROJECT_MEMORY_WAITING,
   PROJECT_MEMORY_DROPS,
 ];
+/** The org's own store of rules and knowledge, read by every member's agents in every project. */
+export const ORG_MEMORY = "org-memory";
+/** One member's notes for the org's own store, waiting while its owners and admins approve rules. */
+export const ORG_MEMORY_WAITING = "org-memory-waiting";
+/** The waiting notes for the org's own store that an owner's or admin's host dropped. */
+export const ORG_MEMORY_DROPS = "org-memory-drops";
+export const ORG_KINDS = [ORG_MEMORY, ORG_MEMORY_WAITING, ORG_MEMORY_DROPS];
+/** Kinds a key's rotation may leave out when it cannot open them, as their stores fill again. */
+export const MEMORY_KINDS = [...PROJECT_KINDS, ...ORG_KINDS];
 
 type EntryRow = Pick<
   Tables["org_vault_entries"],
