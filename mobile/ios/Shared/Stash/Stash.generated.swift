@@ -85,6 +85,7 @@ struct StashAddLink: Codable, Hashable, Sendable {
 /// A composer's whole prompt to stash: its text, with its files uploaded after it.
 struct StashAddPrompt: Codable, Hashable, Sendable {
     var kind = "prompt"
+    /// The prompt's text; may be empty when attachmentCount is at least 1.
     var text: String
     /// How many files will follow, each uploaded with X-Stash-Prompt set to the prompt's id. Until the last arrives the prompt is in no list and announced to no device; one left unfinished for a day is deleted.
     var attachmentCount: Int?

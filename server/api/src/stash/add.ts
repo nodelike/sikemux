@@ -101,6 +101,12 @@ export async function addItem(
   const text = request.kind === "link" ? null : request.text;
   const missing =
     request.kind === "prompt" ? (request.attachmentCount ?? 0) : 0;
+  if (
+    request.kind === "prompt" &&
+    request.text.trim().length === 0 &&
+    missing === 0
+  )
+    throw badRequest("A stashed prompt needs text or at least one file.");
   const links = linksIn(text ?? "");
   if (request.target) await checkTarget(db, userId, request.target);
   const id = newId();

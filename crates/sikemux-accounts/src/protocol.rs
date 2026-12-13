@@ -2354,6 +2354,7 @@ pub struct StashAddLink {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StashAddPrompt {
+    /// The prompt's text; may be empty when attachmentCount is at least 1.
     pub text: String,
     /// How many files will follow, each uploaded with X-Stash-Prompt set to the prompt's id. Until the last arrives the prompt is in no list and announced to no device; one left unfinished for a day is deleted.
     #[serde(skip_serializing_if = "Option::is_none")]

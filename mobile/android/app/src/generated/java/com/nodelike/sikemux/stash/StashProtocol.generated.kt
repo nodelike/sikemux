@@ -119,6 +119,7 @@ data class StashAddLink(
 @Immutable
 @Serializable
 data class StashAddPrompt(
+    /** The prompt's text; may be empty when attachmentCount is at least 1. */
     val text: String,
     /**
      * How many files will follow, each uploaded with X-Stash-Prompt set to the prompt's id. Until the last arrives

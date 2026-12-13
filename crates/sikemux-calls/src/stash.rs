@@ -114,10 +114,64 @@ pub fn title(item: &StashItem) -> String {
                 })
                 .to_owned()
         }),
-        StashKind::Text | StashKind::Prompt => {
+        StashKind::Text => {
             text(&item.text).map(|text| text.lines().next().unwrap_or(text).to_owned())
         }
+        StashKind::Prompt => text(&item.text)
+            .map(|text| text.lines().next().unwrap_or(text).to_owned())
+            .or_else(|| {
+                let files = item.attachments.as_deref()?;
+                files
+                    .iter()
+                    .find_map(|file| text(&file.name).map(str::to_owned))
+                    .or_else(|| match files.len() {
+                        0 => None,
+                        1 => Some("1 file".to_owned()),
+                        n => Some(format!("{n} files")),
+                    })
+            }),
         _ => text(&item.name).map(str::to_owned),
     }
     .unwrap_or_else(|| "Untitled".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_item(kind: StashKind) -> StashItem {
+        StashItem {
+            id: "item_1".into(),
+            kind,
+            url: None,
+            text: None,
+            links: None,
+            note: None,
+            name: None,
+            mime: None,
+            size: None,
+            preview: None,
+            target: None,
+            attachments: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            taken_at: None,
+            from_device: None,
+        }
+    }
+
+    #[test]
+    fn prompt_title_falls_back_to_attachment_name_when_text_is_empty() {
+        let mut audio = empty_item(StashKind::File);
+        audio.name = Some("Dushyant recording.mp3".into());
+        audio.mime = Some("audio/mpeg".into());
+
+        let mut prompt = empty_item(StashKind::Prompt);
+        prompt.text = Some(String::new());
+        prompt.attachments = Some(vec![audio]);
+
+        assert_eq!(title(&prompt), "Dushyant recording.mp3");
+
+        prompt.text = Some("Transcribe this\nsecond line".into());
+        assert_eq!(title(&prompt), "Transcribe this");
+    }
 }
