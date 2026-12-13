@@ -302,8 +302,10 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
                     true => sikemux_view::chat::SignInState::SignedIn,
                     false => sikemux_view::chat::SignInState::Waiting,
                 };
-                super::sign_in_asks::harness_moved(&core, def.kind, None, false, state);
-                super::hosts::machine::broadcast_harness_state(&core, def.kind, false, ready, None);
+                super::sign_in_asks::harness_moved(&core, def.kind, None, false, state, false);
+                super::hosts::machine::broadcast_harness_state(
+                    &core, def.kind, false, ready, false, None,
+                );
             }
             Some(reason) => {
                 super::sign_in_asks::harness_moved(
@@ -314,11 +316,13 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
                     sikemux_view::chat::SignInState::Failed {
                         reason: reason.clone(),
                     },
+                    false,
                 );
                 super::hosts::machine::broadcast_harness_state(
                     &core,
                     def.kind,
                     true,
+                    false,
                     false,
                     Some(reason),
                 );

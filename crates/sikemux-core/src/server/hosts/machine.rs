@@ -936,6 +936,8 @@ pub(crate) struct HarnessStateParams {
     pub(crate) kind: String,
     pub(crate) missing: bool,
     pub(crate) signed_in: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) added_account: bool,
     #[serde(default)]
     pub(crate) failed: Option<String>,
 }
@@ -947,15 +949,21 @@ pub(crate) fn broadcast_harness_state(
     kind: &str,
     missing: bool,
     signed_in: bool,
+    added_account: bool,
     failed: Option<String>,
 ) {
     let params = params_of::<asks::HarnessState>(&HarnessStateParams {
         kind: kind.to_owned(),
         missing,
         signed_in,
+        added_account,
         failed,
     });
-    let about = format!("harness:{kind}");
+    let about = if added_account {
+        format!("harness:{kind}:add")
+    } else {
+        format!("harness:{kind}")
+    };
     for link in core.remote().links() {
         super::post(
             core,
@@ -989,6 +997,7 @@ pub(crate) fn harness_state_here(
         Some(host),
         params.missing,
         state,
+        params.added_account,
     );
     if let Some(core_arc) = core.arc() {
         if tokio::runtime::Handle::try_current().is_ok() {

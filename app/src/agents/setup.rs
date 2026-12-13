@@ -632,6 +632,7 @@ fn tell_updated(
             host_id: host.clone(),
             missing: missing_now,
             signed_in: ready_now,
+            added_account: false,
             failed: failed.clone(),
         };
         if let Some(card_agent_id) = bench
@@ -797,6 +798,7 @@ pub fn install_for_card(
                             host_id: host_key.clone(),
                             missing: true,
                             signed_in: false,
+                            added_account: false,
                             failed: Some(error.clone()),
                         });
                 }
@@ -1322,6 +1324,7 @@ fn ended(
                         host_id: None,
                         missing,
                         signed_in: ready,
+                        added_account: false,
                         failed: None,
                     },
                 );

@@ -39,6 +39,20 @@ pub(crate) fn resolve_harness(named: &str) -> Option<&'static AgentEntry> {
     })
 }
 
+fn initial_harness_state(
+    status: Option<&AgentStatus>,
+    auth_expired: bool,
+    reauth: bool,
+    add_account: bool,
+) -> SignInState {
+    match status {
+        Some(AgentStatus::Ready { .. }) if !auth_expired && !reauth && !add_account => {
+            SignInState::SignedIn
+        }
+        _ => SignInState::Waiting,
+    }
+}
+
 async fn harness_status(
     core: &Arc<Core>,
     kind: &str,
@@ -77,6 +91,17 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         .unwrap_or_default();
     if asked_connectors.is_empty() && asked_harnesses.is_empty() {
         return Err("sign_in needs connectors and/or harnesses: the ones that need sign-in".into());
+    }
+    let add_account = request
+        .params
+        .get("addAccount")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if add_account && asked_harnesses.is_empty() {
+        return Err(
+            "sign_in with addAccount: true needs harnesses: the multi-account harness(es) to add an account for"
+                .into(),
+        );
     }
 
     let known = manifests(core);
@@ -158,6 +183,18 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 names.join(", ")
             ));
         };
+        if add_account && !entry.accounts {
+            let multi: Vec<&str> = agent_catalog::AGENTS
+                .iter()
+                .filter(|agent| agent.accounts)
+                .map(|agent| agent.kind)
+                .collect();
+            return Err(format!(
+                "{} does not support multiple accounts; addAccount only works for {}",
+                entry.label,
+                multi.join(", ")
+            ));
+        }
         if seen_harnesses.insert(entry.kind) {
             let status = harness_status(core, entry.kind, host_id.as_deref()).await;
             let auth_expired = {
@@ -173,18 +210,14 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 status,
                 Some(AgentStatus::Missing | AgentStatus::Broken { .. })
             );
-            let state = match status {
-                Some(AgentStatus::Ready { .. }) if !auth_expired && !reauth => {
-                    SignInState::SignedIn
-                }
-                _ => SignInState::Waiting,
-            };
+            let state = initial_harness_state(status.as_ref(), auth_expired, reauth, add_account);
             harnesses.push(SignInHarness {
                 kind: entry.kind.to_owned(),
                 name: entry.label.to_owned(),
                 host_id: host_id.clone(),
                 host_name: host_name.clone(),
                 missing,
+                add_account,
                 state,
             });
         }
@@ -198,10 +231,15 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             "note": "Every requested harness or connector is already signed in."
         }));
     }
+    let note = if card.all_add_account() {
+        "The person adds an account from the card in your chat. End your turn now: Sikemux messages you once it is ready."
+    } else {
+        "The person signs in from the card in your chat. End your turn now: Sikemux messages you once every item on it is signed in."
+    };
     publish_card(core, &agent, card);
     Ok(json!({
         "shown": true,
-        "note": "The person signs in from the card in your chat. End your turn now: Sikemux messages you once every item on it is signed in."
+        "note": note,
     }))
 }
 
@@ -245,6 +283,7 @@ pub(crate) async fn emit_harness_card(
         host_id,
         host_name: host_name.clone(),
         missing,
+        add_account: false,
         state: SignInState::Waiting,
     };
     let card = build_card(core, agent_id, why, Vec::new(), vec![harness]);
@@ -365,12 +404,15 @@ pub(crate) fn moved(core: &Core, plugin: &str, failure: Option<&PluginFailure>) 
 }
 
 /// Updates open sign-in cards waiting on a harness install or sign-in on `host_id` (`None` = local).
+/// `added_account` is true only when an explicit secondary-account sign-in settled, so passive
+/// status probes for an existing primary account never prematurely finish an `add_account` card.
 pub(crate) fn harness_moved(
     core: &Core,
     kind: &str,
     host_id: Option<&str>,
     missing: bool,
     state: SignInState,
+    added_account: bool,
 ) {
     let waiting = open_cards(core).iter().any(|(_, card)| {
         card.harnesses
@@ -389,11 +431,25 @@ pub(crate) fn harness_moved(
         let mut changed = false;
         for harness in &mut card.harnesses {
             if harness.kind == kind && harness.host_id.as_deref() == host_id {
+                let was_missing = harness.missing;
                 if harness.missing != missing {
                     harness.missing = missing;
                     changed = true;
                 }
-                if harness.state != state {
+                if harness.add_account {
+                    if added_account || (matches!(state, SignInState::Failed { .. }) && missing) {
+                        if harness.state != state {
+                            harness.state = state.clone();
+                            changed = true;
+                        }
+                    } else if was_missing
+                        && !missing
+                        && matches!(harness.state, SignInState::Failed { .. })
+                    {
+                        harness.state = SignInState::Waiting;
+                        changed = true;
+                    }
+                } else if harness.state != state {
                     harness.state = state.clone();
                     changed = true;
                 }
@@ -451,6 +507,7 @@ pub(crate) async fn sync_harness(
         params.host_id.as_deref(),
         params.missing,
         state,
+        params.added_account,
     );
     Ok(())
 }
@@ -458,11 +515,19 @@ pub(crate) async fn sync_harness(
 async fn wake_completed(core: &Arc<Core>, completed: Vec<SignInCard>) {
     for card in completed {
         let names = card.all_labels();
-        let text = format!(
-            "The person signed in to {}. Carry on with what you needed them for: {}",
-            names.join(" and "),
-            card.why
-        );
+        let text = if card.all_add_account() {
+            format!(
+                "The person added an account for {}. Carry on with what you needed it for: {}",
+                names.join(" and "),
+                card.why
+            )
+        } else {
+            format!(
+                "The person signed in to {}. Carry on with what you needed them for: {}",
+                names.join(" and "),
+                card.why
+            )
+        };
         let _ = super::messages::for_person_waiting(core, card.agent_id, text).await;
     }
 }
@@ -486,7 +551,11 @@ pub(crate) fn waiting(core: &Core, agent: &str) -> Option<(SignInCard, u64)> {
 /// What `card` waits on the person for, in one line.
 pub(crate) fn words(card: &SignInCard) -> String {
     let names = card.left_labels();
-    format!("Sign in to {}", names.join(", "))
+    if card.all_add_account() {
+        format!("Add account for {}", names.join(", "))
+    } else {
+        format!("Sign in to {}", names.join(", "))
+    }
 }
 
 pub(crate) fn dismiss(core: &Core, card: &SignInCardParams) {

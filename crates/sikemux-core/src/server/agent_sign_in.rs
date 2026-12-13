@@ -557,18 +557,21 @@ async fn run(
                 sikemux_process::clock::epoch_ms(),
             );
             signed_in(core, account);
+            let added_account = account.config_path.is_some();
             super::sign_in_asks::harness_moved(
                 core,
                 account.agent.as_str(),
                 None,
                 false,
                 sikemux_view::chat::SignInState::SignedIn,
+                added_account,
             );
             super::hosts::machine::broadcast_harness_state(
                 core,
                 account.agent.as_str(),
                 false,
                 true,
+                added_account,
                 None,
             );
             core.changed(What::Read(Topic::AgentStatus));
