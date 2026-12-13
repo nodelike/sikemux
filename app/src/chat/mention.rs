@@ -4,6 +4,7 @@
 //! is what the message sends: the agent or chat for the core to describe (an earlier
 //! chat the core opens again first), the file as a path.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use sikemux_view::workspace::ProjectInfo;
 use sikemux_wire::protocol::{ChatContext, PermissionMode};
 
 use super::Composing;
+use crate::agents::rows::AgentRow;
 use crate::drag::DraggedChat;
 use crate::icons::Icon;
 use crate::ui::{self, DockMenu, DockRow, DockScope};
@@ -36,6 +38,7 @@ use crate::workbench::Workbench;
 use sikemux_view::chat::{AGENT_URI, EARLIER_URI, SKILL_URI};
 
 const SHOWN: usize = 8;
+const MATES_SHOWN: usize = 200;
 const COMMANDS_SHOWN: usize = 10;
 const STASH_SHOWN: usize = 8;
 pub(crate) const AGENT: &str = "agent:";
@@ -227,7 +230,7 @@ pub struct Menu {
     pinned: bool,
     /// The stash items that were new when the tray opened.
     fresh: Rc<[String]>,
-    /// Where the tray's rows are scrolled, so the keys keep the picked one in sight.
+    /// Where the menu's rows are scrolled, so the keys keep the picked one in sight.
     scroll: ScrollHandle,
     _ranking: Option<Task<()>>,
 }
@@ -660,20 +663,7 @@ impl Workbench {
 
     fn mates(&self, agent: &str, needle: &str) -> Vec<Choice> {
         let agent = self.written_to(agent);
-        (self.nameable_by(agent).into_iter())
-            .filter_map(|(project, row)| {
-                let mate = (row.name.clone())
-                    .filter(|mate| row.id != agent && mate.to_lowercase().starts_with(needle))?;
-                Some(Choice::Mate {
-                    id: row.id,
-                    name: mate,
-                    title: row.titled.then_some(row.title),
-                    project,
-                    provider: row.provider,
-                })
-            })
-            .take(SHOWN)
-            .collect()
+        ranked_mates(agent, needle, self.nameable_by(agent))
     }
 
     /// Asks the core for the closed agents the person named and the earlier chats that
@@ -712,6 +702,7 @@ impl Workbench {
         let closed = target.request_typed::<call::ClosedAgents>(ClosedAgentsParams {
             cwd: PathBuf::from(&cwd),
         });
+        let raw_needle = needle.clone();
         let wanted = needle.trim().to_lowercase();
         let search = (!wanted.is_empty()).then(|| {
             let params = SessionSearchParams {
@@ -728,7 +719,10 @@ impl Workbench {
                 this.update(cx, |bench: &mut Workbench, cx| {
                     let menu = bench
                         .composing_mut(&agent)
-                        .and_then(|composing| composing.menu.as_mut());
+                        .and_then(|composing| composing.menu.as_mut())
+                        .filter(|menu| {
+                            menu.typed.trigger == '@' && menu.typed.needle == raw_needle
+                        });
                     if let Some(menu) = menu.filter(|_| !choices.is_empty()) {
                         menu.choices = menu.choices.iter().cloned().chain(choices).collect();
                         bench.redraw_composer(&agent, cx);
@@ -1127,6 +1121,82 @@ fn ranked_entries(needle: &str, files: &Arc<Vec<String>>) -> Vec<Choice> {
         .collect()
 }
 
+/// Matches an open agent against what was typed after `@`: exact/prefix agent name first,
+/// then `<agent>:<project>` / `<agent>/<project>`, then project name exact/prefix/substring.
+fn mate_rank(name: &str, project: &str, needle: &str) -> Option<u8> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let name = name.to_lowercase();
+    let project = project.to_lowercase();
+    if name == needle {
+        return Some(0);
+    }
+    if name.starts_with(needle) {
+        return Some(1);
+    }
+    if let Some((agent_q, project_q)) = needle.split_once([':', '/']) {
+        let agent_ok = agent_q.is_empty() || name.starts_with(agent_q);
+        let project_ok = project_q.is_empty() || project.contains(project_q);
+        if agent_ok && project_ok {
+            let exact_agent = !agent_q.is_empty() && name == agent_q;
+            let exact_project = !project_q.is_empty() && project == project_q;
+            let prefix_project = !project_q.is_empty() && project.starts_with(project_q);
+            return Some(match (exact_agent, exact_project, prefix_project) {
+                (true, true, _) => 0,
+                (false, true, _) => 1,
+                (true, false, true) => 2,
+                (false, false, true) => 3,
+                (true, false, false) => 4,
+                (false, false, false) => 5,
+            });
+        }
+        return None;
+    }
+    if project == needle {
+        return Some(2);
+    }
+    if project.starts_with(needle) {
+        return Some(3);
+    }
+    if project.contains(needle) {
+        return Some(4);
+    }
+    None
+}
+
+fn ranked_mates(agent: &str, needle: &str, nameable: Vec<(String, AgentRow)>) -> Vec<Choice> {
+    let needle = needle.trim().to_lowercase();
+    let mut seen = HashSet::new();
+    let mut ranked: Vec<((u8, usize), Choice)> = nameable
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (project, row))| {
+            if row.id == agent || !seen.insert(row.id.clone()) {
+                return None;
+            }
+            let mate = row.name?;
+            let rank = mate_rank(&mate, &project, &needle)?;
+            Some((
+                (rank, index),
+                Choice::Mate {
+                    id: row.id,
+                    name: mate,
+                    title: row.titled.then_some(row.title),
+                    project,
+                    provider: row.provider,
+                },
+            ))
+        })
+        .collect();
+    ranked.sort_by_key(|(key, _)| *key);
+    ranked
+        .into_iter()
+        .take(MATES_SHOWN)
+        .map(|(_, choice)| choice)
+        .collect()
+}
+
 fn name_rank(name: &str, needle: &str) -> Option<u8> {
     if name == needle {
         Some(0)
@@ -1383,6 +1453,220 @@ pub fn dock(
     });
     let rows: Vec<DockRow> = rows.collect();
     Some(headed(
-        DockMenu::new(rows, menu.selected).found(menu.typed.needle.clone()),
+        DockMenu::new(rows, menu.selected)
+            .found(menu.typed.needle.clone())
+            .scroll(menu.scroll.clone()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hosts::Place;
+    use sikemux_wire::protocol::{AgentGroup, AgentStatus};
+
+    fn fake_row(id: &str, name: Option<&str>, project: &str, chief: bool) -> (String, AgentRow) {
+        (
+            project.to_owned(),
+            AgentRow {
+                id: id.to_owned(),
+                provider: "claude".to_owned(),
+                title: name.unwrap_or("Untitled").to_owned(),
+                name: name.map(str::to_owned),
+                titled: false,
+                status: AgentStatus::Idle,
+                subagents: 0,
+                tasks: 0,
+                project: project.to_owned(),
+                face: None,
+                group: AgentGroup::Idle,
+                busy: false,
+                background: false,
+                active_at: 0,
+                started_at: None,
+                next_trigger: None,
+                triggers: 0,
+                line: None,
+                called_at: None,
+                lead: None,
+                place: Place::This,
+                reachable: true,
+                pressure_hint: None,
+                snoozed_until: None,
+                settled_at: None,
+                turn: None,
+                chief,
+                tags: Vec::new(),
+                urgency: 0,
+                activity: 0,
+            },
+        )
+    }
+
+    fn mate_ids(choices: &[Choice]) -> Vec<(&str, &str, &str)> {
+        choices
+            .iter()
+            .filter_map(|choice| match choice {
+                Choice::Mate {
+                    id, name, project, ..
+                } => Some((id.as_str(), name.as_str(), project.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn all_chiefs_beyond_eight_projects_appear_for_prefix_and_empty_query() {
+        let projects = [
+            "sikemux",
+            "alpha",
+            "beta",
+            "gamma",
+            "delta",
+            "epsilon",
+            "zeta",
+            "eta",
+            "theta",
+            "iota",
+            "kappa",
+            "moodboard-studio",
+            "academy-mobile",
+            "marketingiq",
+            "swishx",
+        ];
+        let mut nameable: Vec<(String, AgentRow)> = projects
+            .iter()
+            .enumerate()
+            .map(|(i, project)| fake_row(&format!("chief-{i}"), Some("Chief"), project, true))
+            .collect();
+        nameable.push(fake_row("self-worker", Some("Worker"), "sikemux", false));
+
+        let by_prefix = ranked_mates("self-worker", "chie", nameable.clone());
+        let found = mate_ids(&by_prefix);
+        assert_eq!(found.len(), 15);
+        assert_eq!(found[0], ("chief-0", "Chief", "sikemux"));
+        for expected in [
+            "moodboard-studio",
+            "academy-mobile",
+            "marketingiq",
+            "swishx",
+        ] {
+            assert!(
+                found
+                    .iter()
+                    .any(|&(_, name, project)| name == "Chief" && project == expected),
+                "expected @Chief in {expected} to appear in mention menu"
+            );
+        }
+
+        let all = ranked_mates("self-worker", "", nameable);
+        assert_eq!(all.len(), 15);
+    }
+
+    #[test]
+    fn project_name_and_qualified_queries_find_and_rank_cleanly() {
+        let nameable = vec![
+            fake_row("c-sike", Some("Chief"), "sikemux", true),
+            fake_row("c-front", Some("Chief"), "sikemux-front", true),
+            fake_row("w-moody", Some("Moody"), "other", false),
+            fake_row("c-my-mood", Some("Chief"), "my-moodboard", true),
+            fake_row("c-mood", Some("Chief"), "moodboard-studio", true),
+            fake_row("w-mood", Some("Designer"), "moodboard-studio", false),
+            fake_row("c-mood", Some("Chief"), "moodboard-studio", true),
+        ];
+
+        // @moodboard finds moodboard-studio agents before substring my-moodboard, with no duplicates.
+        let moodboard = ranked_mates("self", "moodboard", nameable.clone());
+        assert_eq!(
+            mate_ids(&moodboard),
+            vec![
+                ("c-mood", "Chief", "moodboard-studio"),
+                ("w-mood", "Designer", "moodboard-studio"),
+                ("c-my-mood", "Chief", "my-moodboard"),
+            ]
+        );
+
+        // Agent-name prefix (@Moody) outranks project-name prefix (moodboard-studio),
+        // which outranks project-name substring (my-moodboard).
+        let mood = ranked_mates("self", "mood", nameable.clone());
+        assert_eq!(
+            mate_ids(&mood),
+            vec![
+                ("w-moody", "Moody", "other"),
+                ("c-mood", "Chief", "moodboard-studio"),
+                ("w-mood", "Designer", "moodboard-studio"),
+                ("c-my-mood", "Chief", "my-moodboard"),
+            ]
+        );
+
+        // Qualified <agent>:<project> and <agent>/<project> filter both agent and project.
+        let colon = ranked_mates("self", "chief:mood", nameable.clone());
+        assert_eq!(
+            mate_ids(&colon),
+            vec![
+                ("c-mood", "Chief", "moodboard-studio"),
+                ("c-my-mood", "Chief", "my-moodboard"),
+            ]
+        );
+        let slash = ranked_mates("self", "chief/mood", nameable.clone());
+        assert_eq!(mate_ids(&slash), mate_ids(&colon));
+
+        // Exact project name outranks project prefix.
+        let exact_proj = ranked_mates("self", "sikemux", nameable);
+        assert_eq!(
+            mate_ids(&exact_proj),
+            vec![
+                ("c-sike", "Chief", "sikemux"),
+                ("c-front", "Chief", "sikemux-front"),
+            ]
+        );
+    }
+
+    #[test]
+    fn current_project_stays_first_and_self_is_excluded() {
+        // `nameable_by` always delivers the current project's rows first.
+        let nameable = vec![
+            fake_row("own-chief", Some("Chief"), "sikemux", true),
+            fake_row("own-self", Some("Suzi"), "sikemux", false),
+            fake_row("own-peer", Some("Naobito"), "sikemux", false),
+            fake_row("other-chief", Some("Chief"), "moodboard-studio", true),
+            fake_row("other-suzi", Some("Suzi"), "moodboard-studio", false),
+            fake_row("unnamed", None, "sikemux", false),
+        ];
+
+        let chiefs = ranked_mates("own-self", "chief", nameable.clone());
+        assert_eq!(
+            mate_ids(&chiefs),
+            vec![
+                ("own-chief", "Chief", "sikemux"),
+                ("other-chief", "Chief", "moodboard-studio"),
+            ]
+        );
+
+        let all = ranked_mates("own-self", "", nameable.clone());
+        assert_eq!(
+            mate_ids(&all),
+            vec![
+                ("own-chief", "Chief", "sikemux"),
+                ("own-peer", "Naobito", "sikemux"),
+                ("other-chief", "Chief", "moodboard-studio"),
+                ("other-suzi", "Suzi", "moodboard-studio"),
+            ]
+        );
+
+        let by_own_project = ranked_mates("own-self", "sikemux", nameable.clone());
+        assert_eq!(
+            mate_ids(&by_own_project),
+            vec![
+                ("own-chief", "Chief", "sikemux"),
+                ("own-peer", "Naobito", "sikemux"),
+            ]
+        );
+
+        let self_name = ranked_mates("own-self", "suzi", nameable);
+        assert_eq!(
+            mate_ids(&self_name),
+            vec![("other-suzi", "Suzi", "moodboard-studio")]
+        );
+    }
 }
