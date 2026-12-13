@@ -71,11 +71,11 @@ snap teammate-work-settings
 click "Send Arjun a work request"
 settle 2
 type "Draft the launch email for the checkout change"
-click 720,315
+click "Details: what done looks like, links, limits (optional)"
 type "Two short paragraphs for existing customers. Plain words, no discount."
 settle 1
 snap teammate-work-send
-click 877,396
+click "Send to Arjun"
 settle 3
 snap teammate-work-sent
 key escape
@@ -88,9 +88,15 @@ click 1006,98
 move 720,150
 settle 2
 snap teammate-work-artifact
-click 693,531
+click "Add a line (optional)"
+type "Two directions for the new checkout, both on this page."
+key shift-enter
+type "A keeps the order summary beside the form, B folds it into a drawer on phones. Can you look at both on a narrow phone and say which one we should build?"
+settle 1
+snap teammate-work-note
+click "Send as work request"
 settle 2
-click 720,450
+click "What do you need done?"
 type "Check both directions on a narrow phone"
 settle 1
 snap teammate-work-send-artifact

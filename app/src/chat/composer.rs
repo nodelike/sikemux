@@ -170,7 +170,8 @@ pub struct Composer {
     /// What the agent predicts the person sends next, which the empty draft says with Tab
     /// beside it.
     suggestion: Option<SharedString>,
-    /// Stands one line tall until more is written, where it sits under a page.
+    /// Stands one line tall until more is written and lets nothing behind it show through, as
+    /// under a page or in a modal.
     slim: bool,
     /// Send takes a click of the mouse alone, never a key, as a step to production must.
     send_by_mouse: bool,
@@ -449,12 +450,12 @@ impl RenderOnce for Composer {
         .count() as f32;
         let crowd = (f32::from(u8::from(self.snapshot.is_some())) - missing) * CONTROL;
         let (room, labelled) = shape(width.get(), aside_room, crowd);
-        let attach = IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
-            .glyph(17.)
-            .width(31.)
-            .when_some(on_add, |button, on_add| {
-                button.on_click(move |_, window, cx| on_add(window, cx))
-            });
+        let attach = on_add.map(|on_add| {
+            IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
+                .glyph(17.)
+                .width(31.)
+                .on_click(move |_, window, cx| on_add(window, cx))
+        });
         let mut bar = div()
             .min_h(px(34.))
             .pt(SPACE_2)
@@ -463,7 +464,7 @@ impl RenderOnce for Composer {
             .flex()
             .items_center()
             .gap(px(5.))
-            .child(attach)
+            .children(attach)
             .children(
                 self.stash
                     .map(|(fresh, open, toggle)| stash_button(fresh, open, toggle, room, cx)),
@@ -543,18 +544,11 @@ impl RenderOnce for Composer {
             .child(match self.send_label {
                 Some(label) => {
                     let on_send = self.on_send;
-                    ui::Button::new(
-                        "composer-labelled-send",
-                        label,
-                        if drafted {
-                            ui::Variant::Primary
-                        } else {
-                            ui::Variant::Outline
-                        },
-                    )
-                    .disabled(!drafted)
-                    .on_click(move |_, window, cx| on_send(window, cx))
-                    .into_any_element()
+                    ui::Button::new("composer-labelled-send", label, ui::Variant::Primary)
+                        .icon(Icon::Send)
+                        .disabled(!drafted)
+                        .on_click(move |_, window, cx| on_send(window, cx))
+                        .into_any_element()
                 }
                 None => send(
                     stopping,

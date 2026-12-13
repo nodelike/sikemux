@@ -1,7 +1,6 @@
 //! Text handed to an agent from elsewhere in the window, such as a terminal's selection or an
 //! editor's problem: to one open in the project, or a new chat started for it.
 
-use std::cell::Cell;
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -249,34 +248,13 @@ impl SendSubject {
             | Self::WorkRequest { project, .. } => project.clone(),
         }
     }
-
-    fn footer_note(&self) -> String {
-        match self {
-            Self::Ask { asker_name, .. } => t!(
-                "Their answer goes straight to @{asker}.",
-                asker = asker_name
-            ),
-            Self::Artifact { .. } => {
-                t!("A copy goes to their host, sealed end to end. No link is made.").to_owned()
-            }
-            Self::Chat { .. } => {
-                t!("They get the chat as it stands now, read only, secrets scrubbed.").to_owned()
-            }
-            Self::Screenshot { .. } => {
-                t!("The picture goes to their host, sealed end to end. No link is made.").to_owned()
-            }
-            Self::WorkRequest { .. } => {
-                t!("They take it as research or a build, or pass. You hear back in Asks.")
-                    .to_owned()
-            }
-        }
-    }
 }
 
 pub struct SendToTeammate {
     subject: SendSubject,
     query: Entity<InputState>,
-    note: Entity<InputState>,
+    /// The words that go along: a note, or what a work request says past its title.
+    note: Entity<TextareaState>,
     targets: Option<Vec<SendTeammateTarget>>,
     /// The one teammate offered, when the person picked them before the subject.
     only: Option<String>,
@@ -284,17 +262,19 @@ pub struct SendToTeammate {
     sending_member: Option<String>,
     error: Option<String>,
     link: Option<LinkWork>,
-    /// The rest of a work request, whose title the `note` field holds.
     work: Option<WorkDraft>,
     _typing: [Subscription; 2],
 }
 
-/// What a work request says past its title, and the files it names.
+/// A work request's title and the files it names.
 struct WorkDraft {
-    details: Entity<TextareaState>,
+    title: Entity<InputState>,
     files: Vec<PathBuf>,
-    _sending: Subscription,
+    _titling: Subscription,
 }
+
+/// The most lines the note shows before it scrolls.
+const NOTE_LINES: usize = 6;
 
 const MAX_WORK_FILES: usize = 16;
 
@@ -408,38 +388,37 @@ impl Workbench {
         let project = subject.project();
         let asks_work = matches!(subject, SendSubject::WorkRequest { .. });
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search teammates")));
-        let note_hint = match asks_work {
-            true => t!("What do you need done?"),
-            false => t!("Add a line (optional)"),
+        let (note_lines, note_hint) = match asks_work {
+            true => (
+                3,
+                t!("Details: what done looks like, links, limits (optional)"),
+            ),
+            false => (1, t!("Add a line (optional)")),
         };
-        let note = cx.new(|cx| InputState::new(window, cx).placeholder(note_hint));
+        let note = cx.new(|cx| {
+            (TextareaState::new(window, cx).auto_grow(note_lines, NOTE_LINES))
+                .submit_on_enter(true)
+                .placeholder(note_hint)
+        });
+        // Return reaches the modal before the note; this hears ⌘Return, which sends as well.
+        let sending = cx.subscribe_in(&note, window, |bench, _, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = event {
+                bench.send_to_chosen(window, cx);
+            }
+        });
         let work = asks_work.then(|| {
-            let details = cx.new(|cx| {
-                (TextareaState::new(window, cx).auto_grow(3, 6))
-                    .submit_on_enter(true)
-                    .placeholder(t!(
-                        "Details: what done looks like, links, limits (optional)"
-                    ))
+            let title =
+                cx.new(|cx| InputState::new(window, cx).placeholder(t!("What do you need done?")));
+            // A work request cannot go without a title, so its Send follows what is typed.
+            let titling = cx.subscribe_in(&title, window, |_, _, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    cx.notify();
+                }
             });
-            let was_empty = Cell::new(true);
-            let sending = cx.subscribe_in(
-                &details,
-                window,
-                move |bench, details, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => bench.send_to_chosen(window, cx),
-                    InputEvent::Change => {
-                        let empty = details.read(cx).value().is_empty();
-                        if was_empty.replace(empty) != empty {
-                            cx.notify();
-                        }
-                    }
-                    _ => {}
-                },
-            );
             WorkDraft {
-                details,
+                title,
                 files: Vec::new(),
-                _sending: sending,
+                _titling: titling,
             }
         });
         let typing = cx.subscribe_in(&query, window, |bench, _, event: &InputEvent, _, cx| {
@@ -450,14 +429,11 @@ impl Workbench {
                 }
             }
         });
-        // A work request cannot go without a title, so its Send follows what is typed.
-        let titling = cx.subscribe_in(&note, window, |_, _, event: &InputEvent, _, cx| {
-            if let InputEvent::Change = event {
-                cx.notify();
-            }
-        });
-        let typed_first = if only.is_some() { &note } else { &query };
-        typed_first.update(cx, |field, cx| field.focus(window, cx));
+        match (&only, &work) {
+            (None, _) => query.update(cx, |field, cx| field.focus(window, cx)),
+            (Some(_), Some(work)) => work.title.update(cx, |field, cx| field.focus(window, cx)),
+            (Some(_), None) => note.update(cx, |field, cx| field.focus(window, cx)),
+        }
         self.overlays.sending_teammate = Some(SendToTeammate {
             subject,
             query,
@@ -469,7 +445,7 @@ impl Workbench {
             error: None,
             link: None,
             work,
-            _typing: [typing, titling],
+            _typing: [typing, sending],
         });
         cx.notify();
 
@@ -502,16 +478,18 @@ impl Workbench {
         .detach();
     }
 
-    /// Whether the keys go to a work request's details, where Return breaks the line and the
-    /// arrows move through what is written.
-    fn writing_work_details(&self, window: &Window, cx: &App) -> bool {
-        (self.overlays.sending_teammate.as_ref())
-            .and_then(|state| state.work.as_ref())
-            .is_some_and(|work| work.details.read(cx).focus_handle(cx).is_focused(window))
+    /// Whether the arrows move through what is written rather than through the teammates: in
+    /// a work request's details, in a note of more than one line, and with one teammate offered.
+    fn arrows_move_in_note(&self, window: &Window, cx: &App) -> bool {
+        (self.overlays.sending_teammate.as_ref()).is_some_and(|state| {
+            let note = state.note.read(cx);
+            note.focus_handle(cx).is_focused(window)
+                && (state.work.is_some() || state.only.is_some() || note.value().contains('\n'))
+        })
     }
 
     fn step_send_target(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.writing_work_details(window, cx) {
+        if self.arrows_move_in_note(window, cx) {
             return cx.propagate();
         }
         if let Some(state) = self.overlays.sending_teammate.as_mut() {
@@ -581,12 +559,14 @@ impl Workbench {
             let files = (work.files.iter())
                 .map(|path| sent_file(path, project.as_deref()))
                 .collect();
-            (work.details.read(cx).value().trim().to_owned(), files)
+            (work.title.read(cx).value().trim().to_owned(), files)
         });
-        if asked.is_some() && note_text.is_empty() {
-            let title = state.note.clone();
-            title.update(cx, |field, cx| field.focus(window, cx));
-            return;
+        if let (Some(work), Some((title, _))) = (&state.work, &asked) {
+            if title.is_empty() {
+                let field = work.title.clone();
+                field.update(cx, |field, cx| field.focus(window, cx));
+                return;
+            }
         }
         state.sending_member = Some(target.person.member.clone());
         state.error = None;
@@ -669,13 +649,13 @@ impl Workbench {
                         .await
                 }
                 SendSubject::WorkRequest { project, page } => {
-                    let (details, files) = asked.unwrap_or_default();
+                    let (title, files) = asked.unwrap_or_default();
                     rpc_target
                         .send_work_request(SendWorkRequestParams {
                             org,
                             member,
-                            title: note_text,
-                            details,
+                            title,
+                            details: note_text,
                             project,
                             page_ids: page.into_iter().map(|(id, _)| id).collect(),
                             files,
@@ -1061,7 +1041,7 @@ fn foot_action(id: &'static str, t: &Tokens) -> BaseButton {
 }
 
 /// The artifact's public link on the modal's foot: one click makes it if needed and copies it;
-/// while it is shared, who can open it and a way to stop.
+/// while it is shared, a way to stop, and on hover who can open it.
 fn artifact_link(
     bench: &Workbench,
     page_id: &str,
@@ -1088,40 +1068,32 @@ fn artifact_link(
     };
     let id = page_id.to_owned();
     let copy = foot_action("send-tm-copy-art-link", t)
+        .accessibility_label(label)
         .disabled(busy)
         .on_click(cx.listener(move |bench, _, window, cx| bench.copy_public_link(&id, window, cx)))
         .child(mark)
         .child(label);
-    let mut row = vec![copy.into_any_element()];
-    if shared {
-        let id = page_id.to_owned();
-        let stop_label = match work {
-            Some(LinkWork::Stopping) => t!("Stopping…"),
-            _ => t!("Stop sharing"),
-        };
-        row.push(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(ui_text(TEXT_2XS))
-                .text_color(t.text_tertiary)
-                .child(t!("Anyone with the link · title and name visible"))
-                .into_any_element(),
-        );
-        row.push(
-            foot_action("send-tm-stop-art-link", t)
-                .disabled(busy)
-                .on_click(
-                    cx.listener(move |bench, _, window, cx| {
-                        bench.stop_public_link(&id, window, cx)
-                    }),
-                )
-                .child(stop_label)
-                .into_any_element(),
-        );
+    if !shared {
+        return vec![copy.into_any_element()];
     }
-    row
+    let id = page_id.to_owned();
+    let stop_label = match work {
+        Some(LinkWork::Stopping) => t!("Stopping…"),
+        _ => t!("Stop sharing"),
+    };
+    let open_to = t!("Anyone with the link · title and name visible");
+    vec![
+        copy.tooltip(ui::tooltip(open_to)).into_any_element(),
+        foot_action("send-tm-stop-art-link", t)
+            .accessibility_label(stop_label)
+            .tooltip(ui::tooltip(open_to))
+            .disabled(busy)
+            .on_click(
+                cx.listener(move |bench, _, window, cx| bench.stop_public_link(&id, window, cx)),
+            )
+            .child(stop_label)
+            .into_any_element(),
+    ]
 }
 
 impl Workbench {
@@ -1403,94 +1375,67 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         (Some(target), false) => t!("Send to {who}", who = first_name(&target.person.name)).into(),
         (None, false) => t!("Send").into(),
     };
-    let untitled = state.work.is_some() && state.note.read(cx).value().trim().is_empty();
+    let untitled =
+        (state.work.as_ref()).is_some_and(|work| work.title.read(cx).value().trim().is_empty());
     let can_send = chosen.is_some_and(|target| target.connected) && !busy && !untitled;
-    let note_field = div()
-        .flex_1()
-        .min_w_0()
-        .h(px(34.))
-        .px(SPACE_2H)
-        .rounded(radius_2())
-        .bg(t.surface_sunken)
-        .border(theme::border())
-        .border_color(t.border)
-        .flex()
-        .items_center()
-        .text_size(ui_text(TEXT_XS))
-        .child(Input::new(&state.note).appearance(false));
-    let note_bar = div()
-        .px(SPACE_4)
-        .pt(SPACE_3)
-        .border_t(theme::border())
-        .border_color(t.border);
-    let note_bar = match &state.work {
-        None => {
-            let send_button = ui::Button::new("send-tm-send", send_label, ui::Variant::Primary)
-                .icon(Icon::Send)
-                .sized(34., 14., 13.)
-                .disabled(!can_send)
-                .on_click(cx.listener(|bench, _, window, cx| bench.send_to_chosen(window, cx)));
-            note_bar
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(note_field)
-                .child(send_button)
-        }
+    let this = cx.weak_entity();
+    let on_send: Act = {
+        let this = this.clone();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            this.update(cx, |bench, cx| bench.send_to_chosen(window, cx))
+                .ok();
+        })
+    };
+    let composer = Composer::new(&state.note, "", "", on_send, Rc::new(|_, _| {}))
+        .slim()
+        .send_label(send_label)
+        .can_send_empty(true)
+        .hold_send(!can_send)
+        .text_scale(TEXT_XS / 14.5);
+    let composer = match &state.work {
+        None => composer,
         Some(work) => {
-            let this = cx.weak_entity();
-            let on_send: Act = {
-                let this = this.clone();
-                Rc::new(move |window: &mut Window, cx: &mut App| {
-                    this.update(cx, |bench, cx| bench.send_to_chosen(window, cx))
-                        .ok();
-                })
-            };
             let on_add: Act = Rc::new(move |_: &mut Window, cx: &mut App| {
                 this.update(cx, |bench, cx| bench.add_work_files(cx)).ok();
             });
-            let details = Composer::new(&work.details, "", "", on_send, Rc::new(|_, _| {}))
-                .attachments(
-                    work_attached(state, work, &t, cx),
-                    on_add,
-                    Rc::new(|_, _, _| false),
-                    |_, _, _| div(),
-                )
-                .send_label(send_label)
-                .can_send_empty(true)
-                .hold_send(!can_send)
-                .text_scale(TEXT_XS / 14.5);
-            note_bar
-                .flex()
-                .flex_col()
-                .gap(SPACE_2)
-                .child(div().flex().child(note_field.px(SPACE_2)))
-                // The composer brings its own room at the sides and under it.
-                .child(div().mx(-SPACE_4).mb(-SPACE_2).child(details))
+            composer.attachments(
+                work_attached(state, work, &t, cx),
+                on_add,
+                Rc::new(|_, _, _| false),
+                |_, _, _| div(),
+            )
         }
     };
-
-    let sealed = div()
-        .px(SPACE_4)
-        .pt(SPACE_2)
-        .pb(SPACE_3H)
+    let title = state.work.as_ref().map(|work| {
+        div()
+            .mx(SPACE_4)
+            .mb(SPACE_2)
+            .h(px(34.))
+            .px(SPACE_2)
+            .rounded(radius_2())
+            .bg(t.surface_sunken)
+            .border(theme::border())
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .text_size(ui_text(TEXT_XS))
+            .child(Input::new(&work.title).appearance(false))
+    });
+    // The composer brings its own room at the sides and under it.
+    let note_bar = div()
+        .pt(SPACE_4)
+        .border_t(theme::border())
+        .border_color(t.border)
         .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .text_size(ui_text(TEXT_2XS))
-        .text_color(t.text_tertiary)
-        .child(ui::icon(Icon::Lock, 11.).text_color(t.text_tertiary))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(state.subject.footer_note()),
-        );
+        .flex_col()
+        .children(title)
+        .child(composer);
 
     let error_line = state.error.as_deref().map(|err| {
         div()
             .px(SPACE_4)
-            .pt(SPACE_2)
+            .mt(-SPACE_2)
+            .pb(SPACE_3)
             .text_size(ui_text(TEXT_2XS))
             .text_color(t.danger)
             .child(err.to_owned())
@@ -1498,6 +1443,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
 
     let secondary_action = |id: &'static str, icon: Icon, label: &'static str| {
         foot_action(id, &t)
+            .accessibility_label(label)
             .child(ui::icon(icon, 13.).text_color(t.text_tertiary))
             .child(label)
     };
@@ -1579,6 +1525,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .bg(t.surface_sunken)
             .flex()
             .items_center()
+            .justify_end()
             .gap(SPACE_1)
             .children(secondary_actions)
     });
@@ -1604,10 +1551,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             bench.step_send_target(-1, window, cx)
         }))
         .on_action(cx.listener(|bench, _: &list_picker::Choose, window, cx| {
-            match bench.writing_work_details(window, cx) {
-                true => cx.propagate(),
-                false => bench.send_to_chosen(window, cx),
-            }
+            bench.send_to_chosen(window, cx)
         }))
         .on_action(
             cx.listener(|bench, _: &list_picker::Close, _, cx| bench.close_send_to_teammate(cx)),
@@ -1622,7 +1566,6 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         .child(picking)
         .child(note_bar)
         .children(error_line)
-        .child(sealed)
         .children(foot);
 
     Some(
