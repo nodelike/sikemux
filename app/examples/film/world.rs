@@ -634,6 +634,7 @@ impl World {
             "saved" => self.save_chat_on(step.text(0)?, step.text(1)?)?,
             "project-on" => self.project_on_host(step.text(0)?, step.text(1)?, step.text(2)?)?,
             "chat-on" => self.chat_on_host(step.text(0)?, step.text(1)?)?,
+            "claude-on" => self.claude_on_host(step.text(0)?)?,
             "asleep" => self.freeze(step.text(0)?)?,
             "orgrole" => self.org_change("role", step.text(0)?, step.text(1)?)?,
             "orgplan" => self.org_change("plan", step.text(0)?, step.text(1)?)?,
@@ -1115,7 +1116,7 @@ fn setting(key: &str, value: &Value) -> Vec<(&'static str, Value)> {
 }
 
 /// The `.claude.json` a Claude login leaves, which the core reads to know an account is signed in.
-fn signed_in(account: &str) -> String {
+pub(super) fn signed_in(account: &str) -> String {
     json!({ "oauthAccount": { "accountUuid": account } }).to_string()
 }
 

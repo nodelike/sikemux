@@ -36,6 +36,7 @@
 //!   asleep HOST                 stops HOST answering, as a computer gone to sleep
 //!   project-on HOST NAME REMOTE gives HOST a project NAME of its own, with REMOTE as its origin
 //!   chat-on HOST "TITLE"        starts a chat titled TITLE on HOST, in its last project
+//!   claude-on HOST              signs HOST's Claude in, so a worker asked for here starts there
 //!   orgrole ROLE "ORG"          has the owner of ORG, an org the person is a member of, give
 //!                               them ROLE there: admin or user
 //!   orgplan active|lapsed "ORG" sets ORG's plan; hosts see it at the next orgrole

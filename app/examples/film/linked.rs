@@ -410,6 +410,25 @@ impl World {
         Ok(())
     }
 
+    /// Signs host `name`'s Claude in, so a worker a chat here asks for can start there.
+    pub(super) fn claude_on_host(&self, name: &str) -> anyhow::Result<()> {
+        let linked = (self.linked.iter())
+            .find(|linked| linked.name == name)
+            .ok_or_else(|| anyhow!("no host named {name}"))?;
+        std::fs::write(
+            linked.claude.join("fake-account.json"),
+            json!({ "loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max" })
+                .to_string(),
+        )?;
+        std::fs::write(
+            linked.claude.join(".claude.json"),
+            super::world::signed_in(name),
+        )?;
+        self.runtime
+            .block_on(linked.client.call("forgetAgentStatus", json!({})))?;
+        Ok(())
+    }
+
     /// Saves a Claude chat titled `title` in the last project, on host `name` or `here`.
     pub(super) fn save_chat_on(&self, name: &str, title: &str) -> anyhow::Result<()> {
         let (claude, path, first) = match name {

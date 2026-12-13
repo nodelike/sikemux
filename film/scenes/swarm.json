@@ -1,0 +1,90 @@
+[
+  {
+    "when": "audit the refund rounding",
+    "steps": [
+      { "say": "Putting a worker on the refund rounding.", "perSecond": 80 },
+      { "tool": "mcp__sikemux-tools__agent_spawn", "call": "agent.spawn", "input": { "cli": "claude", "model": "claude-opus-5-5", "title": "Audit the refund rounding", "prompt": "You are the owner and long-term maintainer of this codebase, and its design is up to you.\n\nGo through every refund path and list where it rounds." }, "ms": 900000 }
+    ]
+  },
+  {
+    "when": "read the cart module",
+    "steps": [
+      { "tool": "Read", "input": { "file_path": "src/cart.mjs" }, "result": "export function cartTotal(lines, { taxRate = 0, discountCents = 0 } = {}) {", "ms": 500 },
+      { "say": "The total taxes the subtotal before the discount comes off, and it rounds twice.", "perSecond": 80 },
+      { "cost": 0.21 }
+    ]
+  },
+  {
+    "when": "read the order emails",
+    "steps": [
+      { "tool": "Read", "input": { "file_path": "src/orders.ts" }, "result": "export function receipt(order) {", "ms": 500 },
+      { "say": "The receipt adds its own total up instead of asking the cart for it.", "perSecond": 80 },
+      { "cost": 0.14 }
+    ]
+  },
+  {
+    "when": "what is everyone on",
+    "steps": [
+      { "say": "@Wren has the cart total, @Mira the order emails, and @Vega is moving checkout onto payment intents.", "perSecond": 80 },
+      { "cost": 0.09 }
+    ]
+  },
+  {
+    "when": "workers on the cart total",
+    "steps": [
+      { "say": "Two workers: one fixes the total, one pins it with tests.", "perSecond": 80 },
+      { "tool": "mcp__sikemux-tools__agent_spawn", "call": "agent.spawn", "input": { "cli": "claude", "model": "claude-opus-5-5", "checkout": "own", "title": "Fix the cart total", "prompt": "You are the owner and long-term maintainer of this codebase, and its design is up to you.\n\nApply the discount first in src/cart.mjs, round once, and run node --test." }, "ms": 1200 },
+      { "tool": "mcp__sikemux-tools__agent_spawn", "call": "agent.spawn", "input": { "cli": "claude", "model": "claude-opus-5-5", "host": "throne", "title": "Pin the totals with tests", "prompt": "You are the owner and long-term maintainer of this codebase, and its design is up to you.\n\nPin the cart totals with tests for a discount larger than the subtotal." }, "ms": 1200 },
+      { "tool": "mcp__sikemux-tools__agent_send", "call": "agent.send", "input": { "to": "Mira", "text": "The cart total has two workers on it; leave the receipt totals as they are." }, "ms": 600 },
+      { "tool": "Bash", "input": { "command": "node --test --watch", "description": "Watch the tests" }, "result": "# tests 8\n# pass 8\n# fail 0", "ms": 900000 }
+    ]
+  },
+  {
+    "when": "receipt template to a worker",
+    "steps": [
+      { "say": "Starting a worker on the receipt template.", "perSecond": 80 },
+      { "tool": "mcp__sikemux-tools__agent_spawn", "call": "agent.spawn", "input": { "cli": "claude", "model": "claude-opus-5-5", "checkout": "own", "title": "Rebuild the receipt email", "prompt": "You are the owner and long-term maintainer of this codebase, and its design is up to you.\n\nRebuild the receipt email so it takes its total from the cart." }, "ms": 1200 },
+      { "tool": "mcp__sikemux-tools__agent_spawn", "call": "agent.spawn", "input": { "cli": "claude", "model": "claude-opus-5-5", "checkout": "own", "title": "Proof the receipt wording", "prompt": "You are the owner and long-term maintainer of this codebase, and its design is up to you.\n\nProof the receipt wording in src/orders.ts and change nothing." }, "ms": 1200 },
+      { "tool": "Grep", "input": { "pattern": "receipt(", "path": "src" }, "result": "src/orders.ts:1:export function receipt(order) {", "ms": 900000 }
+    ]
+  },
+  {
+    "when": "proof the receipt wording",
+    "steps": [
+      { "tool": "Read", "input": { "file_path": "src/orders.ts" }, "result": "export function receipt(order) {", "ms": 400 },
+      { "say": "The wording reads clean: no typos, and every amount carries its currency.", "perSecond": 80 },
+      { "cost": 0.06 }
+    ]
+  },
+  {
+    "when": "apply the discount first",
+    "steps": [
+      { "tool": "Read", "input": { "file_path": "src/cart.mjs" }, "result": "export function cartTotal(lines, { taxRate = 0, discountCents = 0 } = {}) {", "ms": 400 },
+      { "tool": "Edit", "input": { "file_path": "src/cart.mjs", "old_string": "  const taxed = Math.round((subtotal - discountCents) * (1 + taxRate));\n  return Math.max(taxed, 0);", "new_string": "  const discounted = Math.max(subtotal - Math.min(discountCents, subtotal), 0);\n  return discounted + Math.round(discounted * taxRate);" }, "result": "The file src/cart.mjs has been updated.", "ms": 600 },
+      { "tool": "Bash", "input": { "command": "node --test", "description": "Run the tests" }, "result": "# tests 8\n# pass 8\n# fail 0", "ms": 900000 }
+    ]
+  },
+  {
+    "when": "pin the cart totals",
+    "steps": [
+      { "tool": "Edit", "input": { "file_path": "test/cart.test.mjs", "old_string": "});\n", "new_string": "});\n\ntest(\"a discount larger than the subtotal stops at zero\", () => {\n  assert.equal(cartTotal([{ cents: 300 }], { discountCents: 500 }), 0);\n});\n" }, "result": "The file test/cart.test.mjs has been updated.", "ms": 600 },
+      { "say": "Three tests pin the total: a discount over the subtotal, tax on one line, tax on many.", "perSecond": 80 },
+      { "cost": 0.17 }
+    ]
+  },
+  {
+    "when": "takes its total from the cart",
+    "steps": [
+      { "tool": "Read", "input": { "file_path": "src/orders.ts" }, "result": "export function receipt(order) {", "ms": 400 },
+      { "tool": "Edit", "input": { "file_path": "src/cart.mjs", "old_string": "export function cartTotal(", "new_string": "export function lineTotal(line) {\n  return line.cents * (line.count ?? 1);\n}\n\nexport function cartTotal(" }, "result": "The file src/cart.mjs has been updated.", "ms": 600 },
+      { "tool": "Edit", "input": { "file_path": "src/orders.ts", "old_string": "  const total = order.lines.reduce((sum, line) => sum + line.cents, 0);", "new_string": "  const total = cartTotal(order.lines, order);" }, "result": "The file src/orders.ts has been updated.", "ms": 900000 }
+    ]
+  },
+  {
+    "when": "payment intents",
+    "steps": [
+      { "say": "Moving the charge call onto payment intents, one handler at a time.", "perSecond": 80 },
+      { "tool": "Read", "kind": "read", "input": { "file_path": "src/orders.ts" }, "result": "export async function charge(order) {", "ms": 900000 }
+    ]
+  }
+]

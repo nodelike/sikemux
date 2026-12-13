@@ -30,7 +30,9 @@
 //! `{ "tool": "Read", "input": {...}, "result": "...", "ms": 600 }`, failing with
 //! `"error": true`, its call named `"id"` when a later step must point at it, or
 //! `{ "send": {...}, "ms": 0 }`, a message sent as it is, such as a task starting or ending, or
-//! `{ "ask": {...} }`, which asks the AskUserQuestion input given and waits for the answer. A tool step
+//! `{ "ask": {...} }`, which asks the AskUserQuestion input given and waits for the answer, or
+//! `{ "cost": 1.2 }`, dollars the turn adds to what the session says it has cost; what such a
+//! reply says carries its tokens, as Claude's does, without which the core hears no cost. A tool step
 //! with `"call": "browser.navigate"` makes that call to Sikemux's own tools with
 //! its input, as the agent's tools server would, and answers with what they said; a relative
 //! `path` in it, or one of its `paths`, is the project's, and `"$page"` is the id of the page the session last showed, or
@@ -111,6 +113,8 @@ struct Claude {
     next: Mutex<Option<String>>,
     /// The page it last showed or found, and the agent it last started, by id.
     named: Mutex<(String, String)>,
+    /// What the session says it has cost so far, in dollars.
+    spent: Mutex<f64>,
     /// How many times an app called `add_one`.
     added: AtomicUsize,
     session_id: String,
@@ -237,7 +241,7 @@ impl Claude {
             "is_error": error.is_some(),
             "stop_reason": if error.is_some() { Value::Null } else { json!("end_turn") },
             "user_message_uuid": prompt,
-            "total_cost_usd": 0.01,
+            "total_cost_usd": *self.spent.locked(),
             "modelUsage": { model(): { "contextWindow": 200000 } },
         });
         if let Some(error) = error {
@@ -564,11 +568,16 @@ impl Claude {
     fn play(&self, uuid: &str, message_id: &str, steps: &[Value]) {
         let mut clock = Clock::start();
         let (mut shown, mut started) = self.named.locked().clone();
+        let priced = steps.iter().any(|step| step.get("cost").is_some());
         for (at, step) in steps.iter().enumerate() {
             let id = format!("{message_id}-{at}");
             let per_second = step["perSecond"].as_f64().unwrap_or(30.).max(1.);
             if let Some(input) = step.get("ask") {
                 self.ask(json!({ "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input, "tool_use_id": format!("toolu-{uuid}-{at}"), "permission_suggestions": [] }));
+                continue;
+            }
+            if let Some(cost) = step["cost"].as_f64() {
+                *self.spent.locked() += cost;
                 continue;
             }
             if let Some(message) = step.get("send") {
@@ -619,9 +628,14 @@ impl Claude {
                     script_file(step["say_file"].as_str().unwrap_or_default()),
                 ),
             };
+            let mut start = json!({ "id": id, "model": model() });
+            if priced {
+                let usage = json!({ "input_tokens": context(), "output_tokens": 1 });
+                set(&mut start, "usage", usage);
+            }
             self.send(json!({
                 "type": "stream_event", "parent_tool_use_id": null,
-                "event": { "type": "message_start", "message": { "id": id, "model": model() } },
+                "event": { "type": "message_start", "message": start },
             }));
             for piece in said.split_inclusive(char::is_whitespace) {
                 let delta = if kind == "text" {
@@ -947,6 +961,7 @@ fn main() {
         interrupted: AtomicBool::new(false),
         next: Mutex::new(None),
         named: Mutex::new((String::new(), String::new())),
+        spent: Mutex::new(0.01),
         added: AtomicUsize::new(0),
         session_id,
         transcript,
