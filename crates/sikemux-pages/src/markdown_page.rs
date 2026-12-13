@@ -2,12 +2,15 @@
 //! HTML document with optional YAML frontmatter (`title`, `subtitle`, `eyebrow`, `date`,
 //! `author`, `theme: light | dark`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
+use regex::Regex;
 
 #[derive(Default)]
 struct Frontmatter {
@@ -23,7 +26,7 @@ pub(crate) fn render(markdown: &str) -> String {
     let source = markdown.trim_start_matches('\u{feff}');
     let (meta, body_md) = parse_frontmatter(source);
     let body_has_h1 = starts_with_h1(body_md);
-    let body_html = markdown_to_html(body_md);
+    let body_html = markdown_to_html(body_md, meta.dark);
 
     let mut doc = String::with_capacity(body_html.len() + EDITORIAL_CSS.len() + 512);
     doc.push_str("<!doctype html>\n<html lang=\"en\" data-sikemux-raw");
@@ -165,7 +168,7 @@ struct HeadingCapture {
 
 enum CodeMode {
     Normal,
-    Mermaid,
+    Mermaid(String),
 }
 
 struct TableState {
@@ -175,7 +178,7 @@ struct TableState {
     col: usize,
 }
 
-fn markdown_to_html(body: &str) -> String {
+fn markdown_to_html(body: &str, dark: bool) -> String {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -190,6 +193,7 @@ fn markdown_to_html(body: &str) -> String {
     let mut slugs: HashMap<String, usize> = HashMap::new();
     let mut quote_stack: Vec<bool> = Vec::new();
     let mut code_mode: Option<CodeMode> = None;
+    let mut mermaid_count: usize = 0;
     let mut table: Option<TableState> = None;
 
     for event in parser {
@@ -265,10 +269,7 @@ fn markdown_to_html(body: &str) -> String {
                         CodeBlockKind::Indented => String::new(),
                     };
                     if lang.eq_ignore_ascii_case("mermaid") {
-                        out.push_str(
-                            "<figure class=\"md-mermaid\"><figcaption>Mermaid diagram</figcaption><pre><code class=\"language-mermaid\">",
-                        );
-                        code_mode = Some(CodeMode::Mermaid);
+                        code_mode = Some(CodeMode::Mermaid(String::new()));
                     } else if !lang.is_empty() {
                         let escaped = escape_attr(&lang);
                         let _ = write!(
@@ -418,7 +419,10 @@ fn markdown_to_html(body: &str) -> String {
                     }
                 }
                 TagEnd::CodeBlock => match code_mode.take() {
-                    Some(CodeMode::Mermaid) => out.push_str("</code></pre></figure>\n"),
+                    Some(CodeMode::Mermaid(source)) => {
+                        mermaid_count += 1;
+                        render_mermaid_block(&mut out, &source, dark, mermaid_count);
+                    }
                     Some(CodeMode::Normal) => out.push_str("</code></pre></div>\n"),
                     None => out.push_str("</code></pre>\n"),
                 },
@@ -461,7 +465,9 @@ fn markdown_to_html(body: &str) -> String {
                 TagEnd::Image | TagEnd::HtmlBlock | TagEnd::MetadataBlock(_) => {}
             },
             Event::Text(text) => {
-                if let Some(h) = heading.as_mut() {
+                if let Some(CodeMode::Mermaid(buf)) = code_mode.as_mut() {
+                    buf.push_str(&text);
+                } else if let Some(h) = heading.as_mut() {
                     h.plain.push_str(&text);
                     h.html.push_str(&escape_html(&text));
                 } else {
@@ -487,7 +493,13 @@ fn markdown_to_html(body: &str) -> String {
                     escape_html(&label)
                 );
             }
-            Event::SoftBreak => target(&mut out, &mut heading).push('\n'),
+            Event::SoftBreak => {
+                if let Some(CodeMode::Mermaid(buf)) = code_mode.as_mut() {
+                    buf.push('\n');
+                } else {
+                    target(&mut out, &mut heading).push('\n');
+                }
+            }
             Event::HardBreak => target(&mut out, &mut heading).push_str("<br>"),
             Event::Rule => out.push_str("<hr>\n"),
             Event::TaskListMarker(checked) => {
@@ -519,6 +531,139 @@ fn markdown_to_html(body: &str) -> String {
 
 fn target<'a>(out: &'a mut String, heading: &'a mut Option<HeadingCapture>) -> &'a mut String {
     heading.as_mut().map_or(out, |h| &mut h.html)
+}
+
+static SVG_ID_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "the pattern is a constant")]
+    Regex::new(r#"\bid="([^"]+)""#).expect("svg id pattern")
+});
+
+static SVG_URL_REF: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "the pattern is a constant")]
+    Regex::new(r#"="url\(#([^)]+)\)""#).expect("svg url ref pattern")
+});
+
+static SVG_ARIA_REF: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "the pattern is a constant")]
+    Regex::new(r#"\b(aria-(?:labelledby|describedby))="([^"]+)""#).expect("svg aria ref pattern")
+});
+
+static SVG_OPEN_WIDTH: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "the pattern is a constant")]
+    Regex::new(r#"^<svg\b[^>]*\bwidth="([0-9]+(?:\.[0-9]+)?)"#).expect("svg open width pattern")
+});
+
+const WIDE_DIAGRAM_PX: f64 = 740.0;
+const SCROLL_DIAGRAM_PX: f64 = 1800.0;
+const SCROLL_DIAGRAM_MIN_SCALE: f64 = 0.55;
+
+fn render_mermaid_block(out: &mut String, source: &str, dark: bool, index: usize) {
+    let trimmed = source.trim();
+    if !trimmed.is_empty() {
+        let theme = mermaid_theme(dark);
+        if let Ok(svg) = mermaid_svg::render_with(trimmed, &theme) {
+            let svg = scope_svg_ids(&svg, index);
+            let width = svg_width(&svg);
+            let wide = width.is_some_and(|w| w > WIDE_DIAGRAM_PX);
+            let svg = preserve_wide_readability(&svg, width);
+            let class = if wide {
+                "md-mermaid md-mermaid-svg md-mermaid-wide"
+            } else {
+                "md-mermaid md-mermaid-svg"
+            };
+            let _ = writeln!(out, "<figure class=\"{class}\">{svg}</figure>");
+            return;
+        }
+    }
+    let _ = writeln!(
+        out,
+        "<figure class=\"md-mermaid\"><figcaption>Mermaid diagram</figcaption><pre><code class=\"language-mermaid\">{}</code></pre></figure>",
+        escape_html(source)
+    );
+}
+
+fn svg_width(svg: &str) -> Option<f64> {
+    SVG_OPEN_WIDTH
+        .captures(svg)
+        .and_then(|caps| caps.get(1))
+        .and_then(|m| m.as_str().parse::<f64>().ok())
+}
+
+fn preserve_wide_readability(svg: &str, width: Option<f64>) -> Cow<'_, str> {
+    let Some(width) = width.filter(|&w| w > SCROLL_DIAGRAM_PX) else {
+        return Cow::Borrowed(svg);
+    };
+    let min_w = (width * SCROLL_DIAGRAM_MIN_SCALE).round() as u32;
+    let Some(rest) = svg.strip_prefix("<svg") else {
+        return Cow::Borrowed(svg);
+    };
+    Cow::Owned(format!("<svg style=\"min-width:{min_w}px\"{rest}"))
+}
+
+fn scope_svg_ids(svg: &str, index: usize) -> String {
+    let prefix = format!("mmd-{index}-");
+    let scoped = SVG_ID_ATTR.replace_all(svg, format!("id=\"{prefix}$1\""));
+    let scoped = SVG_URL_REF.replace_all(&scoped, format!("=\"url(#{prefix}$1)\""));
+    SVG_ARIA_REF
+        .replace_all(&scoped, format!("$1=\"{prefix}$2\""))
+        .into_owned()
+}
+
+fn mermaid_theme(dark: bool) -> mermaid_svg::Theme {
+    let font = Cow::Borrowed(
+        "-apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Segoe UI\", Roboto, system-ui, sans-serif",
+    );
+    if dark {
+        mermaid_svg::Theme {
+            fg: Cow::Borrowed("#eceef2"),
+            fg_muted: Cow::Borrowed("#a1a7b3"),
+            bg: Cow::Borrowed("#181a1f"),
+            actor_fill: Cow::Borrowed("#22252c"),
+            actor_stroke: Cow::Borrowed("#3f4451"),
+            lifeline: Cow::Borrowed("#343842"),
+            arrow_stroke: Cow::Borrowed("#8b92a1"),
+            note_fill: Cow::Borrowed("#2c2415"),
+            note_stroke: Cow::Borrowed("#b48628"),
+            activation_fill: Cow::Borrowed("#14161a"),
+            activation_stroke: Cow::Borrowed("#3f4451"),
+            frame_label_fill: Cow::Borrowed("#22252c"),
+            flow_node_fill: Cow::Borrowed("#22252c"),
+            flow_node_stroke: Cow::Borrowed("#3f4451"),
+            flow_edge_stroke: Cow::Borrowed("#8b92a1"),
+            flow_label_bg: Cow::Borrowed("#181a1f"),
+            flow_cluster_fill: Cow::Borrowed("#14161a"),
+            flow_cluster_stroke: Cow::Borrowed("#343842"),
+            font_family: font,
+            font_size: 13.5,
+            responsive: false,
+            ..mermaid_svg::Theme::dark()
+        }
+    } else {
+        mermaid_svg::Theme {
+            fg: Cow::Borrowed("#18181b"),
+            fg_muted: Cow::Borrowed("#52525b"),
+            bg: Cow::Borrowed("#f4f4f5"),
+            actor_fill: Cow::Borrowed("#fcfcfb"),
+            actor_stroke: Cow::Borrowed("#d4d4d8"),
+            lifeline: Cow::Borrowed("#d4d4d8"),
+            arrow_stroke: Cow::Borrowed("#71717a"),
+            note_fill: Cow::Borrowed("#fef3c7"),
+            note_stroke: Cow::Borrowed("#d97706"),
+            activation_fill: Cow::Borrowed("#ececee"),
+            activation_stroke: Cow::Borrowed("#d4d4d8"),
+            frame_label_fill: Cow::Borrowed("#fcfcfb"),
+            flow_node_fill: Cow::Borrowed("#fcfcfb"),
+            flow_node_stroke: Cow::Borrowed("#d4d4d8"),
+            flow_edge_stroke: Cow::Borrowed("#71717a"),
+            flow_label_bg: Cow::Borrowed("#f4f4f5"),
+            flow_cluster_fill: Cow::Borrowed("#ececee"),
+            flow_cluster_stroke: Cow::Borrowed("#d4d4d8"),
+            font_family: font,
+            font_size: 13.5,
+            responsive: false,
+            ..mermaid_svg::Theme::default_theme()
+        }
+    }
 }
 
 fn sanitize_url(url: &str) -> String {
@@ -633,6 +778,9 @@ const EDITORIAL_CSS: &str = concat!(
     "code,kbd,pre,samp{font-family:ui-monospace,SFMono-Regular,\"SF Mono\",Menlo,Consolas,monospace}",
     ":not(pre)>code{font-size:0.86em;padding:0.14em 0.38em;border-radius:4px;background:var(--md-surface);border:1px solid var(--md-line);overflow-wrap:anywhere}",
     ".md-code,.md-mermaid{margin:1.25em 0;max-width:100%;border-radius:8px;border:1px solid var(--md-line);background:var(--md-surface);overflow:hidden}",
+    ".md-mermaid-svg{padding:10px 14px;overflow-x:auto;-webkit-overflow-scrolling:touch}",
+    ".md-mermaid-svg svg{display:block;margin:0 auto;max-width:100%;height:auto;border-radius:0}",
+    "@media (min-width:860px){.md-doc>.md-mermaid-wide{width:min(960px,calc(100vw - 80px));max-width:none;margin-left:50%;transform:translateX(-50%)}}",
     ".md-code-lang,.md-mermaid figcaption{padding:6px 12px;font-size:11.5px;font-weight:550;color:var(--md-faint);border-bottom:1px solid var(--md-line);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}",
     "pre{margin:1.25em 0;max-width:100%;padding:13px 15px;overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:8px;border:1px solid var(--md-line);background:var(--md-surface);font-size:13.5px;line-height:1.55}",
     ".md-code pre,.md-mermaid pre{margin:0;border:0;border-radius:0;background:transparent}",
@@ -660,6 +808,8 @@ const EDITORIAL_CSS: &str = concat!(
     ":root,html[data-theme=\"dark\"]{--md-bg:#fff;--md-ink:#18181b;--md-muted:#52525b;--md-faint:#71717a;--md-line:#e4e4e7;--md-line-strong:#d4d4d8;--md-surface:#f4f4f5;--md-accent:#1d4ed8;--md-note:#1d4ed8;--md-tip:#15803d;--md-warn:#b45309;--md-danger:#b91c1c;color-scheme:light}",
     ".md-doc{max-width:none;padding:0}",
     ".md-table-wrap,.md-code,.md-mermaid,pre{overflow:visible}",
+    ".md-doc>.md-mermaid-wide{width:auto;max-width:100%;margin-left:0;transform:none}",
+    ".md-mermaid-svg svg{min-width:0!important;max-width:100%}",
     "pre{white-space:pre-wrap;overflow-wrap:anywhere}",
     "h1,h2,h3,h4,h5,h6,thead{break-after:avoid}",
     "thead{display:table-header-group}",
