@@ -6,9 +6,14 @@ import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ClosedCard
 import com.nodelike.sikemux.core.DecidedLine
+import com.nodelike.sikemux.core.DeliverableInfoParams
+import com.nodelike.sikemux.core.DeliverableSet
+import com.nodelike.sikemux.core.DeliverableShareResult
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.OverruledDecision
 import com.nodelike.sikemux.core.PartTree
+import com.nodelike.sikemux.core.ShareDeliverableParams
+import com.nodelike.sikemux.core.StopDeliverableShareParams
 import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.core.ToolDetail
 
@@ -62,4 +67,8 @@ data class TranscriptRowContext(
     val onOverruleDecision: (suspend (DecidedLine) -> Unit)? = null,
     val onUndoOverrule: (suspend (OverruledDecision) -> Unit)? = null,
     val onReopenCard: (suspend (ClosedCard) -> Unit)? = null,
+    val loadDeliverableInfo: (suspend (DeliverableInfoParams) -> DeliverableSet?)? = null,
+    val shareDeliverable: (suspend (ShareDeliverableParams) -> DeliverableShareResult)? = null,
+    val stopDeliverableShare: (suspend (StopDeliverableShareParams) -> Unit)? = null,
+    val onReportNotice: ((String) -> Unit)? = null,
 )

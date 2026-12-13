@@ -352,6 +352,10 @@ private fun buildRowContext(
             onOverruleDecision = session::overruleDecision,
             onUndoOverrule = session::undoOverrule,
             onReopenCard = session::reopenCard,
+            loadDeliverableInfo = session::loadDeliverableInfo,
+            shareDeliverable = session::shareDeliverable,
+            stopDeliverableShare = session::stopDeliverableShare,
+            onReportNotice = session::reportNotice,
         )
     }
 }

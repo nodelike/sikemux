@@ -226,6 +226,7 @@ private fun CallRowItem(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        call.work?.let { WorkCallTag(call = call, brief = true) }
         call.proof?.let { ProofBadgeChip(it) }
         Text(
             text = formatAgeShort(call.raisedAt),

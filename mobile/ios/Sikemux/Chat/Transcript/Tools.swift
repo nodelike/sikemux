@@ -7,11 +7,12 @@ typealias ToolPart = ChatPart.Tool
 enum PartGroup: Identifiable {
     case tools(String, [ToolPart])
     case pages(String, [PageRef])
+    case deliverables(String, DeliverableSet)
     case part(ChatPart)
 
     var id: String {
         switch self {
-        case .tools(let id, _), .pages(let id, _): id
+        case .tools(let id, _), .pages(let id, _), .deliverables(let id, _): id
         case .part(let part): part.id
         }
     }
@@ -25,10 +26,11 @@ enum PartGroup: Identifiable {
                 } else {
                     groups.append(.pages(tool.id, [page]))
                 }
+            } else if case .tool(let tool) = part, let set = tool.deliverables, !set.items.isEmpty {
+                groups.append(.deliverables(tool.id, set))
             } else if case .tool(let tool) = part, tool.gif == nil, tool.sent == nil || !apart.contains(tool.id) {
-                if case .tools(let id, var tools) = groups.last {
-                    tools.append(tool)
-                    groups[groups.count - 1] = .tools(id, tools)
+                if case .tools(let id, let tools) = groups.last {
+                    groups[groups.count - 1] = .tools(id, tools + [tool])
                 } else {
                     groups.append(.tools(tool.id, [tool]))
                 }
@@ -597,16 +599,5 @@ private struct Terminal: View {
             .foregroundStyle(palette.inkFaint)
             .padding(.top, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-/// A picture sent inline as base64.
-struct DataPicture {
-    let image: UIImage
-
-    init?(base64: String) {
-        guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters), let image = UIImage(data: data)
-        else { return nil }
-        self.image = image
     }
 }

@@ -79,6 +79,7 @@ struct CallRows: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
+                if call.work != nil { WorkCallTag(call: call, brief: true) }
                 if let proof = call.proof { ProofBadgeChip(badge: proof) }
                 age(call)
                 if opens {
