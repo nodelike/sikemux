@@ -362,13 +362,21 @@ impl Workspaces {
         let lead = started_by.and_then(|lead| self.agent(lead));
         let project = match &lead {
             Some(lead) => lead.project.clone(),
-            None => match self.project_for(&launch.cwd) {
-                Ok(project) => project,
-                Err(error) => {
-                    eprintln!("sikemux core: a chat that started was not kept: {error}");
+            None => {
+                let resolved = self.project_of(&launch.cwd);
+                if is_managed_host_mirror(&launch.cwd)
+                    || is_managed_host_mirror(Path::new(&resolved))
+                {
                     return;
                 }
-            },
+                match self.project_for(&launch.cwd) {
+                    Ok(project) => project,
+                    Err(error) => {
+                        eprintln!("sikemux core: a chat that started was not kept: {error}");
+                        return;
+                    }
+                }
+            }
         };
         let profile_id = launcher
             .map(LauncherId::parse)
