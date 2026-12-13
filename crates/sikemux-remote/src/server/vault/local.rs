@@ -29,6 +29,72 @@ const PQ_KEY_SERVICE: &str = if cfg!(debug_assertions) {
     "sikemux-vault-pq"
 };
 
+const HOSTS_SERVICE: &str = if cfg!(debug_assertions) {
+    "sikemux-vault-hosts-dev"
+} else {
+    "sikemux-vault-hosts"
+};
+
+/// The account's hosts this host trusts with the vault's key, None before it kept any. Kept in the
+/// secret store, since a host trusted here gets the key.
+pub fn pins(data_dir: Option<&Path>, account: &str) -> Result<Option<super::trust::Pins>, String> {
+    if data_dir.is_none() {
+        return Ok(None);
+    }
+    let text = sikemux_keychain::read(HOSTS_SERVICE, account).map_err(|error| error.to_string())?;
+    Ok(text.and_then(|text| super::trust::Pins::read(&text)))
+}
+
+pub fn keep_pins(
+    data_dir: Option<&Path>,
+    account: &str,
+    pins: &super::trust::Pins,
+) -> Result<(), String> {
+    if data_dir.is_none() {
+        return Ok(());
+    }
+    let text = pins.text().map_err(|error| error.to_string())?;
+    sikemux_keychain::write(HOSTS_SERVICE, account, &text).map_err(|error| error.to_string())
+}
+
+fn code_item(account: &str) -> String {
+    format!("{account}-code")
+}
+
+/// The half of the code this host shows while it waits for the key that the server never sees.
+pub fn code_secret(data_dir: Option<&Path>, account: &str) -> Option<super::trust::Secret> {
+    data_dir?;
+    let text = sikemux_keychain::read(HOSTS_SERVICE, &code_item(account)).ok()??;
+    hex::decode(text.trim()).ok()?.try_into().ok()
+}
+
+pub fn keep_code_secret(
+    data_dir: Option<&Path>,
+    account: &str,
+    secret: Option<&super::trust::Secret>,
+) -> Result<(), String> {
+    if data_dir.is_none() {
+        return Ok(());
+    }
+    let item = code_item(account);
+    match secret {
+        Some(secret) => sikemux_keychain::write(HOSTS_SERVICE, &item, &hex::encode(secret)),
+        None => sikemux_keychain::delete(HOSTS_SERVICE, &item),
+    }
+    .map_err(|error| error.to_string())
+}
+
+/// Whether this host kept any key of this vault, at whatever generation.
+pub fn kept_any_key(data_dir: Option<&Path>, account: &str, vault: &str) -> bool {
+    let read = || {
+        data_dir?;
+        let text = sikemux_keychain::read(KEY_SERVICE, account).ok()??;
+        let kept: KeptKey = serde_json::from_str(&text).ok()?;
+        Some(kept.vault == vault)
+    };
+    read().unwrap_or(false)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Local {

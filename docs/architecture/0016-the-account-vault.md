@@ -12,7 +12,9 @@
   2026-11-17, by [ADR 0026](./0026-an-org-has-a-vault-of-its-own.md): an org's secrets go in a vault
   of the org's own, never in a member's account vault; 2026-11-22, to say hosts refuse a vault
   older than they last read, and read a key wrapped in a form that names its sealer; 2026-11-25,
-  to say a host that requires approval wraps the key only for hosts the person let in
+  to say a host that requires approval wraps the key only for hosts the person let in;
+  2026-12-13, to say every host trusts only hosts let in by a code, by the person or by a host it
+  trusts, as an org's vault does, so a host the server alone lists never gets or seals the key
 
 ## Context
 
@@ -37,9 +39,10 @@ when its home goes away.
   ([ADR 0011](./0011-shared-chats-are-sealed-and-relayed.md)). The vault key is wrapped once for
   each of the account's hosts, with the key each already has from joining. Devices never hold it:
   they ask a host to act. The server keeps only the wrapped copies and the encrypted entries.
-- **A new host gets the vault when it is allowed in.** When a device that acts as the person
-  approves a host joining the account, a host that already holds the vault key wraps it for the
-  new one. Removing a host from the account makes a new vault key and wraps it for those left.
+- **A new host gets the vault when it is let in.** A host waiting for the key shows a code; the
+  person pastes it on a host that holds the key, or approves the new host there. That host then
+  trusts the new one, wraps the key for it and signs a vouch for it that the server keeps, with
+  whom it trusts sealed for the new host and bound to the code. Removing a host from the account makes a new vault key and wraps it for those left.
 - **Every host on the account uses every entry.** The account is the trust
   ([ADR 0018](./0018-the-account-is-the-trust.md)): a sign-in made on one host is taken in by
   each of the others, for every agent on it, with no step to allow a host. Signing out of a
@@ -120,10 +123,14 @@ when its home goes away.
   hosts wrap the vault key for every host the account lists, since nothing yet lets them tell a
   real one apart, so such a server could read the vault from then on. Once that key is listed as
   holding, it can name it among the holders, raise the generation and wrap a new key from it, and
-  a host takes that key in place of its own. A host that requires approval for new
-  devices ([ADR 0018](./0018-the-account-is-the-trust.md)) wraps the key only for hosts the person
-  let in, when it hands the key out and when it replaces it. It still takes a key another host
-  wrapped, so this narrows the gap rather than closing it.
+  a host takes that key in place of its own. So hosts no longer trust the account's list. Each
+  keeps, in its secret store, the hosts it trusts, by the same rules as an org's vault
+  ([ADR 0026](./0026-an-org-has-a-vault-of-its-own.md)): itself, hosts the person let in on it,
+  hosts a code let in, and hosts a vouch signed by one it trusts names. The first time, a host that
+  held this vault's key before takes the holders of then as trusted, so hosts that held the key
+  keep it across the update. A host wraps the key, when it hands it out and when it replaces it,
+  only for hosts it trusts, and takes a wrap only from one it trusts. A server that lists a host
+  key of its own gets nothing, and one that forges a vouch cannot sign it.
 - **Mods' data is kept the same way.** Each host keeps every mod's documents in its own store and
   writes there first. The account holds the latest copy of each document, sealed under the vault
   key with its collection and id inside. Its id on the server is an HMAC of the mod, collection and

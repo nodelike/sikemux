@@ -4886,6 +4886,12 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/VaultHostPqKey" },
         },
+        vouches: {
+          description:
+            "What the account's hosts signed of each other. Absent means none.",
+          type: "array",
+          items: { $ref: "#/$defs/VaultVouch" },
+        },
       },
       required: [
         "generation",
@@ -5009,6 +5015,14 @@ export const schema = {
       },
       required: ["hostKey", "pqKey", "signature"],
       additionalProperties: false,
+    },
+    VaultIntroduction: {
+      description:
+        "The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64.",
+      type: "string",
+      minLength: 1,
+      maxLength: 180000,
+      pattern: "^[A-Za-z0-9_-]+$",
     },
     VaultKeysAdd: {
       description:
@@ -5182,6 +5196,69 @@ export const schema = {
       },
       required: ["uses"],
       additionalProperties: false,
+    },
+    VaultVouch: {
+      description:
+        "What one of the account's hosts signed of another: that it may hold the vault key. Hosts seal the key only for hosts they let in themselves, by a code or the person's approval, or reach through these, and check each signature: the server only passes them on.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        by: { $ref: "#/$defs/DeviceKey" },
+        at: { $ref: "#/$defs/VaultVouchAt" },
+        signature: { $ref: "#/$defs/VaultVouchSignature" },
+        introduction: {
+          description:
+            "The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed.",
+          $ref: "#/$defs/VaultIntroduction",
+        },
+      },
+      required: ["hostKey", "by", "at", "signature"],
+      additionalProperties: false,
+    },
+    VaultVouchAt: {
+      description:
+        "When it was signed, in milliseconds since 1970 by the signing host's clock.",
+      type: "integer",
+      minimum: 1,
+      maximum: 9007199254740991,
+    },
+    VaultVouches: {
+      description:
+        "A holder adds what it signed of the account's other hosts. Each replaces what it signed of that host before; an introduction stays until another comes.",
+      type: "object",
+      properties: {
+        vouches: {
+          type: "array",
+          items: { $ref: "#/$defs/VaultVouchPut" },
+          minItems: 1,
+          maxItems: 16,
+        },
+      },
+      required: ["vouches"],
+      additionalProperties: false,
+    },
+    VaultVouchPut: {
+      description:
+        "A host that holds the vault key says it trusts another of the account's hosts with it.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        at: { $ref: "#/$defs/VaultVouchAt" },
+        signature: { $ref: "#/$defs/VaultVouchSignature" },
+        introduction: {
+          description:
+            "The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed.",
+          $ref: "#/$defs/VaultIntroduction",
+        },
+      },
+      required: ["hostKey", "at", "signature"],
+      additionalProperties: false,
+    },
+    VaultVouchSignature: {
+      description:
+        "The signing host's Ed25519 signature, in URL-safe base64, over the account, both hosts and the time.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{86}$",
     },
     WorkAddress: {
       description:

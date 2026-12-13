@@ -6,6 +6,7 @@ import type {
   VaultPqKeyPut,
   VaultRotate,
   VaultUsesAdd,
+  VaultVouches,
   WrappedKey,
 } from "@sikemux/protocol";
 import { sql, type Kysely, type Transaction } from "kysely";
@@ -216,6 +217,68 @@ export async function addKeys(
         actor: `device:${hostKey}`,
         action: "vault.key_added",
         subject: key.hostKey,
+        detail: { generation },
+      });
+  });
+}
+
+/** A holder keeps what it signed of the account's other hosts, so each host can check who may hold the key. */
+export async function putVaultVouches(
+  db: Kysely<Tables>,
+  asker: Asker,
+  { vouches }: VaultVouches,
+): Promise<void> {
+  const { userId, hostKey } = asker;
+  if (vouches.some((vouch) => vouch.hostKey === hostKey))
+    throw badRequest("A host does not vouch for itself.");
+  await db.transaction().execute(async (trx) => {
+    const { generation } = await lockedVault(trx, userId);
+    await requireHolder(trx, asker, generation);
+    await requireHosts(
+      trx,
+      userId,
+      vouches.map((vouch) => ({ hostKey: vouch.hostKey, wrapped: "" })),
+    );
+    const kept = await trx
+      .insertInto("vault_vouches")
+      .values(
+        vouches.map((vouch) => ({
+          user_id: userId,
+          host_key: vouch.hostKey,
+          by_key: hostKey,
+          at: vouch.at,
+          signature: vouch.signature,
+          introduction: vouch.introduction ?? null,
+        })),
+      )
+      .onConflict((oc) =>
+        oc
+          .columns(["user_id", "host_key", "by_key"])
+          .doUpdateSet((eb) => ({
+            at: eb.ref("excluded.at"),
+            signature: eb.ref("excluded.signature"),
+            introduction: eb.fn.coalesce(
+              "excluded.introduction",
+              "vault_vouches.introduction",
+            ),
+          }))
+          .where((eb) =>
+            eb.or([
+              eb("excluded.introduction", "is not", null),
+              eb("vault_vouches.signature", "!=", eb.ref("excluded.signature")),
+            ]),
+          ),
+      )
+      .returning("host_key")
+      .execute();
+    if (!kept.length) return;
+    await appendEvent(trx, { userId, type: "vault.changed" });
+    for (const { host_key } of kept)
+      await audit(trx, {
+        userId,
+        actor: `device:${hostKey}`,
+        action: "vault.host_vouched",
+        subject: host_key,
         detail: { generation },
       });
   });

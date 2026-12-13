@@ -159,6 +159,9 @@ pub struct Vault {
     /// The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_pq_keys: Option<Vec<VaultHostPqKey>>,
+    /// What the account's hosts signed of each other. Absent means none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vouches: Option<Vec<VaultVouch>>,
 }
 
 /// A host makes the account's vault, holding its key at generation 1.
@@ -228,6 +231,9 @@ pub struct VaultHostPqKey {
     pub pq_key: VaultPqKey,
     pub signature: VaultPqKeySignature,
 }
+
+/// The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64.
+pub type VaultIntroduction = String;
 
 /// A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +328,44 @@ pub struct VaultUsesAdd {
     pub uses: Vec<VaultUse>,
 }
 
+/// What one of the account's hosts signed of another: that it may hold the vault key. Hosts seal the key only for hosts they let in themselves, by a code or the person's approval, or reach through these, and check each signature: the server only passes them on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultVouch {
+    pub host_key: DeviceKey,
+    pub by: DeviceKey,
+    pub at: VaultVouchAt,
+    pub signature: VaultVouchSignature,
+    /// The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub introduction: Option<VaultIntroduction>,
+}
+
+/// When it was signed, in milliseconds since 1970 by the signing host's clock.
+pub type VaultVouchAt = i64;
+
+/// A holder adds what it signed of the account's other hosts. Each replaces what it signed of that host before; an introduction stays until another comes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultVouches {
+    pub vouches: Vec<VaultVouchPut>,
+}
+
+/// A host that holds the vault key says it trusts another of the account's hosts with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultVouchPut {
+    pub host_key: DeviceKey,
+    pub at: VaultVouchAt,
+    pub signature: VaultVouchSignature,
+    /// The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub introduction: Option<VaultIntroduction>,
+}
+
+/// The signing host's Ed25519 signature, in URL-safe base64, over the account, both hosts and the time.
+pub type VaultVouchSignature = String;
+
 /// The vault key, sealed for one host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -362,6 +406,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "VaultEntryReseal" => through::<VaultEntryReseal>(json),
         "VaultGeneration" => through::<VaultGeneration>(json),
         "VaultHostPqKey" => through::<VaultHostPqKey>(json),
+        "VaultIntroduction" => through::<VaultIntroduction>(json),
         "VaultKeysAdd" => through::<VaultKeysAdd>(json),
         "VaultPqKey" => through::<VaultPqKey>(json),
         "VaultPqKeyPut" => through::<VaultPqKeyPut>(json),
@@ -375,6 +420,11 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "VaultUseRow" => through::<VaultUseRow>(json),
         "VaultUses" => through::<VaultUses>(json),
         "VaultUsesAdd" => through::<VaultUsesAdd>(json),
+        "VaultVouch" => through::<VaultVouch>(json),
+        "VaultVouchAt" => through::<VaultVouchAt>(json),
+        "VaultVouches" => through::<VaultVouches>(json),
+        "VaultVouchPut" => through::<VaultVouchPut>(json),
+        "VaultVouchSignature" => through::<VaultVouchSignature>(json),
         "WrappedKey" => through::<WrappedKey>(json),
         _ => return None,
     })

@@ -377,6 +377,14 @@ export interface Tables {
     wrapped_by: string;
     created_at: ColumnType<Date, never, Date>;
   };
+  vault_vouches: {
+    user_id: string;
+    host_key: string;
+    by_key: string;
+    at: ColumnType<string, number, number>;
+    signature: string;
+    introduction: string | null;
+  };
   org_vault_vouches: {
     org_id: string;
     host_key: string;

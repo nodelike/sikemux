@@ -47,7 +47,7 @@ export async function vaultState(
     .where("user_id", "=", userId)
     .executeTakeFirst();
   if (!vault) return { vault: null };
-  const [keys, hosts, entries, ended] = await Promise.all([
+  const [keys, hosts, entries, ended, vouches] = await Promise.all([
     db
       .selectFrom("vault_keys")
       .select(["host_key", "wrapped"])
@@ -77,6 +77,22 @@ export async function vaultState(
       .where("user_id", "=", userId)
       .orderBy("id")
       .execute(),
+    db
+      .selectFrom("vault_vouches")
+      .select(["host_key", "by_key", "at", "signature"])
+      .select((eb) =>
+        eb
+          .case()
+          .when("host_key", "=", hostKey)
+          .then(eb.ref("introduction"))
+          .else(null)
+          .end()
+          .as("introduction"),
+      )
+      .where("user_id", "=", userId)
+      .orderBy("host_key")
+      .orderBy("by_key")
+      .execute(),
   ]);
   const holders = new Set(keys.map((key) => key.host_key));
   const hostPqKeys = hosts.flatMap((host) =>
@@ -101,6 +117,17 @@ export async function vaultState(
     entries: entries.map(toEntry),
     ended,
     ...(hostPqKeys.length > 0 && { hostPqKeys }),
+    ...(vouches.length > 0 && {
+      vouches: vouches.map((vouch) => ({
+        hostKey: vouch.host_key,
+        by: vouch.by_key,
+        at: Number(vouch.at),
+        signature: vouch.signature,
+        ...(vouch.introduction !== null && {
+          introduction: vouch.introduction,
+        }),
+      })),
+    }),
   };
   return { vault: state };
 }

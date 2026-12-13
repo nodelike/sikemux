@@ -9,6 +9,7 @@ import {
   addUses,
   createVault,
   putEntry,
+  putVaultVouches,
   removeEntry,
   rotateVault,
   setVaultPqKey,
@@ -85,6 +86,16 @@ export function vaultRoutes({
       async (c) => {
         await addKeys(db, asker(c), await readBody(c, "VaultKeysAdd"));
         return c.json(await state(c));
+      },
+    )
+    .put(
+      "/vouches",
+      limitBody<AuthEnv>(16 * (180_000 + 512)),
+      asHost,
+      perUser(limiter, "vault-vouches", 30),
+      async (c) => {
+        await putVaultVouches(db, asker(c), await readBody(c, "VaultVouches"));
+        return c.body(null, 204);
       },
     )
     .post(

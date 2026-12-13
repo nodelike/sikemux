@@ -20,14 +20,16 @@ use time::OffsetDateTime;
 use crate::accounts::protocol::DeviceList;
 use crate::accounts::vault::{
     Vault as Remote, VaultCreate, VaultEntry, VaultEntryPut, VaultEntryReseal, VaultKeysAdd,
-    VaultRotate, VaultState, VaultUse, VaultUsesAdd, WrappedKey,
+    VaultRotate, VaultState, VaultUse, VaultUsesAdd, VaultVouches, WrappedKey,
 };
 
 use super::super::account::api::{as_host, host_request};
 use super::super::{connection::blocking, Core, CoreError, CoreResult};
 use super::floor::{self, Floor};
+use super::hosts;
 use super::local::{self, Applied, Local, Mark, Marks};
 use super::seal::{self, Key, PqKeyPair, PqPublicKey};
+use super::trust::{self, Me, Pins};
 use super::{announce, Body, Entry, State, Status, Tally};
 
 /// How often the vault is read again with nothing to wake it, its uses sent and the access
@@ -226,12 +228,17 @@ pub(super) async fn open(
     }
     let listed: DeviceList = as_host(core, Method::GET, "/v1/devices?role=host", None).await?;
     let held = held_key(core, account, &vault.recovery_key, vault.generation).await;
+    let me_trust = Me::with_pq(host, pq.clone());
+    let pins = trusted(core, account, &me_trust, &vault).await?;
     let opened = match (vault.key.as_deref(), held) {
         (Some(_), Some(key)) => Some(OpenedWrap::Kept(key)),
-        (Some(wrapped), None) => open_wrap(wrapped, secret, pq.as_ref(), account, &vault, me),
+        (Some(wrapped), None) => {
+            open_wrap(wrapped, secret, pq.as_ref(), account, &vault, me, &pins)
+        }
         (None, _) => None,
     };
     let key = opened.map(OpenedWrap::key);
+    show_code(core, account, key.is_none()).await?;
     let changed = {
         let mut state = core.vault().state.locked();
         let before = (
@@ -269,19 +276,27 @@ pub(super) async fn open(
     if !matches!(opened, Some(OpenedWrap::Kept(_))) {
         keep_key(core, account, &vault.recovery_key, vault.generation, &key).await;
     }
+    let mut pins = pins;
+    if vault.key.is_some() {
+        let_in_pasted(core, account, &me_trust, &vault, &mut pins).await?;
+        add_vouches(core, account, &me_trust, &vault, &pins).await;
+    }
     let needs_pq_rotation = pq_ready
         && vault
             .key
             .as_deref()
             .is_some_and(|w| !seal::is_v3_envelope(w));
     if (vault.rotate || needs_pq_rotation)
-        && rotate(core, account, me, secret, &vault, &key, &pq_keys, floor).await?
+        && rotate(
+            core, account, me, secret, &vault, &key, &pq_keys, &pins, floor,
+        )
+        .await?
     {
         core.vault().wake();
         return Ok(None);
     }
     if !vault.waiting.is_empty() {
-        add_keys(core, account, secret, &vault, &key, &pq_keys).await?;
+        add_keys(core, account, secret, &vault, &key, &pq_keys, &pins).await?;
     }
     Ok(Some((key, vault)))
 }
@@ -358,7 +373,7 @@ impl OpenedWrap {
 }
 
 /// Opens the key wrapped for this host. A v3 or v2 wrap naming its sealer is taken only from this
-/// host or one the vault lists as holding the key.
+/// host or a holder this host trusts, never from one the server alone lists.
 fn open_wrap(
     wrapped: &str,
     secret: &Key,
@@ -366,17 +381,154 @@ fn open_wrap(
     account: &str,
     vault: &Remote,
     me: &str,
+    pins: &Pins,
 ) -> Option<OpenedWrap> {
+    let trusted = (vault.holders.iter().map(String::as_str)).filter(|host| pins.hold(host));
+    let holders = std::iter::once(me).chain(trusted);
     if seal::is_v3_envelope(wrapped) {
         let pq = pq?;
         let context = seal::host_wrap_context_v3(account, vault.generation, me);
-        let holders = std::iter::once(me).chain(vault.holders.iter().map(String::as_str));
         return seal::unwrap_from_holder_v3(wrapped, secret, pq, &context, holders)
             .map(OpenedWrap::V3);
     }
     let context = seal::host_wrap_context(account, vault.generation, me);
-    let holders = std::iter::once(me).chain(vault.holders.iter().map(String::as_str));
     seal::unwrap_from_holder(wrapped, secret, &context, holders).map(OpenedWrap::V2)
+}
+
+/// The account's hosts this host trusts, brought up to date with `vault` and kept. The first time,
+/// a host that already held this vault's key takes the hosts holding it now as trusted.
+pub(super) async fn trusted(
+    core: &Core,
+    account: &str,
+    me: &Me,
+    vault: &Remote,
+) -> CoreResult<Pins> {
+    let cached = {
+        let state = core.vault().state.locked();
+        state.pins.clone().map(|pins| (pins, state.code))
+    };
+    let (kept, code, held_before) = match cached {
+        Some((pins, code)) => (Some(pins), code, false),
+        None => {
+            let data_dir = core.data_dir().clone();
+            let (account, vault_id) = (account.to_owned(), vault.recovery_key.clone());
+            blocking(move || {
+                let dir = data_dir.as_deref();
+                let pins = local::pins(dir, &account).map_err(CoreError::from)?;
+                let moved_in = local::read(dir).is_some_and(|local| {
+                    local.account == account && local.vault == vault_id && local.moved_in
+                });
+                let held = moved_in || local::kept_any_key(dir, &account, &vault_id);
+                Ok((pins, local::code_secret(dir, &account), held))
+            })
+            .await?
+        }
+    };
+    let pins = {
+        let remote = core.remote();
+        let approved = |host: &str| remote.person_approved_host(host);
+        let learned = hosts::Learned {
+            account,
+            me,
+            vault,
+            approved: &approved,
+            secret: code.as_ref(),
+            held_before,
+            now: epoch_ms().cast_signed(),
+        };
+        hosts::learn(kept.clone(), &learned)
+    };
+    if kept.as_ref() != Some(&pins) {
+        keep_pins(core, account, &pins).await?;
+    }
+    let mut state = core.vault().state.locked();
+    state.pins = Some(pins.clone());
+    state.code = code;
+    Ok(pins)
+}
+
+async fn keep_pins(core: &Core, account: &str, pins: &Pins) -> CoreResult<()> {
+    let data_dir = core.data_dir().clone();
+    let (account, pins) = (account.to_owned(), pins.clone());
+    blocking(move || {
+        local::keep_pins(data_dir.as_deref(), &account, &pins).map_err(CoreError::from)
+    })
+    .await
+}
+
+/// Makes the code this host shows while it waits for the key, and forgets it once it holds one.
+async fn show_code(core: &Core, account: &str, waits: bool) -> CoreResult<()> {
+    let had = core.vault().state.locked().code;
+    let code = match (waits, had) {
+        (true, None) => {
+            Some(trust::new_secret().ok_or_else(|| CoreError::from("no randomness for a code"))?)
+        }
+        (true, Some(_)) | (false, None) => return Ok(()),
+        (false, Some(_)) => None,
+    };
+    let data_dir = core.data_dir().clone();
+    let account = account.to_owned();
+    blocking(move || {
+        local::keep_code_secret(data_dir.as_deref(), &account, code.as_ref())
+            .map_err(CoreError::from)
+    })
+    .await?;
+    core.vault().state.locked().code = code;
+    super::inbox_changed(core);
+    Ok(())
+}
+
+/// Lets in the host showing the code the person pasted here, if any: trusts it, and tells the
+/// server its vouch, with whom this host trusts sealed for it alone.
+async fn let_in_pasted(
+    core: &Core,
+    account: &str,
+    me: &Me,
+    vault: &Remote,
+    pins: &mut Pins,
+) -> CoreResult<()> {
+    let Some(typed) = core.vault().state.locked().letting_in.take() else {
+        return Ok(());
+    };
+    let before = pins.clone();
+    let now = epoch_ms().cast_signed();
+    let (host, vouch) = match hosts::let_in(pins, account, me, vault, &typed, now) {
+        Ok(let_in) => let_in,
+        Err(why) => {
+            core.vault().state.locked().let_in = Some(Err(why.to_owned()));
+            return Ok(());
+        }
+    };
+    keep_pins(core, account, pins).await?;
+    let put = json!(VaultVouches {
+        vouches: vec![vouch],
+    });
+    if let Err(error) = host_request(core, Method::PUT, "/v1/vault/vouches", Some(put)).await {
+        *pins = before;
+        keep_pins(core, account, pins).await?;
+        core.vault().state.locked().pins = Some(pins.clone());
+        core.vault().state.locked().let_in = Some(Err(error.to_string()));
+        return Ok(());
+    }
+    let mut state = core.vault().state.locked();
+    state.pins = Some(pins.clone());
+    let computer = state.hosts.get(&host).cloned();
+    state.let_in = Some(Ok(computer));
+    Ok(())
+}
+
+/// Signs for the hosts this host trusts that no vouch it takes speaks for yet, so the account's
+/// other hosts come to trust them too.
+async fn add_vouches(core: &Core, account: &str, me: &Me, vault: &Remote, pins: &Pins) {
+    let missing = hosts::unvouched(pins, account, me, vault, epoch_ms().cast_signed());
+    for vouches in missing.chunks(16) {
+        let put = json!(VaultVouches {
+            vouches: vouches.to_vec(),
+        });
+        if let Err(error) = host_request(core, Method::PUT, "/v1/vault/vouches", Some(put)).await {
+            eprintln!("sikemux core: what this host says of the account's other hosts was not kept: {error}");
+        }
+    }
 }
 
 async fn held_key(core: &Core, account: &str, vault: &str, generation: i64) -> Option<Key> {
@@ -521,9 +673,10 @@ fn wrap_for(
     })
 }
 
-/// Every host the account adds gets the key, and uses every entry from then on: signing a host in
-/// to the account is the person letting it in, unless they asked this host to have each approved
-/// (ADR 0018).
+/// A waiting host gets the key, and uses every entry from then on, once this host trusts it: let
+/// in here by a code or the person's approval, or vouched for by a host trusted here. The
+/// account's list of hosts alone lets none in (ADR 0016).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn add_keys(
     core: &Arc<Core>,
     account: &str,
@@ -531,11 +684,12 @@ pub(super) async fn add_keys(
     vault: &Remote,
     key: &Key,
     pq_keys: &HashMap<String, PqPublicKey>,
+    pins: &Pins,
 ) -> CoreResult<()> {
     let keys: Vec<WrappedKey> = vault
         .waiting
         .iter()
-        .filter(|host| core.remote().vault_open_to(host))
+        .filter(|host| pins.hold(host))
         .filter_map(|host| {
             wrap_for(
                 key,
@@ -571,6 +725,7 @@ pub(super) async fn rotate(
     vault: &Remote,
     key: &Key,
     pq_keys: &HashMap<String, PqPublicKey>,
+    pins: &Pins,
     mut floor: Floor,
 ) -> CoreResult<bool> {
     let stale = (vault.entries.iter()).find(|entry| !floor.takes_entry(&entry.id, entry.revision));
@@ -590,7 +745,7 @@ pub(super) async fn rotate(
     let next = seal::random_key().ok_or_else(|| CoreError::from("no randomness for the key"))?;
     let generation = vault.generation + 1;
     let hosts: BTreeSet<&String> = (vault.holders.iter().chain(&vault.waiting))
-        .filter(|host| core.remote().vault_open_to(host))
+        .filter(|host| hosts::trusts(pins, me, host))
         .collect();
     let keys = hosts
         .iter()
@@ -1527,6 +1682,49 @@ pub async fn recover(core: &Arc<Core>, typed: &str) -> CoreResult<()> {
 mod tests {
     use super::*;
 
+    /// Pins trusting every host `vault` lists as holding its key.
+    fn trusting(vault: &Remote) -> Pins {
+        let mut pins = Pins::default();
+        for holder in &vault.holders {
+            pins.let_in(holder, "user", 1);
+        }
+        pins
+    }
+
+    #[test]
+    fn a_wrap_sealed_by_a_holder_only_the_server_lists_is_rejected() {
+        let forger = iroh::SecretKey::generate();
+        let recipient = iroh::SecretKey::generate();
+        let forger_key = forger.public().to_string();
+        let recipient_key = recipient.public().to_string();
+        let vault_key = seal::random_key().unwrap();
+        let account = "user_forged";
+        let vault = vault_with_holders(2, &[&forger_key, &recipient_key]);
+        let forged = wrap_for(
+            &vault_key,
+            &seal::host_secret(&forger),
+            account,
+            2,
+            &recipient_key,
+            None,
+        )
+        .unwrap();
+        let secret = seal::host_secret(&recipient);
+        let open = |pins: &Pins| {
+            open_wrap(
+                &forged.wrapped,
+                &secret,
+                None,
+                account,
+                &vault,
+                &recipient_key,
+                pins,
+            )
+        };
+        assert_eq!(open(&Pins::default()), None);
+        assert_eq!(open(&trusting(&vault)), Some(OpenedWrap::V2(vault_key)));
+    }
+
     fn vault_with_holders(generation: i64, holders: &[&str]) -> Remote {
         serde_json::from_value(json!({
             "generation": generation,
@@ -1565,6 +1763,7 @@ mod tests {
                 account,
                 &vault,
                 &recipient_key,
+                &trusting(&vault),
             ),
             Some(OpenedWrap::V2(vault_key)),
             "v2 wrap from a listed holder must open"
@@ -1580,6 +1779,7 @@ mod tests {
                 account,
                 &vault,
                 &recipient_key,
+                &trusting(&vault),
             ),
             None,
             "v2 wrap from an unlisted sealer must be rejected"
@@ -1599,6 +1799,7 @@ mod tests {
                 account,
                 &vault,
                 &recipient_key,
+                &trusting(&vault),
             ),
             None,
             "unauthenticated v1 wrap must be rejected"
@@ -1663,6 +1864,7 @@ mod tests {
                 account,
                 &vault,
                 &upgraded_key,
+                &trusting(&vault),
             ),
             Some(OpenedWrap::V3(vault_key))
         );
@@ -1674,6 +1876,7 @@ mod tests {
                 account,
                 &vault,
                 &upgraded_key,
+                &trusting(&vault),
             ),
             None,
             "v3 wrap must not open without host ML-KEM-768 decapsulation key"
@@ -1697,6 +1900,7 @@ mod tests {
                 account,
                 &vault,
                 &legacy_key,
+                &trusting(&vault),
             ),
             Some(OpenedWrap::V2(vault_key)),
             "legacy host without PQ key still receives and opens v2 wrap"

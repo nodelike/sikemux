@@ -20,6 +20,7 @@ use super::changed::{Topic, What};
 use super::Core;
 
 mod floor;
+mod hosts;
 mod local;
 pub mod org;
 mod seal;
@@ -118,6 +119,14 @@ pub struct State {
     left_out: BTreeSet<String>,
     /// The key is due to be replaced but this host holds off, as it last read the vault.
     rotation_held: bool,
+    /// The account's hosts this host trusts with the key, once read from the secret store.
+    pins: Option<trust::Pins>,
+    /// The secret half of the code this host shows while it waits for the key.
+    code: Option<trust::Secret>,
+    /// A code the person pasted here, for the next round to let its host in.
+    letting_in: Option<String>,
+    /// What letting in the last pasted code came to: the computer's name, or why not.
+    let_in: Option<Result<Option<String>, String>>,
 }
 
 impl State {
@@ -437,7 +446,9 @@ pub mod keys {
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
         let pq_keys = sync::verified_pq_keys(vault);
-        sync::add_keys(core, account, &secret, vault, key, &pq_keys).await
+        let pq = super::ensure_host_pq_key(core, &host).await;
+        let pins = sync::trusted(core, account, &Me::with_pq(&host, pq), vault).await?;
+        sync::add_keys(core, account, &secret, vault, key, &pq_keys, &pins).await
     }
 
     pub async fn replace(
@@ -453,6 +464,8 @@ pub mod keys {
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
         let pq_keys = sync::verified_pq_keys(vault);
+        let pq = super::ensure_host_pq_key(core, &host).await;
+        let pins = sync::trusted(core, account, &Me::with_pq(&host, pq), vault).await?;
         sync::rotate(
             core,
             account,
@@ -461,6 +474,7 @@ pub mod keys {
             vault,
             key,
             &pq_keys,
+            &pins,
             Default::default(),
         )
         .await

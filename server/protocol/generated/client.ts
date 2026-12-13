@@ -140,6 +140,7 @@ import type {
   VaultState,
   VaultUses,
   VaultUsesAdd,
+  VaultVouches,
   WorkAddressList,
   WorkAddressProven,
   WorkAddressVerifyFinish,
@@ -590,6 +591,9 @@ export function apiClient(send: Send) {
     /** Seal the vault key for hosts on the account: a holder for any of them, a host restoring the vault from its recovery key only for itself. */
     addVaultKeys: (body: VaultKeysAdd) =>
       send<VaultState>("PUT", `/v1/vault/keys`, body),
+    /** Keep what this host signed of the account's other hosts, so each host can check who may hold the vault key. */
+    putVaultVouches: (body: VaultVouches) =>
+      send<void>("PUT", `/v1/vault/vouches`, body),
     /** Replace the vault key, sealing every entry again under the new one. */
     rotateVault: (body: VaultRotate) =>
       send<VaultState>("POST", `/v1/vault/rotate`, body),

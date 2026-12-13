@@ -290,13 +290,13 @@ async fn a_locked_host_seals_the_vault_key_only_for_hosts_the_person_allowed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unlocked_host_seals_the_vault_key_for_every_host_on_the_account() {
+async fn a_host_seals_the_vault_key_for_no_host_the_account_alone_lists() {
     let (new, held) = (made_up(), made_up());
     let host = Host::new(&[&new, &held], false).await;
     let me = host.me();
     let [handed, replaced] = host.vault_keys(&[&new], &[&me, &held]).await;
-    assert_eq!(handed, sorted(&[&new]));
-    assert_eq!(replaced, sorted(&[&me, &new, &held]));
+    assert!(handed.is_empty());
+    assert_eq!(replaced, sorted(&[&me]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -454,6 +454,7 @@ async fn account_vault_automatically_rotates_v2_wrap_to_v3_and_converges() {
     let core = Core::new(BuildIdentity::default(), None).unwrap();
     core.remote().stand_in(me_secret, Some(ACCOUNT), Vec::new());
     core.remote().set_accounts_api(&base);
+    core.remote().approve_host(&legacy_key).unwrap();
 
     // First round: host publishes ML-KEM-768 key, opens legacy v2 wrap, and triggers
     // automatic rotation 1 -> 2 (returning None so the next round reads generation 2).
