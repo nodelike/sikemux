@@ -21,9 +21,10 @@ use crate::theme::{
 use crate::ui::{self, Button, Clicks, IconButton, Variant};
 use crate::workbench::Workbench;
 
-/// The narrowest a tile draws, and the room between tiles.
-const MIN_TILE: f32 = 236.;
-const GAP: f32 = 6.;
+/// The narrowest a tile draws, wide enough to say who an agent is and where without cutting it
+/// short, and the room between tiles.
+const MIN_TILE: f32 = 320.;
+const GAP: f32 = 12.;
 const TILE: &str = "swarm-tile";
 
 pub fn wall(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench>) -> AnyElement {
@@ -55,7 +56,14 @@ pub fn wall(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbenc
                         ui::redraw_after_paint(window, cx);
                     }
                 })
-                .child(div().w_full().flex().flex_col().children(bands)),
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(SPACE_3)
+                        .children(bands),
+                ),
         )
         .into_any_element()
 }
@@ -394,8 +402,7 @@ fn band_head(
             )
     });
     div()
-        .h(px(28.))
-        .mt(SPACE_1)
+        .h(px(34.))
         .px(SPACE_0)
         .flex()
         .items_center()
@@ -509,11 +516,7 @@ fn tile(
             SwarmAgentState::Asleep | SwarmAgentState::Stopped
         );
     let clashing = model::clash_of(view, &agent.agent_id).is_some();
-    let mark = match (&row, agent.is_chief) {
-        (_, true) => ui::chief_mark(16.),
-        (Some(row), _) => ui::still_mark(&row.provider, row.face.as_ref(), row.group, 16., cx),
-        (None, _) => ui::mark(&agent.cli, 16., cx),
-    };
+    let mark = super::mark(agent, row.as_ref(), 16., cx);
     let line = model::line(agent, row.as_ref(), cx);
     let dot = div().flex_none().size(px(6.)).rounded_full();
     let dot = match model::state_tint(agent.state, t) {
@@ -549,25 +552,13 @@ fn tile(
         Some(name) if !agent.is_chief => format!("{name} · {place}"),
         _ => place,
     };
-    let heavy = agent
-        .memory_rss_bytes
-        .is_some_and(|bytes| bytes >= model::HEAVY_BYTES);
-    let uses = (agent.memory_rss_bytes.map(model::memory).into_iter())
-        .chain((agent.cpu_tenths).map(|cpu| format!("{}%", (f32::from(cpu) / 10.).round())))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let spend = match (
-        agent.burn_rate_usd_per_hour > 0.,
-        agent.session_spend_usd > 0.,
-    ) {
-        (true, _) => Some(format!(
-            "{} · {}",
-            model::rate(agent.burn_rate_usd_per_hour),
-            ui::numbers::money(agent.session_spend_usd)
-        )),
-        (false, true) => Some(ui::numbers::money(agent.session_spend_usd)),
-        (false, false) => None,
-    };
+    let memory = agent.memory_rss_bytes.map(model::memory);
+    let heavy = (agent.memory_rss_bytes)
+        .filter(|bytes| *bytes >= model::HEAVY_BYTES)
+        .map(model::memory);
+    let cpu = (agent.cpu_tenths)
+        .map(|cpu| t!("{percent}% CPU", percent = (f32::from(cpu) / 10.).round()));
+    let spent = ui::numbers::money(agent.session_spend_usd);
     let working = matches!(
         agent.state,
         SwarmAgentState::Working | SwarmAgentState::Starting
@@ -586,22 +577,30 @@ fn tile(
             bench.stop_swarm_agent(&id);
         }))
     });
-    let tip = match &agent.model {
-        Some(model) => t!("Open the chat · {model}", model = ui::model_name(model)),
-        None => t!("Open the chat").to_owned(),
+    // One figure on the tile: what it burns while it works, else what it has cost. The rest is
+    // in its tip.
+    let spend = match working && agent.burn_rate_usd_per_hour > 0. {
+        true => Some(model::rate(agent.burn_rate_usd_per_hour)),
+        false => (agent.session_spend_usd >= model::WORTH_SAYING_USD).then(|| spent.clone()),
     };
+    let tip = [t!("Open the chat").to_owned()]
+        .into_iter()
+        .chain(agent.model.as_ref().map(|model| ui::model_name(model)))
+        .chain(memory)
+        .chain(cpu)
+        .chain((agent.session_spend_usd > 0.).then(|| t!("{amount} spent", amount = spent)))
+        .collect::<Vec<_>>()
+        .join(" · ");
     div()
         .id(SharedString::from(format!("swarm-tile-{id}")))
         .group(TILE)
         .relative()
         .w_full()
-        .h(px(58.))
-        .pt(SPACE_1H)
-        .pb(px(5.))
-        .px(px(9.))
+        .px(SPACE_3H)
+        .py(SPACE_3)
         .flex()
         .flex_col()
-        .justify_between()
+        .gap(SPACE_1H)
         .rounded(inside_pane_radius())
         .bg(t.surface_raised.opacity(0.55))
         .border(theme::border())
@@ -614,10 +613,10 @@ fn tile(
         .clicks(cx.listener(move |bench, _, _, cx| bench.open_swarm_agent(&id, cx)))
         .child(
             div()
-                .h(px(16.))
+                .h(px(18.))
                 .flex()
                 .items_center()
-                .gap(SPACE_1H)
+                .gap(SPACE_2)
                 .child(mark)
                 .child(
                     ui::text(model::title(agent), TEXT_XS_H, FontWeight::MEDIUM)
@@ -632,11 +631,12 @@ fn tile(
                 )
                 .children(badge)
                 .child(ui::gives_way(TILE, ui::mark(&agent.cli, 12., cx)))
-                .children(stop.map(|stop| ui::hover_actions(TILE).child(stop))),
+                // Centred on the mark it takes the place of, clear of a clash badge beside it.
+                .children(stop.map(|stop| ui::hover_actions(TILE).right(px(-6.)).child(stop))),
         )
         .child(
             div()
-                .h(px(15.))
+                .h(px(16.))
                 .flex()
                 .items_center()
                 .gap(SPACE_1H)
@@ -661,29 +661,24 @@ fn tile(
         )
         .child(
             div()
-                .h(px(14.))
+                .h(px(16.))
                 .flex()
                 .items_center()
-                .gap(SPACE_2)
+                .gap(SPACE_2H)
                 .text_color(t.text_tertiary)
                 .child(
                     ui::text(who, TEXT_3XS_H, FontWeight::NORMAL)
+                        .flex_1()
                         .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis(),
                 )
-                .child(div().flex_1())
-                .when(!uses.is_empty(), |row| {
-                    row.child(
-                        ui::text(uses, TEXT_3XS_H, FontWeight::NORMAL)
-                            .flex_none()
-                            .font_features(theme::tabular())
-                            .text_color(match heavy {
-                                true => t.warn,
-                                false => t.text_tertiary,
-                            }),
-                    )
-                })
+                .children(heavy.map(|memory| {
+                    ui::text(memory, TEXT_3XS_H, FontWeight::NORMAL)
+                        .flex_none()
+                        .font_features(theme::tabular())
+                        .text_color(t.warn)
+                }))
                 .children(spend.map(|spend| {
                     ui::text(spend, TEXT_3XS_H, FontWeight::NORMAL)
                         .flex_none()

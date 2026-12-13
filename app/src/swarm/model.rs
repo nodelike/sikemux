@@ -221,8 +221,11 @@ pub fn whole_gb(bytes: u64) -> String {
     format!("{:.0}", bytes as f64 / (1024. * 1024. * 1024.))
 }
 
-/// From this much memory a tile's figure turns amber: an agent this heavy is worth a look.
+/// From this much memory a tile says the figure, in amber: an agent this heavy is worth a look.
 pub const HEAVY_BYTES: u64 = 4_500 * 1024 * 1024;
+
+/// The least an agent has spent for its tile to say so: under it the figure is only noise.
+pub const WORTH_SAYING_USD: f64 = 0.05;
 
 /// An agent's state as its dot shows it.
 pub fn state_tint(state: SwarmAgentState, t: &Tokens) -> Option<Hsla> {

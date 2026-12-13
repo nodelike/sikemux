@@ -2,12 +2,13 @@
 //! under the brake, the spend and the spawn limits that hold them.
 
 mod bar;
+mod brake;
 mod canvas;
 mod model;
 mod slot;
 mod wall;
 
-pub(crate) use bar::chips;
+pub(crate) use bar::chip;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -24,15 +25,16 @@ use sikemux_calls::swarm_safety::{
 };
 use sikemux_calls::worktree::SyncAllWorktreesParams;
 use sikemux_view::layout::{OpenTab, PaneKind};
-use sikemux_view::swarm_safety::SwarmSafetyView;
+use sikemux_view::swarm_safety::{SwarmAgentView, SwarmSafetyView};
 
+use crate::agents::rows::AgentRow;
 use crate::core::{Ask, ChatAsk, Target};
 use crate::icons::Icon;
 use crate::reads::Read;
 use crate::theme::{Tokens, SPACE_1H, SPACE_2, SPACE_3, SPACE_3H, TEXT_SM, TEXT_XS};
 use crate::toast;
 use crate::ui::{self, Button, Segmented, Variant};
-use crate::workbench::{PartSet, Workbench};
+use crate::workbench::Workbench;
 
 actions!(swarm_page, [Leave]);
 
@@ -115,6 +117,16 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .child(body),
         )
         .into_any_element()
+}
+
+/// An agent's mark as the rail draws it: the chief's, else its face, else the mark of its CLI.
+/// It is held still, since a page of faces moving would cost more than it says.
+fn mark(agent: &SwarmAgentView, row: Option<&AgentRow>, size: f32, cx: &App) -> AnyElement {
+    match (row, agent.is_chief) {
+        (_, true) => ui::chief_mark(size),
+        (Some(row), _) => ui::still_mark(&row.provider, row.face.as_ref(), row.group, size, cx),
+        (None, _) => ui::mark(&agent.cli, size, cx),
+    }
 }
 
 /// A line in the middle of the page while it has nothing to draw.
@@ -403,14 +415,14 @@ impl Workbench {
             return;
         }
         self.swarm.braking = true;
-        self.redraw(PartSet::BAR | PartSet::STAGE, cx);
+        self.parts.redraw_stage(cx);
         let asked = Target::here(&self.asks)
             .request_typed::<call::FreezeAll>(Some(FreezeAllParams::default()));
         cx.spawn(async move |bench, cx| {
             let answer = asked.await;
             let _ = bench.update(cx, |bench, cx| {
                 bench.swarm.braking = false;
-                bench.redraw(PartSet::BAR | PartSet::STAGE, cx);
+                bench.parts.redraw_stage(cx);
                 let note = match answer {
                     Ok(frozen) => {
                         let reached = (frozen.remote_hosts.iter()).filter(|h| h.error.is_none());
@@ -443,13 +455,13 @@ impl Workbench {
             return;
         }
         self.swarm.braking = true;
-        self.redraw(PartSet::BAR | PartSet::STAGE, cx);
+        self.parts.redraw_stage(cx);
         let asked = Target::here(&self.asks).request_typed::<call::UnfreezeAll>(Some(params));
         cx.spawn(async move |bench, cx| {
             let answer = asked.await;
             let _ = bench.update(cx, |bench, cx| {
                 bench.swarm.braking = false;
-                bench.redraw(PartSet::BAR | PartSet::STAGE, cx);
+                bench.parts.redraw_stage(cx);
                 match answer {
                     Ok(view) => {
                         bench.swarm_read(view, cx);

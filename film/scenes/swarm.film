@@ -66,6 +66,11 @@ click "Sync all"
 move 680,70 0.2
 settle 6
 snap swarm-synced
-core freezeAll {}
+move "Freeze all" 0.3
+press
+hold 0.3
+snap swarm-freezing
+wait 0.6
+release
 settle 4
 snap swarm-frozen

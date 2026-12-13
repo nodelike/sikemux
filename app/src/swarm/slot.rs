@@ -1,6 +1,6 @@
 //! The line under the Swarm page's head: what the swarm spends an hour and how far that is from
-//! its cap, how many workers the host has room for, and the limits that hold both. Frozen, it
-//! says so and offers Resume all.
+//! its cap, how many workers the host has room for, the limits that hold both, and the brake.
+//! Frozen, it says so and offers Resume all.
 
 use gpui_kit::base::Popover;
 use gpui_kit::prelude::FluentBuilder;
@@ -209,6 +209,7 @@ pub fn slot(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbenc
             }),
     )
     .child(limits(&t, cx))
+    .child(super::brake::freeze(bench, &t, cx))
     .into_any_element()
 }
 

@@ -43,9 +43,9 @@ impl Level {
     /// A node's width and height.
     fn node(self) -> (f32, f32) {
         match self {
-            Level::Overview => (126., 28.),
-            Level::Focus => (196., 46.),
-            Level::Detail => (240., 68.),
+            Level::Overview => (140., 30.),
+            Level::Focus => (204., 52.),
+            Level::Detail => (248., 76.),
         }
     }
 
@@ -998,18 +998,14 @@ fn node(
         .text_color(t.text_secondary)
     });
     let name = model::handle(agent).unwrap_or_else(|| model::project_name(agent));
+    let mark = || super::mark(agent, row.as_ref(), 14., cx);
     let head = || {
-        let mark = match (&row, agent.is_chief) {
-            (_, true) => ui::chief_mark(14.),
-            (Some(row), _) => ui::still_mark(&row.provider, row.face.as_ref(), row.group, 14., cx),
-            (None, _) => ui::mark(&agent.cli, 14., cx),
-        };
         div()
             .h(px(16.))
             .flex()
             .items_center()
             .gap(SPACE_1H)
-            .child(mark)
+            .child(mark())
             .child(title(TEXT_XS))
             .child(ui::mark(&agent.cli, 11., cx))
     };
@@ -1021,6 +1017,7 @@ fn node(
             .items_center()
             .gap(SPACE_1H)
             .child(dot)
+            .child(mark())
             .child(title(TEXT_2XS))
             .children(
                 heat(agent.burn_rate_usd_per_hour, t)
@@ -1028,8 +1025,8 @@ fn node(
             ),
         Level::Focus => div()
             .size_full()
-            .px(px(9.))
-            .py(SPACE_1)
+            .px(SPACE_2H)
+            .py(SPACE_1H)
             .flex()
             .flex_col()
             .justify_between()
@@ -1064,9 +1061,8 @@ fn node(
             });
             div()
                 .size_full()
-                .px(px(9.))
-                .pt(SPACE_1H)
-                .pb(px(5.))
+                .px(SPACE_2H)
+                .py(SPACE_2)
                 .flex()
                 .flex_col()
                 .justify_between()
@@ -1161,11 +1157,7 @@ fn peek(
 ) -> AnyElement {
     let row = bench.agent_by_id(&agent.agent_id);
     let line = model::line(agent, row.as_ref(), cx);
-    let mark = match (&row, agent.is_chief) {
-        (_, true) => ui::chief_mark(18.),
-        (Some(row), _) => ui::still_mark(&row.provider, row.face.as_ref(), row.group, 18., cx),
-        (None, _) => ui::mark(&agent.cli, 18., cx),
-    };
+    let mark = super::mark(agent, row.as_ref(), 18., cx);
     let who = (model::handle(agent).into_iter())
         .chain(agent.model.as_ref().map(|model| ui::model_name(model)))
         .chain([agent.host_name.clone()])
