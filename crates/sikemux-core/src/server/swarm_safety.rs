@@ -1877,10 +1877,9 @@ fn build_clash_edges(
         if owners.len() < 2 {
             continue;
         }
-        for i in 0..owners.len() {
-            for j in (i + 1)..owners.len() {
-                let (ref a, at_a) = owners[i];
-                let (ref b, at_b) = owners[j];
+        let mut rest = owners.as_slice();
+        while let Some(((a, at_a), tail)) = rest.split_first() {
+            for (b, at_b) in tail {
                 if a == b {
                     continue;
                 }
@@ -1896,9 +1895,10 @@ fn build_clash_edges(
                     b,
                     rel_path.clone(),
                     kind,
-                    at_a.max(at_b),
+                    (*at_a).max(*at_b),
                 );
             }
+            rest = tail;
         }
     }
 
