@@ -36,6 +36,8 @@ pub struct SyncSignInHarnessParams {
     #[serde(default)]
     pub missing: bool,
     pub signed_in: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added_account: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
 }

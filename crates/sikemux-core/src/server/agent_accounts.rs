@@ -801,6 +801,7 @@ pub(super) async fn recheck_auth_expired(core: &Arc<Core>) {
                         &launcher.agent.provider,
                         false,
                         true,
+                        false,
                         None,
                     );
                     break;
@@ -824,6 +825,7 @@ pub(super) async fn recheck_auth_expired(core: &Arc<Core>) {
                         &launcher.agent.provider,
                         false,
                         true,
+                        false,
                         None,
                     );
                     break;

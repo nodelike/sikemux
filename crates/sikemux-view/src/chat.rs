@@ -1736,6 +1736,12 @@ impl SignInCard {
             .chain(self.harnesses.iter().map(SignInHarness::label))
             .collect()
     }
+
+    pub fn all_add_account(&self) -> bool {
+        self.connectors.is_empty()
+            && !self.harnesses.is_empty()
+            && self.harnesses.iter().all(|harness| harness.add_account)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1749,6 +1755,8 @@ pub struct SignInHarness {
     pub host_name: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_account: bool,
     pub state: SignInState,
 }
 

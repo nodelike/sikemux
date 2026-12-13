@@ -83,6 +83,8 @@ pub struct Dialog {
     pub account: Option<String>,
     /// The account this dialog made, taken away again if it closes before signing in.
     pub made: Option<String>,
+    /// Open in-transcript sign-in card waiting on an account added from this dialog.
+    pub card_agent: Option<String>,
     pub busy: bool,
     /// Why the account could not be added.
     pub failed: Option<String>,
@@ -1044,14 +1046,19 @@ fn start_sign_in_on(
     if !remote && card_agent_id.is_none() && signs_in_itself(&profile) {
         return crate::agents::setup::sign_in(bench, &profile.provider, None, cx);
     }
-    if !remote && card_agent_id.is_none() && by_hand(&profile.provider) {
+    if !remote && by_hand(&profile.provider) {
         let shown = (bench.accounts.dialog.as_ref())
             .filter(|open| open.place == *place && open.account() == Some(id));
-        let Some(code) = shown.map(|open| open.code.clone()) else {
-            return open_sign_in_on(bench, place, &profile.provider, Some(id), window, cx);
-        };
-        if by_code {
-            code.update(cx, |code, cx| code.focus(window, cx));
+        match shown.map(|open| open.code.clone()) {
+            Some(code) => {
+                if by_code {
+                    code.update(cx, |code, cx| code.focus(window, cx));
+                }
+            }
+            None if card_agent_id.is_none() => {
+                return open_sign_in_on(bench, place, &profile.provider, Some(id), window, cx);
+            }
+            None => {}
         }
     }
     begin_sign_in(bench, place, profile, by_code, card_agent_id, cx);
@@ -1128,6 +1135,7 @@ fn begin_sign_in(
                 Place::This => None,
                 Place::Account(host) => Some(host.clone()),
             };
+            let added_account = profile.config_path.is_some();
             match &answer {
                 Err(message) if message != "Sign-in stopped" => {
                     bench
@@ -1146,6 +1154,7 @@ fn begin_sign_in(
                                 host_id,
                                 missing: false,
                                 signed_in: false,
+                                added_account,
                                 failed: Some(message.clone()),
                             });
                     }
@@ -1171,13 +1180,14 @@ fn begin_sign_in(
                         host_id: host_id.clone(),
                         missing: false,
                         signed_in: true,
+                        added_account,
                         failed: None,
                     };
                     if let Some(card_agent_id) = card_agent {
                         bench
                             .chat_target(&card_agent_id)
                             .call_typed::<call::SyncSignInHarness>(sync);
-                    } else if host_id.is_some() {
+                    } else if host_id.is_some() || added_account {
                         Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(sync);
                     }
                     let label = bench.agent_name(&profile.provider).to_owned();
@@ -1724,10 +1734,27 @@ pub fn open_dialog_on(
         sent: None,
         account: None,
         made: None,
+        card_agent: None,
         busy: false,
         failed: None,
     });
     redraw(bench, cx);
+}
+
+/// Opens the Add Account dialog on `place` for `provider`, linking completion back to the open
+/// `addAccount` card in `card_agent`'s chat.
+pub fn open_dialog_for_card_on(
+    bench: &mut Workbench,
+    place: &Place,
+    provider: &str,
+    card_agent: String,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    open_dialog_on(bench, place, provider, window, cx);
+    if let Some(dialog) = bench.accounts.dialog.as_mut() {
+        dialog.card_agent = Some(card_agent);
+    }
 }
 
 pub fn open_sign_in_on(
@@ -1783,8 +1810,13 @@ fn again_on(
         let code = dialog.code.clone();
         code.update(cx, |code, cx| code.set_value("", window, cx));
     }
+    let card_agent = bench
+        .accounts
+        .dialog
+        .as_ref()
+        .and_then(|dialog| dialog.card_agent.clone());
     dismiss_failure_on(bench, place, id);
-    start_sign_in_on(bench, place, id, by_code, None, window, cx);
+    start_sign_in_on(bench, place, id, by_code, card_agent, window, cx);
 }
 
 /// Makes the account named in the dialog: a folder of its own sharing the default one's
@@ -1847,11 +1879,14 @@ pub fn add(bench: &mut Workbench, brand: String, window: &mut Window, cx: &mut C
             };
             adopt_on(bench, &place, book, cx);
             let dialog = (bench.accounts.dialog.as_mut()).filter(|open| open.name == field);
-            if let Some(dialog) = dialog {
+            let card_agent = if let Some(dialog) = dialog {
                 dialog.made = Some(id.clone());
                 dialog.account = Some(id.clone());
-            }
-            sign_in_on(bench, &place, &id, window, cx);
+                dialog.card_agent.clone()
+            } else {
+                None
+            };
+            start_sign_in_on(bench, &place, &id, false, card_agent, window, cx);
         });
     })
     .detach();

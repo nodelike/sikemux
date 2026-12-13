@@ -2338,6 +2338,10 @@
         "reauth": {
           "type": "boolean"
         },
+        "addAccount": {
+          "type": "boolean",
+          "description": "Ask to add another account for the requested multi-account harness(es)"
+        },
         "why": {
           "type": "string",
           "minLength": 1,

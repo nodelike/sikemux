@@ -135,6 +135,7 @@ pub(super) fn for_signed_out(
             host_id: Some(host.clone()),
             host_name: Some(bench.host_name(host).to_string()),
             missing: false,
+            add_account: false,
             state: SignInState::Waiting,
         }],
         skipped: false,
@@ -155,9 +156,11 @@ fn open(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let who = match card.name.is_empty() {
-        true => t!("This chat needs you signed in").to_owned(),
-        false => t!("@{name} needs you signed in", name = card.name.clone()),
+    let who = match (card.all_add_account(), card.name.is_empty()) {
+        (true, true) => t!("This chat needs another account").to_owned(),
+        (true, false) => t!("@{name} needs another account", name = card.name.clone()),
+        (false, true) => t!("This chat needs you signed in").to_owned(),
+        (false, false) => t!("@{name} needs you signed in", name = card.name.clone()),
     };
     let head = div()
         .px(SPACE_3)
@@ -234,6 +237,11 @@ fn dismiss(card: &SignInCard, looks: &Pens) -> ui::IconButton {
 /// Dismissed, or left behind by a message: one line naming what stayed signed out.
 fn skipped(card: &SignInCard, looks: &Drawn) -> AnyElement {
     let names = card.left_labels();
+    let text = if card.all_add_account() {
+        t!("Did not add account for {names}", names = names.join(", "))
+    } else {
+        t!("Did not sign in to {names}", names = names.join(", "))
+    };
     notice_box(looks)
         .child(ui::icon(Icon::Lock, 12.).text_color(looks.quiet))
         .child(
@@ -241,7 +249,7 @@ fn skipped(card: &SignInCard, looks: &Drawn) -> AnyElement {
                 .min_w_0()
                 .truncate()
                 .text_color(looks.quiet)
-                .child(t!("Did not sign in to {names}", names = names.join(", "))),
+                .child(text),
         )
         .into_any_element()
 }
@@ -263,11 +271,23 @@ fn harness_row(
     let found: Option<&Found> = bench
         .and_then(|bench| bench.agent_setup.on(&place))
         .and_then(|list| list.iter().find(|agent| agent.kind == harness.kind));
-    let signing_id = bench
-        .and_then(|bench| bench.accounts.current_on(&place, &harness.kind))
-        .map(|profile| profile.id.clone())
-        .unwrap_or_else(|| accounts::harness_signing_id(&harness.kind));
-    let signing = bench.and_then(|bench| bench.accounts.signing_on(&place, &signing_id));
+    let signing_id = if harness.add_account {
+        bench
+            .and_then(|bench| bench.accounts.dialog.as_ref())
+            .filter(|dialog| dialog.place == place && dialog.provider == harness.kind)
+            .and_then(|dialog| dialog.account.clone())
+    } else {
+        Some(
+            bench
+                .and_then(|bench| bench.accounts.current_on(&place, &harness.kind))
+                .map(|profile| profile.id.clone())
+                .unwrap_or_else(|| accounts::harness_signing_id(&harness.kind)),
+        )
+    };
+    let signing = signing_id
+        .as_deref()
+        .and_then(|id| bench.and_then(|bench| bench.accounts.signing_on(&place, id)));
+    let signing_id = signing_id.unwrap_or_default();
     let asked_install = bench.is_some_and(|bench| {
         bench.agent_setup.installing_on(&place, &harness.kind) == Some(Installing::Running)
     });
@@ -297,9 +317,16 @@ fn harness_row(
             t!("Signed in · Starting the chat again").into()
         }
         _ if ends.resuming => t!("Signed in · Retrying turn").into(),
-        (SignInState::SignedIn, ..) => t!("Signed in").into(),
+        (SignInState::SignedIn, ..) => {
+            if harness.add_account {
+                t!("Account added").into()
+            } else {
+                t!("Signed in").into()
+            }
+        }
         (_, true, ..) => match found.and_then(|f| f.updating.as_ref()) {
             Some(Updating::Running { said: Some(said) }) => said.clone().into(),
+            _ if harness.add_account => t!("Installing…").into(),
             _ => t!("Installing, sign-in comes next").into(),
         },
         (
@@ -316,6 +343,7 @@ fn harness_row(
         }
         (_, _, _, Some(reason), _) => reason.clone(),
         (_, _, _, _, true) => t!("Not installed").into(),
+        _ if harness.add_account => t!("Add another account").into(),
         _ => t!("Not signed in").into(),
     };
     let line_ink = match failed {
@@ -461,6 +489,8 @@ fn harness_row(
             };
             let (bench_weak, place, kind) =
                 (looks.bench.clone(), place.clone(), harness.kind.clone());
+            let add_account = harness.add_account;
+            let agent_id = card.agent_id.clone();
             ui::Button::new(
                 SharedString::from(format!("sign-in-card-install-btn:{key_suffix}")),
                 label,
@@ -469,9 +499,47 @@ fn harness_row(
             .sized(24., 10., 11.5)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                let (place, kind, chain) = (place.clone(), kind.clone(), chain.clone());
+                let (place, kind, chain, agent_id) =
+                    (place.clone(), kind.clone(), chain.clone(), agent_id.clone());
                 let _ = bench_weak.update(cx, |bench, cx| {
-                    accounts::start_chain(bench, place, kind, true, chain, cx);
+                    if add_account {
+                        crate::agents::setup::install_for_card(
+                            bench,
+                            place,
+                            kind,
+                            Some(agent_id),
+                            cx,
+                        );
+                    } else {
+                        accounts::start_chain(bench, place, kind, true, chain, cx);
+                    }
+                });
+            })
+            .into_any_element()
+        }
+        _ if harness.add_account => {
+            let label = match (&failed, &harness.host_name) {
+                (Some(_), _) => t!("Try again").to_owned(),
+                (None, Some(host)) => t!("Add account on {host}", host = host),
+                (None, None) => t!("Add account").to_owned(),
+            };
+            let (bench_weak, place, kind, agent_id) = (
+                looks.bench.clone(),
+                place.clone(),
+                harness.kind.clone(),
+                card.agent_id.clone(),
+            );
+            ui::Button::new(
+                SharedString::from(format!("sign-in-card-harness:{key_suffix}")),
+                label,
+                ui::Variant::Primary,
+            )
+            .sized(24., 10., 11.5)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let (place, kind, agent_id) = (place.clone(), kind.clone(), agent_id.clone());
+                let _ = bench_weak.update(cx, |bench, cx| {
+                    accounts::open_dialog_for_card_on(bench, &place, &kind, agent_id, window, cx);
                 });
             })
             .into_any_element()
@@ -658,15 +726,14 @@ fn row(
 /// Every item is back: one line naming them, and that the agent was told.
 fn done(card: &SignInCard, looks: &Drawn, cx: &App) -> AnyElement {
     let names = card.all_labels();
+    let text = if card.all_add_account() {
+        t!("Added account for {names}", names = names.join(", "))
+    } else {
+        t!("Signed in to {names}", names = names.join(", "))
+    };
     notice_box(looks)
         .child(ui::icon(Icon::Check, 12.).text_color(Tokens::get(cx).live))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(looks.ink)
-                .child(t!("Signed in to {names}", names = names.join(", "))),
-        )
+        .child(div().min_w_0().truncate().text_color(looks.ink).child(text))
         .child(
             div()
                 .flex_none()

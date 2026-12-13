@@ -256,6 +256,7 @@ async fn completing_connector_and_harness_sign_in_wakes_idle_sleeping_and_stoppe
             host_id: None,
             host_name: None,
             missing: false,
+            add_account: false,
             state: SignInState::Waiting,
         }],
         skipped: false,
@@ -266,7 +267,7 @@ async fn completing_connector_and_harness_sign_in_wakes_idle_sleeping_and_stoppe
         &format!("{KEY}{}", harness_card.id),
         sikemux_fold::update::sign_in_notice(harness_card),
     );
-    harness_moved(&core, "codex", None, false, SignInState::SignedIn);
+    harness_moved(&core, "codex", None, false, SignInState::SignedIn, false);
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if !super::super::messages::waiting_texts(&core, "stopped-worker").is_empty() {
@@ -421,6 +422,7 @@ async fn emit_harness_card_and_harness_state_push_clear_expired_auth_and_wake_ag
             kind: "claude".into(),
             missing: false,
             signed_in: true,
+            added_account: false,
             failed: None,
         },
     )
@@ -505,4 +507,337 @@ async fn sign_in_tool_reauth_forces_waiting_card_for_own_linked_host() {
         Some("temple-host-key")
     );
     assert_eq!(card.harnesses[0].state, SignInState::Waiting);
+}
+
+#[tokio::test]
+async fn add_account_validates_harnesses_and_emits_waiting_card_for_local_and_remote_hosts() {
+    use super::super::remote::{AdmittedBy, StoredLink};
+    use super::super::remote_state::RemoteParts;
+    use sikemux_process::sync::Locked;
+
+    // Even when a harness is already Ready, add_account: true keeps the initial state Waiting.
+    let ready = AgentStatus::Ready { account: None };
+    assert_eq!(
+        initial_harness_state(Some(&ready), false, false, false),
+        SignInState::SignedIn
+    );
+    assert_eq!(
+        initial_harness_state(Some(&ready), false, false, true),
+        SignInState::Waiting
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(
+        Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .unwrap(),
+    );
+    let temple = StoredLink {
+        id: "temple-host-key".into(),
+        name: "temple".into(),
+        platform: "linux".into(),
+        kind: None,
+        linked_at: 100,
+        last_seen: None,
+        addresses: vec!["127.0.0.1:1".into()],
+    };
+    core.remote().inner.locked().stored.enabled = true;
+    core.remote().add_link(temple, AdmittedBy::Ticket).unwrap();
+
+    // Missing harnesses must fail clearly.
+    let no_harnesses = HarnessRequest {
+        id: "add-1".into(),
+        method: "plugins.signin".into(),
+        params: json!({
+            "connectors": ["aws"],
+            "addAccount": true,
+            "why": "add another account"
+        }),
+        agent_id: Some("agent-add-err".into()),
+        project: String::new(),
+    };
+    let err = tool(&core, &no_harnesses).await.unwrap_err();
+    assert!(err.contains("addAccount: true needs harnesses"), "{err}");
+
+    // Single-account harness must fail clearly.
+    let unsupported = HarnessRequest {
+        id: "add-2".into(),
+        method: "plugins.signin".into(),
+        params: json!({
+            "harnesses": ["opencode"],
+            "addAccount": true,
+            "why": "add another OpenCode account"
+        }),
+        agent_id: Some("agent-add-err".into()),
+        project: String::new(),
+    };
+    let err = tool(&core, &unsupported).await.unwrap_err();
+    assert!(err.contains("does not support multiple accounts"), "{err}");
+    assert!(err.contains("claude"), "{err}");
+
+    // Local multi-account harness emits an open Waiting card with add_account: true.
+    let local_req = HarnessRequest {
+        id: "add-3".into(),
+        method: "plugins.signin".into(),
+        params: json!({
+            "harnesses": ["claude"],
+            "addAccount": true,
+            "why": "add a second Claude account for capacity"
+        }),
+        agent_id: Some("agent-add-local".into()),
+        project: String::new(),
+    };
+    let answer = tool(&core, &local_req).await.unwrap();
+    assert_eq!(answer["shown"], json!(true));
+    let (local_card, _) = waiting(&core, "agent-add-local").expect("local add_account card open");
+    assert!(local_card.all_add_account());
+    assert_eq!(local_card.harnesses.len(), 1);
+    assert!(local_card.harnesses[0].add_account);
+    assert_eq!(local_card.harnesses[0].host_id, None);
+    assert_eq!(local_card.harnesses[0].state, SignInState::Waiting);
+    assert_eq!(words(&local_card), "Add account for Claude");
+
+    // Remote own host multi-account harness emits an open Waiting card targeting temple.
+    let remote_req = HarnessRequest {
+        id: "add-4".into(),
+        method: "plugins.signin".into(),
+        params: json!({
+            "harnesses": ["codex"],
+            "host": "temple",
+            "addAccount": true,
+            "why": "add a second Codex account on temple"
+        }),
+        agent_id: Some("agent-add-remote".into()),
+        project: String::new(),
+    };
+    let answer = tool(&core, &remote_req).await.unwrap();
+    assert_eq!(answer["shown"], json!(true));
+    let (remote_card, _) =
+        waiting(&core, "agent-add-remote").expect("remote add_account card open");
+    assert!(remote_card.all_add_account());
+    assert!(remote_card.harnesses[0].add_account);
+    assert_eq!(
+        remote_card.harnesses[0].host_id.as_deref(),
+        Some("temple-host-key")
+    );
+    assert_eq!(remote_card.harnesses[0].state, SignInState::Waiting);
+    assert_eq!(words(&remote_card), "Add account for Codex on temple");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_account_card_ignores_passive_ready_and_completes_on_added_account_sync() {
+    use std::time::Duration;
+
+    use super::super::hosts::machine::HarnessStateParams;
+    use super::super::remote::{AdmittedBy, StoredLink};
+    use super::super::remote_state::RemoteParts;
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use super::super::{socket, ServerConfig};
+    use sikemux_process::sync::Locked;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let config = ServerConfig {
+        data_dir: Some(dir.path().to_owned()),
+        ..ServerConfig::new(std::path::PathBuf::new())
+    };
+    let core = Core::built(config, socket::not_listening(), 0).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+
+    for id in ["local-waiter", "remote-waiter"] {
+        let draft = json!({
+            "id": id,
+            "provider": "claude",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "asleep": true,
+        });
+        core.workspaces()
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+    }
+
+    let temple = StoredLink {
+        id: "temple-host-key".into(),
+        name: "temple".into(),
+        platform: "linux".into(),
+        kind: None,
+        linked_at: 100,
+        last_seen: None,
+        addresses: vec!["127.0.0.1:1".into()],
+    };
+    core.remote().inner.locked().stored.enabled = true;
+    core.remote()
+        .add_link(temple.clone(), AdmittedBy::Ticket)
+        .unwrap();
+
+    // Open a local add_account card (initially missing CLI so we also verify install clears missing
+    // without completing the card when primary account is already signed in).
+    let local_card = SignInCard {
+        id: "add-local-1".into(),
+        agent_id: "local-waiter".into(),
+        name: "LocalWaiter".into(),
+        why: "add another Claude account".into(),
+        connectors: Vec::new(),
+        harnesses: vec![SignInHarness {
+            kind: "claude".into(),
+            name: "Claude".into(),
+            host_id: None,
+            host_name: None,
+            missing: true,
+            add_account: true,
+            state: SignInState::Waiting,
+        }],
+        skipped: false,
+    };
+    publish_card(&core, "local-waiter", local_card);
+
+    let remote_card = SignInCard {
+        id: "add-remote-1".into(),
+        agent_id: "remote-waiter".into(),
+        name: "RemoteWaiter".into(),
+        why: "add another Codex account on temple".into(),
+        connectors: Vec::new(),
+        harnesses: vec![SignInHarness {
+            kind: "codex".into(),
+            name: "Codex".into(),
+            host_id: Some(temple.id.clone()),
+            host_name: Some("temple".into()),
+            missing: false,
+            add_account: true,
+            state: SignInState::Waiting,
+        }],
+        skipped: false,
+    };
+    publish_card(&core, "remote-waiter", remote_card);
+
+    // Passive primary-account ready / install updates MUST NOT complete add_account cards.
+    harness_moved(&core, "claude", None, false, SignInState::SignedIn, false);
+    sync_harness(
+        &core,
+        SyncSignInHarnessParams {
+            kind: "claude".into(),
+            host_id: None,
+            missing: false,
+            signed_in: true,
+            added_account: false,
+            failed: None,
+        },
+    )
+    .await
+    .unwrap();
+    super::super::hosts::machine::harness_state_here(
+        &core,
+        &temple.id,
+        HarnessStateParams {
+            kind: "codex".into(),
+            missing: false,
+            signed_in: true,
+            added_account: false,
+            failed: None,
+        },
+    )
+    .unwrap();
+    sync_harness(
+        &core,
+        SyncSignInHarnessParams {
+            kind: "codex".into(),
+            host_id: Some(temple.id.clone()),
+            missing: false,
+            signed_in: true,
+            added_account: false,
+            failed: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (still_local, _) =
+        waiting(&core, "local-waiter").expect("passive ready must not close local add_account");
+    assert!(!still_local.harnesses[0].missing);
+    assert_eq!(still_local.harnesses[0].state, SignInState::Waiting);
+    assert!(super::super::messages::waiting_texts(&core, "local-waiter").is_empty());
+
+    let (still_remote, _) =
+        waiting(&core, "remote-waiter").expect("passive ready must not close remote add_account");
+    assert_eq!(still_remote.harnesses[0].state, SignInState::Waiting);
+    assert!(super::super::messages::waiting_texts(&core, "remote-waiter").is_empty());
+
+    // Explicit add-account completion via sync_harness marks local card SignedIn and wakes agent.
+    sync_harness(
+        &core,
+        SyncSignInHarnessParams {
+            kind: "claude".into(),
+            host_id: None,
+            missing: false,
+            signed_in: true,
+            added_account: true,
+            failed: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if waiting(&core, "local-waiter").is_none()
+                && !super::super::messages::waiting_texts(&core, "local-waiter").is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("explicit added_account sync_harness must close card and wake local agent");
+
+    let local_mail = super::super::messages::waiting_texts(&core, "local-waiter");
+    assert!(
+        local_mail
+            .iter()
+            .any(|text| text.contains("The person added an account for Claude")),
+        "expected local add-account wakeup, got: {local_mail:?}"
+    );
+
+    // Explicit add-account completion over iroh HarnessState marks remote card SignedIn and wakes agent.
+    super::super::hosts::machine::harness_state_here(
+        &core,
+        &temple.id,
+        HarnessStateParams {
+            kind: "codex".into(),
+            missing: false,
+            signed_in: true,
+            added_account: true,
+            failed: None,
+        },
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if waiting(&core, "remote-waiter").is_none()
+                && !super::super::messages::waiting_texts(&core, "remote-waiter").is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("explicit added_account HarnessState must close card and wake remote agent");
+
+    let remote_mail = super::super::messages::waiting_texts(&core, "remote-waiter");
+    assert!(
+        remote_mail
+            .iter()
+            .any(|text| text.contains("The person added an account for Codex on temple")),
+        "expected remote add-account wakeup, got: {remote_mail:?}"
+    );
 }

@@ -815,7 +815,9 @@ For anything else, run the `aws` CLI yourself, read-only.
   linked hosts): call `sign_in` with `connectors` and/or `harnesses`, optional
   `host` (an own linked host name or key; installs missing CLIs and runs remote
   sign-in directly from the card), optional `reauth: true` when a CLI's OAuth
-  token expired even if its status check still looks signed in, and `why` in a
+  token expired even if its status check still looks signed in, optional
+  `addAccount: true` to ask the person to add another account for a
+  multi-account harness, and `why` in a
   few words. A card in your chat, and your lead's, handles it. End your turn;
   you are messaged once all of them are ready.
 - Whenever you need the person signed in, call `sign_in` yourself, even if
