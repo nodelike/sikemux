@@ -14,13 +14,18 @@ use sikemux_view::memory::{Knowledge, MemoryRule, Moved, Stale, Store};
 use super::{holding, holding_or_personal, moving, tell_clients, Held, State};
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
-use crate::server::vault::org::{self as vault, Put, PROJECT_MEMORY, PROJECT_MEMORY_DROPS};
+use crate::server::vault::org::{
+    self as vault, Put, ORG_MEMORY, ORG_MEMORY_DROPS, ORG_MEMORY_WAITING, PROJECT_MEMORY,
+    PROJECT_MEMORY_DROPS, PROJECT_MEMORY_WAITING,
+};
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
 /// The most the vault's entry of a project's store may hold, under the server's limit.
 pub(super) const MAX_BODY: usize = 60 * 1024;
 const TRIES: usize = 3;
+/// What the org's own store stands under in place of a project, as the server knows it too.
+pub(super) const WIDE: &str = "wide";
 
 /// A project open here that this account's person shares with an org.
 #[derive(Clone, PartialEq)]
@@ -44,6 +49,21 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    /// The org's own store, as this account's membership `member` reaches it.
+    pub(super) fn wide(org: &str, name: &str, member: &str, active: bool, writes: bool) -> Self {
+        Shared {
+            org: org.to_owned(),
+            name: name.to_owned(),
+            project: WIDE.to_owned(),
+            member: member.to_owned(),
+            active,
+            writes,
+            members: BTreeMap::new(),
+            child_name: None,
+            child_rel: None,
+        }
+    }
+
     pub(super) fn key(&self) -> String {
         format!("org:{}:{}", self.org, self.project)
     }
@@ -52,18 +72,45 @@ impl Shared {
         &self.project
     }
 
+    /// Whether it is the org's own store, read in every project of the org, rather than a
+    /// shared project's.
+    pub(super) fn is_wide(&self) -> bool {
+        self.project == WIDE
+    }
+
+    /// The vault's kinds of its store, its members' waiting lists and its drops.
+    fn kinds(&self) -> [&'static str; 3] {
+        match self.is_wide() {
+            true => [ORG_MEMORY, ORG_MEMORY_WAITING, ORG_MEMORY_DROPS],
+            false => [PROJECT_MEMORY, PROJECT_MEMORY_WAITING, PROJECT_MEMORY_DROPS],
+        }
+    }
+
     fn entry_id(&self) -> String {
-        vault::project_entry_id(PROJECT_MEMORY, &self.project)
+        vault::project_entry_id(self.kinds()[0], &self.project)
+    }
+
+    pub(super) fn waiting_kind(&self) -> &'static str {
+        self.kinds()[1]
+    }
+
+    pub(super) fn drops_kind(&self) -> &'static str {
+        self.kinds()[2]
     }
 
     /// Where the vault keeps the entries `member` has waiting for the project.
     pub(super) fn waiting_id(&self, member: &str) -> String {
-        vault::waiting_entry_id(&self.project, member)
+        vault::waiting_entry_id(self.waiting_kind(), &self.project, member)
     }
 
     pub(super) fn drops_id(&self) -> String {
-        vault::project_entry_id(PROJECT_MEMORY_DROPS, &self.project)
+        vault::project_entry_id(self.drops_kind(), &self.project)
     }
+}
+
+/// Whether `key` is that of an org's own store.
+pub(super) fn is_wide_key(key: &str) -> bool {
+    key.starts_with("org:") && key.ends_with(&format!(":{WIDE}"))
 }
 
 /// The project's own store and this account's membership an org's store was kept for.
@@ -320,6 +367,7 @@ async fn sync(core: &Arc<Core>) {
         shut,
         aside,
         orgs,
+        wide,
     }) = sharing
     else {
         return;
@@ -332,12 +380,17 @@ async fn sync(core: &Arc<Core>) {
     {
         let memory = core.memory();
         let mut state = memory.state.locked();
-        end(core, &mut state, &shared, &active_admin_review, &aside);
+        let open: Vec<Shared> = (active_admin_review.iter())
+            .chain(wide.values())
+            .cloned()
+            .collect();
+        end(core, &mut state, &shared, &open, &aside);
         let reshut = state.shut != shut;
         let cleared = super::waiting::follow_shares(core, &mut state, &orgs);
         state.shared = shared.clone();
         state.admin_review = admin_review.clone();
         state.shut = shut;
+        state.wide = wide.clone();
         if reshut || cleared {
             drop(state);
             tell_clients(core, false);
@@ -379,6 +432,18 @@ async fn sync(core: &Arc<Core>) {
         }
         super::waiting::judge_admin(core, shared).await;
     }
+    for shared in wide.values() {
+        mirror(core, shared);
+        super::wide::sync(core, shared).await;
+        if !unwritten(core, shared) {
+            continue;
+        }
+        if shared.writes {
+            push(core, shared).await;
+        } else {
+            give_back(core, shared, &format!("{} can't take it now", shared.name));
+        }
+    }
     super::waiting::withdraw_stale_calls(core, &managed_keys);
 }
 
@@ -397,6 +462,8 @@ struct Sharing {
     /// The org each project open here is shared with, by its store's key, whether or not this
     /// host can open its vault.
     orgs: HashMap<String, String>,
+    /// The org's own store of each org this host can open the vault of, by org.
+    wide: HashMap<String, Shared>,
 }
 
 /// None until this host has heard the registry and the account's orgs.
@@ -404,10 +471,10 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     let registry = crate::server::account::shares::read(core).await?;
     let account = core.account().shown()?;
     let orgs = sikemux_accounts::orgs(Some(&account));
+    // Every active org gets a vault, so its own store syncs before any project is shared.
     for list in &registry.orgs {
-        let shared = !list.shares.is_empty() || !list.mine.is_empty();
         let active = orgs.iter().any(|org| org.id == list.org && org.active);
-        if shared && active && vault::manages_org(core, &list.org) {
+        if active && vault::manages_org(core, &list.org) {
             if let Err(error) = vault::make(core, &list.org).await {
                 eprintln!("sikemux core: an org's vault could not be made: {error}");
             }
@@ -506,6 +573,29 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         })
         .collect();
     let mut admin_review = Vec::new();
+    let mut wide = HashMap::new();
+    for list in &registry.orgs {
+        let (Some(me), Some(org)) = (
+            list.members.iter().find(|member| member.you),
+            orgs.iter().find(|org| org.id == list.org),
+        ) else {
+            continue;
+        };
+        if org.hidden || vault::holds_key(core, &list.org) != Some(true) {
+            continue;
+        }
+        let approves = match approves_cache.get(&list.org).copied() {
+            Some(value) => value,
+            None => {
+                (crate::server::account::org_policy(core, &list.org).await).admins_approve_rules
+            }
+        };
+        let manages = vault::manages_org(core, &list.org);
+        let writes = org.active && (manages || !approves);
+        let shared = Shared::wide(&list.org, &org.name, &me.id, org.active, writes);
+        let members = first_names(list);
+        wide.insert(list.org.clone(), Shared { members, ..shared });
+    }
     for list in &registry.orgs {
         if !vault::manages_org(core, &list.org) {
             continue;
@@ -522,12 +612,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         if vault::holds_key(core, &list.org) != Some(true) {
             continue;
         }
-        let members: BTreeMap<String, Option<String>> = (list.members.iter())
-            .map(|member| {
-                let first = member.name.split_whitespace().next();
-                (member.id.clone(), first.map(str::to_owned))
-            })
-            .collect();
+        let members = first_names(list);
         let mut seen_projects: HashSet<String> = HashSet::new();
         for share in &list.shares {
             if local_shared_keys.contains(&(list.org.clone(), share.project.clone())) {
@@ -555,7 +640,18 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         shut,
         aside,
         orgs: shared_orgs,
+        wide,
     })
+}
+
+/// The org's members by membership, each with their first name when the org's list has one.
+fn first_names(list: &crate::accounts::protocol::OrgShareList) -> BTreeMap<String, Option<String>> {
+    (list.members.iter())
+        .map(|member| {
+            let first = member.name.split_whitespace().next();
+            (member.id.clone(), first.map(str::to_owned))
+        })
+        .collect()
 }
 
 /// Ends each org's store kept here that no project open here is shared with any more, leaving
@@ -730,9 +826,18 @@ fn renumber_clashes(state: &mut State, shared: &Shared) -> Vec<String> {
     let taken: Vec<u64> = (org.rules.iter().map(|rule| rule.id))
         .chain(org.knowledge.iter().map(|known| known.id))
         .collect();
-    let local = local_key(state, shared);
+    // The org's own store applies to every project, so any of their stores may clash with it.
+    let keys: Vec<String> = match shared.is_wide() {
+        true => (state.held.values())
+            .filter(|held| held.store != Store::Org)
+            .map(|held| held.key.clone())
+            .collect(),
+        false => (local_key(state, shared).into_iter())
+            .chain([super::PERSONAL.to_owned()])
+            .collect(),
+    };
     let mut renumbered = Vec::new();
-    for key in local.into_iter().chain([super::PERSONAL.to_owned()]) {
+    for key in keys {
         let clashing: Vec<u64> = (state.held.get(&key).into_iter())
             .flat_map(|held| {
                 (held.rules.iter().map(|rule| rule.id))
@@ -871,6 +976,18 @@ fn give_back(core: &Core, shared: &Shared, why: &str) {
     for id in retired.copied().collect::<Vec<_>>() {
         held.refused.insert(id, kept_as_it_was.clone());
     }
+    // What the org's own store refused never moves into the person's own, across the boundary.
+    if shared.is_wide() {
+        for text in (added.iter().map(|rule| &rule.text))
+            .chain(added_knowledge.iter().map(|known| &known.text))
+        {
+            super::waiting::not_kept(core, text, why);
+        }
+        memory.save(&mut state, &key);
+        drop(state);
+        tell_clients(core, false);
+        return;
+    }
     let local = local_key(&state, shared);
     let home = |state: &State, moved: &Option<Moved>| {
         (moved.as_ref())
@@ -933,7 +1050,7 @@ fn give_back(core: &Core, shared: &Shared, why: &str) {
 }
 
 /// Writes the changes made here to the org's store into its vault.
-async fn push(core: &Arc<Core>, shared: &Shared) {
+pub(super) async fn push(core: &Arc<Core>, shared: &Shared) {
     let key = shared.key();
     for _ in 0..TRIES {
         let made = vault::read(core, &shared.org, &shared.entry_id()).map(|read| read.made);
@@ -981,7 +1098,7 @@ async fn push(core: &Arc<Core>, shared: &Shared) {
         match vault::put_project(
             core,
             &shared.org,
-            PROJECT_MEMORY,
+            shared.kinds()[0],
             &shared.entry_id(),
             &at,
             &value,
@@ -1031,9 +1148,47 @@ pub(super) fn too_big(held: &Held) -> Option<String> {
         .then(|| "The org's store of rules for this project is full; retire some first".to_owned())
 }
 
-/// Why `by` may not change or move entry `id`, kept in the org's store of `project`.
-pub(super) fn refused(state: &State, project: &str, key: &str, by_agent: bool) -> Option<String> {
+/// Why `by` may not change or move entry `id`, kept in the org's store of `project`. In the
+/// org's own store an agent may change the notes agents of its own member wrote, and an owner's
+/// or admin's agent any note an agent wrote; what a person wrote stays theirs.
+pub(super) fn refused(
+    core: &Core,
+    state: &State,
+    project: &str,
+    key: &str,
+    id: u64,
+    by_agent: bool,
+) -> Option<String> {
     let shared = state.org_shared_for_key(project, key)?;
+    if by_agent && shared.is_wide() {
+        let held = state.held.get(key)?;
+        let by_agent_note = (held.rules.iter())
+            .find(|rule| rule.id == id)
+            .map(|rule| rule.learned.agent.is_some() && !rule.pinned)
+            .or_else(|| {
+                (held.knowledge.iter())
+                    .find(|known| known.id == id)
+                    .map(|known| known.learned.agent.is_some() && !known.pinned)
+            })
+            .unwrap_or(false);
+        let own = held.writers.get(&id) == Some(&shared.member);
+        let manages = vault::manages_org(core, &shared.org);
+        return match (by_agent_note && (own || manages), shared.writes) {
+            (true, true) => None,
+            (true, false) if !shared.active => Some(format!(
+                "{}'s plan has ended, so its notes can't change",
+                shared.name
+            )),
+            (true, false) => Some(format!(
+                "{}'s owners and admins approve its rules; ask one of them to change it",
+                shared.name
+            )),
+            (false, _) => Some(format!(
+                "That is {}'s rule; only a person changes it, from the Playbook",
+                shared.name
+            )),
+        };
+    }
     if by_agent {
         return Some(format!(
             "That is {}'s rule; only a person changes it, from the Playbook",

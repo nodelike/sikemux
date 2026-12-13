@@ -2618,11 +2618,13 @@
           ]
         },
         "scope": {
+          "description": "org: a note every member's agents read, never secrets or personal details",
           "type": "string",
           "enum": [
             "project",
             "space",
-            "personal"
+            "personal",
+            "org"
           ]
         },
         "pinned": {

@@ -68,7 +68,7 @@ pub(super) enum Waiting {
 }
 
 impl Waiting {
-    fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         match self {
             Waiting::Rule { rule } => &rule.text,
             Waiting::Knowledge { knowledge } => &knowledge.text,
@@ -76,7 +76,7 @@ impl Waiting {
     }
 
     /// Marked sensitive, or in words that look like a credential.
-    fn sensitive(&self) -> bool {
+    pub(super) fn sensitive(&self) -> bool {
         let marked = match self {
             Waiting::Rule { rule } => rule.sensitive,
             Waiting::Knowledge { knowledge } => knowledge.sensitive,
@@ -179,7 +179,7 @@ fn parse(key: &str) -> Option<(&str, &str, &str, &str)> {
 
 /// An entry of the org's vault, with where it was read, or an empty one when there is none; None
 /// while this host cannot read the vault or the entry makes no sense.
-fn read<T: serde::de::DeserializeOwned + Default>(
+pub(super) fn read<T: serde::de::DeserializeOwned + Default>(
     core: &Core,
     shared: &Shared,
     id: &str,
@@ -201,7 +201,7 @@ fn read<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
-enum Wrote {
+pub(super) enum Wrote {
     /// Written, or not written for a while and tried again on the next round.
     Done,
     /// Another wrote it first; read it again and redo the change.
@@ -211,7 +211,7 @@ enum Wrote {
 }
 
 /// Writes `body` over the vault's entry `id` as it was read `at`.
-async fn write<T: Serialize>(
+pub(super) async fn write<T: Serialize>(
     core: &Core,
     shared: &Shared,
     kind: &str,

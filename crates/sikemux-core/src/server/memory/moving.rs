@@ -338,8 +338,8 @@ pub(super) fn move_to(
         return Err(format!("#{id} is kept there already"));
     }
     let by_agent = by.agent.is_some();
-    let refused = super::org::refused(&state, project, &from_key, by_agent)
-        .or_else(|| super::org::refused(&state, project, &to_key, by_agent));
+    let refused = super::org::refused(core, &state, project, &from_key, id, by_agent)
+        .or_else(|| super::org::refused(core, &state, project, &to_key, id, by_agent));
     if let Some(refused) = refused {
         return Err(refused);
     }

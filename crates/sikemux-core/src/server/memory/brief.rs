@@ -27,6 +27,9 @@ const MAX_SPACE_RULES: usize = 12;
 const MAX_SPACE_FACTS: usize = 8;
 const MAX_SPACE_CHARS: usize = 1_400;
 const MAX_OVERLAP_FACTS: usize = 4;
+const MAX_ORG_RULES: usize = 8;
+const MAX_ORG_FACTS: usize = 6;
+const MAX_ORG_CHARS: usize = 1_200;
 const MAX_OVERLAP_CHARS: usize = 600;
 const MAX_KNOWLEDGE: usize = 12;
 const MAX_FTS_KNOWLEDGE: usize = 4;
@@ -461,6 +464,33 @@ fn cap_lines(
         kept.push(hint(omitted));
     }
     (kept, omitted)
+}
+
+/// The org's own rules, then its knowledge, in at most `MAX_ORG_CHARS` with the line saying how
+/// many more there are.
+fn org_lines(rules: Vec<String>, facts: Vec<String>) -> (Vec<String>, usize) {
+    const HINT_ROOM: usize = 64;
+    let total = rules.len() + facts.len();
+    let lines =
+        (rules.into_iter().take(MAX_ORG_RULES)).chain(facts.into_iter().take(MAX_ORG_FACTS));
+    let (mut kept, mut used) = (Vec::new(), 0);
+    for line in lines {
+        let add = line.chars().count() + 1;
+        if used + add > MAX_ORG_CHARS - HINT_ROOM {
+            break;
+        }
+        used += add;
+        kept.push(line);
+    }
+    let omitted = total - kept.len();
+    if omitted > 0 {
+        kept.push(more_org_hint(omitted));
+    }
+    (kept, omitted)
+}
+
+fn more_org_hint(omitted: usize) -> String {
+    format!("- ({omitted} more of the org's in memory_list scope org)")
 }
 
 fn more_notes_hint(omitted: usize) -> String {
@@ -916,6 +946,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     let mut general_notes = Vec::new();
     let mut dropped_items = 0usize;
     let include_vault = is_chief || task_mentions_vault(&read);
+    let mut org_sections = Vec::new();
     let (personal_lines, space_section, overlap_sections) = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, Some(fresh_since), include_vault);
@@ -935,7 +966,9 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             if held.store == Store::Space {
                 continue;
             }
-            let repo = (held.store == Store::Org)
+            let wide = (state.wide.values()).find(|shared| shared.key() == held.key);
+            let (mut org_rules, mut org_facts) = (Vec::new(), Vec::new());
+            let repo = (held.store == Store::Org && wide.is_none())
                 .then(|| {
                     state
                         .org_shared_for_key(&project, &held.key)
@@ -962,13 +995,12 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                         general_notes.push(line);
                     }
                 } else {
-                    rules.push(format_binding_rule(
-                        rule.id,
-                        &rule.text,
-                        rule.pinned,
-                        &rule.learned,
-                        repo,
-                    ));
+                    let line =
+                        format_binding_rule(rule.id, &rule.text, rule.pinned, &rule.learned, repo);
+                    match wide {
+                        Some(_) => org_rules.push(line),
+                        None => rules.push(line),
+                    }
                 }
             }
             // Pinned knowledge first, then general / matched knowledge.
@@ -1014,11 +1046,15 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                     }
                     let pin = if known.pinned { " [pinned]" } else { "" };
                     let scope = repo.map(|name| format!(" [{name}]")).unwrap_or_default();
-                    knowledge.push(format!(
+                    let line = format!(
                         "- #{}{scope}{pin} {}",
                         known.id,
                         crate::text::one_line(&known.text)
-                    ));
+                    );
+                    match wide {
+                        Some(_) => org_facts.push(line),
+                        None => knowledge.push(line),
+                    }
                 }
                 let fresh = known
                     .checked
@@ -1026,6 +1062,13 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                     .is_some_and(|checked| checked.at >= fresh_since);
                 if known.check.is_some() && !fresh {
                     testing.push(known.id);
+                }
+            }
+            if let Some(shared) = wide {
+                let (lines, omitted) = org_lines(org_rules, org_facts);
+                dropped_items += omitted;
+                if !lines.is_empty() {
+                    org_sections.push((shared.name.clone(), lines));
                 }
             }
         }
@@ -1056,6 +1099,13 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                 overlap_lines.join("\n")
             ));
         }
+    }
+    for (org_name, org_lines) in org_sections {
+        sections.push(format!(
+            "Org ({}):\n{}",
+            crate::text::one_line(&org_name),
+            org_lines.join("\n")
+        ));
     }
     sections.extend(on_board);
     if !rules.is_empty() {

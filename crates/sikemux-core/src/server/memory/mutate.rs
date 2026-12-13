@@ -9,9 +9,9 @@ use super::super::parts::Parts;
 use super::super::Core;
 use super::tools::{said_by_person, BRING_BACK};
 use super::{
-    anchor, moving, now_check, org, removed, spec, tell_clients, waiting, Held, State, MAX_ABOUT,
-    MAX_ABOUT_CHARS, MAX_CHECK_CHARS, MAX_ENTRIES, MAX_STORES, MAX_TEXT_CHARS, NOT_IN_SPACE,
-    NOT_SHARED, PERSONAL,
+    anchor, moving, now_check, org, removed, spec, tell_clients, waiting, wide, Held, State,
+    MAX_ABOUT, MAX_ABOUT_CHARS, MAX_CHECK_CHARS, MAX_ENTRIES, MAX_STORES, MAX_TEXT_CHARS,
+    NOT_IN_SPACE, NOT_SHARED, PERSONAL,
 };
 use crate::text::to_keep;
 
@@ -127,27 +127,33 @@ pub(super) fn holding_or_personal<'a>(
     (state.held.entry(key.to_owned())).or_insert_with(|| Held::new(key, store))
 }
 
-/// Keeps a new entry in the store it names. Nothing goes to an org's store this way: an entry
-/// reaches it only by the person's move.
+/// Keeps a new entry in the store it names. An agent keeps notes in the org's own store; a
+/// project's org rules come only by the person's move.
 pub(super) fn add(
     core: &Core,
     project: &str,
     new: NewMemory,
     learned: Learned,
 ) -> Result<u64, String> {
-    let learned = moving::named(core, learned);
+    match adding(core, project, new, learned)? {
+        Ok(id) => Ok(id),
+        Err(wide::Kept::Id(id)) => Err(format!("Sikemux already keeps that, as #{id}")),
+        Err(wide::Kept::Said(said)) => Err(said),
+    }
+}
+
+fn adding(
+    core: &Core,
+    project: &str,
+    mut new: NewMemory,
+    learned: Learned,
+) -> Result<Result<u64, wide::Kept>, String> {
+    let mut learned = moving::named(core, learned);
     let (text, raw_store) = match &new {
         NewMemory::Rule { text, store, .. } | NewMemory::Knowledge { text, store, .. } => {
             (to_keep(text, "text", MAX_TEXT_CHARS)?, *store)
         }
     };
-    if raw_store == Store::Org {
-        return Err(
-            "A new rule can't go straight to the org's rules: add it to the project, \
-            then move it there"
-                .into(),
-        );
-    }
     let mut state = core.memory().state.locked();
     let store = if raw_store == Store::Project && state.is_space_home(project) {
         Store::Space
@@ -177,7 +183,19 @@ pub(super) fn add(
             store,
         )?;
     }
-    let key = state.key_for(project, store);
+    let mut writer = None;
+    let key = match store {
+        Store::Org => {
+            match wide::prepare(core, &mut state, project, &mut new, &mut learned, &text)? {
+                Ok(shared) => {
+                    writer = Some(shared.member.clone());
+                    shared.key()
+                }
+                Err(kept) => return Ok(Err(kept)),
+            }
+        }
+        _ => state.key_for(project, store),
+    };
     if key.is_empty() {
         return Err(match store {
             Store::Space => NOT_IN_SPACE.into(),
@@ -329,9 +347,13 @@ pub(super) fn add(
             ("Knowledge", line_text, pinned)
         }
     };
+    if let Some(member) = writer {
+        held.writers.insert(id, member);
+    }
     if let Some(full) = org::too_big(held) {
         held.rules.retain(|rule| rule.id != id);
         held.knowledge.retain(|known| known.id != id);
+        held.writers.remove(&id);
         return Err(full);
     }
     for other_key in &superseded_keys {
@@ -349,7 +371,7 @@ pub(super) fn add(
         format!("{delta_kind} #{id}{pin_tag}: {delta_text}{sup_tag}"),
     );
     tell_clients(core, false);
-    Ok(id)
+    Ok(Ok(id))
 }
 
 /// Keeps a rule or knowledge, or a goal's rule on its card; answers what
@@ -374,7 +396,11 @@ pub(super) fn keep(
             let rule = goal::Change::of(goal::List::Rules, None, Some(&text), None, false)?;
             goal::change(core, project, Some(card), goal::List::Rules, rule, learned)
         }
-        new => add(core, project, new, learned).map(|id| format!("Kept as #{id}.")),
+        new => match adding(core, project, new, learned)? {
+            Ok(id) => Ok(format!("Kept as #{id}.")),
+            Err(wide::Kept::Id(id)) => Err(format!("Sikemux already keeps that, as #{id}")),
+            Err(wide::Kept::Said(said)) => Ok(said),
+        },
     }
 }
 
@@ -452,10 +478,21 @@ pub(super) fn change(
     let id = update.id;
     {
         let state = core.memory().state.locked();
-        let refused = (state.key_holding(project, id).ok())
-            .and_then(|key| org::refused(&state, project, &key, by.agent.is_some()));
+        let key = state.key_holding(project, id).ok();
+        let refused = (key.as_ref())
+            .and_then(|key| org::refused(core, &state, project, key, id, by.agent.is_some()));
         if let Some(refused) = refused {
             return Err(refused);
+        }
+        let to_org = key.as_deref().is_some_and(org::is_wide_key);
+        if let (true, Some(text)) = (to_org, &text) {
+            super::wide::unfit(
+                core,
+                by.agent.as_deref(),
+                text,
+                update.sensitive == Some(true),
+            )
+            .map_or(Ok(()), Err)?;
         }
     }
     let only_id = saying == 0

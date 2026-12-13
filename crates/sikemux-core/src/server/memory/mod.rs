@@ -46,6 +46,7 @@ mod record;
 mod removed;
 pub(crate) mod spec;
 mod waiting;
+mod wide;
 
 mod mutate;
 mod person;
@@ -194,6 +195,10 @@ struct Held {
     said_again_log: BTreeMap<u64, Vec<u64>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     graduation_prompted: BTreeSet<u64>,
+    /// For the org's own store, this member's notes waiting for its owners and admins, by the
+    /// hash of their words.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    queued: BTreeMap<String, waiting::Waiting>,
 }
 
 impl Held {
@@ -227,6 +232,7 @@ impl Held {
             spec: spec::SpecLedger::default(),
             said_again_log: BTreeMap::new(),
             graduation_prompted: BTreeSet::new(),
+            queued: BTreeMap::new(),
         }
     }
 
@@ -327,6 +333,8 @@ struct State {
     /// The projects open here shared with an org whose vault this host cannot open yet, by their
     /// own store's key, with the org's name.
     shut: HashMap<String, String>,
+    /// The org's own store of each org this account is in and holds the vault key of, by org.
+    wide: HashMap<String, org::Shared>,
     jit_delivered: HashMap<String, HashSet<u64>>,
 }
 
@@ -385,9 +393,25 @@ impl State {
     }
 
     fn org_shared_for_key(&self, project: &str, key: &str) -> Option<&org::Shared> {
-        self.org_shared(project)
-            .iter()
+        (self.org_shared(project).iter())
+            .chain(self.wide_shared(project))
             .find(|shared| shared.key() == key)
+    }
+
+    /// The org's own stores reaching `project`: its Space's org's and each org it is shared with.
+    fn wide_shared(&self, project: &str) -> Vec<&org::Shared> {
+        let space_org = (self.space_id_of(project))
+            .and_then(|space| self.space_orgs.get(space))
+            .and_then(Option::as_deref);
+        let mut orgs: Vec<&str> = space_org.into_iter().collect();
+        for shared in self.org_shared(project) {
+            if !orgs.contains(&shared.org.as_str()) {
+                orgs.push(&shared.org);
+            }
+        }
+        orgs.into_iter()
+            .filter_map(|org| self.wide.get(org))
+            .collect()
     }
 
     fn org_keys(&self, project: &str) -> Vec<String> {
@@ -443,8 +467,8 @@ impl State {
     }
 
     /// The stores whose entries apply to `project`: its own (unless it is a Space home), its
-    /// Space entourage store, its org's (one per shared child repo on polyrepo folders), then
-    /// the person's.
+    /// Space entourage store, its org's (one per shared child repo on polyrepo folders), the
+    /// org's own, then the person's.
     fn applying<'a>(&'a self, project: &str) -> impl Iterator<Item = &'a Held> + 'a {
         let own = (!self.is_space_home(project))
             .then(|| self.held.get(&self.key_of(project)))
@@ -460,8 +484,13 @@ impl State {
                 .filter_map(|shared| self.held.get(&shared.key()))
                 .collect()
         };
+        let wide: Vec<&'a Held> = (self.wide_shared(project).into_iter())
+            .filter_map(|shared| self.held.get(&shared.key()))
+            .collect();
         let personal = self.held.get(PERSONAL);
-        own.into_iter().chain(space).chain(orgs).chain(personal)
+        (own.into_iter().chain(space).chain(orgs))
+            .chain(wide)
+            .chain(personal)
     }
 
     /// The project's own store.
@@ -541,6 +570,7 @@ impl State {
                 .shared
                 .values()
                 .any(|entries| entries.iter().any(|shared| shared.key() == held.key))
+            || self.wide.values().any(|shared| shared.key() == held.key)
     }
 
     /// An id no entry has ever had.
@@ -846,9 +876,12 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
     if since_rev == 0 || since_rev >= now {
         return (now, None);
     }
-    let (key, space_key_val) = {
+    let (key, space_key_val, wide_keys) = {
         let state = core.memory().state.locked();
-        (state.key_of(project), state.space_key_of(project))
+        let wide: Vec<String> = (state.wide_shared(project).into_iter())
+            .map(org::Shared::key)
+            .collect();
+        (state.key_of(project), state.space_key_of(project), wide)
     };
     let lines: Vec<String> = {
         let changes = core.memory().changes.locked();
@@ -857,7 +890,10 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
             .filter(|change| {
                 change.rev > since_rev
                     && change.project.as_deref().is_none_or(|owner| {
-                        owner == key || owner == project || space_key_val.as_deref() == Some(owner)
+                        owner == key
+                            || owner == project
+                            || space_key_val.as_deref() == Some(owner)
+                            || wide_keys.iter().any(|wide| wide == owner)
                     })
             })
             .map(|change| format!("- {}", change.line))
@@ -1273,7 +1309,7 @@ pub(crate) struct CardMemorySignals {
     pub(crate) space_texts: Vec<String>,
 }
 
-fn is_vault_card_text(text: &str) -> bool {
+pub(super) fn is_vault_card_text(text: &str) -> bool {
     text.contains("vault:vlt_") || text.to_ascii_lowercase().contains("stored in vault as")
 }
 

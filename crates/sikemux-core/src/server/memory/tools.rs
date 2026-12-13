@@ -35,6 +35,9 @@ pub(super) enum ToolScope {
     Project,
     Space,
     Personal,
+    /// The org's own store: an agent's note there binds no one, so the person's words go there
+    /// as a note too, and only an owner or admin makes one a rule, from the Playbook.
+    Org,
 }
 
 impl ToolScope {
@@ -43,6 +46,7 @@ impl ToolScope {
             ToolScope::Project => Store::Project,
             ToolScope::Space => Store::Space,
             ToolScope::Personal => Store::Personal,
+            ToolScope::Org => Store::Org,
         }
     }
 }
@@ -117,8 +121,8 @@ fn goal_card(core: &Core, agent: &str) -> Result<u64, String> {
         })
 }
 
-/// `memory_add`: a rule or knowledge for the agent's project or the person's own store, or a rule
-/// for the goal its live card sits under. A rule or personal fact the person said in the message
+/// `memory_add`: a rule or knowledge for the agent's project, the org's own store or the person's
+/// own store, or a rule for the goal its live card sits under. A rule or personal fact the person said in the message
 /// that started the turn is kept as theirs, and the chat says so with one line with a scope flip
 /// and Undo.
 pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
@@ -137,7 +141,7 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 scope,
                 pinned,
                 supersedes,
-            } if said_by_person(&core, &agent, &text) => {
+            } if !matches!(scope, ToolScope::Org) && said_by_person(&core, &agent, &text) => {
                 by.with = (by.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
                     agent,
                     name: by.name.take(),
@@ -184,7 +188,7 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 person: true,
                 pinned,
                 supersedes,
-            } if said_by_person(&core, &agent, &text) => {
+            } if !matches!(scope, ToolScope::Org) && said_by_person(&core, &agent, &text) => {
                 by.with = (by.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
                     agent,
                     name: by.name.take(),
