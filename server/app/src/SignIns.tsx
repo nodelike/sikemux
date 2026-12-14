@@ -64,34 +64,53 @@ export function useSignIns(ready: boolean) {
   return { load, reload: () => void read(), apply };
 }
 
+export interface SignInHost {
+  key: string;
+  name: string;
+  lastAt: string;
+}
+
 export interface SignIn {
   entryId: string;
   plugin: string;
-  count: number;
   lastAt: string;
-  uses: VaultUseRow[];
+  hosts: SignInHost[];
 }
 
-/** The rows come one for each entry, host and agent; a sign-in is one entry. */
+/** The rows come one for each entry, host and agent; a sign-in is one entry, shown once per host. */
 export function bySignIn(uses: VaultUseRow[]): SignIn[] {
-  const signIns = new Map<string, SignIn>();
+  const signIns = new Map<
+    string,
+    { plugin: string; hosts: Map<string, SignInHost> }
+  >();
   for (const use of uses) {
-    const signIn = signIns.get(use.entryId);
+    let signIn = signIns.get(use.entryId);
     if (signIn === undefined) {
-      signIns.set(use.entryId, {
-        entryId: use.entryId,
-        plugin: use.plugin,
-        count: use.count,
-        lastAt: use.lastAt,
-        uses: [use],
-      });
-      continue;
+      signIn = { plugin: use.plugin, hosts: new Map() };
+      signIns.set(use.entryId, signIn);
     }
-    signIn.count += use.count;
-    if (use.lastAt > signIn.lastAt) signIn.lastAt = use.lastAt;
-    signIn.uses.push(use);
+    // Every host that left reads the same, so they share one row.
+    const key = use.hostName === null ? "" : use.hostKey;
+    const host = signIn.hosts.get(key);
+    if (host === undefined)
+      signIn.hosts.set(key, {
+        key,
+        name: use.hostName ?? "A host that left",
+        lastAt: use.lastAt,
+      });
+    else if (use.lastAt > host.lastAt) host.lastAt = use.lastAt;
   }
-  return [...signIns.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+  return [...signIns]
+    .map(([entryId, { plugin, hosts }]) => {
+      const sorted = [...hosts.values()].sort((a, b) =>
+        b.lastAt.localeCompare(a.lastAt),
+      );
+      return {
+        entryId,
+        plugin,
+        lastAt: sorted[0]?.lastAt ?? "",
+        hosts: sorted,
+      };
+    })
+    .sort((a, b) => b.lastAt.localeCompare(a.lastAt));
 }
-
-export const hostOf = (use: VaultUseRow) => use.hostName ?? "a host that left";
