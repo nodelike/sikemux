@@ -18,6 +18,9 @@ use super::super::kept::Kept;
 const FILE: &str = "host-team.json";
 /// How many closed workers on linked hosts are kept, so their leads can reopen them there.
 const MAX_CLOSED: usize = 50;
+/// Lightweight `(worker_id, parent_id)` lineage kept beyond `MAX_CLOSED` so session artifact
+/// queries never lose closed remote workers once their full handoff record rolls off.
+const MAX_CLOSED_LEADS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +120,9 @@ struct Record {
     /// Workers on linked hosts that closed there, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed: Vec<Foreign>,
+    /// Lightweight `(worker_id, parent_id)` lineage for closed remote workers, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    closed_leads: Vec<(String, String)>,
 }
 
 pub(crate) struct Team {
@@ -262,8 +268,38 @@ impl Team {
             record
                 .agents
                 .retain(|agent| agent.agent_id != foreign.agent_id);
+            if let Some(parent) = &foreign.parent {
+                record
+                    .closed_leads
+                    .retain(|(worker, _)| worker != &foreign.agent_id);
+                record
+                    .closed_leads
+                    .insert(0, (foreign.agent_id.clone(), parent.clone()));
+                record.closed_leads.truncate(MAX_CLOSED_LEADS);
+            }
             record.agents.push(foreign);
         });
+    }
+
+    /// All known `(worker_id, parent_id)` lineage edges across open, closed, and evicted remote
+    /// workers.
+    pub(crate) fn lead_edges(&self) -> Vec<(String, String)> {
+        let record = self.record.locked();
+        let mut seen = HashSet::new();
+        let mut edges = Vec::new();
+        for foreign in record.agents.iter().chain(record.closed.iter()) {
+            if let Some(parent) = &foreign.parent {
+                if seen.insert(foreign.agent_id.clone()) {
+                    edges.push((foreign.agent_id.clone(), parent.clone()));
+                }
+            }
+        }
+        for (worker, parent) in &record.closed_leads {
+            if seen.insert(worker.clone()) {
+                edges.push((worker.clone(), parent.clone()));
+            }
+        }
+        edges
     }
 
     pub(crate) fn remove(&self, agent_id: &str) -> Option<Foreign> {
@@ -282,6 +318,15 @@ impl Team {
             let index = (record.agents.iter()).position(|agent| agent.agent_id == agent_id)?;
             let gone = record.agents.remove(index);
             if gone.role == Role::Worker {
+                if let Some(parent) = &gone.parent {
+                    record
+                        .closed_leads
+                        .retain(|(worker, _)| worker != &gone.agent_id);
+                    record
+                        .closed_leads
+                        .insert(0, (gone.agent_id.clone(), parent.clone()));
+                    record.closed_leads.truncate(MAX_CLOSED_LEADS);
+                }
                 record
                     .closed
                     .retain(|closed| closed.agent_id != gone.agent_id);

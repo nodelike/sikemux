@@ -102,6 +102,7 @@ impl Workbench {
                     feed.away_since = None;
                     let place = Place::Account(host.clone());
                     self.pages_moved(&place, None, cx);
+                    self.pages_moved(&Place::This, None, cx);
                     crate::editor::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
                     if self.agent_setup.found.is_some() {
@@ -518,6 +519,9 @@ impl Workbench {
         }
         if topic == Topic::Pages {
             self.pages_moved(&place, paths.as_deref(), cx);
+            if place != Place::This {
+                self.pages_moved(&Place::This, paths.as_deref(), cx);
+            }
         }
         if topic == Topic::AgentSignIn {
             crate::accounts::pages_moved_on(self, &place, cx);

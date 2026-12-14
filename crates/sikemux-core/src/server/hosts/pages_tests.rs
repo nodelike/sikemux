@@ -749,3 +749,257 @@ flowchart LR
         .expect("temple reads chief overwrite");
     assert!(temple_v4.html.contains("Chief Overwrite"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn library_federates_unpushed_remote_pages_normalizes_project_and_merges_cross_host_versions()
+{
+    let throne_data = tempfile::tempdir().unwrap();
+    let temple_data = tempfile::tempdir().unwrap();
+    let throne_proj_dir = tempfile::tempdir().unwrap();
+    let temple_proj_dir = tempfile::tempdir().unwrap();
+
+    let (throne, temple, _ep_a, _ep_b, throne_host, temple_host) =
+        link_cores(throne_data.path(), "throne", temple_data.path(), "temple").await;
+
+    let throne_project_info = crate::server::workspace::add_project(
+        &throne,
+        <crate::server::workspace::AddProjectParams as crate::server::workspace::AddProjectParamsExt>::at(
+            throne_proj_dir.path().to_owned(),
+        ),
+    )
+    .await
+    .expect("throne project");
+    let throne_proj = throne.workspaces().project_of(&throne_project_info.path);
+    let temple_project_info = crate::server::workspace::add_project(
+        &temple,
+        <crate::server::workspace::AddProjectParams as crate::server::workspace::AddProjectParamsExt>::at(
+            temple_proj_dir.path().to_owned(),
+        ),
+    )
+    .await
+    .expect("temple project");
+    let temple_proj = temple.workspaces().project_of(&temple_project_info.path);
+
+    let chief_draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "id": "agent-chief",
+        "provider": "claude",
+        "project": throne_project_info.id,
+        "cwd": throne_project_info.path,
+        "title": "Chief",
+        "permissionMode": "auto",
+    }))
+    .unwrap();
+    throne
+        .workspaces()
+        .put_agent_draft(chief_draft)
+        .expect("chief");
+    throne.names().adopt(
+        Adopted {
+            agent_id: "agent-chief",
+            name: "Chief",
+            project: throne_proj.clone(),
+            parent: None,
+            provider: "claude",
+            reports: false,
+            task: None,
+        },
+        ["agent-chief".to_owned()].into(),
+    );
+
+    // Register a remote worker on temple, then close it on throne so only closed lineage remains.
+    throne.hosts().team.add(foreign(
+        "agent-risotto",
+        &temple_host,
+        "Risotto",
+        &throne_proj,
+        Role::Worker,
+        Some("agent-chief"),
+    ));
+    let _ = throne.hosts().team.close("agent-risotto");
+    temple.hosts().team.add(foreign(
+        "agent-chief",
+        &throne_host,
+        "Chief",
+        &temple_proj,
+        Role::Lead,
+        None,
+    ));
+    temple.names().adopt(
+        Adopted {
+            agent_id: "agent-chief",
+            name: "Chief",
+            project: temple_proj.clone(),
+            parent: None,
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        ["agent-risotto".to_owned()].into(),
+    );
+    temple.names().adopt(
+        Adopted {
+            agent_id: "agent-risotto",
+            name: "Risotto",
+            project: temple_proj.clone(),
+            parent: Some("agent-chief"),
+            provider: "antigravity",
+            reports: true,
+            task: None,
+        },
+        ["agent-risotto".to_owned()].into(),
+    );
+
+    // Publish an artifact ONLY on temple (simulating missed push sync).
+    let remote_html = temple_proj_dir.path().join("enterprise.html");
+    fs::write(
+        &remote_html,
+        "<!doctype html><html><body><h1>Enterprise Architecture</h1></body></html>",
+    )
+    .unwrap();
+    let remote_ref = crate::pages::publish(
+        &temple_data.path().join(crate::pages::FOLDER),
+        &remote_html,
+        "Enterprise Architecture",
+    )
+    .expect("publish on temple");
+    temple
+        .harness()
+        .page_index
+        .add(&page_index::Shown {
+            id: remote_ref.id.clone(),
+            title: remote_ref.title.clone(),
+            project: temple_proj.clone(),
+            agent: "agent-risotto".into(),
+            name: "Risotto".into(),
+            ask: None,
+        })
+        .expect("index on temple");
+
+    // 1. Desktop/mobile library() for project must federate the unpushed remote page and normalize project path.
+    let project_pages = library(
+        &throne,
+        PagesParams {
+            project: throne_proj.clone(),
+            words: String::new(),
+            agent: None,
+        },
+    )
+    .await
+    .expect("library project");
+    let found_remote = project_pages
+        .iter()
+        .find(|p| p.id == remote_ref.id)
+        .expect("library() must include unpushed remote artifact");
+    assert_eq!(
+        found_remote.project, throne_proj,
+        "federated remote page project must be normalized to local project path"
+    );
+
+    // 2. Session library() for @Chief must still find closed remote worker's unpushed artifact.
+    let session_pages = library(
+        &throne,
+        PagesParams {
+            project: String::new(),
+            words: String::new(),
+            agent: Some("agent-chief".into()),
+        },
+    )
+    .await
+    .expect("library session");
+    assert!(
+        session_pages.iter().any(|p| p.id == remote_ref.id),
+        "session library() must include closed remote worker artifact: {session_pages:?}"
+    );
+
+    // 3. Pinning a federated remote artifact not yet cached locally fetches and pins it cleanly.
+    crate::server::harness::pages::pin_page(
+        &throne,
+        sikemux_calls::harness::PinPageParams {
+            id: remote_ref.id.clone(),
+            pinned: true,
+        },
+    )
+    .await
+    .expect("pin remote page");
+    assert!(
+        crate::pages::page_file(
+            &throne_data.path().join(crate::pages::FOLDER),
+            &remote_ref.id
+        )
+        .is_some(),
+        "pin_page should cache remote artifact locally"
+    );
+
+    // 4. Cross-host same-title versions: v1 on throne, v2 (unpushed) on temple -> library merges as v2 of 2,
+    // and page_versions returns both snapshots.
+    let v1_html = throne_proj_dir.path().join("loop-v1.html");
+    fs::write(&v1_html, "<h1>Loop v1</h1>").unwrap();
+    let v1 = crate::pages::publish(
+        &throne_data.path().join(crate::pages::FOLDER),
+        &v1_html,
+        "Delivery Loop",
+    )
+    .unwrap();
+    throne
+        .harness()
+        .page_index
+        .add(&page_index::Shown {
+            id: v1.id.clone(),
+            title: "Delivery Loop".into(),
+            project: throne_proj.clone(),
+            agent: "agent-entoma".into(),
+            name: "Entoma".into(),
+            ask: None,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let v2_html = temple_proj_dir.path().join("loop-v2.html");
+    fs::write(&v2_html, "<h1>Loop v2</h1>").unwrap();
+    let v2 = crate::pages::publish(
+        &temple_data.path().join(crate::pages::FOLDER),
+        &v2_html,
+        "Delivery Loop",
+    )
+    .unwrap();
+    temple
+        .harness()
+        .page_index
+        .add(&page_index::Shown {
+            id: v2.id.clone(),
+            title: "Delivery Loop".into(),
+            project: temple_proj.clone(),
+            agent: "agent-aomine".into(),
+            name: "Aomine".into(),
+            ask: None,
+        })
+        .unwrap();
+
+    let merged = library(
+        &throne,
+        PagesParams {
+            project: throne_proj.clone(),
+            words: "Delivery".into(),
+            agent: None,
+        },
+    )
+    .await
+    .expect("merged library");
+    assert_eq!(
+        merged.len(),
+        1,
+        "same title across hosts must collapse into one group"
+    );
+    assert_eq!(merged[0].id, v2.id);
+    assert_eq!(merged[0].versions, 2);
+
+    let all_versions = crate::server::harness::pages::page_versions(
+        &throne,
+        sikemux_calls::harness::PageVersionsParams { id: v1.id.clone() },
+    )
+    .await
+    .expect("cross-host page_versions");
+    assert_eq!(all_versions.latest_id, v2.id);
+    assert_eq!(all_versions.versions.len(), 2);
+    assert_eq!(all_versions.versions[0].id, v2.id);
+    assert_eq!(all_versions.versions[1].id, v1.id);
+}

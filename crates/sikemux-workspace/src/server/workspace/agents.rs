@@ -311,6 +311,23 @@ impl Workspaces {
             .collect()
     }
 
+    /// Each worker's lead, including recently closed workers kept in the workspace record.
+    pub fn agent_leads_including_closed(&self) -> HashMap<String, String> {
+        let published = self.published.locked();
+        let mut leads: HashMap<String, String> = published
+            .saved
+            .closed
+            .iter()
+            .filter_map(|agent| Some((agent.id.clone(), agent.lead.clone()?)))
+            .collect();
+        for kept in &published.saved.agents {
+            if let Some(lead) = &kept.agent.lead {
+                leads.insert(kept.agent.id.clone(), lead.clone());
+            }
+        }
+        leads
+    }
+
     /// The agent each one is listed under, by its id: a worker's lead, a side chat's main chat.
     pub fn agent_parents(&self) -> HashMap<String, String> {
         let published = self.published.locked();

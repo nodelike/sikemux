@@ -1,7 +1,8 @@
 //! Every page an agent showed, findable again: one row per page, saying who showed it, in which
-//! project, when, and the ask or call it went with. The same agent showing the same title again
-//! makes a new version of that page. Pages expire on their own: a call's a day after the call
-//! settles, any other a week after it was last shown. Pinned pages surface at the top of lists.
+//! project, when, and the ask or call it went with. Showing the same title again in the same
+//! project (even from another worker or worktree) makes a new version of that page. Pages expire
+//! on their own: a call's a day after the call settles, any other a week after it was last shown.
+//! Pinned pages surface at the top of lists.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ const BACKFILLED_VERSION: i64 = 3;
 const PINNED_VERSION: i64 = 4;
 const FROM_TEAMMATE_VERSION: i64 = 5;
 const DELIVERABLE_SHARES_VERSION: i64 = 6;
+const PROJECT_GROUPS_VERSION: i64 = 7;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const CALL_PAGE_STAYS_MS: u64 = DAY_MS;
@@ -89,6 +91,34 @@ pub(crate) struct PendingShare {
     pub title: String,
 }
 
+/// Canonical SQL expression for a `pages` row's version-group scope:
+/// received teammate items stay distinct by id, project-scoped pages group by canonical project
+/// across all workers, and legacy unscoped pages fall back to their agent.
+fn page_scope_sql(alias: &str) -> String {
+    let prefix = if alias.is_empty() {
+        String::new()
+    } else {
+        format!("{alias}.")
+    };
+    format!(
+        "(CASE \
+            WHEN {prefix}from_teammate IS NOT NULL THEN 'received:' || {prefix}id \
+            WHEN {prefix}project != '' THEN 'project:' || {prefix}project \
+            ELSE 'agent:' || {prefix}agent \
+         END)"
+    )
+}
+
+pub(crate) fn group_scope(id: &str, project: &str, agent: &str, from_teammate: bool) -> String {
+    if from_teammate {
+        format!("received:{id}")
+    } else if !project.is_empty() {
+        format!("project:{project}")
+    } else {
+        format!("agent:{agent}")
+    }
+}
+
 pub(crate) struct PageIndex {
     path: Option<PathBuf>,
     connection: Mutex<Option<Connection>>,
@@ -123,14 +153,19 @@ impl PageIndex {
     /// Indexes a page just shown. A new version of a pinned page stays pinned.
     pub(crate) fn add(&self, shown: &Shown) -> Result<(), String> {
         let now = epoch_ms() as i64;
+        let scope = group_scope(&shown.id, &shown.project, &shown.agent, false);
+        let pinned_sql = format!(
+            "INSERT OR REPLACE INTO pages (id, title, project, agent, name, at, ask, seen, pinned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, COALESCE(
+                (SELECT MAX(pinned) FROM pages WHERE {} = ?8 AND title = ?2), 0))",
+            page_scope_sql("")
+        );
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             tx.execute(
-                "INSERT OR REPLACE INTO pages (id, title, project, agent, name, at, ask, seen, pinned)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, COALESCE(
-                    (SELECT MAX(pinned) FROM pages WHERE agent = ?4 AND title = ?2), 0))",
+                &pinned_sql,
                 params![
                     shown.id,
                     shown.title,
@@ -139,17 +174,84 @@ impl PageIndex {
                     shown.name,
                     now,
                     shown.ask.map(|ask| ask as i64),
+                    scope,
                 ],
             )
             .map_err(|error| error.to_string())?;
             tx.execute(
                 "UPDATE page_shares
                  SET behind = behind + 1, problem = NULL
-                 WHERE agent = ?1 AND title = ?2",
-                params![shown.agent, shown.title],
+                 WHERE scope = ?1 AND title = ?2",
+                params![scope, shown.title],
             )
             .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
+        })
+    }
+
+    /// Backfills `project` on a previously unscoped page row once its canonical project is known,
+    /// migrating any legacy agent-scoped share and inheriting group pin state.
+    pub(crate) fn backfill_project(&self, id: &str, project: &str) -> Result<bool, String> {
+        if project.is_empty() {
+            return Ok(false);
+        }
+        let new_scope = format!("project:{project}");
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT project, agent, title FROM pages WHERE id = ?1 AND from_teammate IS NULL",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            let Some((current_project, agent, title)) = existing else {
+                return Ok(false);
+            };
+            if !current_project.is_empty() {
+                return Ok(false);
+            }
+            let old_scope = format!("agent:{agent}");
+            let group_pinned: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(pinned), 0) FROM pages
+                     WHERE from_teammate IS NULL AND project = ?1 AND title = ?2",
+                    params![project, title],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            tx.execute(
+                "UPDATE pages SET project = ?2, pinned = MAX(pinned, ?3) WHERE id = ?1",
+                params![id, project, group_pinned],
+            )
+            .map_err(|error| error.to_string())?;
+            let _ = tx.execute(
+                "UPDATE OR IGNORE page_shares SET scope = ?1 WHERE scope = ?2 AND title = ?3",
+                params![new_scope, old_scope, title],
+            );
+            let _ = tx.execute(
+                "DELETE FROM page_shares WHERE scope = ?1 AND title = ?2",
+                params![old_scope, title],
+            );
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(true)
+        })
+    }
+
+    /// Every non-empty project path currently stored in the index.
+    pub(crate) fn distinct_projects(&self) -> Result<Vec<String>, String> {
+        self.with(|connection| {
+            let mut stmt = connection
+                .prepare_cached("SELECT DISTINCT project FROM pages WHERE project != ''")
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()
+                .map_err(|error| error.to_string())
         })
     }
 
@@ -169,6 +271,12 @@ impl PageIndex {
         let new_prefix = format!("{new_str}/");
         let old_wt_prefix = format!("{}/", old_worktrees.to_string_lossy());
         let new_wt_prefix = format!("{}/", new_worktrees.to_string_lossy());
+        let old_scope = format!("project:{old_str}");
+        let new_scope = format!("project:{new_str}");
+        let old_scope_prefix = format!("project:{old_prefix}");
+        let new_scope_prefix = format!("project:{new_prefix}");
+        let old_wt_scope_prefix = format!("project:{old_wt_prefix}");
+        let new_wt_scope_prefix = format!("project:{new_wt_prefix}");
         let _ = self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -188,6 +296,38 @@ impl PageIndex {
                 "UPDATE pages SET project = ?2 || substr(project, length(?1) + 1)
                  WHERE substr(project, 1, length(?1)) = ?1",
                 params![old_wt_prefix, new_wt_prefix],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "UPDATE OR IGNORE page_shares SET scope = ?2 WHERE scope = ?1",
+                params![old_scope, new_scope],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM page_shares WHERE scope = ?1",
+                params![old_scope],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "UPDATE OR IGNORE page_shares SET scope = ?2 || substr(scope, length(?1) + 1)
+                 WHERE substr(scope, 1, length(?1)) = ?1",
+                params![old_scope_prefix, new_scope_prefix],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM page_shares WHERE substr(scope, 1, length(?1)) = ?1",
+                params![old_scope_prefix],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "UPDATE OR IGNORE page_shares SET scope = ?2 || substr(scope, length(?1) + 1)
+                 WHERE substr(scope, 1, length(?1)) = ?1",
+                params![old_wt_scope_prefix, new_wt_scope_prefix],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM page_shares WHERE substr(scope, 1, length(?1)) = ?1",
+                params![old_wt_scope_prefix],
             )
             .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
@@ -308,6 +448,23 @@ impl PageIndex {
         new_title: Option<&str>,
     ) -> Result<Option<String>, String> {
         let now = epoch_ms() as i64;
+        let latest_sql = format!(
+            "SELECT latest.id
+             FROM pages AS target
+             JOIN pages AS latest
+                 ON {} = {} AND latest.title = target.title
+             WHERE target.id = ?1
+             ORDER BY latest.at DESC, latest.rowid DESC
+             LIMIT 1",
+            page_scope_sql("latest"),
+            page_scope_sql("target")
+        );
+        let share_sql = format!(
+            "UPDATE page_shares
+             SET behind = behind + 1, problem = NULL
+             WHERE (scope, title) = (SELECT {}, p.title FROM pages AS p WHERE p.id = ?1)",
+            page_scope_sql("p")
+        );
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -321,17 +478,7 @@ impl PageIndex {
                 .optional()
                 .map_err(|error| error.to_string())?;
             let latest_id: Option<String> = tx
-                .query_row(
-                    "SELECT latest.id
-                     FROM pages AS target
-                     JOIN pages AS latest
-                         ON latest.agent = target.agent AND latest.title = target.title
-                     WHERE target.id = ?1
-                     ORDER BY latest.at DESC, latest.rowid DESC
-                     LIMIT 1",
-                    [id],
-                    |row| row.get(0),
-                )
+                .query_row(&latest_sql, [id], |row| row.get(0))
                 .optional()
                 .map_err(|error| error.to_string())?;
             let effective_changed =
@@ -379,34 +526,30 @@ impl PageIndex {
                 .map_err(|error| error.to_string())?;
             }
             if effective_changed {
-                tx.execute(
-                    "UPDATE page_shares
-                     SET behind = behind + 1, problem = NULL
-                     WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)",
-                    params![id],
-                )
-                .map_err(|error| error.to_string())?;
+                tx.execute(&share_sql, params![id])
+                    .map_err(|error| error.to_string())?;
             }
             tx.commit().map_err(|error| error.to_string())?;
             Ok(result_title)
         })
     }
 
-    /// Whether `id` is the newest snapshot in its `(agent, title)` group (or unindexed).
+    /// Whether `id` is the newest snapshot in its version group (or unindexed).
     pub(crate) fn is_latest(&self, id: &str) -> Result<bool, String> {
+        let latest_sql = format!(
+            "SELECT latest.id
+             FROM pages AS target
+             JOIN pages AS latest
+                 ON {} = {} AND latest.title = target.title
+             WHERE target.id = ?1
+             ORDER BY latest.at DESC, latest.rowid DESC
+             LIMIT 1",
+            page_scope_sql("latest"),
+            page_scope_sql("target")
+        );
         self.with(|connection| {
             let latest_id: Option<String> = connection
-                .query_row(
-                    "SELECT latest.id
-                     FROM pages AS target
-                     JOIN pages AS latest
-                         ON latest.agent = target.agent AND latest.title = target.title
-                     WHERE target.id = ?1
-                     ORDER BY latest.at DESC, latest.rowid DESC
-                     LIMIT 1",
-                    [id],
-                    |row| row.get(0),
-                )
+                .query_row(&latest_sql, [id], |row| row.get(0))
                 .optional()
                 .map_err(|error| error.to_string())?;
             Ok(latest_id.as_deref().is_none_or(|latest| latest == id))
@@ -415,16 +558,18 @@ impl PageIndex {
 
     /// Pins or unpins every version of page `id` so it surfaces at the top of lists.
     pub(crate) fn pin(&self, id: &str, pinned: bool) -> Result<(), String> {
+        let pin_sql = format!(
+            "UPDATE pages SET pinned = ?2
+             WHERE ({}, title) = (SELECT {}, p.title FROM pages AS p WHERE p.id = ?1)",
+            page_scope_sql(""),
+            page_scope_sql("p")
+        );
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             let changed = tx
-                .execute(
-                    "UPDATE pages SET pinned = ?2
-                     WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)",
-                    params![id, pinned],
-                )
+                .execute(&pin_sql, params![id, pinned])
                 .map_err(|error| error.to_string())?;
             if changed == 0 {
                 return Err("that page is gone".into());
@@ -502,10 +647,26 @@ impl PageIndex {
         open_calls: &HashSet<String>,
         most: i64,
     ) -> Result<Vec<ListedPage>, String> {
-        self.list_filtered(words, project, None, open_calls, most)
+        let projects = project.map(|p| vec![p.to_owned()]);
+        self.list_filtered(words, projects.as_deref(), None, open_calls, most)
     }
 
-    /// The latest version of at most `most` pages shown by any agent in `agents`, newest first.
+    /// The latest version of at most `most` pages from any of `projects`, newest first.
+    pub(crate) fn list_for_projects(
+        &self,
+        projects: &[String],
+        words: &[String],
+        open_calls: &HashSet<String>,
+        most: i64,
+    ) -> Result<Vec<ListedPage>, String> {
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.list_filtered(words, Some(projects), None, open_calls, most)
+    }
+
+    /// The latest version of at most `most` pages whose group has at least one version shown by
+    /// any agent in `agents`, newest first.
     pub(crate) fn list_for_agents(
         &self,
         agents: &[String],
@@ -522,38 +683,68 @@ impl PageIndex {
     fn list_filtered(
         &self,
         words: &[String],
-        project: Option<&str>,
+        projects: Option<&[String]>,
         agents: Option<&[String]>,
         open_calls: &HashSet<String>,
         most: i64,
     ) -> Result<Vec<ListedPage>, String> {
+        let scope_bare = page_scope_sql("");
+        let scope_v = page_scope_sql("v");
         self.with(|connection| {
             settle(connection, open_calls).map_err(|error| error.to_string())?;
-            let mut sql = String::from(
-                "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.pinned, p.call, p.settled,
-                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate, p.versions, p.id FROM (
-                    SELECT *, COUNT(*) OVER version AS versions,
+            let matched_groups: Option<HashSet<(String, String)>> = if let Some(agents) = agents {
+                let wanted: HashSet<&str> = agents.iter().map(String::as_str).collect();
+                let mut groups = HashSet::new();
+                let group_sql = format!("SELECT DISTINCT {scope_bare}, title, agent FROM pages");
+                let mut stmt = connection
+                    .prepare_cached(&group_sql)
+                    .map_err(|error| error.to_string())?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?;
+                for row in rows {
+                    let (scope, title, agent) = row.map_err(|error| error.to_string())?;
+                    if wanted.contains(agent.as_str()) {
+                        groups.insert((scope, title));
+                    }
+                }
+                if groups.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(groups)
+            } else {
+                None
+            };
+            let mut sql = format!(
+                "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.group_pinned, p.call, p.settled,
+                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate, p.versions, p.id, p.group_scope FROM (
+                    SELECT *,
+                        {scope_bare} AS group_scope,
+                        COUNT(*) OVER version AS versions,
+                        MAX(pinned) OVER version AS group_pinned,
                         ROW_NUMBER() OVER (version ORDER BY at DESC, rowid DESC) AS newest
-                    FROM pages WINDOW version AS (PARTITION BY agent, title)
+                    FROM pages WINDOW version AS (PARTITION BY {scope_bare}, title)
                 ) AS p LEFT JOIN page_shares AS s
-                    ON (s.agent, s.title) = (p.agent, p.title)
-                WHERE p.newest = 1",
+                    ON (s.scope, s.title) = (p.group_scope, p.title)
+                WHERE p.newest = 1"
             );
             let mut values: Vec<String> = Vec::new();
-            if let Some(project) = project {
-                values.push(project.to_owned());
-                sql.push_str(&format!(
-                    " AND (p.project = ?{} OR (p.from_teammate IS NOT NULL AND p.project = ''))",
-                    values.len()
-                ));
-            }
-            if let Some(agents) = agents {
+            if let Some(projects) = projects {
                 let start = values.len() + 1;
-                let placeholders: Vec<String> = (0..agents.len())
+                let placeholders: Vec<String> = (0..projects.len())
                     .map(|offset| format!("?{}", start + offset))
                     .collect();
-                values.extend(agents.iter().cloned());
-                sql.push_str(&format!(" AND p.agent IN ({})", placeholders.join(", ")));
+                values.extend(projects.iter().cloned());
+                sql.push_str(&format!(
+                    " AND (p.project IN ({}) OR (p.from_teammate IS NOT NULL AND p.project = ''))",
+                    placeholders.join(", ")
+                ));
             }
             for word in words {
                 let escaped = word
@@ -566,21 +757,38 @@ impl PageIndex {
                     values.push(word.to_owned());
                     let id_param = values.len();
                     sql.push_str(&format!(
-                        " AND (p.id = ?{id_param} OR p.title LIKE ?{like_param} ESCAPE '\\' OR EXISTS (SELECT 1 FROM pages AS v WHERE v.id = ?{id_param} AND v.agent = p.agent AND v.title = p.title))"
+                        " AND (p.id = ?{id_param} OR p.title LIKE ?{like_param} ESCAPE '\\' OR EXISTS (SELECT 1 FROM pages AS v WHERE v.id = ?{id_param} AND {scope_v} = p.group_scope AND v.title = p.title))"
                     ));
                 } else {
                     sql.push_str(&format!(" AND p.title LIKE ?{like_param} ESCAPE '\\'"));
                 }
             }
-            sql.push_str(&format!(" ORDER BY p.pinned DESC, p.at DESC LIMIT {most}"));
+            sql.push_str(" ORDER BY p.group_pinned DESC, p.at DESC");
+            if matched_groups.is_none() {
+                sql.push_str(&format!(" LIMIT {most}"));
+            }
             let mut statement = connection
                 .prepare(&sql)
                 .map_err(|error| error.to_string())?;
             let rows = statement
-                .query_map(rusqlite::params_from_iter(values), listed_row)
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    Ok((listed_row(row)?, row.get::<_, String>(17)?))
+                })
                 .map_err(|error| error.to_string())?;
-            rows.collect::<rusqlite::Result<_>>()
-                .map_err(|error| error.to_string())
+            let mut out = Vec::new();
+            for row in rows {
+                let (page, scope) = row.map_err(|error| error.to_string())?;
+                if let Some(groups) = &matched_groups {
+                    if !groups.contains(&(scope, page.title.clone())) {
+                        continue;
+                    }
+                }
+                out.push(page);
+                if out.len() >= most.max(0) as usize {
+                    break;
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -589,51 +797,58 @@ impl PageIndex {
         id: &str,
         open_calls: &HashSet<String>,
     ) -> Result<Option<ListedPage>, String> {
+        let scope_p = page_scope_sql("p");
+        let scope_v = page_scope_sql("v");
+        let scope_l = page_scope_sql("l");
+        let sql = format!(
+            "SELECT p.id, p.title, p.project, p.name, p.at,
+                (SELECT COUNT(*) FROM pages AS v WHERE {scope_v} = {scope_p} AND v.title = p.title),
+                (SELECT MAX(v.pinned) FROM pages AS v WHERE {scope_v} = {scope_p} AND v.title = p.title),
+                p.call, p.settled, p.seen,
+                s.id, s.key, s.problem, p.agent, p.from_teammate,
+                (SELECT COUNT(*) FROM pages AS v
+                 WHERE {scope_v} = {scope_p} AND v.title = p.title
+                   AND (v.at < p.at OR (v.at = p.at AND v.rowid <= p.rowid))),
+                (SELECT l.id FROM pages AS l
+                 WHERE {scope_l} = {scope_p} AND l.title = p.title
+                 ORDER BY l.at DESC, l.rowid DESC LIMIT 1)
+             FROM pages AS p
+             LEFT JOIN page_shares AS s
+                 ON (s.scope, s.title) = ({scope_p}, p.title)
+             WHERE p.id = ?1"
+        );
         self.with(|connection| {
             settle(connection, open_calls).map_err(|error| error.to_string())?;
             connection
-                .query_row(
-                    "SELECT p.id, p.title, p.project, p.name, p.at,
-                        (SELECT COUNT(*) FROM pages AS v WHERE v.agent = p.agent AND v.title = p.title),
-                        p.pinned, p.call, p.settled, p.seen,
-                        s.id, s.key, s.problem, p.agent, p.from_teammate,
-                        (SELECT COUNT(*) FROM pages AS v
-                         WHERE v.agent = p.agent AND v.title = p.title
-                           AND (v.at < p.at OR (v.at = p.at AND v.rowid <= p.rowid))),
-                        (SELECT l.id FROM pages AS l
-                         WHERE l.agent = p.agent AND l.title = p.title
-                         ORDER BY l.at DESC, l.rowid DESC LIMIT 1)
-                     FROM pages AS p
-                     LEFT JOIN page_shares AS s
-                         ON (s.agent, s.title) = (p.agent, p.title)
-                     WHERE p.id = ?1",
-                    params![id],
-                    listed_row,
-                )
+                .query_row(&sql, params![id], listed_row)
                 .optional()
                 .map_err(|error| error.to_string())
         })
     }
 
-    /// All versions in `id`'s `(agent, title)` group, ordered newest-first.
+    /// All versions in `id`'s version group, ordered newest-first.
     pub(crate) fn versions(
         &self,
         id: &str,
         open_calls: &HashSet<String>,
     ) -> Result<Option<PageVersions>, String> {
+        let sql = format!(
+            "SELECT v.id, v.title, v.at, v.name, v.agent,
+                MAX(v.pinned) OVER (),
+                v.call, v.settled, v.seen,
+                ROW_NUMBER() OVER (ORDER BY v.at ASC, v.rowid ASC) AS ordinal
+             FROM pages AS target
+             JOIN pages AS v
+                 ON {} = {} AND v.title = target.title
+             WHERE target.id = ?1
+             ORDER BY v.at DESC, v.rowid DESC",
+            page_scope_sql("v"),
+            page_scope_sql("target")
+        );
         self.with(|connection| {
             settle(connection, open_calls).map_err(|error| error.to_string())?;
             let mut statement = connection
-                .prepare(
-                    "SELECT v.id, v.title, v.at, v.name, v.agent, v.pinned,
-                        v.call, v.settled, v.seen,
-                        ROW_NUMBER() OVER (ORDER BY v.at ASC, v.rowid ASC) AS ordinal
-                     FROM pages AS target
-                     JOIN pages AS v
-                         ON v.agent = target.agent AND v.title = target.title
-                     WHERE target.id = ?1
-                     ORDER BY v.at DESC, v.rowid DESC",
-                )
+                .prepare(&sql)
                 .map_err(|error| error.to_string())?;
             let mut versions: Vec<PageVersion> = statement
                 .query_map(params![id], |row| {
@@ -664,33 +879,92 @@ impl PageIndex {
         })
     }
 
+    /// All non-received versions matching `title` in any of `projects`, ordered newest-first.
+    pub(crate) fn versions_by_title(
+        &self,
+        projects: &[String],
+        title: &str,
+        open_calls: &HashSet<String>,
+    ) -> Result<Vec<PageVersion>, String> {
+        if projects.is_empty() || title.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with(|connection| {
+            settle(connection, open_calls).map_err(|error| error.to_string())?;
+            let placeholders: Vec<String> = (0..projects.len())
+                .map(|offset| format!("?{}", offset + 2))
+                .collect();
+            let sql = format!(
+                "SELECT v.id, v.title, v.at, v.name, v.agent,
+                    MAX(v.pinned) OVER (),
+                    v.call, v.settled, v.seen,
+                    ROW_NUMBER() OVER (ORDER BY v.at ASC, v.rowid ASC) AS ordinal
+                 FROM pages AS v
+                 WHERE v.from_teammate IS NULL
+                   AND v.title = ?1
+                   AND v.project IN ({})
+                 ORDER BY v.at DESC, v.rowid DESC",
+                placeholders.join(", ")
+            );
+            let mut values = Vec::with_capacity(projects.len() + 1);
+            values.push(title.to_owned());
+            values.extend(projects.iter().cloned());
+            let mut statement = connection
+                .prepare(&sql)
+                .map_err(|error| error.to_string())?;
+            let mut versions: Vec<PageVersion> = statement
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    Ok(PageVersion {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        created_at: row.get::<_, i64>(2)? as u64,
+                        agent: row.get(3)?,
+                        agent_id: row.get(4)?,
+                        pinned: row.get(5)?,
+                        life: life_of(row, 6)?,
+                        version: row.get::<_, i64>(9)? as u64,
+                        is_latest: false,
+                    })
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(|error| error.to_string())?;
+            if let Some(first) = versions.first_mut() {
+                first.is_latest = true;
+            }
+            Ok(versions)
+        })
+    }
+
     /// Snapshot ordinal, group total, and latest id for `id`.
     pub(crate) fn version_info(&self, id: &str) -> Option<PageVersionInfo> {
+        let scope_p = page_scope_sql("p");
+        let scope_v = page_scope_sql("v");
+        let scope_l = page_scope_sql("l");
+        let sql = format!(
+            "SELECT p.id, p.title,
+                (SELECT COUNT(*) FROM pages AS v
+                 WHERE {scope_v} = {scope_p} AND v.title = p.title
+                   AND (v.at < p.at OR (v.at = p.at AND v.rowid <= p.rowid))),
+                (SELECT COUNT(*) FROM pages AS v
+                 WHERE {scope_v} = {scope_p} AND v.title = p.title),
+                (SELECT l.id FROM pages AS l
+                 WHERE {scope_l} = {scope_p} AND l.title = p.title
+                 ORDER BY l.at DESC, l.rowid DESC LIMIT 1)
+             FROM pages AS p
+             WHERE p.id = ?1"
+        );
         self.with(|connection| {
             connection
-                .query_row(
-                    "SELECT p.id, p.title,
-                        (SELECT COUNT(*) FROM pages AS v
-                         WHERE v.agent = p.agent AND v.title = p.title
-                           AND (v.at < p.at OR (v.at = p.at AND v.rowid <= p.rowid))),
-                        (SELECT COUNT(*) FROM pages AS v
-                         WHERE v.agent = p.agent AND v.title = p.title),
-                        (SELECT l.id FROM pages AS l
-                         WHERE l.agent = p.agent AND l.title = p.title
-                         ORDER BY l.at DESC, l.rowid DESC LIMIT 1)
-                     FROM pages AS p
-                     WHERE p.id = ?1",
-                    params![id],
-                    |row| {
-                        Ok(PageVersionInfo {
-                            id: row.get(0)?,
-                            title: row.get(1)?,
-                            version: row.get::<_, i64>(2)? as u64,
-                            versions: row.get::<_, i64>(3)? as u64,
-                            latest_id: row.get(4)?,
-                        })
-                    },
-                )
+                .query_row(&sql, params![id], |row| {
+                    Ok(PageVersionInfo {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        version: row.get::<_, i64>(2)? as u64,
+                        versions: row.get::<_, i64>(3)? as u64,
+                        latest_id: row.get(4)?,
+                    })
+                })
                 .optional()
                 .map_err(|error| error.to_string())
         })
@@ -707,21 +981,24 @@ impl PageIndex {
         &self,
         id: &str,
     ) -> Result<Option<(String, String, Option<i64>)>, String> {
+        let scope_target = page_scope_sql("target");
+        let scope_latest = page_scope_sql("latest");
+        let sql = format!(
+            "SELECT latest.id, latest.title, s.behind
+             FROM pages AS target
+             JOIN pages AS latest
+                 ON {scope_latest} = {scope_target} AND latest.title = target.title
+             LEFT JOIN page_shares AS s
+                 ON s.scope = {scope_target} AND s.title = target.title
+             WHERE target.id = ?1
+             ORDER BY latest.at DESC, latest.rowid DESC
+             LIMIT 1"
+        );
         self.with(|connection| {
             connection
-                .query_row(
-                    "SELECT latest.id, latest.title, s.behind
-                     FROM pages AS target
-                     JOIN pages AS latest
-                         ON latest.agent = target.agent AND latest.title = target.title
-                     LEFT JOIN page_shares AS s
-                         ON s.agent = target.agent AND s.title = target.title
-                     WHERE target.id = ?1
-                     ORDER BY latest.at DESC, latest.rowid DESC
-                     LIMIT 1",
-                    params![id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
+                .query_row(&sql, params![id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
                 .optional()
                 .map_err(|error| error.to_string())
         })
@@ -735,37 +1012,43 @@ impl PageIndex {
         link: &Link,
         expected_behind: Option<i64>,
     ) -> Result<bool, String> {
+        let update_sql = format!(
+            "UPDATE pages SET seen = ?2,
+                settled = CASE WHEN settled IS NULL THEN NULL ELSE ?2 END
+             WHERE ({}, title) = (SELECT {}, p.title FROM pages AS p WHERE p.id = ?1)",
+            page_scope_sql(""),
+            page_scope_sql("p")
+        );
+        let upsert_sql = format!(
+            "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told)
+             SELECT {}, p.title, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?8 FROM pages AS p WHERE p.id = ?1
+             ON CONFLICT(scope, title) DO UPDATE SET
+                 id = excluded.id,
+                 key = excluded.key,
+                 anyone = excluded.anyone,
+                 expires = excluded.expires,
+                 theme = excluded.theme,
+                 told = excluded.told,
+                 behind = CASE
+                     WHEN page_shares.id = excluded.id AND page_shares.behind = ?7 THEN 0
+                     WHEN page_shares.id != excluded.id THEN 0
+                     ELSE page_shares.behind
+                 END,
+                 problem = NULL",
+            page_scope_sql("p")
+        );
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             let changed = tx
-                .execute(
-                    "UPDATE pages SET seen = ?2,
-                        settled = CASE WHEN settled IS NULL THEN NULL ELSE ?2 END
-                     WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)",
-                    params![id, epoch_ms() as i64],
-                )
+                .execute(&update_sql, params![id, epoch_ms() as i64])
                 .map_err(|error| error.to_string())?;
             if changed == 0 {
                 return Err("that page is gone".into());
             }
             tx.execute(
-                "INSERT INTO page_shares (agent, title, id, key, anyone, expires, theme, behind, problem, told)
-                 SELECT agent, title, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?8 FROM pages WHERE id = ?1
-                 ON CONFLICT(agent, title) DO UPDATE SET
-                     id = excluded.id,
-                     key = excluded.key,
-                     anyone = excluded.anyone,
-                     expires = excluded.expires,
-                     theme = excluded.theme,
-                     told = excluded.told,
-                     behind = CASE
-                         WHEN page_shares.id = excluded.id AND page_shares.behind = ?7 THEN 0
-                         WHEN page_shares.id != excluded.id THEN 0
-                         ELSE page_shares.behind
-                     END,
-                     problem = NULL",
+                &upsert_sql,
                 params![
                     id,
                     link.id,
@@ -809,32 +1092,32 @@ impl PageIndex {
 
     /// The share `link_id` if it is still behind and not refused, with its newest page version.
     pub(crate) fn pending_for(&self, link_id: &str) -> Result<Option<PendingShare>, String> {
+        let sql = format!(
+            "SELECT s.id, s.key, s.theme, s.behind, s.title, p.id, p.title, s.told
+             FROM page_shares AS s
+             LEFT JOIN pages AS p
+                 ON {} = s.scope AND p.title = s.title
+             WHERE s.id = ?1 AND s.behind > 0 AND s.problem IS NULL
+             ORDER BY p.at DESC, p.rowid DESC
+             LIMIT 1",
+            page_scope_sql("p")
+        );
         self.with(|connection| {
             connection
-                .query_row(
-                    "SELECT s.id, s.key, s.theme, s.behind, s.title, p.id, p.title, s.told
-                     FROM page_shares AS s
-                     LEFT JOIN pages AS p
-                         ON p.agent = s.agent AND p.title = s.title
-                     WHERE s.id = ?1 AND s.behind > 0 AND s.problem IS NULL
-                     ORDER BY p.at DESC, p.rowid DESC
-                     LIMIT 1",
-                    [link_id],
-                    |row| {
-                        let page_title: Option<String> = row.get(6)?;
-                        Ok(PendingShare {
-                            link: Link {
-                                id: row.get(0)?,
-                                key: row.get(1)?,
-                                theme: row.get(2)?,
-                                told: row.get(7)?,
-                            },
-                            behind: row.get(3)?,
-                            title: page_title.unwrap_or(row.get(4)?),
-                            page_id: row.get(5)?,
-                        })
-                    },
-                )
+                .query_row(&sql, [link_id], |row| {
+                    let page_title: Option<String> = row.get(6)?;
+                    Ok(PendingShare {
+                        link: Link {
+                            id: row.get(0)?,
+                            key: row.get(1)?,
+                            theme: row.get(2)?,
+                            told: row.get(7)?,
+                        },
+                        behind: row.get(3)?,
+                        title: page_title.unwrap_or(row.get(4)?),
+                        page_id: row.get(5)?,
+                    })
+                })
                 .optional()
                 .map_err(|error| error.to_string())
         })
@@ -905,17 +1188,18 @@ impl PageIndex {
 
     /// Page `id` is no longer shared. The link it was shared through, if it was.
     pub(crate) fn unshared(&self, id: &str) -> Result<Option<String>, String> {
+        let delete_sql = format!(
+            "DELETE FROM page_shares
+             WHERE (scope, title) = (SELECT {}, p.title FROM pages AS p WHERE p.id = ?1)",
+            page_scope_sql("p")
+        );
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             let link = share_of_with(&tx, id)?;
-            tx.execute(
-                "DELETE FROM page_shares
-                 WHERE (agent, title) = (SELECT agent, title FROM pages WHERE id = ?1)",
-                [id],
-            )
-            .map_err(|error| error.to_string())?;
+            tx.execute(&delete_sql, [id])
+                .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())?;
             Ok(link.map(|link| link.id))
         })
@@ -1072,10 +1356,8 @@ impl PageIndex {
                     let _ = insert.execute(params![id, title, at, now]);
                 }
             }
-            tx.execute_batch(&format!(
-                "PRAGMA user_version = {DELIVERABLE_SHARES_VERSION};"
-            ))
-            .map_err(|error| error.to_string())?;
+            tx.execute_batch(&format!("PRAGMA user_version = {PROJECT_GROUPS_VERSION};"))
+                .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
         })
     }
@@ -1130,8 +1412,9 @@ fn open(path: &Path) -> Result<Connection, String> {
                     from_teammate TEXT
                 );
                 CREATE INDEX IF NOT EXISTS pages_version ON pages(agent, title, at);
+                CREATE INDEX IF NOT EXISTS pages_project_title ON pages(project, title, at);
                 CREATE TABLE IF NOT EXISTS page_shares (
-                    agent TEXT NOT NULL,
+                    scope TEXT NOT NULL,
                     title TEXT NOT NULL,
                     id TEXT NOT NULL,
                     key TEXT NOT NULL,
@@ -1141,7 +1424,7 @@ fn open(path: &Path) -> Result<Connection, String> {
                     behind INTEGER NOT NULL DEFAULT 0,
                     problem TEXT,
                     told INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (agent, title)
+                    PRIMARY KEY (scope, title)
                 );
                 CREATE INDEX IF NOT EXISTS page_shares_by_id ON page_shares(id);",
             )
@@ -1152,31 +1435,104 @@ fn open(path: &Path) -> Result<Connection, String> {
         add_pinned(&mut connection).map_err(failed)?;
         add_from_teammate(&mut connection).map_err(failed)?;
         add_deliverable_shares(&mut connection).map_err(failed)?;
+        migrate_project_groups(&mut connection).map_err(failed)?;
         let next = if version == 1 {
-            DELIVERABLE_SHARES_VERSION
+            PROJECT_GROUPS_VERSION
         } else {
             SCHEMA_VERSION
         };
         connection
             .execute_batch(&format!("PRAGMA user_version = {next};"))
             .map_err(failed)?;
-    } else if version < DELIVERABLE_SHARES_VERSION {
+    } else if version < PROJECT_GROUPS_VERSION {
         if version < PINNED_VERSION {
             add_pinned(&mut connection).map_err(failed)?;
         }
         if version < FROM_TEAMMATE_VERSION {
             add_from_teammate(&mut connection).map_err(failed)?;
         }
-        add_deliverable_shares(&mut connection).map_err(failed)?;
+        if version < DELIVERABLE_SHARES_VERSION {
+            add_deliverable_shares(&mut connection).map_err(failed)?;
+        }
+        migrate_project_groups(&mut connection).map_err(failed)?;
         if version >= BACKFILLED_VERSION {
             connection
-                .execute_batch(&format!(
-                    "PRAGMA user_version = {DELIVERABLE_SHARES_VERSION};"
-                ))
+                .execute_batch(&format!("PRAGMA user_version = {PROJECT_GROUPS_VERSION};"))
                 .map_err(failed)?;
         }
     }
     Ok(connection)
+}
+
+/// Migrates `page_shares` from `(agent, title)` to canonical `(scope, title)` project-scoped
+/// groups (keeping the newest share when duplicate titles existed across workers) and unifies
+/// `pinned` across newly merged groups.
+fn migrate_project_groups(connection: &mut Connection) -> rusqlite::Result<()> {
+    let has_scope = |connection: &Connection| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('page_shares') WHERE name = 'scope'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if has_scope(&tx)? == 0 {
+        let scope_p = page_scope_sql("p");
+        tx.execute_batch(
+            "CREATE TABLE page_shares_v7 (
+                scope TEXT NOT NULL,
+                title TEXT NOT NULL,
+                id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                anyone INTEGER NOT NULL,
+                expires INTEGER NOT NULL,
+                theme TEXT NOT NULL,
+                behind INTEGER NOT NULL DEFAULT 0,
+                problem TEXT,
+                told INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, title)
+            );",
+        )?;
+        let copy_sql = format!(
+            "INSERT OR IGNORE INTO page_shares_v7
+                (scope, title, id, key, anyone, expires, theme, behind, problem, told)
+             SELECT
+                COALESCE(
+                    (SELECT {scope_p} FROM pages AS p
+                     WHERE p.agent = s.agent AND p.title = s.title
+                     ORDER BY p.at DESC, p.rowid DESC LIMIT 1),
+                    'agent:' || s.agent
+                ) AS resolved_scope,
+                s.title, s.id, s.key, s.anyone, s.expires, s.theme, s.behind, s.problem, s.told
+             FROM page_shares AS s
+             ORDER BY COALESCE(
+                (SELECT MAX(p.at) FROM pages AS p WHERE p.agent = s.agent AND p.title = s.title),
+                0
+             ) DESC, s.rowid DESC"
+        );
+        tx.execute(&copy_sql, [])?;
+        tx.execute_batch(
+            "DROP TABLE page_shares;
+             ALTER TABLE page_shares_v7 RENAME TO page_shares;
+             CREATE INDEX IF NOT EXISTS page_shares_by_id ON page_shares(id);",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS pages_project_title ON pages(project, title, at);
+         UPDATE pages
+         SET pinned = 1
+         WHERE from_teammate IS NULL
+           AND project != ''
+           AND pinned = 0
+           AND EXISTS (
+               SELECT 1 FROM pages AS other
+               WHERE other.from_teammate IS NULL
+                 AND other.project = pages.project
+                 AND other.title = pages.title
+                 AND other.pinned = 1
+           );",
+    )?;
+    tx.commit()
 }
 
 fn add_deliverable_shares(connection: &mut Connection) -> rusqlite::Result<()> {
@@ -1317,21 +1673,21 @@ fn add_lifetimes(connection: &mut Connection) -> rusqlite::Result<()> {
 }
 
 fn share_of_with(connection: &Connection, id: &str) -> Result<Option<Link>, String> {
+    let sql = format!(
+        "SELECT s.id, s.key, s.theme, s.told FROM page_shares AS s
+         JOIN pages AS p ON (s.scope, s.title) = ({}, p.title)
+         WHERE p.id = ?1",
+        page_scope_sql("p")
+    );
     connection
-        .query_row(
-            "SELECT s.id, s.key, s.theme, s.told FROM page_shares AS s
-             JOIN pages AS p ON (s.agent, s.title) = (p.agent, p.title)
-             WHERE p.id = ?1",
-            params![id],
-            |row| {
-                Ok(Link {
-                    id: row.get(0)?,
-                    key: row.get(1)?,
-                    theme: row.get(2)?,
-                    told: row.get(3)?,
-                })
-            },
-        )
+        .query_row(&sql, params![id], |row| {
+            Ok(Link {
+                id: row.get(0)?,
+                key: row.get(1)?,
+                theme: row.get(2)?,
+                told: row.get(3)?,
+            })
+        })
         .optional()
         .map_err(|error| error.to_string())
 }
@@ -1417,18 +1773,20 @@ struct SweepRow {
 }
 
 /// Throws away artifact version groups whose time is up, with their files, and drops rows whose
-/// file is gone. Older versions stay alive while any version in their `(agent, title)` group is
-/// still active. Answers how many rows went and whether any page files were removed.
+/// file is gone. Older versions stay alive while any version in their version group is still
+/// active. Answers how many rows went and whether any page files were removed.
 fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), String> {
     let now = epoch_ms();
+    let scope_p = page_scope_sql("p");
+    let sql = format!(
+        "SELECT p.id, {scope_p}, p.title, p.call, p.settled, p.seen,
+            EXISTS(SELECT 1 FROM page_shares AS s
+                   WHERE s.scope = {scope_p} AND s.title = p.title),
+            p.pinned
+         FROM pages AS p"
+    );
     let rows: Vec<(String, String, SweepRow)> = connection
-        .prepare_cached(
-            "SELECT p.id, p.agent, p.title, p.call, p.settled, p.seen,
-                EXISTS(SELECT 1 FROM page_shares AS s
-                       WHERE s.agent = p.agent AND s.title = p.title),
-                p.pinned
-             FROM pages AS p",
-        )
+        .prepare_cached(&sql)
         .and_then(|mut statement| {
             statement
                 .query_map([], |row| {
@@ -1447,8 +1805,8 @@ fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), Str
         })
         .map_err(|error| error.to_string())?;
     let mut groups: HashMap<(String, String), Vec<SweepRow>> = HashMap::new();
-    for (agent, title, row) in rows {
-        groups.entry((agent, title)).or_default().push(row);
+    for (scope, title, row) in rows {
+        groups.entry((scope, title)).or_default().push(row);
     }
     let mut gone = Vec::new();
     let mut removed_files = false;

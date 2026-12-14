@@ -132,19 +132,21 @@ fn page_of(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
 }
 
-/// Resolves the canonical `(agent_id, title)` artifact group of `tab`, if it shows an artifact.
+/// Resolves the canonical artifact group of `tab`, if it shows an artifact.
 fn artifact_group_of(bench: &Workbench, tab: &BrowserTab) -> Option<(String, String)> {
-    if let Some(group) = tab
-        .artifact_group
-        .as_ref()
-        .filter(|(agent, title)| !agent.is_empty() && !title.is_empty())
-    {
-        return Some(group.clone());
+    if let Some(id) = tab.local_file.as_deref().and_then(page_id_of) {
+        if let Some(group) = bench
+            .pages
+            .page(id)
+            .and_then(crate::pages::artifact_group_key)
+        {
+            return Some(group);
+        }
     }
-    let id = page_id_of(tab.local_file.as_deref()?)?;
-    let page = bench.pages.page(id)?;
-    (!page.agent_id.is_empty() && !page.title.is_empty())
-        .then(|| (page.agent_id.clone(), page.title.clone()))
+    tab.artifact_group
+        .as_ref()
+        .filter(|(scope, title)| !scope.is_empty() && !title.is_empty())
+        .cloned()
 }
 
 fn matches_tab(

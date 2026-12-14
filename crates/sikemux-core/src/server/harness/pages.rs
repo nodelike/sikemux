@@ -656,7 +656,8 @@ pub(super) async fn share_page_tool(
     }))
 }
 
-/// All versions in `params.id`'s `(agent, title)` group, ordered newest-first.
+/// All versions in `params.id`'s version group, ordered newest-first, merging versions held on
+/// reachable linked hosts.
 pub(crate) async fn page_versions(
     core: &Core,
     params: PageVersionsParams,
@@ -673,30 +674,123 @@ pub(crate) async fn page_versions(
         }
     }
     let open_calls = core.harness().questions.open_ids();
-    blocking(move || {
-        if let Some(found) = index.versions(&id, &open_calls).map_err(CoreError::from)? {
-            return Ok(found);
-        }
-        if crate::pages::page_file(&dir, &id).is_some() {
-            let title = crate::pages::title(&dir, &id).unwrap_or_else(|| "Page".to_owned());
-            return Ok(PageVersions {
-                latest_id: id.clone(),
-                versions: vec![PageVersion {
-                    id,
-                    version: 1,
-                    title,
-                    created_at: 0,
-                    agent: String::new(),
-                    agent_id: String::new(),
-                    pinned: false,
-                    life: sikemux_calls::harness::PageLife::Kept,
-                    is_latest: true,
-                }],
+    let (found, project_and_title) = blocking({
+        let index = index.clone();
+        let dir = dir.clone();
+        let id = id.clone();
+        move || {
+            let found = index.versions(&id, &open_calls).map_err(CoreError::from)?;
+            let scope = found.as_ref().and_then(|group| {
+                let project = index.shown_by(&id).map(|(_, project)| project)?;
+                let title = group.versions.first().map(|v| v.title.clone())?;
+                Some((project, title))
             });
+            if let Some(found) = found {
+                return Ok((Some(found), scope));
+            }
+            if crate::pages::page_file(&dir, &id).is_some() {
+                let title = crate::pages::title(&dir, &id).unwrap_or_else(|| "Page".to_owned());
+                return Ok((
+                    Some(PageVersions {
+                        latest_id: id.clone(),
+                        versions: vec![PageVersion {
+                            id,
+                            version: 1,
+                            title,
+                            created_at: 0,
+                            agent: String::new(),
+                            agent_id: String::new(),
+                            pinned: false,
+                            life: sikemux_calls::harness::PageLife::Kept,
+                            is_latest: true,
+                        }],
+                    }),
+                    None,
+                ));
+            }
+            Ok((None, None))
         }
-        Err("that page is gone".into())
     })
-    .await
+    .await?;
+    let Some(local) = found else {
+        return Err("that page is gone".into());
+    };
+    let Some((project, title)) = project_and_title.filter(|(p, t)| !p.is_empty() && !t.is_empty())
+    else {
+        return Ok(local);
+    };
+    let Some(arc) = core.arc() else {
+        return Ok(local);
+    };
+    let remote = crate::server::hosts::pages::versions_elsewhere(&arc, &project, &title).await;
+    if remote.is_empty() {
+        return Ok(local);
+    }
+    Ok(merge_page_versions(local, remote))
+}
+
+fn merge_page_versions(local: PageVersions, remote: Vec<PageVersion>) -> PageVersions {
+    let mut by_id: std::collections::HashMap<String, (bool, PageVersion)> =
+        std::collections::HashMap::new();
+    let mut pinned = false;
+    for version in local.versions {
+        pinned |= version.pinned;
+        by_id.insert(version.id.clone(), (true, version));
+    }
+    let mut added_remote = false;
+    for version in remote {
+        pinned |= version.pinned;
+        by_id.entry(version.id.clone()).or_insert_with(|| {
+            added_remote = true;
+            (false, version)
+        });
+    }
+    if !added_remote {
+        let mut versions = by_id
+            .into_values()
+            .map(|(_, mut v)| {
+                v.pinned = pinned;
+                v
+            })
+            .collect::<Vec<_>>();
+        versions.sort_by_key(|a| std::cmp::Reverse(a.version));
+        let latest_id = versions
+            .first()
+            .map(|v| v.id.clone())
+            .unwrap_or(local.latest_id);
+        return PageVersions {
+            latest_id,
+            versions,
+        };
+    }
+    let mut versions: Vec<PageVersion> = by_id
+        .into_values()
+        .map(|(_, mut v)| {
+            v.pinned = pinned;
+            v.is_latest = false;
+            v
+        })
+        .collect();
+    versions.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for (idx, version) in versions.iter_mut().enumerate() {
+        version.version = (idx + 1) as u64;
+    }
+    versions.reverse();
+    let latest_id = versions
+        .first()
+        .map(|v| v.id.clone())
+        .unwrap_or(local.latest_id);
+    if let Some(first) = versions.first_mut() {
+        first.is_latest = true;
+    }
+    PageVersions {
+        latest_id,
+        versions,
+    }
 }
 
 /// Enriches a `sikemux://artifact/<id>` chat context item with its version ordinal and group
@@ -748,7 +842,8 @@ pub(crate) fn artifact_context(
 }
 
 /// Every page agents showed in a project, across all projects when `project` is empty, or for one
-/// agent and its spawned workers when `agent` is set.
+/// agent and its spawned workers when `agent` is set. Federates across reachable linked hosts so
+/// remote worker artifacts remain visible even if push sync was missed.
 pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<ListedPage>> {
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
@@ -759,39 +854,79 @@ pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<
     let open_calls = core.harness().questions.open_ids();
     if let Some(agent) = params.agent.as_deref().filter(|a| !a.trim().is_empty()) {
         let team = session_agents(core, agent);
-        return blocking(move || {
+        let team_local = team.clone();
+        let words_local = words.clone();
+        let local = blocking(move || {
             index
-                .list_for_agents(&team, &words, &open_calls, page_index::LIBRARY_HOLDS)
+                .list_for_agents(
+                    &team_local,
+                    &words_local,
+                    &open_calls,
+                    page_index::LIBRARY_HOLDS,
+                )
                 .map_err(CoreError::from)
         })
-        .await;
+        .await?;
+        let remote = match core.arc() {
+            Some(arc) => {
+                crate::server::hosts::pages::list_elsewhere_for_agents(
+                    &arc,
+                    agent,
+                    &team,
+                    &words,
+                    page_index::LIBRARY_HOLDS,
+                )
+                .await
+            }
+            None => Vec::new(),
+        };
+        return Ok(crate::server::hosts::pages::merge_listed(
+            local,
+            remote,
+            page_index::LIBRARY_HOLDS as usize,
+        ));
     }
     let project = (!params.project.trim().is_empty())
         .then(|| core.workspaces().project_of(Path::new(&params.project)));
-    blocking(move || {
+    let words_local = words.clone();
+    let project_local = project.clone();
+    let local = blocking(move || {
         index
             .list(
-                &words,
-                project.as_deref(),
+                &words_local,
+                project_local.as_deref(),
                 &open_calls,
                 page_index::LIBRARY_HOLDS,
             )
             .map_err(CoreError::from)
     })
-    .await
+    .await?;
+    let remote = match core.arc() {
+        Some(arc) => {
+            crate::server::hosts::pages::list_elsewhere(
+                &arc,
+                None,
+                project.as_deref(),
+                &words,
+                project.is_none(),
+                page_index::LIBRARY_HOLDS,
+            )
+            .await
+        }
+        None => Vec::new(),
+    };
+    Ok(crate::server::hosts::pages::merge_listed(
+        local,
+        remote,
+        page_index::LIBRARY_HOLDS as usize,
+    ))
 }
 
 fn session_agents(core: &Core, lead: &str) -> Vec<String> {
     let mut team = core.names().session_team(lead);
     let mut seen: std::collections::HashSet<String> = team.iter().cloned().collect();
-    let workspace_leads = core.workspaces().agent_leads();
-    let foreign_leads: Vec<(String, String)> = core
-        .hosts()
-        .team
-        .all_including_closed()
-        .into_iter()
-        .filter_map(|foreign| Some((foreign.agent_id, foreign.parent?)))
-        .collect();
+    let workspace_leads = core.workspaces().agent_leads_including_closed();
+    let foreign_leads = core.hosts().team.lead_edges();
     let mut added = true;
     while added {
         added = false;
@@ -812,6 +947,11 @@ fn session_agents(core: &Core, lead: &str) -> Vec<String> {
 pub(crate) async fn pin_page(core: &Core, params: PinPageParams) -> CoreResult<()> {
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
+    if crate::pages::is_page_id(&params.id) && !index.has_page(&params.id) {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &params.id).await;
+        }
+    }
     blocking(move || {
         index
             .pin(&params.id, params.pinned)
@@ -1304,10 +1444,20 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
         sikemux_view::calls::CallResult::Heard,
     );
     let desk = desk_for(core, params.agent, shown);
+    let has_offline_host = core
+        .remote()
+        .links()
+        .iter()
+        .any(|link| !core.hosts().reachable(&link.id));
     blocking(move || {
         use base64::Engine as _;
-        let path = crate::pages::page_file(&dir, &params.id)
-            .ok_or_else(|| CoreError::from("that page is gone"))?;
+        let path = crate::pages::page_file(&dir, &params.id).ok_or_else(|| {
+            if has_offline_host {
+                CoreError::from("that artifact is not cached here and a linked host is offline")
+            } else {
+                CoreError::from("that page is gone")
+            }
+        })?;
         let (html, lazy_assets) = if params.skip_html {
             (String::new(), false)
         } else if params.lazy_assets {

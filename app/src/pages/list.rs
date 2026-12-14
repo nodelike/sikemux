@@ -146,8 +146,9 @@ fn partition_sections<'a>(
     [from_teammates, pinned, working, shared, going]
 }
 
-/// `sections` as they are drawn: as they were while the pointer is over them, so no row moves
-/// from under it. A page that came since waits until the pointer leaves.
+/// `sections` as they are drawn: existing rows stay where they were while the pointer is over
+/// them so nothing jumps under it, while newly arrived artifacts append at the end of their
+/// section so they are never hidden if hover lingers.
 fn arranged<'a>(
     bench: &Workbench,
     by: (Place, String, String),
@@ -163,26 +164,40 @@ fn arranged<'a>(
         return sections;
     }
     let found: HashMap<u64, &ListedPage> = (keys
-        .into_iter()
+        .iter()
         .flatten()
-        .zip(sections.into_iter().flatten()))
+        .copied()
+        .zip(sections.iter().flatten().copied()))
     .collect();
-    (drawn.sections.each_ref()).map(|keys| {
-        (keys.iter())
-            .filter_map(|key| found.get(key).copied())
-            .collect()
-    })
+    let mut kept_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut out = (drawn.sections.each_ref()).map(|section_keys| {
+        section_keys
+            .iter()
+            .filter_map(|k| {
+                let page = found.get(k).copied()?;
+                kept_keys.insert(*k);
+                Some(page)
+            })
+            .collect::<Vec<_>>()
+    });
+    for (target, section) in out.iter_mut().zip(sections) {
+        for page in section {
+            let k = key(page);
+            if kept_keys.insert(k) {
+                target.push(page);
+            }
+        }
+    }
+    out
 }
 
 /// The same for every version of a page.
 fn key(page: &ListedPage) -> u64 {
     let mut hasher = DefaultHasher::new();
-    let owner = if page.agent_id.is_empty() {
-        page.agent.as_str()
-    } else {
-        page.agent_id.as_str()
-    };
-    (owner, &page.title).hash(&mut hasher);
+    match super::artifact_group_key(page) {
+        Some(group) => group.hash(&mut hasher),
+        None => page.id.hash(&mut hasher),
+    }
     hasher.finish()
 }
 

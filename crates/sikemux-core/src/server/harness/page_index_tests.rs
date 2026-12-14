@@ -226,3 +226,159 @@ fn group_linked_retention_keeps_old_versions_while_latest_lives_and_purges_group
     assert!(crate::pages::page_file(&pages, &v2.id).is_none());
     assert!(index.versions(&v2.id, &HashSet::new()).unwrap().is_none());
 }
+
+#[test]
+fn cross_agent_same_project_versions_group_pin_share_and_migrate_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = PageIndex::new(Some(dir.path()));
+    let title = "The Agentic Delivery Loop: Anyone-Can-Test, Staging vs. Prod & Feedback Loops";
+    let v1_id = "66f5b65c0bc64d388d8774c3f9660569".to_owned();
+    let v2_id = "c9d2457fa6b94acc930388e5d5095e2b".to_owned();
+    let other_proj_id = "aaaaaaaabbbbbbbbccccccccdddddddd".to_owned();
+
+    index
+        .add(&Shown {
+            id: v1_id.clone(),
+            title: title.into(),
+            project: "/proj/sikemux".into(),
+            agent: "agent-entoma".into(),
+            name: "Entoma".into(),
+            ask: None,
+        })
+        .unwrap();
+    index.pin(&v1_id, true).unwrap();
+    index
+        .shared(
+            &v1_id,
+            &Link {
+                id: "share-loop".into(),
+                key: "k1".into(),
+                theme: String::new(),
+                told: true,
+            },
+            None,
+        )
+        .unwrap();
+
+    // A different worker publishes the same title in the same canonical project -> v2 of the same group.
+    index
+        .add(&Shown {
+            id: v2_id.clone(),
+            title: title.into(),
+            project: "/proj/sikemux".into(),
+            agent: "agent-aomine".into(),
+            name: "Aomine".into(),
+            ask: None,
+        })
+        .unwrap();
+    // Same title in a different project must stay in its own group.
+    index
+        .add(&Shown {
+            id: other_proj_id.clone(),
+            title: title.into(),
+            project: "/proj/other".into(),
+            agent: "agent-aomine".into(),
+            name: "Aomine".into(),
+            ask: None,
+        })
+        .unwrap();
+
+    let open = HashSet::new();
+    let p1 = index.get(&v1_id, &open).unwrap().unwrap();
+    let p2 = index.get(&v2_id, &open).unwrap().unwrap();
+    let p_other = index.get(&other_proj_id, &open).unwrap().unwrap();
+    assert_eq!(
+        (p1.version, p1.versions, p1.latest_id.as_str()),
+        (1, 2, v2_id.as_str())
+    );
+    assert_eq!(
+        (p2.version, p2.versions, p2.latest_id.as_str()),
+        (2, 2, v2_id.as_str())
+    );
+    assert!(
+        p2.pinned,
+        "v2 from another worker must inherit pinned state"
+    );
+    assert!(
+        p2.shared.is_some(),
+        "v2 must inherit group's live share link"
+    );
+    assert_eq!((p_other.version, p_other.versions), (1, 1));
+    assert!(!p_other.pinned);
+
+    let pending = index
+        .pending_for("share-loop")
+        .unwrap()
+        .expect("share should be marked behind");
+    assert_eq!(pending.page_id.as_deref(), Some(v2_id.as_str()));
+
+    let listed = index.list(&[], Some("/proj/sikemux"), &open, 10).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, v2_id);
+    assert_eq!(listed[0].versions, 2);
+    assert!(listed[0].pinned);
+
+    // Session list scoped to only v1's agent still surfaces the group's latest version (v2).
+    let for_entoma = index
+        .list_for_agents(&["agent-entoma".into()], &[], &open, 10)
+        .unwrap();
+    assert_eq!(for_entoma.len(), 1);
+    assert_eq!(for_entoma[0].id, v2_id);
+    assert_eq!(for_entoma[0].versions, 2);
+
+    let versions = index.versions(&v1_id, &open).unwrap().unwrap();
+    assert_eq!(versions.latest_id, v2_id);
+    assert_eq!(versions.versions.len(), 2);
+    assert_eq!(versions.versions[0].id, v2_id);
+    assert_eq!(versions.versions[0].agent, "Aomine");
+    assert_eq!(versions.versions[1].id, v1_id);
+    assert_eq!(versions.versions[1].agent, "Entoma");
+
+    // Verify v6 -> v7 migration deduplicates duplicate (project, title) page_shares and unifies pinned.
+    let mig_dir = tempfile::tempdir().unwrap();
+    let db_path = mig_dir.path().join(DATABASE);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pages (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, project TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL,
+                ask INTEGER, call TEXT, kept INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0, settled INTEGER, seen INTEGER NOT NULL DEFAULT 0,
+                from_teammate TEXT
+            );
+            CREATE TABLE page_shares (
+                agent TEXT NOT NULL, title TEXT NOT NULL, id TEXT NOT NULL, key TEXT NOT NULL,
+                anyone INTEGER NOT NULL, expires INTEGER NOT NULL, theme TEXT NOT NULL,
+                behind INTEGER NOT NULL DEFAULT 0, problem TEXT, told INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (agent, title)
+            );
+            INSERT INTO pages (id, title, project, agent, name, at, seen, pinned) VALUES
+                ('66f5b65c0bc64d388d8774c3f9660569', 'Loop Doc', '/proj/sikemux', 'agent-1', 'Entoma', 100, 100, 1),
+                ('c9d2457fa6b94acc930388e5d5095e2b', 'Loop Doc', '/proj/sikemux', 'agent-2', 'Aomine', 200, 200, 0);
+            INSERT INTO page_shares (agent, title, id, key, anyone, expires, theme, behind, told) VALUES
+                ('agent-1', 'Loop Doc', 'link-old', 'k1', 1, 0, '', 0, 1),
+                ('agent-2', 'Loop Doc', 'link-new', 'k2', 1, 0, '', 0, 1);
+            PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+    let migrated = PageIndex::new(Some(mig_dir.path()));
+    let after = migrated
+        .list(&[], Some("/proj/sikemux"), &open, 10)
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, "c9d2457fa6b94acc930388e5d5095e2b");
+    assert_eq!(after[0].versions, 2);
+    assert!(
+        after[0].pinned,
+        "migration must propagate pinned from v1 to v2"
+    );
+    assert!(
+        after[0]
+            .shared
+            .as_ref()
+            .is_some_and(|share| share.url.contains("link-new")),
+        "migration must keep the newest share link without constraint errors"
+    );
+}

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sikemux_calls::harness::ListedPage;
+use sikemux_calls::harness::{ListedPage, PageVersion};
 use tempfile::NamedTempFile;
 use tokio::task::JoinSet;
 
@@ -70,6 +70,12 @@ pub(crate) struct ListPagesParams {
     pub all_projects: bool,
     #[serde(default = "default_list_limit")]
     pub limit: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub all_versions: bool,
 }
 
 fn default_list_limit() -> i64 {
@@ -330,17 +336,24 @@ pub(crate) async fn list_elsewhere(
         (None, None)
     };
 
-    let worker_hosts: HashSet<String> = if let Some(project_path) = project {
-        core.hosts()
-            .team
-            .all_including_closed()
-            .into_iter()
-            .filter(|foreign| foreign.project == project_path)
-            .map(|foreign| foreign.host)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let mut worker_hosts: HashMap<String, Option<String>> = HashMap::new();
+    if let Some(project_path) = project {
+        for foreign in core.hosts().team.all_including_closed() {
+            if !foreign.project.is_empty()
+                && core.workspaces().project_of(Path::new(&foreign.project)) == project_path
+            {
+                let candidate = foreign.parent.or(Some(foreign.agent_id));
+                worker_hosts
+                    .entry(foreign.host)
+                    .and_modify(|existing| {
+                        if existing.is_none() {
+                            *existing = candidate.clone();
+                        }
+                    })
+                    .or_insert(candidate);
+            }
+        }
+    }
 
     let mut targets: Vec<(String, Option<String>)> = Vec::new();
     for link in links {
@@ -352,7 +365,7 @@ pub(crate) async fn list_elsewhere(
             continue;
         }
         let is_lead_host = lead.as_ref().is_some_and(|(host, _)| *host == link.id);
-        let is_worker_host = worker_hosts.contains(&link.id);
+        let is_worker_host = worker_hosts.contains_key(&link.id);
         let holds_repo = (identity.is_some() || root_commit.is_some())
             && core
                 .hosts()
@@ -364,7 +377,9 @@ pub(crate) async fn list_elsewhere(
         let lead_agent_id = if is_lead_host {
             lead.as_ref().map(|(_, id)| id.clone())
         } else if is_worker_host {
-            agent_id.map(str::to_owned)
+            agent_id
+                .map(str::to_owned)
+                .or_else(|| worker_hosts.get(&link.id).cloned().flatten())
         } else {
             None
         };
@@ -383,6 +398,9 @@ pub(crate) async fn list_elsewhere(
             lead_agent_id,
             all_projects: every,
             limit,
+            agents: Vec::new(),
+            title: None,
+            all_versions: false,
         });
         let core = core.clone();
         asking.spawn(async move {
@@ -406,7 +424,212 @@ pub(crate) async fn list_elsewhere(
         }
     }
     asking.abort_all();
+    normalize_remote_projects(core, found, project)
+}
+
+/// Lists pages held on linked hosts created by any agent in `team` (used by the session artifact
+/// switcher so remote workers remain visible even if push sync was missed).
+pub(crate) async fn list_elsewhere_for_agents(
+    core: &Arc<Core>,
+    lead_agent_id: &str,
+    team: &[String],
+    words: &[String],
+    limit: i64,
+) -> Vec<ListedPage> {
+    let links = core.remote().links();
+    if links.is_empty() || team.is_empty() {
+        return Vec::new();
+    }
+    let team_set: HashSet<&str> = team.iter().map(String::as_str).collect();
+    let local_project = local_project_path(core, Some(lead_agent_id), None, None, None);
+    let (identity, root_commit) = if let Some(project_path) = local_project.as_deref() {
+        let core_repo = core.clone();
+        let path = project_path.to_owned();
+        blocking(move || Ok(project_repo_markers(&core_repo, &path)))
+            .await
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let worker_hosts: HashSet<String> = core
+        .hosts()
+        .team
+        .all_including_closed()
+        .into_iter()
+        .filter(|foreign| team_set.contains(foreign.agent_id.as_str()))
+        .map(|foreign| foreign.host)
+        .collect();
+    let lead = route::lead_remote(core, lead_agent_id);
+    let targets: Vec<String> = links
+        .into_iter()
+        .filter(|link| core.hosts().reachable(&link.id))
+        .filter(|link| {
+            let is_lead_host = lead.as_ref().is_some_and(|(host, _)| *host == link.id);
+            let is_worker_host = worker_hosts.contains(&link.id);
+            let holds_repo = (identity.is_some() || root_commit.is_some())
+                && core.hosts().copies.has_repo(
+                    &link.id,
+                    identity.as_deref(),
+                    root_commit.as_deref(),
+                );
+            is_lead_host || is_worker_host || holds_repo
+        })
+        .map(|link| link.id)
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut asking = JoinSet::new();
+    for host in targets {
+        let params = params_of::<asks::ListPages>(&ListPagesParams {
+            words: words.to_vec(),
+            identity: identity.clone(),
+            root_commit: root_commit.clone(),
+            lead_agent_id: Some(lead_agent_id.to_owned()),
+            all_projects: false,
+            limit,
+            agents: team.to_vec(),
+            title: None,
+            all_versions: false,
+        });
+        let core = core.clone();
+        asking.spawn(async move {
+            let asked = ask(
+                &core,
+                &host,
+                asks::ListPages::METHOD,
+                params,
+                None,
+                LIST_WAIT,
+            );
+            let value = tokio::time::timeout(LIST_WAIT, asked).await.ok()?.ok()?;
+            serde_json::from_value::<Vec<ListedPage>>(value).ok()
+        });
+    }
+    let until = tokio::time::Instant::now() + LIST_WAIT;
+    let mut found = Vec::new();
+    while let Ok(Some(done)) = tokio::time::timeout_at(until, asking.join_next()).await {
+        if let Ok(Some(pages)) = done {
+            found.extend(pages);
+        }
+    }
+    asking.abort_all();
+    normalize_remote_projects(core, found, local_project.as_deref())
+}
+
+/// Lists all versions of `(project, title)` held on reachable linked hosts so the version
+/// switcher surfaces cross-host versions even before every snapshot has been pulled locally.
+pub(crate) async fn versions_elsewhere(
+    core: &Arc<Core>,
+    project: &str,
+    title: &str,
+) -> Vec<PageVersion> {
+    let links = core.remote().links();
+    if links.is_empty() || project.is_empty() || title.is_empty() {
+        return Vec::new();
+    }
+    let core_repo = core.clone();
+    let project_owned = project.to_owned();
+    let (identity, root_commit) =
+        blocking(move || Ok(project_repo_markers(&core_repo, &project_owned)))
+            .await
+            .unwrap_or((None, None));
+    let mut worker_hosts: HashMap<String, Option<String>> = HashMap::new();
+    for foreign in core.hosts().team.all_including_closed() {
+        if !foreign.project.is_empty()
+            && core.workspaces().project_of(Path::new(&foreign.project)) == project
+        {
+            let candidate = foreign.parent.or(Some(foreign.agent_id));
+            worker_hosts
+                .entry(foreign.host)
+                .and_modify(|existing| {
+                    if existing.is_none() {
+                        *existing = candidate.clone();
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+    let targets: Vec<(String, Option<String>)> = links
+        .into_iter()
+        .filter(|link| core.hosts().reachable(&link.id))
+        .filter(|link| {
+            worker_hosts.contains_key(&link.id)
+                || ((identity.is_some() || root_commit.is_some())
+                    && core.hosts().copies.has_repo(
+                        &link.id,
+                        identity.as_deref(),
+                        root_commit.as_deref(),
+                    ))
+        })
+        .map(|link| {
+            let lead = worker_hosts.get(&link.id).cloned().flatten();
+            (link.id, lead)
+        })
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut asking = JoinSet::new();
+    for (host, lead_agent_id) in targets {
+        let params = params_of::<asks::ListPages>(&ListPagesParams {
+            words: Vec::new(),
+            identity: identity.clone(),
+            root_commit: root_commit.clone(),
+            lead_agent_id,
+            all_projects: false,
+            limit: page_index::LIBRARY_HOLDS,
+            agents: Vec::new(),
+            title: Some(title.to_owned()),
+            all_versions: true,
+        });
+        let core = core.clone();
+        asking.spawn(async move {
+            let asked = ask(
+                &core,
+                &host,
+                asks::ListPages::METHOD,
+                params,
+                None,
+                LIST_WAIT,
+            );
+            let value = tokio::time::timeout(LIST_WAIT, asked).await.ok()?.ok()?;
+            serde_json::from_value::<Vec<PageVersion>>(value).ok()
+        });
+    }
+    let until = tokio::time::Instant::now() + LIST_WAIT;
+    let mut found = Vec::new();
+    while let Ok(Some(done)) = tokio::time::timeout_at(until, asking.join_next()).await {
+        if let Ok(Some(versions)) = done {
+            found.extend(versions);
+        }
+    }
+    asking.abort_all();
     found
+}
+
+fn normalize_remote_projects(
+    core: &Core,
+    mut pages: Vec<ListedPage>,
+    scoped_project: Option<&str>,
+) -> Vec<ListedPage> {
+    for page in &mut pages {
+        if page.from_teammate.is_some() && page.project.is_empty() {
+            continue;
+        }
+        if let Some(local) = scoped_project.filter(|path| !path.is_empty()) {
+            page.project = local.to_owned();
+        } else if let Some(local) = local_project_path(
+            core,
+            (!page.agent_id.is_empty()).then_some(page.agent_id.as_str()),
+            None,
+            None,
+            None,
+        ) {
+            page.project = local;
+        }
+    }
+    pages
 }
 
 /// Answers a linked host's `ListPages` ask from this host's page index.
@@ -415,28 +638,61 @@ pub(super) async fn list_here(core: &Arc<Core>, params: ListPagesParams) -> Answ
         return Ok(json!([]));
     }
     let core_list = core.clone();
-    let pages = blocking(move || {
-        let project = if params.all_projects {
-            None
-        } else {
-            let resolved = local_project_path(
+    if params.all_versions {
+        let Some(title) = params.title.clone().filter(|t| !t.is_empty()) else {
+            return Ok(json!([]));
+        };
+        let versions = blocking(move || {
+            let projects = matching_local_projects(
                 &core_list,
-                None,
                 params.lead_agent_id.as_deref(),
                 params.identity.as_deref(),
                 params.root_commit.as_deref(),
             );
-            let Some(project) = resolved else {
+            if projects.is_empty() {
                 return Ok(Vec::new());
-            };
-            Some(project)
-        };
+            }
+            let open_calls = core_list.harness().questions.open_ids();
+            core_list
+                .harness()
+                .page_index
+                .versions_by_title(&projects, &title, &open_calls)
+                .map_err(crate::server::CoreError::from)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        return serde_json::to_value(versions).map_err(|error| error.to_string());
+    }
+    let pages = blocking(move || {
         let open_calls = core_list.harness().questions.open_ids();
-        let limit = params.limit.clamp(1, page_index::MOST_LISTED);
+        let limit = params.limit.clamp(1, page_index::LIBRARY_HOLDS);
+        if !params.agents.is_empty() {
+            return core_list
+                .harness()
+                .page_index
+                .list_for_agents(&params.agents, &params.words, &open_calls, limit)
+                .map_err(crate::server::CoreError::from);
+        }
+        if params.all_projects {
+            return core_list
+                .harness()
+                .page_index
+                .list(&params.words, None, &open_calls, limit)
+                .map_err(crate::server::CoreError::from);
+        }
+        let projects = matching_local_projects(
+            &core_list,
+            params.lead_agent_id.as_deref(),
+            params.identity.as_deref(),
+            params.root_commit.as_deref(),
+        );
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
         core_list
             .harness()
             .page_index
-            .list(&params.words, project.as_deref(), &open_calls, limit)
+            .list_for_projects(&projects, &params.words, &open_calls, limit)
             .map_err(crate::server::CoreError::from)
     })
     .await
@@ -444,7 +700,7 @@ pub(super) async fn list_here(core: &Arc<Core>, params: ListPagesParams) -> Answ
     serde_json::to_value(pages).map_err(|error| error.to_string())
 }
 
-/// Merges local and remote page lists, deduplicating by id and by `(agent, title)` version group.
+/// Merges local and remote page lists, deduplicating by id and by canonical version group.
 pub(crate) fn merge_listed(
     local: Vec<ListedPage>,
     remote: Vec<ListedPage>,
@@ -470,39 +726,71 @@ pub(crate) fn merge_listed(
                         existing.latest_id = page.latest_id.clone();
                     }
                     existing.pinned |= page.pinned;
+                    if existing.shared.is_none() {
+                        existing.shared = page.shared.clone();
+                    }
                 }
             })
             .or_insert((false, page));
     }
-    let mut by_group: HashMap<(String, String), (bool, ListedPage)> = HashMap::new();
+    struct GroupEntry {
+        is_local: bool,
+        page: ListedPage,
+        seen_ids: HashSet<String>,
+    }
+    let mut by_group: HashMap<(String, String), GroupEntry> = HashMap::new();
     for (is_local, page) in by_id.into_values() {
         let agent_key = if !page.agent_id.is_empty() {
-            page.agent_id.clone()
+            page.agent_id.as_str()
         } else {
-            page.agent.clone()
+            page.agent.as_str()
         };
-        let key = (agent_key, page.title.clone());
+        let scope = page_index::group_scope(
+            &page.id,
+            &page.project,
+            agent_key,
+            page.from_teammate.is_some(),
+        );
+        let key = (scope, page.title.clone());
         match by_group.get_mut(&key) {
-            Some((existing_local, existing)) => {
-                let versions = existing.versions.max(page.versions);
-                let pinned = existing.pinned || page.pinned;
-                let replace = page.shown_at > existing.shown_at
-                    || (page.shown_at == existing.shown_at && is_local && !*existing_local);
+            Some(entry) => {
+                entry.seen_ids.insert(page.id.clone());
+                let versions = entry
+                    .page
+                    .versions
+                    .max(page.versions)
+                    .max(entry.seen_ids.len() as u64);
+                let pinned = entry.page.pinned || page.pinned;
+                let shared = entry.page.shared.clone().or_else(|| page.shared.clone());
+                let replace = page.shown_at > entry.page.shown_at
+                    || (page.shown_at == entry.page.shown_at && is_local && !entry.is_local);
                 if replace {
-                    *existing = page;
-                    *existing_local = is_local;
+                    entry.page = page;
+                    entry.is_local = is_local;
                 }
-                existing.versions = versions;
-                existing.version = versions;
-                existing.latest_id = existing.id.clone();
-                existing.pinned = pinned;
+                entry.page.versions = versions;
+                entry.page.version = versions;
+                entry.page.latest_id = entry.page.id.clone();
+                entry.page.pinned = pinned;
+                if entry.page.shared.is_none() {
+                    entry.page.shared = shared;
+                }
             }
             None => {
-                by_group.insert(key, (is_local, page));
+                let mut seen_ids = HashSet::new();
+                seen_ids.insert(page.id.clone());
+                by_group.insert(
+                    key,
+                    GroupEntry {
+                        is_local,
+                        page,
+                        seen_ids,
+                    },
+                );
             }
         }
     }
-    let mut merged: Vec<ListedPage> = by_group.into_values().map(|(_, page)| page).collect();
+    let mut merged: Vec<ListedPage> = by_group.into_values().map(|entry| entry.page).collect();
     merged.sort_by_key(|page| (!page.pinned, Reverse(page.shown_at)));
     merged.truncate(limit);
     merged
@@ -524,14 +812,42 @@ fn sync_targets(
         }
     }
     if !project.is_empty() {
-        if let Some(info) = core
-            .workspaces()
-            .projects()
-            .into_iter()
+        let projects = core.workspaces().projects();
+        let matched_info = projects
+            .iter()
             .find(|info| core.workspaces().project_of(&info.path) == project)
-        {
-            if let Some(home) = core.hosts().copies.home_of(core, &info) {
+            .cloned();
+        let (identity, root_commit) = if let Some(info) = matched_info.as_ref() {
+            if let Some(home) = core.hosts().copies.home_of(core, info) {
                 targets.insert(home.host);
+            }
+            (
+                info.identity.clone(),
+                crate::git::remote::root_commit(&info.path.to_string_lossy()),
+            )
+        } else {
+            let markers = project_repo_markers(core, project);
+            if let Some(by_repo) = projects.iter().find(|info| {
+                markers.0.is_some() && info.identity == markers.0
+                    || markers.1.is_some()
+                        && crate::git::remote::root_commit(&info.path.to_string_lossy())
+                            == markers.1
+            }) {
+                if let Some(home) = core.hosts().copies.home_of(core, by_repo) {
+                    targets.insert(home.host);
+                }
+            }
+            markers
+        };
+        if targets.is_empty() && (identity.is_some() || root_commit.is_some()) {
+            for link in core.remote().links() {
+                if core.hosts().copies.has_repo(
+                    &link.id,
+                    identity.as_deref(),
+                    root_commit.as_deref(),
+                ) {
+                    targets.insert(link.id);
+                }
             }
         }
     }
@@ -602,12 +918,12 @@ fn local_project_path(
         }
         if let Some(foreign) = core.hosts().team.get_any(candidate) {
             if !foreign.project.is_empty() {
-                return Some(foreign.project);
+                return Some(core.workspaces().project_of(Path::new(&foreign.project)));
             }
         }
         if let Some(named) = core.names().get(candidate) {
             if !named.project.is_empty() {
-                return Some(named.project);
+                return Some(core.workspaces().project_of(Path::new(&named.project)));
             }
         }
     }
@@ -624,6 +940,40 @@ fn local_project_path(
         }
     }
     None
+}
+
+/// Resolves every local project path (registered workspace project plus any `host-projects/`
+/// worker clones stored in `page_index`) matching the requested repo markers or lead agent.
+fn matching_local_projects(
+    core: &Core,
+    lead_agent_id: Option<&str>,
+    identity: Option<&str>,
+    root_commit: Option<&str>,
+) -> Vec<String> {
+    let mut projects = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(primary) = local_project_path(core, None, lead_agent_id, identity, root_commit) {
+        if !primary.is_empty() && seen.insert(primary.clone()) {
+            projects.push(primary);
+        }
+    }
+    if identity.is_some() || root_commit.is_some() {
+        if let Ok(indexed) = core.harness().page_index.distinct_projects() {
+            for path in indexed {
+                if path.is_empty() || seen.contains(&path) {
+                    continue;
+                }
+                let (path_id, path_root) = project_repo_markers(core, &path);
+                let id_match = identity.is_some() && path_id.as_deref() == identity;
+                let root_match =
+                    !id_match && root_commit.is_some() && path_root.as_deref() == root_commit;
+                if (id_match || root_match) && seen.insert(path.clone()) {
+                    projects.push(path);
+                }
+            }
+        }
+    }
+    projects
 }
 
 fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
@@ -652,6 +1002,9 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
         .unwrap_or_else(|| meta.name.clone());
     let index = &core.harness().page_index;
     if index.has_page(&meta.id) {
+        if !project.is_empty() {
+            let _ = index.backfill_project(&meta.id, &project);
+        }
         let _ = index.shown_again(&meta.id, meta.ask, true, Some(&meta.title));
     } else {
         let shown = page_index::Shown {

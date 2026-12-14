@@ -178,9 +178,7 @@ impl Pages {
     }
 
     pub(crate) fn pinned_now(&mut self, id: &str, pinned: bool) {
-        let group = self
-            .page(id)
-            .map(|p| (p.agent_id.clone(), p.agent.clone(), p.title.clone()));
+        let target = self.page(id).cloned();
         for list in self
             .listed
             .values_mut()
@@ -190,13 +188,9 @@ impl Pages {
             let mut changed = false;
             for page in list.iter_mut() {
                 let matches = page.id == id
-                    || group.as_ref().is_some_and(|(agent_id, agent, title)| {
-                        if !agent_id.is_empty() && !page.agent_id.is_empty() {
-                            page.agent_id == *agent_id && page.title == *title
-                        } else {
-                            !agent.is_empty() && page.agent == *agent && page.title == *title
-                        }
-                    });
+                    || target
+                        .as_ref()
+                        .is_some_and(|known| same_page_group(page, known));
                 if matches && page.pinned != pinned {
                     page.pinned = pinned;
                     changed = true;
@@ -304,11 +298,7 @@ impl Workbench {
                             .map(|listed| listed.title.clone())
                             .or_else(|| title.clone())
                             .unwrap_or_default();
-                        let group = page
-                            .page
-                            .as_ref()
-                            .filter(|listed| !listed.title.is_empty())
-                            .map(|listed| (listed.agent_id.clone(), listed.title.clone()));
+                        let group = page.page.as_ref().and_then(artifact_group_key);
                         let session_target = bench.chat_target(&agent);
                         if let Some(listed) = page.page.clone() {
                             let project = listed.project.clone();
@@ -592,16 +582,17 @@ impl Workbench {
             let Some(strip) = strip else {
                 return (false, false, false);
             };
+            let canonical_group = artifact_group_key(page);
             let matched = strip.tabs.iter().find(|tab| {
                 let id_match = tab
                     .local_file
                     .as_deref()
                     .and_then(sikemux_pages::page_id_of)
                     == Some(page.id.as_str());
-                let group_match = tab
-                    .artifact_group
-                    .as_ref()
-                    .is_some_and(|(owner, title)| *owner == page.agent_id && *title == page.title);
+                let group_match = tab.artifact_group.as_ref().is_some_and(|group| {
+                    canonical_group.as_ref() == Some(group)
+                        || (group.0 == page.agent_id && group.1 == page.title)
+                });
                 id_match || group_match
             });
             matched.map_or((false, false, false), |tab| (true, tab.pinned, tab.active))
@@ -650,11 +641,9 @@ impl Workbench {
                     .map(|p| p.title.clone())
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| tab.title.clone());
-                let agent_id = tab
-                    .artifact_group
-                    .as_ref()
-                    .map(|(owner, _)| owner.clone())
-                    .or_else(|| listed.map(|p| p.agent_id.clone()))
+                let agent_id = listed
+                    .map(|p| p.agent_id.clone())
+                    .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| agent.to_owned());
                 let agent_name = listed.map(|p| p.agent.clone()).unwrap_or_default();
                 Some(SessionArtifact {
@@ -895,15 +884,32 @@ fn folder_of(project: &ProjectInfo) -> String {
     project.path.to_string_lossy().into_owned()
 }
 
+/// Canonical version-group key shared by artifact lists, desk tabs, and review pins:
+/// project-scoped artifacts group by `(project, title)` across all workers; received items stay
+/// distinct by id; legacy unscoped items fall back to their agent.
+pub(crate) fn artifact_group_key(page: &ListedPage) -> Option<(String, String)> {
+    if page.title.is_empty() {
+        return None;
+    }
+    let scope = if page.from_teammate.is_some() {
+        format!("received:{}", page.id)
+    } else if !page.project.is_empty() {
+        format!("project:{}", page.project)
+    } else if !page.agent_id.is_empty() {
+        format!("agent:{}", page.agent_id)
+    } else if !page.agent.is_empty() {
+        format!("agent:{}", page.agent)
+    } else {
+        return None;
+    };
+    Some((scope, page.title.clone()))
+}
+
 fn same_page_group(a: &ListedPage, b: &ListedPage) -> bool {
     if a.id == b.id {
         return true;
     }
-    if !a.agent_id.is_empty() && !b.agent_id.is_empty() {
-        a.agent_id == b.agent_id && a.title == b.title
-    } else {
-        !a.agent.is_empty() && a.agent == b.agent && a.title == b.title
-    }
+    artifact_group_key(a).is_some_and(|key| Some(key) == artifact_group_key(b))
 }
 
 fn sort_listed_vec(pages: &mut [ListedPage]) {
@@ -998,5 +1004,52 @@ mod tests {
         let had_again = upsert_listed_vec(&mut pages, fresh.clone());
         assert!(had_again);
         assert_eq!(pages.len(), 2);
+    }
+
+    #[test]
+    fn upsert_listed_merges_versions_from_different_workers_in_same_project() {
+        let entoma_v1 = page(
+            "66f5b65c0bc64d388d8774c3f9660569",
+            "agent-entoma",
+            "The Agentic Delivery Loop",
+            100,
+            true,
+            PageLife::Goes { at: 999 },
+        );
+        let mut aomine_v2 = page(
+            "c9d2457fa6b94acc930388e5d5095e2b",
+            "agent-aomine",
+            "The Agentic Delivery Loop",
+            200,
+            true,
+            PageLife::Goes { at: 999 },
+        );
+        aomine_v2.version = 2;
+        aomine_v2.versions = 2;
+
+        let mut other_project = page(
+            "aaaaaaaabbbbbbbbccccccccdddddddd",
+            "agent-aomine",
+            "The Agentic Delivery Loop",
+            150,
+            false,
+            PageLife::Goes { at: 999 },
+        );
+        other_project.project = "/proj/other".to_owned();
+
+        assert_eq!(
+            artifact_group_key(&entoma_v1),
+            artifact_group_key(&aomine_v2)
+        );
+        assert_ne!(
+            artifact_group_key(&entoma_v1),
+            artifact_group_key(&other_project)
+        );
+
+        let mut pages = vec![entoma_v1, other_project];
+        upsert_listed_vec(&mut pages, aomine_v2.clone());
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].id, aomine_v2.id);
+        assert_eq!(pages[1].project, "/proj/other");
     }
 }

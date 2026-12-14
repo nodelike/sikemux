@@ -184,10 +184,7 @@ impl Workbench {
                             return None;
                         }
                         let title = listed.as_ref().map(|it| it.title.clone());
-                        let group = listed
-                            .as_ref()
-                            .filter(|it| !it.title.is_empty())
-                            .map(|it| (it.agent_id.clone(), it.title.clone()));
+                        let group = listed.as_ref().and_then(super::artifact_group_key);
                         if let Some(listed) = listed {
                             bench.pages.upsert_page(at.place(), &agent, listed);
                             bench.redraw_pages(cx);

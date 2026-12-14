@@ -844,7 +844,7 @@ impl Workbench {
             .as_deref()
             .filter(|_| desk_open)
             .and_then(|shown| self.pages.older_version(shown))
-            .map(|page| (page.agent_id.clone(), page.title.clone()));
+            .and_then(crate::pages::artifact_group_key);
         let plan = plan_show_page(ShowPageInput {
             picture,
             quiet,
@@ -871,8 +871,14 @@ impl Workbench {
                         .map(|listed| listed.title.clone())
                         .unwrap_or_default()
                 };
-                let group = (!resolved_title.is_empty())
-                    .then(|| (owner_agent.clone(), resolved_title.clone()));
+                let group = page
+                    .page
+                    .as_ref()
+                    .and_then(crate::pages::artifact_group_key)
+                    .or_else(|| {
+                        (!resolved_title.is_empty())
+                            .then(|| (format!("agent:{owner_agent}"), resolved_title.clone()))
+                    });
                 let url = files.kept_url(&id, &page, true)?;
                 let engine = files.engine()?;
                 // The person reading an older version of this artifact stays on it.
