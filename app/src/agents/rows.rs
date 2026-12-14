@@ -1,5 +1,7 @@
 //! An agent as the rails and tabs show it, and which agents each place lists.
 
+use std::collections::HashSet;
+
 use gpui_kit::{AnyElement, App};
 use sikemux_calls::call;
 use sikemux_calls::workspace::PinnedParams;
@@ -238,17 +240,40 @@ impl Workbench {
     pub fn nameable_by(&self, agent: &str) -> Vec<(String, AgentRow)> {
         let own = self.agent_by_id(agent).map(|row| (row.place, row.project));
         let holds_own = |folded: &Folded| {
-            (folded.copies.iter())
-                .any(|copy| own.as_ref() == Some(&(copy.place.clone(), copy.project.clone())))
+            (folded.copies.iter()).any(|copy| {
+                own.as_ref() == Some(&(copy.place.clone(), copy.project.clone()))
+                    || self.view_at(&copy.place).is_some_and(|view| {
+                        view.inbox.remote_agents.iter().any(|remote| {
+                            remote.shown.agent_id == agent
+                                && remote.shown.project.as_deref() == Some(copy.project.as_str())
+                        })
+                    })
+            })
         };
         let mut folded = self.folded();
         folded.sort_by_key(|folded| !holds_own(folded));
-        (folded.into_iter())
-            .flat_map(|folded| {
-                (self.agents_of_folded(&folded).into_iter())
-                    .map(move |row| (folded.name.clone(), row))
-            })
-            .collect()
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for folded in folded {
+            for row in self.agents_of_folded(&folded) {
+                if seen.insert(row.id.clone()) {
+                    rows.push((folded.name.clone(), row));
+                }
+            }
+            for copy in &folded.copies {
+                let Some(view) = self.view_at(&copy.place) else {
+                    continue;
+                };
+                for row in remote_workers_in_project(view, &copy.project, |remote| {
+                    self.remote_worker_row(remote)
+                }) {
+                    if seen.insert(row.id.clone()) {
+                        rows.push((folded.name.clone(), row));
+                    }
+                }
+            }
+        }
+        rows
     }
 
     /// The rows the agent rail lists: this project's, or every project's.
@@ -575,6 +600,19 @@ pub fn worker(worker: &RemoteAgent) -> Option<AgentRow> {
     Some(row)
 }
 
+fn remote_workers_in_project(
+    view: &DeviceView,
+    project: &str,
+    mut to_row: impl FnMut(&RemoteAgent) -> Option<AgentRow>,
+) -> Vec<AgentRow> {
+    view.inbox
+        .remote_agents
+        .iter()
+        .filter(|remote| remote.shown.project.as_deref() == Some(project))
+        .filter_map(|remote| to_row(remote))
+        .collect()
+}
+
 impl AgentRow {
     /// The name drawn beside the title, which an untitled row already shows as its title.
     pub fn handle(&self) -> Option<&str> {
@@ -827,5 +865,38 @@ mod tests {
             agent_handle_in_view(&view, "agent-unknown-999999999999"),
             None
         );
+    }
+
+    #[test]
+    fn remote_workers_in_project_exposes_remote_worker_handles_for_chips() {
+        let mut view = empty_view();
+        let mut kalluto = shown_agent("agent-kalluto-1", Some("Kalluto"), false);
+        kalluto.project = Some("throne-sikemux".into());
+        let mut other = shown_agent("agent-other-2", Some("Other"), false);
+        other.project = Some("throne-other".into());
+        view.inbox.remote_agents = vec![
+            RemoteAgent {
+                host: "temple".into(),
+                host_id: "host-temple".into(),
+                reachable: true,
+                last_heard: None,
+                pressure_hint: None,
+                shown: kalluto,
+            },
+            RemoteAgent {
+                host: "temple".into(),
+                host_id: "host-temple".into(),
+                reachable: true,
+                last_heard: None,
+                pressure_hint: None,
+                shown: other,
+            },
+        ];
+
+        let rows = remote_workers_in_project(&view, "throne-sikemux", worker);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "agent-kalluto-1");
+        assert_eq!(rows[0].name.as_deref(), Some("Kalluto"));
+        assert_eq!(rows[0].place, Place::Account("host-temple".into()));
     }
 }

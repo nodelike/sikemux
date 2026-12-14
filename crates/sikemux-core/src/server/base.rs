@@ -20,7 +20,7 @@ use super::notify::Signal;
 use super::parts::Parts;
 use super::session::{self, Session};
 use super::spawn::{self, Ending};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sikemux_view::prefs::{Belongs, PreferenceChange};
 use sikemux_view::turn::TurnPhase;
@@ -322,6 +322,7 @@ pub(super) fn chat_above() -> ChatAbove {
         },
         locate_saved: saved::locate,
         note_elsewhere: team_told::note_elsewhere,
+        mention_elsewhere,
         find_elsewhere: |core, agent_id| Box::pin(super::hosts::peers::find(core, agent_id)),
         open_work: team_told::open_work,
         handoff_files: inbox::handoff_files,
@@ -947,5 +948,129 @@ fn signal_of(event: &Event) -> Option<Signal> {
             state: state.state,
         }),
         _ => None,
+    }
+}
+
+fn mention_elsewhere(
+    core: &Core,
+    caller: &str,
+    name: &str,
+) -> Option<sikemux_view::chat::NamedAgent> {
+    let projects = core.workspaces().projects();
+    let project_id = |raw: &str| {
+        projects
+            .iter()
+            .find(|project| project.id == raw || project.path == Path::new(raw))
+            .map(|project| project.id.as_str())
+    };
+    let caller_project = core
+        .workspaces()
+        .agent(caller)
+        .map(|agent| agent.project)
+        .or_else(|| {
+            core.hosts()
+                .team
+                .get_any(caller)
+                .and_then(|foreign| project_id(&foreign.project).map(str::to_owned))
+        });
+    let same_project = |foreign: &hosts::team::Foreign| {
+        caller_project.as_deref().is_some_and(|wanted| {
+            project_id(&foreign.project) == Some(wanted) || foreign.project == wanted
+        })
+    };
+    let foreign = core
+        .hosts()
+        .team
+        .all_including_closed()
+        .into_iter()
+        .filter(|foreign| foreign.name == name)
+        .find(|foreign| same_project(foreign))?;
+    let face = foreign
+        .said
+        .as_ref()
+        .and_then(|said| said.shown.face.clone())
+        .or_else(|| core.faces().of_closed(&foreign.agent_id));
+    Some(sikemux_view::chat::NamedAgent {
+        agent_id: foreign.agent_id,
+        name: foreign.name,
+        cli: Some(foreign.cli),
+        face,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::workspace::new_agent;
+    use crate::server::{BuildIdentity, ServerCore};
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    use sikemux_wire::protocol::{AgentStatus, PermissionMode};
+
+    #[tokio::test]
+    async fn mention_elsewhere_resolves_open_and_closed_remote_workers_in_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project_dir = dir.path().join("sikemux");
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        std::fs::create_dir_all(&other_dir).expect("other dir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let project = crate::server::workspace::add_project(
+            &core,
+            crate::server::workspace::AddProjectParams::at(project_dir.clone()),
+        )
+        .await
+        .expect("project");
+        let chief = new_agent(
+            "agent-chief".to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project_dir.clone(),
+            PermissionMode::WorkspaceWrite,
+        );
+        core.workspaces().put_agent(chief).expect("chief");
+
+        let kalluto = hosts::team::Foreign {
+            agent_id: "agent-kalluto".to_owned(),
+            host: "temple".to_owned(),
+            name: "Kalluto".to_owned(),
+            cli: "claude".to_owned(),
+            project: project_dir.to_string_lossy().into_owned(),
+            parent: Some("agent-chief".to_owned()),
+            role: hosts::team::Role::Worker,
+            status: AgentStatus::Working,
+            said: None,
+            active_at: Some(10),
+            last_heard: Some(10),
+            repo: None,
+            landed: None,
+            landed_head: None,
+            branch: None,
+            pending: None,
+        };
+        let stranger = hosts::team::Foreign {
+            agent_id: "agent-stranger".to_owned(),
+            name: "Stranger".to_owned(),
+            project: other_dir.to_string_lossy().into_owned(),
+            ..kalluto.clone()
+        };
+        core.hosts().team.add(kalluto);
+        core.hosts().team.add(stranger);
+
+        let open = mention_elsewhere(&core, "agent-chief", "Kalluto").expect("open remote worker");
+        assert_eq!(open.agent_id, "agent-kalluto");
+        assert_eq!(open.name, "Kalluto");
+        assert_eq!(open.cli.as_deref(), Some("claude"));
+
+        assert!(
+            mention_elsewhere(&core, "agent-chief", "Stranger").is_none(),
+            "workers from other projects must not match"
+        );
+
+        core.hosts().team.close("agent-kalluto");
+        let closed =
+            mention_elsewhere(&core, "agent-chief", "Kalluto").expect("closed remote worker");
+        assert_eq!(closed.agent_id, "agent-kalluto");
+        assert_eq!(closed.name, "Kalluto");
+        assert_eq!(closed.cli.as_deref(), Some("claude"));
     }
 }

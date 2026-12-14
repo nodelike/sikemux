@@ -168,6 +168,8 @@ pub struct ChatAbove {
     pub locate_saved: fn(&Core, &str, Option<&str>) -> Result<Saved, String>,
     /// The note for an agent on a linked host.
     pub note_elsewhere: fn(&Core, &str) -> Option<String>,
+    /// Resolves a team member on a linked host (open or closed) named `name` in `caller`'s project.
+    pub mention_elsewhere: fn(&Core, &str, &str) -> Option<sikemux_view::chat::NamedAgent>,
     /// Asks the linked hosts for an agent by id, name or `Name on host`, when none here goes by it.
     pub find_elsewhere: for<'a> fn(&'a Arc<Core>, &'a str) -> Doing<'a, ()>,
     /// The calls open to the person in the chat's project, what the chat waits on, and where
