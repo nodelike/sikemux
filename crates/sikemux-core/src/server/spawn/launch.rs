@@ -346,10 +346,8 @@ pub(super) fn start(
         let prompt = text_param(params, "prompt", MAX_PROMPT_BYTES)?.unwrap_or_default();
         let branch = checkout_branch(branch, Some(&task), prompt);
         let from = repo.map_or_else(|| cwd.clone(), |repo| cwd.join(repo));
-        let (checkout, tree_cwd) = match repo {
-            Some(_) => worktree::agent::cut_for_with(&from, &cwd, &branch, uncommitted)?,
-            None => worktree::agent::cut_or_snapshot_with(&from, &cwd, &branch, uncommitted)?,
-        };
+        let (checkout, tree_cwd) =
+            worktree::agent::cut_or_snapshot_with(&from, &cwd, &branch, uncommitted)?;
         (Unclaimed(Some(checkout)), tree_cwd)
     } else {
         (Unclaimed(None), cwd)

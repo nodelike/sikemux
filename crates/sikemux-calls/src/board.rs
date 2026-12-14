@@ -105,6 +105,12 @@ pub struct BoardCard {
     pub commits: Vec<CardCommit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulls: Vec<CardPull>,
+    /// Open ask / question IDs linked to this card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_asks: Vec<String>,
+    /// Derived Plane 1 needs-you flag (true when an active, non-snoozed ask waits on the person).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_you: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

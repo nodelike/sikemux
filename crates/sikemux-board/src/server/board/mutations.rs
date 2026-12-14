@@ -35,6 +35,8 @@ pub(super) fn new_card(core: &Core, id: u64, adding: Adding, maker: Option<Strin
         commits: Vec::new(),
         pulls: Vec::new(),
         asked: None,
+        active_asks: Vec::new(),
+        status_before_ask: None,
     }
 }
 
@@ -543,6 +545,8 @@ pub(super) fn change_in(
         }
         Some(CardStatus::Done) => {
             card.status = CardStatus::Done;
+            card.active_asks.clear();
+            card.status_before_ask = None;
             if let (None, By::Agent(agent)) = (holder(core, card), by) {
                 card.owner = Some(Owner::of(core, agent));
             }
@@ -553,6 +557,8 @@ pub(super) fn change_in(
     let now = epoch_ms();
     match changes.drop {
         Some(Dropping::Drop { why, instead }) => {
+            card.active_asks.clear();
+            card.status_before_ask = None;
             card.dropped = Some(CardDropped {
                 at: now,
                 by: dropper(core, by),

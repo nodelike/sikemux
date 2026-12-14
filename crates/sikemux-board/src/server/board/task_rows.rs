@@ -22,6 +22,8 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
     let proof = verifier::badge_for_card(board, card);
     let section = section(core, card, proof.as_ref());
     let asked = card.asked.as_ref();
+    let ask_ids = waiting_asks(core, card);
+    let needs_you = waits_on_person(core, card);
     let title = (asked.and_then(|asked| asked.name.clone()))
         .or_else(|| display_title(core, board, card))
         .unwrap_or_else(|| card.title.clone());
@@ -47,6 +49,10 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
         }),
         asked: asked.is_some(),
         proof,
+        task_id: Some(card.id),
+        work_id: Some(format!("#{}", card.id)),
+        ask_ids,
+        needs_you,
     }
 }
 

@@ -438,6 +438,10 @@ pub(crate) fn pause_project(core: &Core, old_root: &Path, old_worktrees: &Path) 
 }
 
 pub(crate) fn follow_projects(core: &Core) {
+    // Immediately sync workspace identities (`ws:<uuid>`) and Space bindings into boards & memory
+    // before background git discovery runs, so non-git projects never observe a cold folder key.
+    super::board::rekey(core);
+    super::memory::rekey(core, &[]);
     let Some(core) = core.arc() else {
         return;
     };
@@ -466,7 +470,10 @@ pub(crate) fn follow_projects(core: &Core) {
             }
         }
     });
-    tokio::task::spawn_blocking(move || {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn_blocking(move || {
         core.git()
             .watches
             .follow(|| core.workspaces().project_paths(), &changed);

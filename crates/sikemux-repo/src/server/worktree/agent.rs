@@ -105,6 +105,9 @@ pub fn cut_or_snapshot_with(
     branch: &str,
     uncommitted: bool,
 ) -> Result<(AgentWorktree, PathBuf), String> {
+    if !crate::git::is_git_repo(checkout) {
+        return super::snapshot::cut_snapshot(checkout, cwd, branch);
+    }
     match cut_for_with(checkout, cwd, branch, uncommitted) {
         Ok(cut) => Ok(cut),
         Err(error) if error.ends_with(NOT_IN_GIT) => {
@@ -293,6 +296,9 @@ fn read_back(cwd: &Path) -> Option<AgentWorktree> {
 /// The linked worktree `cwd` lies in, whoever made it. The main checkout's current branch stands
 /// in as its base.
 pub fn linked_at(cwd: &Path) -> Option<AgentWorktree> {
+    if !crate::git::is_git_repo(cwd) {
+        return None;
+    }
     let path = PathBuf::from(
         Git::quick(cwd)
             .trimmed(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
@@ -339,7 +345,8 @@ pub async fn for_agent(
     let cwd = agent.cwd.clone();
     let checkout = params.repo.unwrap_or_else(|| cwd.clone());
     let branch = branch_for(&params.message);
-    let (mut worktree, tree_cwd) = blocking(move || Ok(cut_for(&checkout, &cwd, &branch)?)).await?;
+    let (mut worktree, tree_cwd) =
+        blocking(move || Ok(cut_or_snapshot(&checkout, &cwd, &branch)?)).await?;
     checkout::claim(core, &mut worktree);
     warm_up(&worktree);
     let project = core
@@ -804,5 +811,38 @@ mod tests {
         );
         assert!(clean.path.join("obsolete.rs").exists());
         assert!(!clean.path.join("crates/sikemux-tui").exists());
+    }
+
+    #[test]
+    fn cut_or_snapshot_with_non_git_folder_and_subfolder_skips_git_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("product-ops");
+        let sub = workspace.join("q3-plan");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(workspace.join("README.md"), "# Product Ops\n").unwrap();
+        std::fs::write(sub.join("notes.md"), "roadmap draft\n").unwrap();
+
+        assert!(!crate::git::is_git_repo(&workspace));
+        assert!(linked_at(&workspace).is_none());
+
+        let (snap, snap_cwd) =
+            cut_or_snapshot_with(&workspace, &workspace, "feat/org-plan", false).unwrap();
+        assert!(snap.branch.starts_with("snapshot/"));
+        assert!(super::super::snapshot::is_snapshot(&snap.path));
+        assert_eq!(snap_cwd, snap.path);
+        assert_eq!(
+            std::fs::read_to_string(snap.path.join("README.md")).unwrap(),
+            "# Product Ops\n"
+        );
+
+        let (sub_snap, sub_cwd) =
+            cut_or_snapshot_with(&sub, &workspace, "feat/org-sub", false).unwrap();
+        assert!(sub_snap.branch.starts_with("snapshot/"));
+        assert!(super::super::snapshot::is_snapshot(&sub_snap.path));
+        assert_eq!(sub_cwd, sub_snap.path);
+        assert_eq!(
+            std::fs::read_to_string(sub_snap.path.join("notes.md")).unwrap(),
+            "roadmap draft\n"
+        );
     }
 }
