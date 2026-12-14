@@ -31,9 +31,7 @@ fn details_item(bench: WeakEntity<Workbench>, host: String) -> PopupMenuItem {
         .icon(Icon::Laptop)
         .on_click(move |_, _, cx| {
             let host = host.clone();
-            let _ = bench.update(cx, |bench, _| {
-                bench.open_hosts(Some(host));
-            });
+            let _ = bench.update(cx, |bench, cx| bench.open_hosts(Some(host), cx));
         })
 }
 

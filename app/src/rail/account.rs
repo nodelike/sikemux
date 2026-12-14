@@ -79,12 +79,9 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
             n!("Devices"),
             Icon::Laptop,
             None,
-            act(|bench, window, cx| {
-                if bench.settings.read(cx).is_open() {
-                    crate::settings::close(bench, window, cx);
-                }
+            act(|bench, _, cx| {
                 keymap::count(actions::FocusHosts::ID.name(), cx);
-                bench.open_hosts(None);
+                bench.open_hosts(None, cx);
             }),
         ),
         (

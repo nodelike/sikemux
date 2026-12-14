@@ -250,3 +250,33 @@ async fn opening_remote_worker_tab_keeps_tab_in_lead_project_and_closing_tab_kee
         "closing a remote worker viewer tab must not remove the remote worker"
     );
 }
+
+#[test]
+fn saved_swarm_and_devices_tabs_are_dropped_now_that_they_open_without_tabs() {
+    for kind in ["swarm", "hosts"] {
+        let mut pane = json!({ "type": "view", "id": "p1", "kind": kind, "target": "" });
+        assert!(
+            !keep_saved(&mut pane),
+            "a saved {kind} tab should not survive"
+        );
+    }
+    let mut split = json!({
+        "type": "split",
+        "id": "s1",
+        "dir": "row",
+        "panes": [
+            { "type": "view", "id": "p1", "kind": "terminal", "target": "t1" },
+            { "type": "view", "id": "p2", "kind": "swarm", "target": "" },
+        ],
+        "sizes": [50, 50],
+    });
+    assert!(keep_saved(&mut split));
+    let kept: Pane = serde_json::from_value(split).unwrap();
+    assert!(matches!(
+        kept,
+        Pane::View {
+            kind: PaneKind::Terminal,
+            ..
+        }
+    ));
+}

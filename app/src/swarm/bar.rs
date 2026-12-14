@@ -9,7 +9,7 @@ use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::ui;
 use crate::workbench::actions;
-use crate::workbench::{PartSet, Workbench};
+use crate::workbench::Workbench;
 
 pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let t = Tokens::get(cx);
@@ -28,10 +28,7 @@ pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     };
     let glyph = crate::tabs::glyph_chip("swarm", Icon::Agents, tip)
         .pressed(bench.swarm_in_front())
-        .on_click(cx.listener(|bench, _, _, cx| {
-            bench.open_swarm();
-            bench.redraw(PartSet::BAR | PartSet::STAGE, cx);
-        }));
+        .on_click(cx.listener(|bench, _, window, cx| bench.toggle_swarm(window, cx)));
     div()
         .relative()
         .child(glyph)

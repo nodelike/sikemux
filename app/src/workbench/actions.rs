@@ -111,9 +111,9 @@ commands! {
     };
     FocusFiles = "window.files" opens |bench, _, cx| bench.focus_files(cx);
     FocusAgents = "window.agents" opens Workbench::focus_agents;
-    FocusHosts = "window.hosts" opens |bench, _, _| bench.open_hosts(None);
+    FocusHosts = "window.hosts" opens |bench, _, cx| bench.open_hosts(None, cx);
     /// Every agent on every host, as a wall or a map.
-    FocusSwarm = "window.swarm" opens |bench, _, _| bench.open_swarm();
+    FocusSwarm = "window.swarm" opens |bench, _, cx| bench.open_swarm(cx);
     /// Stops every agent on every host, or lets them work again.
     ToggleFreeze = "swarm.freeze" acts |bench, _, cx| bench.toggle_freeze(cx);
     FocusPlaybook = "window.playbook" opens |bench, _, _| bench.open_playbook();

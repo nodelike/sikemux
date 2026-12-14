@@ -13,10 +13,11 @@ pub(crate) use bar::chip;
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::stage_screen::Screen;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, div, px, AnyElement, App, Context, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Styled,
+    IntoElement, KeyBinding, ParentElement, Styled, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
@@ -24,7 +25,6 @@ use sikemux_calls::swarm_safety::{
     FreezeAllParams, QueuedSpawnParams, SwarmSafetyConfigParams, UnfreezeAllParams,
 };
 use sikemux_calls::worktree::SyncAllWorktreesParams;
-use sikemux_view::layout::{OpenTab, PaneKind};
 use sikemux_view::swarm_safety::{SwarmAgentView, SwarmSafetyView};
 
 use crate::agents::rows::AgentRow;
@@ -108,7 +108,9 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             div()
                 .key_context(CONTEXT)
                 .track_focus(&page.focus)
-                .on_action(cx.listener(|bench, _: &Leave, _, cx| bench.leave_swarm_page(cx)))
+                .on_action(
+                    cx.listener(|bench, _: &Leave, window, cx| bench.leave_swarm_page(window, cx)),
+                )
                 .size_full()
                 .flex()
                 .flex_col()
@@ -192,7 +194,20 @@ fn header(bench: &Workbench, t: &Tokens, cx: &mut Context<Workbench>) -> AnyElem
         .child(div().flex_1())
         .child(grouping)
         .children((page.view.as_ref()).map(|view| sync_button(bench, view, t, cx)))
+        .child(close_button(cx))
         .into_any_element()
+}
+
+fn close_button(cx: &mut Context<Workbench>) -> AnyElement {
+    let keys = crate::keymap::hint(crate::workbench::actions::CloseTab::ID, cx)
+        .map_or_else(|| "Esc".to_owned(), |keys| t!("Esc / {keys}", keys = keys));
+    ui::IconButton::new(
+        "swarm-close",
+        Icon::Close,
+        t!("Close Swarm ({close_keys})", close_keys = keys),
+    )
+    .on_click(cx.listener(|bench, _, window, cx| bench.leave_screen(window, cx)))
+    .into_any_element()
 }
 
 /// How the swarm stands, in counts: "5 working · 1 needs you · 2 done · 1 in line".
@@ -313,18 +328,21 @@ fn sync_button(
 }
 
 impl Workbench {
-    /// Opens the Swarm page in the strip in front.
-    pub fn open_swarm(&mut self) {
-        if let Some(strip) = self.strip() {
-            self.open_in_front(OpenTab::new(strip.at(), PaneKind::Swarm, ""));
+    /// Shows the Swarm page in the stage's place, without a tab.
+    pub fn open_swarm(&mut self, cx: &mut Context<Self>) {
+        self.show_screen(Screen::Swarm, cx);
+    }
+
+    /// Opens the Swarm page, or closes it while it is shown.
+    pub fn toggle_swarm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.swarm_in_front() {
+            true => self.leave_screen(window, cx),
+            false => self.open_swarm(cx),
         }
-        self.watch_swarm();
     }
 
     pub fn swarm_in_front(&self) -> bool {
-        self.tab().is_some_and(|tab| {
-            crate::panes::views(&tab.pane).any(|view| view.kind == PaneKind::Swarm)
-        })
+        self.screen() == Some(Screen::Swarm)
     }
 
     /// Keeps the swarm watched while its page is in front and lets go of it once it is not:
@@ -354,28 +372,13 @@ impl Workbench {
         }
     }
 
-    /// Closes the page in front: its tab, or its pane alone where it sits beside others.
-    fn close_swarm_page(&self) {
-        let (Some(strip), Some(tab)) = (self.strip(), self.tab()) else {
-            return;
-        };
-        let views: Vec<_> = crate::panes::views(&tab.pane).collect();
-        let Some(page) = views.iter().find(|view| view.kind == PaneKind::Swarm) else {
-            return;
-        };
-        match views.len() {
-            1 => self.close_tabs(&strip, std::slice::from_ref(&tab.id)),
-            _ => self.close_pane(&self.target(), &strip, &tab.id, page.id),
-        }
-    }
-
     /// What Escape does on the page: puts an agent's card away while one is up on the map, then
     /// closes the page.
-    fn leave_swarm_page(&mut self, cx: &mut Context<Self>) {
+    fn leave_swarm_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.swarm.map.chosen.take().is_some() {
             return self.parts.redraw_stage(cx);
         }
-        self.close_swarm_page();
+        self.leave_screen(window, cx);
     }
 
     /// Opens agent `id`'s chat, on the host it runs on.

@@ -949,9 +949,7 @@ impl Workbench {
     pub(crate) fn focus_view(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let here = self.place() == crate::hosts::Place::This;
         match self.tab().and_then(|tab| view_in(&tab.pane, id)) {
-            Some(Pane::View { kind, target, .. })
-                if here || matches!(kind, PaneKind::Hosts | PaneKind::Swarm) =>
-            {
+            Some(Pane::View { kind, target, .. }) if here => {
                 crate::pane_kind::focus(*kind, self, target, window, cx)
             }
             _ if !here => self.keys.focus.focus(window, cx),

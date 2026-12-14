@@ -80,6 +80,7 @@ mod skeleton;
 mod skills_added;
 mod snapshot;
 mod spaces;
+mod stage_screen;
 pub mod star;
 mod stash;
 mod swarm;

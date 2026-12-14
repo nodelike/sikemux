@@ -406,9 +406,7 @@ fn fitted(
         | PaneKind::Git
         | PaneKind::ProjectSettings
         | PaneKind::InstallSikemux
-        | PaneKind::Stash
-        | PaneKind::Hosts
-        | PaneKind::Swarm => true,
+        | PaneKind::Stash => true,
     };
     let shown = |kind: PaneKind, target: &str| shown_in(None, kind, target);
     layout.mods.retain(|agent, mods| {
@@ -1234,9 +1232,7 @@ pub(crate) async fn lay_out_carried(
         | PaneKind::Files
         | PaneKind::Git
         | PaneKind::ProjectSettings
-        | PaneKind::Stash
-        | PaneKind::Hosts
-        | PaneKind::Swarm => true,
+        | PaneKind::Stash => true,
     };
     let mut carried = Vec::new();
     for mut tab in tabs {

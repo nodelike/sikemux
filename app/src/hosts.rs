@@ -1028,7 +1028,7 @@ impl Workbench {
             gpui_kit::component::button::Button::new("open-account-devices")
                 .label(t!("Open Devices"))
                 .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |bench, _| bench.open_hosts(None));
+                    let _ = weak.update(cx, |bench, cx| bench.open_hosts(None, cx));
                     note.update(cx, |note, cx| note.dismiss(window, cx));
                 })
         });

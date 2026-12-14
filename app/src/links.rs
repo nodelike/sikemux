@@ -167,7 +167,7 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
         return bench.open_task(id, cx);
     }
     if let Some(host) = hosts_link(link) {
-        return bench.open_hosts(Some(host).filter(|host| !host.is_empty()));
+        return bench.open_hosts(Some(host).filter(|host| !host.is_empty()), cx);
     }
     if let Some((page, ask)) = artifact_link(link) {
         return match ask.filter(|ask| bench.call_at(ask).is_some()) {
