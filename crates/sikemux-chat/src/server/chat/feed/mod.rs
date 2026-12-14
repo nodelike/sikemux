@@ -1720,9 +1720,10 @@ impl super::find::Rows for FindRows<'_> {
                         return Ok((Vec::new(), true));
                     };
                     match source.read_batch(side, budget as u64) {
-                        Ok((events, ask, beyond, boundary)) if source.still_current() => {
-                            let rows = sikemux_fold::rows_for_find(&events, side, ask, ctx);
-                            Ok((rows, beyond, boundary))
+                        Ok(batch) if source.still_current() => {
+                            let rows =
+                                sikemux_fold::rows_for_find(&batch.events, side, batch.ask, ctx);
+                            Ok((rows, batch.beyond, batch.boundary))
                         }
                         Ok(_) => Err(None),
                         Err(_) if !source.still_current() => Err(None),

@@ -66,6 +66,14 @@ pub(in super::super) struct FindSource {
     tail: Vec<(u64, ChatEvent)>,
 }
 
+/// One chunk of history events read for full-session find.
+pub(in super::super) struct FindBatch {
+    pub(in super::super) events: Vec<(u64, ChatEvent)>,
+    pub(in super::super) ask: Option<u64>,
+    pub(in super::super) beyond: bool,
+    pub(in super::super) boundary: u64,
+}
+
 impl FindSource {
     pub(in super::super) fn preload(&self) -> Result<(), String> {
         if let Some(reader) = &self.reader {
@@ -78,16 +86,20 @@ impl FindSource {
         self.reader.as_ref().is_none_or(Reader::still_current)
     }
 
-    /// Reads the next chunk of events for `side` up to `budget` raw bytes, returning
-    /// `(events, opening_ask, beyond, next_boundary)`.
+    /// Reads the next chunk of events for `side` up to `budget` raw bytes.
     pub(in super::super) fn read_batch(
         &self,
         side: PageOf,
         budget: u64,
-    ) -> Result<(Vec<(u64, ChatEvent)>, Option<u64>, bool, u64), String> {
+    ) -> Result<FindBatch, String> {
         let (lo, hi, beyond) = self.plan_bounds(side, budget);
         if lo >= hi {
-            return Ok((Vec::new(), None, false, lo));
+            return Ok(FindBatch {
+                events: Vec::new(),
+                ask: None,
+                beyond: false,
+                boundary: lo,
+            });
         }
         let mut events = match &self.reader {
             Some(reader) if lo < self.on_disk => reader
@@ -97,7 +109,7 @@ impl FindSource {
         };
         if hi > self.on_disk && !self.tail.is_empty() {
             let start = self.tail.partition_point(|(index, _)| *index < lo);
-            for (index, event) in &self.tail[start..] {
+            for (index, event) in self.tail.get(start..).unwrap_or_default() {
                 if *index >= hi {
                     break;
                 }
@@ -109,7 +121,12 @@ impl FindSource {
             PageOf::Before(_) => lo,
             PageOf::After(_) | PageOf::From(_) => hi.saturating_sub(1),
         };
-        Ok((events, ask, beyond, boundary))
+        Ok(FindBatch {
+            events,
+            ask,
+            beyond,
+            boundary,
+        })
     }
 
     fn plan_bounds(&self, side: PageOf, budget: u64) -> (u64, u64, bool) {
@@ -121,7 +138,10 @@ impl FindSource {
                 }
                 let pos = self.points.partition_point(|&(index, _, _)| index < before);
                 let point = self.points.get(pos).map(|&(index, at, _)| (index, at));
-                let turn = self.points[pos..]
+                let turn = self
+                    .points
+                    .get(pos..)
+                    .unwrap_or_default()
                     .iter()
                     .find(|&&(_, _, starts)| starts)
                     .map(|&(index, at, _)| (index, at));
@@ -130,8 +150,9 @@ impl FindSource {
                     (_, Some(p)) => p,
                     _ => (self.next, self.end_bytes),
                 };
+                let before_points = self.points.get(..pos).unwrap_or_default();
                 let (mut turn_lo, mut piece_lo) = (None, None);
-                for &(index, at, starts) in self.points[..pos].iter().rev() {
+                for &(index, at, starts) in before_points.iter().rev() {
                     if to.saturating_sub(at) > budget {
                         break;
                     }
@@ -142,7 +163,7 @@ impl FindSource {
                 }
                 let lo = turn_lo
                     .or(piece_lo)
-                    .or_else(|| self.points[..pos].last().map(|&(index, _, _)| index))
+                    .or_else(|| before_points.last().map(|&(index, _, _)| index))
                     .unwrap_or(self.first);
                 (lo, hi, lo > self.first)
             }
@@ -156,14 +177,15 @@ impl FindSource {
             return (self.next, self.next, false);
         }
         let pos = self.points.partition_point(|&(index, _, _)| index <= from);
-        let start = self.points[..pos]
+        let before_points = self.points.get(..pos).unwrap_or_default();
+        let start = before_points
             .iter()
             .rev()
             .find(|&&(_, _, starts)| starts)
-            .or_else(|| self.points[..pos].last())
+            .or_else(|| before_points.last())
             .map_or((self.first, 0), |&(index, at, _)| (index, at));
         let mut hi = self.next;
-        for &(index, at, _) in &self.points[pos..] {
+        for &(index, at, _) in self.points.get(pos..).unwrap_or_default() {
             if at.saturating_sub(start.1) > budget {
                 hi = index;
                 break;
@@ -174,7 +196,10 @@ impl FindSource {
 
     fn opening_ask(&self, lo: u64) -> Option<u64> {
         let pos = self.points.partition_point(|&(index, _, _)| index <= lo);
-        let opened = self.points[..pos]
+        let opened = self
+            .points
+            .get(..pos)
+            .unwrap_or_default()
             .iter()
             .rev()
             .find(|&&(_, _, starts)| starts)

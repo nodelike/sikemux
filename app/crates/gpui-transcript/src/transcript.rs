@@ -349,7 +349,10 @@ impl<R: Row> Transcript<R> {
         let hit = self.hits.get(self.current)?;
         let (row_ix, doc) = (hit.at.0, hit.at.1);
         let first = self.hits.partition_point(|h| h.at.0 < row_ix);
-        let nth = self.hits[first..self.current]
+        let nth = self
+            .hits
+            .get(first..self.current)
+            .unwrap_or_default()
             .iter()
             .filter(|before| before.at.0 == row_ix && before.at.1 == doc)
             .count();
@@ -361,7 +364,10 @@ impl<R: Row> Transcript<R> {
         let hit = self.hits.get(at)?;
         let (row_ix, doc_ix) = (hit.at.0, hit.at.1);
         let first = self.hits.partition_point(|h| h.at.0 < row_ix);
-        let nth = self.hits[first..at]
+        let nth = self
+            .hits
+            .get(first..at)
+            .unwrap_or_default()
             .iter()
             .filter(|before| before.at.0 == row_ix && before.at.1 == doc_ix)
             .count();
@@ -387,7 +393,7 @@ impl<R: Row> Transcript<R> {
         let from = self.hits.partition_point(|hit| hit.at.0 < ix);
         let mut seen = 0;
         let mut last_in_doc = None;
-        for (offset, hit) in self.hits[from..].iter().enumerate() {
+        for (offset, hit) in self.hits.get(from..).unwrap_or_default().iter().enumerate() {
             if hit.at.0 != ix {
                 break;
             }
@@ -442,7 +448,7 @@ impl<R: Row> Transcript<R> {
         let from = self.hits.partition_point(|hit| hit.at.0 < ix);
         let mut seen = 0;
         let mut target = None;
-        for (offset, hit) in self.hits[from..].iter().enumerate() {
+        for (offset, hit) in self.hits.get(from..).unwrap_or_default().iter().enumerate() {
             if hit.at.0 != ix {
                 break;
             }
@@ -677,8 +683,8 @@ impl<R: Row> Transcript<R> {
         } else if let Some(anchored) = self.anchor.as_ref().and_then(|a| self.index_of(a)) {
             self.current = anchored;
             if self.lit.is_none() {
-                if let Some(chase) = self.chasing.as_mut() {
-                    chase.hit = self.hits[anchored].clone();
+                if let (Some(chase), Some(hit)) = (self.chasing.as_mut(), self.hits.get(anchored)) {
+                    chase.hit = hit.clone();
                 }
             }
         } else if !self.landed {
@@ -1261,13 +1267,11 @@ impl<R: Row> Render for Transcript<R> {
                     shown: this.shown.clone(),
                     hits: {
                         let from = this.hits.partition_point(|hit| hit.at.0 < ix);
-                        let to = from
-                            + this.hits[from..]
-                                .iter()
-                                .take_while(|hit| hit.at.0 == ix)
-                                .count();
-                        this.hits[from..to]
+                        this.hits
+                            .get(from..)
+                            .unwrap_or_default()
                             .iter()
+                            .take_while(|hit| hit.at.0 == ix)
                             .enumerate()
                             .map(|(offset, hit)| {
                                 let (_, doc, block, n) = hit.at;

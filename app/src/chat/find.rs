@@ -149,36 +149,20 @@ impl WholeChat {
 
         let mut jump_to = None;
         if !self.landed && !self.hits.is_empty() {
-            if !detached {
+            let already_on_newest =
+                !detached && local.is_some_and(|local| matches!(self.of(local), Some(0) | None));
+            if already_on_newest {
                 if let Some((row, part, nth)) = local {
-                    match self.of((row, part, nth)) {
-                        Some(0) | None => {
-                            self.anchor = Some(MatchAnchor {
-                                row: row.to_owned(),
-                                part: part.to_owned(),
-                                nth,
-                            });
-                            self.landed = true;
-                        }
-                        Some(_) => {
-                            self.anchor = self.anchor_of(0);
-                            self.landed = true;
-                            let hit = self.hits[0].clone();
-                            let nth = self.nth(&hit);
-                            jump_to = Some((hit, nth));
-                        }
-                    }
-                } else {
-                    self.anchor = self.anchor_of(0);
+                    self.anchor = Some(MatchAnchor {
+                        row: row.to_owned(),
+                        part: part.to_owned(),
+                        nth,
+                    });
                     self.landed = true;
-                    let hit = self.hits[0].clone();
-                    let nth = self.nth(&hit);
-                    jump_to = Some((hit, nth));
                 }
-            } else {
+            } else if let Some(hit) = self.hits.first().cloned() {
                 self.anchor = self.anchor_of(0);
                 self.landed = true;
-                let hit = self.hits[0].clone();
                 let nth = self.nth(&hit);
                 jump_to = Some((hit, nth));
             }
@@ -237,9 +221,11 @@ impl WholeChat {
             self.counting = false;
             return StepAction::FetchMore(from);
         };
+        let Some(hit) = self.hits.get(to).cloned() else {
+            return StepAction::Waiting;
+        };
         self.anchor = self.anchor_of(to);
         self.landed = true;
-        let hit = self.hits[to].clone();
         let nth = self.nth(&hit);
         StepAction::JumpTo { hit, nth }
     }
