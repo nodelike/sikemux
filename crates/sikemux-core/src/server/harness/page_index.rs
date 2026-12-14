@@ -1,10 +1,9 @@
 //! Every page an agent showed, findable again: one row per page, saying who showed it, in which
 //! project, when, and the ask or call it went with. Showing the same title again in the same
-//! project (even from another worker or worktree) makes a new version of that page. Pages expire
-//! on their own: a call's a day after the call settles, any other a week after it was last shown.
-//! Pinned pages surface at the top of lists.
+//! project (even from another worker or worktree) makes a new version of that page. Promoted pages
+//! stay permanently until deleted, and pinned pages surface at the top of lists.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -33,9 +32,6 @@ const DELIVERABLE_SHARES_VERSION: i64 = 6;
 const PROJECT_GROUPS_VERSION: i64 = 7;
 const ASSET_REF_ANCHORS_VERSION: i64 = 8;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-const CALL_PAGE_STAYS_MS: u64 = DAY_MS;
-const PAGE_STAYS_MS: u64 = 7 * DAY_MS;
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How many pages an agent's page_list gives.
 pub(crate) const MOST_LISTED: i64 = 50;
@@ -526,9 +522,9 @@ impl PageIndex {
         })
     }
 
-    /// Page `id` was shown again: its week starts over, and it goes with `ask` too when it went
-    /// with none. Its `at` (and optional `new_title`) moves on only when it is the latest version
-    /// and what it holds `changed`.
+    /// Page `id` was shown again: updates `seen`, and attaches `ask` when it went with none. Its
+    /// `at` (and optional `new_title`) moves on only when it is the latest version and what it
+    /// holds `changed`.
     pub(crate) fn shown_again(
         &self,
         id: &str,
@@ -947,7 +943,7 @@ impl PageIndex {
                         agent: row.get(3)?,
                         agent_id: row.get(4)?,
                         pinned: row.get(5)?,
-                        life: life_of(row, 6)?,
+                        life: PageLife::Kept,
                         version: row.get::<_, i64>(9)? as u64,
                         is_latest: false,
                     })
@@ -1009,7 +1005,7 @@ impl PageIndex {
                         agent: row.get(3)?,
                         agent_id: row.get(4)?,
                         pinned: row.get(5)?,
-                        life: life_of(row, 6)?,
+                        life: PageLife::Kept,
                         version: row.get::<_, i64>(9)? as u64,
                         is_latest: false,
                     })
@@ -1459,10 +1455,10 @@ impl PageIndex {
         pages: &Path,
     ) -> Result<(bool, bool), String> {
         self.with(|connection| {
-            let settled = settle(connection, open_calls).map_err(|error| error.to_string())?;
+            let _ = settle(connection, open_calls).map_err(|error| error.to_string())?;
             let (swept, removed_files) = sweep(connection, pages)?;
             let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            Ok((settled + swept > 0, removed_files))
+            Ok((swept > 0, removed_files))
         })
     }
 }
@@ -1804,7 +1800,7 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
         versions: row.get::<_, i64>(5)? as u64,
         latest_id: row.get(16)?,
         pinned: row.get(6)?,
-        life: life_of(row, 7)?,
+        life: PageLife::Kept,
         shared: match row.get::<_, Option<String>>(10)? {
             Some(link) => Some(PageShare {
                 url: crate::server::share::page::url(&link, &row.get::<_, String>(11)?),
@@ -1815,23 +1811,6 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
             None => None,
         },
         from_teammate,
-    })
-}
-
-/// How long the page in `row` stays, from its `call`, `settled` and `seen` columns,
-/// which start at column `from`.
-fn life_of(row: &rusqlite::Row, from: usize) -> rusqlite::Result<PageLife> {
-    let call: Option<String> = row.get(from)?;
-    let settled: Option<i64> = row.get(from + 1)?;
-    let seen: i64 = row.get(from + 2)?;
-    Ok(match (call, settled) {
-        (Some(_), None) => PageLife::WithCall,
-        (Some(_), Some(settled)) => PageLife::Goes {
-            at: settled as u64 + CALL_PAGE_STAYS_MS,
-        },
-        (None, _) => PageLife::Goes {
-            at: seen as u64 + PAGE_STAYS_MS,
-        },
     })
 }
 
@@ -1862,93 +1841,43 @@ fn settle(connection: &mut Connection, open_calls: &HashSet<String>) -> rusqlite
     Ok(marked)
 }
 
-struct SweepRow {
-    id: String,
-    life: PageLife,
-    is_shared: bool,
-    is_pinned: bool,
-    is_starred: bool,
-    work_id: Option<i64>,
-    asset_kind: AssetKind,
-    source_path: Option<String>,
-}
-
-/// Throws away artifact version groups whose time is up, with their files, and drops rows whose
-/// file is gone. Older versions stay alive while any version in their version group is still
-/// active. Work-linked and starred assets stay alive. Answers how many rows went and whether any
-/// page files were removed.
+/// Drops index rows whose underlying page file or unlinked source file is already gone on disk.
+/// Promoted pages and assets never auto-expire on age and stay until explicitly deleted.
 fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), String> {
-    let now = epoch_ms();
-    let scope_p = page_scope_sql("p");
-    let sql = format!(
-        "SELECT p.id, {scope_p}, p.title, p.call, p.settled, p.seen,
-            EXISTS(SELECT 1 FROM page_shares AS s
-                   WHERE s.scope = {scope_p} AND s.title = p.title),
-            p.pinned, p.starred, p.work_id, p.asset_kind, p.source_path, p.version_group
-         FROM pages AS p"
-    );
-    let rows: Vec<(String, SweepRow)> = connection
-        .prepare_cached(&sql)
+    let rows: Vec<(String, Option<i64>, AssetKind, Option<String>)> = connection
+        .prepare_cached("SELECT id, work_id, asset_kind, source_path FROM pages")
         .and_then(|mut statement| {
             statement
                 .query_map([], |row| {
-                    let scope: String = row.get(1)?;
-                    let title: String = row.get(2)?;
-                    let kind_raw: String = row.get(10)?;
-                    let group = row
-                        .get::<_, Option<String>>(12)?
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| format!("{scope}::{title}"));
+                    let kind_raw: String = row.get(2)?;
                     Ok((
-                        group,
-                        SweepRow {
-                            id: row.get::<_, String>(0)?,
-                            life: life_of(row, 3)?,
-                            is_shared: row.get::<_, bool>(6)?,
-                            is_pinned: row.get::<_, bool>(7)?,
-                            is_starred: row.get::<_, bool>(8)?,
-                            work_id: row.get(9)?,
-                            asset_kind: AssetKind::from_str_lossy(&kind_raw),
-                            source_path: row.get(11)?,
-                        },
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        AssetKind::from_str_lossy(&kind_raw),
+                        row.get(3)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<_>>()
         })
         .map_err(|error| error.to_string())?;
-    let mut groups: HashMap<String, Vec<SweepRow>> = HashMap::new();
-    for (group, row) in rows {
-        groups.entry(group).or_default().push(row);
-    }
     let mut gone = Vec::new();
-    let mut removed_files = false;
-    for group in groups.into_values() {
-        let alive = group.iter().any(|row| {
-            row.is_shared
-                || row.is_pinned
-                || row.is_starred
-                || row.work_id.is_some()
-                || !matches!(row.life, PageLife::Goes { at } if at <= now)
-        });
-        for row in group {
-            if !alive {
-                if row.asset_kind.is_stored_page() {
-                    crate::pages::remove_page_files(pages, &row.id);
-                    removed_files = true;
-                }
-                gone.push(row.id);
-            } else if row.asset_kind.is_stored_page() {
-                if crate::pages::page_file(pages, &row.id).is_none() {
-                    gone.push(row.id);
-                }
-            } else if row.work_id.is_none() {
-                if let Some(source_path) = row.source_path.as_deref() {
-                    if !Path::new(source_path).exists() {
-                        gone.push(row.id);
-                    }
+    let mut removed_stored = false;
+    for (id, work_id, asset_kind, source_path) in rows {
+        if asset_kind.is_stored_page() {
+            if crate::pages::page_file(pages, &id).is_none() {
+                removed_stored = true;
+                gone.push(id);
+            }
+        } else if work_id.is_none() {
+            if let Some(source_path) = source_path.as_deref() {
+                if !Path::new(source_path).exists() {
+                    gone.push(id);
                 }
             }
         }
+    }
+    if gone.is_empty() {
+        return Ok((0, false));
     }
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1975,11 +1904,11 @@ fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), Str
         }
     }
     tx.commit().map_err(|error| error.to_string())?;
-    Ok((gone.len(), removed_files))
+    Ok((gone.len(), removed_stored))
 }
 
-/// Indexes the pages kept before the index, then each hour marks the pages whose call settled,
-/// throws away those whose time is up, and reclaims unreferenced deduplicated assets.
+/// Indexes the pages kept before the index, then each hour cleans up dangling rows for deleted
+/// page files and reclaims unreferenced deduplicated assets.
 pub(crate) async fn serve(core: std::sync::Arc<super::Core>, data_dir: PathBuf) {
     let pages = data_dir.join(crate::pages::FOLDER);
     let mut ticker = tokio::time::interval(SWEEP_EVERY);

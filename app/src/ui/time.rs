@@ -253,12 +253,3 @@ pub fn left(until: u64) -> String {
         Left::Days(count) => t!("{count} days", count = count),
     }
 }
-
-/// The time [`left`] says, in a list's tight column: `5m`, `3h`, `2d`.
-pub fn left_short(until: u64) -> String {
-    match left_until(until) {
-        Left::Minutes(count) => t!("{count}m", count = count),
-        Left::Hours(count) => t!("{count}h", count = count),
-        Left::Days(count) => t!("{count}d", count = count),
-    }
-}
