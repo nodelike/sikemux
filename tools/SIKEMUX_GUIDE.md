@@ -391,12 +391,11 @@ the domain calls for it or user memory asks for it).
 
 ### Lifecycle & sharing
 
-Artifacts expire after a week (or a day after their `ask` settles); older
-versions stay alive as long as the latest version in the group does, and
-superseded snapshots are immutable. Showing the same title again creates a new
-version. `page_list` finds artifacts by title words (including any live `shared`
-link), or pass `id` to inspect one snapshot's metadata, version info, and text
-excerpt; `page_show` with `id` reopens one.
+Promoted artifacts stay permanently until explicitly deleted, and superseded
+snapshots remain immutable. Showing the same title again creates a new version.
+`page_list` finds artifacts by title words (including any live `shared` link),
+or pass `id` to inspect one snapshot's metadata, version info, and text excerpt;
+`page_show` with `id` reopens one.
 
 `page_share` creates or updates a public sealed `/p/<id>#<key>` link (key stays
 after `#`; title and sharer's name go unsealed, never email). Anyone with the

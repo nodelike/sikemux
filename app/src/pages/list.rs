@@ -70,7 +70,7 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     let in_front = in_front.as_deref().map(|id| bench.pages.listed_as(id));
     let open = bench.open_pages(&project.id, cx);
     let sections = partition_sections(found, &open);
-    let [from_teammates, pinned, working, shared, going] =
+    let [from_teammates, pinned, working, shared, recent] =
         arranged(bench, (place, folder, words), sections);
     let mut rows = |pages: Vec<&ListedPage>| {
         (pages.into_iter())
@@ -86,7 +86,7 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
         (t!("Starred").into(), rows(pinned)),
         (t!("Working").into(), rows(working)),
         (t!("Shared").into(), rows(shared)),
-        (t!("Expiring").into(), rows(going)),
+        (t!("Recent").into(), rows(recent)),
     ];
     let listed = searched::list(
         body,
@@ -328,12 +328,12 @@ mod tests {
     }
 
     #[test]
-    fn pinned_artifacts_appear_first_followed_by_working_shared_and_expiring() {
+    fn pinned_artifacts_appear_first_followed_by_working_shared_and_recent() {
         let pinned_open = sample(
             "3626a1c01bc04badb3b02e69eb3af812",
             "Multiplayer Multi-Agent Scale Benchmark",
             true,
-            PageLife::Goes { at: 9999 },
+            PageLife::Kept,
             false,
             300,
         );
@@ -341,7 +341,7 @@ mod tests {
             "ad6ecfe630924d5a876c16a107d6e051",
             "Dreaming in the Playbook: three directions",
             false,
-            PageLife::Goes { at: 9999 },
+            PageLife::Kept,
             false,
             500,
         );
@@ -349,15 +349,15 @@ mod tests {
             "78f0690063d44ce4b989c33f8dd45378",
             "Anthropic Antique",
             false,
-            PageLife::Goes { at: 9999 },
+            PageLife::Kept,
             true,
             400,
         );
-        let expiring = sample(
+        let recent_ordinary = sample(
             "2a0105f4c5724cdeb7df1eb8c300fb2e",
             "Digest 30 Nov",
             false,
-            PageLife::Goes { at: 9999 },
+            PageLife::Kept,
             false,
             200,
         );
@@ -365,7 +365,7 @@ mod tests {
             "981f1e56dc57458da467ffb8f9dad21f",
             "Composer model + effort picker",
             false,
-            PageLife::WithCall,
+            PageLife::Kept,
             false,
             100,
         );
@@ -374,14 +374,14 @@ mod tests {
             &pinned_open,
             &open_working,
             &shared_page,
-            &expiring,
+            &recent_ordinary,
             &with_call,
         ];
         let mut open = HashMap::new();
         open.insert(pinned_open.id.clone(), "agent-chief".to_owned());
         open.insert(open_working.id.clone(), "agent-chief".to_owned());
 
-        let [_from_teammates, pinned_section, working, shared, expiring_section] =
+        let [_from_teammates, pinned_section, working, shared, recent_section] =
             partition_sections(all, &open);
 
         assert_eq!(
@@ -400,11 +400,11 @@ mod tests {
             vec![shared_page.id.as_str()]
         );
         assert_eq!(
-            expiring_section
+            recent_section
                 .iter()
                 .map(|p| p.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![expiring.id.as_str(), with_call.id.as_str()]
+            vec![recent_ordinary.id.as_str(), with_call.id.as_str()]
         );
     }
 }

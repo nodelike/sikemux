@@ -478,7 +478,7 @@ pub(crate) async fn show_page(
         (false, _) => PAGE_NO_WINDOW,
     };
     let kept = format!(
-        "Sikemux keeps it as page {id} for a week, or a day after the call it goes with settles: page_list finds it and page_show with that id opens it again. To name it in a message to the person, link its title as [{title}]({uri}{id}); never write the bare id.",
+        "Sikemux keeps it as page {id} until you delete it: page_list finds it and page_show with that id opens it again. To name it in a message to the person, link its title as [{title}]({uri}{id}); never write the bare id.",
         id = page.id,
         title = page.title.replace(['[', ']'], ""),
         uri = sikemux_view::chat::ARTIFACT_URI,

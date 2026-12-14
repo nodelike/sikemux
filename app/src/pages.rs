@@ -654,7 +654,7 @@ impl Workbench {
                     agent_name,
                     shown_at: listed.map_or(0, |p| p.shown_at),
                     versions: listed.map_or(1, |p| p.versions),
-                    life: listed.map_or(PageLife::WithCall, |p| p.life),
+                    life: listed.map_or(PageLife::Kept, |p| p.life),
                     shared: listed.and_then(|p| p.shared.clone()),
                     is_open: true,
                     is_pinned: tab.pinned || listed.is_some_and(|p| p.pinned),
@@ -928,13 +928,9 @@ fn upsert_listed_vec(pages: &mut Vec<ListedPage>, page: ListedPage) -> bool {
     had_exact
 }
 
-/// How long Sikemux keeps a page, in a list's tight column: the time left, or when it was shown.
-pub(crate) fn life_words(life: PageLife, shown_at: u64) -> String {
-    match life {
-        PageLife::Kept => ui::time::age(shown_at),
-        PageLife::WithCall => t!("with its ask").into(),
-        PageLife::Goes { at } => t!("{left} left", left = ui::time::left_short(at)),
-    }
+/// How old a page is, in a list's tight column.
+pub(crate) fn life_words(_life: PageLife, shown_at: u64) -> String {
+    ui::time::age(shown_at)
 }
 
 #[cfg(test)]
@@ -1051,5 +1047,23 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].id, aomine_v2.id);
         assert_eq!(pages[1].project, "/proj/other");
+    }
+
+    #[test]
+    fn life_words_always_shows_relative_age_never_expiry_countdown() {
+        let two_hours_ago = ui::time::now_ms().saturating_sub(2 * 60 * 60 * 1000);
+        let expected = ui::time::age(two_hours_ago);
+        for life in [
+            PageLife::Kept,
+            PageLife::WithCall,
+            PageLife::Goes {
+                at: ui::time::now_ms().saturating_add(3 * 24 * 60 * 60 * 1000),
+            },
+        ] {
+            let label = life_words(life, two_hours_ago);
+            assert_eq!(label, expected);
+            assert!(!label.contains("left"));
+            assert!(!label.contains("ask"));
+        }
     }
 }

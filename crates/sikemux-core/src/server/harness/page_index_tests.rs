@@ -17,13 +17,23 @@ fn compressed_pages_index_backfill_and_sweep_cleanly() {
     assert_eq!(listed[0].id, published.id);
     assert_eq!(listed[0].title, "Compressed");
 
-    // Age the page past PAGE_STAYS_MS and sweep it away.
+    // Aging the page far past 60 days must not expire or delete it.
     index
         .with(|conn| {
             conn.execute("UPDATE pages SET seen = 0 WHERE id = ?1", [&published.id])
                 .map_err(|e| e.to_string())
         })
         .unwrap();
+    let (changed, removed_files) = index.settle_and_sweep(&HashSet::new(), &pages).unwrap();
+    assert!(!changed);
+    assert!(!removed_files);
+    assert!(crate::pages::page_file(&pages, &published.id).is_some());
+    let listed = index.list(&[], None, &HashSet::new(), 10).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].life, PageLife::Kept);
+
+    // Explicitly deleting the page file lets sweep drop the dangling index row cleanly.
+    crate::pages::remove_page_files(&pages, &published.id);
     let (changed, removed_files) = index.settle_and_sweep(&HashSet::new(), &pages).unwrap();
     assert!(changed);
     assert!(removed_files);
@@ -167,7 +177,7 @@ fn version_ordinals_and_versions_list_track_each_snapshot_accurately() {
 }
 
 #[test]
-fn group_linked_retention_keeps_old_versions_while_latest_lives_and_purges_group_together() {
+fn version_group_stays_permanently_even_after_aging() {
     let dir = tempfile::tempdir().unwrap();
     let pages = dir.path().join(crate::pages::FOLDER);
     let src = dir.path().join("plan.html");
@@ -190,10 +200,10 @@ fn group_linked_retention_keeps_old_versions_while_latest_lives_and_purges_group
             .unwrap();
     }
 
-    // Expire v1 only while v2 is still active: v1 must stay alive with its group.
+    // Aging both v1 and v2 far past 60 days must keep every version in the group.
     index
         .with(|conn| {
-            conn.execute("UPDATE pages SET seen = 0 WHERE id = ?1", [&v1.id])
+            conn.execute("UPDATE pages SET seen = 0", [])
                 .map_err(|e| e.to_string())
         })
         .unwrap();
@@ -202,29 +212,87 @@ fn group_linked_retention_keeps_old_versions_while_latest_lives_and_purges_group
     assert!(!removed_files);
     assert!(crate::pages::page_file(&pages, &v1.id).is_some());
     assert!(crate::pages::page_file(&pages, &v2.id).is_some());
-    assert_eq!(
-        index
-            .versions(&v2.id, &HashSet::new())
-            .unwrap()
-            .unwrap()
-            .versions
-            .len(),
-        2
-    );
+    let group = index.versions(&v2.id, &HashSet::new()).unwrap().unwrap();
+    assert_eq!(group.versions.len(), 2);
+    assert!(group.versions.iter().all(|v| v.life == PageLife::Kept));
+}
 
-    // Once v2 also expires, the whole group is purged together.
+#[test]
+fn promoted_artifacts_never_auto_expire_after_sixty_days() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = dir.path().join(crate::pages::FOLDER);
+    let index = PageIndex::new(Some(dir.path()));
+
+    let publish_one = |name: &str, title: &str, ask: Option<u64>| {
+        let src = dir.path().join(format!("{name}.html"));
+        std::fs::write(&src, format!("<p>{title}</p>")).unwrap();
+        let published = crate::pages::publish(&pages, &src, title).unwrap();
+        index
+            .add(&Shown {
+                id: published.id.clone(),
+                title: title.into(),
+                project: "/proj/sikemux".into(),
+                agent: "agent-chief".into(),
+                name: "Chief".into(),
+                ask,
+            })
+            .unwrap();
+        published.id
+    };
+
+    let pinned_id = publish_one("pinned", "Pinned Spec", None);
+    index.pin(&pinned_id, true).unwrap();
+
+    let working_id = publish_one("working", "Working Draft", None);
+    index.shown_again(&working_id, None, true, None).unwrap();
+
+    let shared_id = publish_one("shared", "Shared Report", None);
+    index
+        .shared(
+            &shared_id,
+            &Link {
+                id: "share-id".into(),
+                key: "share-key".into(),
+                theme: String::new(),
+                told: true,
+            },
+            None,
+        )
+        .unwrap();
+
+    let ask_id = publish_one("ask", "Ask Proposal", Some(42));
+    let ordinary_id = publish_one("ordinary", "Closed Ordinary Note", None);
+
+    let ninety_days_ago = epoch_ms().saturating_sub(90 * 24 * 60 * 60 * 1000) as i64;
     index
         .with(|conn| {
-            conn.execute("UPDATE pages SET seen = 0 WHERE id = ?1", [&v2.id])
-                .map_err(|e| e.to_string())
+            conn.execute(
+                "UPDATE pages SET at = ?1, seen = ?1, settled = CASE WHEN call IS NOT NULL THEN ?1 ELSE NULL END",
+                [ninety_days_ago],
+            )
+            .map_err(|e| e.to_string())
         })
         .unwrap();
+
     let (changed, removed_files) = index.settle_and_sweep(&HashSet::new(), &pages).unwrap();
-    assert!(changed);
-    assert!(removed_files);
-    assert!(crate::pages::page_file(&pages, &v1.id).is_none());
-    assert!(crate::pages::page_file(&pages, &v2.id).is_none());
-    assert!(index.versions(&v2.id, &HashSet::new()).unwrap().is_none());
+    assert!(!changed);
+    assert!(!removed_files);
+
+    let all_ids = [&pinned_id, &working_id, &shared_id, &ask_id, &ordinary_id];
+    for id in all_ids {
+        assert!(
+            crate::pages::page_file(&pages, id).is_some(),
+            "promoted page file {id} should not be deleted"
+        );
+    }
+
+    let listed = index
+        .list(&[], Some("/proj/sikemux"), &HashSet::new(), 50)
+        .unwrap();
+    assert_eq!(listed.len(), all_ids.len());
+    for page in &listed {
+        assert_eq!(page.life, PageLife::Kept);
+    }
 }
 
 #[test]

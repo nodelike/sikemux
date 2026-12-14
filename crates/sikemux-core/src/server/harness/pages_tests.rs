@@ -369,10 +369,7 @@ async fn library_returns_kept_worker_pages_through_canonicalized_project_path() 
 
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, page_id);
-    assert!(matches!(
-        listed[0].life,
-        sikemux_calls::harness::PageLife::Goes { .. }
-    ));
+    assert_eq!(listed[0].life, sikemux_calls::harness::PageLife::Kept);
 }
 
 #[tokio::test]
