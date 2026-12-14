@@ -675,42 +675,76 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             })
             .await
             .map_err(|error| error.to_string())?;
+            let sync_project = crate::server::caller::project_of(core, request);
+            crate::server::hosts::space_blobs::sync_put(
+                core,
+                caller_id.as_deref(),
+                &sync_project,
+                &meta.id,
+            )
+            .await;
             Ok(serde_json::to_value(meta).unwrap_or_else(|_| json!({})))
         }
         "blob_get" => {
             let id = str_param(&request.params, "id")?.to_owned();
+            if !blobs::is_sha256(&id) {
+                return Err("blob id must be 64 lowercase hex characters".into());
+            }
             let inline = request
                 .params
                 .get("inline")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let worker = core.clone();
-            let bytes = blocking(move || {
-                worker
-                    .space()
-                    .blobs()
-                    .get_bytes(&id, None)
-                    .map_err(crate::server::CoreError::from)
+            let id_check = id.clone();
+            let has_local = blocking(move || Ok(worker.space().blobs().has(&id_check)))
+                .await
+                .unwrap_or(false);
+            if !has_local {
+                let _ =
+                    crate::server::hosts::space_blobs::fetch_from_linked_hosts(core, &id).await;
+            }
+            let worker = core.clone();
+            let id_read = id.clone();
+            blocking(move || {
+                let pool = worker.space().blobs();
+                if let Some(path) = pool.local_path(&id_read) {
+                    let total = std::fs::metadata(&path)
+                        .map_err(|error| {
+                            crate::server::CoreError::from(format!(
+                                "could not read blob {id_read}: {error}"
+                            ))
+                        })?
+                        .len();
+                    let path_str = path.to_string_lossy().into_owned();
+                    if !inline || total > MAX_INLINE_BYTES as u64 {
+                        return Ok(json!({
+                            "bytes": total,
+                            "truncated": true,
+                            "path": path_str,
+                        }));
+                    }
+                    let bytes = std::fs::read(&path).map_err(|error| {
+                        crate::server::CoreError::from(format!(
+                            "could not read blob {id_read}: {error}"
+                        ))
+                    })?;
+                    return Ok(blob_inline_json(bytes, Some(path_str)));
+                }
+                let bytes = pool
+                    .get_bytes(&id_read, None)
+                    .map_err(crate::server::CoreError::from)?;
+                let total = bytes.len();
+                if !inline || total > MAX_INLINE_BYTES {
+                    return Ok(json!({
+                        "bytes": total,
+                        "truncated": true,
+                    }));
+                }
+                Ok(blob_inline_json(bytes, None))
             })
             .await
-            .map_err(|error| error.to_string())?;
-            let total = bytes.len();
-            if !inline || total > MAX_INLINE_BYTES {
-                return Ok(json!({
-                    "bytes": total,
-                    "truncated": true,
-                }));
-            }
-            match String::from_utf8(bytes) {
-                Ok(text) => Ok(json!({
-                    "bytes": total,
-                    "text": text,
-                })),
-                Err(error) => Ok(json!({
-                    "bytes": total,
-                    "base64": base64::engine::general_purpose::STANDARD.encode(error.into_bytes()),
-                })),
-            }
+            .map_err(|error| error.to_string())
         }
         "lease_acquire" => {
             let scope = parse_scope(core, request, true)?;
@@ -758,6 +792,27 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             "unknown space action '{other}'; use read, write, delete, list, blob_put, blob_get, lease_acquire, lease_renew, or lease_release"
         )),
     }
+}
+
+fn blob_inline_json(bytes: Vec<u8>, path: Option<String>) -> Value {
+    let total = bytes.len();
+    let mut out = Map::new();
+    out.insert("bytes".into(), json!(total));
+    if let Some(path) = path {
+        out.insert("path".into(), json!(path));
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => {
+            out.insert("text".into(), json!(text));
+        }
+        Err(error) => {
+            out.insert(
+                "base64".into(),
+                json!(base64::engine::general_purpose::STANDARD.encode(error.into_bytes())),
+            );
+        }
+    }
+    Value::Object(out)
 }
 
 fn known_local_page(core: &Core, id: &str) -> bool {

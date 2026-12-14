@@ -15,8 +15,8 @@ use super::link::{Answer, Kind, Received, Refusal};
 use super::receipts::Stands;
 use super::{
     admitted, answered, browser_mesh, chat_move, chief_copy, code, copies, introduction, machine,
-    not_linked, open, pages, peers, record, rehome, reopen, route, search, spawn, transfer,
-    workspace_sync,
+    not_linked, open, pages, peers, record, rehome, reopen, route, search, space_blobs, spawn,
+    transfer, workspace_sync,
 };
 
 /// One ask between hosts: what it is called and what it carries, shared by the host asking
@@ -86,6 +86,8 @@ host_asks! {
     KeepPage "keepPage" pages::KeepPageParams;
     ListPages "listPages" pages::ListPagesParams;
     PullPage "pullPage" pages::PullPageParams;
+    KeepSpaceBlob "keepSpaceBlob" space_blobs::KeepSpaceBlobParams;
+    PullSpaceBlob "pullSpaceBlob" space_blobs::PullSpaceBlobParams;
     FreezeSwarm "freezeSwarm" super::super::swarm_safety::HostFreezeParams;
     UnfreezeSwarm "unfreezeSwarm" super::super::swarm_safety::HostUnfreezeParams;
 }
@@ -137,6 +139,7 @@ pub(super) async fn pulled(
                 .map(PulledFile::Path)
         }
         PullPage::METHOD => pages::pull_here(core, read::<PullPage>(params)?).await,
+        PullSpaceBlob::METHOD => space_blobs::pull_here(core, read::<PullSpaceBlob>(params)?).await,
         _ => Err(format!("this host does not know {method}").into()),
     }
 }
@@ -271,6 +274,9 @@ async fn dispatch(
         }
         KeepPage::METHOD => pages::keep_here(core, host, read::<KeepPage>(params)?, body).await,
         ListPages::METHOD => pages::list_here(core, read::<ListPages>(params)?).await,
+        KeepSpaceBlob::METHOD => {
+            space_blobs::keep_here(core, host, read::<KeepSpaceBlob>(params)?, body).await
+        }
         FreezeSwarm::METHOD => {
             super::super::swarm_safety::host_freeze_here(core, read::<FreezeSwarm>(params)?)
         }

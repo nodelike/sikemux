@@ -34,6 +34,7 @@ pub(crate) mod rehome;
 pub(crate) mod reopen;
 pub(crate) mod route;
 pub(crate) mod search;
+pub(crate) mod space_blobs;
 pub(crate) mod spawn;
 pub(crate) mod team;
 pub mod transfer;
@@ -1035,7 +1036,10 @@ async fn answer_asks(core: Arc<Core>, host: String, connection: Connection) {
             let mut incoming = incoming;
             let method = std::mem::take(&mut incoming.method);
             let params = std::mem::take(&mut incoming.params);
-            if method == calls::PullCommits::METHOD || method == calls::PullPage::METHOD {
+            if method == calls::PullCommits::METHOD
+                || method == calls::PullPage::METHOD
+                || method == calls::PullSpaceBlob::METHOD
+            {
                 match calls::pulled(&core, &host, &method, params).await {
                     Ok(pulled) => incoming.reply_body(pulled.path()).await,
                     Err(refusal) => incoming.reply(Err(refusal)).await,
