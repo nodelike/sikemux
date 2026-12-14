@@ -1,50 +1,33 @@
 import { formatAgo } from "./shared/lib/format";
-import {
-  IconChevron,
-  IconExternal,
-  IconKey,
-  IconRefresh,
-} from "@shared/ui/Icons";
-import { useId, useState } from "react";
+import { IconExternal, IconKey, IconRefresh } from "@shared/ui/Icons";
 
 import { iconMark } from "./marks.ts";
 import { PluginMark } from "./PluginMark.tsx";
-import {
-  bySignIn,
-  hostOf,
-  serviceName,
-  type Load,
-  type SignIn,
-} from "./SignIns.tsx";
+import { bySignIn, serviceName, type Load, type SignIn } from "./SignIns.tsx";
 import { Btn, btnClass, Nothing, Page, Problem, Section } from "./ui.tsx";
 import "./hosts.css";
 
 const COUNTED = [
   "",
-  "one sign-in",
-  "two sign-ins",
-  "three sign-ins",
-  "four sign-ins",
-  "five sign-ins",
-  "six sign-ins",
-  "seven sign-ins",
-  "eight sign-ins",
-  "nine sign-ins",
+  "one connector",
+  "two connectors",
+  "three connectors",
+  "four connectors",
+  "five connectors",
+  "six connectors",
+  "seven connectors",
+  "eight connectors",
+  "nine connectors",
 ];
 
-function formatActor(actor: string): string {
-  if (actor === "Sikemux" || actor.startsWith("@")) return actor;
-  return `@${actor}`;
-}
+const LEDE = "The connectors your hosts used in the last 30 days.";
 
 export function ConnectorsPage({ signIns: load }: { signIns: Load }) {
-  const [openId, setOpenId] = useState<string | null>(null);
-
   if (load.state === "failed")
     return (
       <Page
         title="Connectors"
-        lede="The sign-ins your agents used in the last 30 days."
+        lede={LEDE}
         mark={iconMark("plug")}
         scene="you"
         tone="failed"
@@ -66,12 +49,7 @@ export function ConnectorsPage({ signIns: load }: { signIns: Load }) {
 
   if (load.state === "loading")
     return (
-      <Page
-        title="Connectors"
-        lede="The sign-ins your agents used in the last 30 days."
-        mark={iconMark("plug")}
-        scene="you"
-      >
+      <Page title="Connectors" lede={LEDE} mark={iconMark("plug")} scene="you">
         <Section label="Last 30 days" busy />
       </Page>
     );
@@ -79,12 +57,7 @@ export function ConnectorsPage({ signIns: load }: { signIns: Load }) {
   const signIns = bySignIn(load.uses);
   if (signIns.length === 0)
     return (
-      <Page
-        title="Connectors"
-        lede="The sign-ins your agents used in the last 30 days."
-        mark={iconMark("plug")}
-        scene="you"
-      >
+      <Page title="Connectors" lede={LEDE} mark={iconMark("plug")} scene="you">
         <Nothing
           title="Nothing used yet"
           actions={
@@ -99,110 +72,48 @@ export function ConnectorsPage({ signIns: load }: { signIns: Load }) {
       </Page>
     );
 
-  const maxCount = Math.max(...signIns.map((signIn) => signIn.count), 1);
-
   return (
     <Page
       title="Connectors"
-      lede={`The ${COUNTED[signIns.length] ?? `${signIns.length} sign-ins`} your agents used in the last 30 days.`}
+      lede={`The ${COUNTED[signIns.length] ?? `${signIns.length} connectors`} your hosts used in the last 30 days.`}
       mark={iconMark("plug")}
       scene="you"
     >
       <div className="con-list">
         {signIns.map((signIn) => (
-          <ConnectorRow
-            key={signIn.entryId}
-            signIn={signIn}
-            maxCount={maxCount}
-            open={openId === signIn.entryId}
-            onToggle={() =>
-              setOpenId(openId === signIn.entryId ? null : signIn.entryId)
-            }
-          />
+          <ConnectorRow key={signIn.entryId} signIn={signIn} />
         ))}
       </div>
     </Page>
   );
 }
 
-function ConnectorRow({
-  signIn,
-  maxCount,
-  open,
-  onToggle,
-}: {
-  signIn: SignIn;
-  maxCount: number;
-  open: boolean;
-  onToggle: () => void;
-}) {
-  const breakdownId = useId();
-  const agents = [
-    ...new Set(
-      signIn.uses
-        .map((use) => use.actor)
-        .filter((actor) => actor !== "Sikemux")
-        .map(formatActor),
-    ),
-  ];
-  const by = [
-    ...(agents.length > 2 ? [`${agents.length} agents`] : agents),
-    ...(signIn.uses.some((use) => use.actor === "Sikemux") ? ["Sikemux"] : []),
-  ];
-  const hosts = [...new Set(signIn.uses.map(hostOf))];
-
+function ConnectorRow({ signIn }: { signIn: SignIn }) {
   return (
-    <div className={open ? "open" : undefined}>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={open ? breakdownId : undefined}
-        onClick={onToggle}
-      >
-        <PluginMark
-          plugin={signIn.plugin}
-          size={30}
-          fallback={<IconKey size={20} />}
-        />
-        <span className="con-name">
-          <b>{serviceName(signIn.plugin)}</b>
-          <small>
-            {by.join(", ")} on{" "}
-            {hosts.length > 1 ? `${hosts.length} hosts` : hosts[0]}
-          </small>
-        </span>
-        <span className="con-bar" aria-hidden="true">
-          <i
-            style={{
-              width: `${Math.max(1.5, (signIn.count / maxCount) * 100)}%`,
-            }}
-          />
-        </span>
-        <span className="con-uses">
-          {signIn.count.toLocaleString()}
-          <small>{signIn.count === 1 ? "use" : "uses"}</small>
-        </span>
-        <span className="con-when">{formatAgo(signIn.lastAt)}</span>
-        <IconChevron size={14} className="con-chev" />
-      </button>
-      {open ? (
-        <ul id={breakdownId}>
-          {signIn.uses.map((use) => (
-            <li key={`${use.hostKey}-${use.actor}`}>
-              <span>{formatActor(use.actor)}</span>
-              <small>{hostOf(use)}</small>
-              <span className="con-bar" aria-hidden="true">
-                <i
-                  style={{
-                    width: `${Math.max(1.5, (use.count / maxCount) * 100)}%`,
-                  }}
-                />
-              </span>
-              <em>{use.count.toLocaleString()}</em>
-            </li>
+    <div className="con-row">
+      <PluginMark
+        plugin={signIn.plugin}
+        size={30}
+        fallback={<IconKey size={20} />}
+      />
+      <span className="con-name">
+        <b>{serviceName(signIn.plugin)}</b>
+        <span className="con-hosts">
+          {signIn.hosts.map((host) => (
+            <span
+              key={host.key}
+              className="con-host"
+              title={`Last used ${formatAgo(host.lastAt)}`}
+            >
+              {host.name}
+              {signIn.hosts.length > 1 ? (
+                <small>{formatAgo(host.lastAt)}</small>
+              ) : null}
+            </span>
           ))}
-        </ul>
-      ) : null}
+        </span>
+      </span>
+      <span className="con-when">{formatAgo(signIn.lastAt)}</span>
     </div>
   );
 }
