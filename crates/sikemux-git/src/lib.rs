@@ -322,6 +322,12 @@ pub fn all_said(output: &Output) -> String {
     text
 }
 
+/// Whether `path` lies inside a Git checkout (directory or linked worktree). Read from git's own
+/// files without spawning a subprocess.
+pub fn is_git_repo(path: &std::path::Path) -> bool {
+    sikemux_process::files::repo_root(path).is_some()
+}
+
 /// The top folder of the main checkout of the repository `path` is in, whether `path` is in
 /// that checkout or in one of its linked worktrees. Read from git's own files, so no git runs.
 pub fn main_checkout(path: &std::path::Path) -> Option<std::path::PathBuf> {

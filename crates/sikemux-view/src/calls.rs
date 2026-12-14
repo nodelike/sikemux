@@ -344,6 +344,12 @@ pub struct PersonCall {
     pub outbound_hold: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<CallWork>,
+    /// Board task number this ask is linked to (Plane 2 -> Plane 1 linkage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    /// Optional work identifier this ask is linked to (e.g. `"#7"` or external work ref).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
 }
 
 impl PersonCall {
