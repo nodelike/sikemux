@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use rusqlite::{params, params_from_iter, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sikemux_process::clock::epoch_ms;
 use sikemux_view::memory::CheckOutcome;
 
 use super::index::{build_fts_query, EntryKind, SearchHit};
@@ -23,17 +25,24 @@ const RECEIPT: &str = "receipt";
 /// in the store, as one store can hold two entries under one number.
 type RowId = (&'static str, u64, i64);
 
-/// One row of a store as last written, to tell which rows a save must touch.
+/// One row of a store as last written, fingerprinted by SHA-256 so change detection avoids
+/// holding a full second copy of 10,000+ JSON payloads in RAM.
 #[derive(PartialEq)]
 struct Row {
     pos: i64,
-    body: String,
+    body_hash: [u8; 32],
 }
 
 #[derive(Default)]
 struct Written {
-    meta: String,
+    meta_hash: Option<[u8; 32]>,
     rows: HashMap<RowId, Row>,
+}
+
+fn fingerprint(text: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher.finalize().into()
 }
 
 struct Fresh {
@@ -132,7 +141,7 @@ impl Db {
                         self.written.insert(
                             key.clone(),
                             Written {
-                                meta,
+                                meta_hash: Some(fingerprint(&meta)),
                                 rows: HashMap::new(),
                             },
                         );
@@ -167,9 +176,13 @@ impl Db {
                 eprintln!("sikemux core: memory {kind} #{id} of {key} is unreadable");
                 continue;
             };
-            written
-                .rows
-                .insert((kind, id as u64, nth), Row { pos, body });
+            written.rows.insert(
+                (kind, id as u64, nth),
+                Row {
+                    pos,
+                    body_hash: fingerprint(&body),
+                },
+            );
         }
         Ok(stores.into_values().collect())
     }
@@ -212,7 +225,8 @@ impl Db {
     }
 
     /// Ranks active rules, fresh knowledge, and standing decisions strictly within `applying` by
-    /// BM25 relevance weighted by veracity/authority (`pinned > verified_check > person > inferred`).
+    /// BM25 relevance weighted by authority (`pinned > verified_check > person > inferred`),
+    /// smooth recency decay, and scope specificity (`project > space > org > personal`).
     pub(super) fn search(
         &self,
         applying: &[String],
@@ -220,10 +234,21 @@ impl Db {
         query: &str,
         limit: usize,
     ) -> Vec<SearchHit> {
+        self.search_at(applying, kind, query, limit, epoch_ms())
+    }
+
+    pub(super) fn search_at(
+        &self,
+        applying: &[String],
+        kind: Option<EntryKind>,
+        query: &str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Vec<SearchHit> {
         let Some(fts) = build_fts_query(query) else {
             return Vec::new();
         };
-        let found = run_search(&self.connection, applying, kind, &fts, limit);
+        let found = run_search(&self.connection, applying, kind, &fts, limit, now_ms);
         found.unwrap_or_else(|error| {
             eprintln!("sikemux core: memory search failed: {error}");
             Vec::new()
@@ -235,6 +260,35 @@ const WEIGHT_PINNED: f64 = 2.0;
 const WEIGHT_VERIFIED_CHECK: f64 = 1.6;
 const WEIGHT_PERSON: f64 = 1.3;
 const WEIGHT_INFERRED: f64 = 1.0;
+
+const RECENCY_HALF_LIFE_DAYS: f64 = 60.0;
+const SCOPE_PROJECT_WEIGHT: f64 = 1.20;
+const SCOPE_SPACE_WEIGHT: f64 = 1.10;
+const SCOPE_ORG_CHILD_WEIGHT: f64 = 1.08;
+const SCOPE_ORG_WIDE_WEIGHT: f64 = 1.05;
+const SCOPE_PERSONAL_WEIGHT: f64 = 1.00;
+
+fn recency_weight(ts_ms: u64, now_ms: u64) -> f64 {
+    if ts_ms == 0 || now_ms == 0 {
+        return 1.0;
+    }
+    let age_days = now_ms.saturating_sub(ts_ms) as f64 / 86_400_000.0;
+    1.0 + 0.5 / (1.0 + age_days / RECENCY_HALF_LIFE_DAYS)
+}
+
+fn scope_weight(key: &str, rank_idx: usize) -> f64 {
+    if key == super::PERSONAL {
+        SCOPE_PERSONAL_WEIGHT
+    } else if key.starts_with(super::SPACE_PREFIX) {
+        SCOPE_SPACE_WEIGHT
+    } else if super::org::is_wide_key(key) {
+        SCOPE_ORG_WIDE_WEIGHT
+    } else if rank_idx == 0 {
+        SCOPE_PROJECT_WEIGHT
+    } else {
+        SCOPE_ORG_CHILD_WEIGHT
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -309,6 +363,7 @@ fn run_search(
     kind: Option<EntryKind>,
     fts: &str,
     limit: usize,
+    now_ms: u64,
 ) -> rusqlite::Result<Vec<SearchHit>> {
     let mut keys: Vec<&str> = Vec::with_capacity(applying.len());
     for key in applying {
@@ -319,9 +374,14 @@ fn run_search(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
+    let key_ranks: HashMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(idx, &key)| (key, idx))
+        .collect();
     let places = vec!["?"; keys.len()].join(", ");
     let sql = format!(
-        "SELECT e.kind, e.id, -bm25(entries_fts, 1.0, 2.0, 0.6) AS score, e.body
+        "SELECT e.key, e.kind, e.id, -bm25(entries_fts, 1.0, 2.0, 0.6) AS score, e.body
          FROM entries_fts JOIN entries e ON e.rowid = entries_fts.rowid
          WHERE entries_fts MATCH ?
            AND (? IS NULL OR e.kind = ?)
@@ -344,14 +404,15 @@ fn run_search(
     let rows = statement.query_map(params_from_iter(values), |row| {
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, f64>(2)?,
-            row.get::<_, String>(3)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, f64>(3)?,
+            row.get::<_, String>(4)?,
         ))
     })?;
     let mut ranked: Vec<(SearchHit, u64)> = Vec::new();
     for row in rows {
-        let (tag, id, raw_score, body) = row?;
+        let (store_key, tag, id, raw_score, body) = row?;
         let Some(kind) = EntryKind::from_tag(&tag) else {
             continue;
         };
@@ -359,14 +420,22 @@ fn run_search(
         if meta.is_excluded(kind) {
             continue;
         }
-        let weighted = raw_score.max(1e-6) * meta.authority_weight();
+        let recency = meta.recency();
+        let rank_idx = key_ranks
+            .get(store_key.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        let weighted = raw_score.max(1e-6)
+            * meta.authority_weight()
+            * recency_weight(recency, now_ms)
+            * scope_weight(&store_key, rank_idx);
         ranked.push((
             SearchHit {
                 kind,
                 id: id.max(0) as u64,
                 score: weighted,
             },
-            meta.recency(),
+            recency,
         ));
     }
     ranked.sort_by(|(a, a_rec), (b, b_rec)| {
@@ -396,13 +465,14 @@ fn write_store(
 ) -> rusqlite::Result<()> {
     let meta =
         meta_of(held).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
-    if written.meta != meta {
+    let meta_hash = fingerprint(&meta);
+    if written.meta_hash != Some(meta_hash) {
         tx.execute(
             "INSERT INTO stores (key, meta) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET meta = excluded.meta",
             params![held.key, meta],
         )?;
-        written.meta = meta;
+        written.meta_hash = Some(meta_hash);
     }
     let fresh = rows_of(held, leaving)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
@@ -413,9 +483,10 @@ fn write_store(
         let nth = before.entry((row.kind, row.id)).or_default();
         let id = (row.kind, row.id, *nth);
         *nth += 1;
+        let body_hash = fingerprint(&row.body);
         match written.rows.get(&id) {
-            Some(old) if old.body == row.body && old.pos == pos => {}
-            Some(old) if old.body == row.body => {
+            Some(old) if old.body_hash == body_hash && old.pos == pos => {}
+            Some(old) if old.body_hash == body_hash => {
                 tx.prepare_cached("UPDATE entries SET pos = ?5 WHERE key = ?1 AND kind = ?2 AND id = ?3 AND nth = ?4")?
                     .execute(params![held.key, row.kind, row.id as i64, id.2, pos])?;
             }
@@ -442,13 +513,7 @@ fn write_store(
                 }
             }
         }
-        seen.insert(
-            id,
-            Row {
-                pos,
-                body: row.body,
-            },
-        );
+        seen.insert(id, Row { pos, body_hash });
     }
     for (kind, id, nth) in written.rows.keys().filter(|id| !seen.contains_key(*id)) {
         let rowid: i64 = tx
@@ -636,4 +701,130 @@ fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
          PRAGMA user_version = {SCHEMA_VERSION};
          COMMIT;"
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use sikemux_view::memory::{Knowledge, Learned, Store};
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+    fn learned(agent: Option<&str>, at: u64) -> Learned {
+        Learned {
+            agent: agent.map(str::to_owned),
+            name: agent.map(|_| "Worker".to_owned()),
+            feed: None,
+            turn: None,
+            at,
+            with: None,
+            person: agent.is_none().then(|| "Kishore".to_owned()),
+        }
+    }
+
+    fn known(id: u64, text: &str, agent: Option<&str>, at: u64, pinned: bool) -> Knowledge {
+        Knowledge {
+            id,
+            text: text.to_owned(),
+            about: Vec::new(),
+            sensitive: false,
+            check: None,
+            learned: learned(agent, at),
+            was: None,
+            checked: None,
+            stale: None,
+            moved: None,
+            pinned,
+            supersedes: None,
+            superseded_by: None,
+            sync_id: None,
+            updated_at: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+        }
+    }
+
+    #[test]
+    fn scoped_search_ranks_by_bm25_authority_recency_and_scope_specificity() {
+        let now = 365 * DAY_MS;
+        let (mut db, _) = Db::open(None, "memory");
+
+        let mut project = Held::new("repo-alpha", Store::Project);
+        project.knowledge.push(known(
+            1,
+            "Billing pipeline retry timeout policy",
+            Some("agent-1"),
+            now - 180 * DAY_MS,
+            false,
+        ));
+        project.knowledge.push(known(
+            2,
+            "Billing pipeline retry timeout policy",
+            Some("agent-1"),
+            now - DAY_MS,
+            false,
+        ));
+        project.knowledge.push(known(
+            3,
+            "Billing pipeline retry timeout policy",
+            Some("agent-1"),
+            now - 120 * DAY_MS,
+            true,
+        ));
+
+        let mut personal = Held::new(super::super::PERSONAL, Store::Personal);
+        personal.knowledge.push(known(
+            4,
+            "Billing pipeline retry timeout policy",
+            Some("agent-1"),
+            now - DAY_MS,
+            false,
+        ));
+
+        let mut unrelated = Held::new("repo-other", Store::Project);
+        unrelated.knowledge.push(known(
+            5,
+            "Billing pipeline retry timeout policy",
+            None,
+            now,
+            true,
+        ));
+
+        db.save(&mut project, None).expect("save project");
+        db.save(&mut personal, None).expect("save personal");
+        db.save(&mut unrelated, None).expect("save unrelated");
+
+        let applying = vec!["repo-alpha".to_owned(), super::super::PERSONAL.to_owned()];
+        let hits = db.search_at(
+            &applying,
+            Some(EntryKind::Knowledge),
+            "billing pipeline retry timeout",
+            10,
+            now,
+        );
+        let ids: Vec<u64> = hits.iter().map(|h| h.id).collect();
+        assert!(
+            !ids.contains(&5),
+            "unrelated project store must never leak into scoped search: {ids:?}"
+        );
+        assert_eq!(
+            ids,
+            vec![3, 2, 4, 1],
+            "expected pinned (#3) > fresh project (#2) > fresh personal (#4) > old project (#1)"
+        );
+
+        // Verify shadow-hash incremental update refreshes mutated entry cleanly
+        project.knowledge[0].pinned = true;
+        project.knowledge[0].text = "Billing pipeline retry timeout updated policy".to_owned();
+        db.save(&mut project, None).expect("resave project");
+        let after = db.search_at(
+            &applying,
+            Some(EntryKind::Knowledge),
+            "updated policy",
+            5,
+            now,
+        );
+        assert_eq!(after.first().map(|h| h.id), Some(1));
+    }
 }

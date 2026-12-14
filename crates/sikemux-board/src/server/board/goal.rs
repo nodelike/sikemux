@@ -28,7 +28,7 @@ use crate::server::Core;
 use crate::text::{clipped, to_keep};
 
 const MAX_RULES: usize = 64;
-const MAX_DECISIONS: usize = 512;
+const MAX_DECISIONS: usize = 2048;
 const MAX_TEXT_CHARS: usize = 1000;
 
 /// Who says something now, and in which chat turn; none for the person.
@@ -171,8 +171,37 @@ impl Decided {
         }
     }
 
+    pub fn decouple_goals(&mut self, live_cards: &HashSet<u64>) -> usize {
+        let mut decoupled = 0;
+        for decision in &mut self.decisions {
+            if let Some(goal_id) = decision.goal {
+                if !live_cards.contains(&goal_id) {
+                    decision.goal = None;
+                    decoupled += 1;
+                }
+            }
+        }
+        decoupled
+    }
+
+    pub fn decouple_goal_ids(&mut self, removed_cards: &HashSet<u64>) -> usize {
+        if removed_cards.is_empty() {
+            return 0;
+        }
+        let mut decoupled = 0;
+        for decision in &mut self.decisions {
+            if let Some(goal_id) = decision.goal {
+                if removed_cards.contains(&goal_id) {
+                    decision.goal = None;
+                    decoupled += 1;
+                }
+            }
+        }
+        decoupled
+    }
+
     fn add(&mut self, mut decision: Decision) -> (Decision, Option<u64>) {
-        let dropped = make_room(&mut self.decisions, MAX_DECISIONS);
+        let dropped = make_room_decisions(&mut self.decisions, MAX_DECISIONS);
         self.last += 1;
         decision.id = self.last;
         self.decisions.push(decision.clone());
@@ -621,6 +650,55 @@ fn make_room<T: Kept>(list: &mut Vec<T>, most: usize) -> Option<u64> {
     Some(list.remove(oldest).id())
 }
 
+/// Makes room for one more decision, evicting superseded non-pinned first, then retired
+/// non-pinned, then oldest non-pinned, preserving pinned decisions ahead of unpinned ones.
+fn make_room_decisions(list: &mut Vec<Decision>, most: usize) -> Option<u64> {
+    if list.len() < most {
+        return None;
+    }
+    let victim = list
+        .iter()
+        .position(|d| !d.pinned && d.superseded_by.is_some())
+        .or_else(|| list.iter().position(|d| !d.pinned && d.retired.is_some()))
+        .or_else(|| list.iter().position(|d| !d.pinned))
+        .unwrap_or(0);
+    Some(list.remove(victim).id())
+}
+
+/// Live card IDs currently on `project`'s board, or `None` when no board exists for `project`.
+pub fn live_card_ids(core: &Core, project: &str) -> Option<HashSet<u64>> {
+    let state = core.boards().state.locked();
+    state
+        .of(project)
+        .map(|board| board.cards.iter().map(|card| card.id).collect())
+}
+
+/// Decouples decisions referencing archived or missing cards across every loaded board, preserving
+/// pinned and standing decisions intact.
+pub fn decouple_dangling_goals_all(core: &Core) -> usize {
+    let mut total = 0;
+    let mut state = core.boards().state.locked();
+    let projects: Vec<String> = state
+        .boards
+        .values()
+        .map(|board| board.folder.clone())
+        .collect();
+    for project in projects {
+        let changed = match state.of_mut(&project) {
+            Some(board) => {
+                let live: HashSet<u64> = board.cards.iter().map(|card| card.id).collect();
+                board.decided.decouple_goals(&live)
+            }
+            None => 0,
+        };
+        if changed > 0 {
+            total += changed;
+            core.boards().save(&mut state, &project);
+        }
+    }
+    total
+}
+
 fn dropped_note<T: Kept>(dropped: Option<u64>, whose: &str, most: usize) -> String {
     dropped.map_or_else(String::new, |id| {
         format!(" {whose} keeps {most}, so {} #{id} was dropped.", T::WORD)
@@ -845,10 +923,13 @@ struct ToolDecide {
     /// Earlier decision id this decision replaces and retires from active briefs.
     #[serde(default)]
     supersedes: Option<u64>,
+    /// Opt-in: scope this decision to the agent's active goal card instead of project-wide.
+    #[serde(default)]
+    goal: bool,
 }
 
-/// `decide`: records, corrects or retires a decision of the project, tagged with the goal
-/// the agent's live card sits under.
+/// `decide`: records, corrects or retires a decision of the project. Decisions default to
+/// project scope (`goal: None`) unless `goal: true` opts into the agent's active goal card.
 pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let agent = crate::server::caller::agent_of(request, "decide")?;
     let given: ToolDecide =
@@ -865,7 +946,27 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             given.pinned,
             given.supersedes,
         )?;
-        let goal = goal_of(&core, &agent);
+        let (project, goal) = if given.goal {
+            let goal_ref = goal_of(&core, &agent).ok_or_else(|| {
+                "You are not working on an active goal card; omit goal to record a project decision"
+                    .to_owned()
+            })?;
+            let active = {
+                let mut state = core.boards().state.locked();
+                state
+                    .of_mut(&goal_ref.project)
+                    .and_then(|board| board.active_goal_log(goal_ref.card).map(|card| card.id))
+            };
+            let goal_id = active.ok_or_else(|| {
+                format!(
+                    "Goal card #{} is closed or archived; omit goal to record a project decision",
+                    goal_ref.card
+                )
+            })?;
+            (goal_ref.project, Some(goal_id))
+        } else {
+            (project, None)
+        };
         let answers = (core.chats().get(&agent))
             .and_then(|chat| chat.feed.turn_prompt())
             .map(|prompt| answers_in(&prompt))
@@ -882,10 +983,6 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             by.agent = None;
             by.name = None;
         }
-        let (project, goal) = match goal {
-            Some(goal) => (goal.project, Some(goal.card)),
-            None => (project, None),
-        };
         let said = change(&core, &project, goal, List::Decisions, deciding, by)?;
         Ok(json!({ "goal": goal, "note": said }))
     })
@@ -958,7 +1055,7 @@ pub fn keep_settled(core: &Core, settled: Settled) -> Option<(Option<u64>, u64)>
         .map_or(settled.project, |goal| goal.project.clone());
     let mut state = core.boards().state.locked();
     let board = state.made(&project);
-    let goal = goal.and_then(|goal| board.goal_log(goal.card).map(|card| card.id));
+    let goal = goal.and_then(|goal| board.active_goal_log(goal.card).map(|card| card.id));
     let (anchored_paths, anchored_sha) =
         anchor_decision(&project, &settled.text, settled.why.as_deref());
     let (decision, _) = board.decided.add(Decision {
@@ -1026,7 +1123,6 @@ pub fn decided_since(core: &Core, since: Option<u64>, project: Option<&str>) -> 
 /// as does the one that decided it. Asked again for a decision they already overruled, as a
 /// second click sent before the first is answered, it changes nothing and answers the board.
 pub async fn overrule(core: &Arc<Core>, params: OverruleParams) -> Result<ProjectBoard, String> {
-    let goal = params.goal;
     let (project, overruled, view) = {
         let core = core.clone();
         blocking(move || {
@@ -1060,6 +1156,7 @@ pub async fn overrule(core: &Arc<Core>, params: OverruleParams) -> Result<Projec
     let Some((decision, instead, snapshot)) = overruled else {
         return Ok(view);
     };
+    let goal = decision.goal;
     let told: Vec<String> = (decision.holder.iter())
         .chain(
             decision
@@ -1115,7 +1212,7 @@ pub async fn undo_overrule(
     core: &Arc<Core>,
     params: UndoOverruleParams,
 ) -> Result<ProjectBoard, String> {
-    let (goal, id) = (params.goal, params.decision);
+    let id = params.decision;
     let (project, undone, view) = {
         let core = core.clone();
         blocking(move || {
@@ -1129,18 +1226,31 @@ pub async fn undo_overrule(
             if !stands && !(decision.retired.as_ref()).is_some_and(|by| by.agent.is_none()) {
                 return Err("That decision is not overruled".into());
             }
+            let effective_goal = decision.goal;
             let undone = match stands {
                 true => None,
                 false => {
-                    let overrule = (core.board_above().chief_undoable)(
+                    let (used_goal, overrule) = match (core.board_above().chief_undoable)(
                         &core,
                         &project,
-                        params.goal,
+                        effective_goal,
                         params.decision,
-                    )?;
+                    ) {
+                        Ok(overrule) => (effective_goal, overrule),
+                        Err(_) if params.goal != effective_goal => (
+                            params.goal,
+                            (core.board_above().chief_undoable)(
+                                &core,
+                                &project,
+                                params.goal,
+                                params.decision,
+                            )?,
+                        ),
+                        Err(error) => return Err(error.into()),
+                    };
                     decision.retired = None;
                     decision.restored = Some(epoch_ms());
-                    Some((overrule, decision.text.clone()))
+                    Some((used_goal, overrule, decision.text.clone()))
                 }
             };
             let snapshot = undone.as_ref().map(|_| board.decided.decisions.clone());
@@ -1149,12 +1259,12 @@ pub async fn undo_overrule(
             }
             drop(state);
             let view = project_view(&core, &project);
-            Ok((project, undone.map(|(o, t)| (o, t, snapshot)), view))
+            Ok((project, undone.map(|(g, o, t)| (g, o, t, snapshot)), view))
         })
         .await
         .map_err(|error| error.to_string())?
     };
-    let Some((overrule, text, snapshot)) = undone else {
+    let Some((goal, overrule, text, snapshot)) = undone else {
         return Ok(view);
     };
     if let Some(decisions) = snapshot {
@@ -1201,4 +1311,83 @@ pub struct Overrule {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub words: String,
     pub told: Vec<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn sample_decision(id: u64, goal: Option<u64>, pinned: bool) -> Decision {
+        Decision {
+            id,
+            text: format!("Decision text #{id}"),
+            why: None,
+            goal,
+            learned: Learned {
+                agent: Some("agent-1".to_owned()),
+                name: Some("Worker".to_owned()),
+                feed: None,
+                turn: None,
+                at: id * 10,
+                with: None,
+                person: None,
+            },
+            was: None,
+            retired: None,
+            restored: None,
+            asked: None,
+            holder: None,
+            pinned,
+            supersedes: None,
+            superseded_by: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
+        }
+    }
+
+    #[test]
+    fn make_room_decisions_evicts_superseded_and_retired_before_pinned() {
+        let mut list = vec![
+            sample_decision(1, None, true),
+            sample_decision(2, None, false),
+            sample_decision(3, None, false),
+            sample_decision(4, None, false),
+        ];
+        list[2].retired = Some(list[2].learned.clone());
+        list[3].superseded_by = Some(1);
+
+        assert_eq!(make_room_decisions(&mut list, 4), Some(4));
+        assert_eq!(make_room_decisions(&mut list, 3), Some(3));
+        assert_eq!(make_room_decisions(&mut list, 2), Some(2));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, 1, "pinned decision must survive eviction");
+    }
+
+    #[test]
+    fn decouple_goals_clears_archived_refs_preserving_pinned_and_find_by_id() {
+        let mut decided = Decided::default();
+        let (d1, _) = decided.add(sample_decision(0, Some(296), true));
+        let (d2, _) = decided.add(sample_decision(0, Some(42), false));
+        let (d3, _) = decided.add(sample_decision(0, Some(77), false));
+
+        // Archiving card #296 decouples d1 while keeping it pinned and intact
+        let archived: HashSet<u64> = [296].into_iter().collect();
+        assert_eq!(decided.decouple_goal_ids(&archived), 1);
+        assert!(decided.on_goal(296).is_empty());
+
+        // Hygiene decouple against live board cards clears missing card #77, keeps live #42
+        let live: HashSet<u64> = [42].into_iter().collect();
+        assert_eq!(decided.decouple_goals(&live), 1);
+
+        // Callers passing legacy goal Some(296) still resolve d1 uniquely by id
+        let found = decided
+            .find(Some(296), d1.id)
+            .expect("legacy goal caller resolves decoupled decision by id");
+        assert!(found.pinned);
+        assert_eq!(found.goal, None);
+        assert_eq!(decided.find(Some(42), d2.id).and_then(|d| d.goal), Some(42));
+        assert_eq!(decided.find(None, d3.id).and_then(|d| d.goal), None);
+    }
 }

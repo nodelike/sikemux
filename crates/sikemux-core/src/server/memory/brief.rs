@@ -53,6 +53,9 @@ const MAX_AFTER_COMPACT_NOTES: usize = 8;
 const MAX_AFTER_COMPACT_NOTES_CHARS: usize = 1_200;
 const MAX_JIT_ITEMS: usize = 6;
 const MAX_JIT_STALE: usize = 2;
+const MAX_JIT_CHARS: usize = 2_000;
+const MAX_DYNAMIC_TAIL_CHARS_WORKER: usize = 3_600;
+const MAX_DYNAMIC_TAIL_CHARS_CHIEF: usize = 4_800;
 /// The non-pinned decisions a brief carries that its task names; memory_list shows the rest.
 const MAX_DECISIONS: usize = 5;
 /// The newest non-pinned decisions a brief carries when its task names none.
@@ -684,9 +687,12 @@ fn trim_section_to_budget(section: &mut StaticSection, max_chars: usize) -> usiz
     trimmed
 }
 
-/// Bounds the Turn-1 static prefix to `MAX_STATIC_PREFIX_CHARS` without dropping higher-priority
-/// invariants (`Rules`, `Pinned decisions`, `Pinned knowledge`) ahead of lower-priority overflow.
-fn cap_static_prefix(mut sections: Vec<StaticSection>) -> (Vec<String>, usize) {
+/// Bounds a group of sections to `max_chars` without dropping higher-priority sections ahead of
+/// lower-priority overflow.
+fn cap_sections_to_budget(
+    mut sections: Vec<StaticSection>,
+    max_chars: usize,
+) -> (Vec<String>, usize) {
     sections.retain(|section| !section.lines.is_empty());
     let mut non_empty = sections.len();
     let mut total: usize = sections
@@ -694,21 +700,21 @@ fn cap_static_prefix(mut sections: Vec<StaticSection>) -> (Vec<String>, usize) {
         .enumerate()
         .map(|(i, s)| s.rendered_chars() + if i > 0 { 2 } else { 0 })
         .sum();
-    if total <= MAX_STATIC_PREFIX_CHARS {
+    if total <= max_chars {
         let rendered = sections.into_iter().map(StaticSection::render).collect();
         return (rendered, 0);
     }
 
     let mut dropped = 0usize;
     for prio in 0..=7u8 {
-        if total <= MAX_STATIC_PREFIX_CHARS {
+        if total <= max_chars {
             break;
         }
         for section in sections.iter_mut().rev() {
             if section.priority != prio || section.lines.is_empty() {
                 continue;
             }
-            let overage = total.saturating_sub(MAX_STATIC_PREFIX_CHARS);
+            let overage = total.saturating_sub(max_chars);
             if overage == 0 {
                 break;
             }
@@ -724,7 +730,7 @@ fn cap_static_prefix(mut sections: Vec<StaticSection>) -> (Vec<String>, usize) {
                 }
                 non_empty = non_empty.saturating_sub(1);
             }
-            if total <= MAX_STATIC_PREFIX_CHARS {
+            if total <= max_chars {
                 break;
             }
         }
@@ -736,6 +742,12 @@ fn cap_static_prefix(mut sections: Vec<StaticSection>) -> (Vec<String>, usize) {
         .map(StaticSection::render)
         .collect();
     (rendered, dropped)
+}
+
+/// Bounds the Turn-1 static prefix to `MAX_STATIC_PREFIX_CHARS` without dropping higher-priority
+/// invariants (`Rules`, `Pinned decisions`, `Pinned knowledge`) ahead of lower-priority overflow.
+fn cap_static_prefix(sections: Vec<StaticSection>) -> (Vec<String>, usize) {
+    cap_sections_to_budget(sections, MAX_STATIC_PREFIX_CHARS)
 }
 
 struct PinnedKnowledgeBlock {
@@ -930,7 +942,10 @@ fn collect_topic_catalog(
     (!lines.is_empty()).then_some(lines)
 }
 
-fn collect_pinned_decisions(standing: &[Decision]) -> (Vec<String>, HashSet<u64>, usize) {
+fn collect_pinned_decisions(
+    standing: &[Decision],
+    live_goals: Option<&HashSet<u64>>,
+) -> (Vec<String>, HashSet<u64>, usize) {
     let mut pinned: Vec<&Decision> = standing.iter().filter(|d| d.pinned).collect();
     pinned.sort_by(|a, b| {
         b.learned
@@ -946,7 +961,7 @@ fn collect_pinned_decisions(standing: &[Decision]) -> (Vec<String>, HashSet<u64>
         if lines.len() >= MAX_PINNED_DECISIONS {
             break;
         }
-        let line = format_decision(decision, None);
+        let line = format_decision_live(decision, None, live_goals);
         let add = line.chars().count() + usize::from(!lines.is_empty());
         if !lines.is_empty() && used_chars + add > MAX_PINNED_DECISIONS_CHARS {
             break;
@@ -1186,9 +1201,22 @@ fn names(text: &str, term: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 fn format_decision(decision: &Decision, goal: Option<u64>) -> String {
+    format_decision_live(decision, goal, None)
+}
+
+fn format_decision_live(
+    decision: &Decision,
+    goal: Option<u64>,
+    live_goals: Option<&HashSet<u64>>,
+) -> String {
     let on = match decision.goal {
-        Some(other) if decision.goal != goal => format!(" [goal #{other}]"),
+        Some(other)
+            if decision.goal != goal && live_goals.is_none_or(|live| live.contains(&other)) =>
+        {
+            format!(" [goal #{other}]")
+        }
         _ => String::new(),
     };
     let pin = if decision.pinned { " [pinned]" } else { "" };
@@ -1267,8 +1295,9 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
         )
     };
     let pinned_decisions = super::spec::pinned_decisions(core, &project);
+    let live_goals = board::goal::live_card_ids(core, &project);
     let (pinned_decision_lines, _, omitted_pinned_decisions) =
-        collect_pinned_decisions(&pinned_decisions);
+        collect_pinned_decisions(&pinned_decisions, live_goals.as_ref());
     dropped_items += omitted_pinned_decisions;
 
     let mut static_sections = Vec::new();
@@ -1393,10 +1422,66 @@ fn target_prefix_index(targets: &[String]) -> (HashSet<String>, Vec<&str>) {
     (prefixes, dir_targets)
 }
 
-fn scope_matches_targets(scope: &str, prefixes: &HashSet<String>, dir_targets: &[&str]) -> bool {
+fn glob_match_path(pattern: &str, target: &str) -> bool {
+    if let Some((prefix, suffix)) = pattern.split_once("/**") {
+        let prefix = prefix.trim_matches('/');
+        if prefix.split('/').count() < 2 {
+            return false;
+        }
+        let rest = match target.strip_prefix(prefix) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+            _ => return false,
+        };
+        let tail = suffix.trim_start_matches('/');
+        if tail.is_empty() {
+            return true;
+        }
+        if let Some(ext) = tail.strip_prefix("*.") {
+            return rest.ends_with(&format!(".{ext}"));
+        }
+        return rest.ends_with(tail);
+    }
+    if let Some((prefix, ext_part)) = pattern.rsplit_once("/*.") {
+        let prefix = prefix.trim_matches('/');
+        if prefix.split('/').count() < 2 || ext_part.contains('/') {
+            return false;
+        }
+        let Some(rest) = target
+            .strip_prefix(prefix)
+            .and_then(|r| r.strip_prefix('/'))
+        else {
+            return false;
+        };
+        return !rest.contains('/') && rest.ends_with(&format!(".{ext_part}"));
+    }
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        let prefix = prefix.trim_matches('/');
+        if prefix.split('/').count() < 2 {
+            return false;
+        }
+        let Some(rest) = target
+            .strip_prefix(prefix)
+            .and_then(|r| r.strip_prefix('/'))
+        else {
+            return false;
+        };
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    false
+}
+
+fn scope_matches_targets(
+    scope: &str,
+    prefixes: &HashSet<String>,
+    dir_targets: &[&str],
+    targets: &[String],
+) -> bool {
     let clean = scope.trim_matches('/');
     if clean.split('/').count() < 2 {
         return false;
+    }
+    if clean.contains('*') {
+        return targets.iter().any(|target| glob_match_path(clean, target));
     }
     if prefixes.contains(clean) {
         return true;
@@ -1424,8 +1509,16 @@ fn normalize_for_project(project: &str, raw: &str) -> Option<String> {
     normalize_repo_path(rel)
 }
 
+struct JitCandidate {
+    store_rank: usize,
+    recency: u64,
+    id: u64,
+    line: String,
+}
+
 /// KV-cache-safe JIT sideband for path-scoped context and flagged stale facts matching `paths`.
-/// Never mutates the Turn-1 static prefix and delivers each entry at most once per agent.
+/// Never mutates the Turn-1 static prefix, enforces a strict `MAX_JIT_CHARS` budget, ranks matches
+/// by scope specificity and recency, and delivers each entry at most once per agent.
 pub(crate) fn jit_for_paths(
     core: &Core,
     agent_id: &str,
@@ -1441,17 +1534,15 @@ pub(crate) fn jit_for_paths(
     }
     let (target_prefixes, dir_targets) = target_prefix_index(&targets);
     let standing = super::spec::standing_decisions(core, project);
+    let live_goals = board::goal::live_card_ids(core, project);
     let mut state = core.memory().state.locked();
-    let mut active_lines: Vec<(u64, String)> = Vec::new();
-    let mut stale_lines: Vec<(u64, String)> = Vec::new();
+    let mut active_candidates: Vec<JitCandidate> = Vec::new();
+    let mut stale_candidates: Vec<JitCandidate> = Vec::new();
     {
         let delivered = state.jit_delivered.get(agent_id);
         let already = |id: u64| delivered.is_some_and(|set| set.contains(&id));
-        'stores: for held in state.applying(project) {
+        for (store_rank, held) in state.applying(project).enumerate() {
             for rule in &held.rules {
-                if active_lines.len() >= MAX_JIT_ITEMS && stale_lines.len() >= MAX_JIT_STALE {
-                    break 'stores;
-                }
                 if rule.superseded_by.is_some()
                     || rule.pinned
                     || rule.learned.agent.is_none()
@@ -1460,36 +1551,38 @@ pub(crate) fn jit_for_paths(
                 {
                     continue;
                 }
-                let matched = rule
-                    .anchored_paths
-                    .iter()
-                    .any(|anchor| scope_matches_targets(anchor, &target_prefixes, &dir_targets));
+                let matched = rule.anchored_paths.iter().any(|anchor| {
+                    scope_matches_targets(anchor, &target_prefixes, &dir_targets, &targets)
+                });
                 if !matched {
                     continue;
                 }
+                let recency = rule.updated_at.unwrap_or(rule.learned.at);
                 if matches!(rule.stale, Some(Stale::CodeChanged { .. })) {
-                    if stale_lines.len() < MAX_JIT_STALE {
-                        stale_lines.push((
+                    stale_candidates.push(JitCandidate {
+                        store_rank,
+                        recency,
+                        id: rule.id,
+                        line: format!(
+                            "- #{} [stale: code changed, verify before relying on it] {}{}",
                             rule.id,
-                            format!(
-                                "- #{} [stale: code changed, verify before relying on it] {}{}",
-                                rule.id,
-                                crate::text::clipped(
-                                    &crate::text::one_line(&rule.text),
-                                    MAX_NOTE_CHARS
-                                ),
-                                written_by(&rule.learned)
+                            crate::text::clipped(
+                                &crate::text::one_line(&rule.text),
+                                MAX_NOTE_CHARS
                             ),
-                        ));
-                    }
-                } else if rule.stale.is_none() && active_lines.len() < MAX_JIT_ITEMS {
-                    active_lines.push((rule.id, agent_note(rule.id, &rule.text, &rule.learned)));
+                            written_by(&rule.learned)
+                        ),
+                    });
+                } else if rule.stale.is_none() {
+                    active_candidates.push(JitCandidate {
+                        store_rank,
+                        recency,
+                        id: rule.id,
+                        line: agent_note(rule.id, &rule.text, &rule.learned),
+                    });
                 }
             }
             for known in &held.knowledge {
-                if active_lines.len() >= MAX_JIT_ITEMS && stale_lines.len() >= MAX_JIT_STALE {
-                    break 'stores;
-                }
                 if known.superseded_by.is_some() || known.pinned || already(known.id) {
                     continue;
                 }
@@ -1497,29 +1590,34 @@ pub(crate) fn jit_for_paths(
                     .anchored_paths
                     .iter()
                     .chain(known.about.iter().filter(|tag| tag.contains('/')))
-                    .any(|scope| scope_matches_targets(scope, &target_prefixes, &dir_targets));
+                    .any(|scope| {
+                        scope_matches_targets(scope, &target_prefixes, &dir_targets, &targets)
+                    });
                 if !matched {
                     continue;
                 }
+                let recency = known.updated_at.unwrap_or(known.learned.at);
                 if matches!(known.stale, Some(Stale::CodeChanged { .. })) {
-                    if stale_lines.len() < MAX_JIT_STALE {
-                        stale_lines.push((
+                    stale_candidates.push(JitCandidate {
+                        store_rank,
+                        recency,
+                        id: known.id,
+                        line: format!(
+                            "- #{} [stale: code changed, verify before relying on it] {}{}",
                             known.id,
-                            format!(
-                                "- #{} [stale: code changed, verify before relying on it] {}{}",
-                                known.id,
-                                crate::text::clipped(
-                                    &crate::text::one_line(&known.text),
-                                    MAX_NOTE_CHARS
-                                ),
-                                written_by(&known.learned)
+                            crate::text::clipped(
+                                &crate::text::one_line(&known.text),
+                                MAX_NOTE_CHARS
                             ),
-                        ));
-                    }
-                } else if known.stale.is_none() && active_lines.len() < MAX_JIT_ITEMS {
-                    active_lines.push((
-                        known.id,
-                        format!(
+                            written_by(&known.learned)
+                        ),
+                    });
+                } else if known.stale.is_none() {
+                    active_candidates.push(JitCandidate {
+                        store_rank,
+                        recency,
+                        id: known.id,
+                        line: format!(
                             "- #{} {}{}",
                             known.id,
                             crate::text::clipped(
@@ -1528,44 +1626,80 @@ pub(crate) fn jit_for_paths(
                             ),
                             written_by(&known.learned)
                         ),
-                    ));
+                    });
                 }
             }
         }
-        if active_lines.len() < MAX_JIT_ITEMS {
-            for decision in &standing {
-                if active_lines.len() >= MAX_JIT_ITEMS {
-                    break;
-                }
-                if decision.pinned || decision.anchored_paths.is_empty() || already(decision.id) {
-                    continue;
-                }
-                let matched = decision
-                    .anchored_paths
-                    .iter()
-                    .any(|anchor| scope_matches_targets(anchor, &target_prefixes, &dir_targets));
-                if matched {
-                    active_lines.push((decision.id, format_decision(decision, None)));
-                }
+        for decision in &standing {
+            if decision.pinned || decision.anchored_paths.is_empty() || already(decision.id) {
+                continue;
+            }
+            let matched = decision.anchored_paths.iter().any(|anchor| {
+                scope_matches_targets(anchor, &target_prefixes, &dir_targets, &targets)
+            });
+            if matched {
+                active_candidates.push(JitCandidate {
+                    store_rank: 0,
+                    recency: decision.learned.at,
+                    id: decision.id,
+                    line: format_decision_live(decision, None, live_goals.as_ref()),
+                });
             }
         }
     }
-    if active_lines.is_empty() && stale_lines.is_empty() {
+    if active_candidates.is_empty() && stale_candidates.is_empty() {
         return None;
     }
-    let delivered = state.jit_delivered.entry(agent_id.to_owned()).or_default();
+    let sort_candidates = |items: &mut Vec<JitCandidate>| {
+        items.sort_by(|a, b| {
+            a.store_rank
+                .cmp(&b.store_rank)
+                .then_with(|| b.recency.cmp(&a.recency))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+    };
+    sort_candidates(&mut active_candidates);
+    sort_candidates(&mut stale_candidates);
+
+    let header = "Path-scoped context:";
+    let mut used_chars = header.len();
     let mut out = Vec::new();
-    for (id, line) in active_lines {
-        if delivered.insert(id) {
-            out.push(line);
+    let mut emitted_active = 0usize;
+    let mut emitted_stale = 0usize;
+    let delivered = state.jit_delivered.entry(agent_id.to_owned()).or_default();
+    for item in active_candidates {
+        if emitted_active >= MAX_JIT_ITEMS {
+            break;
         }
-    }
-    for (id, line) in stale_lines {
-        if delivered.insert(id) {
-            out.push(line);
+        if delivered.contains(&item.id) {
+            continue;
         }
+        let add = 1 + item.line.chars().count();
+        if !out.is_empty() && used_chars + add > MAX_JIT_CHARS {
+            break;
+        }
+        delivered.insert(item.id);
+        used_chars += add;
+        emitted_active += 1;
+        out.push(item.line);
     }
-    (!out.is_empty()).then(|| format!("Path-scoped context:\n{}", out.join("\n")))
+    for item in stale_candidates {
+        if emitted_stale >= MAX_JIT_STALE {
+            break;
+        }
+        if delivered.contains(&item.id) {
+            continue;
+        }
+        let add = 1 + item.line.chars().count();
+        if !out.is_empty() && used_chars + add > MAX_JIT_CHARS {
+            break;
+        }
+        delivered.insert(item.id);
+        used_chars += add;
+        emitted_stale += 1;
+        out.push(item.line);
+    }
+    (!out.is_empty()).then(|| format!("{header}\n{}", out.join("\n")))
 }
 
 pub(crate) fn jit_for_text(
@@ -1665,6 +1799,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         pinned_knowledge_lines,
         topic_catalog,
         mut knowledge,
+        prev_knowledge_dropped,
     ) = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, Some(fresh_since), include_vault);
@@ -1841,12 +1976,14 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             pinned_knowledge.lines,
             topic_catalog,
             knowledge_block.lines,
+            knowledge_block.dropped,
         )
     };
     want(core, testing);
 
+    let live_goals = board::goal::live_card_ids(core, &project);
     let (pinned_decision_lines, pinned_decision_ids, dropped_pinned_decisions) =
-        collect_pinned_decisions(&standing);
+        collect_pinned_decisions(&standing, live_goals.as_ref());
     dropped_items += dropped_pinned_decisions;
 
     // 1. KV-cache-immutable Turn-1 static prefix (strictly ordered & capped <= MAX_STATIC_PREFIX_CHARS).
@@ -1918,8 +2055,9 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     dropped_items += prefix_dropped;
 
     // 2. Dynamic per-work / per-task tail (placed after the static prefix so card/goal/task
-    //    changes never invalidate the cached Turn-1 prefix).
+    //    changes never invalidate the cached Turn-1 prefix, bounded by an aggregate char ceiling).
     sections.extend(on_board);
+    let mut dynamic_sections = Vec::new();
     if let Some(goal) = &goal {
         let (agents_rules, mut binding_rules): (Vec<_>, Vec<_>) = (board::goal::rules(core, goal)
             .into_iter())
@@ -1945,25 +2083,63 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         );
         dropped_items += omitted_goal_rules;
         if !goal_rules.is_empty() {
-            sections.push(format!(
-                "Rules of goal card #{}:\n{}",
-                goal.card,
-                goal_rules.join("\n")
-            ));
+            dynamic_sections.push(StaticSection {
+                header: format!("Rules of goal card #{}:", goal.card),
+                lines: goal_rules,
+                priority: 4,
+            });
         }
     }
     if !dynamic_org_knowledge.is_empty() {
+        let had_hint = knowledge
+            .last()
+            .is_some_and(|line| line.contains("more in memory_list"));
+        if had_hint {
+            knowledge.pop();
+        }
         knowledge.extend(dynamic_org_knowledge);
+        let (mut capped, omitted_org) = cap_lines(
+            knowledge,
+            MAX_KNOWLEDGE,
+            MAX_KNOWLEDGE_CHARS,
+            more_knowledge_hint,
+        );
+        if prev_knowledge_dropped > 0 {
+            if omitted_org > 0 {
+                if let Some(last) = capped.last_mut() {
+                    *last = more_knowledge_hint(prev_knowledge_dropped + omitted_org);
+                }
+            } else {
+                capped.push(more_knowledge_hint(prev_knowledge_dropped));
+            }
+        }
+        knowledge = capped;
+        dropped_items += omitted_org;
     }
     if !knowledge.is_empty() {
-        sections.push(format!("Knowledge:\n{}", knowledge.join("\n")));
+        dynamic_sections.push(StaticSection {
+            header: "Knowledge:".to_owned(),
+            lines: knowledge,
+            priority: 2,
+        });
     }
     let goal = goal.as_ref().map(|goal| goal.card);
-    let (decisions, dropped_decisions) =
-        decided_dynamic(core, &project, &standing, &pinned_decision_ids, goal, &task);
+    let (decisions, dropped_decisions) = decided_dynamic(
+        core,
+        &project,
+        &standing,
+        &pinned_decision_ids,
+        goal,
+        live_goals.as_ref(),
+        &task,
+    );
     dropped_items += dropped_decisions;
     if !decisions.is_empty() {
-        sections.push(format!("Decided:\n{}", decisions.join("\n")));
+        dynamic_sections.push(StaticSection {
+            header: "Decided:".to_owned(),
+            lines: decisions,
+            priority: 3,
+        });
     }
     let mut notes = priority_notes;
     notes.extend(general_notes);
@@ -1975,8 +2151,21 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         };
         let (notes, omitted) = cap_lines(notes, max_count, max_chars, more_notes_hint);
         dropped_items += omitted;
-        sections.push(format!("{AGENT_NOTES}\n{}", notes.join("\n")));
+        dynamic_sections.push(StaticSection {
+            header: AGENT_NOTES.to_owned(),
+            lines: notes,
+            priority: 1,
+        });
     }
+    let dynamic_budget = if is_chief {
+        MAX_DYNAMIC_TAIL_CHARS_CHIEF
+    } else {
+        MAX_DYNAMIC_TAIL_CHARS_WORKER
+    };
+    let (dynamic_rendered, dynamic_dropped) =
+        cap_sections_to_budget(dynamic_sections, dynamic_budget);
+    dropped_items += dynamic_dropped;
+    sections.extend(dynamic_rendered);
     if dropped_items > 0 {
         core.activity_log()
             .core_used_count("brief.dropped_items", dropped_items as i64);
@@ -1995,6 +2184,7 @@ fn decided_dynamic(
     standing: &[Decision],
     pinned_seen: &HashSet<u64>,
     goal: Option<u64>,
+    live_goals: Option<&HashSet<u64>>,
     task: &str,
 ) -> (Vec<String>, usize) {
     let mut seen: HashSet<u64> = standing
@@ -2037,7 +2227,7 @@ fn decided_dynamic(
         if kept.len() >= MAX_DECISIONS {
             break;
         }
-        let line = format_decision(decision, goal);
+        let line = format_decision_live(decision, goal, live_goals);
         let add = line.chars().count() + usize::from(!kept.is_empty());
         if !kept.is_empty() && non_pinned_chars + add > MAX_DECISIONS_SECTION_CHARS {
             break;

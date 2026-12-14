@@ -35,6 +35,7 @@ mod anchor;
 mod brief;
 mod check;
 mod db;
+mod hygiene;
 pub(crate) mod index;
 pub(crate) mod moving;
 mod now_check;
@@ -350,6 +351,8 @@ struct State {
     /// The org's own store of each org this account is in and holds the vault key of, by org.
     wide: HashMap<String, org::Shared>,
     jit_delivered: HashMap<String, HashSet<u64>>,
+    /// Timestamp of the last automatic hygiene compaction sweep.
+    last_hygiene_at: u64,
 }
 
 impl State {
