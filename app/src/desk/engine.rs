@@ -116,6 +116,14 @@ impl Host for DeskHost {
             paths,
         });
     }
+
+    fn quoted(&self, agent_id: &str, tab_id: &str, words: String) {
+        let _ = self.heard.send(Heard::Quoted {
+            agent: agent_id.to_owned(),
+            tab: tab_id.to_owned(),
+            words,
+        });
+    }
 }
 
 /// Where the pages agents show on their desks are kept.

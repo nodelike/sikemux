@@ -20,6 +20,9 @@ made for other apps.
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
+- A selection on a Markdown artifact hugs the picked glyphs (an accent tint, never the
+  full-width block fill) and floats a small "Add to chat" pill beside it that quotes the words
+  into the artifact's own composer.
 - Freeze all, the one control that stops everyone's work, is pressed and held; it
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital

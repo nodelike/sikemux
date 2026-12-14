@@ -73,7 +73,11 @@ impl BrowserManager {
         }) else {
             return;
         };
-        let script = format!("{}({covered})", crate::PAGE_FOOT_SCRIPT);
+        let script = format!(
+            "{}({covered});{}({covered})",
+            crate::PAGE_FOOT_SCRIPT,
+            crate::quote::PAGE_QUOTE_SCRIPT
+        );
         crate::spawn(async move {
             let _ = view.eval(&script).await;
         });

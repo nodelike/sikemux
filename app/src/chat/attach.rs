@@ -21,8 +21,8 @@ use gpui_kit::{
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{
     tracked_at, tracked_title, SentChip, SentChipKind, SentSpan, TrackedKind, AGENT_URI,
-    ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI,
-    WOKEN_URI,
+    ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, QUOTE_URI, REPLY_URI, SIDE_URI, SKILL_URI,
+    STASH_URI, WOKEN_URI,
 };
 use sikemux_view::chat::{ChatMessage, SentContext, WhyChip, WhyKind, WhyOpen, WHY_URI};
 use sikemux_wire::protocol::ChatContext;
@@ -1759,6 +1759,7 @@ pub(crate) fn context_chip(
         None if uri.starts_with(EARLIER_URI) => (Icon::Message, title.to_owned()),
         None if uri.starts_with(ARTIFACT_URI) => (Icon::Presentation, title.to_owned()),
         None if uri.starts_with(ELEMENT_URI) => (Icon::Focus, title.to_owned()),
+        None if uri.starts_with(QUOTE_URI) => (Icon::Reply, title.to_owned()),
         None if uri.starts_with(CALL_URI) => (Icon::Bell, title.to_owned()),
         None if uri.starts_with(STASH_URI) => (Icon::Text, title.to_owned()),
         None if uri.starts_with(SIDE_URI) => (Icon::Message, title.to_owned()),
@@ -1776,6 +1777,7 @@ pub(crate) fn context_chip(
     let tooltip = match uri.starts_with(ARTIFACT_URI)
         || uri.starts_with(CALL_URI)
         || uri.starts_with(ELEMENT_URI)
+        || uri.starts_with(QUOTE_URI)
     {
         true => title.clone(),
         false => uri.to_owned(),
