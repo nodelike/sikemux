@@ -64,6 +64,9 @@ const MAX_MESSAGE_SUMMARY_CHARS: usize = 96;
 const MAX_CLASH_PATHS: usize = 8;
 const CLASH_WINDOW_MS: u64 = 30 * 60 * 1000;
 const REMOTE_FREEZE_WAIT: Duration = Duration::from_secs(6);
+/// Shorter than the 70s tools reply timeout so a throttled spawn answers cleanly before the
+/// caller times out and retries into a duplicate.
+const SPAWN_QUEUE_WAIT: Duration = Duration::from_secs(30);
 const ESCAPE: &[u8] = b"\x1b";
 
 #[derive(Default)]
@@ -134,6 +137,7 @@ impl SummarySig {
 
 struct QueuedSpawnEntry {
     id: String,
+    core: Arc<Core>,
     lead_id: Option<String>,
     lead_name: Option<String>,
     project: String,
@@ -145,7 +149,7 @@ struct QueuedSpawnEntry {
 }
 
 enum QueueOutcome {
-    Admitted,
+    Admitted(SpawnPermitGuard),
     Cancelled(String),
 }
 
@@ -455,12 +459,21 @@ pub(crate) fn check_not_frozen(core: &Core) -> Result<(), String> {
 }
 
 /// Checks swarm freeze latch, host RAM pressure, and active worker cap before spawning a worker.
-/// Excess spawns wait cleanly in a FIFO queue until capacity frees or the user forces/cancels.
+/// Excess spawns wait in a bounded FIFO queue until capacity frees, the user forces/cancels,
+/// or the queue wait expires well before the MCP/CLI reply timeout.
 pub(crate) async fn admit_spawn(
     core: &Arc<Core>,
     request: SpawnTicketRequest,
 ) -> Result<SpawnPermitGuard, String> {
-    let (id, rx) = {
+    admit_spawn_within(core, request, SPAWN_QUEUE_WAIT).await
+}
+
+async fn admit_spawn_within(
+    core: &Arc<Core>,
+    request: SpawnTicketRequest,
+    wait: Duration,
+) -> Result<SpawnPermitGuard, String> {
+    let (id, reason, rx) = {
         let mut state = core.swarm_safety().state.locked();
         if state.frozen {
             return Err(frozen_error_message(&state));
@@ -492,33 +505,41 @@ pub(crate) async fn admit_spawn(
         let (tx, rx) = oneshot::channel();
         state.queued.push_back(QueuedSpawnEntry {
             id: id.clone(),
+            core: core.clone(),
             lead_id: request.lead_id,
             lead_name: request.lead_name,
             project: request.project,
             title: request.title,
             cli: request.cli,
             enqueued_at: epoch_ms(),
-            reason,
+            reason: reason.clone(),
             release: tx,
         });
-        (id, rx)
+        (id, reason, rx)
     };
     publish(core, true);
 
     let mut guard = QueueTicketGuard::new(core, id);
-    match rx.await {
-        Ok(QueueOutcome::Admitted) => {
+    match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(QueueOutcome::Admitted(permit))) => {
             guard.disarm();
             publish(core, true);
-            Ok(SpawnPermitGuard::new(core))
+            Ok(permit)
         }
-        Ok(QueueOutcome::Cancelled(reason)) => {
+        Ok(Ok(QueueOutcome::Cancelled(reason))) => {
             guard.disarm();
             Err(reason)
         }
-        Err(_) => {
+        Ok(Err(_)) => {
             guard.disarm();
             Err("Queued spawn was cancelled".to_owned())
+        }
+        Err(_) => {
+            drop(guard);
+            let secs = wait.as_secs().max(1);
+            Err(format!(
+                "Spawn throttled for {secs}s and cancelled (no agent was started): {reason}. Wait for an active worker to finish, offload to another host, or raise the worker cap."
+            ))
         }
     }
 }
@@ -526,8 +547,14 @@ pub(crate) async fn admit_spawn(
 /// Releases queued spawns when active workers finish, pressure clears, or cap is raised.
 pub(crate) fn recheck(core: &Core) {
     let mut released = Vec::new();
+    let mut dropped_closed = false;
     {
         let mut state = core.swarm_safety().state.locked();
+        if !state.queued.is_empty() {
+            let before = state.queued.len();
+            state.queued.retain(|entry| !entry.release.is_closed());
+            dropped_closed = state.queued.len() != before;
+        }
         if !state.frozen && !state.queued.is_empty() {
             let eval = evaluate(core, &state);
             let mut active = eval.active_workers;
@@ -535,24 +562,29 @@ pub(crate) fn recheck(core: &Core) {
                 let Some(entry) = state.queued.pop_front() else {
                     break;
                 };
+                if entry.release.is_closed() {
+                    dropped_closed = true;
+                    continue;
+                }
                 state.admitted_opening = state.admitted_opening.saturating_add(1);
                 active = active.saturating_add(1);
-                released.push(entry.release);
+                let permit = SpawnPermitGuard::new(&entry.core);
+                released.push((entry.release, permit));
             }
         }
     }
     let released_any = !released.is_empty();
-    for tx in released {
-        let _ = tx.send(QueueOutcome::Admitted);
+    for (tx, permit) in released {
+        let _ = tx.send(QueueOutcome::Admitted(permit));
     }
-    publish(core, released_any);
+    publish(core, released_any || dropped_closed);
 }
 
 pub(crate) fn force_queued_spawn(
     core: &Core,
     params: QueuedSpawnParams,
 ) -> Result<SwarmSafetyView, String> {
-    let tx = {
+    let (tx, permit) = {
         let mut state = core.swarm_safety().state.locked();
         if state.frozen {
             return Err("Swarm is frozen. Unfreeze before forcing a queued spawn.".to_owned());
@@ -566,10 +598,19 @@ pub(crate) fn force_queued_spawn(
             .queued
             .remove(pos)
             .ok_or_else(|| "That queued spawn is no longer waiting".to_owned())?;
+        if entry.release.is_closed() {
+            drop(state);
+            publish(core, true);
+            return Err("That queued spawn is no longer waiting".to_owned());
+        }
         state.admitted_opening = state.admitted_opening.saturating_add(1);
-        entry.release
+        let permit = SpawnPermitGuard::new(&entry.core);
+        (entry.release, permit)
     };
-    let _ = tx.send(QueueOutcome::Admitted);
+    if tx.send(QueueOutcome::Admitted(permit)).is_err() {
+        publish(core, true);
+        return Err("That queued spawn is no longer waiting".to_owned());
+    }
     publish(core, true);
     Ok(view(core))
 }
@@ -2098,4 +2139,96 @@ fn round2(value: f64) -> f64 {
 
 fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+
+    fn ticket(title: &str) -> SpawnTicketRequest {
+        SpawnTicketRequest {
+            lead_id: Some("lead-1".to_owned()),
+            lead_name: Some("@Chief".to_owned()),
+            project: "/tmp/project".to_owned(),
+            title: title.to_owned(),
+            cli: Some("antigravity".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_spawn_times_out_cleanly_without_ghost_ticket_or_permit_leak() {
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        set_config(
+            &core,
+            SwarmSafetyConfigParams {
+                max_workers: Some(1),
+                spend_warn_usd: None,
+                spend_limit_usd: None,
+            },
+        )
+        .expect("cap 1");
+
+        let first = admit_spawn_within(&core, ticket("first"), Duration::from_millis(50))
+            .await
+            .expect("first permit");
+
+        let timed_out = admit_spawn_within(&core, ticket("second"), Duration::from_millis(40))
+            .await
+            .err()
+            .expect("second spawn should time out while cap is full");
+        assert!(
+            timed_out.contains("no agent was started"),
+            "unexpected timeout message: {timed_out}"
+        );
+        assert!(core.swarm_safety().state.locked().queued.is_empty());
+
+        drop(first);
+        assert_eq!(core.swarm_safety().state.locked().admitted_opening, 0);
+        assert!(core.swarm_safety().state.locked().queued.is_empty());
+
+        let third = admit_spawn_within(&core, ticket("third"), Duration::from_millis(50))
+            .await
+            .expect("capacity should be free after first permit drops");
+        drop(third);
+        assert_eq!(core.swarm_safety().state.locked().admitted_opening, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_queued_spawn_releases_ticket_and_never_leaks_permit() {
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        set_config(
+            &core,
+            SwarmSafetyConfigParams {
+                max_workers: Some(1),
+                spend_warn_usd: None,
+                spend_limit_usd: None,
+            },
+        )
+        .expect("cap 1");
+
+        let first = admit_spawn_within(&core, ticket("first"), Duration::from_millis(50))
+            .await
+            .expect("first permit");
+
+        let waiting = tokio::spawn({
+            let core = core.clone();
+            async move { admit_spawn_within(&core, ticket("ghost"), Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(core.swarm_safety().state.locked().queued.len(), 1);
+
+        waiting.abort();
+        let _ = waiting.await;
+        assert!(core.swarm_safety().state.locked().queued.is_empty());
+
+        drop(first);
+        assert_eq!(core.swarm_safety().state.locked().admitted_opening, 0);
+
+        let next = admit_spawn_within(&core, ticket("next"), Duration::from_millis(50))
+            .await
+            .expect("next spawn should not be blocked by a leaked permit");
+        drop(next);
+        assert_eq!(core.swarm_safety().state.locked().admitted_opening, 0);
+    }
 }

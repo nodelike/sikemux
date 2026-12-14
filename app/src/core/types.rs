@@ -110,6 +110,7 @@ pub enum Screenful {
     Found(FindResult),
     Shell(ShellMetadataSnapshot),
     ShellChanged(PtyShellMetadataEvent<SessionId>),
+    Missing,
 }
 
 pub enum TerminalAsk {

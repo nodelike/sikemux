@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sikemux_client::client::{Attached, CoreClient};
+use sikemux_client::client::{Attached, ClientError, CoreClient};
 use sikemux_grid::{decode_frame, decode_lines};
 use sikemux_wire::protocol::{ask, SessionId, StreamId};
 use sikemux_wire::terminal::TerminalInput;
@@ -13,9 +13,18 @@ use crate::hosts::Place;
 
 pub(super) enum Settled {
     Attached(SessionId, Attached),
-    AttachFailed,
+    AttachFailed { session: SessionId, missing: bool },
     Detached(StreamId),
     Resized(SessionId),
+}
+
+fn is_pty_not_found(error: &ClientError) -> bool {
+    match error {
+        ClientError::Core(message) | ClientError::Refused { message, .. } => {
+            message.contains("pty not found")
+        }
+        _ => false,
+    }
 }
 
 const MAX_EARLY_STREAMS: usize = 32;
@@ -31,6 +40,8 @@ pub(super) struct Streams {
     streams: HashMap<SessionId, StreamId>,
     early: HashMap<StreamId, Vec<Vec<u8>>>,
     attaching: usize,
+    attaching_sessions: HashSet<SessionId>,
+    missing: HashSet<SessionId>,
     settle_tx: mpsc::UnboundedSender<(Place, Settled)>,
     resizing: HashMap<SessionId, Option<(u16, u16)>>,
     inputs: HashMap<SessionId, mpsc::UnboundedSender<TerminalInput>>,
@@ -51,6 +62,8 @@ impl Streams {
             streams: HashMap::new(),
             early: HashMap::new(),
             attaching: 0,
+            attaching_sessions: HashSet::new(),
+            missing: HashSet::new(),
             settle_tx: settle_tx.clone(),
             resizing: HashMap::new(),
             inputs: HashMap::new(),
@@ -88,6 +101,8 @@ impl Streams {
         match settled {
             Settled::Attached(session, attached) => {
                 self.attaching = self.attaching.saturating_sub(1);
+                self.attaching_sessions.remove(&session);
+                self.missing.remove(&session);
                 self.sessions.insert(attached.stream, session);
                 self.streams.insert(session, attached.stream);
                 if let Some(shell) = attached.shell {
@@ -101,8 +116,15 @@ impl Streams {
                     self.early.clear();
                 }
             }
-            Settled::AttachFailed => {
+            Settled::AttachFailed { session, missing } => {
                 self.attaching = self.attaching.saturating_sub(1);
+                self.attaching_sessions.remove(&session);
+                if missing {
+                    self.missing.insert(session);
+                    self.resizing.remove(&session);
+                    self.inputs.remove(&session);
+                    self.send(session, Screenful::Missing);
+                }
                 if self.attaching == 0 {
                     self.early.clear();
                 }
@@ -148,6 +170,12 @@ impl Streams {
         let stream = self.streams.get(&session).copied();
         match ask {
             TerminalAsk::Attach => {
+                if self.streams.contains_key(&session)
+                    || self.missing.contains(&session)
+                    || !self.attaching_sessions.insert(session)
+                {
+                    return;
+                }
                 self.attaching += 1;
                 let (settle, host) = (self.settle_tx.clone(), self.place.clone());
                 tokio::spawn(async move {
@@ -156,8 +184,9 @@ impl Streams {
                             drop(settle.send((host, Settled::Attached(session, attached))))
                         }
                         Err(error) => {
+                            let missing = is_pty_not_found(&error);
                             eprintln!("sikemux: terminal {session} would not attach: {error}");
-                            drop(settle.send((host, Settled::AttachFailed)));
+                            drop(settle.send((host, Settled::AttachFailed { session, missing })));
                         }
                     }
                 });
@@ -173,6 +202,7 @@ impl Streams {
                     let _ = settle.send((host, Settled::Detached(stream)));
                 });
             }
+            _ if self.missing.contains(&session) => {}
             TerminalAsk::Ack(frame) => {
                 if let Some(stream) = stream {
                     client.ack(stream, frame);
@@ -258,5 +288,20 @@ impl Streams {
                 client.ask(ask::Kill { id: session }).await
             })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pty_not_found;
+    use sikemux_client::client::ClientError;
+
+    #[test]
+    fn pty_not_found_is_detected_as_permanent_missing() {
+        assert!(is_pty_not_found(&ClientError::Core(
+            "invalid argument: pty not found".into()
+        )));
+        assert!(!is_pty_not_found(&ClientError::Disconnected));
+        assert!(!is_pty_not_found(&ClientError::TimedOut));
     }
 }

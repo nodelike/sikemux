@@ -124,6 +124,7 @@ impl Workbench {
                     self.pages_moved(&Place::This, None, cx);
                     crate::editor::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
+                    self.terminals.clear_missing(&place);
                     if self.agent_setup.found.is_some() {
                         crate::agents::setup::read_host(self, host, cx);
                     }

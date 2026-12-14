@@ -308,6 +308,7 @@ async fn serve(core: Arc<Core>, stream: TcpStream, secret: &str, port: u16) {
                 let answer = tokio::select! {
                     answer = harness::call(&core, request, peer, port) => answer,
                     () = core.updating().until_frozen() => Err(CUT_BY_UPDATE.into()),
+                    () = closed(&mut reader) => return,
                 };
                 Ok(match answer {
                     Ok(value) => CliServerResponse::Result { value },
