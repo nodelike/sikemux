@@ -80,6 +80,8 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
             agent.face = record.face.clone();
             agent.tags = record.tags.clone();
             agent.started_at = Some(record.created_at).filter(|&at| at > 0);
+        } else {
+            agent.face = core.faces().of_closed(&agent.agent_id);
         }
     }
     let (main, snoozed, settled) = settling::sections(shown);

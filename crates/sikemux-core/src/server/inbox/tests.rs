@@ -574,3 +574,221 @@ async fn a_worker_on_another_host_is_listed_under_its_projects_id_not_its_folder
     assert_eq!(shown.project.as_deref(), Some(project.id.as_str()));
     assert_eq!(shown.project_name.as_deref(), Some(project.name.as_str()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_host_claude_worker_preserves_spawn_and_live_titles_and_buddy_mark() {
+    use crate::server::chat::Origin;
+    use crate::server::names::Adopted;
+    use sikemux_fold::ChatEventKind;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    let temple = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mirror_cwd = dir
+        .path()
+        .join("host-projects")
+        .join("sikemux-7d3a71928ea0.worktrees")
+        .join("lillie");
+    std::fs::create_dir_all(&mirror_cwd).unwrap();
+
+    let explicit_title = "Markdown Artifact Selection Hug And Add To Chat Tooltip";
+    temple.names().adopt(
+        Adopted {
+            agent_id: "agent-lillie",
+            name: "Lillie",
+            project: mirror_cwd.to_string_lossy().into_owned(),
+            parent: Some("agent-chief"),
+            provider: "claude",
+            reports: true,
+            task: Some(explicit_title),
+        },
+        std::collections::HashSet::new(),
+    );
+    let launch = ChatLaunch {
+        agent_id: "agent-lillie".to_owned(),
+        provider: "claude".to_owned(),
+        cwd: mirror_cwd,
+        program: PathBuf::from("claude"),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    temple
+        .workspaces()
+        .note_begun(&launch, Some("agent-chief"), None);
+    assert!(
+        temple.workspaces().agent("agent-lillie").is_none(),
+        "remote worker in host mirror must not create a local WorkspaceAgent record"
+    );
+
+    let inserted = temple
+        .chats()
+        .insert(
+            &temple,
+            launch,
+            Origin {
+                started_by: Some("agent-chief".to_owned()),
+                launcher: None,
+            },
+            None,
+        )
+        .expect("insert remote worker chat");
+    inserted.chat.feed.set_title(explicit_title);
+    crate::server::workspace::retitle(
+        &temple,
+        "agent-lillie",
+        Some(explicit_title.to_owned()),
+        false,
+    );
+
+    let (chats, sessions) = temple.ranked_infos();
+    let inbox = view(&temple, &chats, &sessions);
+    let lillie = inbox
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "agent-lillie")
+        .expect("lillie row in remote host inbox");
+    assert!(lillie.titled);
+    assert_eq!(lillie.title, explicit_title);
+    assert_eq!(lillie.face, temple.faces().of_closed("agent-lillie"));
+    assert!(lillie.face.is_some());
+
+    let live_title = "Updated Claude Session Title";
+    inserted.chat.feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({ "update": sikemux_fold::update::session_title(live_title) }),
+    );
+    crate::server::workspace::retitle(&temple, "agent-lillie", Some(live_title.to_owned()), false);
+
+    let (chats, sessions) = temple.ranked_infos();
+    let inbox = view(&temple, &chats, &sessions);
+    let lillie = inbox
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "agent-lillie")
+        .expect("lillie row after live title update");
+    assert!(lillie.titled);
+    assert_eq!(lillie.title, live_title);
+    assert_eq!(
+        temple.names().task("agent-lillie").as_deref(),
+        Some(live_title)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreign_shown_surfaces_spawn_title_and_buddy_mark_and_respects_face_style() {
+    use crate::server::faces::FaceStyleChange;
+    use crate::server::hosts::team::{Foreign, Role, Said};
+    use crate::server::names::Adopted;
+    use sikemux_view::workspace::AgentFace;
+
+    let throne = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = crate::server::workspace::add_project(
+        &throne,
+        crate::server::workspace::AddProjectParams::at(dir.path().to_owned()),
+    )
+    .await
+    .expect("the project");
+
+    let spawn_title = "Tab Bar Plus Popover And Direct New Chat";
+    throne.names().adopt(
+        Adopted {
+            agent_id: "agent-ging",
+            name: "Ging",
+            project: project.path.to_string_lossy().into_owned(),
+            parent: Some("agent-chief"),
+            provider: "claude",
+            reports: true,
+            task: Some(spawn_title),
+        },
+        std::collections::HashSet::new(),
+    );
+
+    let mut worker = Foreign {
+        agent_id: "agent-ging".into(),
+        host: "temple".into(),
+        name: "Ging".into(),
+        cli: "claude".into(),
+        project: project.path.to_string_lossy().into_owned(),
+        parent: Some("agent-chief".into()),
+        role: Role::Worker,
+        status: AgentStatus::Starting,
+        said: None,
+        active_at: None,
+        last_heard: None,
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        pending: None,
+    };
+
+    let starting = foreign_shown(&throne, &worker);
+    assert!(starting.titled);
+    assert_eq!(starting.title, spawn_title);
+    assert_eq!(starting.face, throne.faces().of_closed("agent-ging"));
+    assert!(starting.face.is_some());
+
+    let mut untitled_remote = agent_shown(
+        "agent-ging".into(),
+        "claude".into(),
+        "New Claude chat".into(),
+        AgentStatus::Working,
+    );
+    untitled_remote.name = Some("Ging".into());
+    worker.said = Some(Said {
+        shown: untitled_remote,
+        items: Vec::new(),
+        attentions: Vec::new(),
+    });
+    let fallback = foreign_shown(&throne, &worker);
+    assert!(fallback.titled);
+    assert_eq!(fallback.title, spawn_title);
+    assert_eq!(fallback.face, throne.faces().of_closed("agent-ging"));
+    assert!(fallback.face.is_some());
+
+    let custom_face = AgentFace {
+        pack: "glow".into(),
+        shape: "mochi".into(),
+        color: 2,
+        view_box: "0 0 24 24".into(),
+    };
+    let mut live_remote = agent_shown(
+        "agent-ging".into(),
+        "claude".into(),
+        "Live Popover Title".into(),
+        AgentStatus::Working,
+    );
+    live_remote.titled = true;
+    live_remote.name = Some("Ging".into());
+    live_remote.face = Some(custom_face.clone());
+    worker.said = Some(Said {
+        shown: live_remote,
+        items: Vec::new(),
+        attentions: Vec::new(),
+    });
+    let live = foreign_shown(&throne, &worker);
+    assert!(live.titled);
+    assert_eq!(live.title, "Live Popover Title");
+    assert_eq!(live.face, Some(custom_face));
+
+    throne
+        .faces()
+        .set_style(FaceStyleChange {
+            on: Some(false),
+            ..FaceStyleChange::default()
+        })
+        .expect("disable faces");
+    let faces_off = foreign_shown(&throne, &worker);
+    assert_eq!(faces_off.face, None);
+}

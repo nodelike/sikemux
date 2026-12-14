@@ -899,4 +899,39 @@ mod tests {
         assert_eq!(rows[0].name.as_deref(), Some("Kalluto"));
         assert_eq!(rows[0].place, Place::Account("host-temple".into()));
     }
+
+    #[test]
+    fn remote_worker_row_preserves_session_title_and_buddy_face() {
+        let mut view = empty_view();
+        let face = AgentFace {
+            pack: "glow".into(),
+            shape: "mochi".into(),
+            color: 2,
+            view_box: "0 0 24 24".into(),
+        };
+        let mut lillie = shown_agent("agent-lillie-1", Some("Lillie"), false);
+        lillie.cli = "claude".into();
+        lillie.title = "Markdown Artifact Selection Hug And Add To Chat Tooltip".into();
+        lillie.titled = true;
+        lillie.project = Some("throne-sikemux".into());
+        lillie.face = Some(face.clone());
+        view.inbox.remote_agents = vec![RemoteAgent {
+            host: "temple".into(),
+            host_id: "host-temple".into(),
+            reachable: true,
+            last_heard: None,
+            pressure_hint: None,
+            shown: lillie,
+        }];
+
+        let rows = remote_workers_in_project(&view, "throne-sikemux", worker);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].title,
+            "Markdown Artifact Selection Hug And Add To Chat Tooltip"
+        );
+        assert!(rows[0].titled);
+        assert_eq!(rows[0].handle(), Some("Lillie"));
+        assert_eq!(rows[0].face, Some(face));
+    }
 }

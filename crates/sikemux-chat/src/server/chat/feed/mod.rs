@@ -1274,6 +1274,20 @@ impl Feed {
         }
     }
 
+    /// Sets the feed's title directly so chats without a local workspace record
+    /// (such as linked-host workers) surface explicit spawn titles.
+    pub fn set_title(&self, title: &str) -> bool {
+        let Some(title) = replay::title(title).filter(|title| !title.starts_with('/')) else {
+            return false;
+        };
+        let mut inner = self.inner.locked();
+        if inner.chief || inner.title.as_deref() == Some(title.as_str()) {
+            return false;
+        }
+        inner.title = Some(title);
+        true
+    }
+
     /// What the agent's CLI last said this session has cost, in dollars.
     pub fn cost_usd(&self) -> Option<f64> {
         self.inner.locked().cost_usd
