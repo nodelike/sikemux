@@ -5290,28 +5290,40 @@ export const schema = {
       additionalProperties: false,
     },
     VaultUse: {
-      description: "How often one agent on the signing host used one entry.",
+      description:
+        "When the signing host last used one entry. Older hosts also send actor, count and firstAt, which the server ignores.",
       type: "object",
       properties: {
         entryId: { $ref: "#/$defs/VaultEntryId" },
         plugin: { $ref: "#/$defs/PluginId" },
         actor: {
           description:
-            "Who used it: an agent's name such as @Otter, or Sikemux for the host itself.",
+            "Deprecated: ignored by the server; kept so older hosts can still post.",
           type: "string",
           minLength: 1,
           maxLength: 80,
           pattern: "^[^\\u0000-\\u001f\\u007f]+$",
         },
-        count: { type: "integer", minimum: 1, maximum: 1000000 },
-        firstAt: { type: "string", format: "date-time" },
+        count: {
+          description:
+            "Deprecated: ignored by the server; kept so older hosts can still post.",
+          type: "integer",
+          minimum: 1,
+          maximum: 1000000,
+        },
+        firstAt: {
+          description:
+            "Deprecated: ignored by the server; kept so older hosts can still post.",
+          type: "string",
+          format: "date-time",
+        },
         lastAt: { type: "string", format: "date-time" },
       },
-      required: ["entryId", "plugin", "actor", "count", "firstAt", "lastAt"],
+      required: ["entryId", "plugin", "lastAt"],
       additionalProperties: false,
     },
     VaultUseRow: {
-      description: "Uses one host reported of one entry by one agent.",
+      description: "When one host last used one live entry.",
       type: "object",
       properties: {
         entryId: { $ref: "#/$defs/VaultEntryId" },
@@ -5321,9 +5333,20 @@ export const schema = {
           description: "The host's name, or null once it has left the account.",
           type: ["string", "null"],
         },
-        actor: { type: "string" },
-        count: { type: "integer", minimum: 1 },
-        firstAt: { type: "string", format: "date-time" },
+        actor: {
+          description: "Deprecated: always empty string.",
+          type: "string",
+        },
+        count: {
+          description: "Deprecated: always 1.",
+          type: "integer",
+          minimum: 1,
+        },
+        firstAt: {
+          description: "Deprecated: matches lastAt.",
+          type: "string",
+          format: "date-time",
+        },
         lastAt: { type: "string", format: "date-time" },
       },
       required: [
@@ -5340,7 +5363,7 @@ export const schema = {
     },
     VaultUses: {
       description:
-        "Uses of the vault's entries in the last 30 days, newest first, at most 500.",
+        "Uses of the vault's live entries in the last 30 days, one per entry and host, newest first.",
       type: "object",
       properties: {
         uses: { type: "array", items: { $ref: "#/$defs/VaultUseRow" } },

@@ -30,7 +30,7 @@ use super::hosts;
 use super::local::{self, Applied, Local, Mark, Marks};
 use super::seal::{self, Key, PqKeyPair, PqPublicKey};
 use super::trust::{self, Me, Pins};
-use super::{announce, Body, Entry, State, Status, Tally};
+use super::{announce, Body, Entry, State, Status};
 
 /// How often the vault is read again with nothing to wake it, its uses sent and the access
 /// tokens this host hands on renewed.
@@ -145,16 +145,18 @@ async fn round(core: &Arc<Core>) -> CoreResult<()> {
             Ok((local::recovery(&reading), kept, rules))
         })
         .await?;
+        let mut uses: BTreeMap<String, u64> = BTreeMap::new();
+        for kept in kept {
+            let last = uses.entry(kept.entry).or_default();
+            *last = (*last).max(kept.last);
+        }
         *core.vault().state.locked() = State {
             account: Some(account.clone()),
             me: Some(me.clone()),
             rules,
             recovery_text,
             opened_at: epoch_ms(),
-            uses: kept
-                .into_iter()
-                .map(|kept| ((kept.entry, kept.actor), kept.tally))
-                .collect(),
+            uses,
             ..State::default()
         };
     }
@@ -1502,13 +1504,12 @@ fn rules_of(entries: &BTreeMap<String, Entry>, local: &Local) -> BTreeMap<String
         .collect()
 }
 
-/// One entry's unsent uses by one actor, as the disk keeps them.
+/// One entry's unsent last use time, as the disk keeps it.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KeptUse {
     entry: String,
-    actor: String,
-    tally: Tally,
+    last: u64,
 }
 
 /// Writes the unsent uses to disk a moment after each new one, and again once they are sent.
@@ -1535,10 +1536,9 @@ async fn save_uses(core: &Core) {
             uses: state
                 .uses
                 .iter()
-                .map(|((entry, actor), tally)| KeptUse {
+                .map(|(entry, &last)| KeptUse {
                     entry: entry.clone(),
-                    actor: actor.clone(),
-                    tally: *tally,
+                    last,
                 })
                 .collect(),
         }
@@ -1552,30 +1552,44 @@ async fn save_uses(core: &Core) {
     }
 }
 
+fn build_vault_uses(
+    entries: &BTreeMap<String, Entry>,
+    taken: BTreeMap<String, u64>,
+) -> (BTreeMap<String, u64>, Vec<VaultUse>) {
+    let mut unsent = BTreeMap::new();
+    let mut uses = Vec::new();
+    for (id, last) in taken {
+        let Some(entry) = entries.get(&id) else {
+            continue;
+        };
+        uses.push(VaultUse {
+            entry_id: id.clone(),
+            plugin: entry.body.plugin.clone(),
+            actor: None,
+            count: None,
+            first_at: None,
+            last_at: rfc3339(last),
+        });
+        unsent.insert(id, last);
+    }
+    (unsent, uses)
+}
+
 /// Sends the uses logged since the last time, keeping them for next time if it fails.
 async fn send_uses(core: &Arc<Core>) {
-    let (taken, uses) = {
+    let (had_taken, mut unsent, uses) = {
         let mut state = core.vault().state.locked();
         let taken = std::mem::take(&mut state.uses);
-        let uses: Vec<VaultUse> = taken
-            .iter()
-            .filter_map(|((id, actor), tally)| {
-                Some(VaultUse {
-                    entry_id: id.clone(),
-                    plugin: state.entries.get(id)?.body.plugin.clone(),
-                    actor: actor.clone(),
-                    count: tally.count,
-                    first_at: rfc3339(tally.first),
-                    last_at: rfc3339(tally.last),
-                })
-            })
-            .collect();
-        (taken, uses)
+        let had_taken = !taken.is_empty();
+        let (unsent, uses) = build_vault_uses(&state.entries, taken);
+        (had_taken, unsent, uses)
     };
     if uses.is_empty() {
+        if had_taken {
+            save_uses(core).await;
+        }
         return;
     }
-    let mut taken = taken;
     let mut sent = true;
     for chunk in uses.chunks(200) {
         let add = VaultUsesAdd {
@@ -1589,20 +1603,14 @@ async fn send_uses(core: &Arc<Core>) {
             break;
         }
         for each in chunk {
-            taken.remove(&(each.entry_id.clone(), each.actor.clone()));
+            unsent.remove(&each.entry_id);
         }
     }
     if !sent {
         let mut state = core.vault().state.locked();
-        for (key, tally) in taken {
-            let kept = state.uses.entry(key).or_default();
-            kept.first = if kept.count == 0 {
-                tally.first
-            } else {
-                kept.first.min(tally.first)
-            };
-            kept.count += tally.count;
-            kept.last = kept.last.max(tally.last);
+        for (id, last) in unsent {
+            let kept = state.uses.entry(id).or_default();
+            *kept = (*kept).max(last);
         }
         return;
     }
@@ -1930,6 +1938,54 @@ mod tests {
             ),
             Some(OpenedWrap::V2(vault_key)),
             "legacy host without PQ key still receives and opens v2 wrap"
+        );
+    }
+
+    #[test]
+    fn build_vault_uses_omits_actor_and_count_and_skips_removed_entries() {
+        let live_id = "a".repeat(32);
+        let gone_id = "b".repeat(32);
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            live_id.clone(),
+            Entry {
+                revision: 1,
+                body: Body {
+                    plugin: "sikemux.github".into(),
+                    sign_in: SignIn {
+                        identity: "octocat".into(),
+                        label: "GitHub".into(),
+                        secrets: vec![],
+                        records: serde_json::Value::Null,
+                    },
+                    origin: "host".into(),
+                    refresher: "host".into(),
+                    shared: None,
+                    written_at: 1,
+                    limited_to: None,
+                },
+            },
+        );
+        let taken = BTreeMap::from([
+            (live_id.clone(), 1_700_000_000_000),
+            (gone_id, 1_700_000_001_000),
+        ]);
+
+        let (unsent, uses) = build_vault_uses(&entries, taken);
+
+        assert_eq!(
+            unsent,
+            BTreeMap::from([(live_id.clone(), 1_700_000_000_000)])
+        );
+        assert_eq!(uses.len(), 1);
+        let serialized = serde_json::to_value(&uses[0]).unwrap();
+        assert_eq!(
+            serialized,
+            json!({
+                "entryId": live_id,
+                "plugin": "sikemux.github",
+                "lastAt": rfc3339(1_700_000_000_000),
+            })
         );
     }
 }

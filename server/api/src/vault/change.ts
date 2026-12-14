@@ -487,6 +487,11 @@ export async function removeEntry(
       .insertInto("vault_ended")
       .values({ user_id: userId, id, revision })
       .execute();
+    await trx
+      .deleteFrom("vault_uses")
+      .where("user_id", "=", userId)
+      .where("entry_id", "=", id)
+      .execute();
     await appendEvent(trx, { userId, type: "vault.changed" });
     await audit(trx, {
       userId,
@@ -503,48 +508,51 @@ export async function addUses(
   { userId, hostKey }: Asker,
   { uses }: VaultUsesAdd,
 ): Promise<void> {
-  if (uses.some((use) => Date.parse(use.lastAt) < Date.parse(use.firstAt)))
-    throw badRequest("A use's lastAt is not before its firstAt.");
+  const latestByEntry = new Map<string, { lastAt: string; ms: number }>();
+  for (const use of uses) {
+    const ms = Date.parse(use.lastAt);
+    const prev = latestByEntry.get(use.entryId);
+    if (!prev || ms > prev.ms)
+      latestByEntry.set(use.entryId, { lastAt: use.lastAt, ms });
+  }
+  const entryIds = [...latestByEntry.keys()];
+  if (entryIds.length === 0) return;
   await db.transaction().execute(async (trx) => {
-    for (const use of uses) {
-      const added = await trx
-        .updateTable("vault_uses")
-        .set({
-          count: sql`least(count + ${use.count}, 1000000)`,
-          first_at: sql`least(first_at, ${use.firstAt}::timestamptz)`,
-          last_at: sql`greatest(last_at, ${use.lastAt}::timestamptz)`,
-        })
-        .where("id", "=", (eb) =>
-          eb
-            .selectFrom("vault_uses")
-            .select("id")
-            .where("user_id", "=", userId)
-            .where("entry_id", "=", use.entryId)
-            .where("host_key", "=", hostKey)
-            .where("actor", "=", use.actor)
-            .where(
-              sql`(first_at at time zone 'UTC')::date`,
-              "=",
-              sql`(${use.firstAt}::timestamptz at time zone 'UTC')::date`,
-            )
-            .orderBy("id", "desc")
-            .limit(1),
-        )
-        .executeTakeFirst();
-      if (added.numUpdatedRows > 0n) continue;
-      await trx
-        .insertInto("vault_uses")
-        .values({
+    const live = await trx
+      .selectFrom("vault_entries")
+      .select(["id", "plugin"])
+      .where("user_id", "=", userId)
+      .where("id", "in", entryIds)
+      .execute();
+    const rows = live.flatMap((entry) => {
+      const use = latestByEntry.get(entry.id);
+      if (!use) return [];
+      return [
+        {
           user_id: userId,
-          entry_id: use.entryId,
-          plugin: use.plugin,
+          entry_id: entry.id,
+          plugin: entry.plugin,
           host_key: hostKey,
-          actor: use.actor,
-          count: use.count,
-          first_at: use.firstAt,
+          actor: "host",
+          count: 1,
+          first_at: use.lastAt,
           last_at: use.lastAt,
-        })
-        .execute();
-    }
+        },
+      ];
+    });
+    if (rows.length === 0) return;
+    await trx
+      .insertInto("vault_uses")
+      .values(rows)
+      .onConflict((oc) =>
+        oc.columns(["user_id", "entry_id", "host_key"]).doUpdateSet({
+          plugin: sql`excluded.plugin`,
+          actor: "host",
+          count: 1,
+          first_at: sql`greatest(vault_uses.last_at, excluded.last_at)`,
+          last_at: sql`greatest(vault_uses.last_at, excluded.last_at)`,
+        }),
+      )
+      .execute();
   });
 }

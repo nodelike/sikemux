@@ -140,8 +140,8 @@ export async function vaultState(
 }
 
 /**
- * Uses of the account's entries, or of the one entry asked for, in the last 30 days: one row for
- * each entry, host and agent, most recent first.
+ * Uses of the account's live entries, or of the one entry asked for, in the last 30 days: one row
+ * for each entry and host, most recent first.
  */
 export async function vaultUses(
   db: Kysely<Tables>,
@@ -150,46 +150,45 @@ export async function vaultUses(
 ): Promise<VaultUses> {
   let query = db
     .selectFrom("vault_uses")
+    .innerJoin("vault_entries", (join) =>
+      join
+        .onRef("vault_entries.id", "=", "vault_uses.entry_id")
+        .onRef("vault_entries.user_id", "=", "vault_uses.user_id"),
+    )
     .leftJoin("devices", (join) =>
       join
         .onRef("devices.key", "=", "vault_uses.host_key")
         .onRef("devices.user_id", "=", "vault_uses.user_id"),
     )
-    .select((eb) => [
+    .select([
       "vault_uses.entry_id",
-      "vault_uses.plugin",
+      "vault_entries.plugin",
       "vault_uses.host_key",
       "devices.name",
-      "vault_uses.actor",
-      sql<number>`sum(vault_uses.count)::int`.as("count"),
-      eb.fn.min("vault_uses.first_at").as("first_at"),
-      eb.fn.max("vault_uses.last_at").as("last_at"),
+      "vault_uses.last_at",
     ])
     .where("vault_uses.user_id", "=", userId)
     .where("vault_uses.last_at", ">", sql<Date>`now() - interval '30 days'`);
   if (entry !== undefined)
     query = query.where("vault_uses.entry_id", "=", entry);
   const rows = await query
-    .groupBy([
-      "vault_uses.entry_id",
-      "vault_uses.plugin",
-      "vault_uses.host_key",
-      "devices.name",
-      "vault_uses.actor",
-    ])
-    .orderBy("last_at", "desc")
-    .limit(500)
+    .orderBy("vault_uses.last_at", "desc")
+    .orderBy("vault_uses.entry_id")
+    .orderBy("vault_uses.host_key")
     .execute();
   return {
-    uses: rows.map((row) => ({
-      entryId: row.entry_id,
-      plugin: row.plugin,
-      hostKey: row.host_key,
-      hostName: row.name,
-      actor: row.actor,
-      count: row.count,
-      firstAt: row.first_at.toISOString(),
-      lastAt: row.last_at.toISOString(),
-    })),
+    uses: rows.map((row) => {
+      const lastAt = row.last_at.toISOString();
+      return {
+        entryId: row.entry_id,
+        plugin: row.plugin,
+        hostKey: row.host_key,
+        hostName: row.name,
+        actor: "",
+        count: 1,
+        firstAt: lastAt,
+        lastAt,
+      };
+    }),
   };
 }
