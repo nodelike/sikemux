@@ -18,6 +18,7 @@ import {
 } from "./http.ts";
 import { standingDevices } from "./devices/standing.ts";
 import type { AccountWatcher } from "./live/listener.ts";
+import type { Logger } from "./log.ts";
 import { reportAs } from "./sentry.ts";
 
 const STANDING_CACHE_TTL_MS = 30_000;
@@ -404,17 +405,119 @@ const SIGNERS = {
   Device: { via: "device", role: "client" },
 } as const;
 
-/** Signatures already taken, with when each stops being accepted, so a request is never made twice. */
-const takenSignatures = new Map<string, number>();
+const REPLAY_CACHE_MAX = 10_000;
+const REPLAY_CLEANUP_INTERVAL_MS = 60_000;
 
-function takeSignature(signature: string, until: number) {
-  const now = Date.now();
-  if (takenSignatures.size > 10_000)
-    for (const [taken, expires] of takenSignatures)
-      if (expires < now) takenSignatures.delete(taken);
-  if (takenSignatures.has(signature))
-    throw unauthorized("This signed request was already made.");
-  takenSignatures.set(signature, until);
+/**
+ * Shared replay protection for signed host/device requests across pods, using Postgres as the
+ * source of truth and a bounded in-memory cache to fast-reject immediate duplicates.
+ */
+export class SignatureReplayStore {
+  private readonly db: Kysely<Tables> | null;
+  private readonly seen = new Map<string, number>();
+  private readonly maxEntries: number;
+  private readonly cleanupIntervalMs: number;
+  private lastCleanupAt: number;
+  private cleaning: Promise<void> | null = null;
+
+  constructor(
+    db: Kysely<Tables> | null = null,
+    {
+      maxEntries = REPLAY_CACHE_MAX,
+      cleanupIntervalMs = REPLAY_CLEANUP_INTERVAL_MS,
+    }: { maxEntries?: number; cleanupIntervalMs?: number } = {},
+  ) {
+    this.db = db;
+    this.maxEntries = maxEntries;
+    this.cleanupIntervalMs = cleanupIntervalMs;
+    this.lastCleanupAt = Date.now();
+  }
+
+  private remember(signature: string, until: number, now: number) {
+    if (this.seen.size >= this.maxEntries) {
+      for (const [taken, expires] of this.seen)
+        if (expires < now) this.seen.delete(taken);
+      while (this.seen.size >= this.maxEntries) {
+        const oldest = this.seen.keys().next().value;
+        if (oldest === undefined) break;
+        this.seen.delete(oldest);
+      }
+    }
+    this.seen.set(signature, until);
+  }
+
+  private maybePurge(now: number) {
+    if (
+      !this.db ||
+      this.cleaning ||
+      now - this.lastCleanupAt < this.cleanupIntervalMs
+    )
+      return;
+    this.lastCleanupAt = now;
+    this.cleaning = this.db
+      .deleteFrom("auth_taken_signatures")
+      .where("expires_at", "<=", new Date(now))
+      .execute()
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        this.cleaning = null;
+      });
+  }
+
+  async take(signature: string, until: number): Promise<void> {
+    const now = Date.now();
+    const cachedUntil = this.seen.get(signature);
+    if (cachedUntil !== undefined) {
+      if (cachedUntil >= now)
+        throw unauthorized("This signed request was already made.");
+      this.seen.delete(signature);
+    }
+
+    if (this.db) {
+      const inserted = await this.db
+        .insertInto("auth_taken_signatures")
+        .values({ signature, expires_at: new Date(until) })
+        .onConflict((oc) => oc.column("signature").doNothing())
+        .returning("signature")
+        .executeTakeFirst();
+      if (!inserted) {
+        this.remember(signature, until, now);
+        throw unauthorized("This signed request was already made.");
+      }
+      this.maybePurge(now);
+    }
+
+    this.remember(signature, until, now);
+  }
+}
+
+const replayStores = new WeakMap<Kysely<Tables>, SignatureReplayStore>();
+
+function replayStoreFor(db: Kysely<Tables>): SignatureReplayStore {
+  let store = replayStores.get(db);
+  if (!store) {
+    store = new SignatureReplayStore(db);
+    replayStores.set(db, store);
+  }
+  return store;
+}
+
+/** Deletes expired signed-request replay markers from Postgres. */
+export async function purgeTakenSignatures(
+  db: Kysely<Tables>,
+  log: Logger,
+): Promise<number> {
+  const removed = await db
+    .deleteFrom("auth_taken_signatures")
+    .where("expires_at", "<=", new Date())
+    .executeTakeFirst();
+  const count = Number(removed.numDeletedRows);
+  if (count > 0)
+    log.info({ signatures: count }, "purged expired auth signatures");
+  return count;
 }
 
 /**
@@ -432,6 +535,7 @@ async function signedIdentity(
     string,
   ],
   streamed: boolean,
+  replayStore?: SignatureReplayStore,
 ): Promise<{ identity: Identity; checkBody: (bodySha256: string) => void }> {
   const signer = SIGNERS[scheme];
   const signedAt = Number(time) * 1000;
@@ -461,7 +565,8 @@ async function signedIdentity(
     .executeTakeFirst();
   if (!device) throw unauthorized(`This ${signer.via} is not on an account.`);
   const expiresAt = signedAt + HOST_CLOCK_SECONDS * 1000;
-  takeSignature(signature, expiresAt);
+  const store = replayStore ?? replayStoreFor(db);
+  await store.take(signature, expiresAt);
   return {
     identity: {
       userId: device.user_id,
@@ -495,11 +600,14 @@ export function requireIdentity(
     allowDeleted = false,
     accept = ["session"],
     streamed = () => false,
+    replayStore,
   }: {
     allowDeleted?: boolean;
     accept?: readonly SignIn[];
     /** Whether a request's body is left for its handler to hash as it streams it. */
     streamed?: (c: Context) => boolean;
+    /** Optional replay store override; defaults to the app's or database's Postgres-backed store. */
+    replayStore?: SignatureReplayStore;
   } = {},
 ): MiddlewareHandler<AuthEnv> {
   return async (c, next) => {
@@ -515,6 +623,7 @@ export function requireIdentity(
         db,
         signed.slice(1) as [keyof typeof SIGNERS, string, string, string],
         streamed(c),
+        replayStore ?? c.get("replayStore"),
       ));
     } else if (bearer?.[1]) {
       identity = await verifier.verify(bearer[1]);
@@ -573,6 +682,7 @@ export async function optionalIdentity(
   c: Context<Env>,
   verifier: Verifier,
   db: Kysely<Tables>,
+  replayStore?: SignatureReplayStore,
 ): Promise<Identity | null> {
   const header = c.req.header("authorization")?.trim() ?? "";
   if (!header) return null;
@@ -587,6 +697,7 @@ export async function optionalIdentity(
       db,
       signed.slice(1) as [keyof typeof SIGNERS, string, string, string],
       false,
+      replayStore ?? c.get("replayStore"),
     ));
   } else if (bearer?.[1]) {
     identity = await verifier.verify(bearer[1]);

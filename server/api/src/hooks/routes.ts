@@ -2,7 +2,7 @@ import type { Services } from "../app.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Hook, HookAccepted, HookHeader } from "@sikemux/protocol";
 import { hookMethodValues } from "@sikemux/protocol";
-import { Hono, type Context } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { sql } from "kysely";
 
@@ -62,11 +62,24 @@ export function hookRoutes({
   verifier,
   hookHosts: hosts,
   apiOrigin,
-}: Pick<Services, "database" | "verifier" | "hookHosts" | "apiOrigin">) {
+  featureHooks = true,
+}: Pick<
+  Services,
+  "database" | "verifier" | "hookHosts" | "apiOrigin" | "featureHooks"
+>) {
+  const hooksEnabled: MiddlewareHandler<AuthEnv> = async (_c, next) => {
+    if (!featureHooks)
+      throw new ApiFailure(
+        503,
+        "unavailable",
+        "Webhooks are disabled on this server.",
+      );
+    await next();
+  };
   const asHost = requireIdentity(verifier, db, { accept: ["host"] });
   const app = new Hono<AuthEnv>();
 
-  app.post("/", asHost, async (c) => {
+  app.post("/", hooksEnabled, asHost, async (c) => {
     const key = hostKey(c);
     const { token } = await readBody(c, "HookAdd");
     const hook = await db.transaction().execute(async (trx) => {
@@ -106,7 +119,7 @@ export function hookRoutes({
     return c.json(body, 201);
   });
 
-  app.delete("/:hookId", asHost, async (c) => {
+  app.delete("/:hookId", hooksEnabled, asHost, async (c) => {
     const key = hostKey(c);
     await db
       .deleteFrom("hooks")
@@ -129,11 +142,21 @@ export function hookReceiveRoutes({
   database: { db },
   limiter,
   hookHosts: hosts,
-}: Pick<Services, "database" | "limiter" | "hookHosts">) {
+  featureHooks = true,
+}: Pick<Services, "database" | "limiter" | "hookHosts" | "featureHooks">) {
   const receive = new Hono<Env>();
   receive.on(
     hookMethodValues.map((method) => method.toUpperCase()),
     "/:hookId/:token",
+    async (_c, next) => {
+      if (!featureHooks)
+        throw new ApiFailure(
+          503,
+          "unavailable",
+          "Webhooks are disabled on this server.",
+        );
+      await next();
+    },
     bodyLimit({
       maxSize: HOOK_OPTIONS.maxBodyBytes,
       onError: (c) =>

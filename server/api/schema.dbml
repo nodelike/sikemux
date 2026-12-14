@@ -1087,6 +1087,15 @@ Table vault_host_modes {
   }
 }
 
+Table auth_taken_signatures {
+  signature text [pk]
+  expires_at timestamptz [not null]
+
+  indexes {
+    expires_at [name: 'auth_taken_signatures_expires_at']
+  }
+}
+
 Ref: devices.user_id > users.id [delete: cascade]
 Ref: update_channels.update_id > updates.id [delete: cascade]
 Ref: events.user_id > users.id [delete: cascade]

@@ -18,7 +18,7 @@ import { foldRoutes } from "./account/fold.ts";
 import { accountRoutes } from "./account/routes.ts";
 import { workAddressRoutes } from "./account/work-addresses.ts";
 import type { WorkGoogle } from "./account/work-google.ts";
-import type { Verifier } from "./auth.ts";
+import { SignatureReplayStore, type Verifier } from "./auth.ts";
 import type { Database } from "./db.ts";
 import { allowanceRoutes } from "./billing/host.ts";
 import { billingProviderRoutes, billingRoutes } from "./billing/routes.ts";
@@ -89,6 +89,16 @@ export interface Services {
   limiter: RateLimiter;
   /** Number of trusted reverse proxies appending to X-Forwarded-For (defaults to 1). */
   trustedProxyHops?: number;
+  /** Shared replay protection store for signed requests; defaults to a per-app Postgres-backed store. */
+  replayStore?: SignatureReplayStore;
+  /** Whether link previews are fetched, stored, and returned on stash items (defaults to true). */
+  stashPreviewEnabled?: boolean;
+  /** Whether stash routes and stash_items writes are enabled (defaults to true). */
+  featureStash?: boolean;
+  /** Whether webhook routes and hook_deliveries writes are enabled (defaults to true). */
+  featureHooks?: boolean;
+  /** Whether plaintext link-preview metadata (title, shared_by, kind) is stored on shared pages (defaults to true). */
+  pagePreviewEnabled?: boolean;
   relayAccess: RelayAccess;
   /** Clerk's Backend API, or null when CLERK_SECRET_KEY is not set. */
   clerk: ClerkBackend | null;
@@ -150,11 +160,14 @@ export function createApp(services: Services) {
     webhookSecret,
   } = services;
   const app = new Hono<Env>();
+  const replayStore =
+    services.replayStore ?? new SignatureReplayStore(database.db);
 
   app.use(
     requestContext(
       log,
       services.trustedProxyHops ?? DEFAULT_TRUSTED_PROXY_HOPS,
+      replayStore,
     ),
   );
   app.route("/internal", relayAccessRoutes(relayAccess, relayAccessToken));

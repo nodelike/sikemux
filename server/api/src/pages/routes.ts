@@ -173,9 +173,16 @@ export function pageRoutes({
   stash,
   log,
   pageViews: providedViews,
+  pagePreviewEnabled = true,
 }: Pick<
   Services,
-  "database" | "verifier" | "limiter" | "stash" | "log" | "pageViews"
+  | "database"
+  | "verifier"
+  | "limiter"
+  | "stash"
+  | "log"
+  | "pageViews"
+  | "pagePreviewEnabled"
 >) {
   const views = providedViews ?? new PageViewBatcher(db, log, 0);
   const asHost = requireIdentity(verifier, db, { accept: ["host"] });
@@ -192,6 +199,15 @@ export function pageRoutes({
       );
     return stash;
   };
+  const redactPreview = (settings: PageSettings): PageSettings =>
+    pagePreviewEnabled
+      ? settings
+      : {
+          viewerCheck: settings.viewerCheck,
+          title: null,
+          sharedBy: null,
+          kind: null,
+        };
   const hostKey = (c: Context<AuthEnv>) => c.get("identity").deviceKey ?? "";
   const withPending = <T extends { id: string; views: number }>(row: T): T => ({
     ...row,
@@ -211,7 +227,7 @@ export function pageRoutes({
               stored(),
               { userId: c.get("identity").userId, hostKey: hostKey(c) },
               pageId(c),
-              readSettings(c),
+              redactPreview(readSettings(c)),
               Number(c.req.header("content-length") ?? 0),
               c.req.raw.body ?? (async function* () {})(),
               c.get("checkBody"),
@@ -240,7 +256,7 @@ export function pageRoutes({
             stored(),
             { userId: c.get("identity").userId, hostKey: hostKey(c) },
             pageId(c),
-            body.settings,
+            redactPreview(body.settings),
             body.manifestSize,
             body.assets,
           ),

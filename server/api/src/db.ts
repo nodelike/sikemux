@@ -775,6 +775,10 @@ export interface Tables {
     dedupe_key: string;
     created_at: CreatedAt;
   };
+  auth_taken_signatures: {
+    signature: string;
+    expires_at: Date;
+  };
 }
 
 export interface Database {

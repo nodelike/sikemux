@@ -116,8 +116,20 @@ export function stashRoutes({
   limiter,
   stash: files,
   log,
-}: Pick<Services, "database" | "verifier" | "limiter" | "stash" | "log">) {
+  featureStash = true,
+  stashPreviewEnabled = true,
+}: Pick<
+  Services,
+  | "database"
+  | "verifier"
+  | "limiter"
+  | "stash"
+  | "log"
+  | "featureStash"
+  | "stashPreviewEnabled"
+>) {
   const jsonBodies = limitBody<AuthEnv>();
+  const previewOptions = { previewEnabled: stashPreviewEnabled };
 
   const stored = (): StashFiles => {
     if (!files)
@@ -139,9 +151,24 @@ export function stashRoutes({
           c.req.raw.body ?? (async function* () {})(),
           c.get("checkBody"),
         )
-      : addItem(db, log, c.get("identity"), await readBody(c, "StashAdd"));
+      : addItem(
+          db,
+          log,
+          c.get("identity"),
+          await readBody(c, "StashAdd"),
+          previewOptions,
+        );
 
   return new Hono<AuthEnv>()
+    .use(async (_c, next) => {
+      if (!featureStash)
+        throw new ApiFailure(
+          503,
+          "unavailable",
+          "The stash is disabled on this server.",
+        );
+      await next();
+    })
     .use((c, next) => (isUpload(c) ? next() : jsonBodies(c, next)))
     .use(
       requireIdentity(verifier, db, {
@@ -150,7 +177,7 @@ export function stashRoutes({
       }),
     )
     .post("/", perUser(limiter, "stash-add", 60), async (c) => {
-      const item = toItem(await add(c));
+      const item = toItem(await add(c), [], previewOptions);
       c.get("log").info({ id: item.id, kind: item.kind }, "stashed an item");
       return c.json(item, 201);
     })
@@ -166,6 +193,7 @@ export function stashRoutes({
           c.get("identity").userId,
           taken,
           c.req.query("cursor"),
+          previewOptions,
         ),
       );
     })
@@ -174,7 +202,14 @@ export function stashRoutes({
       return c.json(await seeStash(db, c.get("identity").userId, at));
     })
     .get("/:id", perUser(limiter, "stash-get", 240), async (c) =>
-      c.json(await shownItem(db, c.get("identity").userId, itemId(c))),
+      c.json(
+        await shownItem(
+          db,
+          c.get("identity").userId,
+          itemId(c),
+          previewOptions,
+        ),
+      ),
     )
     .get("/:id/file", perUser(limiter, "stash-file", 120), async (c) => {
       const row = await ownedItem(db, c.get("identity").userId, itemId(c));
@@ -196,7 +231,13 @@ export function stashRoutes({
     .patch("/:id", perUser(limiter, "stash-update", 120), async (c) => {
       const update = await readBody(c, "StashUpdate");
       return c.json(
-        await updateItem(db, c.get("identity").userId, itemId(c), update),
+        await updateItem(
+          db,
+          c.get("identity").userId,
+          itemId(c),
+          update,
+          previewOptions,
+        ),
       );
     })
     .delete("/:id", perUser(limiter, "stash-delete", 120), async (c) => {
