@@ -85,7 +85,7 @@ impl Workbench {
                 self.element_picked(&agent, tab, element, window, cx)
             }
             Heard::PinAnswered(answer) => self.pin_answered(answer, cx),
-            Heard::Snipped(snip) => self.snipped(snip, window, cx),
+            Heard::Snipped(agent, tab, snip) => self.snipped(&agent, &tab, snip, window, cx),
             Heard::SnipEnded(agent) => self.snip_ended(&agent, cx),
             Heard::Downloaded(download) => {
                 #[cfg(feature = "drive")]

@@ -372,6 +372,9 @@ impl Workbench {
             if page_key.is_some() {
                 self.watch_drafts();
             }
+            if let Some((paths, notes)) = self.chats.held_files.remove(owner) {
+                self.attach_there(owner, paths, notes, window, cx);
+            }
         }
         let composing = self.chats.replies.get_mut(owner)?;
         if composing.hint != hint {

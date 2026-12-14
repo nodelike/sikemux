@@ -404,6 +404,16 @@ impl Workbench {
                     text,
                 };
                 bench.attach_there(&owner, vec![path], vec![note], window, cx);
+                // An artifact's composer sits under the page the picture came from, so the
+                // keys follow the picture there for the note on it.
+                if let Some(crate::calls::reply::About::Page { .. }) =
+                    crate::calls::reply::About::of(&owner)
+                {
+                    if let Some(composing) = bench.composing(&owner) {
+                        let draft = composing.draft.clone();
+                        draft.update(cx, |draft, cx| draft.focus(window, cx));
+                    }
+                }
             };
         self.keep(agent, name, mime, bytes, kept, window, cx);
     }

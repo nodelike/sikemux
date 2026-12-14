@@ -1,5 +1,6 @@
-//! Snip mode on a desk's pages: each box dragged or element clicked on the page in front goes to
-//! the project's front chat as a picture at its draft's caret, with what the page holds there.
+//! Snip mode on a desk's pages: each box dragged or element clicked on the page in front goes as
+//! a picture at a draft's caret, with what the page holds there: the composer over the artifact
+//! it was taken on, else the project's front chat.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,9 +127,9 @@ async fn waiting(
         };
         match waited {
             Some(Ok(Snipped::Boxed { tab_id, page })) => {
-                if let Ok(snip) = snip::take(&engine, &agent, tab_id, page).await {
+                if let Ok(snip) = snip::take(&engine, &agent, tab_id.clone(), page).await {
                     taken = Some(snip.area());
-                    let _ = told.send(Heard::Snipped(snip));
+                    let _ = told.send(Heard::Snipped(agent.clone(), tab_id, snip));
                 }
             }
             Some(Ok(Snipped::Pinned { tab_id, pin })) => {
@@ -185,8 +186,16 @@ impl Workbench {
         });
     }
 
-    /// Hands a box the person took to the project's front chat, starting one when none is open.
-    pub(crate) fn snipped(&mut self, snip: Snip, window: &mut Window, cx: &mut Context<Self>) {
+    /// Hands a box the person took on `agent`'s desk to the composer over the artifact it was
+    /// taken on, else to the project's front chat, starting one when none is open.
+    pub(crate) fn snipped(
+        &mut self,
+        agent: &str,
+        tab_id: &str,
+        snip: Snip,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let page = snip.page;
         let made = Made {
             name: format!(
@@ -197,7 +206,12 @@ impl Workbench {
             bytes: snip.jpeg,
             about: Box::new(move |path| about(path, &page)),
         };
-        self.hand_to_front_chat(made, "snips", window, cx);
+        match self.artifact_composer(agent, tab_id, cx) {
+            Some(owner) => self.attach_picture(&owner, made, window, cx),
+            None => {
+                self.hand_to_front_chat(made, "snips", window, cx);
+            }
+        }
     }
 }
 

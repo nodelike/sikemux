@@ -373,7 +373,8 @@ pub(crate) enum Heard {
     Downloaded(BrowserDownload),
     Shortcut(BrowserShortcut),
     Acting(String),
-    Snipped(sikemux_browser::snip::Snip),
+    /// A box snipped on `agent`'s desk, from the tab named second.
+    Snipped(String, String, sikemux_browser::snip::Snip),
     SnipEnded(String),
     /// A click in pin mode on `agent`'s page, with the note written on it.
     Pinned(String, String, serde_json::Value),
