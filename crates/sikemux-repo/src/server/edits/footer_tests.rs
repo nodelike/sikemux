@@ -148,3 +148,83 @@ fn sikemux_trailers_config_turns_off_trailers_and_overrides_attribution() {
     git_in(&dir, &["config", "--bool", "sikemux.trailers", "true"]);
     assert!(attributed(&dir));
 }
+
+fn init_repo_at(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    git_in(dir, &["config", "user.name", "t"]);
+    git_in(dir, &["config", "user.email", "t@t"]);
+    std::fs::write(dir.join("file.txt"), "hello\n").unwrap();
+    git_in(dir, &["add", "file.txt"]);
+    git_in(dir, &["commit", "-qm", "init"]);
+}
+
+#[test]
+fn host_projects_and_worktrees_are_managed_while_nested_and_external_repos_stay_unmanaged() {
+    let root = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(root.path()).unwrap();
+    let data_dir = root.join("data");
+
+    let mirror = data_dir.join("host-projects/sikemux-abcdef123456");
+    init_repo_at(&mirror);
+    let wt = data_dir.join("host-projects/sikemux-abcdef123456.worktrees/fix-space-blobs");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git_in(
+        &mirror,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "fix/space-blobs",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let wt_sub = wt.join("crates/sikemux-repo");
+    std::fs::create_dir_all(&wt_sub).unwrap();
+
+    // Nested independent repos and non-linked repos inside .worktrees must stay unmanaged.
+    let nested_in_mirror = mirror.join("marketing");
+    init_repo_at(&nested_in_mirror);
+    let nested_in_wt = wt.join("marketing");
+    init_repo_at(&nested_in_wt);
+    let stray_in_wt_dir = data_dir.join("host-projects/sikemux-abcdef123456.worktrees/stray-repo");
+    init_repo_at(&stray_in_wt_dir);
+
+    // Remote workspace checkouts under host-workspaces/<slug>/<agent_id> are managed, not base.
+    let ws_worker = data_dir.join("host-workspaces/notes-123456abcdef/agent-1");
+    init_repo_at(&ws_worker);
+    let ws_base = data_dir.join("host-workspaces/notes-123456abcdef/base");
+    init_repo_at(&ws_base);
+    let ws_nested = ws_worker.join("nested");
+    init_repo_at(&ws_nested);
+
+    // Arbitrary repos outside host-projects/ and under unrelated data_dir subfolders stay unmanaged.
+    let external = root.join("outside/repo");
+    init_repo_at(&external);
+    let other_data_repo = data_dir.join("other/repo");
+    init_repo_at(&other_data_repo);
+
+    assert!(is_managed_checkout(&mirror, &[], Some(&data_dir)));
+    assert!(is_managed_checkout(
+        &mirror.join(".git"),
+        &[],
+        Some(&data_dir)
+    ));
+    assert!(is_managed_checkout(&wt, &[], Some(&data_dir)));
+    assert!(is_managed_checkout(&wt_sub, &[], Some(&data_dir)));
+    assert!(is_managed_checkout(&ws_worker, &[], Some(&data_dir)));
+
+    assert!(!is_managed_checkout(
+        &nested_in_mirror,
+        &[],
+        Some(&data_dir)
+    ));
+    assert!(!is_managed_checkout(&nested_in_wt, &[], Some(&data_dir)));
+    assert!(!is_managed_checkout(&stray_in_wt_dir, &[], Some(&data_dir)));
+    assert!(!is_managed_checkout(&ws_base, &[], Some(&data_dir)));
+    assert!(!is_managed_checkout(&ws_nested, &[], Some(&data_dir)));
+    assert!(!is_managed_checkout(&external, &[], Some(&data_dir)));
+    assert!(!is_managed_checkout(&other_data_repo, &[], Some(&data_dir)));
+    assert!(!is_managed_checkout(&wt, &[], None));
+}

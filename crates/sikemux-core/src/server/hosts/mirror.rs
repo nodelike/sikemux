@@ -14,8 +14,8 @@ use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
-pub(crate) const CLONES: &str = "host-projects";
-pub(crate) const WORKSPACES: &str = "host-workspaces";
+pub(crate) const CLONES: &str = crate::server::edits::footer::HOST_PROJECTS_DIR;
+pub(crate) const WORKSPACES: &str = crate::server::edits::footer::HOST_WORKSPACES_DIR;
 pub(crate) const MIRROR_META_FILE: &str = ".sikemux-mirror.json";
 
 /// Soft budget for cached mirrors before LRU eviction runs.

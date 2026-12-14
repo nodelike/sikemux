@@ -69,9 +69,38 @@ fn repo_main_checkout(dir: &Path, common_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn is_managed_repo(dir: &Path, target_common: &Path, projects: &[PathBuf]) -> bool {
+pub const HOST_PROJECTS_DIR: &str = "host-projects";
+pub const HOST_WORKSPACES_DIR: &str = "host-workspaces";
+
+pub(crate) fn host_data_dir(core: &Core) -> PathBuf {
+    core.data_dir().clone().unwrap_or_else(std::env::temp_dir)
+}
+
+fn is_host_managed_checkout(main: &Path, data_dir: &Path) -> bool {
+    let host_projects = data_dir.join(HOST_PROJECTS_DIR);
+    if host_projects.is_dir()
+        && main.parent() == Some(canonical(&host_projects).as_path())
+        && !main
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".worktrees"))
+    {
+        return true;
+    }
+    let host_workspaces = data_dir.join(HOST_WORKSPACES_DIR);
+    host_workspaces.is_dir()
+        && main.file_name().is_some_and(|name| name != "base")
+        && main.parent().and_then(Path::parent) == Some(canonical(&host_workspaces).as_path())
+}
+
+pub(crate) fn is_managed_repo(
+    dir: &Path,
+    target_common: &Path,
+    projects: &[PathBuf],
+    data_dir: Option<&Path>,
+) -> bool {
     let main_top = std::cell::OnceCell::new();
-    projects.iter().any(|project| {
+    let in_projects = projects.iter().any(|project| {
         let project = canonical(project);
         if let Some(project_common) = repo_common_dir(&project) {
             return target_common == project_common;
@@ -80,18 +109,33 @@ pub(crate) fn is_managed_repo(dir: &Path, target_common: &Path, projects: &[Path
             .get_or_init(|| repo_main_checkout(dir, target_common))
             .as_deref()
             .is_some_and(|main| main.parent() == Some(project.as_path()))
-    })
+    });
+    if in_projects {
+        return true;
+    }
+    let Some(data_dir) = data_dir else {
+        return false;
+    };
+    main_top
+        .get_or_init(|| repo_main_checkout(dir, target_common))
+        .as_deref()
+        .is_some_and(|main| is_host_managed_checkout(main, data_dir))
 }
 
-pub(crate) fn is_managed_checkout(dir: &Path, projects: &[PathBuf]) -> bool {
+pub(crate) fn is_managed_checkout(
+    dir: &Path,
+    projects: &[PathBuf],
+    data_dir: Option<&Path>,
+) -> bool {
     let Some(target_common) = repo_common_dir(dir) else {
         return false;
     };
-    is_managed_repo(dir, &target_common, projects)
+    is_managed_repo(dir, &target_common, projects, data_dir)
 }
 
 pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
-    is_managed_checkout(dir, &core.workspaces().project_paths())
+    let data_dir = host_data_dir(core);
+    is_managed_checkout(dir, &core.workspaces().project_paths(), Some(&data_dir))
 }
 
 /// The footer of a commit the core makes by itself for `signers`, such as a land check's fix
