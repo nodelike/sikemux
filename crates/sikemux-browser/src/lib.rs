@@ -70,8 +70,8 @@ pub(crate) const DIALOG_WINDOW: std::time::Duration = std::time::Duration::from_
 /// Parked pages sit outside the window, since a hidden view still takes file
 /// drops over the spot it last covered. They are hidden too once they are idle.
 pub const PARKED_ORIGIN: f64 = -100_000.0;
-/// Injected into every document before its own scripts, so a page's calls are
-/// already recorded by the time an agent asks about them.
+/// Injected into top-level documents before their own scripts, so a page's calls are
+/// already recorded by the time an agent asks about them without touching subframes.
 pub static RECORDER_SCRIPT: &str = include_str!("recorder.js");
 /// The agents' helpers, run in a world of their own beside the page.
 pub static PAGE_SCRIPT: &str = include_str!("page.js");

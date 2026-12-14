@@ -543,6 +543,16 @@ teammate's `tabId` directly to `ask`. Without `tabId`, the ask still shows the
 person what you, or the agent it is `about`, have in front (a browser tab or
 the simulator) as a row they can click to open, without handing it over.
 
+Before handing off a form with `ask(tabId:)`, fill every non-CAPTCHA field and
+required consent/checkbox you already know (from the person's profile or Vault)
+so they only complete the human-only click or challenge, never a blank form. Do
+research before opening a page-load reCAPTCHA v3 form, or reload the tab right
+before pre-filling and handing it off: reCAPTCHA v3 tokens expire in about two
+minutes, and clicking "Reject All" on cookie banners can break site
+verification. Once the person submits, if the next step sends a verification
+email and their inbox is signed in on the desk or via a mail connector, check
+for the verification link yourself instead of asking them to copy-paste it.
+
 Use `browser_handoff` to transfer a live signed-in tab to another agent (`to: "@Worker"`)
 or claim a teammate's live tab (`from: "@Worker"`) without reloading or stealing focus
 (`focus` defaults to `false`). Attach `note` for context and pass `notify: true` if you
@@ -1170,7 +1180,14 @@ only in `ask`; do not write it out in your reply too.
   login with no Vault entry). Passing `tabId` pins that browser tab for live
   human takeover and goes straight to the person while copying your lead. End
   your turn; once the person finishes, the tab returns to you ready to resume
-  immediately. Never use `ask` to tell the person to manually run a local
+  immediately. Before raising `ask(tabId:)` on a form, fill every non-CAPTCHA
+  field and required consent/checkbox you already know (from profile or Vault)
+  so the person only completes the human-only click or challenge; do research
+  first or reload right before filling and handing off page-load reCAPTCHA v3
+  forms (~2 min token TTL), avoid clicking cookie "Reject All" when it breaks
+  verification, and check a signed-in desk inbox or mail connector yourself for
+  post-submit verification links instead of asking the person to copy-paste
+  them. Never use `ask` to tell the person to manually run a local
   machine action you can execute yourself (quitting apps, freeing RAM/disk,
   running commands, changing local settings): if an action would interrupt
   them, offer choices so they can tap to let you run it.
