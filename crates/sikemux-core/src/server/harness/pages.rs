@@ -1,6 +1,9 @@
 //! Pages an agent shows: writing one down, where it shows, and reading it back.
 
 use super::page_index;
+pub use super::page_index::{
+    AssetQuery, GeneratedAssetInput, NewAnchorNote, NewAnchorThread, PageIndex,
+};
 use super::*;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chat_state::ChatParts;
@@ -14,6 +17,8 @@ pub use sikemux_calls::harness::{
 };
 use sikemux_calls::harness::{PageShare, SharePageParams};
 use sikemux_corekit::backoff::Backoff;
+use sikemux_view::assets::{AssetKind, AssetRef};
+use sikemux_view::chat::{DeliverableKind, DeliverableSet};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -101,6 +106,95 @@ fn pages_dir(core: &Core) -> Result<(PathBuf, PathBuf), String> {
     Ok((data_dir, pages))
 }
 
+/// Indexes a promoted agent-generated asset (`page_show`, generated image, browser/simulator
+/// screenshot, recording, PDF, or document) in the local pages index and notifies subscribers.
+pub(crate) async fn index_generated_asset(
+    core: &Core,
+    input: page_index::GeneratedAssetInput,
+) -> Result<AssetRef, String> {
+    let index = core.harness().page_index.clone();
+    let asset = blocking(move || Ok(index.index_generated_asset(&input)))
+        .await
+        .map_err(|error| error.to_string())??;
+    core.changed(What::Read(Topic::Pages));
+    Ok(asset)
+}
+
+fn asset_kind_from_deliverable(kind: DeliverableKind) -> AssetKind {
+    match kind {
+        DeliverableKind::Workbook => AssetKind::Workbook,
+        DeliverableKind::Deck => AssetKind::Deck,
+        DeliverableKind::Pdf => AssetKind::Pdf,
+        DeliverableKind::Document => AssetKind::Document,
+        DeliverableKind::Image => AssetKind::Image,
+        DeliverableKind::Table => AssetKind::Table,
+        DeliverableKind::Markdown => AssetKind::Markdown,
+        DeliverableKind::Html => AssetKind::Html,
+        DeliverableKind::Artifact => AssetKind::Artifact,
+        DeliverableKind::Audio => AssetKind::Audio,
+        DeliverableKind::Video => AssetKind::Video,
+        DeliverableKind::Code | DeliverableKind::Archive | DeliverableKind::File => AssetKind::File,
+    }
+}
+
+async fn index_deliverable_items(
+    core: &Core,
+    request: &HarnessRequest,
+    deliverables: &DeliverableSet,
+) {
+    let asker = request.agent_id.clone();
+    let owner = asker.clone().unwrap_or_default();
+    let agent_name = asker
+        .as_deref()
+        .and_then(|agent_id| core.names().get(agent_id))
+        .map(|named| named.name)
+        .unwrap_or_default();
+    let project = crate::server::caller::project_of(core, request);
+    let ask = asker
+        .as_deref()
+        .and_then(|agent_id| core.chats().get(agent_id)?.answering());
+    let work_id = request.params.get("workId").and_then(Value::as_i64);
+    let single_title = (deliverables.items.len() == 1)
+        .then_some(deliverables.title.as_deref())
+        .flatten();
+    let inputs: Vec<page_index::GeneratedAssetInput> = deliverables
+        .items
+        .iter()
+        .map(|item| {
+            let title = single_title.unwrap_or(&item.name).to_owned();
+            let media_meta_json = serde_json::to_string(&json!({
+                "bytes": item.size,
+                "mime": item.mime,
+                "meta": item.meta,
+            }))
+            .ok();
+            page_index::GeneratedAssetInput {
+                id: item.page_id.clone(),
+                title,
+                project: project.clone(),
+                agent: owner.clone(),
+                agent_name: agent_name.clone(),
+                ask,
+                work_id,
+                asset_kind: asset_kind_from_deliverable(item.kind),
+                source_path: item.path.clone(),
+                media_meta_json,
+                version_group: None,
+                starred: false,
+            }
+        })
+        .collect();
+    if inputs.is_empty() {
+        return;
+    }
+    for input in inputs {
+        let title = input.title.clone();
+        if let Err(error) = index_generated_asset(core, input).await {
+            eprintln!("sikemux core: deliverable {title} was not indexed: {error}");
+        }
+    }
+}
+
 /// Keeps the page an agent wrote, or takes one already kept by its id, and opens it in a tab on
 /// the agent's desk. A chat's reply shows a card with a picture of it that brings the tab forward.
 pub(crate) async fn show_page(
@@ -134,6 +228,7 @@ pub(crate) async fn show_page(
         )
         .await
         .map_err(|error| error.to_string())?;
+        index_deliverable_items(core, &request, &deliverables).await;
         return Ok(json!({
             "deliverables": deliverables,
             "note": "Your reply shows a deliverable card for these files. Do not restate their raw paths.",
@@ -160,6 +255,7 @@ pub(crate) async fn show_page(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
+                index_deliverable_items(core, &request, &deliverables).await;
                 return Ok(json!({
                     "deliverables": deliverables,
                     "note": "Your reply shows a deliverable card for this file. Do not restate its raw path.",
@@ -279,22 +375,36 @@ pub(crate) async fn show_page(
             }
             let title = required_text(&request.params, "title")?.to_owned();
             let owner = asker.clone().unwrap_or_default();
-            let mut shown = page_index::Shown {
+            let work_id = request.params.get("workId").and_then(Value::as_i64);
+            let agent_name = (asker.as_deref())
+                .and_then(|agent_id| core.names().get(agent_id))
+                .map(|named| named.name)
+                .unwrap_or_default();
+            let asset_kind = match AssetKind::from_path(&path) {
+                AssetKind::Markdown => AssetKind::Markdown,
+                AssetKind::Html => AssetKind::Html,
+                _ => AssetKind::Artifact,
+            };
+            let source_path = Some(path.to_string_lossy().into_owned());
+            let mut asset_input = page_index::GeneratedAssetInput {
                 project: project.clone(),
                 agent: owner.clone(),
-                name: (asker.as_deref())
-                    .and_then(|agent_id| core.names().get(agent_id))
-                    .map(|named| named.name)
-                    .unwrap_or_default(),
+                agent_name,
                 ask,
+                work_id,
+                asset_kind,
+                source_path,
                 ..Default::default()
             };
             let page = blocking(move || {
                 let page = crate::pages::publish(&dir, &path, &title);
                 if let Ok(page) = &page {
-                    shown.id = page.id.clone();
-                    shown.title = page.title.clone();
-                    if let Err(error) = index.add(&shown) {
+                    asset_input.id = Some(page.id.clone());
+                    asset_input.title = page.title.clone();
+                    asset_input.media_meta_json = std::fs::metadata(&path)
+                        .ok()
+                        .map(|meta| json!({ "bytes": meta.len() }).to_string());
+                    if let Err(error) = index.index_generated_asset(&asset_input) {
                         eprintln!("sikemux core: page {} was not indexed: {error}", page.id);
                     }
                 }

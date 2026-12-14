@@ -1,5 +1,6 @@
 pub mod agent_accounts;
 pub mod agent_catalog;
+pub mod assets;
 pub mod attention;
 pub mod audit;
 pub mod backdrop;

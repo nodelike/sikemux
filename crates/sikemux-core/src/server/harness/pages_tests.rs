@@ -955,3 +955,106 @@ async fn page_show_with_id_and_path_overwrites_latest_and_refuses_superseded_sna
     assert!(read_v2.html.contains("v2 overwritten"));
     assert!(!read_v2.html.contains("v2 original"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_show_hooks_into_index_generated_asset_with_revisions_and_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+    let md_v1 = dir.path().join("plan-v1.md");
+    let md_v2 = dir.path().join("plan-v2.md");
+    let png = dir.path().join("mockup.png");
+    std::fs::write(&md_v1, "# Plan\n\nVersion 1 body.\n").unwrap();
+    std::fs::write(&md_v2, "# Plan\n\nVersion 2 body with updates.\n").unwrap();
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+    let shown_v1 = show_page(
+        &core,
+        HarnessRequest {
+            id: "asset-v1".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "path": md_v1.to_string_lossy(),
+                "title": "Slice 1 Plan",
+                "workId": 55,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let v1_id = shown_v1["page"]["id"].as_str().unwrap().to_owned();
+
+    let asset_v1 = core
+        .harness()
+        .page_index
+        .get_asset_ref(&v1_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(asset_v1.asset_kind, AssetKind::Markdown);
+    assert_eq!(asset_v1.version, 1);
+    assert_eq!(asset_v1.versions, 1);
+    assert_eq!(asset_v1.work_id, Some(55));
+    assert_eq!(
+        asset_v1.source_path.as_deref(),
+        Some(md_v1.to_string_lossy().as_ref())
+    );
+    assert!(asset_v1
+        .media_meta_json
+        .as_deref()
+        .is_some_and(|meta| meta.contains("\"bytes\"")));
+
+    let shown_v2 = show_page(
+        &core,
+        show_request("/proj", "agent-1", &md_v2, "Slice 1 Plan"),
+    )
+    .await
+    .unwrap();
+    let v2_id = shown_v2["page"]["id"].as_str().unwrap().to_owned();
+    let asset_v2 = core
+        .harness()
+        .page_index
+        .get_asset_ref(&v2_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(asset_v2.version, 2);
+    assert_eq!(asset_v2.versions, 2);
+    assert_eq!(asset_v2.version_group, asset_v1.version_group);
+    assert_eq!(asset_v2.work_id, Some(55));
+
+    // Non-artifact deliverable via page_show is also indexed via index_generated_asset.
+    let shown_img = show_page(
+        &core,
+        HarnessRequest {
+            id: "asset-img".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "path": png.to_string_lossy(),
+                "title": "Hero Mockup",
+                "workId": 55,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(shown_img["deliverables"]["items"].as_array().is_some());
+
+    let indexed_images = core
+        .harness()
+        .page_index
+        .list_asset_refs(&page_index::AssetQuery {
+            work_id: Some(55),
+            asset_kinds: vec![AssetKind::Image],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(indexed_images.len(), 1);
+    assert_eq!(indexed_images[0].title, "Hero Mockup");
+    assert_eq!(
+        indexed_images[0].source_path.as_deref(),
+        Some(png.to_string_lossy().as_ref())
+    );
+}
