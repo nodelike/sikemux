@@ -572,9 +572,7 @@ impl Terminals {
 
     pub fn apply(&mut self, session: TermKey, screenful: Screenful, cx: &mut App) {
         if matches!(screenful, Screenful::Missing) {
-            self.missing.insert(session);
-            self.open.remove(&session);
-            self.held.remove(&session);
+            self.mark_missing(session);
             return;
         }
         let Some(terminal) = self.open.get_mut(&session) else {
@@ -742,25 +740,16 @@ impl Terminals {
             keep
         });
     }
-}
 
-#[cfg(test)]
-mod missing_tests {
-    use super::*;
+    pub(crate) fn mark_missing(&mut self, session: TermKey) {
+        self.missing.insert(session);
+        self.open.remove(&session);
+        self.held.remove(&session);
+    }
 
-    #[test]
-    fn keep_retains_missing_sessions_until_live_again() {
-        let mut terminals = Terminals::default();
-        let key = terminals.key(&Place::This, 1_797_024_901_704);
-        terminals.missing.insert(key);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-
-        terminals.keep(|_, _| false, &tx);
-        assert!(terminals.missing.contains(&key));
-        assert!(rx.try_recv().is_err());
-
-        terminals.keep(|_, id| id == key.session, &tx);
-        assert!(!terminals.missing.contains(&key));
+    #[cfg(test)]
+    pub(crate) fn is_missing(&self, session: TermKey) -> bool {
+        self.missing.contains(&session)
     }
 }
 
