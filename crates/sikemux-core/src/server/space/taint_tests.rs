@@ -30,6 +30,58 @@ fn shared_promotion_allows_verified_page_ids_and_blocks_real_hex_secrets() {
 }
 
 #[test]
+fn shared_promotion_allows_design_tokens_and_sikemux_ids_and_reports_category_without_leaking() {
+    let taint = TaintRegistry::default();
+    let none_known = |_: &str| false;
+
+    let design_spec = r#"{
+        "summary": "Desk spec by agent-87efec15ea2e4365afbc2db47563a89c",
+        "link": "[Audit](sikemux://artifact/baced11eb1a147e589dae6320f7d37a2)",
+        "flow": "flow-2-work-hub-and-sibling-switcher",
+        "notes": "Surface token: #0b0b0d, border token: --surface-raised, hover token: rgba(255, 255, 255, 0.06), accent token: var(--surface-active, #1e1e21)"
+    }"#;
+    assert!(taint
+        .check_shared_promotion(None, design_spec, design_spec, "project", none_known)
+        .is_ok());
+
+    let assigned_secret = "prod_live_k8x9m2p4";
+    let assignment_payload = format!(r#"{{"token":"{assigned_secret}"}}"#);
+    let assignment_err = taint
+        .check_shared_promotion(
+            None,
+            &assignment_payload,
+            &assignment_payload,
+            "project",
+            none_known,
+        )
+        .unwrap_err();
+    assert!(assignment_err.contains("(secret_assignment)"));
+    assert!(!assignment_err.contains(assigned_secret));
+
+    let prefixed_secret = "ghp_1234567890abcdef123456";
+    let prefix_payload = format!(r#"{{"note":"leaked {prefixed_secret}"}}"#);
+    let prefix_err = taint
+        .check_shared_promotion(
+            None,
+            &prefix_payload,
+            &prefix_payload,
+            "project",
+            none_known,
+        )
+        .unwrap_err();
+    assert!(prefix_err.contains("(known_token_prefix)"));
+    assert!(!prefix_err.contains(prefixed_secret));
+
+    let hex_secret = "9f4c12ab83de7650123456789abcdef0";
+    let hex_payload = format!(r#"{{"raw":"{hex_secret}"}}"#);
+    let hex_err = taint
+        .check_shared_promotion(None, &hex_payload, &hex_payload, "project", none_known)
+        .unwrap_err();
+    assert!(hex_err.contains("(high_entropy_key)"));
+    assert!(!hex_err.contains(hex_secret));
+}
+
+#[test]
 fn home_work_boundary_blocks_org_to_personal_and_personal_vault_to_org() {
     let taint = TaintRegistry::default();
 

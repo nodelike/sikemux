@@ -114,11 +114,51 @@ pub fn person_prose(text: &str) -> Option<String> {
     (!prose.is_empty()).then_some(prose)
 }
 
+/// Category of secret-like pattern detected by [`detect_secret_category`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretCategory {
+    PrivateKeyHeader,
+    UrlCredentials,
+    EnvAssignment,
+    SecretAssignment,
+    KnownTokenPrefix,
+    HighEntropyKey,
+}
+
+impl SecretCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrivateKeyHeader => "private_key_header",
+            Self::UrlCredentials => "url_credentials",
+            Self::EnvAssignment => "env_assignment",
+            Self::SecretAssignment => "secret_assignment",
+            Self::KnownTokenPrefix => "known_token_prefix",
+            Self::HighEntropyKey => "high_entropy_key",
+        }
+    }
+}
+
+/// Returns the first secret detector category matched by `text`, without exposing the matched
+/// substring itself.
+pub fn detect_secret_category(text: &str) -> Option<SecretCategory> {
+    if let Some(category) = gives_secret_category(text) {
+        return Some(category);
+    }
+    let scrubbed = strip_sikemux_uris(text);
+    if tokens(&scrubbed).any(known_key) {
+        return Some(SecretCategory::KnownTokenPrefix);
+    }
+    if tokens(&scrubbed).any(long_key) {
+        return Some(SecretCategory::HighEntropyKey);
+    }
+    None
+}
+
 /// Whether `text` may hold a secret: a private key, a token of a known kind, a
 /// value given to a name that says it is secret, a line of an environment
 /// file, an address with a password in it, or a long run of letters and digits.
 pub fn may_hold_secret(text: &str) -> bool {
-    gives_secret(text) || tokens(text).any(|token| known_key(token) || long_key(token))
+    detect_secret_category(text).is_some()
 }
 
 /// Whether `text` may hold personal contact or location PII (email address, formatted phone
@@ -232,15 +272,26 @@ fn has_street_address(text: &str) -> bool {
 
 /// Whether `text` hands over a secret in a way that leaves no word of it safe to keep.
 fn gives_secret(text: &str) -> bool {
-    if text.contains("-----BEGIN") || has_url_credentials(text) {
-        return true;
+    gives_secret_category(text).is_some()
+}
+
+fn gives_secret_category(text: &str) -> Option<SecretCategory> {
+    if text.contains("-----BEGIN") {
+        return Some(SecretCategory::PrivateKeyHeader);
+    }
+    if has_url_credentials(text) {
+        return Some(SecretCategory::UrlCredentials);
     }
     if text.lines().any(sets_variable) {
-        return true;
+        return Some(SecretCategory::EnvAssignment);
     }
-    SECRET_NAMES
+    if SECRET_NAMES
         .iter()
         .any(|name| gives_secret_value(text, name))
+    {
+        return Some(SecretCategory::SecretAssignment);
+    }
+    None
 }
 
 fn has_url_credentials(text: &str) -> bool {
@@ -304,7 +355,8 @@ fn gives_secret_value(text: &str, name: &str) -> bool {
                         .strip_prefix('=')
                         .or_else(|| after_sep.strip_prefix(':'))
                     {
-                        if is_secret_shaped_after(rest) {
+                        let allow_css_token = name.eq_ignore_ascii_case("token");
+                        if is_secret_shaped_after(rest, allow_css_token) {
                             return true;
                         }
                     }
@@ -316,7 +368,7 @@ fn gives_secret_value(text: &str, name: &str) -> bool {
     false
 }
 
-fn is_secret_shaped_after(rest: &str) -> bool {
+fn is_secret_shaped_after(rest: &str, allow_css_token: bool) -> bool {
     let line = rest.split(['\n', '\r']).next().unwrap_or_default();
     let trimmed = line.trim_start_matches([' ', '\t']);
     if trimmed.is_empty() {
@@ -326,6 +378,8 @@ fn is_secret_shaped_after(rest: &str) -> bool {
         quoted.split('"').next().unwrap_or_default()
     } else if let Some(quoted) = trimmed.strip_prefix('\'') {
         quoted.split('\'').next().unwrap_or_default()
+    } else if let Some(quoted) = trimmed.strip_prefix('`') {
+        quoted.split('`').next().unwrap_or_default()
     } else {
         trimmed
             .split_whitespace()
@@ -333,10 +387,119 @@ fn is_secret_shaped_after(rest: &str) -> bool {
             .unwrap_or_default()
             .trim_end_matches([',', ';', '}', ']', ')', '.'])
     };
-    is_secret_shaped_value(val)
+    is_secret_shaped_value(val, allow_css_token)
 }
 
-fn is_secret_shaped_value(val: &str) -> bool {
+fn is_css_custom_property(val: &str) -> bool {
+    let Some(name) = val.strip_prefix("--") else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().any(|b| b.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn is_css_hex_color(val: &str) -> bool {
+    let Some(hex) = val.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_css_dimension(val: &str) -> bool {
+    const UNITS: [&str; 15] = [
+        "px", "rem", "em", "vh", "vw", "dvh", "svh", "ch", "ex", "ms", "s", "deg", "rad", "fr", "%",
+    ];
+    let lower = val.to_ascii_lowercase();
+    for unit in UNITS {
+        if let Some(num) = lower.strip_suffix(unit) {
+            let num = num.strip_prefix('-').unwrap_or(num);
+            if !num.is_empty()
+                && num.bytes().any(|b| b.is_ascii_digit())
+                && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && num.bytes().filter(|&b| b == b'.').count() <= 1
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_css_color_math_function(val: &str) -> bool {
+    const COLOR_MATH_FNS: [&str; 16] = [
+        "rgb(",
+        "rgba(",
+        "hsl(",
+        "hsla(",
+        "oklch(",
+        "oklab(",
+        "lch(",
+        "lab(",
+        "color-mix(",
+        "calc(",
+        "clamp(",
+        "min(",
+        "max(",
+        "cubic-bezier(",
+        "linear-gradient(",
+        "radial-gradient(",
+    ];
+    let lower = val.to_ascii_lowercase();
+    for prefix in COLOR_MATH_FNS {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            // Preserve case-sensitive check so mixed-case random tokens inside parens stay blocked.
+            let Some(raw_rest) = val.get(prefix.len()..) else {
+                continue;
+            };
+            return !rest.is_empty()
+                && raw_rest.bytes().all(|b| {
+                    b.is_ascii_digit()
+                        || b.is_ascii_lowercase()
+                        || matches!(
+                            b,
+                            b' ' | b'.' | b',' | b'%' | b'-' | b'+' | b'/' | b'#' | b'(' | b')'
+                        )
+                });
+        }
+    }
+    false
+}
+
+fn is_css_function_value(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    if lower.starts_with("var(") {
+        let Some(raw_rest) = val.get(4..).map(|rest| rest.trim_end_matches(')')) else {
+            return false;
+        };
+        let mut parts = raw_rest.splitn(2, ',');
+        let first_arg = parts.next().unwrap_or_default().trim();
+        if !is_css_custom_property(first_arg) {
+            return false;
+        }
+        return match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(fallback) => {
+                is_css_hex_color(fallback)
+                    || is_css_custom_property(fallback)
+                    || is_css_dimension(fallback)
+                    || is_css_color_math_function(fallback)
+            }
+        };
+    }
+    is_css_color_math_function(val)
+}
+
+fn is_css_design_value(val: &str) -> bool {
+    is_css_hex_color(val)
+        || is_css_custom_property(val)
+        || is_css_function_value(val)
+        || is_css_dimension(val)
+}
+
+fn is_secret_shaped_value(val: &str, allow_css_token: bool) -> bool {
     if val.len() < 6 {
         return false;
     }
@@ -354,6 +517,9 @@ fn is_secret_shaped_value(val: &str) -> bool {
     }
     if known_key(val) {
         return true;
+    }
+    if allow_css_token && is_css_design_value(val) {
+        return false;
     }
     let lower = val.to_ascii_lowercase();
     if matches!(
@@ -442,11 +608,109 @@ fn is_vault_ref(token: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+fn is_lower_hex_32(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn is_sikemux_id(token: &str) -> bool {
+    let Some((prefix, rest)) = token.split_once('-') else {
+        return false;
+    };
+    matches!(
+        prefix,
+        "agent" | "page" | "artifact" | "work" | "ask" | "task" | "bstream" | "request" | "space"
+    ) && (is_lower_hex_32(rest) || is_uuid(rest))
+}
+
+fn strip_sikemux_uris(text: &str) -> std::borrow::Cow<'_, str> {
+    const PREFIXES: [&str; 2] = ["sikemux://artifact/", "sikemux://page/"];
+    if !PREFIXES.iter().any(|prefix| text.contains(prefix)) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next = PREFIXES
+            .iter()
+            .filter_map(|prefix| rest.find(prefix).map(|pos| (pos, *prefix)))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, prefix)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        let Some((head, tail)) = rest.split_at_checked(pos) else {
+            out.push_str(rest);
+            break;
+        };
+        let Some(after) = tail.strip_prefix(prefix) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(head);
+        let id_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
+        if let Some((id, remaining)) = after.split_at_checked(id_len) {
+            if is_lower_hex_32(id) || is_uuid(id) {
+                out.push_str("sikemux_internal_uri");
+                rest = remaining;
+                continue;
+            }
+        }
+        out.push_str(prefix);
+        rest = after;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Strict slug check for `long_key`: allows readable hyphen/underscore/dot-separated identifiers
+/// with short numeric or version tags while rejecting hyphenated high-entropy secrets.
+fn is_word_slug(token: &str) -> bool {
+    if token.contains('+') || token.contains('=') {
+        return false;
+    }
+    let words: Vec<&str> = token
+        .split(['-', '_', '.'])
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.len() < 3 {
+        return false;
+    }
+    let is_plain_word = |word: &str| {
+        (2..16).contains(&word.len())
+            && word.bytes().all(|b| b.is_ascii_alphabetic())
+            && !(word.len() >= 6 && word.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let is_short_tag = |word: &str| {
+        word.len() <= 6
+            && (word.bytes().all(|b| b.is_ascii_digit())
+                || (word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && word.bytes().any(|b| b.is_ascii_lowercase())))
+    };
+    let mut plain_count = 0usize;
+    for word in &words {
+        if is_plain_word(word) {
+            plain_count += 1;
+        } else if !is_short_tag(word) {
+            return false;
+        }
+    }
+    plain_count >= 2 && plain_count * 2 >= words.len()
+}
+
 fn long_key(token: &str) -> bool {
     token.len() >= MIN_KEY_CHARS
         && !is_uuid(token)
         && !is_git_sha_or_sha256(token)
         && !is_vault_ref(token)
+        && !is_sikemux_id(token)
+        && !is_word_slug(token)
         && token.chars().any(|c| c.is_ascii_digit())
         && token.chars().any(|c| c.is_ascii_alphabetic())
 }
@@ -630,5 +894,70 @@ mod tests {
         assert!(may_hold_secret(r#"{"api_key": "prod_live_k8x9m2p4"}"#));
         assert!(may_hold_secret("token: aBcDeFgHiJkLm"));
         assert!(may_hold_secret("secret: s3cr3t!val"));
+    }
+
+    #[test]
+    fn css_design_tokens_and_sikemux_ids_are_not_false_positives() {
+        // CSS design-system prose using "token:" must not be flagged as credential assignments.
+        assert!(!may_hold_secret("Surface token: #0b0b0d"));
+        assert!(!may_hold_secret(r##"{"token": "#1e1e21"}"##));
+        assert!(!may_hold_secret("Background token: `#060607`"));
+        assert!(!may_hold_secret("Border token: --surface-raised"));
+        assert!(!may_hold_secret("Accent token: var(--surface-active)"));
+        assert!(!may_hold_secret(
+            r##"{"token": "var(--surface-active, #1e1e21)"}"##
+        ));
+        assert!(!may_hold_secret("Hover token: rgba(255, 255, 255, 0.06)"));
+        assert!(!may_hold_secret("Radius token: 0.125rem"));
+
+        // Internal Sikemux IDs, artifact URIs, and readable word slugs must pass.
+        assert!(!may_hold_secret(
+            "Assigned to agent-87efec15ea2e4365afbc2db47563a89c"
+        ));
+        assert!(!may_hold_secret(
+            "See [Audit](sikemux://artifact/baced11eb1a147e589dae6320f7d37a2)"
+        ));
+        assert!(!may_hold_secret(
+            "Open page-57f0594306a34868861e251df7628030 for review"
+        ));
+        assert!(!may_hold_secret(
+            "Flow flow-2-work-hub-and-sibling-switcher covers Desk tabs"
+        ));
+
+        // Real secrets, JWTs, known prefixes, and random keys must remain strictly blocked.
+        assert_eq!(
+            detect_secret_category("token: prod_live_k8x9m2p4"),
+            Some(SecretCategory::SecretAssignment)
+        );
+        assert_eq!(
+            detect_secret_category(r#"{"token": "var(--surface, prod_live_k8x9m2p4)"}"#),
+            Some(SecretCategory::SecretAssignment)
+        );
+        assert_eq!(
+            detect_secret_category("token: var(--AbCd1234)"),
+            Some(SecretCategory::SecretAssignment)
+        );
+        assert_eq!(
+            detect_secret_category("token: ghp_1234567890abcdef123456"),
+            Some(SecretCategory::SecretAssignment)
+        );
+        assert_eq!(
+            detect_secret_category("password: #0b0b0d"),
+            Some(SecretCategory::SecretAssignment)
+        );
+        assert_eq!(
+            detect_secret_category(
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+            ),
+            Some(SecretCategory::KnownTokenPrefix)
+        );
+        assert_eq!(
+            detect_secret_category("key prod-live-9f4c12ab-83de7650-deadbeef"),
+            Some(SecretCategory::HighEntropyKey)
+        );
+        assert_eq!(
+            detect_secret_category("Unknown hex 9f4c12ab83de7650123456789abcdef0"),
+            Some(SecretCategory::HighEntropyKey)
+        );
     }
 }

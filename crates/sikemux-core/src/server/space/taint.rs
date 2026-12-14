@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use sikemux_agents::sessions::asked::may_hold_secret;
+use sikemux_agents::sessions::asked::{detect_secret_category, SecretCategory};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
@@ -372,9 +372,12 @@ impl TaintRegistry {
         is_known_page: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
         let scrubbed = strip_verified_page_ids(payload_text, is_known_page);
-        if may_hold_secret(&scrubbed) || redacted_text != payload_text {
+        let category = detect_secret_category(&scrubbed)
+            .map(SecretCategory::as_str)
+            .or_else(|| (redacted_text != payload_text).then_some("redacted_secret"));
+        if let Some(category) = category {
             return Err(format!(
-                "Write-Promotion Gate refused write to {scope_label} space: payload appears to contain a secret or credential."
+                "Write-Promotion Gate refused write to {scope_label} space: payload appears to contain a secret or credential ({category})."
             ));
         }
         if let Some(agent_id) = agent_id {
