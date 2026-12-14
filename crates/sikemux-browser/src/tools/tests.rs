@@ -244,6 +244,44 @@ fn only_the_records_script_reads_the_recorder() {
     assert!(answer_of(RECORDS_SCRIPT.trim(), "network", &[json!(5)]).contains("})).network(5) }"));
 }
 
+/// Cross-origin embeds (such as reCAPTCHA and payment iframes) are never read by
+/// `records.js` and must not have `fetch`, `XHR`, or `console` patched by the recorder.
+#[test]
+fn recorder_skips_subframes_and_hides_internal_properties() {
+    assert_eq!(
+        crate::RECORDER_SCRIPT
+            .matches("window !== window.top")
+            .count(),
+        2,
+        "both recorder IIFEs must bail out of subframes"
+    );
+    assert!(
+        !crate::RECORDER_SCRIPT.contains("__sikemuxCall"),
+        "XHR instances must not carry own properties; use a WeakMap"
+    );
+    assert!(
+        crate::RECORDER_SCRIPT.contains("new WeakMap()"),
+        "XHR call metadata should live in a WeakMap"
+    );
+    assert!(
+        !crate::RECORDER_SCRIPT.contains("window.__sikemuxConsole ="),
+        "__sikemuxConsole must be defined non-enumerable via Object.defineProperty"
+    );
+    assert!(
+        crate::RECORDER_SCRIPT.contains(r#"Object.defineProperty(window, "__sikemuxConsole""#),
+        "__sikemuxConsole must use Object.defineProperty"
+    );
+    assert!(
+        crate::RECORDER_SCRIPT.contains(r#"Object.defineProperty(window, "__sikemuxNet""#),
+        "__sikemuxNet must use Object.defineProperty"
+    );
+    assert!(
+        include_str!("../macos/mod.rs")
+            .contains("WKUserScriptInjectionTime::AtDocumentStart,\n            true,"),
+        "macOS WKUserScript for RECORDER_SCRIPT must be forMainFrameOnly = true"
+    );
+}
+
 #[test]
 fn navigated_eval_error_produces_clear_navigated_result_and_dialog_error_matches_contract() {
     assert!(native::is_navigated_error(native::EVAL_NAVIGATED));

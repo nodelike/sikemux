@@ -388,7 +388,7 @@ fn tab_configuration(
             WKUserScript::alloc(mtm),
             &NSString::from_str(crate::RECORDER_SCRIPT),
             WKUserScriptInjectionTime::AtDocumentStart,
-            false,
+            true,
         );
         configuration.userContentController().addUserScript(&script);
         scripts::listen(&configuration, mtm);

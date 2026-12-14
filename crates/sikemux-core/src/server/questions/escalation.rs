@@ -92,7 +92,7 @@ fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
     let lead = (core.names().name(&to)).map_or("your lead".to_owned(), |name| format!("@{name}"));
     let browser_nudge = super::super::goals::first_live_page(core, agent_id).map(|page| {
         format!(
-            " You have a live browser tab open ({}, {}); for login or 2FA check `vault_list` / `vault_fill` (passwords + TOTP) first, and if you are waiting on the person for a CAPTCHA, passkey/Touch ID, non-Vault OTP, or other manual step in that tab, call `ask` with a short `title` and `tabId: \"{}\"` (then end your turn) instead of pausing in chat: that pins your tab and lets them take it over directly.",
+            " You have a live browser tab open ({}, {}); for login or 2FA check `vault_list` / `vault_fill` (passwords + TOTP) first. If you are waiting on the person for a CAPTCHA, passkey/Touch ID, non-Vault OTP, or other manual step in that tab, fill every known non-CAPTCHA form field and required checkbox first (reloading right before filling if a reCAPTCHA v3 form sat open >1 min), then call `ask` with a short `title` and `tabId: \"{}\"` and end your turn instead of pausing in chat: that pins your tab and lets them take it over directly.",
             page.id, page.url, page.id
         )
     });
