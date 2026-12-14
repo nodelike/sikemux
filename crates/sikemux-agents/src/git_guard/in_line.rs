@@ -48,6 +48,8 @@ const ALONE_APART: Duration = Duration::from_secs(20);
 const STOP_TOLD_WITHIN: Duration = Duration::from_secs(1);
 /// The exit code of a command sent away to come back when its turn comes.
 const SENT_AWAY: i32 = 75;
+/// Hosts at or below 8 GiB RAM trip the half-RAM watchdog under full-core cargo builds.
+const LOW_RAM_BYTES: u64 = 8 << 30;
 
 /// What the core said to do.
 enum Turn {
@@ -119,6 +121,9 @@ pub(super) fn run(
     command.args(args).env(vars::BUILD_TURN, "1");
     if program == "cargo" {
         command.envs(rustc_cache()).env("PATH", path_with(real));
+        if low_ram_single_job(words) {
+            command.env("CARGO_BUILD_JOBS", "1");
+        }
     }
     if log.is_some() {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -176,6 +181,25 @@ pub(super) fn run(
         session.close();
     }
     code
+}
+
+fn low_ram_single_job(words: &[String]) -> bool {
+    let caller_set = std::env::var_os("CARGO_BUILD_JOBS").is_some()
+        || sikemux_process::user_environment::var("CARGO_BUILD_JOBS").is_some()
+        || words
+            .iter()
+            .take_while(|word| word.as_str() != "--")
+            .any(|word| {
+                word == "-j"
+                    || word == "--jobs"
+                    || word.starts_with("-j")
+                    || word.starts_with("--jobs=")
+            });
+    if caller_set {
+        return false;
+    }
+    sikemux_process::machine::memory()
+        .is_some_and(|memory| memory.total > 0 && memory.total <= LOW_RAM_BYTES)
 }
 
 /// Copies what the child writes to this process's own output and to `log`, from threads of
