@@ -21,6 +21,7 @@ interface LiveServices {
   databaseUrl: string;
   verifier: Verifier;
   limiter: RateLimiter;
+  trustedProxyHops?: number;
   log: Logger;
   appOrigin: string;
   pusher: Pusher;
@@ -64,6 +65,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
     verifier: services.verifier,
     hub,
     limiter,
+    trustedProxyHops: services.trustedProxyHops,
     log,
     options,
     pusher: services.pusher,
@@ -76,6 +78,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
     options,
     maxPayloadBytes: options.maxPayloadBytes,
     limiter,
+    trustedProxyHops: services.trustedProxyHops,
     log,
     open: () => hub.open,
     accept: (ws, ip) => new LiveSocket(ws, ip, context).start(),

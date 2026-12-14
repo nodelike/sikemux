@@ -110,27 +110,58 @@ function sharedNetwork(address: string): string {
   return `${prefix.join(":")}::/64`;
 }
 
+export const DEFAULT_TRUSTED_PROXY_HOPS = 1;
+
 function forwardedAddress(
   forwardedFor: string | string[] | undefined,
+  trustedProxyHops: number,
 ): string | undefined {
-  const header = Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor;
-  return header?.split(",")[0]?.trim() || undefined;
+  if (trustedProxyHops <= 0) return undefined;
+  const raw = Array.isArray(forwardedFor)
+    ? forwardedFor.join(",")
+    : forwardedFor;
+  if (!raw) return undefined;
+  const addresses = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (addresses.length === 0) return undefined;
+  const index = Math.max(0, addresses.length - trustedProxyHops);
+  return addresses[index];
 }
 
-/** The caller's address as Caddy saw it, so one phone's requests count together. */
+function socketAddressOf(c: Context): string | undefined {
+  const env = c.env as
+    { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  return env?.incoming?.socket?.remoteAddress || undefined;
+}
+
+function hopsOf(c: Context): number {
+  const value = (c as Context<Env>).get("trustedProxyHops");
+  return typeof value === "number" ? value : DEFAULT_TRUSTED_PROXY_HOPS;
+}
+
+/** The caller's address as seen behind `trustedProxyHops` reverse proxies, parsed right-to-left. */
 export function addressOf(
   forwardedFor: string | string[] | undefined,
   socketAddress?: string,
+  trustedProxyHops = DEFAULT_TRUSTED_PROXY_HOPS,
 ): string {
-  const address = forwardedAddress(forwardedFor) ?? socketAddress;
+  const address =
+    forwardedAddress(forwardedFor, trustedProxyHops) ?? socketAddress;
   return address ? sharedNetwork(address) : "local";
 }
 
 export function clientAddress(c: Context): string {
-  return addressOf(c.req.header("x-forwarded-for"));
+  const hops = hopsOf(c);
+  return addressOf(c.req.header("x-forwarded-for"), socketAddressOf(c), hops);
 }
 
-/** The caller's own address, to show the person; null when the request did not come through Caddy. */
+/** The caller's own address, to show the person; null when no trusted address is present. */
 export function callerAddress(c: Context): string | null {
-  return forwardedAddress(c.req.header("x-forwarded-for")) ?? null;
+  const hops = hopsOf(c);
+  return (
+    forwardedAddress(c.req.header("x-forwarded-for"), hops) ??
+    (hops <= 0 ? (socketAddressOf(c) ?? null) : null)
+  );
 }

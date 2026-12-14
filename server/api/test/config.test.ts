@@ -29,8 +29,27 @@ describe("loadConfig", () => {
     expect(loadConfig(minimal)).toMatchObject({
       host: "127.0.0.1",
       port: 4000,
+      trustedProxyHops: 1,
       resend: null,
     });
+  });
+
+  it("validates TRUSTED_PROXY_HOPS", () => {
+    expect(
+      loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "0" }).trustedProxyHops,
+    ).toBe(0);
+    expect(
+      loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "2" }).trustedProxyHops,
+    ).toBe(2);
+    expect(() => loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "-1" })).toThrow(
+      "TRUSTED_PROXY_HOPS is not a non-negative integer",
+    );
+    expect(() => loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "abc" })).toThrow(
+      "TRUSTED_PROXY_HOPS is not a non-negative integer",
+    );
+    expect(() => loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "99" })).toThrow(
+      "TRUSTED_PROXY_HOPS must be between 0 and 32",
+    );
   });
 
   it("reads optional Resend settings with the default sender", () => {

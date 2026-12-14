@@ -170,6 +170,13 @@ export function readOauthBroker(
   env: NodeJS.ProcessEnv,
   problems: string[],
 ): OauthBrokerSettings {
+  const rawEnabled = env.OAUTH_BROKER_ENABLED?.trim().toLowerCase();
+  if (
+    rawEnabled !== undefined &&
+    ["0", "false", "no", "off"].includes(rawEnabled)
+  ) {
+    return {};
+  }
   const settings: OauthBrokerSettings = {};
   for (const spec of Object.values(BROKER_PROVIDERS)) {
     const idKey = `${spec.envPrefix}_CLIENT_ID`;

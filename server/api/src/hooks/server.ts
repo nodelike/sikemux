@@ -15,6 +15,7 @@ interface HookServices {
   database: Database;
   verifier: Verifier;
   limiter: RateLimiter;
+  trustedProxyHops?: number;
   log: Logger;
   hosts: HookHosts;
   options?: Partial<HookOptions>;
@@ -33,6 +34,7 @@ export function attachHooks(server: Server, services: HookServices): Hooks {
     verifier: services.verifier,
     hosts,
     limiter,
+    trustedProxyHops: services.trustedProxyHops,
     log,
     options,
   };
@@ -43,6 +45,7 @@ export function attachHooks(server: Server, services: HookServices): Hooks {
     options,
     maxPayloadBytes: options.maxMessageBytes,
     limiter,
+    trustedProxyHops: services.trustedProxyHops,
     log,
     open: () => hosts.open,
     accept: (ws, ip) => new HookSocket(ws, ip, context).start(),

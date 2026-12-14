@@ -108,11 +108,27 @@ const fingerprintFromLog = {
   },
 };
 
+const TRUTHY_FLAGS = new Set(["1", "true", "yes", "on"]);
+const FALSY_FLAGS = new Set(["0", "false", "no", "off", "disabled"]);
+
+/** Hard-off switch for outbound telemetry (Sentry, etc.) via TELEMETRY_DISABLED, DO_NOT_TRACK, or SIKEMUX_TELEMETRY=off. */
+export function isTelemetryDisabled(env: NodeJS.ProcessEnv): boolean {
+  const disabled = env.TELEMETRY_DISABLED?.trim().toLowerCase();
+  if (disabled && TRUTHY_FLAGS.has(disabled)) return true;
+  const dnt = env.DO_NOT_TRACK?.trim().toLowerCase();
+  if (dnt && !FALSY_FLAGS.has(dnt)) return true;
+  const telemetry = env.SIKEMUX_TELEMETRY?.trim().toLowerCase();
+  if (telemetry && FALSY_FLAGS.has(telemetry)) return true;
+  return false;
+}
+
 /**
  * Reports errors, a sample of requests and the logs to Sentry. Only citadel sets SENTRY_DSN,
- * so dev servers and tests send nothing.
+ * so dev servers and tests send nothing, and TELEMETRY_DISABLED=1 forces telemetry off even
+ * when a DSN is present in the environment.
  */
 export function startSentry(env: NodeJS.ProcessEnv) {
+  if (isTelemetryDisabled(env)) return;
   const dsn = env.SENTRY_DSN?.trim();
   if (!dsn) return;
   const ignoreOutgoingRequests = (url: string) => {

@@ -2,7 +2,7 @@ import { createHash, createHmac } from "node:crypto";
 
 import { settingsFrom } from "../env.ts";
 
-const REGION = "auto";
+export const DEFAULT_REGION = "auto";
 const SERVICE = "s3";
 const UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
 const DELETE_BATCH = 16;
@@ -10,8 +10,12 @@ const DELETE_BATCH = 16;
 export interface R2Settings {
   endpoint: string;
   bucket: string;
+  /** SigV4 signing region: defaults to "auto" for Cloudflare R2, or e.g. "us-east-1" for AWS S3. */
+  region?: string;
   accessKeyId: string;
   secretAccessKey: string;
+  /** Optional STS / IAM role session token for temporary AWS credentials. */
+  sessionToken?: string | null;
   /** Public CDN origin mapped to this bucket (for immutable public assets), or null. */
   publicOrigin: string | null;
 }
@@ -77,9 +81,13 @@ function amzTimestamps(now: Date): { amzDate: string; dateStamp: string } {
   return { amzDate: iso, dateStamp: iso.slice(0, 8) };
 }
 
-function signingKey(secretAccessKey: string, dateStamp: string): Buffer {
+function signingKey(
+  secretAccessKey: string,
+  dateStamp: string,
+  region: string,
+): Buffer {
   const kDate = hmac(`AWS4${secretAccessKey}`, dateStamp);
-  const kRegion = hmac(kDate, REGION);
+  const kRegion = hmac(kDate, region);
   const kService = hmac(kRegion, SERVICE);
   return hmac(kService, "aws4_request");
 }
@@ -155,20 +163,34 @@ function parseListXml(xml: string): {
 }
 
 /**
- * Reads Cloudflare R2 settings from the environment; returns null when none are set.
- * Accepts either R2_ENDPOINT directly or R2_ACCOUNT_ID (defaulting to Cloudflare's global R2 endpoint).
+ * Reads S3 / Cloudflare R2 settings from the environment; returns null when none are set.
+ * Supports R2_* variables (defaulting region to "auto") and standard S3_* variables
+ * (S3_REGION / R2_REGION, S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY,
+ * S3_SESSION_TOKEN / AWS_SESSION_TOKEN) so AWS S3 and MinIO work without code changes.
  */
 export function readR2Settings(
   env: NodeJS.ProcessEnv,
   problems: string[],
 ): R2Settings | null {
   const { optional } = settingsFrom(env, problems);
-  const bucket = optional("R2_BUCKET") ?? null;
-  const accessKeyId = optional("R2_ACCESS_KEY_ID") ?? null;
-  const secretAccessKey = optional("R2_SECRET_ACCESS_KEY") ?? null;
+  const bucket = optional("R2_BUCKET") ?? optional("S3_BUCKET") ?? null;
+  const accessKeyId =
+    optional("R2_ACCESS_KEY_ID") ?? optional("S3_ACCESS_KEY_ID") ?? null;
+  const secretAccessKey =
+    optional("R2_SECRET_ACCESS_KEY") ??
+    optional("S3_SECRET_ACCESS_KEY") ??
+    null;
   const accountId = optional("R2_ACCOUNT_ID") ?? null;
-  const rawEndpoint = optional("R2_ENDPOINT") ?? null;
-  const publicOrigin = optional("R2_PUBLIC_ORIGIN") ?? null;
+  const rawEndpoint =
+    optional("R2_ENDPOINT") ?? optional("S3_ENDPOINT") ?? null;
+  const rawRegion = optional("S3_REGION") ?? optional("R2_REGION") ?? null;
+  const sessionToken =
+    optional("S3_SESSION_TOKEN") ??
+    optional("R2_SESSION_TOKEN") ??
+    optional("AWS_SESSION_TOKEN") ??
+    null;
+  const publicOrigin =
+    optional("R2_PUBLIC_ORIGIN") ?? optional("S3_PUBLIC_ORIGIN") ?? null;
 
   const anySet =
     bucket !== null ||
@@ -176,22 +198,33 @@ export function readR2Settings(
     secretAccessKey !== null ||
     accountId !== null ||
     rawEndpoint !== null ||
+    rawRegion !== null ||
     publicOrigin !== null;
   if (!anySet) return null;
 
-  if (!bucket) problems.push("R2_BUCKET is not set");
-  if (!accessKeyId) problems.push("R2_ACCESS_KEY_ID is not set");
-  if (!secretAccessKey) problems.push("R2_SECRET_ACCESS_KEY is not set");
-  if (!rawEndpoint && !accountId)
-    problems.push(
-      "R2_ACCOUNT_ID or R2_ENDPOINT is required when R2 is configured",
-    );
+  const region = rawRegion ?? DEFAULT_REGION;
+  if (!/^[a-z0-9-]+$/i.test(region))
+    problems.push("S3_REGION / R2_REGION is not a valid region name");
+
+  if (!bucket) problems.push("R2_BUCKET (or S3_BUCKET) is not set");
+  if (!accessKeyId)
+    problems.push("R2_ACCESS_KEY_ID (or S3_ACCESS_KEY_ID) is not set");
+  if (!secretAccessKey)
+    problems.push("R2_SECRET_ACCESS_KEY (or S3_SECRET_ACCESS_KEY) is not set");
   if (accountId && !/^[0-9a-f]{32}$/i.test(accountId))
     problems.push("R2_ACCOUNT_ID is not a 32-character Cloudflare account id");
 
   const endpoint =
     rawEndpoint ??
-    (accountId ? `https://${accountId}.r2.cloudflarestorage.com` : "");
+    (accountId
+      ? `https://${accountId}.r2.cloudflarestorage.com`
+      : rawRegion && rawRegion !== DEFAULT_REGION
+        ? `https://s3.${rawRegion}.amazonaws.com`
+        : "");
+  if (!endpoint)
+    problems.push(
+      "R2_ACCOUNT_ID, R2_ENDPOINT, S3_ENDPOINT, or S3_REGION is required when object storage is configured",
+    );
   if (rawEndpoint) {
     const parsed = URL.parse(rawEndpoint);
     if (
@@ -200,7 +233,7 @@ export function readR2Settings(
       rawEndpoint.endsWith("/")
     )
       problems.push(
-        "R2_ENDPOINT is not an http(s) URL without a trailing slash",
+        "R2_ENDPOINT / S3_ENDPOINT is not an http(s) URL without a trailing slash",
       );
   }
 
@@ -212,7 +245,7 @@ export function readR2Settings(
       parsed.origin !== publicOrigin
     )
       problems.push(
-        "R2_PUBLIC_ORIGIN is not an origin like https://assets.sikemux.com",
+        "R2_PUBLIC_ORIGIN / S3_PUBLIC_ORIGIN is not an origin like https://assets.sikemux.com",
       );
   }
 
@@ -220,23 +253,27 @@ export function readR2Settings(
   return {
     endpoint,
     bucket,
+    region,
     accessKeyId,
     secretAccessKey,
+    sessionToken,
     publicOrigin,
   };
 }
 
 /**
- * Minimal AWS Signature V4 client for Cloudflare R2 (path-style S3 API).
- * Zero external SDK dependencies; supports streaming reads, verified PUTs, listing, and presigned GET URLs.
+ * Minimal AWS Signature V4 client for Cloudflare R2 and S3-compatible object storage (path-style S3 API).
+ * Zero external SDK dependencies; supports streaming reads, verified PUTs, listing, and presigned GET/PUT URLs.
  */
 export class R2Client {
   readonly bucket: string;
+  readonly region: string;
   readonly publicOrigin: string | null;
   private readonly endpoint: URL;
   private readonly basePath: string;
   private readonly accessKeyId: string;
   private readonly secretAccessKey: string;
+  private readonly sessionToken: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
 
@@ -247,8 +284,10 @@ export class R2Client {
     this.endpoint = new URL(settings.endpoint);
     this.basePath = this.endpoint.pathname.replace(/\/+$/, "");
     this.bucket = settings.bucket;
+    this.region = settings.region?.trim() || DEFAULT_REGION;
     this.accessKeyId = settings.accessKeyId;
     this.secretAccessKey = settings.secretAccessKey;
+    this.sessionToken = settings.sessionToken ?? null;
     this.publicOrigin = settings.publicOrigin;
     this.fetchImpl = options.fetch ?? fetch;
     this.now = options.now ?? (() => new Date());
@@ -272,6 +311,9 @@ export class R2Client {
       host: this.endpoint.host,
       "x-amz-content-sha256": payloadHash,
       "x-amz-date": amzDate,
+      ...(this.sessionToken
+        ? { "x-amz-security-token": this.sessionToken }
+        : {}),
     };
     for (const [k, v] of Object.entries(extraHeaders)) {
       headers[k.toLowerCase()] = v.trim();
@@ -289,7 +331,7 @@ export class R2Client {
       signedHeaderList,
       payloadHash,
     ].join("\n");
-    const scope = `${dateStamp}/${REGION}/${SERVICE}/aws4_request`;
+    const scope = `${dateStamp}/${this.region}/${SERVICE}/aws4_request`;
     const stringToSign = [
       "AWS4-HMAC-SHA256",
       amzDate,
@@ -298,7 +340,7 @@ export class R2Client {
     ].join("\n");
     const signature = createHmac(
       "sha256",
-      signingKey(this.secretAccessKey, dateStamp),
+      signingKey(this.secretAccessKey, dateStamp, this.region),
     )
       .update(stringToSign)
       .digest("hex");
@@ -307,6 +349,9 @@ export class R2Client {
       authorization: `AWS4-HMAC-SHA256 Credential=${this.accessKeyId}/${scope}, SignedHeaders=${signedHeaderList}, Signature=${signature}`,
       "x-amz-content-sha256": payloadHash,
       "x-amz-date": amzDate,
+      ...(this.sessionToken
+        ? { "x-amz-security-token": this.sessionToken }
+        : {}),
     };
     for (const [k, v] of Object.entries(extraHeaders)) outgoing[k] = v;
     return outgoing;
@@ -350,7 +395,7 @@ export class R2Client {
       Math.min(604_800, Math.round(options.expiresSeconds ?? 300)),
     );
     const { amzDate, dateStamp } = amzTimestamps(this.now());
-    const scope = `${dateStamp}/${REGION}/${SERVICE}/aws4_request`;
+    const scope = `${dateStamp}/${this.region}/${SERVICE}/aws4_request`;
     const uri = this.canonicalUri(key);
     const params: Array<[string, string]> = [
       ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
@@ -359,6 +404,8 @@ export class R2Client {
       ["X-Amz-Expires", String(expiresSeconds)],
       ["X-Amz-SignedHeaders", "host"],
     ];
+    if (this.sessionToken)
+      params.push(["X-Amz-Security-Token", this.sessionToken]);
     if (options.responseContentType)
       params.push(["response-content-type", options.responseContentType]);
     if (options.responseCacheControl)
@@ -386,21 +433,21 @@ export class R2Client {
     ].join("\n");
     const signature = createHmac(
       "sha256",
-      signingKey(this.secretAccessKey, dateStamp),
+      signingKey(this.secretAccessKey, dateStamp, this.region),
     )
       .update(stringToSign)
       .digest("hex");
     return `${this.endpoint.origin}${uri}?${query}&X-Amz-Signature=${signature}`;
   }
 
-  /** Synchronously signs a time-limited PUT URL pointing straight at R2. */
+  /** Synchronously signs a time-limited PUT URL pointing straight at R2 / S3. */
   presignPut(key: string, options: R2PresignPutOptions = {}): string {
     const expiresSeconds = Math.max(
       1,
       Math.min(604_800, Math.round(options.expiresSeconds ?? 900)),
     );
     const { amzDate, dateStamp } = amzTimestamps(this.now());
-    const scope = `${dateStamp}/${REGION}/${SERVICE}/aws4_request`;
+    const scope = `${dateStamp}/${this.region}/${SERVICE}/aws4_request`;
     const uri = this.canonicalUri(key);
     const signed: Record<string, string> = { host: this.endpoint.host };
     if (options.contentLength !== undefined)
@@ -419,6 +466,8 @@ export class R2Client {
       ["X-Amz-Expires", String(expiresSeconds)],
       ["X-Amz-SignedHeaders", signedHeaderList],
     ];
+    if (this.sessionToken)
+      params.push(["X-Amz-Security-Token", this.sessionToken]);
     const query = canonicalQuery(params);
     const canonicalRequest = [
       "PUT",
@@ -436,7 +485,7 @@ export class R2Client {
     ].join("\n");
     const signature = createHmac(
       "sha256",
-      signingKey(this.secretAccessKey, dateStamp),
+      signingKey(this.secretAccessKey, dateStamp, this.region),
     )
       .update(stringToSign)
       .digest("hex");

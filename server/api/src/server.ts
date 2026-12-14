@@ -139,8 +139,8 @@ export async function startServer(config: Config, log: Logger) {
   const r2 = config.r2 ? new R2Client(config.r2) : null;
   if (r2)
     log.info(
-      { bucket: r2.bucket, publicOrigin: r2.publicOrigin },
-      "storing large blobs and update assets in Cloudflare R2",
+      { bucket: r2.bucket, region: r2.region, publicOrigin: r2.publicOrigin },
+      "storing large blobs and update assets in S3-compatible object storage",
     );
   if (config.stash?.dir)
     mkdirSync(config.stash.dir, { recursive: true, mode: 0o700 });
@@ -223,6 +223,7 @@ export async function startServer(config: Config, log: Logger) {
     bugPow,
     turnstile,
     limiter,
+    trustedProxyHops: config.trustedProxyHops,
     relayAccess,
     clerk,
     review,
@@ -253,6 +254,7 @@ export async function startServer(config: Config, log: Logger) {
     database,
     verifier,
     limiter,
+    trustedProxyHops: config.trustedProxyHops,
     log,
     appOrigin: config.appOrigin,
   });
@@ -261,6 +263,7 @@ export async function startServer(config: Config, log: Logger) {
     database,
     verifier,
     limiter,
+    trustedProxyHops: config.trustedProxyHops,
     log,
     hosts: hookHosts,
   });
@@ -270,6 +273,7 @@ export async function startServer(config: Config, log: Logger) {
     databaseUrl: config.databaseUrl,
     verifier,
     limiter,
+    trustedProxyHops: config.trustedProxyHops,
     log,
     appOrigin: config.appOrigin,
     pusher,

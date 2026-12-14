@@ -18,6 +18,7 @@ interface ShareServices {
   database: Database;
   verifier: Verifier;
   limiter: RateLimiter;
+  trustedProxyHops?: number;
   log: Logger;
   appOrigin: string;
   options?: Partial<ShareOptions>;
@@ -38,6 +39,7 @@ export function attachShares(server: Server, services: ShareServices): Shares {
     verifier: services.verifier,
     relay,
     limiter,
+    trustedProxyHops: services.trustedProxyHops,
     log,
     options,
   };
@@ -48,6 +50,7 @@ export function attachShares(server: Server, services: ShareServices): Shares {
     options,
     maxPayloadBytes: options.maxHostMessageBytes,
     limiter,
+    trustedProxyHops: services.trustedProxyHops,
     log,
     open: () => relay.sockets.size,
     accept: (ws, ip) => new ShareSocket(ws, ip, context).start(),

@@ -15,6 +15,7 @@ export interface Env {
   Variables: {
     requestId: string;
     log: Logger;
+    trustedProxyHops: number;
   };
 }
 
@@ -64,19 +65,34 @@ export function errorResponse(
   return c.json(errorBody(c.get("requestId"), code, message, extras), status);
 }
 
+const HOOK_TOKEN_PATH = /^(\/v1\/hooks\/[^/?#]+\/)[^/?#]+/;
+const SHARE_ID_PATH = /^(\/v1\/(?:pages|shares)\/)[^/?#]+/;
+
+export function redactLogPath(path: string): string {
+  if (path.startsWith("/v1/hooks/"))
+    return path.replace(HOOK_TOKEN_PATH, "$1-");
+  if (path.startsWith("/v1/pages/") || path.startsWith("/v1/shares/"))
+    return path.replace(SHARE_ID_PATH, "$1-");
+  return path;
+}
+
 /** Gives each request an id, a logger that carries it, and one log line when it finishes. */
-export function requestContext(log: Logger): MiddlewareHandler<Env> {
+export function requestContext(
+  log: Logger,
+  trustedProxyHops = 1,
+): MiddlewareHandler<Env> {
   return async (c, next) => {
     const requestId = crypto.randomUUID();
     const started = performance.now();
     c.set("requestId", requestId);
     c.set("log", log.child({ requestId }));
+    c.set("trustedProxyHops", trustedProxyHops);
     c.header("x-request-id", requestId);
     await next();
     c.get("log").info(
       {
         method: c.req.method,
-        path: c.req.path,
+        path: redactLogPath(c.req.path),
         status: c.res.status,
         ms: Math.round(performance.now() - started),
       },

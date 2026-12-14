@@ -44,7 +44,12 @@ import {
 } from "./http.ts";
 import type { Presence } from "./live/hub.ts";
 import type { JoinSigner } from "./join/signer.ts";
-import { clientAddress, limit, type RateLimiter } from "./limits.ts";
+import {
+  clientAddress,
+  DEFAULT_TRUSTED_PROXY_HOPS,
+  limit,
+  type RateLimiter,
+} from "./limits.ts";
 import type { Logger } from "./log.ts";
 import { networkRoutes } from "./network/routes.ts";
 import type { OauthBroker } from "./oauth-broker/providers.ts";
@@ -82,6 +87,8 @@ export interface Services {
   /** Google, for proving a work address; null when its client is not set up. */
   workGoogle: WorkGoogle | null;
   limiter: RateLimiter;
+  /** Number of trusted reverse proxies appending to X-Forwarded-For (defaults to 1). */
+  trustedProxyHops?: number;
   relayAccess: RelayAccess;
   /** Clerk's Backend API, or null when CLERK_SECRET_KEY is not set. */
   clerk: ClerkBackend | null;
@@ -144,7 +151,12 @@ export function createApp(services: Services) {
   } = services;
   const app = new Hono<Env>();
 
-  app.use(requestContext(log));
+  app.use(
+    requestContext(
+      log,
+      services.trustedProxyHops ?? DEFAULT_TRUSTED_PROXY_HOPS,
+    ),
+  );
   app.route("/internal", relayAccessRoutes(relayAccess, relayAccessToken));
   // Senders such as GitHub post every account's webhooks from a few addresses, so each webhook
   // has its own limit instead of the address's.

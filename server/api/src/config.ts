@@ -15,6 +15,7 @@ import { isSandboxKey, PADDLE_KEY } from "./billing/paddle-api.ts";
 import type { AppleKey } from "./apple-key.ts";
 import { settingsFrom } from "./env.ts";
 import { readJoinSigner, type JoinSigner } from "./join/signer.ts";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "./limits.ts";
 import { readNetwork } from "./network/network.ts";
 import {
   readOauthBroker,
@@ -46,6 +47,8 @@ interface StashSettings {
 export interface Config extends MigrationConfig {
   host: string;
   port: number;
+  /** Number of trusted reverse proxies appending to X-Forwarded-For (0 ignores XFF). */
+  trustedProxyHops: number;
   /** The web app's origin, the only page allowed to call the API from a browser. */
   appOrigin: string;
   /** The API's own public origin, which webhook addresses start with. */
@@ -381,9 +384,25 @@ export function loadConfig(
   if (presenceLiveOnly && release)
     problems.push("PRESENCE_LIVE_ONLY is for development only");
 
+  const rawTrustedProxyHops = optional("TRUSTED_PROXY_HOPS");
+  let trustedProxyHops = DEFAULT_TRUSTED_PROXY_HOPS;
+  if (rawTrustedProxyHops !== undefined) {
+    if (!/^\d+$/.test(rawTrustedProxyHops)) {
+      problems.push("TRUSTED_PROXY_HOPS is not a non-negative integer");
+    } else {
+      const parsed = Number(rawTrustedProxyHops);
+      if (parsed > 32) {
+        problems.push("TRUSTED_PROXY_HOPS must be between 0 and 32");
+      } else {
+        trustedProxyHops = parsed;
+      }
+    }
+  }
+
   return finish({
     host,
     port,
+    trustedProxyHops,
     databaseUrl,
     appOrigin,
     apiOrigin,

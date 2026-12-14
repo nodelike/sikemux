@@ -70,6 +70,8 @@ APP_ORIGIN=https://app.sikemux.com
 CLERK_ISSUER=https://clerk.sikemux.com
 CLERK_MAC_CLIENT_ID=I4QXaIf3c7zntZR8
 LOG_LEVEL=info
+# Number of trusted reverse-proxy hops in front of the API (1 for Caddy direct, 2 behind Cloudflare + Caddy).
+# TRUSTED_PROXY_HOPS=1
 EOF
 fi
 chown root:sikemux /etc/sikemux/api.env

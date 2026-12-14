@@ -70,7 +70,7 @@ api.sikemux.com {
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp ^/v1/(pages|shares)/[^/?#]+ /v1/${1}/-
+				request>uri regexp ^(/v1/(?:pages|shares)/)[^/?#]+|^(/v1/hooks/[^/?#]+/)[^#]+|^(/v1/oauth/broker/[^/?#]+/callback\?)[^#]* ${1}${2}${3}-
 				request>headers>X-Page-Proof delete
 				request>headers>X-Page-Title delete
 				request>headers>X-Page-Shared-By delete

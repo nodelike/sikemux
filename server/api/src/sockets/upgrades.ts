@@ -25,6 +25,7 @@ interface SocketRoute {
   options: SocketOptions & { maxSockets: number };
   maxPayloadBytes: number;
   limiter: RateLimiter;
+  trustedProxyHops?: number | undefined;
   log: Logger;
   open(): number;
   accept(ws: WebSocket, ip: string): void;
@@ -109,6 +110,7 @@ export function routeSockets(
     const ip = addressOf(
       request.headers["x-forwarded-for"],
       request.socket.remoteAddress,
+      route.trustedProxyHops,
     );
     const [failedFromHere] = failedHelloKeys(kind.name, ip);
     if (
