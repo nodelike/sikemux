@@ -12,10 +12,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    WeakEntity, Window,
+    div, px, AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::harness::{
@@ -1410,6 +1409,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let (mark, kind, title) = subject_head(&state.subject, bench);
     let head = div()
         .h(px(44.))
+        .flex_none()
         .pl(SPACE_4)
         .pr(SPACE_2H)
         .flex()
@@ -1455,6 +1455,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         Some(_) => div()
             .id("send-tm-list")
             .w_full()
+            .min_h_0()
             .max_h(px(264.))
             .overflow_y_scroll()
             .flex()
@@ -1468,6 +1469,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
                 BaseButton::new(SharedString::from(format!("send-tm-row-{member}")))
                     .w_full()
                     .h(px(36.))
+                    .flex_none()
                     .px(SPACE_2)
                     .flex()
                     .items_center()
@@ -1508,17 +1510,34 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
 
     let picking: AnyElement = match &state.only {
         None => div()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(
                 div()
+                    .flex_none()
                     .border_t(theme::border())
                     .border_color(t.border)
                     .child(ui::Field::new(&state.query).icon(Icon::Search).flush()),
             )
-            .child(div().px(SPACE_2).py(SPACE_2).child(list))
+            .child(
+                div()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .px(SPACE_2)
+                    .py(SPACE_2)
+                    .child(list),
+            )
             .into_any_element(),
-        Some(_) => div().px(SPACE_2).pb(SPACE_2).child(list).into_any_element(),
+        Some(_) => div()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .px(SPACE_2)
+            .pb(SPACE_2)
+            .child(list)
+            .into_any_element(),
     };
 
     let chosen = state.chosen_target();
@@ -1584,10 +1603,11 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         }
     };
     // The composer brings its own room at the sides and under it.
-    let note_bar = div().pt(SPACE_2).child(composer);
+    let note_bar = div().flex_none().pt(SPACE_2).child(composer);
 
     let error_line = state.error.as_deref().map(|err| {
         div()
+            .flex_none()
             .px(SPACE_4)
             .mt(-SPACE_2)
             .pb(SPACE_3)
@@ -1675,6 +1695,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     // The foot's words end at the card's edge, as each teammate's status does.
     let foot = (!secondary_actions.is_empty()).then(|| {
         div()
+            .flex_none()
             .px(SPACE_2)
             .pb(SPACE_2)
             .when(error_line.is_none(), |foot| foot.mt(-SPACE_2))
@@ -1689,7 +1710,8 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         .id("send-to-teammate-panel")
         .key_context(CONTEXT)
         .w(px(480.))
-        .max_w(relative(0.92))
+        .max_w_full()
+        .max_h_full()
         .overflow_hidden()
         .rounded(radius_4())
         .bg(crate::see_through::overlay(t.surface_overlay, &t))
@@ -1728,6 +1750,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .id("send-to-teammate-backdrop")
             .absolute()
             .inset_0()
+            .p(SPACE_4)
             .bg(gpui_kit::Hsla {
                 a: 0.55,
                 ..t.surface_sunken
@@ -1735,12 +1758,166 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .flex()
             .flex_col()
             .items_center()
+            .justify_center()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|bench, _, _, cx| bench.close_send_to_teammate(cx)),
             )
-            .child(div().flex_none().h(relative(list_picker::BACKDROP_TOP)))
             .child(card)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{size, Bounds, Modifiers, Pixels, Render, TestAppContext, VisualTestContext};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::core::Link;
+
+    struct Shown(Entity<Workbench>);
+
+    impl Render for Shown {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let dialogs = self
+                .0
+                .update(cx, |bench, cx| crate::overlays::dialogs(bench, cx));
+            div().relative().size_full().children(dialogs)
+        }
+    }
+
+    fn settle(window: &mut VisualTestContext) {
+        for _ in 0..3 {
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+        }
+    }
+
+    fn panel_bounds(window: &mut VisualTestContext) -> Bounds<Pixels> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        window.update(|window, _| {
+            for element in gpui_base::test_support::snapshots(window) {
+                if !element.visible() {
+                    continue;
+                }
+                let in_panel = element
+                    .path()
+                    .iter()
+                    .any(|part| part.to_string() == "send-to-teammate-panel");
+                if in_panel {
+                    let b = element.bounds();
+                    min_x = min_x.min(f32::from(b.left()));
+                    min_y = min_y.min(f32::from(b.top()));
+                    max_x = max_x.max(f32::from(b.right()));
+                    max_y = max_y.max(f32::from(b.bottom()));
+                }
+            }
+        });
+        assert!(
+            min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y,
+            "send-to-teammate-panel descendants should be visible in test snapshots"
+        );
+        Bounds::from_corners(
+            gpui_kit::point(px(min_x), px(min_y)),
+            gpui_kit::point(px(max_x), px(max_y)),
+        )
+    }
+
+    #[gpui::test]
+    fn send_artifact_modal_is_centered_and_stays_inside_small_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::install(cx);
+        });
+        let (_updates, from_core) = mpsc::unbounded_channel();
+        let (asks, _asked) = mpsc::unbounded_channel();
+        let link = Link {
+            updates: from_core,
+            asks,
+        };
+
+        let mut bench_handle = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            bench.update(cx, |bench, cx| {
+                bench.open_send_to_teammate(
+                    SendSubject::Artifact {
+                        page_id: "page-1".into(),
+                        title: "Q3 Launch Plan".into(),
+                        project: None,
+                    },
+                    window,
+                    cx,
+                );
+                if let Some(state) = bench.overlays.sending_teammate.as_mut() {
+                    state.targets = Some(
+                        (1..=10)
+                            .map(|i| SendTeammateTarget {
+                                person: Teammate {
+                                    member: format!("m{i}"),
+                                    name: format!("Teammate {i}"),
+                                    picture: None,
+                                    you: false,
+                                },
+                                org: "org-1".into(),
+                                org_name: "Acme".into(),
+                                online: i % 2 == 1,
+                                connected: true,
+                                queued_count: usize::from(i % 2 == 0),
+                            })
+                            .collect(),
+                    );
+                    state.choose_first(cx);
+                }
+            });
+            bench_handle = Some(bench.clone());
+            let shown = cx.new(|_| Shown(bench));
+            gpui_kit::base::Root::new(shown, window, cx)
+        });
+        let bench = bench_handle.expect("workbench created");
+
+        window.simulate_resize(size(px(1400.), px(900.)));
+        settle(window);
+
+        let b = panel_bounds(window);
+        let center_x = f32::from(b.center().x);
+        let center_y = f32::from(b.center().y);
+        assert!(
+            (center_x - 700.).abs() < 24.,
+            "modal should be horizontally centered (center_x={center_x}, bounds={b:?})"
+        );
+        assert!(
+            (center_y - 450.).abs() < 24.,
+            "modal should be vertically centered (center_y={center_y}, bounds={b:?})"
+        );
+
+        // Resize to a short, narrow window: panel must remain inside the viewport with margin.
+        window.simulate_resize(size(px(420.), px(340.)));
+        settle(window);
+
+        let small = panel_bounds(window);
+        assert!(
+            f32::from(small.left()) >= 12. && f32::from(small.right()) <= 408.,
+            "modal should fit horizontally inside small window (bounds={small:?})"
+        );
+        assert!(
+            f32::from(small.top()) >= 12. && f32::from(small.bottom()) <= 328.,
+            "modal should fit vertically inside small window (bounds={small:?})"
+        );
+
+        // Clicking outside the card on the backdrop still dismisses the modal.
+        window.simulate_click(gpui_kit::point(px(6.), px(6.)), Modifiers::none());
+        settle(window);
+        window.update(|_, cx| {
+            assert!(
+                bench.read(cx).overlays.sending_teammate.is_none(),
+                "clicking backdrop should close SendToTeammate modal"
+            );
+        });
+    }
 }
