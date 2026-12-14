@@ -35,7 +35,8 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             Some(keys) => t!("Devices — {keys}", keys = keys),
             None => t!("Devices").to_owned(),
         },
-    );
+    )
+    .pressed(workbench.hosts_page_in_front());
     let menu = ui::menu_button(
         "devices-menu",
         Anchor::TopRight,

@@ -249,12 +249,6 @@ impl Workbench {
         }
     }
 
-    fn hosts_in_front(&self) -> bool {
-        self.tab().is_some_and(|tab| {
-            crate::panes::views(&tab.pane).any(|view| view.kind == PaneKind::Hosts)
-        })
-    }
-
     fn strip_agents_changed(&self, prev: &DeviceView, next: &DeviceView) -> bool {
         let Some(strip) = self.strip() else {
             return false;
@@ -267,16 +261,15 @@ impl Workbench {
     }
 
     fn stage_reads_inbox(&self, prev: &DeviceView, next: &DeviceView, cx: &gpui_kit::App) -> bool {
-        if self.settings.read(cx).is_open() {
+        if self.stage_covered(cx) {
             return true;
         }
         let Some(tab) = self.tab() else {
             return false;
         };
-        crate::panes::views(&tab.pane).any(|view| match view.kind {
-            PaneKind::Hosts | PaneKind::Swarm => true,
-            PaneKind::Agent => shown_agent(prev, view.target) != shown_agent(next, view.target),
-            _ => false,
+        crate::panes::views(&tab.pane).any(|view| {
+            view.kind == PaneKind::Agent
+                && shown_agent(prev, view.target) != shown_agent(next, view.target)
         })
     }
 
@@ -378,7 +371,7 @@ impl Workbench {
         }
         if prev.alerts != next.alerts {
             dirty |= PartSet::SIDE;
-            if self.hosts_in_front() {
+            if self.hosts_page_in_front() {
                 dirty |= PartSet::STAGE;
             }
         }
@@ -484,6 +477,7 @@ impl Workbench {
             }
             self.files.reveal(self.front_file(), &self.target());
             crate::settings::front_moved(self, cx);
+            self.screen_front_moved(cx);
         }
         self.sync_chat_views(cx);
         self.note_visit();

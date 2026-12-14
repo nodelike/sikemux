@@ -76,8 +76,6 @@ pub enum PaneKind {
     ProjectSettings,
     InstallSikemux,
     Stash,
-    Hosts,
-    Swarm,
     #[serde(other)]
     Unknown,
 }

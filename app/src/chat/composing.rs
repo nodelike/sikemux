@@ -1541,7 +1541,7 @@ impl Workbench {
     }
 
     fn chat_may_take_focus(&self, agent: &str, cx: &App) -> bool {
-        if self.settings.read(cx).is_open()
+        if self.stage_covered(cx)
             || self.overlays.take_keys()
             || self.front_asks().is_some()
             || self.waits_for_keys()

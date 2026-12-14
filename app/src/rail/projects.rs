@@ -148,7 +148,7 @@ pub(super) fn project_tree(
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let in_front = bench.copy_in_front(folded).cloned();
-    let active = !bench.settings.read(cx).is_open()
+    let active = !bench.stage_covered(cx)
         && in_front
             .as_ref()
             .is_some_and(|copy| bench.strip() == Some(Strip::Project(copy.project.clone())));

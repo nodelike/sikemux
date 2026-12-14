@@ -21,12 +21,12 @@ use gpui_kit::{
 use sikemux_calls::call;
 use sikemux_calls::host_stats::AppIconParams;
 use sikemux_view::host_stats::{HostStats, HostStatsParams, StatsSpan};
-use sikemux_view::layout::{OpenTab, PaneKind};
 
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::reads::Read;
+use crate::stage_screen::Screen;
 use crate::theme::Tokens;
 use crate::ui;
 use crate::workbench::{actions, Workbench};
@@ -92,12 +92,7 @@ impl Page {
     }
 }
 
-pub fn pane(
-    bench: &Workbench,
-    _target: &str,
-    _window: &Window,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
+pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     if bench.agent_setup.found.is_none()
         && !bench.agent_setup.checking
         && bench.agent_setup.load_error.is_none()
@@ -128,7 +123,7 @@ pub fn pane(
         Icon::Close,
         t!("Close Devices ({close_keys})", close_keys = close_keys),
     )
-    .on_click(cx.listener(|bench, _, _, _| bench.close_hosts_page()));
+    .on_click(cx.listener(|bench, _, window, cx| bench.leave_screen(window, cx)));
     ui::pane(cx)
         .child(
             div()
@@ -174,31 +169,13 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
-    /// Opens the Hosts page in the strip in front, on `host`'s detail when one is named: this
-    /// host by "this" or its own core key, another by its core key.
-    pub fn open_hosts(&mut self, host: Option<String>) {
+    /// Shows the Devices page in the stage's place, without a tab, on `host`'s detail when one
+    /// is named: this host by "this" or its own core key, another by its core key.
+    pub fn open_hosts(&mut self, host: Option<String>, cx: &mut Context<Self>) {
         if let Some(host) = host {
             self.hosts_page.chosen = Some(model::page_key(self, &host));
         }
-        if let Some(strip) = self.strip() {
-            self.open_in_front(OpenTab::new(strip.at(), PaneKind::Hosts, ""));
-        }
-        self.watch_hosts_page();
-    }
-
-    /// Closes the page in front: its tab, or its pane alone where it sits beside others.
-    fn close_hosts_page(&self) {
-        let (Some(strip), Some(tab)) = (self.strip(), self.tab()) else {
-            return;
-        };
-        let views: Vec<_> = crate::panes::views(&tab.pane).collect();
-        let Some(page) = views.iter().find(|view| view.kind == PaneKind::Hosts) else {
-            return;
-        };
-        match views.len() {
-            1 => self.close_tabs(&strip, std::slice::from_ref(&tab.id)),
-            _ => self.close_pane(&self.target(), &strip, &tab.id, page.id),
-        }
+        self.show_screen(Screen::Devices, cx);
     }
 
     /// What Escape does on the page: closes the host's detail while one floats, then empties
@@ -209,23 +186,14 @@ impl Workbench {
         }
         let search = self.hosts_page.search.clone();
         if search.read(cx).value().is_empty() {
-            return self.close_hosts_page();
+            return self.leave_screen(window, cx);
         }
         search.update(cx, |search, cx| search.set_value("", window, cx));
         self.parts.redraw_stage(cx);
     }
 
     pub fn hosts_page_in_front(&self) -> bool {
-        self.hosts_page_target().is_some()
-    }
-
-    /// The host the Hosts page in front was opened on, "" for none, while the tab in front
-    /// shows the page, alone or beside other panes.
-    fn hosts_page_target(&self) -> Option<String> {
-        let tab = self.tab()?;
-        crate::panes::views(&tab.pane)
-            .find(|view| view.kind == PaneKind::Hosts)
-            .map(|view| view.target.to_owned())
+        self.screen() == Some(Screen::Devices)
     }
 
     /// Keeps every host the page lists watched while it is in front, the chosen one over the
@@ -234,15 +202,15 @@ impl Workbench {
     /// tight.
     pub fn watch_hosts_page(&mut self) {
         let glancing = !self.hosts_page.glance.is_empty();
-        let wanted: Vec<(Place, StatsSpan)> = match self.hosts_page_target() {
-            None if glancing => {
+        let wanted: Vec<(Place, StatsSpan)> = match self.hosts_page_in_front() {
+            false if glancing => {
                 let place = self.place();
                 (model::hosts(self).iter())
                     .filter(|host| host.place == place && host.online())
                     .map(|host| (host.place.clone(), StatsSpan::Minutes15))
                     .collect()
             }
-            Some(_) => {
+            true => {
                 let listed = model::hosts(self);
                 let chosen = chosen_key(self, &listed);
                 (listed.iter())
@@ -256,7 +224,7 @@ impl Workbench {
                     })
                     .collect()
             }
-            None => Vec::new(),
+            false => Vec::new(),
         };
         let watching = std::mem::take(&mut self.hosts_page.watching);
         for (place, _) in &watching {

@@ -50,7 +50,7 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             }
         });
     let front = bench.front_mod(cx);
-    let front = (front.as_deref()).filter(|_| !bench.settings.read(cx).is_open());
+    let front = (front.as_deref()).filter(|_| !bench.stage_covered(cx));
     let project = (bench.project()).map(|project| SharedString::from(project.name.clone()));
     let (everywhere, here): (Vec<&ModInfo>, Vec<&ModInfo>) =
         (found.into_iter()).partition(|shown| shown.project.is_none());
