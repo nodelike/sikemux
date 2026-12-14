@@ -140,7 +140,7 @@ pub(crate) struct Paragraph {
     /// How each stretch of the text is inked.
     pub inks: Vec<(Range<usize>, Ink)>,
     pub font: Option<SharedString>,
-    /// The text's size in points.
+    /// The size of its first stretch in points, which sets its bullet and blank lines.
     pub size: f32,
     pub align: Align,
     pub bullet: Option<SharedString>,
@@ -156,6 +156,8 @@ pub(crate) struct Paragraph {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Ink {
+    /// In points.
+    pub size: f32,
     pub color: Rgba,
     pub bold: bool,
     pub italic: bool,
@@ -1527,6 +1529,7 @@ impl<'a> Scene<'a> {
                             None => level.clone(),
                         };
                         let run_ink = Ink {
+                            size: run.size.unwrap_or(PLAIN_SIZE) * shrunk,
                             color: run.color.unwrap_or(ink),
                             bold: run.bold.unwrap_or(false),
                             italic: run.italic.unwrap_or(false),
@@ -1762,4 +1765,51 @@ struct Filled<'a> {
     in_layout: Option<&'a Holder>,
     in_master: Option<&'a Holder>,
     style: Option<&'a Levels>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::{Deck, Faces};
+
+    /// A paragraph that mixes a large run with a small one keeps each run's own size, so the
+    /// small words are not set large and pushed onto lines of their own.
+    #[test]
+    fn mixed_runs_keep_their_sizes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut zip = zip::ZipWriter::new(file.reopen().unwrap());
+        let parts = [
+            (
+                "ppt/presentation.xml",
+                r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId r:id="s1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<Relationships><Relationship Id="s1" Type="x/slide" Target="slides/slide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree><p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2024786" cy="548640"/></a:xfrm></p:spPr><p:txBody><a:bodyPr anchor="ctr"/><a:p><a:r><a:rPr sz="2600" b="1"/><a:t>1 or N repos</a:t></a:r><a:r><a:rPr sz="1400"/><a:t> attached</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+        ];
+        for (name, xml) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let deck = Deck::read(file.path(), Faces::new(Vec::new())).unwrap();
+        let shape = &deck.slides[0].layers.last().unwrap()[0];
+        let paragraph = &shape.text.as_ref().unwrap().paragraphs[0];
+        let sizes: Vec<(Option<&str>, f32)> = (paragraph.inks.iter())
+            .map(|(range, ink)| (paragraph.text.get(range.clone()), ink.size))
+            .collect();
+        assert_eq!(
+            sizes,
+            [(Some("1 or N repos"), 26.), (Some(" attached"), 14.)]
+        );
+        assert_eq!(paragraph.size, 26.);
+    }
 }

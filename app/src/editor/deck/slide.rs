@@ -12,12 +12,16 @@ use gpui_kit::{
 };
 
 use super::pptx::{
-    Align, Anchor, Deck, Form, Frame, Paint, Paragraph, Shape, Slide, Step, Table, TextBox, Unshown,
+    Align, Anchor, Deck, Form, Frame, Ink, Paint, Paragraph, Shape, Slide, Step, Table, TextBox,
+    Unshown,
 };
 use crate::picture::Picture;
 
 /// How many times its text's size a line is tall where the deck asks for single spacing.
 const SINGLE_SPACING: f32 = 1.2;
+/// How far a usual font reaches over and under its baseline, as shares of its size.
+const BASELINE_ASCENT: f32 = 0.95;
+const BASELINE_DESCENT: f32 = 0.21;
 /// Pictures are decoded for sizes this many points apart, so resizing a pane does not
 /// decode one again at every width on the way.
 const PICTURE_STEP: f32 = 256.;
@@ -291,26 +295,19 @@ fn written(paragraph: &Paragraph, wraps: bool, scale: f32) -> Div {
         return row.h(size * SINGLE_SPACING * paragraph.leading);
     }
     let first = paragraph.inks.first().map(|(_, ink)| *ink);
-    let marks = (paragraph.inks.iter())
-        .map(|(range, ink)| {
-            let mark = HighlightStyle {
-                color: Some(ink.color.into()),
-                font_weight: ink.bold.then_some(FontWeight::BOLD),
-                font_style: ink.italic.then_some(FontStyle::Italic),
-                underline: ink.underline.then(|| UnderlineStyle {
-                    thickness: (size / 14.).max(px(0.5)),
-                    ..UnderlineStyle::default()
-                }),
-                ..HighlightStyle::default()
-            };
-            (range.clone(), mark)
-        })
-        .collect::<Vec<_>>();
-    let set = div()
-        .flex_1()
-        .min_w_0()
-        .when(!wraps, |set| set.whitespace_nowrap())
-        .child(StyledText::new(paragraph.text.clone()).with_highlights(marks));
+    let even = (paragraph.inks.iter()).all(|(_, ink)| ink.size == paragraph.size);
+    let set = if even {
+        let marks = (paragraph.inks.iter())
+            .map(|(range, ink)| (range.clone(), mark(ink, scale)))
+            .collect::<Vec<_>>();
+        div()
+            .flex_1()
+            .min_w_0()
+            .when(!wraps, |set| set.whitespace_nowrap())
+            .child(StyledText::new(paragraph.text.clone()).with_highlights(marks))
+    } else {
+        mixed(paragraph, wraps, scale)
+    };
     let set = match paragraph.align {
         Align::Left => set.text_left(),
         Align::Center => set.text_center(),
@@ -329,5 +326,67 @@ fn written(paragraph: &Paragraph, wraps: bool, scale: f32) -> Div {
             )
             .child(set),
         None => row.pl(at(paragraph.margin)).child(set),
+    }
+}
+
+fn mark(ink: &Ink, scale: f32) -> HighlightStyle {
+    HighlightStyle {
+        color: Some(ink.color.into()),
+        font_weight: ink.bold.then_some(FontWeight::BOLD),
+        font_style: ink.italic.then_some(FontStyle::Italic),
+        underline: ink.underline.then(|| UnderlineStyle {
+            thickness: px(ink.size * scale / 14.).max(px(0.5)),
+            ..UnderlineStyle::default()
+        }),
+        ..HighlightStyle::default()
+    }
+}
+
+/// A paragraph whose stretches differ in size, set word by word since one run of text has
+/// one size. Each word sits on the line's baseline, as near as the usual font's metrics put it.
+fn mixed(paragraph: &Paragraph, wraps: bool, scale: f32) -> Div {
+    let line = SINGLE_SPACING * paragraph.leading;
+    let largest = (paragraph.inks.iter()).fold(0f32, |largest, (_, ink)| largest.max(ink.size));
+    // How far under the baseline a line's box ends, as a share of its text's size.
+    let under = (line - BASELINE_ASCENT + BASELINE_DESCENT) / 2.;
+    let mut pieces = Vec::new();
+    let mut broken = true;
+    for (range, ink) in &paragraph.inks {
+        let words = paragraph.text.get(range.clone()).unwrap_or_default();
+        for (at, part) in words.split('\n').enumerate() {
+            if at > 0 {
+                let blank = broken.then(|| px(ink.size * line * scale));
+                pieces.push(div().w_full().h(blank.unwrap_or(px(0.))));
+                broken = true;
+            }
+            for word in part.split_inclusive(char::is_whitespace) {
+                let size = px(ink.size * scale);
+                pieces.push(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(size)
+                        .line_height(relative(line))
+                        .mb(px((largest - ink.size) * under * scale))
+                        .child(
+                            StyledText::new(SharedString::from(word.to_owned()))
+                                .with_highlights([(0..word.len(), mark(ink, scale))]),
+                        ),
+                );
+                broken = false;
+            }
+        }
+    }
+    let set = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_end()
+        .when(wraps, |set| set.flex_wrap())
+        .children(pieces);
+    match paragraph.align {
+        Align::Left => set.justify_start(),
+        Align::Center => set.justify_center(),
+        Align::Right => set.justify_end(),
     }
 }
