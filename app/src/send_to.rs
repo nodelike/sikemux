@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use gpui_kit::base::Button as BaseButton;
@@ -17,11 +18,13 @@ use gpui_kit::{
     WeakEntity, Window,
 };
 use sikemux_calls::call;
-use sikemux_calls::harness::{PageParams, SharePageParams};
+use sikemux_calls::harness::{
+    PageParams, ShareDeliverableParams, SharePageParams, ShareSource, StopDeliverableShareParams,
+};
 use sikemux_calls::send_teammate::{
     CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
-    SendArtifactParams, SendBackAskParams, SendChatParams, SendScreenshotParams, SendTargetsParams,
-    SendTeammateTarget, SendWorkRequestParams,
+    SendArtifactParams, SendBackAskParams, SendChatParams, SendHtmlParams, SendScreenshotParams,
+    SendTargetsParams, SendTeammateTarget, SendWorkRequestParams,
 };
 use sikemux_view::layout::PaneKind;
 use sikemux_view::teammates::Teammate;
@@ -29,6 +32,9 @@ use sikemux_view::workspace::LauncherInfo;
 use tokio::sync::oneshot;
 
 use crate::chat::composer::{Act, Composer};
+use crate::core::Target;
+use crate::editor::deck::Deck;
+use crate::editor::FileKey;
 use crate::icons::Icon;
 use crate::picture::Picture;
 use crate::tabs::shows;
@@ -212,6 +218,12 @@ pub enum SendSubject {
         title: String,
         project: Option<String>,
     },
+    Deck {
+        key: FileKey,
+        title: String,
+        project: Option<String>,
+        deck: Arc<Deck>,
+    },
     Chat {
         agent_id: String,
         project: Option<String>,
@@ -243,6 +255,7 @@ impl SendSubject {
         match self {
             Self::Ask { project, .. }
             | Self::Artifact { project, .. }
+            | Self::Deck { project, .. }
             | Self::Chat { project, .. }
             | Self::Screenshot { project, .. }
             | Self::WorkRequest { project, .. } => project.clone(),
@@ -601,6 +614,28 @@ impl Workbench {
                         })
                         .await
                 }
+                SendSubject::Deck {
+                    title,
+                    project,
+                    deck,
+                    ..
+                } => {
+                    let html_title = title.clone();
+                    let html = cx
+                        .background_executor()
+                        .spawn(async move { crate::editor::deck::to_html(&deck, &html_title) })
+                        .await;
+                    rpc_target
+                        .request_typed::<call::SendHtmlToTeammate>(SendHtmlParams {
+                            title,
+                            html,
+                            project,
+                            org,
+                            member,
+                            note,
+                        })
+                        .await
+                }
                 SendSubject::Chat { agent_id, .. } => {
                     rpc_target
                         .request_typed::<call::SendChatToTeammate>(SendChatParams {
@@ -902,6 +937,7 @@ fn subject_head(subject: &SendSubject, bench: &Workbench) -> (Icon, &'static str
             t!("Ask from @{asker}", asker = asker_name),
         ),
         SendSubject::Artifact { title, .. } => (Icon::File, t!("Send artifact"), title.clone()),
+        SendSubject::Deck { title, .. } => (Icon::Presentation, t!("Send deck"), title.clone()),
         SendSubject::Chat { agent_id, .. } => (
             Icon::Message,
             t!("Send chat"),
@@ -1040,16 +1076,16 @@ fn foot_action(id: &'static str, t: &Tokens) -> BaseButton {
         .hover(move |s| s.bg(hover).text_color(ink))
 }
 
-/// The artifact's public link on the modal's foot: one click makes it if needed and copies it;
-/// while it is shared, a way to stop, and on hover who can open it.
-fn artifact_link(
-    bench: &Workbench,
-    page_id: &str,
+/// Public link controls on the modal's foot: one click makes the link if needed and copies it;
+/// while shared, offers a way to stop and shows on hover who can open it.
+fn public_link_buttons(
+    shared: bool,
     work: Option<LinkWork>,
     t: &Tokens,
+    on_copy: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+    on_stop: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
     cx: &mut Context<Workbench>,
 ) -> Vec<AnyElement> {
-    let shared = bench.pages.share_of(page_id).is_some();
     let busy = matches!(work, Some(LinkWork::Making | LinkWork::Stopping));
     let (mark, label) = match work {
         Some(LinkWork::Making) => (ui::working(12., t.text_tertiary), t!("Making link…")),
@@ -1066,17 +1102,15 @@ fn artifact_link(
             t!("Copy public link"),
         ),
     };
-    let id = page_id.to_owned();
     let copy = foot_action("send-tm-copy-art-link", t)
         .accessibility_label(label)
         .disabled(busy)
-        .on_click(cx.listener(move |bench, _, window, cx| bench.copy_public_link(&id, window, cx)))
+        .on_click(cx.listener(move |bench, _, window, cx| on_copy(bench, window, cx)))
         .child(mark)
         .child(label);
     if !shared {
         return vec![copy.into_any_element()];
     }
-    let id = page_id.to_owned();
     let stop_label = match work {
         Some(LinkWork::Stopping) => t!("Stopping…"),
         _ => t!("Stop sharing"),
@@ -1088,12 +1122,49 @@ fn artifact_link(
             .accessibility_label(stop_label)
             .tooltip(ui::tooltip(open_to))
             .disabled(busy)
-            .on_click(
-                cx.listener(move |bench, _, window, cx| bench.stop_public_link(&id, window, cx)),
-            )
+            .on_click(cx.listener(move |bench, _, window, cx| on_stop(bench, window, cx)))
             .child(stop_label)
             .into_any_element(),
     ]
+}
+
+fn artifact_link(
+    bench: &Workbench,
+    page_id: &str,
+    work: Option<LinkWork>,
+    t: &Tokens,
+    cx: &mut Context<Workbench>,
+) -> Vec<AnyElement> {
+    let shared = bench.pages.share_of(page_id).is_some();
+    let (copy_id, stop_id) = (page_id.to_owned(), page_id.to_owned());
+    public_link_buttons(
+        shared,
+        work,
+        t,
+        move |bench, window, cx| bench.copy_public_link(&copy_id, window, cx),
+        move |bench, window, cx| bench.stop_public_link(&stop_id, window, cx),
+        cx,
+    )
+}
+
+fn deck_link(
+    bench: &Workbench,
+    key: &FileKey,
+    title: &str,
+    work: Option<LinkWork>,
+    t: &Tokens,
+    cx: &mut Context<Workbench>,
+) -> Vec<AnyElement> {
+    let shared = bench.editors.read(cx).deck_share_of(key).is_some();
+    let (copy_key, stop_key, title) = (key.clone(), key.clone(), title.to_owned());
+    public_link_buttons(
+        shared,
+        work,
+        t,
+        move |bench, window, cx| bench.copy_deck_public_link(&copy_key, &title, window, cx),
+        move |bench, window, cx| bench.stop_deck_public_link(&stop_key, window, cx),
+        cx,
+    )
 }
 
 impl Workbench {
@@ -1176,6 +1247,112 @@ impl Workbench {
         cx.write_to_clipboard(ClipboardItem::new_string(url));
         self.notify(toast::success(t!("Public link copied")), cx);
         self.set_link_work(Some(LinkWork::Copied), cx);
+    }
+
+    /// Copies a deck's public deliverable link, creating it first if the deck is not shared yet.
+    pub(crate) fn copy_deck_public_link(
+        &mut self,
+        key: &FileKey,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.public_link_busy() || self.editors.read(cx).deck_share_busy(key) {
+            return;
+        }
+        if let Some(url) = self
+            .editors
+            .read(cx)
+            .deck_share_of(key)
+            .map(|share| share.url.clone())
+        {
+            self.public_link_copied(url, cx);
+            return;
+        }
+        let target = Target::new(&self.asks, key.place.clone());
+        let path = key.path.to_string_lossy().into_owned();
+        let asked = target.share_deliverable(ShareDeliverableParams {
+            items: vec![ShareSource::File { path, title: None }],
+            title: Some(title.to_owned()),
+            told: true,
+            strip_speaker_notes: true,
+        });
+        let key = key.clone();
+        self.editors.update(cx, |editors, cx| {
+            editors.set_deck_share_busy(&key, true, cx)
+        });
+        self.set_link_work(Some(LinkWork::Making), cx);
+        cx.spawn_in(window, async move |bench, cx| {
+            let answer = asked.await;
+            let _ = bench.update(cx, |bench, cx| {
+                bench.editors.update(cx, |editors, cx| {
+                    editors.set_deck_share_busy(&key, false, cx);
+                });
+                bench.set_link_work(None, cx);
+                match answer {
+                    Ok(made) => {
+                        let url = made.share.url.clone();
+                        bench.editors.update(cx, |editors, cx| {
+                            editors.set_deck_share(&key, Some(made.share), cx);
+                        });
+                        bench.public_link_copied(url, cx);
+                    }
+                    Err(error) => bench.notify(toast::error(error), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Stops a deck's public deliverable link immediately.
+    pub(crate) fn stop_deck_public_link(
+        &mut self,
+        key: &FileKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.public_link_busy() || self.editors.read(cx).deck_share_busy(key) {
+            return;
+        }
+        let Some(share_id) = self
+            .editors
+            .read(cx)
+            .deck_share_of(key)
+            .map(|share| share.share_id.clone())
+        else {
+            return;
+        };
+        let target = Target::new(&self.asks, key.place.clone());
+        let path = key.path.to_string_lossy().into_owned();
+        let stopped = target.stop_deliverable_share(StopDeliverableShareParams {
+            share_id: Some(share_id),
+            path: None,
+            items: vec![ShareSource::File { path, title: None }],
+        });
+        let key = key.clone();
+        self.editors.update(cx, |editors, cx| {
+            editors.set_deck_share_busy(&key, true, cx)
+        });
+        self.set_link_work(Some(LinkWork::Stopping), cx);
+        cx.spawn_in(window, async move |bench, cx| {
+            let answer = stopped.await;
+            let _ = bench.update(cx, |bench, cx| {
+                bench.editors.update(cx, |editors, cx| {
+                    editors.set_deck_share_busy(&key, false, cx);
+                });
+                bench.set_link_work(None, cx);
+                match answer {
+                    Ok(()) => {
+                        bench.editors.update(cx, |editors, cx| {
+                            editors.set_deck_share(&key, None, cx);
+                        });
+                        bench.notify(toast::success(t!("Stopped sharing")), cx);
+                    }
+                    Err(error) => bench.notify(toast::error(error), cx),
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -1451,6 +1628,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             actions.push(as_work.into_any_element());
             actions
         }
+        SendSubject::Deck { key, title, .. } => deck_link(bench, key, title, state.link, &t, cx),
         SendSubject::Chat { agent_id, .. } => {
             let agent = agent_id.clone();
             let existing_url = bench.share_of(agent_id).map(|s| s.url.clone());

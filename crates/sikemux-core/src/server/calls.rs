@@ -617,6 +617,7 @@ calls! { core, client, method, params;
     "reclaimForwardedAsk" = ReclaimForwardedAsk: Full, counted => super::peer_send::reclaim_ask(&core, &client.peer, params).await?,
     "sendBackForwardedAsk" = SendBackForwardedAsk: Full, counted => super::peer_send::send_back_ask(&core, &client.peer, params).await?,
     "sendArtifactToTeammate" = SendArtifactToTeammate: Full, counted => super::peer_send::send_artifact(&core, &client.peer, params).await?,
+    "sendHtmlToTeammate" = SendHtmlToTeammate: Full, counted => super::peer_send::send_html(&core, &client.peer, params).await?,
     "sendChatToTeammate" = SendChatToTeammate: Full, counted => super::peer_send::send_chat(&core, &client.peer, params).await?,
     "sendScreenshotToTeammate" = SendScreenshotToTeammate: Full, counted => super::peer_send::send_screenshot(&core, &client.peer, params).await?,
     "sendWorkRequest" = SendWorkRequest: Full, counted => super::peer_work::send_work_request(&core, &client.peer, params).await?,

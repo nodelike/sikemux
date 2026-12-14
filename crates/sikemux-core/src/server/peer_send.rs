@@ -20,7 +20,7 @@ use sikemux_calls::baton::{BatonResumed, ResumeBatonParams};
 use sikemux_calls::harness::{PageSender, ReceivedKind};
 use sikemux_calls::send_teammate::{
     CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
-    SendArtifactParams, SendBackAskParams, SendChatParams, SendDeliveryResult,
+    SendArtifactParams, SendBackAskParams, SendChatParams, SendDeliveryResult, SendHtmlParams,
     SendScreenshotParams, SendTargetsParams, SendTeammateTarget,
 };
 use sikemux_process::clock::epoch_ms;
@@ -1001,6 +1001,64 @@ async fn send_artifact_inner(
     let item_id = uuid::Uuid::new_v4().simple().to_string();
     let payload = GiveItemPayload {
         item_id: item_id.clone(),
+        project_key,
+        project_name,
+        kind: GiveItemKind::Artifact,
+        title,
+        note: clean_note(params.note),
+        html,
+        image_b64: None,
+        image_name: None,
+        chat_baton: None,
+        chat_transcript_tail: None,
+    };
+    deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
+}
+
+/// Sends a self-contained HTML snapshot (such as a deck) to a teammate as an Artifact.
+pub(crate) async fn send_html(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: SendHtmlParams,
+) -> CoreResult<SendDeliveryResult> {
+    person_calls::check_reclaim_client(access_peer)?;
+    if params.html.is_empty() {
+        return Err("nothing to send".into());
+    }
+    if params.html.len() > MAX_ARTIFACT_BYTES {
+        return Err("that snapshot is larger than 12 MB".into());
+    }
+    let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
+    let raw = params.html;
+    let html = blocking(move || {
+        let closed = crate::pages::network_closed(&crate::pages::prepare(&raw), &[]);
+        if closed.len() > MAX_ARTIFACT_BYTES {
+            return Err(CoreError::from("that snapshot is larger than 12 MB"));
+        }
+        Ok(closed)
+    })
+    .await?;
+    let title: String = params
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    let title = if title.is_empty() {
+        "Deck".to_owned()
+    } else {
+        title
+    };
+    let (project_key, project_name) = params
+        .project
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| project_key_and_name(core, p))
+        .unwrap_or_default();
+    let payload = GiveItemPayload {
+        item_id: uuid::Uuid::new_v4().simple().to_string(),
         project_key,
         project_name,
         kind: GiveItemKind::Artifact,

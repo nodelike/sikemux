@@ -274,6 +274,7 @@ crate::calls! {
     "reclaimForwardedAsk" ReclaimForwardedAsk (crate::send_teammate::ReclaimAskParams) -> ();
     "sendBackForwardedAsk" SendBackForwardedAsk (crate::send_teammate::SendBackAskParams) -> ();
     "sendArtifactToTeammate" SendArtifactToTeammate (crate::send_teammate::SendArtifactParams) -> crate::send_teammate::SendDeliveryResult;
+    "sendHtmlToTeammate" SendHtmlToTeammate (crate::send_teammate::SendHtmlParams) -> crate::send_teammate::SendDeliveryResult;
     "sendChatToTeammate" SendChatToTeammate (crate::send_teammate::SendChatParams) -> crate::send_teammate::SendDeliveryResult;
     "sendScreenshotToTeammate" SendScreenshotToTeammate (crate::send_teammate::SendScreenshotParams) -> crate::send_teammate::SendDeliveryResult;
     "sendWorkRequest" SendWorkRequest (crate::send_teammate::SendWorkRequestParams) -> crate::send_teammate::SendDeliveryResult;

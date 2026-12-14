@@ -1,6 +1,7 @@
 //! A deck of slides shown one at a time: every slide small in a strip to pick from, the
 //! chosen one on a stage, and what its speaker meant to say under it.
 
+mod html;
 mod pptx;
 mod slide;
 
@@ -16,7 +17,8 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Task, Window,
 };
 
-use self::pptx::{Deck, Faces};
+pub(crate) use self::pptx::Deck;
+use self::pptx::Faces;
 use crate::theme::{self, Tokens, TEXT_2XS, TEXT_3XS_H, TEXT_XS_H};
 use crate::ui::{self, Clicks};
 
@@ -129,6 +131,10 @@ impl Slides {
         Some(self.deck.as_ref()?.markdown(name))
     }
 
+    pub(crate) fn deck(&self) -> Option<Arc<Deck>> {
+        self.deck.clone()
+    }
+
     fn go(&mut self, to: usize) {
         let Some(deck) = &self.deck else {
             return;
@@ -152,6 +158,10 @@ impl Slides {
             false => point(px(-to), px(0.)),
         });
     }
+}
+
+pub(crate) fn to_html(deck: &Deck, title: &str) -> String {
+    html::render(deck, title)
 }
 
 pub(super) fn open(cx: &mut App) -> Entity<Slides> {

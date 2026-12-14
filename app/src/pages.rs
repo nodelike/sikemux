@@ -450,6 +450,7 @@ impl Workbench {
         }
         self.reread_older_versions(place, cx);
         crate::chat::deliverable::moved(place, cx);
+        crate::editor::pages_moved(self, place, cx);
         if let Some(ids) = updated_ids.filter(|ids| !ids.is_empty()) {
             self.reload_open_pages(place, ids, cx);
         }

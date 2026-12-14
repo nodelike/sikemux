@@ -29,6 +29,7 @@ use super::{copies, Editors, FileKey};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::send_to::SendSubject;
 use crate::theme::{
     self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS_H,
     TEXT_SM, TEXT_XS, TEXT_XS_H,
@@ -37,6 +38,8 @@ use crate::toast;
 use crate::ui::{self, MenuRow};
 use crate::workbench::Workbench;
 use sikemux_calls::call;
+use sikemux_calls::harness::DeliverableInfoParams;
+use sikemux_view::chat::DeliverableShare;
 use sikemux_view::files::FileBytesParams;
 use sikemux_view::files::FilePreviewParams;
 
@@ -82,6 +85,10 @@ pub(super) struct Viewer {
     sheet: Option<Entity<TableState<Sheet>>>,
     /// A deck's slides and where its reader is in them.
     deck: Option<Entity<Slides>>,
+    /// Active public share link for a deck, kept in sync with the host's deliverable shares.
+    share: Option<DeliverableShare>,
+    /// Whether a public link action for this viewer is in flight.
+    share_busy: bool,
     /// Whether a workbook or deck that cannot be read here is shown in macOS's viewer.
     quick_look: bool,
     /// A document's viewer, which macOS draws under the window's overlays; none inside
@@ -109,6 +116,22 @@ impl Viewer {
             return true;
         }
         false
+    }
+
+    pub(super) fn share_of(&self) -> Option<&DeliverableShare> {
+        self.share.as_ref()
+    }
+
+    pub(super) fn set_share(&mut self, share: Option<DeliverableShare>) {
+        self.share = share;
+    }
+
+    pub(super) fn share_busy(&self) -> bool {
+        self.share_busy
+    }
+
+    pub(super) fn set_share_busy(&mut self, busy: bool) {
+        self.share_busy = busy;
     }
 }
 
@@ -326,6 +349,7 @@ pub(super) fn load(bench: &mut Workbench, key: FileKey, cx: &mut Context<Workben
         };
         let document = kind == Kind::Document;
         let workbook = kind == Kind::Sheet;
+        let is_deck = kind == Kind::Deck;
         let _ = editors.update(cx, |editors, cx| {
             if let Some(viewer) = editors.viewers.get_mut(&key) {
                 viewer.about = Some(about);
@@ -339,13 +363,71 @@ pub(super) fn load(bench: &mut Workbench, key: FileKey, cx: &mut Context<Workben
             if workbook {
                 show_workbook(editors, key.clone(), cx);
             }
-            if kind == Kind::Deck {
+            if is_deck {
                 show_deck(editors, key.clone(), cx);
             }
             cx.notify();
         });
+        if is_deck {
+            refresh_share(editors, target, key, cx).await;
+        }
     })
     .detach();
+}
+
+/// Reads the active public link for a deck from its host's deliverable shares.
+async fn refresh_share(
+    editors: WeakEntity<Editors>,
+    target: Target,
+    key: FileKey,
+    cx: &mut AsyncApp,
+) {
+    let info = target
+        .deliverable_info(DeliverableInfoParams {
+            paths: vec![key.path.to_string_lossy().into_owned()],
+            page_ids: Vec::new(),
+            title: None,
+        })
+        .await;
+    let Ok(info) = info else {
+        return;
+    };
+    let shared = info
+        .items
+        .into_iter()
+        .next()
+        .and_then(|item| item.shared)
+        .or(info.shared);
+    let _ = editors.update(cx, |editors, cx| {
+        if let Some(viewer) = editors.viewers.get_mut(&key) {
+            if viewer.share != shared {
+                viewer.share = shared;
+                cx.notify();
+            }
+        }
+    });
+}
+
+/// Refreshes active public share links for open decks on `place` after `Topic::Pages` moves.
+pub(super) fn pages_moved(bench: &Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    let keys: Vec<FileKey> = bench
+        .editors
+        .read(cx)
+        .viewers
+        .iter()
+        .filter(|(key, viewer)| key.place == *place && viewer.deck.is_some())
+        .map(|(key, _)| key.clone())
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let target = Target::new(&bench.asks, place.clone());
+    let editors = bench.editors.downgrade();
+    for key in keys {
+        let (editors, target) = (editors.clone(), target.clone());
+        cx.spawn(async move |_, cx| refresh_share(editors, target, key, cx).await)
+            .detach();
+    }
 }
 
 /// Opens the document in macOS's own viewer, which needs the window to live in.
@@ -1312,7 +1394,7 @@ fn deck_bar(
                 ),
         )
         .child(file_actions(
-            deck_share(this, key, viewer, slides),
+            deck_share(this, key, viewer, slides, cx),
             key,
             viewer,
             &t,
@@ -1320,25 +1402,110 @@ fn deck_bar(
         .into_any_element()
 }
 
-/// What shares a deck: the shown slide's text, all of it as Markdown, or the file with the
-/// chat in front.
+/// What shares a deck: sending to a teammate, copying or stopping its public link, copying
+/// the shown slide's text or all of it as Markdown, or adding the file to the chat in front.
 fn deck_share(
     this: &Entity<Workbench>,
     key: &FileKey,
     viewer: &Viewer,
     slides: &Entity<Slides>,
+    cx: &App,
 ) -> AnyElement {
-    let (this, slides) = (this.clone(), slides.clone());
+    let (this, slides, key) = (this.clone(), slides.clone(), key.clone());
     let name = ui::path::file_name(&key.path);
-    let file = openable(viewer, key);
+    let file = openable(viewer, &key);
+    let shared = viewer.share.is_some();
+    let accent = Tokens::get(cx).accent;
+    let tip = match shared {
+        true => t!("Shared"),
+        false => t!("Share"),
+    };
+    let trigger = bar_button("viewer-share-face", Icon::Share, tip)
+        .when(shared, |button| button.tint(accent));
     ui::menu_button(
         "viewer-share",
         Anchor::TopRight,
-        bar_button("viewer-share-face", Icon::Share, t!("Share")),
+        trigger,
         move |popup, _, cx| {
-            let (shown, whole, name) = (slides.clone(), slides.clone(), name.clone());
-            popup
+            let (shown, whole, for_team) = (slides.clone(), slides.clone(), slides.clone());
+            let (team_bench, link_bench, stop_bench) = (this.clone(), this.clone(), this.clone());
+            let (team_key, link_key, stop_key) = (key.clone(), key.clone(), key.clone());
+            let (team_name, link_name, md_name) = (name.clone(), name.clone(), name.clone());
+            let editors = this.read(cx).editors.read(cx);
+            let is_shared = editors.deck_share_of(&key).is_some();
+            let busy = editors.deck_share_busy(&key);
+            let has_deck = for_team.read(cx).deck().is_some();
+
+            let link_label = match busy && !is_shared {
+                true => t!("Making link…"),
+                false => t!("Copy public link"),
+            };
+            let popup = popup
                 .min_w(px(232.))
+                .item(
+                    MenuRow::new(t!("Send to teammate"))
+                        .icon(Icon::Send)
+                        .item(cx)
+                        .disabled(!has_deck)
+                        .on_click(move |_, window, cx| {
+                            let Some(deck) = for_team.read(cx).deck() else {
+                                return;
+                            };
+                            let (key, title) = (team_key.clone(), team_name.clone());
+                            team_bench.update(cx, |bench, cx| {
+                                let project = bench
+                                    .projects_at(&key.place)
+                                    .iter()
+                                    .find(|p| key.path.starts_with(&p.path))
+                                    .or_else(|| bench.project())
+                                    .map(|p| p.path.to_string_lossy().into_owned());
+                                bench.open_send_to_teammate(
+                                    SendSubject::Deck {
+                                        key,
+                                        title,
+                                        project,
+                                        deck,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .item(
+                    MenuRow::new(link_label)
+                        .icon(Icon::Link)
+                        .item(cx)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let (key, title) = (link_key.clone(), link_name.clone());
+                            link_bench.update(cx, |bench, cx| {
+                                bench.copy_deck_public_link(&key, &title, window, cx)
+                            });
+                        }),
+                );
+            let popup = if is_shared {
+                let stop_label = match busy {
+                    true => t!("Stopping…"),
+                    false => t!("Stop sharing"),
+                };
+                popup.item(
+                    MenuRow::new(stop_label)
+                        .icon(Icon::Unlink)
+                        .item(cx)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let key = stop_key.clone();
+                            stop_bench.update(cx, |bench, cx| {
+                                bench.stop_deck_public_link(&key, window, cx)
+                            });
+                        }),
+                )
+            } else {
+                popup
+            };
+            popup
+                .separator()
                 .item(copy_row(
                     t!("Copy slide text"),
                     t!("Copied the slide's text"),
@@ -1350,7 +1517,7 @@ fn deck_share(
                     t!("Copy deck as Markdown"),
                     t!("Copied the deck as Markdown"),
                     &this,
-                    move |cx| whole.read(cx).markdown(&name),
+                    move |cx| whole.read(cx).markdown(&md_name),
                     cx,
                 ))
                 .separator()

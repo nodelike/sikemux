@@ -292,6 +292,43 @@ impl Editors {
             .map(|key| key.path.to_string_lossy().into_owned())
             .collect()
     }
+
+    pub(crate) fn deck_share_of(
+        &self,
+        key: &FileKey,
+    ) -> Option<&sikemux_view::chat::DeliverableShare> {
+        self.viewers.get(key)?.share_of()
+    }
+
+    pub(crate) fn set_deck_share(
+        &mut self,
+        key: &FileKey,
+        share: Option<sikemux_view::chat::DeliverableShare>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewer) = self.viewers.get_mut(key) {
+            viewer.set_share(share);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn deck_share_busy(&self, key: &FileKey) -> bool {
+        self.viewers
+            .get(key)
+            .is_some_and(viewer::Viewer::share_busy)
+    }
+
+    pub(crate) fn set_deck_share_busy(
+        &mut self,
+        key: &FileKey,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewer) = self.viewers.get_mut(key) {
+            viewer.set_share_busy(busy);
+            cx.notify();
+        }
+    }
 }
 
 /// The editor for `path`, opened the first time it is drawn.
@@ -1624,6 +1661,10 @@ pub fn git_changed(
 
 pub fn diagnostics_changed(bench: &mut Workbench, paths: &[String], cx: &mut Context<Workbench>) {
     insights::diagnostics_changed(bench, paths, cx);
+}
+
+pub fn pages_moved(bench: &Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    viewer::pages_moved(bench, place, cx);
 }
 
 /// Files that changed on disk: clean editors take the new text, and one with
