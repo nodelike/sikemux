@@ -414,6 +414,11 @@ final class NotchStore {
         openLink("sikemux://artifact/", page.id, query: "?ask=\(call.id)")
     }
 
+    /// Brings the live browser tab a call hands over onto the person's desk in Sikemux, as its Take over does there.
+    func takeOver(_ call: PersonCall) {
+        openLink("sikemux://take-over/", call.id)
+    }
+
     func openExternal(_ url: URL) {
         if url.scheme?.lowercased() == "sikemux", let app = options.app, app.hasSuffix(".app") {
             NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: app), configuration: NSWorkspace.OpenConfiguration())
