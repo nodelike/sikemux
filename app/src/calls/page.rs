@@ -26,11 +26,10 @@ use queue::queue_list;
 use snooze::{next_deck_until, snooze_dropdown};
 use story::story_card;
 
-const COLUMN: f32 = 720.;
+const ARTIFACT_FOOT_WIDTH: f32 = 720.;
 const SIDE: f32 = 24.;
 const ARROW: f32 = 30.;
 const ARROW_INSET: f32 = 10.;
-const PROSE: f32 = 620.;
 const ATTACHMENT_HEIGHT: f32 = 240.;
 const HERO_PREVIEW_HEIGHT: f32 = 300.;
 
@@ -425,8 +424,6 @@ impl Render for Page {
                             col.child(
                                 div()
                                     .w_full()
-                                    .max_w(px(COLUMN + 2. * SIDE))
-                                    .mx_auto()
                                     .px(px(SIDE))
                                     .pt(px(16.))
                                     .flex()
@@ -497,18 +494,14 @@ impl Render for Page {
                     key_page.update(cx, |page, cx| page.handle_key(event, &key_open, window, cx));
             })
             .child(
-                div().w_full().min_h_full().flex().px(px(gutter)).child(
-                    div()
-                        .w_full()
-                        .max_w(px(COLUMN + 2. * SIDE))
-                        .min_h_full()
-                        .mx_auto()
-                        .px(px(SIDE))
-                        .pt(px(14.))
-                        .flex()
-                        .flex_col()
-                        .child(ui::pinned_foot(card, answering.actions)),
-                ),
+                div()
+                    .w_full()
+                    .min_h_full()
+                    .px(px(gutter + SIDE))
+                    .pt(px(14.))
+                    .flex()
+                    .flex_col()
+                    .child(ui::pinned_foot(card, answering.actions)),
             );
         let snooze_overlay = self.snooze_open.then(|| {
             snooze_dropdown(
@@ -630,7 +623,7 @@ impl Render for Foot {
         let stack = div()
             .relative()
             .w_full()
-            .max_w(px(COLUMN) + theme::SPACE_4 * 2.)
+            .max_w(px(ARTIFACT_FOOT_WIDTH) + theme::SPACE_4 * 2.)
             .mx_auto()
             .flex()
             .flex_col()
@@ -700,17 +693,9 @@ impl Answering {
 fn composer_row(answered_with: AnyElement) -> gpui_kit::Div {
     div()
         .flex_none()
-        .px(px(SIDE) - theme::SPACE_4)
-        .child(column(answered_with))
-}
-
-fn column(answered_with: AnyElement) -> gpui_kit::Div {
-    div()
-        .relative()
         .w_full()
-        .max_w(px(COLUMN) + theme::SPACE_4 * 2.)
-        .mx_auto()
-        .child(answered_with)
+        .px(px(SIDE) - theme::SPACE_4)
+        .child(div().relative().w_full().child(answered_with))
 }
 
 fn takes_files(

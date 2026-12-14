@@ -78,8 +78,12 @@ pub(crate) fn composer(
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
     let (composer, offering) =
         crate::chat::drafting(bench, owner, "", String::new(), (on_send, on_stop), cx)?;
+    let full_width = matches!(about, About::Call(_));
     let (header, summary, can_send_empty) = composer_binding(bench, owner, about, cx);
     let mut composer = composer.slim().can_send_empty(can_send_empty);
+    if full_width {
+        composer = composer.full_width();
+    }
     if let Some(header) = header {
         composer = composer.header(header);
     }
