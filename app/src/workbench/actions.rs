@@ -144,7 +144,6 @@ commands! {
     OpenPlace = "session.open" acts |bench, window, cx| {
         bench.toggle_picker(crate::pickers::picker::Picking::Both, window, cx)
     };
-    NewTab = "palette.newTab" acts |bench, window, cx| bench.toggle_new_tab(window, cx);
     OpenMod = "palette.mods" acts |bench, window, cx| bench.toggle_mods_palette(window, cx);
     SwitchTheme = "theme.switch" acts |bench, window, cx| bench.toggle_theme_palette(window, cx);
     OpenFile = "palette.files" (OverModals) acts |bench, window, cx| {

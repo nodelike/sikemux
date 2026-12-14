@@ -59,14 +59,6 @@
         "other": "Ctrl+Alt+KeyS"
     },
     {
-        "id": "palette.newTab",
-        "label": "New…",
-        "detail": "Choose what to open: terminal, agent, browser, editor or Git",
-        "category": "Workspace",
-        "mac": null,
-        "other": null
-    },
-    {
         "id": "palette.mods",
         "label": "Open mod…",
         "detail": "Open a panel you or an agent made, or ask an agent for a new one",
