@@ -397,6 +397,10 @@ pub(crate) enum Heard {
         owner_agent_id: String,
         tab_id: String,
     },
+    DroppedFiles {
+        agent: String,
+        paths: Vec<PathBuf>,
+    },
 }
 
 impl Desks {
@@ -829,6 +833,7 @@ impl Desks {
     /// Shows `item` in front of the agent's pages, remembered as its kind's last.
     fn bring_front(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
         self.close_find_for(agent);
+        self.opening_artifacts.remove(agent);
         self.last_front
             .insert((agent.to_owned(), item.kind()), item.clone());
         self.front.insert(agent.to_owned(), item);

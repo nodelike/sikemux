@@ -10,9 +10,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    div, px, Anchor, AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use gpui_native_view::native_view;
 use sikemux_browser::find::Step;
@@ -32,7 +32,9 @@ use super::versions;
 use super::width;
 use super::{DeskItem, DeskKind, DisplayedPage, Page, BLIND_FILL_BADGE_TTL, PAGE_TAB, SIM_TAB};
 use crate::icons::Icon;
-use crate::theme::{radius_2, radius_3, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_XS};
+use crate::theme::{
+    radius_2, radius_3, radius_4, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_SM, TEXT_XS,
+};
 use crate::ui::find_bar::{FindNext, FindPrevious};
 use crate::ui::{self, Clicks, IconButton};
 use crate::workbench::Workbench;
@@ -163,6 +165,7 @@ pub fn pane(
             return elsewhere(bench, host, cx);
         }
     }
+    let local_desk = matches!(drawn.place, crate::hosts::Place::This);
     let kind = bench.desk_kind(agent, cx);
     let head = head(bench, drawn.tab, agent, kind, cx);
     let shown = match kind {
@@ -173,19 +176,72 @@ pub fn pane(
             pages_desk(bench, drawn, agent, window, cx)
         }
     };
-    frame(
-        bench,
-        agent,
-        kind,
-        div()
-            .size_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(head)
-            .child(shown),
-        cx,
+    let content = div()
+        .relative()
+        .size_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .when(local_desk, |pane| takes_file_drops(pane, agent, cx))
+        .child(head)
+        .child(shown)
+        .when(local_desk && cx.has_active_drag(), |pane| {
+            pane.child(gpui_kit::deferred(drop_hint(cx)))
+        });
+    frame(bench, agent, kind, content, cx)
+}
+
+fn takes_file_drops(
+    pane: gpui_kit::Div,
+    agent: &str,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let from_external = agent.to_owned();
+    let from_tree = agent.to_owned();
+    pane.on_drop(cx.listener(move |bench, dropped: &ExternalPaths, _, cx| {
+        bench.open_dropped_files_on_desk(&from_external, dropped.paths().to_vec(), cx);
+    }))
+    .on_drop(
+        cx.listener(move |bench, dropped: &crate::drag::DraggedPath, _, cx| {
+            bench.open_dropped_files_on_desk(&from_tree, vec![dropped.path.clone()], cx);
+        }),
     )
+}
+
+fn drop_hint(cx: &App) -> gpui_kit::Div {
+    let t = Tokens::get(cx);
+    div()
+        .absolute()
+        .inset_0()
+        .pt(px(HEAD))
+        .px(px(10.))
+        .pb(px(10.))
+        .invisible()
+        .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+        .drag_over::<crate::drag::DraggedPath>(|style, _, _, _| style.visible())
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border(crate::theme::border())
+                .border_dashed()
+                .border_color(t.border_selected)
+                .rounded(radius_4())
+                .bg(Hsla {
+                    a: 0.86,
+                    ..t.surface_sunken
+                })
+                .child(
+                    ui::text(
+                        t!("Drop files to open on desk"),
+                        TEXT_SM,
+                        FontWeight::MEDIUM,
+                    )
+                    .text_color(t.text_primary),
+                ),
+        )
 }
 
 /// The desk's head: every tab on it in the order they came, the + that opens more, and the
@@ -912,7 +968,7 @@ fn pages_desk(
                 window,
                 cx,
             ),
-            DeskItem::Terminal { session, .. } => crate::terminal::pane(
+            DeskItem::Terminal { session, .. } => crate::terminal::pane_for_desk(
                 bench,
                 &cx.entity(),
                 &crate::hosts::Place::This,

@@ -109,6 +109,13 @@ impl Host for DeskHost {
             tab_id: tab_id.to_owned(),
         });
     }
+
+    fn dropped_files(&self, agent_id: &str, paths: Vec<PathBuf>) {
+        let _ = self.heard.send(Heard::DroppedFiles {
+            agent: agent_id.to_owned(),
+            paths,
+        });
+    }
 }
 
 /// Where the pages agents show on their desks are kept.

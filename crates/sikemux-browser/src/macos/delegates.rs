@@ -6,6 +6,7 @@ pub(super) struct TabNavigationDelegateIvars {
     tab_id: String,
     events: Arc<dyn TabEvents>,
     download: Retained<TabDownloadDelegate>,
+    pending_drop: PendingFileDrop,
 }
 
 define_class!(
@@ -31,17 +32,30 @@ define_class!(
             handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
             // SAFETY: main thread, and WebKit keeps `action` alive for the callback.
-            let (download, url) = unsafe {
+            let (download, main_frame, file_path, url) = unsafe {
                 let request = action.request();
-                (
-                    action.shouldPerformDownload(),
-                    request
-                        .URL()
-                        .and_then(|url| url.absoluteString())
-                        .map(|url| url.to_string())
-                        .unwrap_or_default(),
-                )
+                let ns_url = request.URL();
+                let main_frame = match action.targetFrame() {
+                    Some(frame) => frame.isMainFrame(),
+                    None => true,
+                };
+                let file_path = ns_url.as_deref().and_then(file_path_of);
+                let url = ns_url
+                    .and_then(|url| url.absoluteString())
+                    .map(|url| url.to_string())
+                    .unwrap_or_default();
+                (action.shouldPerformDownload(), main_frame, file_path, url)
             };
+            if main_frame {
+                if let Some(paths) = file_path
+                    .as_deref()
+                    .and_then(|path| self.ivars().pending_drop.take_matching(path))
+                {
+                    self.ivars().events.dropped_files(paths);
+                    handler.call((WKNavigationActionPolicy::Cancel,));
+                    return;
+                }
+            }
             let policy = if download {
                 WKNavigationActionPolicy::Download
             } else if self.ivars().events.may_load(&url) {
@@ -201,6 +215,7 @@ impl TabNavigationDelegate {
         tab_id: String,
         events: Arc<dyn TabEvents>,
         download: Retained<TabDownloadDelegate>,
+        pending_drop: PendingFileDrop,
     ) -> Retained<Self> {
         let delegate = mtm
             .alloc::<TabNavigationDelegate>()
@@ -208,6 +223,7 @@ impl TabNavigationDelegate {
                 tab_id,
                 events,
                 download,
+                pending_drop,
             });
         // SAFETY: `delegate` is freshly allocated with its ivars set, and NSObject's `init`
         // takes nothing and returns that same object.
