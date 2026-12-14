@@ -43,6 +43,7 @@ use objc2_web_kit::{
     WKUIDelegate, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
     WKWindowFeatures,
 };
+use sikemux_process::files::real_path;
 use sikemux_process::sync::Locked;
 
 mod activation;
@@ -89,8 +90,10 @@ struct NativeTab {
 /// How long a recorded OS file drop stays matchable against a follow-up `file://` navigation.
 const DROP_MATCH_WINDOW: Duration = Duration::from_secs(2);
 
+type RecordedFileDrop = (Instant, Vec<PathBuf>);
+
 #[derive(Clone, Default)]
-pub(super) struct PendingFileDrop(Rc<RefCell<Option<(Instant, Vec<PathBuf>)>>>);
+pub(super) struct PendingFileDrop(Rc<RefCell<Option<RecordedFileDrop>>>);
 
 impl PendingFileDrop {
     fn record(&self, paths: Vec<PathBuf>) {
@@ -109,12 +112,12 @@ impl PendingFileDrop {
             *slot = None;
             return None;
         }
-        let canonical = std::fs::canonicalize(target).ok();
+        let canonical = real_path(target).ok();
         let matches = paths.iter().any(|path| {
             path == target
-                || canonical.as_deref().is_some_and(|wanted| {
-                    std::fs::canonicalize(path).ok().as_deref() == Some(wanted)
-                })
+                || canonical
+                    .as_deref()
+                    .is_some_and(|wanted| real_path(path).ok().as_deref() == Some(wanted))
         });
         matches
             .then(|| slot.take().map(|(_, paths)| paths))
