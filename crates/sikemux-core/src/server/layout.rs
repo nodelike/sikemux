@@ -345,7 +345,23 @@ pub(crate) fn view(
     {
         front.lay_over(&mut layout);
     }
-    on_linked_host(core, fitted(layout, workspace, sessions))
+    let remote_workers = remote_worker_projects(core, workspace);
+    on_linked_host(core, fitted(layout, workspace, sessions, &remote_workers))
+}
+
+fn remote_worker_projects(core: &Core, workspace: &Workspace) -> HashMap<String, String> {
+    core.hosts()
+        .team
+        .all()
+        .into_iter()
+        .filter(|foreign| foreign.role == crate::server::hosts::team::Role::Worker)
+        .filter_map(|foreign| {
+            let project = workspace.projects.iter().find(|project| {
+                project.id == foreign.project || project.path == Path::new(&foreign.project)
+            })?;
+            Some((foreign.agent_id, project.id.clone()))
+        })
+        .collect()
 }
 
 pub(crate) fn fronted(core: &Core) -> HashSet<String> {
@@ -362,7 +378,12 @@ fn on_linked_host(core: &Core, mut layout: Layout) -> Layout {
     layout
 }
 
-fn fitted(mut layout: Layout, workspace: &Workspace, sessions: &[SessionInfo]) -> Layout {
+fn fitted(
+    mut layout: Layout,
+    workspace: &Workspace,
+    sessions: &[SessionInfo],
+    remote_workers: &HashMap<String, String>,
+) -> Layout {
     let agents: HashMap<&str, &str> = workspace
         .agents
         .iter()
@@ -375,7 +396,9 @@ fn fitted(mut layout: Layout, workspace: &Workspace, sessions: &[SessionInfo]) -
     let shown_in = |project: Option<&str>, kind: PaneKind, target: &str| match kind {
         PaneKind::Agent | PaneKind::Desk => agents
             .get(target)
-            .is_some_and(|held| project.is_none_or(|project| *held == project)),
+            .copied()
+            .or_else(|| remote_workers.get(target).map(String::as_str))
+            .is_some_and(|held| project.is_none_or(|project| held == project)),
         PaneKind::Terminal => terminals.contains(target),
         // A kind no core makes any more, saved in an older layout.
         PaneKind::Unknown => false,
@@ -388,9 +411,10 @@ fn fitted(mut layout: Layout, workspace: &Workspace, sessions: &[SessionInfo]) -
         | PaneKind::Swarm => true,
     };
     let shown = |kind: PaneKind, target: &str| shown_in(None, kind, target);
-    layout
-        .mods
-        .retain(|agent, mods| agents.contains_key(agent.as_str()) && !mods.is_empty());
+    layout.mods.retain(|agent, mods| {
+        (agents.contains_key(agent.as_str()) || remote_workers.contains_key(agent.as_str()))
+            && !mods.is_empty()
+    });
     layout
         .projects
         .retain(|id, _| workspace.projects.iter().any(|project| &project.id == id));
@@ -798,7 +822,11 @@ fn edit_silent<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>
     let answer = {
         let mut kept = core.layouts().layout.locked();
         let mut fronts = core.layouts().fronts.locked();
-        let shared = on_linked_host(core, fitted(kept.clone(), &workspace, &sessions));
+        let remote_workers = remote_worker_projects(core, &workspace);
+        let shared = on_linked_host(
+            core,
+            fitted(kept.clone(), &workspace, &sessions, &remote_workers),
+        );
         let mut layout = shared.clone();
         if let Some(front) = device.as_ref().and_then(|device| fronts.get(device)) {
             front.lay_over(&mut layout);
@@ -906,7 +934,10 @@ pub(crate) fn open_tab(core: &Core, params: OpenTab) -> CoreResult<String> {
 
 /// Puts a mod on an agent's desk, last, unless it is there already.
 pub(crate) fn open_desk_mod(core: &Core, params: DeskModParams) -> CoreResult<()> {
-    if !(core.workspaces().agent_projects()).contains_key(&params.agent) {
+    let known_remote = core.hosts().team.all().iter().any(|foreign| {
+        foreign.role == crate::server::hosts::team::Role::Worker && foreign.agent_id == params.agent
+    });
+    if !(core.workspaces().agent_projects()).contains_key(&params.agent) && !known_remote {
         return Err("that agent is not on this host".into());
     }
     edit(core, |layout| {
@@ -1049,7 +1080,7 @@ pub(crate) fn close_tabs(core: &Arc<Core>, params: TabsParams) -> CoreResult<()>
 /// A tab already gone, such as one closed twice before the window heard of the first, is
 /// closed already, so closing it does nothing.
 fn close(core: &Arc<Core>, at: &At, tabs: &[String]) -> CoreResult<()> {
-    let (changed, agents, terminals) = edit_silent(core, |layout| {
+    let (changed, mut agents, terminals) = edit_silent(core, |layout| {
         let Ok(strip) = strip_at(layout, at) else {
             return Ok((false, Vec::new(), Vec::new()));
         };
@@ -1090,6 +1121,7 @@ fn close(core: &Arc<Core>, at: &At, tabs: &[String]) -> CoreResult<()> {
         Ok((true, agents, terminals))
     })?;
     stop_shells(core, &terminals);
+    agents.retain(|id| core.workspaces().agent(id).is_some());
     let result = if !agents.is_empty() {
         super::workspace::close(core, &agents)
     } else {
@@ -1578,6 +1610,7 @@ pub(crate) fn close_pane(core: &Arc<Core>, params: PaneParams) -> CoreResult<()>
             stop_shells(core, &terminals);
             let mut agents = Vec::new();
             targets_in(&view, PaneKind::Agent, &mut agents);
+            agents.retain(|id| core.workspaces().agent(id).is_some());
             let result = if !agents.is_empty() {
                 super::workspace::close(core, &agents)
             } else {

@@ -25,7 +25,15 @@ use crate::workbench::{Strip, Workbench};
 use sikemux_calls::layout::HostParams;
 
 fn shown_agent<'a>(view: &'a DeviceView, id: &str) -> Option<&'a sikemux_view::inbox::AgentShown> {
-    crate::agents::rows::rows_of(view).find(|row| row.agent_id == id)
+    crate::agents::rows::rows_of(view)
+        .find(|row| row.agent_id == id)
+        .or_else(|| {
+            view.inbox
+                .remote_agents
+                .iter()
+                .find(|remote| remote.shown.agent_id == id)
+                .map(|remote| &remote.shown)
+        })
 }
 
 /// What the watches that follow the front were last made for.
@@ -101,6 +109,17 @@ impl Workbench {
                     feed.reached = true;
                     feed.away_since = None;
                     let place = Place::Account(host.clone());
+                    for (agent, chat) in self
+                        .chats
+                        .open
+                        .iter()
+                        .filter(|(_, chat)| !chat.resting && chat.target.place() == &place)
+                    {
+                        chat.target.ask(crate::core::Ask::Chat(ChatAsk::Attach {
+                            agent: agent.clone(),
+                            since: chat.resume_mark(),
+                        }));
+                    }
                     self.pages_moved(&place, None, cx);
                     self.pages_moved(&Place::This, None, cx);
                     crate::editor::host_reached(self, &place, cx);

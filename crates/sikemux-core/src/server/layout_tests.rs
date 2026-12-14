@@ -170,3 +170,83 @@ async fn activating_a_lower_ranked_project_preserves_recent_project_order() {
     core.seen().person_wrote("agent-sikemux");
     assert_eq!(recent_order(), vec![sikemux.id, benchnode.id]);
 }
+
+#[tokio::test]
+async fn opening_remote_worker_tab_keeps_tab_in_lead_project_and_closing_tab_keeps_worker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project_dir = dir.path().join("sikemux");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+    let project = crate::server::workspace::add_project(
+        &core,
+        crate::server::workspace::AddProjectParams::at(project_dir.clone()),
+    )
+    .await
+    .expect("project");
+    let worker = crate::server::hosts::team::Foreign {
+        agent_id: "agent-osaragi".to_owned(),
+        host: "temple".to_owned(),
+        name: "Osaragi".to_owned(),
+        cli: "claude".to_owned(),
+        project: project_dir.to_string_lossy().into_owned(),
+        parent: Some("agent-chief".to_owned()),
+        role: crate::server::hosts::team::Role::Worker,
+        status: sikemux_wire::protocol::AgentStatus::Working,
+        said: None,
+        active_at: Some(10),
+        last_heard: Some(10),
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        pending: None,
+    };
+    core.hosts().team.add(worker.clone());
+
+    let shown = crate::server::inbox::foreign_shown(&core, &worker);
+    assert_eq!(shown.project.as_deref(), Some(project.id.as_str()));
+
+    let before = view(&core, &core.workspace_view(), &core.session_infos(), None);
+    assert!(
+        before
+            .projects
+            .get(&project.id)
+            .is_none_or(|strip| strip.tabs.is_empty()),
+        "remote worker must not auto-open a tab until clicked"
+    );
+
+    let tab_id = open_tab(
+        &core,
+        OpenTab::new(At::project(&project.id), PaneKind::Agent, "agent-osaragi"),
+    )
+    .expect("open remote worker tab");
+
+    let opened = view(&core, &core.workspace_view(), &core.session_infos(), None);
+    let strip = opened.projects.get(&project.id).expect("project strip");
+    assert_eq!(strip.active.as_deref(), Some(tab_id.as_str()));
+    assert!(strip
+        .tabs
+        .iter()
+        .any(|tab| holds(&tab.pane, PaneKind::Agent, "agent-osaragi")));
+
+    close_tabs(
+        &core,
+        TabsParams {
+            at: At::project(&project.id),
+            tabs: vec![tab_id],
+        },
+    )
+    .expect("close remote worker viewer tab");
+    let after = view(&core, &core.workspace_view(), &core.session_infos(), None);
+    assert!(
+        after
+            .projects
+            .get(&project.id)
+            .is_none_or(|strip| strip.tabs.is_empty()),
+        "closed remote worker viewer tab must stay closed"
+    );
+    assert!(
+        core.hosts().team.get("agent-osaragi").is_some(),
+        "closing a remote worker viewer tab must not remove the remote worker"
+    );
+}

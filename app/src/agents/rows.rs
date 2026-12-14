@@ -120,28 +120,67 @@ impl Workbench {
         self.agent_at(&self.place(), project, id)
     }
 
+    fn remote_worker_row(&self, remote: &RemoteAgent) -> Option<AgentRow> {
+        let own = self
+            .remote
+            .as_ref()
+            .is_some_and(|local| local.core_id == remote.host_id);
+        let mut row = worker(remote)?;
+        if own {
+            row.place = Place::This;
+            row.reachable = true;
+        } else if self.feeds.host(&remote.host_id).is_some() {
+            row.reachable = self.feeds.reaches(&row.place);
+        }
+        Some(row)
+    }
+
     pub fn agent_at(&self, place: &Place, project: &str, id: &str) -> Option<AgentRow> {
         let feed = self.feeds.at(place)?;
-        let mut row = rows_of(feed.view.as_ref()?)
+        let view = feed.view.as_ref()?;
+        if let Some(mut row) = rows_of(view)
             .find(|row| row.agent_id == id && row.project.as_deref() == Some(project))
-            .and_then(|row| agent_row(row, place))?;
-        row.reachable = self.feeds.reaches(place);
-        Some(row)
+            .and_then(|row| agent_row(row, place))
+        {
+            row.reachable = self.feeds.reaches(place);
+            return Some(row);
+        }
+        view.inbox
+            .remote_agents
+            .iter()
+            .find(|remote| {
+                remote.shown.agent_id == id && remote.shown.project.as_deref() == Some(project)
+            })
+            .and_then(|remote| self.remote_worker_row(remote))
     }
 
     /// The agent `id` as the rail shows it, on the host in front or any other this window holds.
     pub fn agent_by_id(&self, id: &str) -> Option<AgentRow> {
-        let mut places = std::iter::once(self.place())
-            .chain(std::iter::once(Place::This))
-            .chain((self.feeds.hosts()).map(|(host, _)| Place::Account(host.clone())));
-        places.find_map(|place| {
-            let feed = self.feeds.at(&place)?;
-            let mut row = rows_of(feed.view.as_ref()?)
-                .find(|row| row.agent_id == id)
-                .and_then(|row| agent_row(row, &place))?;
-            row.reachable = self.feeds.reaches(&place);
-            Some(row)
-        })
+        let places = || {
+            std::iter::once(self.place())
+                .chain(std::iter::once(Place::This))
+                .chain((self.feeds.hosts()).map(|(host, _)| Place::Account(host.clone())))
+        };
+        places()
+            .find_map(|place| {
+                let feed = self.feeds.at(&place)?;
+                let mut row = rows_of(feed.view.as_ref()?)
+                    .find(|row| row.agent_id == id)
+                    .and_then(|row| agent_row(row, &place))?;
+                row.reachable = self.feeds.reaches(&place);
+                Some(row)
+            })
+            .or_else(|| {
+                places().find_map(|place| {
+                    let view = self.view_at(&place)?;
+                    let remote = view
+                        .inbox
+                        .remote_agents
+                        .iter()
+                        .find(|remote| remote.shown.agent_id == id)?;
+                    self.remote_worker_row(remote)
+                })
+            })
     }
 
     /// The core-assigned handle of agent `id` without `@` (e.g. `"Chief"` or `"Wren"`), across
