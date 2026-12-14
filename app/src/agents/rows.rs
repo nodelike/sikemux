@@ -603,13 +603,13 @@ pub fn worker(worker: &RemoteAgent) -> Option<AgentRow> {
 fn remote_workers_in_project(
     view: &DeviceView,
     project: &str,
-    mut to_row: impl FnMut(&RemoteAgent) -> Option<AgentRow>,
+    to_row: impl FnMut(&RemoteAgent) -> Option<AgentRow>,
 ) -> Vec<AgentRow> {
     view.inbox
         .remote_agents
         .iter()
         .filter(|remote| remote.shown.project.as_deref() == Some(project))
-        .filter_map(|remote| to_row(remote))
+        .filter_map(to_row)
         .collect()
 }
 

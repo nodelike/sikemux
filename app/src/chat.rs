@@ -295,7 +295,6 @@ impl Chat {
         provider: &str,
         bench: WeakEntity<Workbench>,
         target: Target,
-        tab_place: crate::hosts::Place,
         cards: Entity<crate::calls::Cards>,
         vault_signal: &Entity<()>,
         cx: &mut App,
@@ -426,6 +425,7 @@ impl Chat {
             )
         });
         transcript.update(cx, |transcript, cx| transcript.set_footer(footer, cx));
+        let tab_place = target.place().clone();
         Chat {
             transcript,
             looks: kept_looks,
