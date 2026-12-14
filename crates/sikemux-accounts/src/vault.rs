@@ -384,20 +384,25 @@ pub struct VaultState {
     pub vault: Option<Vault>,
 }
 
-/// How often one agent on the signing host used one entry.
+/// When the signing host last used one entry. Older hosts also send actor, count and firstAt, which the server ignores.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultUse {
     pub entry_id: VaultEntryId,
     pub plugin: PluginId,
-    /// Who used it: an agent's name such as @Otter, or Sikemux for the host itself.
-    pub actor: String,
-    pub count: i64,
-    pub first_at: String,
+    /// Deprecated: ignored by the server; kept so older hosts can still post.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Deprecated: ignored by the server; kept so older hosts can still post.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<i64>,
+    /// Deprecated: ignored by the server; kept so older hosts can still post.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<String>,
     pub last_at: String,
 }
 
-/// Uses one host reported of one entry by one agent.
+/// When one host last used one live entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultUseRow {
@@ -406,13 +411,16 @@ pub struct VaultUseRow {
     pub host_key: DeviceKey,
     /// The host's name, or null once it has left the account.
     pub host_name: Option<String>,
+    /// Deprecated: always empty string.
     pub actor: String,
+    /// Deprecated: always 1.
     pub count: i64,
+    /// Deprecated: matches lastAt.
     pub first_at: String,
     pub last_at: String,
 }
 
-/// Uses of the vault's entries in the last 30 days, newest first, at most 500.
+/// Uses of the vault's live entries in the last 30 days, one per entry and host, newest first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultUses {

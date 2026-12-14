@@ -69,13 +69,6 @@ pub enum Status {
     Failed(String),
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-struct Tally {
-    count: i64,
-    first: u64,
-    last: u64,
-}
-
 #[derive(Default)]
 pub struct State {
     account: Option<String>,
@@ -95,8 +88,8 @@ pub struct State {
     /// Who refreshes each entry this host held when it last reached the account, until it
     /// reaches it again in this run.
     rules: BTreeMap<String, local::Rule>,
-    /// Uses not yet sent to the account, by entry and who used it.
-    uses: BTreeMap<(String, String), Tally>,
+    /// Last use time not yet sent to the account, by entry id.
+    uses: BTreeMap<String, u64>,
     /// Entries whose body changed here and wait to be written to the vault.
     pending: BTreeSet<String>,
     /// Rounds that failed in a row since the last that synced.
@@ -173,6 +166,19 @@ impl State {
             refresher: &rule.refresher,
             shared: None,
         })
+    }
+
+    fn record_use(&mut self, service: &str, account: &str, now: u64) -> bool {
+        if self.me.is_none() {
+            return false;
+        }
+        let Some(entry) = self.known(service, account) else {
+            return false;
+        };
+        let id = entry.id.clone();
+        let last = self.uses.entry(id).or_default();
+        *last = (*last).max(now);
+        true
     }
 }
 
@@ -308,25 +314,9 @@ impl Keeper for HostKeeper {
             return;
         }
         self.with((), |core, state| {
-            if state.me.is_none() {
-                return;
+            if state.record_use(service, account, epoch_ms()) {
+                core.vault().used.notify_one();
             }
-            let Some(entry) = state.known(service, account) else {
-                return;
-            };
-            let id = entry.id.clone();
-            let actor = caller
-                .and_then(|caller| caller.agent.as_deref())
-                .unwrap_or("Sikemux")
-                .to_owned();
-            let now = epoch_ms();
-            let tally = state.uses.entry((id, actor)).or_default();
-            if tally.count == 0 {
-                tally.first = now;
-            }
-            tally.count += 1;
-            tally.last = now;
-            core.vault().used.notify_one();
         });
     }
 
@@ -607,5 +597,53 @@ pub mod keys {
         seal::host_public(to)
             .and_then(|to| seal::wrap_from(key, &seal::host_secret(from), &to, context))
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_plugin_api::vault::Kept;
+
+    #[test]
+    fn record_use_tracks_only_latest_host_timestamp_per_entry() {
+        let mut state = State {
+            me: Some("host-a".into()),
+            ..State::default()
+        };
+        let entry_id = "a".repeat(32);
+        state.entries.insert(
+            entry_id.clone(),
+            Entry {
+                revision: 1,
+                body: Body {
+                    plugin: "sikemux.github".into(),
+                    sign_in: SignIn {
+                        identity: "octocat".into(),
+                        label: "GitHub (octocat)".into(),
+                        secrets: vec![Kept {
+                            service: "gh".into(),
+                            account: "octocat".into(),
+                            secret: "tok".into(),
+                        }],
+                        records: serde_json::Value::Null,
+                    },
+                    origin: "host-a".into(),
+                    refresher: "host-a".into(),
+                    shared: None,
+                    written_at: 1,
+                    limited_to: None,
+                },
+            },
+        );
+        state.reindex();
+
+        assert!(state.record_use("gh", "octocat", 1_000));
+        assert!(state.record_use("gh", "octocat", 3_000));
+        assert!(state.record_use("gh", "octocat", 2_000));
+        assert!(!state.record_use("gh", "unknown", 4_000));
+
+        assert_eq!(state.uses.len(), 1);
+        assert_eq!(state.uses.get(&entry_id), Some(&3_000));
     }
 }

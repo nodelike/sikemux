@@ -2855,31 +2855,36 @@ export interface VaultState {
   vault: Vault | null;
 }
 
-/** How often one agent on the signing host used one entry. */
+/** When the signing host last used one entry. Older hosts also send actor, count and firstAt, which the server ignores. */
 export interface VaultUse {
   entryId: VaultEntryId;
   plugin: PluginId;
-  /** Who used it: an agent's name such as @Otter, or Sikemux for the host itself. */
-  actor: string;
-  count: number;
-  firstAt: string;
+  /** Deprecated: ignored by the server; kept so older hosts can still post. */
+  actor?: string;
+  /** Deprecated: ignored by the server; kept so older hosts can still post. */
+  count?: number;
+  /** Deprecated: ignored by the server; kept so older hosts can still post. */
+  firstAt?: string;
   lastAt: string;
 }
 
-/** Uses one host reported of one entry by one agent. */
+/** When one host last used one live entry. */
 export interface VaultUseRow {
   entryId: VaultEntryId;
   plugin: PluginId;
   hostKey: DeviceKey;
   /** The host's name, or null once it has left the account. */
   hostName: string | null;
+  /** Deprecated: always empty string. */
   actor: string;
+  /** Deprecated: always 1. */
   count: number;
+  /** Deprecated: matches lastAt. */
   firstAt: string;
   lastAt: string;
 }
 
-/** Uses of the vault's entries in the last 30 days, newest first, at most 500. */
+/** Uses of the vault's live entries in the last 30 days, one per entry and host, newest first. */
 export interface VaultUses {
   uses: VaultUseRow[];
 }
