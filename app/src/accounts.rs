@@ -1329,41 +1329,37 @@ fn start_loopback_relay(
     {
         let _ = prev.send(());
     }
-    let asks = bench.asks.clone();
+    let relay = spawn_loopback_relay(LoopbackRelay {
+        port,
+        ttl: RELAY_TTL,
+        stop_rx,
+        asks: bench.asks.clone(),
+        place: place.clone(),
+        sign_in_id: sign_in_id.clone(),
+        expected_path: callback_path,
+    });
     cx.spawn(async move |bench, cx| {
-        let bound = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
-        let listener = match bound {
-            Ok(listener) => listener,
-            Err(_) => {
-                let _ = bench.update(cx, |bench, cx| {
-                    bench.accounts.relay_stops.remove(&sign_in_id);
-                    if let Some(SignIn::Waiting {
-                        relay_active,
-                        relay_fallback,
-                        ..
-                    }) = bench.accounts.signing_map_mut(&place).get_mut(&profile_id)
-                    {
-                        *relay_active = false;
-                        *relay_fallback = true;
-                    }
-                    cx.open_url(&auth_url);
-                    redraw(bench, cx);
-                });
-                return;
-            }
-        };
+        if !matches!(relay.bound.await, Ok(Ok(_))) {
+            let _ = bench.update(cx, |bench, cx| {
+                bench.accounts.relay_stops.remove(&sign_in_id);
+                if let Some(SignIn::Waiting {
+                    relay_active,
+                    relay_fallback,
+                    ..
+                }) = bench.accounts.signing_map_mut(&place).get_mut(&profile_id)
+                {
+                    *relay_active = false;
+                    *relay_fallback = true;
+                }
+                cx.open_url(&auth_url);
+                redraw(bench, cx);
+            });
+            return;
+        }
         let _ = bench.update(cx, |_, cx| {
             cx.open_url(&auth_url);
         });
-        let _ = run_single_use_relay(
-            listener,
-            stop_rx,
-            asks,
-            place.clone(),
-            sign_in_id.clone(),
-            callback_path,
-        )
-        .await;
+        let _ = relay.done.await;
         let _ = bench.update(cx, |bench, cx| {
             bench.accounts.relay_stops.remove(&sign_in_id);
             if let Some(SignIn::Waiting { relay_active, .. }) =
@@ -1377,8 +1373,58 @@ fn start_loopback_relay(
     .detach();
 }
 
+struct LoopbackRelay {
+    port: u16,
+    ttl: Duration,
+    stop_rx: tokio::sync::oneshot::Receiver<()>,
+    asks: tokio::sync::mpsc::UnboundedSender<Ask>,
+    place: Place,
+    sign_in_id: String,
+    expected_path: String,
+}
+
+struct LoopbackRelayHandle {
+    bound: tokio::sync::oneshot::Receiver<Result<u16, String>>,
+    done: tokio::sync::oneshot::Receiver<Result<(), String>>,
+}
+
+// GPUI's foreground executor has no Tokio reactor, so bind and run the relay on the Tokio runtime.
+fn spawn_loopback_relay(relay: LoopbackRelay) -> LoopbackRelayHandle {
+    let (bound_tx, bound) = tokio::sync::oneshot::channel();
+    let (done_tx, done) = tokio::sync::oneshot::channel();
+    crate::desk::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", relay.port)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                let reason = error.to_string();
+                let _ = bound_tx.send(Err(reason.clone()));
+                let _ = done_tx.send(Err(reason));
+                return;
+            }
+        };
+        let bound_port = listener
+            .local_addr()
+            .map(|addr| addr.port())
+            .unwrap_or(relay.port);
+        let _ = bound_tx.send(Ok(bound_port));
+        let outcome = run_single_use_relay(
+            listener,
+            relay.ttl,
+            relay.stop_rx,
+            relay.asks,
+            relay.place,
+            relay.sign_in_id,
+            relay.expected_path,
+        )
+        .await;
+        let _ = done_tx.send(outcome);
+    });
+    LoopbackRelayHandle { bound, done }
+}
+
 async fn run_single_use_relay(
     listener: tokio::net::TcpListener,
+    ttl: Duration,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     asks: tokio::sync::mpsc::UnboundedSender<Ask>,
     place: Place,
@@ -1387,9 +1433,10 @@ async fn run_single_use_relay(
 ) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let deadline = tokio::time::Instant::now() + RELAY_TTL;
+    let deadline = tokio::time::Instant::now() + ttl;
     loop {
         let accepted = tokio::select! {
+            biased;
             _ = &mut stop_rx => return Ok(()),
             _ = tokio::time::sleep_until(deadline) => return Err("Callback relay expired".into()),
             res = listener.accept() => res.map_err(|e| e.to_string())?,
@@ -1913,4 +1960,148 @@ pub fn close_dialog(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         }
     }
     redraw(bench, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+    use std::time::Duration;
+
+    use sikemux_calls::agent_sign_in::{RelayCallback, RelayedCallback};
+    use sikemux_calls::call;
+
+    use super::{spawn_loopback_relay, LoopbackRelay};
+    use crate::core::Ask;
+    use crate::hosts::Place;
+
+    struct ThreadWaker(Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn poll_outside_tokio<F: Future>(future: F) -> F::Output {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must run outside any Tokio runtime context"
+        );
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn loopback_relay_runs_from_non_tokio_thread_and_relays_callback() {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (asks_tx, mut asks_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let relay = spawn_loopback_relay(LoopbackRelay {
+            port: 0,
+            ttl: Duration::from_secs(5),
+            stop_rx,
+            asks: asks_tx,
+            place: Place::Account("temple".to_owned()),
+            sign_in_id: "sign-in-123".to_owned(),
+            expected_path: "/oauth/callback".to_owned(),
+        });
+
+        let port = poll_outside_tokio(relay.bound)
+            .expect("relay task must report bind status")
+            .expect("loopback listener must bind on Tokio runtime");
+        assert!(port > 0);
+
+        let browser = thread::spawn(move || {
+            let mut stream =
+                TcpStream::connect(("127.0.0.1", port)).expect("connect to loopback relay");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            stream
+                .write_all(
+                    b"GET /oauth/callback?code=ok-code&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .expect("write callback request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("read callback response");
+            response
+        });
+
+        let ask = poll_outside_tokio(asks_rx.recv()).expect("relay must emit Ask");
+        let (host, inner) = match ask {
+            Ask::On(host, inner) => (host, *inner),
+            _ => panic!("expected Ask::On for remote host"),
+        };
+        assert_eq!(host, "temple");
+        let (method, reply) = match inner {
+            Ask::Request(method, reply) => (method, reply),
+            _ => panic!("expected Ask::Request for RelaySignInCallback"),
+        };
+        let params: RelayCallback = method
+            .params_of::<call::RelaySignInCallback>()
+            .expect("RelaySignInCallback params");
+        assert_eq!(params.sign_in_id, "sign-in-123");
+        assert_eq!(params.path, "/oauth/callback");
+        assert_eq!(params.query, "code=ok-code&state=s1");
+
+        let response_payload = serde_json::to_value(RelayedCallback {
+            status: 200,
+            content_type: "text/html; charset=utf-8".to_owned(),
+            body: "<h1>Signed in on temple</h1>".to_owned(),
+        })
+        .expect("serialize RelayedCallback");
+        reply.send(Ok(response_payload)).expect("send relay reply");
+
+        let outcome = poll_outside_tokio(relay.done).expect("relay task must finish");
+        assert_eq!(outcome, Ok(()));
+
+        let http_response = browser.join().expect("browser thread must finish");
+        assert!(http_response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(http_response.contains("<h1>Signed in on temple</h1>"));
+        drop(stop_tx);
+    }
+
+    #[test]
+    fn loopback_relay_cancels_cleanly_from_non_tokio_thread() {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (asks_tx, _asks_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let relay = spawn_loopback_relay(LoopbackRelay {
+            port: 0,
+            ttl: Duration::from_secs(5),
+            stop_rx,
+            asks: asks_tx,
+            place: Place::Account("temple".to_owned()),
+            sign_in_id: "sign-in-cancel".to_owned(),
+            expected_path: "/oauth/callback".to_owned(),
+        });
+
+        let port = poll_outside_tokio(relay.bound)
+            .expect("relay task must report bind status")
+            .expect("loopback listener must bind on Tokio runtime");
+        assert!(port > 0);
+
+        stop_tx.send(()).expect("send cancel");
+        let outcome = poll_outside_tokio(relay.done).expect("relay task must exit on cancel");
+        assert_eq!(outcome, Ok(()));
+    }
 }
