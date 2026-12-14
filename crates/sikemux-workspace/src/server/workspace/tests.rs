@@ -1059,3 +1059,109 @@ fn managed_host_mirrors_do_not_register_and_prune_on_load() {
     assert_eq!(ids, vec!["sess-1".to_owned()]);
     assert!(reloaded.agent("agent-leaked").is_none());
 }
+
+#[test]
+fn adding_a_linked_worktree_resolves_to_the_main_checkout_and_repo_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("sikemux");
+    std::fs::create_dir(&main).unwrap();
+    let run_git = |args: &[&str]| {
+        crate::git::Git::quick(&main)
+            .trimmed(args)
+            .unwrap_or_else(|e| panic!("git {args:?}: {e}"))
+    };
+    run_git(&["init", "-q"]);
+    run_git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@localhost",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ]);
+    let wt = tmp
+        .path()
+        .join("sikemux.worktrees")
+        .join("feat-2-pm-executive-workflow-pptx");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    run_git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/pm",
+        &wt.to_string_lossy(),
+    ]);
+    let main_real = sikemux_process::files::real_path(&main).unwrap();
+    let wt_real = sikemux_process::files::real_path(&wt).unwrap();
+
+    let workspaces = Workspaces::new(None, None);
+    let added = workspaces
+        .add_project(
+            wt_real,
+            Some("feat-2-pm-executive-workflow-pptx".into()),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(added.path, main_real);
+    assert_eq!(added.name, "sikemux");
+}
+
+#[test]
+fn persisted_worktree_project_reconciles_into_main_checkout_on_load() {
+    let data = tempfile::tempdir().unwrap();
+    let repo_root = tempfile::tempdir().unwrap();
+    let main_path = repo_root.path().join("sikemux");
+    let wt_path = repo_root
+        .path()
+        .join("sikemux.worktrees")
+        .join("feat-2-pm-executive-workflow-pptx");
+    std::fs::create_dir_all(&main_path).unwrap();
+
+    let persisted = serde_json::json!({
+        "version": 7,
+        "projects": [
+            {
+                "id": "wt-proj",
+                "name": "feat-2-pm-executive-workflow-pptx",
+                "path": wt_path,
+                "identity": "github.com/nodelike/sikemux"
+            },
+            {
+                "id": "main-proj",
+                "name": "sikemux",
+                "path": main_path,
+                "identity": "github.com/nodelike/sikemux"
+            }
+        ],
+        "agents": [
+            {
+                "id": "agent-wt",
+                "provider": "claude",
+                "project": "wt-proj",
+                "cwd": wt_path,
+                "title": "Worker",
+                "permissionMode": "bypass",
+                "createdAt": 1
+            }
+        ]
+    });
+    std::fs::write(
+        data.path().join("workspace.json"),
+        serde_json::to_vec(&persisted).unwrap(),
+    )
+    .unwrap();
+
+    let workspaces = Workspaces::new(Some(data.path()), None);
+    let projects = workspaces.projects();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].id, "main-proj");
+    assert_eq!(projects[0].name, "sikemux");
+    let agent = workspaces.agent("agent-wt").unwrap();
+    assert_eq!(agent.project, "main-proj");
+    assert_eq!(agent.cwd, wt_path);
+}

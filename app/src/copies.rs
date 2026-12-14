@@ -123,80 +123,130 @@ impl Folded {
     }
 }
 
+fn fold_workspace(
+    projects: &[ProjectInfo],
+    elsewhere: &[sikemux_view::workspace::ProjectElsewhere],
+    this_host: &str,
+    sort: ProjectSort,
+    order: &[String],
+) -> Vec<Folded> {
+    let mut folded: Vec<Folded> = Vec::new();
+    for project in projects {
+        if project.space_home {
+            continue;
+        }
+        let is_wt = sikemux_view::workspace::is_worktree_path(&project.path);
+        let display_name = sikemux_view::workspace::canonical_project_name(
+            &project.name,
+            &project.path,
+            project.identity.as_deref(),
+        );
+        let here = HostCopy {
+            place: Place::This,
+            project: project.id.clone(),
+            host: this_host.to_owned().into(),
+            path: project.path.clone(),
+            git: project.git.clone(),
+            away: false,
+        };
+        let elsewhere_copies = project.copies.iter().map(copy_of);
+        let same = (project.identity.as_ref()).and_then(|identity| {
+            (folded.iter_mut()).find(|f| f.identity.as_ref() == Some(identity))
+        });
+        match same {
+            Some(same) => {
+                let promote = !is_wt
+                    && same
+                        .own
+                        .as_ref()
+                        .is_some_and(|own| sikemux_view::workspace::is_worktree_path(&own.path));
+                if promote {
+                    same.name = display_name;
+                    if let Some(previous) = same.own.replace(project.clone()) {
+                        same.clones.push(previous);
+                    }
+                    same.copies.insert(0, here);
+                } else {
+                    same.copies.push(here);
+                    same.clones.push(project.clone());
+                }
+                for copy in elsewhere_copies {
+                    let listed = (same.copies.iter())
+                        .any(|held| held.place == copy.place && held.project == copy.project);
+                    if !listed {
+                        same.copies.push(copy);
+                    }
+                }
+            }
+            None => folded.push(Folded {
+                name: display_name,
+                identity: project.identity.clone(),
+                copies: std::iter::once(here).chain(elsewhere_copies).collect(),
+                own: Some(project.clone()),
+                clones: Vec::new(),
+            }),
+        }
+    }
+    let elsewhere = elsewhere
+        .iter()
+        .filter(|project| {
+            !project
+                .identity
+                .as_deref()
+                .is_some_and(|id| id.starts_with("ws:space:"))
+        })
+        .map(|project| {
+            let mut copies: Vec<HostCopy> = project.copies.iter().map(copy_of).collect();
+            copies.sort_by_key(|copy| sikemux_view::workspace::is_worktree_path(&copy.path));
+            let name = project
+                .copies
+                .iter()
+                .find(|copy| !sikemux_view::workspace::is_worktree_path(&copy.path))
+                .map(|copy| copy.name.clone())
+                .unwrap_or_else(|| match project.copies.first() {
+                    Some(first) => sikemux_view::workspace::canonical_project_name(
+                        &project.name,
+                        &first.path,
+                        project.identity.as_deref(),
+                    ),
+                    None => project.name.clone(),
+                });
+            Folded {
+                name,
+                identity: project.identity.clone(),
+                own: None,
+                clones: Vec::new(),
+                copies,
+            }
+        });
+    folded.extend(elsewhere);
+    if sort == ProjectSort::Manual && !order.is_empty() {
+        let at = |row: &Folded| {
+            let key = row.order_key();
+            order
+                .iter()
+                .position(|kept| *kept == key)
+                .unwrap_or(usize::MAX)
+        };
+        folded.sort_by_key(at);
+    }
+    folded
+}
+
 impl Workbench {
     /// Every project the rail lists: this host's in its order, then those only other hosts hold.
     pub fn folded(&self) -> Vec<Folded> {
         let Some(view) = self.this_view() else {
             return Vec::new();
         };
-        let mut folded: Vec<Folded> = Vec::new();
-        for project in &view.workspace.projects {
-            if project.space_home {
-                continue;
-            }
-            let here = HostCopy {
-                place: Place::This,
-                project: project.id.clone(),
-                host: t!("This host").into(),
-                path: project.path.clone(),
-                git: project.git.clone(),
-                away: false,
-            };
-            let elsewhere = project.copies.iter().map(copy_of);
-            let same = (project.identity.as_ref()).and_then(|identity| {
-                (folded.iter_mut()).find(|f| f.identity.as_ref() == Some(identity))
-            });
-            match same {
-                Some(same) => {
-                    same.copies.push(here);
-                    for copy in elsewhere {
-                        let listed = (same.copies.iter())
-                            .any(|held| held.place == copy.place && held.project == copy.project);
-                        if !listed {
-                            same.copies.push(copy);
-                        }
-                    }
-                    same.clones.push(project.clone());
-                }
-                None => folded.push(Folded {
-                    name: project.name.clone(),
-                    identity: project.identity.clone(),
-                    copies: std::iter::once(here).chain(elsewhere).collect(),
-                    own: Some(project.clone()),
-                    clones: Vec::new(),
-                }),
-            }
-        }
-        let elsewhere = view
-            .workspace
-            .elsewhere
-            .iter()
-            .filter(|project| {
-                !project
-                    .identity
-                    .as_deref()
-                    .is_some_and(|id| id.starts_with("ws:space:"))
-            })
-            .map(|project| Folded {
-                name: project.name.clone(),
-                identity: project.identity.clone(),
-                own: None,
-                clones: Vec::new(),
-                copies: project.copies.iter().map(copy_of).collect(),
-            });
-        folded.extend(elsewhere);
-        let order = &self.preferences().project_order;
-        if self.project_sort() == ProjectSort::Manual && !order.is_empty() {
-            let at = |row: &Folded| {
-                let key = row.order_key();
-                order
-                    .iter()
-                    .position(|kept| *kept == key)
-                    .unwrap_or(usize::MAX)
-            };
-            folded.sort_by_key(at);
-        }
-        folded
+        let this_host = t!("This host");
+        fold_workspace(
+            &view.workspace.projects,
+            &view.workspace.elsewhere,
+            this_host,
+            self.project_sort(),
+            &self.preferences().project_order,
+        )
     }
 
     /// The person dropped the project row `dragged` on the row `target`: it takes that row's
@@ -921,5 +971,111 @@ mod tests {
         let back = pick_copy(&sikemux, None, chat_here_in_front.get(identity));
         assert!(back == Some(&here));
         assert!(noted(&chat_here_in_front, identity, &here).is_none());
+    }
+
+    fn project_info(id: &str, name: &str, path: &str, identity: &str) -> ProjectInfo {
+        ProjectInfo {
+            id: id.into(),
+            name: name.into(),
+            path: PathBuf::from(path),
+            pinned: false,
+            added_at: 0,
+            space: None,
+            space_parent: None,
+            space_followed: false,
+            space_unassigned: false,
+            code_hosts: BTreeMap::new(),
+            identity: Some(identity.into()),
+            copies: Vec::new(),
+            git: None,
+            launcher: None,
+            worktree_default: false,
+            code_host: None,
+            saved_chats: BTreeMap::new(),
+            chief: None,
+            chief_count: 0,
+            chief_home: None,
+            agents: 0,
+            standing: Default::default(),
+            calls: 0,
+            cloning: None,
+            shared: None,
+            browser_profile: None,
+            space_home: false,
+        }
+    }
+
+    #[test]
+    fn worktree_sorted_ahead_of_main_checkout_never_renames_folded_project() {
+        let mut worktree = project_info(
+            "wt-id",
+            "feat-2-pm-executive-workflow-pptx",
+            "/home/nodelike/proj/pers/sikemux.worktrees/feat-2-pm-executive-workflow-pptx",
+            "github.com/nodelike/sikemux",
+        );
+        worktree.copies.push(sikemux_view::workspace::ProjectCopy {
+            host: "throne".into(),
+            host_name: "throne".into(),
+            project: "throne-sikemux".into(),
+            name: "sikemux".into(),
+            path: PathBuf::from("/Users/nodelike/proj/pers/sikemux"),
+            git: None,
+            away: false,
+        });
+        let main = project_info(
+            "main-id",
+            "sikemux",
+            "/home/nodelike/proj/pers/sikemux",
+            "github.com/nodelike/sikemux",
+        );
+
+        let rows = fold_workspace(
+            &[worktree, main],
+            &[],
+            "This host",
+            ProjectSort::Recent,
+            &[],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "sikemux");
+        assert_eq!(rows[0].own.as_ref().map(|p| p.id.as_str()), Some("main-id"));
+        assert_eq!(rows[0].copies[0].project, "main-id");
+        assert!(rows[0].copies.iter().any(|c| c.project == "wt-id"));
+        assert!(rows[0].copies.iter().any(|c| c.project == "throne-sikemux"));
+    }
+
+    #[test]
+    fn elsewhere_worktree_entry_resolves_to_canonical_repo_name() {
+        let elsewhere = vec![sikemux_view::workspace::ProjectElsewhere {
+            name: "feat-2-pm-executive-workflow-pptx".into(),
+            identity: Some("github.com/nodelike/sikemux".into()),
+            copies: vec![
+                sikemux_view::workspace::ProjectCopy {
+                    host: "temple".into(),
+                    host_name: "temple".into(),
+                    project: "wt-id".into(),
+                    name: "feat-2-pm-executive-workflow-pptx".into(),
+                    path: PathBuf::from(
+                        "/home/nodelike/proj/pers/sikemux.worktrees/feat-2-pm-executive-workflow-pptx",
+                    ),
+                    git: None,
+                    away: false,
+                },
+                sikemux_view::workspace::ProjectCopy {
+                    host: "throne".into(),
+                    host_name: "throne".into(),
+                    project: "main-id".into(),
+                    name: "sikemux".into(),
+                    path: PathBuf::from("/Users/nodelike/proj/pers/sikemux"),
+                    git: None,
+                    away: false,
+                },
+            ],
+        }];
+
+        let rows = fold_workspace(&[], &elsewhere, "This host", ProjectSort::Recent, &[]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "sikemux");
+        assert_eq!(rows[0].copies[0].project, "main-id");
     }
 }

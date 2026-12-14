@@ -172,7 +172,9 @@ pub(crate) fn package_for_with_workspace(
             left_behind: 0,
         });
     };
-    let project = repo
+    let main = crate::git::main_checkout(&repo);
+    let named_from = main.as_deref().unwrap_or(&repo);
+    let project = named_from
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project".to_owned());
@@ -1525,5 +1527,47 @@ mod tests {
             }
             _ => panic!("expected Opened::Needs for bundle-first open"),
         }
+    }
+
+    #[test]
+    fn package_from_linked_worktree_uses_main_repo_project_name() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let main = tmp.path().join("sikemux");
+        std::fs::create_dir(&main).expect("mkdir main");
+        git(&main, &["init", "--quiet"]);
+        std::fs::write(main.join("README.md"), "hi\n").expect("write");
+        git(&main, &["add", "README.md"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        let wt = tmp
+            .path()
+            .join("sikemux.worktrees")
+            .join("feat-2-pm-executive-workflow-pptx");
+        std::fs::create_dir_all(wt.parent().unwrap()).expect("mkdir worktrees");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/pm-exec",
+                &wt.to_string_lossy(),
+            ],
+        );
+
+        let packed = package_for_with_workspace(&wt, false, None).expect("package worktree");
+        assert_eq!(packed.code.project, "sikemux");
     }
 }

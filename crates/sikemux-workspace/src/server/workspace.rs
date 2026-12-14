@@ -405,6 +405,7 @@ impl Workspaces {
             migrate::name_accounts(&mut saved, |agent| agent.accounts_by_hand);
         }
         let pruned = prune_managed_host_mirrors(&mut saved);
+        let reconciled = projects::reconcile_worktree_projects(&mut saved);
         saved.version = VERSION;
         let workspaces = Self {
             published: Mutex::new(Published {
@@ -424,7 +425,7 @@ impl Workspaces {
             offers_asking: Mutex::default(),
             offers_read: Mutex::default(),
         };
-        if upgraded || pruned {
+        if upgraded || pruned || reconciled {
             workspaces.file.save(&workspaces.published.locked().saved);
         }
         workspaces
