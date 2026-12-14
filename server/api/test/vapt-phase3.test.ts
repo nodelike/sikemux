@@ -18,7 +18,7 @@ import {
 import { body, log, testApp } from "./support.ts";
 import { sessionToken } from "./tokens.ts";
 
-const USER = "user_vapt_phase3";
+const USER = "user_vaptPhase3";
 
 let database: Database;
 let drop: () => Promise<void>;

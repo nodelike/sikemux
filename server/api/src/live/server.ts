@@ -47,12 +47,17 @@ export function attachLive(server: Server, services: LiveServices): Live {
   const options = { ...LIVE_OPTIONS, ...services.options };
   const { database, limiter, log, appOrigin } = services;
   let stopping = false;
+  const broadcasts = new Set<Promise<void>>();
   const hub = new Hub(options, (userId) => {
     if (stopping) return;
-    void broadcastHostPresence(database.db, hub, userId, () => stopping).catch(
-      (error: unknown) =>
+    const task = broadcastHostPresence(database.db, hub, userId, () => stopping)
+      .catch((error: unknown) =>
         log.warn({ err: error }, "broadcasting host presence failed"),
-    );
+      )
+      .finally(() => {
+        broadcasts.delete(task);
+      });
+    broadcasts.add(task);
   });
   const lastSeen = new LastSeenBatcher(
     database.db,
@@ -116,6 +121,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
       sockets.stop();
       clearInterval(sweep);
       await hub.closeAll(options.reconnectSpreadMs);
+      await Promise.allSettled(broadcasts);
       await lastSeen.stop();
       await listener?.close();
       listener = undefined;
