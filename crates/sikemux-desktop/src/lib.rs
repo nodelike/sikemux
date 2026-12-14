@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 use sikemux_process::sync::Locked;
 use tokio::sync::Notify;
 
-use crate::helper::{executable, HelperClient};
+use crate::helper::{executable, response_indicates_missing_accessibility, HelperClient};
 use crate::screenshot::ScreenshotCache;
 use crate::tree::{AxNode, Rect, StoredSnapshot, TreeSnapshot};
 
@@ -32,6 +32,9 @@ type CancelHandle = (Arc<AtomicBool>, Arc<Notify>);
 pub trait Host: Send + Sync + 'static {
     fn data_dir(&self) -> Option<PathBuf>;
     fn emit(&self, event: &str, payload: Value);
+    /// Prompts macOS Accessibility from the GUI app bundle once per session so TCC registers
+    /// `Sikemux.app` (`com.nodelike.sikemux`) rather than a headless helper child.
+    fn request_accessibility_once(&self) {}
 }
 
 pub struct DesktopManager {
@@ -161,11 +164,17 @@ impl DesktopManager {
     }
 
     pub async fn call_helper(&self, request: Map<String, Value>) -> DesktopResult<Value> {
+        let kind = request
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let exe = executable(&*self.host).await?;
-        self.helper
-            .call(exe, request)
-            .await
-            .map_err(|err| err.format_for_agent())
+        let reply = self.helper.call(exe, request).await;
+        if response_indicates_missing_accessibility(&kind, &reply) {
+            self.host.request_accessibility_once();
+        }
+        reply.map_err(|err| err.format_for_agent())
     }
 
     pub(crate) async fn start_lease(&self) -> DesktopResult<(u64, u64)> {
