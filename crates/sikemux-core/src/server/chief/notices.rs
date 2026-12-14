@@ -252,11 +252,21 @@ pub(crate) fn decided(core: &Core, project: &str, goal: Option<u64>, decision: &
 }
 
 fn decided_line_moved(core: &Core, project: &str, goal: Option<u64>, id: u64, update: &Value) {
-    let key = decided_key(project, goal, id);
+    let exact = decided_key(project, goal, id);
+    let prefix = format!("decided|{project}|");
+    let suffix = format!("|{id}");
     let moved: Vec<(String, u64, Option<Arc<Feed>>)> = core.chiefs().change(|saved| {
         (saved.lines.iter_mut())
             .filter_map(|(agent, lines)| {
-                let line = lines.iter_mut().find(|line| line.key == key)?;
+                let at = lines
+                    .iter()
+                    .position(|line| line.key == exact)
+                    .or_else(|| {
+                        lines.iter().position(|line| {
+                            line.key.starts_with(&prefix) && line.key.ends_with(&suffix)
+                        })
+                    })?;
+                let line = lines.get_mut(at)?;
                 let feed = core.chats().heard(agent);
                 line.update = update.clone();
                 line.feed = feed.as_ref().map(|feed| feed.id().to_owned());

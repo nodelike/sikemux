@@ -298,10 +298,12 @@ impl Board {
         }
     }
 
-    /// Card `id`, when it is a goal whose log can keep a decision.
-    fn goal_log(&mut self, id: u64) -> Option<&mut Card> {
-        let goal = self.card(id).is_ok_and(|card| self.is_goal(card));
-        goal.then(|| self.card_mut(id).ok()).flatten()
+    /// Card `id`, when it is an active (not done, not dropped) top-level goal card.
+    fn active_goal_log(&mut self, id: u64) -> Option<&mut Card> {
+        let active = self.card(id).is_ok_and(|card| {
+            card.status != CardStatus::Done && card.dropped.is_none() && self.is_goal(card)
+        });
+        active.then(|| self.card_mut(id).ok()).flatten()
     }
 
     /// The goal `card` belongs to: the card at the top above it, or itself

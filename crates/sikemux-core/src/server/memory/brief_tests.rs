@@ -664,3 +664,155 @@ async fn turn1_static_prefix_precedes_on_board_stays_immutable_and_respects_hard
         "pinned knowledge exceeded MAX_PINNED_KNOWLEDGE: {pinned_know_items}"
     );
 }
+
+#[tokio::test]
+async fn dynamic_tail_and_jit_enforce_budgets_glob_matching_and_live_goals() {
+    use crate::server::ServerCore as _;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/phase2-budget-repo";
+    {
+        let mut state = core.memory().state.locked();
+        let mut own = Held::new(project, Store::Project);
+        own.rules.push(MemoryRule {
+            id: 1,
+            text: "Keep static prefix immutable across turns.".to_owned(),
+            sensitive: false,
+            learned: person_learned(100),
+            was: None,
+            moved: None,
+            pinned: true,
+            supersedes: None,
+            superseded_by: None,
+            sync_id: None,
+            updated_at: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
+        });
+        for i in 2..=30u64 {
+            own.knowledge.push(Knowledge {
+                id: i,
+                text: format!(
+                    "Memory subsystem detail #{i}: {}",
+                    "verbose operational context ".repeat(14)
+                ),
+                about: vec!["crates/sikemux-core/src/**".to_owned()],
+                sensitive: false,
+                check: None,
+                learned: person_learned(100 + i),
+                was: None,
+                checked: None,
+                stale: None,
+                moved: None,
+                pinned: false,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: vec!["crates/sikemux-core/src/server/memory/*.rs".to_owned()],
+                anchored_sha: None,
+            });
+        }
+        for i in 100..=120u64 {
+            own.rules.push(MemoryRule {
+                id: i,
+                text: format!(
+                    "Agent note #{i} covering memory subsystem: {}",
+                    "detailed note body ".repeat(12)
+                ),
+                sensitive: false,
+                learned: agent_learned(200 + i),
+                was: None,
+                moved: None,
+                pinned: false,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: vec!["crates/sikemux-core/src/**".to_owned()],
+                anchored_sha: None,
+                stale: None,
+            });
+        }
+        state.held.insert(project.to_owned(), own);
+        core.memory().save(&mut state, project);
+    }
+
+    let rendered = body(
+        &core,
+        Reader {
+            project: project.to_owned(),
+            goal: None,
+            read: "crates/sikemux-core/src/server/memory/db.rs".to_owned(),
+            task: "crates/sikemux-core/src/server/memory/db.rs".to_owned(),
+            on_board: vec!["The goal, card #7: Phase 2".to_owned()],
+            is_chief: false,
+        },
+    )
+    .expect("brief");
+    let (_, dynamic_tail) = rendered
+        .split_once("The goal, card #7: Phase 2\n\n")
+        .expect("dynamic tail after on_board");
+    assert!(
+        dynamic_tail.chars().count() <= MAX_DYNAMIC_TAIL_CHARS_WORKER + 128,
+        "dynamic tail must stay bounded under worker budget: {} chars",
+        dynamic_tail.chars().count()
+    );
+
+    // JIT glob matching + strict MAX_JIT_CHARS cap + undelivered entries remain available
+    let jit1 = jit_for_paths(
+        &core,
+        "agent-jit-test",
+        project,
+        &["crates/sikemux-core/src/server/memory/db.rs".to_owned()],
+    )
+    .expect("first glob-matched JIT batch");
+    assert!(
+        jit1.chars().count() <= MAX_JIT_CHARS,
+        "JIT sideband exceeded MAX_JIT_CHARS: {} > {MAX_JIT_CHARS}",
+        jit1.chars().count()
+    );
+    let jit2 = jit_for_paths(
+        &core,
+        "agent-jit-test",
+        project,
+        &["crates/sikemux-core/src/server/memory/db.rs".to_owned()],
+    );
+    assert!(
+        jit2.is_some(),
+        "entries deferred by JIT cap should still be deliverable on a later turn"
+    );
+
+    // Dangling goal ID is omitted from rendered decision lines when live_goals lacks it
+    let dangling = Decision {
+        id: 77,
+        text: "Keep SQLite WAL enabled".to_owned(),
+        why: None,
+        goal: Some(999),
+        learned: agent_learned(500),
+        was: None,
+        retired: None,
+        restored: None,
+        asked: None,
+        holder: None,
+        pinned: true,
+        supersedes: None,
+        superseded_by: None,
+        anchored_paths: Vec::new(),
+        anchored_sha: None,
+        stale: None,
+    };
+    let live: HashSet<u64> = [10].into_iter().collect();
+    let line = format_decision_live(&dangling, None, Some(&live));
+    assert!(
+        !line.contains("[goal #999]"),
+        "dangling goal tag must not appear in brief: {line}"
+    );
+    let live_with_goal: HashSet<u64> = [999].into_iter().collect();
+    let line_live = format_decision_live(&dangling, None, Some(&live_with_goal));
+    assert!(
+        line_live.contains("[goal #999]"),
+        "live goal tag should appear when goal card is active: {line_live}"
+    );
+}

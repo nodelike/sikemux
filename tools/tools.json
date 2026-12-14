@@ -2549,6 +2549,10 @@
         "supersedes": {
           "type": "integer",
           "minimum": 1
+        },
+        "goal": {
+          "description": "Scope this decision to your active goal card",
+          "type": "boolean"
         }
       },
       "required": []

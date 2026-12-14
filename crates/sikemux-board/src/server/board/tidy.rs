@@ -30,6 +30,12 @@ pub fn settle(core: &Arc<Core>) -> Option<u64> {
         close_checked(core, &project);
         let mut state = core.boards().state.locked();
         let kept_until = archive::finished_long_ago(core, &mut state, &project, now);
+        if let Some(board) = state.of_mut(&project) {
+            let live: HashSet<u64> = board.cards.iter().map(|card| card.id).collect();
+            if board.decided.decouple_goals(&live) > 0 {
+                core.boards().save(&mut state, &project);
+            }
+        }
         next = sooner(next, kept_until);
         next = sooner(next, drop_untouched(core, &mut state, &project, now));
     }
