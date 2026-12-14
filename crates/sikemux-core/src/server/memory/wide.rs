@@ -300,7 +300,7 @@ fn take_in(state: &mut State, key: &str, member: &str, entry: Waiting) -> Result
     if alike(held, entry.text()).is_some_and(|(_, same)| same) {
         return Ok(());
     }
-    if held.len() >= MAX_ENTRIES {
+    if held.active_len() >= MAX_ENTRIES {
         return Err(format!(
             "the org's memory already keeps {MAX_ENTRIES} entries"
         ));

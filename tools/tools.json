@@ -2734,6 +2734,10 @@
       "method": "memory.list",
       "description": "List what is kept.",
       "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
         "kind": {
           "type": "string",
           "enum": ["rules", "knowledge", "decisions", "goal"]

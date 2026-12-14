@@ -560,3 +560,368 @@ async fn decision_retrieval_and_memory_list_include_space_and_org_decisions() {
     assert_eq!(decisions[0]["id"], 303);
     assert_eq!(decisions[0]["scope"], "org");
 }
+
+#[tokio::test]
+async fn active_len_excludes_superseded_lifts_200_cap_and_allows_readding_superseded_text() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/scale-cap-project";
+    {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.to_owned(), project.to_owned());
+    }
+
+    for i in 1..=210u64 {
+        let id = mutate::add(
+            &core,
+            project,
+            NewMemory::Knowledge {
+                text: format!("Local architecture fact #{i}"),
+                about: Vec::new(),
+                sensitive: false,
+                check: None,
+                store: Store::Project,
+                pinned: false,
+                supersedes: None,
+            },
+            agent_said("agent-a"),
+        )
+        .expect("must allow > 200 local entries");
+        assert_eq!(id, i);
+    }
+
+    // Superseding #1 drops active_len by 1 and permits re-adding #1's text later.
+    let replacement = mutate::add(
+        &core,
+        project,
+        NewMemory::Knowledge {
+            text: "Updated architecture fact #1".to_owned(),
+            about: Vec::new(),
+            sensitive: false,
+            check: None,
+            store: Store::Project,
+            pinned: false,
+            supersedes: Some(1),
+        },
+        agent_said("agent-a"),
+    )
+    .expect("supersede #1");
+    assert_eq!(replacement, 211);
+    {
+        let state = core.memory().state.locked();
+        let held = &state.held[project];
+        assert_eq!(held.len(), 211);
+        assert_eq!(held.active_len(), 210);
+    }
+
+    let readded = mutate::add(
+        &core,
+        project,
+        NewMemory::Knowledge {
+            text: "Local architecture fact #1".to_owned(),
+            about: Vec::new(),
+            sensitive: false,
+            check: None,
+            store: Store::Project,
+            pinned: false,
+            supersedes: None,
+        },
+        agent_said("agent-a"),
+    )
+    .expect("re-adding text of a superseded entry must not collide");
+    assert_eq!(readded, 212);
+}
+
+#[tokio::test]
+async fn memory_list_clips_long_previews_at_500_chars_and_returns_full_body_by_id() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/clipped-preview-project".to_owned();
+    let long_body = format!("Detailed architecture note: {}", "a".repeat(820));
+    let id = {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.clone(), project.clone());
+        drop(state);
+        mutate::add(
+            &core,
+            &project,
+            NewMemory::Knowledge {
+                text: long_body.clone(),
+                about: vec!["architecture".to_owned()],
+                sensitive: false,
+                check: None,
+                store: Store::Project,
+                pinned: false,
+                supersedes: None,
+            },
+            agent_said("agent-a"),
+        )
+        .unwrap()
+    };
+
+    let listed = tool_list(
+        &core,
+        &HarnessRequest {
+            id: "list-preview".into(),
+            method: "memory.list".into(),
+            params: json!({ "kind": "knowledge" }),
+            project: project.clone(),
+            agent_id: Some("agent-a".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let item = &listed["knowledge"].as_array().unwrap()[0];
+    assert_eq!(item["id"], id);
+    assert_eq!(item["clipped"], true);
+    assert!(
+        item["text"].as_str().unwrap().chars().count() <= 500,
+        "preview must be <= 500 chars"
+    );
+    assert!(listed["hint"].as_str().unwrap().contains("id"));
+
+    let full = tool_list(
+        &core,
+        &HarnessRequest {
+            id: "list-by-id".into(),
+            method: "memory.list".into(),
+            params: json!({ "kind": "knowledge", "id": id }),
+            project,
+            agent_id: Some("agent-a".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let full_item = &full["knowledge"].as_array().unwrap()[0];
+    assert_eq!(full_item["text"].as_str().unwrap(), long_body);
+    assert!(full_item.get("clipped").is_none());
+}
+
+#[tokio::test]
+async fn delta_since_tracks_org_repo_store_changes_without_cross_project_leaks() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/delta-org-project";
+    let org_key = {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.to_owned(), project.to_owned());
+        let shared = org::Shared::for_test("org-delta", "repo-delta", None);
+        let key = shared.key();
+        state.shared.insert(project.to_owned(), vec![shared]);
+        key
+    };
+    let rev0 = revision(&core);
+    core.memory().record_change(
+        Some(org_key),
+        "Rule #7 [pinned]: Never drop WAL mode.".to_owned(),
+    );
+    core.memory().record_change(
+        Some("/tmp/other-project".to_owned()),
+        "Rule #8: Unrelated project rule.".to_owned(),
+    );
+
+    let (rev1, delta) = delta_since(&core, project, rev0);
+    assert!(rev1 > rev0);
+    let text = delta.expect("org repo delta should be delivered");
+    assert!(text.contains("Rule #7 [pinned]: Never drop WAL mode."));
+    assert!(!text.contains("Unrelated project rule"));
+}
+
+#[tokio::test]
+async fn anchor_rejects_single_segment_and_broad_dirs_and_scales_on_land_diff() {
+    let fake_project = Path::new("/nonexistent/repo");
+    assert!(anchor::is_too_broad_anchor(fake_project, "Cargo.toml"));
+    assert!(anchor::is_too_broad_anchor(fake_project, "README.md"));
+    assert!(anchor::is_too_broad_anchor(
+        fake_project,
+        "crates/sikemux-core"
+    ));
+    assert!(anchor::is_too_broad_anchor(
+        fake_project,
+        "crates/sikemux-core/src"
+    ));
+    assert!(!anchor::is_too_broad_anchor(
+        fake_project,
+        "scripts/shots.mjs"
+    ));
+    assert!(!anchor::is_too_broad_anchor(
+        fake_project,
+        "crates/sikemux-core/src/server/memory/brief.rs"
+    ));
+    assert!(!anchor::is_too_broad_anchor(
+        fake_project,
+        "crates/sikemux-core/src/server/memory"
+    ));
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/anchor-scale-project";
+    {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.to_owned(), project.to_owned());
+        let held = holding(&mut state, project, Store::Project).unwrap();
+        // Legacy broad anchors (1-segment file & depth-3 dir) must NOT trigger staleness.
+        for (id, anchor_path) in [
+            (1u64, "Cargo.toml"),
+            (2u64, "crates/sikemux-core/src"),
+            (3u64, "crates/sikemux-core/src/server/memory/brief.rs"),
+            (4u64, "crates/sikemux-core/src/server/memory"),
+        ] {
+            held.knowledge.push(Knowledge {
+                id,
+                text: format!("Anchored fact #{id}"),
+                about: Vec::new(),
+                sensitive: false,
+                check: None,
+                learned: agent_said("agent-a"),
+                was: None,
+                checked: None,
+                stale: None,
+                moved: None,
+                pinned: false,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: vec![anchor_path.to_owned()],
+                anchored_sha: Some("0000000000000000000000000000000000000000".to_owned()),
+            });
+        }
+        for i in 5..=5_004u64 {
+            held.knowledge.push(Knowledge {
+                id: i,
+                text: format!("Bulk anchored fact #{i}"),
+                about: Vec::new(),
+                sensitive: false,
+                check: None,
+                learned: agent_said("agent-a"),
+                was: None,
+                checked: None,
+                stale: None,
+                moved: None,
+                pinned: false,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: vec![format!("crates/mod-{}/src/file-{}.rs", i % 50, i)],
+                anchored_sha: Some("0000000000000000000000000000000000000000".to_owned()),
+            });
+        }
+    }
+
+    let changed = vec![
+        "Cargo.toml".to_owned(),
+        "crates/sikemux-core/src/server/memory/brief.rs".to_owned(),
+    ];
+    anchor::on_land_diff(
+        &core,
+        project,
+        &changed,
+        "1111111111111111111111111111111111111111",
+    );
+
+    let state = core.memory().state.locked();
+    let held = &state.held[project];
+    assert!(
+        held.knowledge[0].stale.is_none(),
+        "1-segment Cargo.toml anchor must not mark stale"
+    );
+    assert!(
+        held.knowledge[1].stale.is_none(),
+        "depth-3 directory anchor must not mark stale"
+    );
+    assert!(
+        matches!(held.knowledge[2].stale, Some(Stale::CodeChanged { .. })),
+        "exact file anchor must mark stale"
+    );
+    assert!(
+        matches!(held.knowledge[3].stale, Some(Stale::CodeChanged { .. })),
+        "depth-5 subsystem dir anchor must mark stale"
+    );
+    assert!(
+        held.knowledge[4..].iter().all(|k| k.stale.is_none()),
+        "unrelated anchored entries must stay fresh"
+    );
+}
+
+#[tokio::test]
+async fn said_again_counts_agent_transcribed_rules_and_triggers_graduation() {
+    use crate::server::workspace::AddProjectParamsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), None).unwrap();
+    let added = crate::server::workspace::add_project(
+        &core,
+        sikemux_calls::workspace::AddProjectParams::at(dir.path().to_owned()),
+    )
+    .await
+    .unwrap();
+    let project = added.path.to_string_lossy().into_owned();
+    let chief_id = "agent-chief";
+    core.workspaces().set_chief(&added.id, chief_id, 1).unwrap();
+
+    let rule_id = {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.clone(), project.clone());
+        drop(state);
+        mutate::add(
+            &core,
+            &project,
+            NewMemory::Rule {
+                text: "Always run cargo fmt --check before landing.".to_owned(),
+                goal: None,
+                sensitive: false,
+                store: Store::Project,
+                pinned: false,
+                supersedes: None,
+            },
+            agent_said("agent-worker"),
+        )
+        .unwrap()
+    };
+
+    let mut turn1 = agent_said(chief_id);
+    turn1.turn = Some(1);
+    now_check::labelled(&core, &project, rule_id, "said again", &turn1)
+        .expect("labelled matches said again")
+        .expect("agent-transcribed rule must be counted on turn 1");
+
+    let mut turn2 = agent_said(chief_id);
+    turn2.turn = Some(2);
+    now_check::labelled(&core, &project, rule_id, "said again", &turn2)
+        .expect("labelled matches said again")
+        .expect("agent-transcribed rule must be counted on turn 2");
+
+    {
+        let state = core.memory().state.locked();
+        let held = &state.held[&project];
+        assert_eq!(
+            held.said_again_log.get(&rule_id).map(Vec::len),
+            Some(2),
+            "said_again_log must record both repeats"
+        );
+        assert!(
+            held.graduation_prompted.contains(&rule_id),
+            "graduation threshold (>= 2) must mark rule as prompted"
+        );
+    }
+
+    // Superseded rules must not be counted as said again.
+    let _replacement = mutate::add(
+        &core,
+        &project,
+        NewMemory::Rule {
+            text: "Run cargo fmt --check and clippy before landing.".to_owned(),
+            goal: None,
+            sensitive: false,
+            store: Store::Project,
+            pinned: false,
+            supersedes: Some(rule_id),
+        },
+        agent_said("agent-worker"),
+    )
+    .unwrap();
+    let mut turn3 = agent_said(chief_id);
+    turn3.turn = Some(3);
+    let err = now_check::labelled(&core, &project, rule_id, "said again", &turn3)
+        .expect("labelled matches said again")
+        .unwrap_err();
+    assert!(err.contains("superseded"), "unexpected error: {err}");
+}

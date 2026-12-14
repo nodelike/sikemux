@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{params, params_from_iter, Connection, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sikemux_view::memory::CheckOutcome;
 
 use super::index::{build_fts_query, EntryKind, SearchHit};
 use super::Held;
@@ -210,11 +211,10 @@ impl Db {
         }
     }
 
-    /// Ranks what agents may be told by BM25 relevance to `query`: the rules and notes of
-    /// `applying`, and the standing decisions of `own`.
+    /// Ranks active rules, fresh knowledge, and standing decisions strictly within `applying` by
+    /// BM25 relevance weighted by veracity/authority (`pinned > verified_check > person > inferred`).
     pub(super) fn search(
         &self,
-        own: &str,
         applying: &[String],
         kind: Option<EntryKind>,
         query: &str,
@@ -223,7 +223,7 @@ impl Db {
         let Some(fts) = build_fts_query(query) else {
             return Vec::new();
         };
-        let found = run_search(&self.connection, own, applying, kind, &fts, limit);
+        let found = run_search(&self.connection, applying, kind, &fts, limit);
         found.unwrap_or_else(|error| {
             eprintln!("sikemux core: memory search failed: {error}");
             Vec::new()
@@ -231,9 +231,80 @@ impl Db {
     }
 }
 
+const WEIGHT_PINNED: f64 = 2.0;
+const WEIGHT_VERIFIED_CHECK: f64 = 1.6;
+const WEIGHT_PERSON: f64 = 1.3;
+const WEIGHT_INFERRED: f64 = 1.0;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RankLearned {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    at: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RankCheck {
+    outcome: CheckOutcome,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RankMeta {
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    learned: RankLearned,
+    #[serde(default)]
+    updated_at: Option<u64>,
+    #[serde(default)]
+    checked: Option<RankCheck>,
+    #[serde(default)]
+    superseded_by: Option<u64>,
+    #[serde(default)]
+    retired: Option<serde_json::Value>,
+    #[serde(default)]
+    stale: Option<serde_json::Value>,
+}
+
+impl RankMeta {
+    fn is_excluded(&self, kind: EntryKind) -> bool {
+        if self.superseded_by.is_some() {
+            return true;
+        }
+        match kind {
+            EntryKind::Rule => self.learned.agent.is_some() && !self.pinned && self.stale.is_some(),
+            EntryKind::Knowledge => self.stale.is_some(),
+            EntryKind::Decision => self.retired.is_some(),
+        }
+    }
+
+    fn authority_weight(&self) -> f64 {
+        if self.pinned {
+            WEIGHT_PINNED
+        } else if self
+            .checked
+            .as_ref()
+            .is_some_and(|check| check.outcome == CheckOutcome::Passed)
+        {
+            WEIGHT_VERIFIED_CHECK
+        } else if self.learned.agent.is_none() {
+            WEIGHT_PERSON
+        } else {
+            WEIGHT_INFERRED
+        }
+    }
+
+    fn recency(&self) -> u64 {
+        self.updated_at.unwrap_or(self.learned.at)
+    }
+}
+
 fn run_search(
     connection: &Connection,
-    own: &str,
     applying: &[String],
     kind: Option<EntryKind>,
     fts: &str,
@@ -245,62 +316,67 @@ fn run_search(
             keys.push(key.as_str());
         }
     }
-    let extra_own = !own.is_empty() && !keys.contains(&own);
-    let scope_clause = match (keys.is_empty(), extra_own) {
-        (false, false) => {
-            let places = vec!["?"; keys.len()].join(", ");
-            format!("e.kind IN ('rule', 'knowledge', 'decision') AND e.key IN ({places})")
-        }
-        (false, true) => {
-            let places = vec!["?"; keys.len()].join(", ");
-            format!(
-                "(e.kind = 'decision' AND e.key = ?) \
-                 OR (e.kind IN ('rule', 'knowledge', 'decision') AND e.key IN ({places}))"
-            )
-        }
-        (true, true) => "e.kind = 'decision' AND e.key = ?".to_owned(),
-        (true, false) => return Ok(Vec::new()),
-    };
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let places = vec!["?"; keys.len()].join(", ");
     let sql = format!(
-        "SELECT e.kind, e.id, -bm25(entries_fts, 1.0, 2.0, 0.6) AS score
+        "SELECT e.kind, e.id, -bm25(entries_fts, 1.0, 2.0, 0.6) AS score, e.body
          FROM entries_fts JOIN entries e ON e.rowid = entries_fts.rowid
          WHERE entries_fts MATCH ?
            AND (? IS NULL OR e.kind = ?)
-           AND ({scope_clause})
+           AND e.kind IN ('rule', 'knowledge', 'decision')
+           AND e.key IN ({places})
          ORDER BY score DESC
          LIMIT ?"
     );
+    let wanted = limit.max(1);
+    let candidate_limit = wanted.saturating_mul(4).clamp(32, 256);
     let tag = kind.map(EntryKind::tag);
     let mut values: Vec<rusqlite::types::Value> = vec![
         fts.to_owned().into(),
         tag.map(str::to_owned).into(),
         tag.map(str::to_owned).into(),
     ];
-    if extra_own {
-        values.push(own.to_owned().into());
-    }
     values.extend(keys.iter().map(|key| (*key).to_owned().into()));
-    values.push((limit.max(1) as i64).into());
+    values.push((candidate_limit as i64).into());
     let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
             row.get::<_, f64>(2)?,
+            row.get::<_, String>(3)?,
         ))
     })?;
-    let mut hits = Vec::new();
+    let mut ranked: Vec<(SearchHit, u64)> = Vec::new();
     for row in rows {
-        let (tag, id, score) = row?;
-        if let Some(kind) = EntryKind::from_tag(&tag) {
-            hits.push(SearchHit {
+        let (tag, id, raw_score, body) = row?;
+        let Some(kind) = EntryKind::from_tag(&tag) else {
+            continue;
+        };
+        let meta: RankMeta = serde_json::from_str(&body).unwrap_or_default();
+        if meta.is_excluded(kind) {
+            continue;
+        }
+        let weighted = raw_score.max(1e-6) * meta.authority_weight();
+        ranked.push((
+            SearchHit {
                 kind,
                 id: id.max(0) as u64,
-                score,
-            });
-        }
+                score: weighted,
+            },
+            meta.recency(),
+        ));
     }
-    Ok(hits)
+    ranked.sort_by(|(a, a_rec), (b, b_rec)| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b_rec.cmp(a_rec))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    ranked.truncate(wanted);
+    Ok(ranked.into_iter().map(|(hit, _)| hit).collect())
 }
 
 fn drop_entries(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<()> {
@@ -409,8 +485,8 @@ fn rows_of(held: &Held, leaving: Option<u64>) -> serde_json::Result<Vec<Fresh>> 
         held.rules.len() + held.knowledge.len() + held.decisions.len() + held.spec.receipts.len(),
     );
     for rule in held.rules.iter().filter(|rule| Some(rule.id) != leaving) {
-        let hidden =
-            rule.superseded_by.is_some() || (rule.learned.agent.is_some() && rule.stale.is_some());
+        let hidden = rule.superseded_by.is_some()
+            || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some());
         rows.push(fresh(
             EntryKind::Rule.tag(),
             rule.id,
