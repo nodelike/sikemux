@@ -515,8 +515,42 @@ pub(super) fn remember_team(core: &Core, board: &mut Board, id: u64) {
     }
 }
 
-/// Whether `card` waits on the person: its owner asked them something it is blocked on.
+/// Open, non-snoozed asks currently waiting on the person for `card`: explicitly linked
+/// `active_asks` first, else any unlinked blocking ask on its owner when in progress.
+pub(super) fn waiting_asks(core: &Core, card: &Card) -> Vec<String> {
+    if card.status == CardStatus::Done || card.dropped.is_some() {
+        return Vec::new();
+    }
+    let mut active: Vec<String> = card
+        .active_asks
+        .iter()
+        .filter(|id| (core.board_above().ask_waits_on_person)(core, id))
+        .cloned()
+        .collect();
+    if active.is_empty() && card.status == CardStatus::Progress {
+        if let Some(id) = card
+            .owner_id()
+            .and_then(|owner| (core.board_above().questions_blocking)(core, owner))
+        {
+            active.push(id);
+        }
+    }
+    active
+}
+
+/// Whether `card` waits on the person: either an explicitly linked open non-snoozed ask waits on
+/// them, or (when in progress) its owner has an unlinked blocking ask/hold waiting on them.
 pub(super) fn waits_on_person(core: &Core, card: &Card) -> bool {
+    if card.status == CardStatus::Done || card.dropped.is_some() {
+        return false;
+    }
+    if card
+        .active_asks
+        .iter()
+        .any(|id| (core.board_above().ask_waits_on_person)(core, id))
+    {
+        return true;
+    }
     card.status == CardStatus::Progress
         && card
             .owner_id()
@@ -550,6 +584,8 @@ pub(super) fn state_of(core: &Core, card: &Card) -> SliceState {
 
 pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
     let column = column_of(core, card);
+    let waiting = waiting_asks(core, card);
+    let needs_you = column == BoardColumn::Needs;
     let team = team_of(core, board, card);
     let is_goal = board.is_goal(card);
     BoardCard {
@@ -577,9 +613,11 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
         ticket: card.ticket.clone(),
         ticket_above: ticket_above(board, card),
         column,
-        question: (column == BoardColumn::Needs)
-            .then(|| (core.board_above().questions_blocking)(core, card.owner_id()?))
-            .flatten(),
+        question: waiting.first().cloned().or_else(|| {
+            needs_you
+                .then(|| (core.board_above().questions_blocking)(core, card.owner_id()?))
+                .flatten()
+        }),
         recordings: card.recordings.clone(),
         is_goal,
         display_title: display_title(core, board, card),
@@ -593,6 +631,8 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
         dropped: card.dropped.clone(),
         commits: card.commits.clone(),
         pulls: card.pulls.clone(),
+        active_asks: card.active_asks.clone(),
+        needs_you,
     }
 }
 
@@ -677,6 +717,10 @@ pub(super) fn agent_view(core: &Core, board: &Board, card: &Card, full: bool) ->
     }
     if waits_on_person(core, card) {
         fields.insert("waitingOnThePerson".into(), true.into());
+        fields.insert("needsYou".into(), true.into());
+    }
+    if !card.active_asks.is_empty() {
+        fields.insert("activeAsks".into(), json!(card.active_asks));
     }
     if let Some(dropped) = &card.dropped {
         fields.insert("dropped".into(), dropped.why.clone().into());

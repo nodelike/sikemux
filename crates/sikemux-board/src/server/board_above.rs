@@ -66,10 +66,12 @@ pub struct BoardAbove {
     pub trigger_letter: fn(String, String) -> String,
     /// Hands an agent the person's overruling of a decision as an answer.
     pub messages_overruled: for<'a> fn(&'a Arc<Core>, Overruled) -> Told<'a>,
-    /// Whether a question the agent asked the person blocks it.
+    /// Whether an unlinked question/hold the agent raised blocks it on the person.
     pub questions_blocks_on_person: fn(&Core, &str) -> bool,
-    /// The question of the agent's that blocks it on the person.
+    /// The unlinked question of the agent's that blocks it on the person.
     pub questions_blocking: fn(&Core, &str) -> Option<String>,
+    /// Whether ask/question `id` is currently open, routed to the person, and not snoozed.
+    pub ask_waits_on_person: fn(&Core, &str) -> bool,
     /// The boards changed, so open questions are looked at again.
     pub questions_boards_changed: fn(&Core),
     /// The short name a goal was given, once it has one.

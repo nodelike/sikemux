@@ -597,6 +597,9 @@ pub(super) fn repo_above() -> RepoAbove {
         memory_land_diff: memory::on_land_diff,
         peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
         peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,
+        board_ask_snooze_changed: |core, project, task_id, ask_id| {
+            board::on_ask_snooze_changed(core, project, task_id, ask_id);
+        },
     }
 }
 
@@ -634,14 +637,28 @@ pub(super) fn board_above() -> BoardAbove {
         questions_blocks_on_person: |core, agent| {
             core.harness()
                 .questions
-                .blocks_on_person_active(agent, |id| {
+                .blocks_on_person_unlinked_active(agent, |id| {
                     core.person_calls().question_snoozed_until(id).is_none()
                 })
                 || super::sign_in_asks::waiting(core, agent).is_some()
                 || core.agent_vault().has_open_for(agent)
                 || core.bug_reports().has_open_for(agent)
         },
-        questions_blocking: |core, agent| core.harness().questions.blocking(agent),
+        questions_blocking: |core, agent| {
+            core.harness().questions.blocking_unlinked(agent, |id| {
+                core.person_calls().question_snoozed_until(id).is_none()
+            })
+        },
+        ask_waits_on_person: |core, id| {
+            if core.harness().questions.is_open(id) {
+                core.harness().questions.waits_on_person_id(id, |qid| {
+                    core.person_calls().question_snoozed_until(qid).is_none()
+                })
+            } else {
+                super::person_calls::open_call(core, id)
+                    .is_some_and(|call| !call.snoozed() && !call.is_forwarded())
+            }
+        },
         questions_boards_changed: |core| core.harness().questions.boards_changed(),
         goal_title: |core, project, card| core.goal_summaries().title(project, card),
         goal_name_new: goal_summary::name_new,

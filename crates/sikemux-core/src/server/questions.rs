@@ -397,6 +397,8 @@ fn open(
             approval: asked.approval,
             dialog: asked.dialog,
             holds: Vec::new(),
+            task_id: asked.task_id,
+            work_id: asked.work_id,
         })
         .collect();
     let mut state = core.harness().questions.state.locked();
@@ -579,6 +581,12 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         },
         None => (None, None),
     };
+    let project_path = super::caller::project_of(core, request);
+    let subject_agent = about
+        .as_ref()
+        .map(|about| about.agent_id.as_str())
+        .unwrap_or(&agent_id);
+    let (task_id, work_id) = resolve_work_link(core, &project_path, subject_agent, params)?;
     let inherited_tab_id = if tab_id_param.is_none() {
         held_question.as_deref().and_then(|id| {
             core.harness()
@@ -643,6 +651,8 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             front,
             approval: None,
             dialog: None,
+            task_id,
+            work_id,
         }],
     );
     let question = match opened {
@@ -654,6 +664,9 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             return Err(error);
         }
     };
+    if let Some(linked_task) = question.task_id {
+        super::board::link_ask(core, &question.project, linked_task, &question.id);
+    }
     link_pages(core, &question).await;
     if let Some(target) = resolved_teammate {
         {
@@ -701,6 +714,12 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
                 state.open.retain(|open| open.id != question.id);
                 questions.changed(&mut state);
                 drop(state);
+                super::board::on_ask_withdrawn(
+                    core,
+                    &question.project,
+                    question.task_id,
+                    &question.id,
+                );
                 escalation::tell_calls(core);
                 return Err(error.message);
             }
@@ -736,6 +755,12 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     });
     if let (Some(call_tab), Some(object)) = (&question.tab, answer.as_object_mut()) {
         object.insert("tabId".into(), json!(call_tab.tab_id));
+    }
+    if let (Some(linked_task), Some(object)) = (question.task_id, answer.as_object_mut()) {
+        object.insert("taskId".into(), json!(linked_task));
+    }
+    if let (Some(linked_work), Some(object)) = (&question.work_id, answer.as_object_mut()) {
+        object.insert("workId".into(), json!(linked_work));
     }
     Ok(answer)
 }
@@ -830,6 +855,7 @@ async fn edit(
     let question = match edited {
         Ok(question) => question,
         Err((question, held_withdrawn)) => {
+            super::board::on_ask_withdrawn(core, &question.project, question.task_id, &question.id);
             if let Some(lead) = question.lead_id() {
                 messages::withdraw(core, lead, &question.id);
             }
@@ -837,6 +863,7 @@ async fn edit(
                 release_takeover_tab(core, &call_tab.tab_id).await;
             }
             for held in &held_withdrawn {
+                super::board::on_ask_withdrawn(core, &held.project, held.task_id, &held.id);
                 if let Some(lead) = held.lead_id() {
                     messages::withdraw(core, lead, &held.id);
                 }
@@ -886,6 +913,64 @@ fn own_call(open: &[Question], agent_id: &str, wanted: &str) -> Result<usize, St
         }
         _ => Err("several open calls of yours have that title: edit one by its id".into()),
     }
+}
+
+/// Resolves optional Plane 2 -> Plane 1 linkage (`task` / `taskId` / `workId`) on `ask`.
+///
+/// If an explicit board task number is supplied, verifies it exists on the project's board.
+/// If neither `task`/`taskId` nor `workId` is supplied, auto-links to `subject_agent`'s active
+/// open working card on `project`, if one exists.
+fn resolve_work_link(
+    core: &Core,
+    project: &str,
+    subject_agent: &str,
+    params: &Value,
+) -> Result<(Option<u64>, Option<String>), String> {
+    let parse_task_number = |value: &Value, key: &str| -> Result<u64, String> {
+        let id = match value {
+            Value::Number(num) => num.as_u64(),
+            Value::String(text) => text
+                .trim()
+                .trim_start_matches('#')
+                .strip_prefix("work:")
+                .or_else(|| Some(text.trim().trim_start_matches('#')))
+                .and_then(|raw| raw.parse::<u64>().ok()),
+            _ => None,
+        };
+        id.filter(|id| *id > 0)
+            .ok_or_else(|| format!("{key} must be a positive task number, such as 3"))
+    };
+
+    let explicit_task = match params.get("task").or_else(|| params.get("taskId")) {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_task_number(value, "task")?),
+    };
+    let explicit_work = text_param(params, "workId", 64)?;
+
+    let parsed_from_work = explicit_work.as_deref().and_then(|raw| {
+        let trimmed = raw.trim();
+        let digits = trimmed
+            .strip_prefix("work:")
+            .or_else(|| trimmed.strip_prefix('#'))
+            .unwrap_or(trimmed);
+        digits.parse::<u64>().ok().filter(|id| *id > 0)
+    });
+
+    let mut task_id = explicit_task.or(parsed_from_work);
+    if let Some(id) = explicit_task {
+        if !project.is_empty() && !super::board::card_exists(core, project, id) {
+            return Err(format!("There is no task #{id} on this project's board"));
+        }
+    } else if let Some(id) = task_id {
+        if project.is_empty() || !super::board::card_exists(core, project, id) {
+            task_id = None;
+        }
+    } else if explicit_work.is_none() && !project.is_empty() {
+        task_id = super::board::working_card_id(core, project, subject_agent);
+    }
+
+    let work_id = explicit_work.or_else(|| task_id.map(|id| format!("#{id}")));
+    Ok((task_id, work_id))
 }
 
 /// The `link` of an ask.
@@ -1083,6 +1168,8 @@ pub(crate) fn put_to_person(
             front: None,
             approval: Some(approval),
             dialog: None,
+            task_id: None,
+            work_id: None,
         }],
     )
     .map(drop)
@@ -1118,6 +1205,8 @@ pub(crate) fn ask_for_dialog(
             front: None,
             approval: None,
             dialog: Some(dialog),
+            task_id: None,
+            work_id: None,
         }],
     )
     .map(drop)
@@ -1184,6 +1273,8 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
                 front: None,
                 approval: None,
                 dialog: None,
+                task_id: None,
+                work_id: None,
             })
         })
         .collect();

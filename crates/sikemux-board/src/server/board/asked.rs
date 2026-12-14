@@ -160,6 +160,8 @@ impl Board {
             commits: Vec::new(),
             pulls: Vec::new(),
             asked: Some(asked),
+            active_asks: Vec::new(),
+            status_before_ask: None,
         });
         self.places.take();
         id

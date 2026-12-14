@@ -503,6 +503,8 @@ fn sample_device_view() -> DeviceView {
         deck_release_at: None,
         outbound_hold: false,
         work: None,
+        task_id: None,
+        work_id: None,
     };
 
     DeviceView {

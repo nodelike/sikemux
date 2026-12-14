@@ -246,6 +246,10 @@ async fn agent_read_resolves_teammate_first_name_at_prefix_case_and_ambiguity() 
                 dropped: None,
                 asked: false,
                 proof: None,
+                task_id: Some(42),
+                work_id: Some("#42".into()),
+                ask_ids: Vec::new(),
+                needs_you: false,
             }],
             decisions: vec![],
             active: vec![SharedAgentIntent {

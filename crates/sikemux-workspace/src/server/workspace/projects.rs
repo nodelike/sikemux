@@ -895,7 +895,11 @@ pub fn remove_project(core: &Core, params: RemoveProjectParams) -> CoreResult<()
 /// Renames, pins or moves a project to a space.
 pub fn update_project(core: &Core, params: UpdateProjectParams) -> CoreResult<ProjectInfo> {
     let picks_changed = params.patch.contains_key("codeHosts");
+    let space_changed = params.patch.contains_key("space");
     let project = core.workspaces().update_project(&params.id, params.patch)?;
+    if space_changed {
+        (core.workspace_above().projects_changed)(core);
+    }
     if let (true, Some(core)) = (picks_changed, core.arc()) {
         (core.workspace_above().code_hosts_picked)(&core, &project.path.to_string_lossy());
     }
@@ -940,7 +944,9 @@ pub fn sort_projects(
 }
 
 pub fn set_spaces(core: &Core, params: SpacesParams) -> CoreResult<()> {
-    core.workspaces().set_spaces(params.spaces)
+    core.workspaces().set_spaces(params.spaces)?;
+    (core.workspace_above().projects_changed)(core);
+    Ok(())
 }
 
 /// Keeps the mode agents start in, and offers the launchers in it.

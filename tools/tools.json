@@ -2380,7 +2380,9 @@
         "page": {"description": "Page id picturing it", "type": "string", "minLength": 32, "maxLength": 32},
         "pages": {"description": "Page ids in order; on edit, replaces list", "type": "array", "maxItems": 6, "items": {"type": "string", "minLength": 32, "maxLength": 32}},
         "edit": {"description": "Open call's questionId to edit in place", "type": "string", "minLength": 1, "maxLength": 64},
-        "withdraw": {"description": "With edit: take the call back", "type": "boolean"}
+        "withdraw": {"description": "With edit: take the call back", "type": "boolean"},
+        "task": {"description": "Linked board task number", "type": "integer", "minimum": 1},
+        "workId": {"description": "Linked work identifier (e.g. #7)", "type": "string", "minLength": 1, "maxLength": 64}
       },
       "required": []
     },

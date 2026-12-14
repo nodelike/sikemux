@@ -14,6 +14,7 @@ pub(crate) fn lead_answered(
     let Some(question) = core.harness().questions.take_answered(lead, agent_id, id) else {
         return;
     };
+    crate::server::board::on_ask_answered(core, &question.project, question.task_id, &question.id);
     crate::server::board::goal::keep_settled(
         core,
         crate::server::board::goal::Settled {
@@ -188,6 +189,14 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
         core.harness().questions.changed(&mut state);
         taken
     };
+    for (question, ..) in &taken {
+        crate::server::board::on_ask_answered(
+            core,
+            &question.project,
+            question.task_id,
+            &question.id,
+        );
+    }
     let reopen = |questions: Vec<Question>| {
         let mut state = core.harness().questions.state.locked();
         state.answered.retain(|answered| {
@@ -195,8 +204,22 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 .iter()
                 .any(|question| question.id == answered.question.id)
         });
+        let relink: Vec<(String, u64, String)> = questions
+            .iter()
+            .filter_map(|question| {
+                Some((
+                    question.project.clone(),
+                    question.task_id?,
+                    question.id.clone(),
+                ))
+            })
+            .collect();
         state.open.extend(questions);
         core.harness().questions.changed(&mut state);
+        drop(state);
+        for (project, task_id, ask_id) in relink {
+            crate::server::board::link_ask(core, &project, task_id, &ask_id);
+        }
     };
     // Each answer as the asker gets it, with what was done about it when that is not the answer itself.
     let mut letters: Vec<Letter> = Vec::new();
@@ -532,6 +555,8 @@ mod answer_integrity_tests {
             relay_taken: false,
             undelivered: None,
             dialog: None,
+            task_id: None,
+            work_id: None,
         };
         let mut state = core.harness().questions.state.locked();
         state.open.push(question);

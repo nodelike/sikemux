@@ -15,6 +15,47 @@ pub struct ProjectTasks {
     pub asked: Option<TeammateAsks>,
 }
 
+impl ProjectTasks {
+    /// Count of distinct items waiting on the person without double-counting linked `(Work, Ask)`
+    /// pairs: every active ask in `ForYou` counts once, plus any `needs_you` work item whose
+    /// blocking asks are not already represented by an open `ForYou` ask row.
+    pub fn needs_you_count(&self) -> usize {
+        let mut represented_asks: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        let mut represented_tasks: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
+        let mut count = 0usize;
+        for row in &self.rows {
+            if let TaskOf::Call { id } = &row.of {
+                if row.section == TaskSection::ForYou {
+                    count += 1;
+                    represented_asks.insert(id.as_str());
+                    if let Some(task_id) = row.task_id {
+                        represented_tasks.insert(task_id);
+                    }
+                }
+            }
+        }
+        for row in &self.rows {
+            if let TaskOf::Task { id } = &row.of {
+                if !row.needs_you {
+                    continue;
+                }
+                let covered_by_task = represented_tasks.contains(id);
+                let covered_by_ask = !row.ask_ids.is_empty()
+                    && row
+                        .ask_ids
+                        .iter()
+                        .all(|ask_id| represented_asks.contains(ask_id.as_str()));
+                if !covered_by_task && !covered_by_ask {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeammateTask {
@@ -112,6 +153,18 @@ pub struct TaskRow {
     pub asked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<crate::proof::ProofBadge>,
+    /// Linked board task number (set on `Task` rows and on `Call` rows linked to a board task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    /// Optional work identifier linked to this row (e.g. `"#7"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// Open, non-snoozed ask IDs currently waiting on the person for this row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask_ids: Vec<String>,
+    /// True when this row currently needs the person (derived from active, non-snoozed asks).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_you: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
