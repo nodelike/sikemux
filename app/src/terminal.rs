@@ -122,6 +122,8 @@ pub struct Terminals {
     views: RefCell<HashMap<TermKey, Entity<TerminalView>>>,
     /// Text handed to a terminal before its first screen came, typed once it does.
     held: HashMap<TermKey, String>,
+    /// Sessions whose PTY is gone on their host, so redraws stop trying to re-attach them.
+    missing: HashSet<TermKey>,
 }
 
 /// One terminal as a view of its own, which the stage keeps as last drawn until it changes.
@@ -438,11 +440,18 @@ impl Terminals {
     }
 
     pub fn apply(&mut self, session: TermKey, screenful: Screenful, cx: &mut App) {
+        if matches!(screenful, Screenful::Missing) {
+            self.missing.insert(session);
+            self.open.remove(&session);
+            self.held.remove(&session);
+            return;
+        }
         let Some(terminal) = self.open.get_mut(&session) else {
             return;
         };
         match screenful {
             Screenful::Frame(frame) => {
+                self.missing.remove(&session);
                 if frame.header.epoch != terminal.screen.header.epoch {
                     terminal.history.clear();
                     terminal.pages_asked.clear();
@@ -526,6 +535,7 @@ impl Terminals {
                     find.found = found;
                 }
             }
+            Screenful::Missing => {}
         }
     }
 
@@ -560,10 +570,20 @@ impl Terminals {
 
     /// Attaches again after the connection came back, from a blank screen.
     pub fn reattach(&mut self, asks: &mpsc::UnboundedSender<Ask>) {
+        self.missing.clear();
         for (session, terminal) in &mut self.open {
             terminal.reset();
             let _ = asks.send(routed(&self.places, *session, TerminalAsk::Attach));
         }
+    }
+
+    pub fn clear_missing(&mut self, place: &Place) {
+        let places = self.places.get_mut().clone();
+        self.missing.retain(|key| {
+            places
+                .get(usize::from(key.place))
+                .is_none_or(|known| known != place)
+        });
     }
 
     /// Lets go of terminals whose sessions are gone from their host.
@@ -579,16 +599,37 @@ impl Terminals {
                 .cloned()
                 .unwrap_or_default()
         };
+        self.missing.retain(|key| !live(&place(key), key.session));
         self.views
             .get_mut()
             .retain(|key, _| live(&place(key), key.session));
         self.open.retain(|session, _| {
             let keep = live(&place(session), session.session);
-            if !keep {
+            if !keep && !self.missing.contains(session) {
                 let _ = asks.send(routed(&self.places, *session, TerminalAsk::Detach));
             }
             keep
         });
+    }
+}
+
+#[cfg(test)]
+mod missing_tests {
+    use super::*;
+
+    #[test]
+    fn keep_retains_missing_sessions_until_live_again() {
+        let mut terminals = Terminals::default();
+        let key = terminals.key(&Place::This, 1_797_024_901_704);
+        terminals.missing.insert(key);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        terminals.keep(|_, _| false, &tx);
+        assert!(terminals.missing.contains(&key));
+        assert!(rx.try_recv().is_err());
+
+        terminals.keep(|_, id| id == key.session, &tx);
+        assert!(!terminals.missing.contains(&key));
     }
 }
 
@@ -604,6 +645,12 @@ pub fn pane(
         return div().into_any_element();
     };
     let id = bench.terminals.key(place, session);
+    if bench.terminals.missing.contains(&id) {
+        return div()
+            .id(("terminal", id.session))
+            .size_full()
+            .into_any_element();
+    }
     let view = bench
         .terminals
         .views
@@ -628,6 +675,12 @@ fn draw(
     window: &Window,
     cx: &App,
 ) -> AnyElement {
+    if bench.terminals.missing.contains(&id) {
+        return div()
+            .id(("terminal", id.session))
+            .size_full()
+            .into_any_element();
+    }
     let this = this.clone();
     let mut pane = div()
         .id(("terminal", id.session))
