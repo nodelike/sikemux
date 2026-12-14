@@ -222,7 +222,7 @@ pub(super) async fn reopen_here(
         provider: ran.provider.clone(),
         model: None,
         effort: None,
-        title: None,
+        title: ran.title.clone(),
         reports: params.reports,
         cwd: resumed.cwd,
         prompt: params.prompt,

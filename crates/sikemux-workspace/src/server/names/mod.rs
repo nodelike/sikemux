@@ -529,6 +529,16 @@ impl Names {
             .map(Entry::view)
     }
 
+    /// The last known title or lead-assigned task title of an open agent.
+    pub fn task(&self, agent_id: &str) -> Option<String> {
+        self.book
+            .locked()
+            .agents
+            .iter()
+            .find(|entry| entry.agent_id == agent_id)
+            .and_then(|entry| entry.title.clone().or_else(|| entry.task.clone()))
+    }
+
     /// The names of the agents in `agent_ids`, each with the agent that
     /// started it.
     pub fn of(&self, agent_ids: &HashSet<String>) -> Vec<AgentName> {
@@ -857,7 +867,7 @@ impl Names {
                 project: entry.project.clone(),
                 profile: entry.profile.clone(),
                 terminal: entry.terminal,
-                title: entry.title.clone(),
+                title: entry.title.clone().or_else(|| entry.task.clone()),
             });
         }
         book.closed_sessions
@@ -1226,7 +1236,7 @@ impl Book {
                         project: entry.project.clone(),
                         profile: entry.profile.clone(),
                         terminal: entry.terminal,
-                        title: entry.title.clone(),
+                        title: entry.title.clone().or_else(|| entry.task.clone()),
                     },
                     name: Some(entry.name.clone()),
                     lead: entry.parent.clone(),

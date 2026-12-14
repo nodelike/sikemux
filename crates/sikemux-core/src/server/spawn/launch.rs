@@ -239,6 +239,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         error.to_string()
     })?;
     if let Some(title) = plan.title {
+        chat.feed.set_title(&title);
         super::super::workspace::retitle(core, &plan.agent_id, Some(title), false);
     }
     core.changed(What::Event(&Event::ChatBegun { chat: chat.info() }));

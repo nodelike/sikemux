@@ -808,6 +808,19 @@ pub fn retitle(core: &Core, agent_id: &str, title: Option<String>, stand_in: boo
     if let Some(title) = title {
         if core.workspaces().note_title(agent_id, &title, stand_in) {
             (core.workspace_above().title_moved)(core);
+        } else if !stand_in
+            && core.workspaces().agent(agent_id).is_none()
+            && core.names().get(agent_id).is_some()
+        {
+            let trimmed = title.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('/')
+                && !sikemux_fold::is_envelope_title(trimmed)
+            {
+                core.names()
+                    .note_look(agent_id, None, Some(trimmed.to_owned()));
+                (core.workspace_above().title_moved)(core);
+            }
         }
         if let Some(own) = core.workspaces().own_title(agent_id).filter(|_| !stand_in) {
             (core.workspace_above().chat_titled)(core, agent_id, &own);

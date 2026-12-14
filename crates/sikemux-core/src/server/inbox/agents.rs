@@ -90,6 +90,24 @@ pub(crate) fn foreign_shown(core: &Core, foreign: &Foreign) -> AgentShown {
     if let Some(held) = held {
         shown.project = Some(held.id);
     }
+    if !shown.titled {
+        if let Some(title) = core
+            .names()
+            .task(&foreign.agent_id)
+            .and_then(|task| crate::server::chat::feed::title(&task))
+            .filter(|title| !title.starts_with('/'))
+        {
+            shown.title = title;
+            shown.titled = true;
+        }
+    }
+    shown.face = if core.faces().style().on {
+        shown
+            .face
+            .or_else(|| core.faces().of_closed(&shown.agent_id))
+    } else {
+        None
+    };
     shown
 }
 
