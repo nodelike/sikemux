@@ -1707,7 +1707,8 @@ fn on_this_desk(bench: &Workbench, agent: &str, cx: &Context<Workbench>) -> impl
 }
 
 /// The desk's two corner buttons: the calls waiting on the person, with their count, and the
-/// tasks. Pressing the lit one goes back to the desk's tabs.
+/// tasks. Pressing the lit one goes back to the desk's tabs, except that the lit calls button
+/// leaves a single open call for the full list first.
 pub(super) fn kinds(
     bench: &Workbench,
     agent: &str,
@@ -1715,6 +1716,8 @@ pub(super) fn kinds(
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let calls = crate::calls::waiting_on_desk(bench, agent, cx);
+    let one_call_open =
+        (bench.desks.read(cx).call_pages.get(agent)).is_some_and(|page| page.read(cx).shows_one());
     let thumb_radius = (radius_3() - px(SWITCH_INSET)).max(px(0.));
     let mut row = div().flex().items_center().gap(px(KIND_GAP));
     for (id, icon, label, kind, count) in [
@@ -1733,7 +1736,12 @@ pub(super) fn kinds(
         };
         let spot = format!("desk-kind-{agent}-{id}");
         let agent = agent.to_owned();
-        let next = if shown == kind { DeskKind::Pages } else { kind };
+        let leaves_one_call = kind == DeskKind::Calls && one_call_open;
+        let next = if shown == kind && !leaves_one_call {
+            DeskKind::Pages
+        } else {
+            kind
+        };
         row = row.child(
             div()
                 .relative()
@@ -1746,8 +1754,9 @@ pub(super) fn kinds(
                         .thumb()
                         .radius(thumb_radius)
                         .pressed(shown == kind)
-                        .on_click(cx.listener(move |bench, _, _, cx| {
-                            bench.show_desk_kind(&agent, next, cx)
+                        .on_click(cx.listener(move |bench, _, _, cx| match next {
+                            DeskKind::Calls => bench.show_calls(&agent, cx),
+                            next => bench.show_desk_kind(&agent, next, cx),
                         })),
                 )
                 .when(kind == DeskKind::Calls && count > 0, |button| {

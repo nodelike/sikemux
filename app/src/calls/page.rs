@@ -141,6 +141,10 @@ impl Page {
         cx.notify();
     }
 
+    pub(crate) fn shows_one(&self) -> bool {
+        self.detail.is_some()
+    }
+
     pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
         self.detail = None;
         self.detail_was_active = false;
@@ -574,15 +578,15 @@ impl Workbench {
                 let target = self.root_desk_of(&desk).unwrap_or(desk);
                 if !self.is_child_agent(&target) {
                     self.open_agent(&target, cx);
+                    self.show_calls(&target, cx);
                     let page = crate::desk::call_page(self, &target, cx);
                     page.update(cx, |page, cx| page.open_detail(id, cx));
-                    self.show_calls(&target, cx);
                 }
             }
             None => {
+                self.show_calls(agent, cx);
                 let page = crate::desk::call_page(self, agent, cx);
                 page.update(cx, |page, cx| page.open_detail(id, cx));
-                self.show_calls(agent, cx);
             }
         }
     }

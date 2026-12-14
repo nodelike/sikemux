@@ -737,9 +737,12 @@ impl Workbench {
         })
     }
 
-    /// Turns the agent's desk to the calls its chat lists, bringing the desk out if it is
-    /// closed.
+    /// Turns the agent's desk to the full list of calls its chat lists, leaving any single
+    /// call left open there, and brings the desk out if it is closed.
     pub(crate) fn show_calls(&mut self, agent: &str, cx: &mut Context<Self>) {
+        if let Some(page) = self.desks.read(cx).call_pages.get(agent).cloned() {
+            page.update(cx, |page, cx| page.back_to_list(cx));
+        }
         self.show_desk_kind(agent, DeskKind::Calls, cx);
     }
 
