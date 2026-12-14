@@ -748,6 +748,7 @@ pub const EARLIER_URI: &str = "sikemux://earlier/";
 pub const WOKEN_URI: &str = "sikemux://woken/";
 pub const ARTIFACT_URI: &str = "sikemux://artifact/";
 pub const ELEMENT_URI: &str = "sikemux://element/";
+pub const QUOTE_URI: &str = "sikemux://quote/";
 pub const CALL_URI: &str = "sikemux://call/";
 pub const STASH_URI: &str = "sikemux://stash/";
 pub const REPLY_URI: &str = "sikemux://reply/";

@@ -842,6 +842,29 @@ impl Workbench {
         (!received_chat).then(|| crate::calls::reply::page_owner(page, agent))
     }
 
+    /// Hands words picked on the artifact in `tab_id` to the composer under it as a quote, with
+    /// the keys in its draft for a note on them.
+    pub(crate) fn quote_on_page(
+        &mut self,
+        agent: &str,
+        tab_id: &str,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.artifact_composer(agent, tab_id, cx) else {
+            return;
+        };
+        let Some(crate::calls::reply::About::Page { id, .. }) =
+            crate::calls::reply::About::of(&owner)
+        else {
+            return;
+        };
+        let title = self.page_title(agent, id, cx).unwrap_or_default();
+        let quote = quote_context(&title, id, words);
+        self.attach_context(&owner, quote, window, cx);
+    }
+
     pub(crate) fn page_has_draft(&self, page_id: &str, agent: &str, cx: &App) -> bool {
         let owner = crate::calls::reply::page_owner(page_id, agent);
         if self
@@ -1244,6 +1267,26 @@ impl Workbench {
                 eprintln!("sikemux: the desk's browser refused: {error}");
             }
         }
+    }
+}
+
+/// The quote of `words` from artifact `id`: a short chip for the person, every word for the agent.
+fn quote_context(title: &str, id: &str, words: &str) -> sikemux_wire::protocol::ChatContext {
+    const CHIP: usize = 60;
+    let flat = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chip = match flat.char_indices().nth(CHIP) {
+        Some((cut, _)) => format!("“{}…”", flat.get(..cut).unwrap_or(&flat).trim_end()),
+        None => format!("“{flat}”"),
+    };
+    let quoted: String = words.lines().map(|line| format!("> {line}\n")).collect();
+    sikemux_wire::protocol::ChatContext {
+        uri: format!(
+            "{}{id}/{}",
+            sikemux_view::chat::QUOTE_URI,
+            uuid::Uuid::new_v4().simple()
+        ),
+        title: chip,
+        text: format!("Quoted from the artifact \"{title}\" (page id {id}):\n{quoted}"),
     }
 }
 

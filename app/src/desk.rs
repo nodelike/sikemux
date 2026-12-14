@@ -401,6 +401,12 @@ pub(crate) enum Heard {
         agent: String,
         paths: Vec<PathBuf>,
     },
+    /// Words picked on the artifact in `tab` on `agent`'s desk, for the composer under it.
+    Quoted {
+        agent: String,
+        tab: String,
+        words: String,
+    },
 }
 
 impl Desks {

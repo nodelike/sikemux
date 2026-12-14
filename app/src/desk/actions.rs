@@ -233,6 +233,9 @@ impl Workbench {
             Heard::DroppedFiles { agent, paths } => {
                 self.open_dropped_files_on_desk(&agent, paths, cx);
             }
+            Heard::Quoted { agent, tab, words } => {
+                self.quote_on_page(&agent, &tab, &words, window, cx)
+            }
         }
     }
 

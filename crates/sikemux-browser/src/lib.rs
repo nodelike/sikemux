@@ -28,6 +28,7 @@ pub mod page_view;
 mod person;
 pub mod pins;
 mod preview;
+mod quote;
 mod recording;
 pub mod snip;
 pub mod stream;

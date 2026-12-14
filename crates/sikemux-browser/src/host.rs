@@ -24,6 +24,8 @@ pub trait Host: Send + Sync + 'static {
     fn takeover_tab_closed(&self, _owner_agent_id: &str, _tab_id: &str) {}
     /// Local files dropped onto a tab's page that the page itself did not consume.
     fn dropped_files(&self, _agent_id: &str, _paths: Vec<PathBuf>) {}
+    /// Words picked on the artifact in a tab, for the composer under it.
+    fn quoted(&self, _agent_id: &str, _tab_id: &str, _words: String) {}
 }
 
 /// Why a browser call failed, in the same kinds the app reports.
