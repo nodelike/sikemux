@@ -246,14 +246,14 @@ impl Workbench {
         );
     }
 
-    /// Puts a token at the caret of `agent`'s draft that quotes the answer `message`, or the
-    /// part of it `part` names, and puts the keys in the draft. Quoting the same words again
-    /// takes their token out.
+    /// Puts a token at the caret of `agent`'s draft that quotes `message`, all of it or the part
+    /// `quoted` names, and puts the keys in the draft. Quoting the same words again takes their
+    /// token out.
     pub fn reply_to(
         &mut self,
         agent: &str,
         message: &str,
-        part: Option<&str>,
+        quoted: Quoted,
         quote: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -261,9 +261,9 @@ impl Workbench {
         let Some(composing) = self.composing_mut(agent) else {
             return;
         };
-        let uri = match part {
-            Some(part) => format!("{REPLY_URI}{message}#{part}"),
-            None => format!("{REPLY_URI}{message}"),
+        let uri = match quoted {
+            Quoted::Part(part) => format!("{REPLY_URI}{message}#{part}"),
+            Quoted::Answer | Quoted::Prompt => format!("{REPLY_URI}{message}"),
         };
         let draft = composing.draft.clone();
         let held = (draft.read(cx).tokens().iter())
@@ -312,7 +312,11 @@ impl Workbench {
                     uri.clone(),
                     ChatContext {
                         uri,
-                        title: "Earlier answer".to_owned(),
+                        title: match quoted {
+                            Quoted::Prompt => "Earlier prompt",
+                            Quoted::Answer | Quoted::Part(_) => "Earlier answer",
+                        }
+                        .to_owned(),
                         text: quote,
                     },
                 );
@@ -421,6 +425,17 @@ impl Composing {
         self.context = draft.context;
         self.tracked_context = draft.tracked_context;
     }
+}
+
+/// What of a message a reply quotes.
+#[derive(Clone, Copy)]
+pub enum Quoted<'a> {
+    /// All of the person's own prompt.
+    Prompt,
+    /// All of an agent's answer.
+    Answer,
+    /// One part of an agent's answer.
+    Part(&'a str),
 }
 
 #[cfg(test)]
