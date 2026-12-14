@@ -241,6 +241,9 @@ pub struct Chat {
     announcer: Entity<announce::Announcer>,
     calls: Entity<crate::calls::InChat>,
     pub target: Target,
+    /// Host whose layout strip holds this chat's tab (may differ from `target.place()` for
+    /// a linked-host worker opened in its lead's project strip).
+    pub tab_place: crate::hosts::Place,
     pub(crate) state: Option<ChatHead>,
     head_moved: bool,
     reader: Entity<Reading>,
@@ -292,6 +295,7 @@ impl Chat {
         provider: &str,
         bench: WeakEntity<Workbench>,
         target: Target,
+        tab_place: crate::hosts::Place,
         cards: Entity<crate::calls::Cards>,
         vault_signal: &Entity<()>,
         cx: &mut App,
@@ -435,6 +439,7 @@ impl Chat {
             announcer: cx.new(|_| announce::Announcer::default()),
             calls,
             target,
+            tab_place,
             _rows: [emptied, rows_changed],
             state: None,
             head_moved: false,

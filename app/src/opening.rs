@@ -1488,6 +1488,20 @@ fn agent_project_in(view: &DeviceView, id: &str) -> Option<String> {
         })
 }
 
+fn remote_worker_project_in(view: &DeviceView, id: &str) -> Option<String> {
+    let raw = view
+        .inbox
+        .remote_agents
+        .iter()
+        .find(|worker| worker.shown.agent_id == id)
+        .and_then(|worker| worker.shown.project.as_deref())?;
+    view.workspace
+        .projects
+        .iter()
+        .find(|held| held.id == raw || held.path.to_string_lossy() == raw)
+        .map(|held| held.id.clone())
+}
+
 fn resolve_open_agent(
     id: &str,
     shown: Option<&DeviceView>,
@@ -1499,7 +1513,13 @@ fn resolve_open_agent(
     if let Some(project) = shown.and_then(|view| agent_project_in(view, id)) {
         return OpenAgentPlan::InFront { project };
     }
+    if let Some(project) = shown.and_then(|view| remote_worker_project_in(view, id)) {
+        return OpenAgentPlan::InFront { project };
+    }
     if let Some(project) = this_view.and_then(|view| agent_project_in(view, id)) {
+        return OpenAgentPlan::OnThis { project };
+    }
+    if let Some(project) = this_view.and_then(|view| remote_worker_project_in(view, id)) {
         return OpenAgentPlan::OnThis { project };
     }
     if let Some((host, reached, project)) = hosts.iter().find_map(|(host, reached, view)| {
@@ -1507,6 +1527,19 @@ fn resolve_open_agent(
             (*host).to_owned(),
             *reached,
             agent_project_in((*view)?, id)?,
+        ))
+    }) {
+        return OpenAgentPlan::OnHost {
+            host,
+            project,
+            reached,
+        };
+    }
+    if let Some((host, reached, project)) = hosts.iter().find_map(|(host, reached, view)| {
+        Some((
+            (*host).to_owned(),
+            *reached,
+            remote_worker_project_in((*view)?, id)?,
         ))
     }) {
         return OpenAgentPlan::OnHost {
@@ -1545,19 +1578,31 @@ fn resolve_open_agent(
                     view.workspace
                         .projects
                         .iter()
-                        .flat_map(|held| &held.copies)
-                        .chain(
+                        .find_map(|held| {
+                            let held_matches =
+                                held.id == project || held.path.to_string_lossy() == project;
+                            held.copies
+                                .iter()
+                                .find(|copy| {
+                                    copy.host == host
+                                        && (held_matches
+                                            || copy.project == project
+                                            || copy.path.to_string_lossy() == project)
+                                })
+                                .map(|copy| copy.project.clone())
+                        })
+                        .or_else(|| {
                             view.workspace
                                 .elsewhere
                                 .iter()
-                                .flat_map(|held| &held.copies),
-                        )
-                        .find(|copy| {
-                            copy.host == host
-                                && (copy.project == project
-                                    || copy.path.to_string_lossy() == project)
+                                .flat_map(|held| &held.copies)
+                                .find(|copy| {
+                                    copy.host == host
+                                        && (copy.project == project
+                                            || copy.path.to_string_lossy() == project)
+                                })
+                                .map(|copy| copy.project.clone())
                         })
-                        .map(|copy| copy.project.clone())
                 })
                 .unwrap_or_else(|| project.to_owned());
             return OpenAgentPlan::OnHost {
@@ -1786,6 +1831,85 @@ mod tests {
             plan,
             OpenAgentPlan::Reopen {
                 place: Place::Account("throne".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn clicking_remote_worker_remapped_to_local_project_opens_in_front_without_switching_host() {
+        let mut throne = empty_view();
+        throne.workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "throne-sikemux",
+                "name": "sikemux",
+                "path": "/Users/nodelike/proj/pers/sikemux",
+                "createdAt": 1,
+            }))
+            .expect("throne project"),
+        );
+        let worker: RemoteAgent = serde_json::from_value(json!({
+            "agentId": "agent-osaragi",
+            "name": "Osaragi",
+            "cli": "claude",
+            "title": "Osaragi work",
+            "status": "working",
+            "group": "working",
+            "label": "Working",
+            "unread": false,
+            "subagents": 0,
+            "tasks": 0,
+            "busy": true,
+            "failed": false,
+            "background": false,
+            "activeAt": null,
+            "project": "throne-sikemux",
+            "lead": "agent-chief",
+            "host": "temple",
+            "hostId": "temple",
+            "reachable": true,
+        }))
+        .expect("remote worker");
+        throne.inbox.remote_agents.push(worker);
+
+        let mut temple = empty_view();
+        temple.workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "temple-pptx",
+                "name": "feat-2-pm-executive-workflow-pptx",
+                "path": "/home/nodelike/proj/feat-2-pm-executive-workflow-pptx",
+                "createdAt": 1,
+            }))
+            .expect("temple project"),
+        );
+
+        let hosts = [("temple", true, Some(&temple))];
+        let plan = resolve_open_agent(
+            "agent-osaragi",
+            Some(&throne),
+            Some(&throne),
+            &hosts,
+            Some("throne"),
+            &Place::Account("temple".to_owned()),
+        );
+        assert_eq!(
+            plan,
+            OpenAgentPlan::InFront {
+                project: "throne-sikemux".to_owned(),
+            }
+        );
+
+        let from_other_host = resolve_open_agent(
+            "agent-osaragi",
+            Some(&temple),
+            Some(&throne),
+            &hosts,
+            Some("throne"),
+            &Place::Account("temple".to_owned()),
+        );
+        assert_eq!(
+            from_other_host,
+            OpenAgentPlan::OnThis {
+                project: "throne-sikemux".to_owned(),
             }
         );
     }

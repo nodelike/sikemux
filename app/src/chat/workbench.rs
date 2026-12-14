@@ -79,7 +79,7 @@ impl Workbench {
         let place = match About::of(agent) {
             Some(About::Page { agent, .. }) => return self.chat_target(agent),
             Some(About::Call(call)) => self.call_at(call).map(|(place, _)| place),
-            None => None,
+            None => self.agent_by_id(agent).map(|row| row.place),
         };
         let place = place.unwrap_or_else(|| self.place());
         Target::new(&self.asks, place)
@@ -122,12 +122,15 @@ impl Workbench {
         let Some(AgentRow {
             id: agent,
             provider,
+            place,
             ..
         }) = self.agent()
         else {
             return;
         };
+        let tab_place = self.place();
         if let Some(chat) = self.chats.open.get_mut(&agent) {
+            chat.tab_place = tab_place;
             if std::mem::take(&mut chat.resting) {
                 let since = chat.resume_mark();
                 self.ask_chat(ChatAsk::Attach { agent, since });
@@ -138,16 +141,18 @@ impl Workbench {
             agent.clone(),
             &provider,
             cx.weak_entity(),
-            Target::new(&self.asks, self.place()),
+            Target::new(&self.asks, place.clone()),
+            tab_place.clone(),
             self.calls.clone(),
             self.vault_cards.signal(),
             cx,
         );
         chat.rescale(self.preferences().chat_text_scale as f32, cx);
-        chat.said = self.shown().is_some_and(|view| {
-            (view.workspace.agents.iter())
-                .any(|saved| saved.id == agent && saved.resume_id.is_some())
-        });
+        chat.said = place != tab_place
+            || self.view_at(&place).is_some_and(|view| {
+                (view.workspace.agents.iter())
+                    .any(|saved| saved.id == agent && saved.resume_id.is_some())
+            });
         match self.chats.arriving.take_if(|(new, _)| *new == agent) {
             Some((_, said)) => {
                 for news in said {
@@ -233,7 +238,7 @@ impl Workbench {
             .open
             .iter()
             .filter(|(agent, chat)| {
-                let Some(view) = self.view_at(chat.target.place()) else {
+                let Some(view) = self.view_at(&chat.tab_place) else {
                     return false;
                 };
                 !view
@@ -247,17 +252,16 @@ impl Workbench {
             .collect();
         let closed = !gone.is_empty();
         for agent in gone {
-            if let Some(composing) = self
-                .chats
-                .open
-                .remove(&agent)
-                .and_then(|chat| chat.composer)
-            {
+            let removed = self.chats.open.remove(&agent);
+            if let Some(composing) = removed.as_ref().and_then(|chat| chat.composer.as_ref()) {
                 self.release_keys(composing.draft.read(cx).focus_handle(cx), cx);
             }
             self.chats.focused.take_if(|(shown, _)| *shown == agent);
             self.chats.front.take_if(|shown| *shown == agent);
-            self.ask_chat(ChatAsk::Detach { agent });
+            match removed {
+                Some(chat) => chat.target.ask(Ask::Chat(ChatAsk::Detach { agent })),
+                None => self.ask_chat(ChatAsk::Detach { agent }),
+            }
         }
         if closed {
             self.watch_drafts();
