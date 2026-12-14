@@ -32,7 +32,7 @@ pub(crate) struct PreparedQuery {
 enum MatchMode {
     Empty,
     Exact {
-        finder: memchr::memmem::Finder<'static>,
+        finder: Box<memchr::memmem::Finder<'static>>,
         len: usize,
     },
     AsciiFold {
@@ -52,7 +52,7 @@ impl PreparedQuery {
             MatchMode::Empty
         } else if query.match_case {
             MatchMode::Exact {
-                finder: memchr::memmem::Finder::new(query.text.as_bytes()).into_owned(),
+                finder: Box::new(memchr::memmem::Finder::new(query.text.as_bytes()).into_owned()),
                 len: query.text.len(),
             }
         } else if query.text.is_ascii() {
@@ -62,14 +62,16 @@ impl PreparedQuery {
                 .iter()
                 .map(u8::to_ascii_lowercase)
                 .collect();
-            let anchor_idx = rarest_ascii_byte(&needle_lower);
-            let anchor_lo = needle_lower[anchor_idx];
-            let anchor_hi = anchor_lo.to_ascii_uppercase();
-            MatchMode::AsciiFold {
-                needle_lower,
-                anchor_idx,
-                anchor_lo,
-                anchor_hi,
+            if let Some((anchor_idx, anchor_lo)) = rarest_ascii_byte(&needle_lower) {
+                let anchor_hi = anchor_lo.to_ascii_uppercase();
+                MatchMode::AsciiFold {
+                    needle_lower,
+                    anchor_idx,
+                    anchor_lo,
+                    anchor_hi,
+                }
+            } else {
+                MatchMode::Empty
             }
         } else {
             MatchMode::UnicodeFold {
@@ -90,7 +92,7 @@ impl PreparedQuery {
             MatchMode::Exact { finder, len } => {
                 let mut at = 0;
                 while at + len <= bytes.len() {
-                    let Some(rel) = finder.find(&bytes[at..]) else {
+                    let Some(rel) = bytes.get(at..).and_then(|slice| finder.find(slice)) else {
                         break;
                     };
                     let start = at + rel;
@@ -115,17 +117,22 @@ impl PreparedQuery {
                     while at + nlen <= bytes.len() {
                         let scan_from = at + anchor_idx;
                         let scan_to = bytes.len() - (nlen - 1 - anchor_idx);
+                        let Some(window) = bytes.get(scan_from..scan_to) else {
+                            break;
+                        };
                         let rel = if anchor_lo == anchor_hi {
-                            memchr::memchr(*anchor_lo, &bytes[scan_from..scan_to])
+                            memchr::memchr(*anchor_lo, window)
                         } else {
-                            memchr::memchr2(*anchor_lo, *anchor_hi, &bytes[scan_from..scan_to])
+                            memchr::memchr2(*anchor_lo, *anchor_hi, window)
                         };
                         let Some(rel) = rel else {
                             break;
                         };
                         let start = at + rel;
                         let end = start + nlen;
-                        if bytes[start..end].eq_ignore_ascii_case(needle_lower)
+                        if bytes
+                            .get(start..end)
+                            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle_lower))
                             && (!self.whole_word || is_whole_word_bytes(bytes, start, end))
                         {
                             out.push(start..end);
@@ -155,12 +162,12 @@ impl PreparedQuery {
     }
 }
 
-fn rarest_ascii_byte(lower: &[u8]) -> usize {
+fn rarest_ascii_byte(lower: &[u8]) -> Option<(usize, u8)> {
     lower
         .iter()
+        .copied()
         .enumerate()
-        .min_by_key(|&(_, &b)| ascii_freq(b))
-        .map_or(0, |(idx, _)| idx)
+        .min_by_key(|&(_, b)| ascii_freq(b))
 }
 
 fn ascii_freq(b: u8) -> u8 {

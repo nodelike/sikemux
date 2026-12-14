@@ -62,7 +62,7 @@ pub fn step(rows: &impl Rows, params: &FindParams) -> Result<FindAnswer, String>
         }
         for row in batch {
             seen_rows += 1;
-            if seen_rows % 64 == 0 && rows.superseded() {
+            if seen_rows.is_multiple_of(64) && rows.superseded() {
                 break 'reading;
             }
             let Some(event) = row.from_event else {
@@ -79,7 +79,9 @@ pub fn step(rows: &impl Rows, params: &FindParams) -> Result<FindAnswer, String>
                 } else {
                     step_ix
                 };
-                let part = &row.parts[part_ix];
+                let Some(part) = row.parts.get(part_ix) else {
+                    continue;
+                };
                 let ChatPart::Text { id, text, md, .. } = part else {
                     continue;
                 };
@@ -198,7 +200,7 @@ fn preview_bytes(text: &str, start: usize, end: usize) -> String {
         lead_start = idx;
     }
     let cut_before = lead_chars.next().is_some();
-    let lead = &before[lead_start..];
+    let lead = before.get(lead_start..).unwrap_or_default();
 
     let mut tail_chars = after.char_indices();
     let mut tail_end = 0;
@@ -209,7 +211,7 @@ fn preview_bytes(text: &str, start: usize, end: usize) -> String {
         tail_end = idx + ch.len_utf8();
     }
     let cut_after = tail_chars.next().is_some();
-    let tail = &after[..tail_end];
+    let tail = after.get(..tail_end).unwrap_or_default();
 
     let mut out = String::with_capacity(
         lead.len()

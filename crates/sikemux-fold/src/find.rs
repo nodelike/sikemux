@@ -41,7 +41,7 @@ pub struct PreparedQuery {
 enum MatchMode {
     Empty,
     Exact {
-        finder: memchr::memmem::Finder<'static>,
+        finder: Box<memchr::memmem::Finder<'static>>,
         len: usize,
         needle_u16: usize,
     },
@@ -62,7 +62,7 @@ impl PreparedQuery {
             MatchMode::Empty
         } else if query.match_case {
             MatchMode::Exact {
-                finder: memchr::memmem::Finder::new(query.text.as_bytes()).into_owned(),
+                finder: Box::new(memchr::memmem::Finder::new(query.text.as_bytes()).into_owned()),
                 len: query.text.len(),
                 needle_u16: query.text.encode_utf16().count(),
             }
@@ -73,14 +73,16 @@ impl PreparedQuery {
                 .iter()
                 .map(u8::to_ascii_lowercase)
                 .collect();
-            let anchor_idx = rarest_ascii_byte(&needle_lower);
-            let anchor_lo = needle_lower[anchor_idx];
-            let anchor_hi = anchor_lo.to_ascii_uppercase();
-            MatchMode::AsciiFold {
-                needle_lower,
-                anchor_idx,
-                anchor_lo,
-                anchor_hi,
+            if let Some((anchor_idx, anchor_lo)) = rarest_ascii_byte(&needle_lower) {
+                let anchor_hi = anchor_lo.to_ascii_uppercase();
+                MatchMode::AsciiFold {
+                    needle_lower,
+                    anchor_idx,
+                    anchor_lo,
+                    anchor_hi,
+                }
+            } else {
+                MatchMode::Empty
             }
         } else {
             MatchMode::UnicodeFold {
@@ -124,9 +126,14 @@ impl PreparedQuery {
         match &self.mode {
             MatchMode::Exact { .. } => {
                 let needle = self.raw.as_bytes();
-                let first = needle[0];
+                let Some(&first) = needle.first() else {
+                    return false;
+                };
                 let mut at = 0;
-                while let Some(rel) = memchr::memchr(first, &bytes[at..]) {
+                while let Some(rel) = bytes
+                    .get(at..)
+                    .and_then(|slice| memchr::memchr(first, slice))
+                {
                     let pos = at + rel;
                     if split_by_markdown(bytes, pos, needle, true) {
                         return true;
@@ -136,14 +143,16 @@ impl PreparedQuery {
                 false
             }
             MatchMode::AsciiFold { needle_lower, .. } => {
-                let first_lo = needle_lower[0];
+                let Some(&first_lo) = needle_lower.first() else {
+                    return false;
+                };
                 let first_hi = first_lo.to_ascii_uppercase();
                 let mut at = 0;
-                loop {
+                while let Some(slice) = bytes.get(at..) {
                     let rel = if first_lo == first_hi {
-                        memchr::memchr(first_lo, &bytes[at..])
+                        memchr::memchr(first_lo, slice)
                     } else {
-                        memchr::memchr2(first_lo, first_hi, &bytes[at..])
+                        memchr::memchr2(first_lo, first_hi, slice)
                     };
                     let Some(rel) = rel else {
                         return false;
@@ -154,6 +163,7 @@ impl PreparedQuery {
                     }
                     at = pos + 1;
                 }
+                false
             }
             MatchMode::Empty => false,
             MatchMode::UnicodeFold { .. } => true,
@@ -178,16 +188,22 @@ impl PreparedQuery {
                 while at + nlen <= bytes.len() {
                     let scan_from = at + anchor_idx;
                     let scan_to = bytes.len() - (nlen - 1 - anchor_idx);
+                    let Some(window) = bytes.get(scan_from..scan_to) else {
+                        return false;
+                    };
                     let rel = if anchor_lo == anchor_hi {
-                        memchr::memchr(*anchor_lo, &bytes[scan_from..scan_to])
+                        memchr::memchr(*anchor_lo, window)
                     } else {
-                        memchr::memchr2(*anchor_lo, *anchor_hi, &bytes[scan_from..scan_to])
+                        memchr::memchr2(*anchor_lo, *anchor_hi, window)
                     };
                     let Some(rel) = rel else {
                         return false;
                     };
                     let start = at + rel;
-                    if bytes[start..start + nlen].eq_ignore_ascii_case(needle_lower) {
+                    if bytes
+                        .get(start..start + nlen)
+                        .is_some_and(|slice| slice.eq_ignore_ascii_case(needle_lower))
+                    {
                         return true;
                     }
                     at = start + 1;
@@ -220,7 +236,7 @@ impl PreparedQuery {
                 let mut cursor_byte = 0;
                 let mut cursor_u16 = 0;
                 while at + len <= bytes.len() {
-                    let Some(rel) = finder.find(&bytes[at..]) else {
+                    let Some(rel) = bytes.get(at..).and_then(|slice| finder.find(slice)) else {
                         break;
                     };
                     let start = at + rel;
@@ -229,7 +245,7 @@ impl PreparedQuery {
                         let (start_u16, end_u16) = if ascii {
                             (start, end)
                         } else {
-                            cursor_u16 += utf16_len(&text[cursor_byte..start]);
+                            cursor_u16 += text.get(cursor_byte..start).map_or(0, utf16_len);
                             cursor_byte = start;
                             (cursor_u16, cursor_u16 + needle_u16)
                         };
@@ -257,17 +273,22 @@ impl PreparedQuery {
                     while at + nlen <= bytes.len() {
                         let scan_from = at + anchor_idx;
                         let scan_to = bytes.len() - (nlen - 1 - anchor_idx);
+                        let Some(window) = bytes.get(scan_from..scan_to) else {
+                            break;
+                        };
                         let rel = if anchor_lo == anchor_hi {
-                            memchr::memchr(*anchor_lo, &bytes[scan_from..scan_to])
+                            memchr::memchr(*anchor_lo, window)
                         } else {
-                            memchr::memchr2(*anchor_lo, *anchor_hi, &bytes[scan_from..scan_to])
+                            memchr::memchr2(*anchor_lo, *anchor_hi, window)
                         };
                         let Some(rel) = rel else {
                             break;
                         };
                         let start = at + rel;
                         let end = start + nlen;
-                        if bytes[start..end].eq_ignore_ascii_case(needle_lower)
+                        if bytes
+                            .get(start..end)
+                            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle_lower))
                             && (!self.whole_word || is_whole_word_bytes(bytes, start, end))
                         {
                             out.push(MatchSpan {
@@ -295,13 +316,17 @@ impl PreparedQuery {
 }
 
 fn split_by_markdown(bytes: &[u8], pos: usize, needle: &[u8], match_case: bool) -> bool {
-    let limit = needle.len().min(bytes.len() - pos);
-    for k in 1..limit {
-        let b = bytes[pos + k];
+    let Some(hay_rest) = bytes.get(pos + 1..) else {
+        return false;
+    };
+    let Some(needle_rest) = needle.get(1..) else {
+        return false;
+    };
+    for (&b, &n) in hay_rest.iter().zip(needle_rest.iter()) {
         let same = if match_case {
-            b == needle[k]
+            b == n
         } else {
-            b.to_ascii_lowercase() == needle[k]
+            b.to_ascii_lowercase() == n
         };
         if !same {
             return is_markdown_delimiter(b);
@@ -350,12 +375,12 @@ fn utf16_len(s: &str) -> usize {
     }
 }
 
-fn rarest_ascii_byte(lower: &[u8]) -> usize {
+fn rarest_ascii_byte(lower: &[u8]) -> Option<(usize, u8)> {
     lower
         .iter()
+        .copied()
         .enumerate()
-        .min_by_key(|&(_, &b)| ascii_freq(b))
-        .map_or(0, |(idx, _)| idx)
+        .min_by_key(|&(_, b)| ascii_freq(b))
 }
 
 fn ascii_freq(b: u8) -> u8 {
@@ -422,12 +447,16 @@ fn matches_unicode(text: &str, needle: &[char], whole_word: bool, out: &mut Vec<
                 || (word(before) != word(hay.get(at))
                     && word(hay.get(end - 1)) != word(hay.get(end)));
             if whole {
-                out.push(MatchSpan {
-                    start_u16: units[at],
-                    end_u16: units[end],
-                    start_byte: bytes[at],
-                    end_byte: bytes[end],
-                });
+                if let (Some(&start_u16), Some(&end_u16), Some(&start_byte), Some(&end_byte)) =
+                    (units.get(at), units.get(end), bytes.get(at), bytes.get(end))
+                {
+                    out.push(MatchSpan {
+                        start_u16,
+                        end_u16,
+                        start_byte,
+                        end_byte,
+                    });
+                }
                 at = end;
                 continue;
             }

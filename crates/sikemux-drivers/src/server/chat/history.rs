@@ -1268,8 +1268,8 @@ impl Reader {
             ReaderSource::Compressed { file, cached } => {
                 if let Some(plain) = cached.get() {
                     let start = (from as usize).min(plain.len());
-                    let end = (to as usize).min(plain.len());
-                    Cow::Borrowed(&plain[start..end])
+                    let end = (to as usize).min(plain.len()).max(start);
+                    Cow::Borrowed(plain.get(start..end).unwrap_or_default())
                 } else {
                     let mut clone = file.try_clone()?;
                     clone.seek(SeekFrom::Start(0))?;
