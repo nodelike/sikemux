@@ -47,7 +47,6 @@ mod mod_install;
 mod mod_pane;
 mod mods;
 mod motion;
-mod new_tab;
 mod notifications;
 mod opened_task;
 mod opening;
