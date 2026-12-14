@@ -343,14 +343,14 @@ pub(crate) async fn spawn_on(
             return Err(error);
         }
     };
-    let shown = format!("{} on {}", crate::server::names::at_name(&name), link.name);
+    let handle = crate::server::names::at_name(&name);
     if pending {
         let mut out = json!({
-            "name": shown,
+            "name": handle,
             "agentId": agent_id,
             "host": link.name,
             "started": "not known yet",
-            "note": format!("{} did not answer in time, so whether {shown} started is not known yet. Do not start it again: Sikemux asks {} until it knows, and tells you whether it started. It starts from {started_from}.", link.name, link.name),
+            "note": format!("{} did not answer in time, so whether {handle} started on {} is not known yet. Do not start it again: Sikemux asks {} until it knows, and tells you whether it started. It starts from {started_from}.", link.name, link.name, link.name),
         });
         if let Some(fields) = out.as_object_mut() {
             if let Some(role) = &resolved_role {
@@ -371,14 +371,14 @@ pub(crate) async fn spawn_on(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let mut out = json!({
-        "name": shown,
+        "name": handle,
         "agentId": agent_id,
         "host": link.name,
         "cli": answer.get("cli"),
         "model": answer.get("model"),
         "reportsBack": reports,
         "note": format!(
-            "{shown} is starting on {} in a checkout of its own{}, from {started_from}, and gets your prompt once it is ready. Each time its turn ends, its new commits come back to a branch in your checkout{}.",
+            "{handle} is starting on {} in a checkout of its own{}, from {started_from}, and gets your prompt once it is ready. Each time its turn ends, its new commits come back to a branch in your checkout{}.",
             link.name,
             if branch.is_empty() { String::new() } else { format!(" on its branch {branch}") },
             if reports { " and its final answer comes to you as a message, unless it ends on something set to wake it and asks nothing" } else { "" },

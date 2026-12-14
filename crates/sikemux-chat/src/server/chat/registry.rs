@@ -809,14 +809,16 @@ impl sikemux_fold::AgentBook for Book {
 
     fn mention(&self, name: &str) -> Option<sikemux_view::chat::NamedAgent> {
         let core = self.core.upgrade()?;
-        let (agent_id, name, cli) = core.names().named_in_project(name, &self.caller)?;
-        let face = core.faces().of_closed(&agent_id);
-        Some(sikemux_view::chat::NamedAgent {
-            agent_id,
-            name,
-            cli,
-            face,
-        })
+        if let Some((agent_id, name, cli)) = core.names().named_in_project(name, &self.caller) {
+            let face = core.faces().of_closed(&agent_id);
+            return Some(sikemux_view::chat::NamedAgent {
+                agent_id,
+                name,
+                cli,
+                face,
+            });
+        }
+        (core.chat_above().mention_elsewhere)(&core, &self.caller, name)
     }
 }
 

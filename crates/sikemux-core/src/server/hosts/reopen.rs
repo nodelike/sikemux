@@ -106,7 +106,7 @@ pub(crate) async fn reopen(
         reports,
         prompt,
     });
-    let shown = |name: &str| format!("{} on {}", crate::server::names::at_name(name), link.name);
+    let handle = |name: &str| crate::server::names::at_name(name);
     match call(
         core,
         &link.id,
@@ -121,7 +121,7 @@ pub(crate) async fn reopen(
         Ok(answer) => {
             let name = remote::started_as(core, &closed.agent_id, &named.name, &answer);
             Ok(json!({
-                "name": shown(&name),
+                "name": handle(&name),
                 "agentId": closed.agent_id,
                 "host": link.name,
                 "cli": closed.cli,
@@ -129,7 +129,7 @@ pub(crate) async fn reopen(
                 "reportsBack": reports,
                 "note": format!(
                     "{} is reopening its session on {} in its checkout there, and gets your prompt once it is ready. Each time its turn ends, its new commits come back to a branch in your checkout{}.",
-                    shown(&name),
+                    handle(&name),
                     link.name,
                     if reports { " and its final answer comes to you as a message, unless it ends on something set to wake it and asks nothing" } else { "" },
                 ),
@@ -138,11 +138,11 @@ pub(crate) async fn reopen(
         Err(Failed::Unknown(_) | Failed::Retry(_)) => {
             remote::settle_later(core, &link.id, &closed.agent_id);
             Ok(json!({
-                "name": shown(&named.name),
+                "name": handle(&named.name),
                 "agentId": closed.agent_id,
                 "host": link.name,
                 "started": "not known yet",
-                "note": format!("{} did not answer in time, so whether {} reopened is not known yet. Do not reopen it again: Sikemux asks {} until it knows, and tells you.", link.name, shown(&named.name), link.name),
+                "note": format!("{} did not answer in time, so whether {} reopened on {} is not known yet. Do not reopen it again: Sikemux asks {} until it knows, and tells you.", link.name, handle(&named.name), link.name, link.name),
             }))
         }
         Err(error) => {
