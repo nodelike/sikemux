@@ -1,5 +1,5 @@
 //! Artifact header bar: clickable title opening the session-scoped artifact switcher,
-//! version switcher, quiet accent update pill, Pin review notes, Export, and Share controls.
+//! version switcher, quiet accent update pill, Star, Export, and Share controls.
 
 use gpui_kit::base::Selectable;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -60,7 +60,10 @@ pub(super) fn populate(
 
     let desks = bench.desks.read(cx);
     let narrow = desks.bar_narrow(agent);
-    let pinning = desks.pinning(agent);
+    let starred = bench.pages.page(&input.id).is_some_and(|page| page.pinned)
+        || (input.tab_id.as_deref())
+            .and_then(|tab| desks.live_tab(agent, tab))
+            .is_some_and(|tab| tab.pinned);
     let draft_pins = desks.draft_pin_count(agent);
 
     let standing = (bench.pages.standing(&input.id)).filter(|standing| standing.versions > 1);
@@ -92,7 +95,7 @@ pub(super) fn populate(
         cx,
     );
 
-    let review_controls = review_cluster(agent, pinning, draft_pins, narrow, cx);
+    let review_controls = review_cluster(agent, &input.id, starred, draft_pins, narrow, cx);
 
     let export_control = input
         .tab_id
@@ -141,18 +144,19 @@ pub(super) fn populate(
         .children(share)
 }
 
-/// Borderless Aura Noir Pin CTA and multi-pin batch send pill.
+/// Star toggle that keeps the artifact, and the queued review-notes send pill.
 fn review_cluster(
     agent: &str,
-    pinning: bool,
+    page_id: &str,
+    starred: bool,
     draft_pins: usize,
     narrow: bool,
     cx: &Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let pin_agent = agent.to_owned();
-    let pin_btn = div()
-        .id(SharedString::from(format!("artifact-pin-cta-{agent}")))
+    let star_id = page_id.to_owned();
+    let star_btn = div()
+        .id(SharedString::from(format!("artifact-star-{agent}")))
         .flex_none()
         .h(px(24.))
         .px(if narrow { SPACE_1H } else { SPACE_2 })
@@ -161,26 +165,29 @@ fn review_cluster(
         .items_center()
         .gap(px(5.))
         .cursor_pointer()
-        .when(pinning, |btn| {
-            btn.bg(t.accent.opacity(0.14)).text_color(t.accent)
+        .when(starred, |btn| {
+            btn.text_color(t.accent)
+                .hover(move |btn| btn.bg(t.surface_hover))
         })
-        .when(!pinning, |btn| {
+        .when(!starred, |btn| {
             btn.text_color(t.text_secondary)
                 .hover(move |btn| btn.bg(t.surface_hover).text_color(t.text_primary))
         })
-        .tooltip(ui::tooltip(t!(
-            "Pin review notes (⇧Click element to attach chip)"
-        )))
-        .child(ui::icon(Icon::Pin, 12.5).flex_none())
+        .tooltip(ui::tooltip(if starred {
+            t!("Unstar artifact")
+        } else {
+            t!("Star artifact")
+        }))
+        .child(ui::icon(Icon::Star, 12.5).flex_none())
         .when(!narrow, |btn| {
             btn.child(
                 div()
                     .text_size(ui_text(TEXT_2XS))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(t!("Pin")),
+                    .child(if starred { t!("Starred") } else { t!("Star") }),
             )
         })
-        .clicks(cx.listener(move |bench, _, _, cx| bench.toggle_pin_mode(&pin_agent, cx)));
+        .clicks(cx.listener(move |bench, _, _, cx| bench.pin_page(&star_id, !starred, cx)));
 
     let batch_pill = (draft_pins > 0).then(|| {
         let label = match draft_pins {
@@ -242,7 +249,7 @@ fn review_cluster(
         .flex()
         .items_center()
         .gap(px(2.))
-        .child(pin_btn)
+        .child(star_btn)
         .children(batch_pill)
         .into_any_element()
 }
@@ -495,7 +502,7 @@ fn switcher_menu(
                                 .justify_end()
                                 .gap(px(5.))
                                 .when(is_pinned, |marks| {
-                                    marks.child(ui::icon(Icon::Pin, 11.).text_color(t.accent))
+                                    marks.child(ui::icon(Icon::Star, 11.).text_color(t.accent))
                                 }),
                         )
                 })
