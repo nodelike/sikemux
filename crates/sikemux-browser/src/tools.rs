@@ -1774,10 +1774,6 @@ async fn run(
                 })
                 .unwrap_or_default();
             if let Some(lint) = lint.as_ref().and_then(Value::as_object) {
-                let unfolded_words = lint
-                    .get("unfoldedWords")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
                 if let Some(words) = lint.get("unfoldedWords") {
                     put(&mut result, "unfoldedWords", words.clone());
                 }
@@ -1792,17 +1788,7 @@ async fn run(
                     .get("proseText")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let is_mockup = lint
-                    .get("isMockup")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                warnings.extend(audit_preview_text(
-                    visible_text,
-                    prose_text,
-                    unfolded_words,
-                    &roster_names,
-                    is_mockup,
-                ));
+                warnings.extend(audit_preview_text(visible_text, prose_text, &roster_names));
             }
             if let Some(ran) = ran {
                 put(&mut result, "script", ran);

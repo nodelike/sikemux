@@ -916,3 +916,19 @@ fn allowed_page_roots_accepts_unix_tmp_and_agent_temp_without_weakening_containm
         assert!(err.contains("outside the allowed folder"), "{err}");
     }
 }
+
+#[test]
+fn preview_text_audit_allows_long_unfolded_reports_without_folding_nag() {
+    let long_report = "cohesive report prose ".repeat(400);
+    let warnings = audit_preview_text(&long_report, &long_report, &[]);
+    assert!(
+        warnings.is_empty(),
+        "long unfolded reports must not trigger folding warnings: {warnings:?}"
+    );
+
+    let with_issues = format!("{long_report} — reach out to alice@realcompany.io");
+    let warnings = audit_preview_text(&with_issues, &with_issues, &[]);
+    assert!(warnings.iter().any(|w| w["kind"] == "emDash"));
+    assert!(warnings.iter().any(|w| w["kind"] == "piiEmail"));
+    assert!(!warnings.iter().any(|w| w["kind"] == "unfoldedTooLong"));
+}
