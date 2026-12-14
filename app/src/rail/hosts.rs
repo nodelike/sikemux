@@ -1,6 +1,7 @@
 //! Host rows, host status indicators, and host context menus in the side rail.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
@@ -11,6 +12,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use sikemux_calls::hosts::{Found as HostFound, HostRow, Reach as HostReach};
+use sikemux_view::device::DeviceView;
 use sikemux_view::host_stats::AlertLevel;
 use sikemux_view::prefs::TabRailPage;
 
@@ -258,7 +260,7 @@ fn host_entry(bench: &Workbench, host: &HostRow, cx: &mut Context<Workbench>) ->
     let reach = crate::hosts::reach(bench, host);
     let connected = reach == HostReach::Connected;
     let view = (host.id.as_ref()).and_then(|id| bench.feeds.host(id)?.view.as_ref());
-    let agents = view.map_or(0, |view| view.workspace.agents.len());
+    let agents = (host.id.as_deref()).map_or(0, |key| agents_on(view, bench.this_view(), key));
     let updates = view
         .and_then(crate::hosts::host_updates)
         .filter(|_| connected);
@@ -396,6 +398,21 @@ fn add_host_button() -> impl IntoElement {
     crate::ui::IconButton::new("add-host", Icon::Plus, t!("Find or add a host"))
         .small()
         .on_click(|_, window, cx| keymap::dispatch(wb_actions::OpenHost::ID, window, cx))
+}
+
+/// How many agents run on the host `key`: those its own core keeps, and the workers this host's
+/// teams started there, which its core runs for this host's projects without keeping.
+fn agents_on(there: Option<&DeviceView>, here: Option<&DeviceView>, key: &str) -> usize {
+    let mut agents: HashSet<&str> = (there.into_iter())
+        .flat_map(|view| &view.workspace.agents)
+        .map(|agent| agent.id.as_str())
+        .collect();
+    agents.extend(
+        (here.into_iter().flat_map(|view| &view.inbox.remote_agents))
+            .filter(|worker| worker.host_id == key)
+            .map(|worker| worker.shown.agent_id.as_str()),
+    );
+    agents.len()
 }
 
 pub(super) fn host_row_detail(

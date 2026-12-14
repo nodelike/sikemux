@@ -397,8 +397,17 @@ pub(super) fn agent_row(
         .and_then(|lead| lead.name)
         .map(|lead| ui::meta(format!("@{lead} ›"), cx).pl(SPACE_2));
     let first = place_name.is_none() && lead_apart.is_none();
-    let name = (agent.handle())
-        .map(|name| ui::meta(format!("@{name}"), cx).when(first, |name| name.pl(SPACE_2)));
+    let host = match &agent.place {
+        Place::Account(key) if elsewhere => Some(bench.host_name(key)),
+        _ => None,
+    };
+    let name = match (agent.handle(), host) {
+        (Some(name), Some(host)) => Some(t!("@{name} on {host}", name = name, host = host)),
+        (Some(name), None) => Some(format!("@{name}")),
+        (None, Some(host)) => Some(t!("on {host}", host = host)),
+        (None, None) => None,
+    }
+    .map(|name| ui::meta(name, cx).when(first, |name| name.pl(SPACE_2)));
     let wake = (agent.snoozed_until).map(|until| crate::agents::settled::wake_label(until, cx));
     let turn_time = ui::turn_time(&agent.id, agent.turn.as_ref());
     let counts = counts(agent, cx);

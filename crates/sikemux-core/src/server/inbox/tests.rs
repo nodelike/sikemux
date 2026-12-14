@@ -540,3 +540,37 @@ async fn working_chief_blocks_stay_frozen_mid_turn_and_only_reorder_on_discrete_
     // Suppress unused binding warning for burter while keeping it live in the team.
     let _ = (&chief_bench, &bambietta, &burter);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_on_another_host_is_listed_under_its_projects_id_not_its_folder() {
+    use crate::server::hosts::team::{Foreign, Role};
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        crate::server::workspace::AddProjectParams::at(dir.path().to_owned()),
+    )
+    .await
+    .expect("the project");
+    let worker = Foreign {
+        agent_id: "agent-reo".into(),
+        host: "temple".into(),
+        name: "Reo".into(),
+        cli: "antigravity".into(),
+        project: project.path.to_string_lossy().into_owned(),
+        parent: Some("agent-chief".into()),
+        role: Role::Worker,
+        status: AgentStatus::Working,
+        said: None,
+        active_at: None,
+        last_heard: None,
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        pending: None,
+    };
+    let shown = foreign_shown(&core, &worker);
+    assert_eq!(shown.project.as_deref(), Some(project.id.as_str()));
+    assert_eq!(shown.project_name.as_deref(), Some(project.name.as_str()));
+}
