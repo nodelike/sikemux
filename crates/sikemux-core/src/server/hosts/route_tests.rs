@@ -455,3 +455,106 @@ async fn ended_event_does_not_overwrite_kept_close_notification_in_outbox() {
         post.keep && post.params.get("kind").and_then(Value::as_str) == Some(Happened::Gone.kind())
     }));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_remote_worker_deletes_its_worktree_including_target() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let remote = Core::new(Default::default(), Some(tmp.path())).expect("core");
+    let mirror = tmp
+        .path()
+        .join("host-projects")
+        .join("sikemux-7d3a71928ea0");
+    std::fs::create_dir_all(&mirror).expect("create mirror");
+    crate::git::Git::quick(&mirror)
+        .trimmed(&["init", "--quiet"])
+        .expect("git init");
+    crate::git::Git::quick(&mirror)
+        .trimmed(&["config", "user.email", "test@example.com"])
+        .expect("git email");
+    crate::git::Git::quick(&mirror)
+        .trimmed(&["config", "user.name", "Test"])
+        .expect("git name");
+    std::fs::write(mirror.join(".gitignore"), "target/\n").expect("gitignore");
+    std::fs::write(mirror.join("README.md"), "sikemux\n").expect("readme");
+    crate::git::Git::quick(&mirror)
+        .trimmed(&["add", "."])
+        .expect("git add");
+    crate::git::Git::quick(&mirror)
+        .trimmed(&["commit", "-m", "init"])
+        .expect("git commit");
+    let head = crate::git::Git::quick(&mirror)
+        .trimmed(&["rev-parse", "HEAD"])
+        .expect("head");
+
+    let (branch, wt_path) =
+        crate::server::worktree::cut(&mirror, "fix/closed-worker-target", &head).expect("cut wt");
+    let artifact = wt_path.join("target/debug/deps/huge.rlib");
+    std::fs::create_dir_all(artifact.parent().expect("parent")).expect("target dir");
+    std::fs::write(&artifact, vec![b'x'; 4096]).expect("write artifact");
+
+    remote.hosts().team.add(foreign_entry(
+        "agent-chief",
+        "throne",
+        "Chief",
+        Role::Lead,
+        None,
+    ));
+    remote
+        .hosts()
+        .team
+        .add_tree(crate::server::hosts::team::Tree {
+            agent_id: "agent-worker-target".into(),
+            repo: mirror.clone(),
+            path: wt_path.clone(),
+            branch: branch.clone(),
+            base: head,
+            lead_changes: None,
+            sent: None,
+            workspace_sync: false,
+            zero_commit_git: false,
+            base_manifest: None,
+        });
+    remote.names().adopt(
+        Adopted {
+            agent_id: "agent-worker-target",
+            name: "Worker",
+            project: wt_path.to_string_lossy().into_owned(),
+            parent: Some("agent-chief"),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        ["agent-worker-target".to_owned()].into(),
+    );
+
+    close_here(
+        &remote,
+        "throne",
+        CloseParams {
+            caller: "agent-chief".into(),
+            agent_id: "agent-worker-target".into(),
+        },
+    )
+    .expect("close_here");
+
+    assert!(
+        remote.hosts().team.tree("agent-worker-target").is_none(),
+        "closing worker must remove its team tree record"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while wt_path.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        !wt_path.exists(),
+        "closing worker must delete its worktree directory including target/"
+    );
+    assert!(
+        !artifact.exists(),
+        "target/ inside closed worker worktree must be deleted"
+    );
+    assert!(
+        !crate::server::worktree::branch_exists(&mirror, &branch),
+        "closed worker branch must be deleted"
+    );
+}

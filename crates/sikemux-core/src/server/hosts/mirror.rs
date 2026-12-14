@@ -3,7 +3,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sikemux_process::clock::epoch_ms;
@@ -11,7 +12,7 @@ use sikemux_process::files;
 
 use crate::git::Git;
 use crate::server::parts::Parts;
-use crate::server::workspace_state::WorkspaceParts;
+use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 use crate::server::Core;
 
 pub(crate) const CLONES: &str = crate::server::edits::footer::HOST_PROJECTS_DIR;
@@ -22,7 +23,11 @@ pub(crate) const MIRROR_META_FILE: &str = ".sikemux-mirror.json";
 pub(crate) const MAX_MIRROR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Free-disk floor that triggers mirror pruning ahead of `place.rs`'s 10 GiB hard guard.
 pub(crate) const MIN_FREE_BYTES: u64 = 15 * 1024 * 1024 * 1024;
-const ORPHAN_WORKTREE_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+/// Periodic sweep interval for orphaned linked-host worktrees and cold mirrors.
+pub(crate) const MIRROR_GC_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Short grace window on periodic GC so a worktree being cut for an in-flight spawn is never
+/// treated as an orphan before its agent registers in `open_agents()`.
+const ORPHAN_WORKTREE_GRACE_MS: u64 = 5 * 60 * 1000;
 
 /// Sidecar stored inside each mirror folder so warm-mirror advertising and LRU pruning stay fast.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,16 +162,46 @@ pub(crate) fn scan_mirrors(data_dir: &Path) -> Vec<HeldMirror> {
     found
 }
 
-/// Runs startup or pre-unpack LRU pruning of cached remote mirrors on `core`.
-/// Never evicts a mirror referenced by an active remote worker tree or running local agent.
+/// Startup and periodic orphan worktree + mirror GC loop.
+pub(crate) async fn gc_loop(core: Arc<Core>) {
+    let startup = core.clone();
+    let _ = crate::server::connection::blocking(move || {
+        prune_mirrors_on_startup(&startup);
+        Ok(())
+    })
+    .await;
+    loop {
+        tokio::time::sleep(MIRROR_GC_EVERY).await;
+        let periodic = core.clone();
+        let _ = crate::server::connection::blocking(move || {
+            prune_mirrors(&periodic);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// Runs startup orphan worktree GC and mirror LRU pruning on `core` with no grace window, so
+/// stale worktrees left by closed/crashed agents from a previous run are reclaimed immediately.
+pub(crate) fn prune_mirrors_on_startup(core: &Core) -> usize {
+    prune_mirrors_with_grace(core, 0)
+}
+
+/// Runs pre-unpack or periodic orphan worktree GC and mirror LRU pruning on `core`.
+/// Never evicts a mirror or worktree referenced by an active agent or live OS process.
 pub(crate) fn prune_mirrors(core: &Core) -> usize {
+    prune_mirrors_with_grace(core, ORPHAN_WORKTREE_GRACE_MS)
+}
+
+fn prune_mirrors_with_grace(core: &Core, grace_ms: u64) -> usize {
     let Some(data_dir) = core.config().data_dir.as_deref() else {
         return 0;
     };
+    let now_ms = epoch_ms();
+    let open_agents = core.open_agents();
     let mut protected = HashSet::new();
-    for tree in core.hosts().team.trees() {
-        protected.insert(canonical_or_owned(&tree.repo));
-        protected.insert(canonical_or_owned(&tree.path));
+    for path in live_mirror_paths(data_dir) {
+        protected.insert(path);
     }
     for agent in core.workspaces().view().agents {
         protected.insert(canonical_or_owned(&agent.cwd));
@@ -175,15 +210,34 @@ pub(crate) fn prune_mirrors(core: &Core) -> usize {
             protected.insert(canonical_or_owned(&worktree.path));
         }
     }
+    let mut stale_trees = Vec::new();
+    for tree in core.hosts().team.trees() {
+        let active = open_agents.contains(&tree.agent_id)
+            || is_protected(&tree.path, &protected)
+            || within_grace(&tree.path, now_ms, grace_ms);
+        if active {
+            protected.insert(canonical_or_owned(&tree.repo));
+            protected.insert(canonical_or_owned(&tree.path));
+        } else {
+            stale_trees.push(tree);
+        }
+    }
+    for tree in stale_trees {
+        core.hosts().team.remove_tree(&tree.agent_id);
+        if !is_protected(&tree.path, &protected) {
+            super::route::remove_worker_tree(&tree);
+        }
+    }
     let free_bytes = sikemux_process::machine::disk(data_dir)
         .map(|disk| disk.total.saturating_sub(disk.used))
         .unwrap_or(u64::MAX);
-    let evicted = prune_mirrors_in(
+    let evicted = prune_mirrors_in_with_grace(
         data_dir,
         &protected,
         free_bytes,
         MAX_MIRROR_BYTES,
         MIN_FREE_BYTES,
+        grace_ms,
     );
     if evicted > 0 {
         core.hosts().copies.wake.now();
@@ -198,44 +252,71 @@ struct MirrorCandidate {
     last_used_ms: u64,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prune_mirrors_in(
+    data_dir: &Path,
+    protected: &HashSet<PathBuf>,
+    free_bytes: u64,
+    max_mirror_bytes: u64,
+    min_free_bytes: u64,
+) -> usize {
+    prune_mirrors_in_with_grace(
+        data_dir,
+        protected,
+        free_bytes,
+        max_mirror_bytes,
+        min_free_bytes,
+        ORPHAN_WORKTREE_GRACE_MS,
+    )
+}
+
+pub(crate) fn prune_mirrors_in_with_grace(
     data_dir: &Path,
     protected: &HashSet<PathBuf>,
     mut free_bytes: u64,
     max_mirror_bytes: u64,
     min_free_bytes: u64,
+    grace_ms: u64,
 ) -> usize {
     let now_ms = epoch_ms();
     let mut candidates = Vec::new();
     let mut total_bytes = 0u64;
 
     let projects_dir = mirrors_root(data_dir);
-    for dir in child_dirs(&projects_dir) {
-        if is_worktrees_dir(&dir) {
+    let project_children = child_dirs(&projects_dir);
+    for dir in &project_children {
+        if is_worktrees_dir(dir) {
+            if !sibling_mirror_dir(dir).is_dir() {
+                prune_orphan_worktrees(dir, None, protected, now_ms, grace_ms);
+                if !is_protected(dir, protected) && dir_is_empty(dir) {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
             continue;
         }
-        let worktrees = sibling_worktrees_dir(&dir);
+        let worktrees = sibling_worktrees_dir(dir);
         let worktrees_opt = worktrees.is_dir().then_some(worktrees);
-        if dir.join(".git").exists() {
-            let _ = Git::quick(&dir).trimmed(&["worktree", "prune"]);
-        }
         if let Some(wt_root) = &worktrees_opt {
-            prune_orphan_worktrees(wt_root, protected, now_ms);
+            prune_orphan_worktrees(wt_root, Some(dir), protected, now_ms, grace_ms);
         }
-        let bytes = dir_bytes(&dir) + worktrees_opt.as_deref().map_or(0, dir_bytes);
+        if dir.join(".git").exists() {
+            let _ = Git::quick(dir).trimmed(&["worktree", "prune"]);
+        }
+        let worktrees_opt = worktrees_opt.filter(|wt| wt.is_dir());
+        let bytes = dir_bytes(dir) + worktrees_opt.as_deref().map_or(0, dir_bytes);
         total_bytes = total_bytes.saturating_add(bytes);
-        if is_protected(&dir, protected)
+        if is_protected(dir, protected)
             || worktrees_opt
                 .as_deref()
                 .is_some_and(|wt| is_protected(wt, protected))
         {
             continue;
         }
-        let last_used_ms = read_meta(&dir)
+        let last_used_ms = read_meta(dir)
             .map(|meta| meta.last_used_ms)
-            .unwrap_or_else(|| dir_mtime_ms(&dir));
+            .unwrap_or_else(|| dir_mtime_ms(dir));
         candidates.push(MirrorCandidate {
-            dir,
+            dir: dir.clone(),
             worktrees_dir: worktrees_opt,
             bytes,
             last_used_ms,
@@ -282,16 +363,63 @@ pub(crate) fn prune_mirrors_in(
     evicted
 }
 
-fn prune_orphan_worktrees(wt_root: &Path, protected: &HashSet<PathBuf>, now_ms: u64) {
+fn prune_orphan_worktrees(
+    wt_root: &Path,
+    repo: Option<&Path>,
+    protected: &HashSet<PathBuf>,
+    now_ms: u64,
+    grace_ms: u64,
+) {
+    let git_repo = repo.filter(|repo| repo.join(".git").exists());
     for child in child_dirs(wt_root) {
         if is_protected(&child, protected) {
             continue;
         }
-        let mtime = dir_mtime_ms(&child);
-        if now_ms.saturating_sub(mtime) >= ORPHAN_WORKTREE_AGE_MS {
+        if within_grace(&child, now_ms, grace_ms) {
+            continue;
+        }
+        if let Some(repo) = git_repo {
+            let branch = Git::quick(&child)
+                .trimmed(&["symbolic-ref", "--short", "HEAD"])
+                .unwrap_or_default();
+            crate::server::worktree::remove(repo, &child, &branch);
+        } else {
             let _ = std::fs::remove_dir_all(&child);
         }
     }
+}
+
+fn within_grace(path: &Path, now_ms: u64, grace_ms: u64) -> bool {
+    grace_ms > 0 && path.exists() && now_ms.saturating_sub(worktree_mtime_ms(path)) < grace_ms
+}
+
+fn worktree_mtime_ms(path: &Path) -> u64 {
+    dir_mtime_ms(path).max(dir_mtime_ms(&path.join("target")))
+}
+
+fn live_mirror_paths(data_dir: &Path) -> Vec<PathBuf> {
+    let raw_projects = mirrors_root(data_dir);
+    let raw_workspaces = workspaces_root(data_dir);
+    let projects = canonical_or_owned(&raw_projects);
+    let workspaces = canonical_or_owned(&raw_workspaces);
+    let me = std::process::id();
+    sikemux_process::procs::places()
+        .into_iter()
+        .flatten()
+        .filter(|place| place.pid != me)
+        .filter(|place| {
+            place.path.starts_with(&raw_projects)
+                || place.path.starts_with(&raw_workspaces)
+                || place.path.starts_with(&projects)
+                || place.path.starts_with(&workspaces)
+        })
+        .filter_map(|place| {
+            let path = canonical_or_owned(&place.path);
+            let inside_projects = path != projects && path.starts_with(&projects);
+            let inside_workspaces = path != workspaces && path.starts_with(&workspaces);
+            (inside_projects || inside_workspaces).then_some(path)
+        })
+        .collect()
 }
 
 fn is_worktrees_dir(path: &Path) -> bool {
@@ -306,6 +434,19 @@ fn sibling_worktrees_dir(dir: &Path) -> PathBuf {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     dir.with_file_name(format!("{name}.worktrees"))
+}
+
+fn sibling_mirror_dir(wt_dir: &Path) -> PathBuf {
+    let name = wt_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".worktrees"))
+        .unwrap_or_default();
+    wt_dir.with_file_name(name)
+}
+
+fn dir_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 fn is_protected(dir: &Path, protected: &HashSet<PathBuf>) -> bool {
@@ -368,6 +509,7 @@ fn dir_bytes(root: &Path) -> u64 {
 mod tests {
     use super::*;
     use crate::server::hosts::copies::Copies;
+    use crate::server::ServerCore;
 
     fn write_sized(path: &Path, bytes: usize) {
         if let Some(parent) = path.parent() {
@@ -466,5 +608,144 @@ mod tests {
             None,
             Some("0123456789abcdef0123456789abcdef01234567")
         ));
+    }
+
+    #[test]
+    fn orphan_gc_deletes_stale_worktrees_and_target_while_keeping_active_ones() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let projects = mirrors_root(tmp.path());
+        let mirror = projects.join("sikemux-7d3a71928ea0");
+        std::fs::create_dir_all(&mirror).expect("create mirror");
+        Git::quick(&mirror)
+            .trimmed(&["init", "--quiet"])
+            .expect("git init");
+        Git::quick(&mirror)
+            .trimmed(&["config", "user.email", "test@example.com"])
+            .expect("git email");
+        Git::quick(&mirror)
+            .trimmed(&["config", "user.name", "Test"])
+            .expect("git name");
+        std::fs::write(mirror.join(".gitignore"), "target/\n").expect("gitignore");
+        std::fs::write(mirror.join("README.md"), "sikemux\n").expect("readme");
+        Git::quick(&mirror).trimmed(&["add", "."]).expect("git add");
+        Git::quick(&mirror)
+            .trimmed(&["commit", "-m", "init"])
+            .expect("git commit");
+        let head = Git::quick(&mirror)
+            .trimmed(&["rev-parse", "HEAD"])
+            .expect("head");
+
+        let (active_branch, active_wt) =
+            crate::server::worktree::cut(&mirror, "feat/active-worker", &head).expect("active wt");
+        let (stale_branch, stale_wt) =
+            crate::server::worktree::cut(&mirror, "fix/closed-worker", &head).expect("stale wt");
+        write_sized(&active_wt.join("target/debug/active.rlib"), 1024);
+        write_sized(&stale_wt.join("target/debug/leaked.rlib"), 4096);
+
+        let standalone_wt_root = projects.join("deleted-repo-abcdef123456.worktrees");
+        let standalone_wt = standalone_wt_root.join("orphan-wt");
+        write_sized(&standalone_wt.join("target/debug/orphan.rlib"), 2048);
+
+        let mut protected = HashSet::new();
+        protected.insert(canonical_or_owned(&active_wt));
+
+        // Periodic GC with grace window preserves freshly created worktrees (in-flight spawn guard).
+        prune_mirrors_in_with_grace(
+            tmp.path(),
+            &protected,
+            100 * 1024 * 1024 * 1024,
+            MAX_MIRROR_BYTES,
+            MIN_FREE_BYTES,
+            ORPHAN_WORKTREE_GRACE_MS,
+        );
+        assert!(
+            stale_wt.is_dir(),
+            "grace window protects in-flight worktree"
+        );
+
+        // Startup GC (grace = 0) reclaims stale worktrees + target/ immediately while preserving active.
+        prune_mirrors_in_with_grace(
+            tmp.path(),
+            &protected,
+            100 * 1024 * 1024 * 1024,
+            MAX_MIRROR_BYTES,
+            MIN_FREE_BYTES,
+            0,
+        );
+        assert!(
+            active_wt.join("target/debug/active.rlib").is_file(),
+            "active worker worktree must remain untouched"
+        );
+        assert!(
+            !stale_wt.exists(),
+            "stale worker worktree including target/ must be removed"
+        );
+        assert!(
+            !standalone_wt_root.exists(),
+            "standalone .worktrees dir for missing mirror must be removed"
+        );
+        assert!(
+            crate::server::worktree::branch_exists(&mirror, &active_branch),
+            "active worker branch must stay"
+        );
+        assert!(
+            !crate::server::worktree::branch_exists(&mirror, &stale_branch),
+            "stale worker branch must be deleted"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_gc_drops_closed_team_trees_and_deletes_their_worktrees() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(Default::default(), Some(tmp.path())).expect("core");
+        let mirror = mirrors_root(tmp.path()).join("sikemux-7d3a71928ea0");
+        std::fs::create_dir_all(&mirror).expect("create mirror");
+        Git::quick(&mirror)
+            .trimmed(&["init", "--quiet"])
+            .expect("git init");
+        Git::quick(&mirror)
+            .trimmed(&["config", "user.email", "test@example.com"])
+            .expect("git email");
+        Git::quick(&mirror)
+            .trimmed(&["config", "user.name", "Test"])
+            .expect("git name");
+        std::fs::write(mirror.join(".gitignore"), "target/\n").expect("gitignore");
+        std::fs::write(mirror.join("README.md"), "sikemux\n").expect("readme");
+        Git::quick(&mirror).trimmed(&["add", "."]).expect("git add");
+        Git::quick(&mirror)
+            .trimmed(&["commit", "-m", "init"])
+            .expect("git commit");
+        let head = Git::quick(&mirror)
+            .trimmed(&["rev-parse", "HEAD"])
+            .expect("head");
+
+        let (closed_branch, closed_wt) =
+            crate::server::worktree::cut(&mirror, "fix/stale-team-tree", &head).expect("closed wt");
+        write_sized(&closed_wt.join("target/debug/leaked.rlib"), 4096);
+
+        // Register a stale tree in host-team.json whose agent is no longer open.
+        core.hosts().team.add_tree(super::super::team::Tree {
+            agent_id: "agent-dead-worker".into(),
+            repo: mirror.clone(),
+            path: closed_wt.clone(),
+            branch: closed_branch.clone(),
+            base: head,
+            lead_changes: None,
+            sent: None,
+            workspace_sync: false,
+            zero_commit_git: false,
+            base_manifest: None,
+        });
+
+        prune_mirrors_on_startup(&core);
+
+        assert!(
+            core.hosts().team.tree("agent-dead-worker").is_none(),
+            "stale team tree record for missing/closed agent must be pruned"
+        );
+        assert!(
+            !closed_wt.exists(),
+            "stale team worktree including target/ must be deleted on startup GC"
+        );
     }
 }
