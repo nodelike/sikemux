@@ -120,6 +120,34 @@ fn error_message(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
+/// Signs a request to the accounts API as this host, returning
+/// `(api_origin, authorization_header, body_sha256_hex)`.
+pub fn sign_host_request(
+    core: &Core,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> CoreResult<(String, String, String)> {
+    let base = core
+        .remote()
+        .signed_in_api()
+        .ok_or_else(|| CoreError::from("this host is not signed in"))?;
+    let body_sha256 = hex::encode(Sha256::digest(body));
+    let time = unused_second(format!("{method} {path} {body_sha256}"));
+    let request = HostRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        time,
+        body_sha256: body_sha256.clone(),
+    };
+    let (key, signature) = core.remote().sign_host_request(&request)?;
+    Ok((
+        base.trim_end_matches('/').to_owned(),
+        format!("SikemuxHost {key}.{}.{signature}", request.time),
+        body_sha256,
+    ))
+}
+
 /// Like [`host_send`], answering with whatever the server answered.
 pub async fn host_send_any(
     core: &Core,
@@ -127,34 +155,20 @@ pub async fn host_send_any(
     path: &str,
     body: Option<Upload>,
 ) -> CoreResult<reqwest::Response> {
-    let base = core
-        .remote()
-        .signed_in_api()
-        .ok_or_else(|| CoreError::from("this host is not signed in"))?;
-    let body_sha256 = hex::encode(Sha256::digest(
-        body.as_ref()
-            .map(|body| body.bytes.as_slice())
-            .unwrap_or_default(),
-    ));
-    let time = unused_second(format!("{method} {path} {body_sha256}"));
-    let request = HostRequest {
-        method: method.as_str().to_owned(),
-        path: path.to_owned(),
-        time,
-        body_sha256,
-    };
-    let (key, signature) = core.remote().sign_host_request(&request)?;
+    let body_bytes = body
+        .as_ref()
+        .map(|body| body.bytes.as_slice())
+        .unwrap_or_default();
+    let (base, authorization, body_sha256) =
+        sign_host_request(core, method.as_str(), path, body_bytes)?;
     let mut sent = crate::accounts::client()
         .map_err(CoreError::from)?
-        .request(method, format!("{}{path}", base.trim_end_matches('/')))
-        .header(
-            "authorization",
-            format!("SikemuxHost {key}.{}.{signature}", request.time),
-        );
+        .request(method, format!("{base}{path}"))
+        .header("authorization", authorization);
     if let Some(body) = body {
         sent = sent
             .header("content-type", body.content_type)
-            .header("x-body-sha256", &request.body_sha256);
+            .header("x-body-sha256", &body_sha256);
         for (name, value) in body.headers {
             sent = sent.header(name, value);
         }

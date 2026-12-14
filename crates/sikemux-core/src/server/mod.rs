@@ -951,7 +951,33 @@ pub(crate) async fn run_core(
         core.remote().owner(),
         core.remote().core_id(),
     );
-    if config.plugins.is_some() {
+    if let Some(plugins::Provided(plugins)) = config.plugins {
+        struct CoreHostApiSigner(std::sync::Weak<Core>);
+        impl plugins::HostApiSigner for CoreHostApiSigner {
+            fn api_origin(&self) -> Option<String> {
+                self.0
+                    .upgrade()?
+                    .remote()
+                    .signed_in_api()
+                    .map(|url| url.trim_end_matches('/').to_owned())
+            }
+            fn sign(
+                &self,
+                method: &str,
+                path: &str,
+                body: &[u8],
+            ) -> Result<(String, String), String> {
+                let core = self
+                    .0
+                    .upgrade()
+                    .ok_or_else(|| "Sikemux core is shutting down".to_owned())?;
+                let (_, authorization, body_sha256) =
+                    account::api::sign_host_request(&core, method, path, body)
+                        .map_err(|error| error.to_string())?;
+                Ok((authorization, body_sha256))
+            }
+        }
+        plugins.set_host_api_signer(Arc::new(CoreHostApiSigner(Arc::downgrade(&core))));
         vault::start(&core);
     }
     git::follow_projects(&core);

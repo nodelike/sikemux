@@ -243,6 +243,13 @@ impl PluginHost {
         self.remote_mcp.owns_plugin(id)
     }
 
+    pub fn set_host_api_signer(
+        &self,
+        signer: Arc<dyn sikemux_core::server::plugins::HostApiSigner>,
+    ) {
+        self.remote_mcp.set_host_api_signer(signer);
+    }
+
     pub fn remote_agent_tools(&self) -> Vec<Value> {
         let disabled = self.disabled.read_locked().clone();
         self.remote_mcp.agent_tools(&disabled)
