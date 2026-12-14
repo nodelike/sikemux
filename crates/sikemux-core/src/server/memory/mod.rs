@@ -89,7 +89,7 @@ const FOLDER: &str = "memory";
 const MAX_STORES: usize = 256;
 const PERSONAL: &str = "personal";
 const SPACE_PREFIX: &str = "space:";
-const MAX_ENTRIES: usize = 200;
+const MAX_ENTRIES: usize = 10_000;
 const MAX_TEXT_CHARS: usize = 1000;
 const MAX_ABOUT: usize = 12;
 const MAX_ABOUT_CHARS: usize = 200;
@@ -238,6 +238,20 @@ impl Held {
 
     fn len(&self) -> usize {
         self.rules.len() + self.knowledge.len()
+    }
+
+    fn active_len(&self) -> usize {
+        let active_rules = self
+            .rules
+            .iter()
+            .filter(|rule| rule.superseded_by.is_none())
+            .count();
+        let active_knowledge = self
+            .knowledge
+            .iter()
+            .filter(|known| known.superseded_by.is_none())
+            .count();
+        active_rules + active_knowledge
     }
 
     fn words(&self, id: u64) -> Option<&str> {
@@ -876,12 +890,16 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
     if since_rev == 0 || since_rev >= now {
         return (now, None);
     }
-    let (key, space_key_val, wide_keys) = {
+    let (key, space_key_val, org_keys) = {
         let state = core.memory().state.locked();
-        let wide: Vec<String> = (state.wide_shared(project).into_iter())
-            .map(org::Shared::key)
-            .collect();
-        (state.key_of(project), state.space_key_of(project), wide)
+        let mut orgs: Vec<String> = state.org_keys(project);
+        for shared in state.wide_shared(project) {
+            let k = shared.key();
+            if !orgs.contains(&k) {
+                orgs.push(k);
+            }
+        }
+        (state.key_of(project), state.space_key_of(project), orgs)
     };
     let lines: Vec<String> = {
         let changes = core.memory().changes.locked();
@@ -893,7 +911,7 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
                         owner == key
                             || owner == project
                             || space_key_val.as_deref() == Some(owner)
-                            || wide_keys.iter().any(|wide| wide == owner)
+                            || org_keys.iter().any(|org_key| org_key == owner)
                     })
             })
             .map(|change| format!("- {}", change.line))
@@ -926,7 +944,7 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
 }
 
 /// Runs a ranked SQLite FTS5 / BM25 search over active rules, fresh knowledge, and standing
-/// decisions for `project`.
+/// decisions strictly within the stores applying to `project`.
 pub(crate) fn search_index(
     core: &Core,
     project: &str,
@@ -934,18 +952,17 @@ pub(crate) fn search_index(
     query: &str,
     limit: usize,
 ) -> Vec<index::SearchHit> {
-    let (own, applying) = {
+    let applying: Vec<String> = {
         let state = core.memory().state.locked();
-        let applying: Vec<String> = state
+        state
             .applying(project)
             .map(|held| held.key.clone())
-            .collect();
-        (state.key_of(project), applying)
+            .collect()
     };
     core.memory()
         .db
         .locked()
-        .search(&own, &applying, kind, query, limit)
+        .search(&applying, kind, query, limit)
 }
 
 pub(crate) fn related_for_spawn(

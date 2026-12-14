@@ -350,7 +350,7 @@ pub(super) fn move_to(
         .unwrap_or(Store::Project);
     let across_org = to == Store::Org || from_store == Store::Org;
     let target = holding(&mut state, &to_key, to)?;
-    if target.len() >= MAX_ENTRIES {
+    if target.active_len() >= MAX_ENTRIES {
         return Err(format!(
             "That store already keeps {MAX_ENTRIES} rules and knowledge; retire some first"
         ));
@@ -584,7 +584,7 @@ pub(crate) fn can_take_in(core: &Core, project: &str, id: u64, to: Store) -> Res
     let Some(target) = state.held.get(&state.key_for(project, to)) else {
         return Ok(());
     };
-    if target.len() >= MAX_ENTRIES {
+    if target.active_len() >= MAX_ENTRIES {
         return Err(format!(
             "That store already keeps {MAX_ENTRIES} rules and knowledge; retire some first"
         ));
@@ -612,7 +612,7 @@ pub(crate) fn put_in(
     let mut state = core.memory().state.locked();
     let key = state.key_for(project, to);
     let target = holding(&mut state, &key, to)?;
-    if target.len() >= MAX_ENTRIES {
+    if target.active_len() >= MAX_ENTRIES {
         return Err(format!(
             "That store already keeps {MAX_ENTRIES} rules and knowledge; retire some first"
         ));

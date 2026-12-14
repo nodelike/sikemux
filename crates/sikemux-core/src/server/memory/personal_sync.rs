@@ -428,7 +428,7 @@ fn merge_personal_state(
                 let room = state
                     .held
                     .get(PERSONAL)
-                    .is_some_and(|p| p.len() < MAX_ENTRIES);
+                    .is_some_and(|p| p.active_len() < MAX_ENTRIES);
                 if !room {
                     continue;
                 }
@@ -590,7 +590,7 @@ fn merge_personal_state(
                 let room = state
                     .held
                     .get(PERSONAL)
-                    .is_some_and(|p| p.len() < MAX_ENTRIES);
+                    .is_some_and(|p| p.active_len() < MAX_ENTRIES);
                 if !room {
                     continue;
                 }

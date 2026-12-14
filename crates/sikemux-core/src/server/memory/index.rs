@@ -123,7 +123,6 @@ mod tests {
             "rules": [], "knowledge": [], "decisions": decisions,
         }));
         let hits = db.search(
-            "sikemux",
             &["sikemux".to_owned()],
             Some(EntryKind::Decision),
             "should we use neon or fable for browser design review?",
@@ -156,7 +155,6 @@ mod tests {
         }));
         let applying = ["sikemux".to_owned()];
         let mcp_hits = db.search(
-            "sikemux",
             &applying,
             Some(EntryKind::Knowledge),
             "check @Chief sikemux://memory mcp server!",
@@ -165,7 +163,6 @@ mod tests {
         assert_eq!(mcp_hits.first().map(|h| h.id), Some(1));
 
         let ci_hits = db.search(
-            "sikemux",
             &applying,
             Some(EntryKind::Knowledge),
             "why is ci failing on #296?",
@@ -226,7 +223,6 @@ mod tests {
         ];
 
         let space_hits = db.search(
-            "proj-a",
             &applying,
             Some(EntryKind::Decision),
             "eu-central-1 kubernetes deployment",
@@ -235,7 +231,6 @@ mod tests {
         assert_eq!(space_hits.first().map(|h| h.id), Some(20));
 
         let org_hits = db.search(
-            "proj-a",
             &applying,
             Some(EntryKind::Decision),
             "idempotent stripe webhooks",
@@ -248,12 +243,110 @@ mod tests {
         );
 
         let project_hits = db.search(
-            "proj-a",
             &applying,
             Some(EntryKind::Decision),
             "sqlite wal caching",
             5,
         );
         assert_eq!(project_hits.first().map(|h| h.id), Some(10));
+
+        // Searching strictly within space scope must never leak project-local decisions.
+        let space_only = db.search(
+            &["space:sp-1".to_owned()],
+            Some(EntryKind::Decision),
+            "sqlite wal caching",
+            5,
+        );
+        assert!(
+            space_only.is_empty(),
+            "space-only search must not leak proj-a decisions: {space_only:?}"
+        );
+    }
+
+    #[test]
+    fn fts5_weights_veracity_authority_and_excludes_superseded_retired_and_stale() {
+        let db = kept(json!({
+            "key": "sikemux", "store": Store::Project, "next": 20,
+            "rules": [
+                {
+                    "id": 10,
+                    "text": "Deployment pipeline uses bluegreen rollout strategy.",
+                    "learned": {"agent": "agent-1", "at": 100},
+                    "sensitive": false,
+                    "pinned": false,
+                    "supersededBy": 11,
+                }
+            ],
+            "knowledge": [
+                {
+                    "id": 1,
+                    "text": "Deployment pipeline uses bluegreen rollout strategy.",
+                    "about": ["deploy"],
+                    "learned": {"agent": "agent-1", "at": 100},
+                    "sensitive": false,
+                    "pinned": false,
+                },
+                {
+                    "id": 2,
+                    "text": "Deployment pipeline uses bluegreen rollout strategy.",
+                    "about": ["deploy"],
+                    "learned": {"at": 100},
+                    "sensitive": false,
+                    "pinned": false,
+                },
+                {
+                    "id": 3,
+                    "text": "Deployment pipeline uses bluegreen rollout strategy.",
+                    "about": ["deploy"],
+                    "learned": {"agent": "agent-1", "at": 100},
+                    "checked": {"at": 200, "outcome": "passed"},
+                    "sensitive": false,
+                    "pinned": false,
+                },
+                {
+                    "id": 4,
+                    "text": "Deployment pipeline uses bluegreen rollout strategy.",
+                    "about": ["deploy"],
+                    "learned": {"agent": "agent-1", "at": 100},
+                    "sensitive": false,
+                    "pinned": true,
+                },
+                {
+                    "id": 5,
+                    "text": "Deployment pipeline uses bluegreen rollout strategy.",
+                    "about": ["deploy"],
+                    "learned": {"at": 500},
+                    "stale": {"kind": "codeChanged", "since": 501, "paths": ["a/b.rs"], "sha": "abc"},
+                    "sensitive": false,
+                    "pinned": true,
+                },
+                {
+                    "id": 6,
+                    "text": "Deployment pipeline uses bluegreen rollout strategy.",
+                    "about": ["deploy"],
+                    "learned": {"at": 500},
+                    "supersededBy": 4,
+                    "sensitive": false,
+                    "pinned": true,
+                }
+            ],
+            "decisions": [
+                {
+                    "id": 12,
+                    "text": "Deployment pipeline uses bluegreen rollout strategy.",
+                    "learned": {"at": 500},
+                    "retired": {"at": 501},
+                }
+            ],
+        }));
+
+        let applying = vec!["sikemux".to_owned()];
+        let hits = db.search(&applying, None, "bluegreen rollout deployment", 10);
+        let ids: Vec<u64> = hits.iter().map(|h| h.id).collect();
+        assert_eq!(
+            ids,
+            vec![4, 3, 2, 1],
+            "expected authority order pinned(4) > verified_check(3) > person(2) > inferred(1), excluding superseded/stale/retired: {hits:?}"
+        );
     }
 }

@@ -608,12 +608,25 @@ pub(super) fn trim_with_limit<T>(
     Some(total)
 }
 
+const MAX_LIST_PREVIEW_CHARS: usize = 500;
+
+fn preview_field(text: &str, full: bool) -> (String, bool) {
+    if full || text.chars().count() <= MAX_LIST_PREVIEW_CHARS {
+        (text.to_owned(), false)
+    } else {
+        (crate::text::clipped(text, MAX_LIST_PREVIEW_CHARS), true)
+    }
+}
+
 /// `memory_list`: rules, knowledge, decisions and goal rules kept for the agent's project,
 /// ranked with SQLite FTS5/BM25 when `query` is given, and bounded by default so large projects
-/// never truncate the output.
+/// never truncate the output. Multi-item responses clip long fields to ~500 chars; pass `id` to
+/// fetch the full unclipped entry.
 pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let agent = crate::server::caller::agent_of(request, "memory_list")?;
     let project = crate::server::caller::project_of(core, request);
+    let target_id = request.params.get("id").and_then(Value::as_u64);
+    let full_body = target_id.is_some();
     let kind = request
         .params
         .get("kind")
@@ -689,6 +702,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
     let mut listed = serde_json::Map::new();
     let mut totals = serde_json::Map::new();
+    let mut any_clipped = false;
 
     if want_rules || want_knowledge {
         enum ListTaint {
@@ -775,10 +789,15 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             };
             if want_rules {
                 for rule in &held.rules {
+                    if let Some(wanted_id) = target_id {
+                        if rule.id != wanted_id {
+                            continue;
+                        }
+                    }
                     if held.store == Store::Personal && hide_personal_sensitive && rule.sensitive {
                         continue;
                     }
-                    if !include_superseded && rule.superseded_by.is_some() {
+                    if !include_superseded && target_id.is_none() && rule.superseded_by.is_some() {
                         continue;
                     }
                     if pinned_only && !rule.pinned {
@@ -791,9 +810,14 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     {
                         continue;
                     }
+                    let (shown_text, text_clipped) = preview_field(&rule.text, full_body);
+                    any_clipped |= text_clipped;
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(rule.id));
-                    entry.insert("text".into(), json!(rule.text));
+                    entry.insert("text".into(), json!(shown_text));
+                    if text_clipped {
+                        entry.insert("clipped".into(), json!(true));
+                    }
                     entry.insert("scope".into(), json!(scope_name));
                     entry.insert("from".into(), json!(said_by(&rule.learned)));
                     if let Some(from_id) = &rule.learned.agent {
@@ -821,6 +845,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     ));
                 }
                 for apart in &held.set_aside {
+                    if let Some(wanted_id) = target_id {
+                        if apart.rule.id != wanted_id {
+                            continue;
+                        }
+                    }
                     if held.store == Store::Personal
                         && hide_personal_sensitive
                         && apart.rule.sensitive
@@ -835,10 +864,15 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             }
             if want_knowledge {
                 for known in &held.knowledge {
+                    if let Some(wanted_id) = target_id {
+                        if known.id != wanted_id {
+                            continue;
+                        }
+                    }
                     if held.store == Store::Personal && hide_personal_sensitive && known.sensitive {
                         continue;
                     }
-                    if !include_superseded && known.superseded_by.is_some() {
+                    if !include_superseded && target_id.is_none() && known.superseded_by.is_some() {
                         continue;
                     }
                     if pinned_only && !known.pinned {
@@ -874,9 +908,14 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         Stale::Disputed { why, by } => format!("{} said: {why}", said_by(by)),
                         Stale::CodeChanged { .. } => anchor::stale_reason(stale),
                     });
+                    let (shown_text, text_clipped) = preview_field(&known.text, full_body);
+                    any_clipped |= text_clipped;
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(known.id));
-                    entry.insert("text".into(), json!(known.text));
+                    entry.insert("text".into(), json!(shown_text));
+                    if text_clipped {
+                        entry.insert("clipped".into(), json!(true));
+                    }
                     entry.insert("scope".into(), json!(scope_name));
                     if !known.about.is_empty() {
                         entry.insert("about".into(), json!(known.about));
@@ -994,6 +1033,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         }
         let mut decisions: Vec<(usize, bool, u64, Value)> = scoped_decisions
             .into_iter()
+            .filter(|(_, decision)| target_id.is_none_or(|wanted_id| decision.id == wanted_id))
             .filter(|(_, decision)| !pinned_only || decision.pinned)
             .filter_map(|(store, decision)| {
                 let fts_rank = fts_ranks
@@ -1015,15 +1055,23 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     Store::Personal => "personal",
                     Store::Org => "org",
                 };
+                let (shown_text, text_clipped) = preview_field(&decision.text, full_body);
+                let mut entry_clipped = text_clipped;
                 let mut entry = serde_json::Map::new();
                 entry.insert("id".into(), json!(decision.id));
                 entry.insert("scope".into(), json!(scope_name));
                 if let Some(goal) = decision.goal {
                     entry.insert("goal".into(), json!(goal));
                 }
-                entry.insert("text".into(), json!(decision.text));
+                entry.insert("text".into(), json!(shown_text));
                 if let Some(why) = decision.why {
-                    entry.insert("why".into(), json!(why));
+                    let (shown_why, why_clipped) = preview_field(&why, full_body);
+                    entry_clipped |= why_clipped;
+                    entry.insert("why".into(), json!(shown_why));
+                }
+                if entry_clipped {
+                    any_clipped = true;
+                    entry.insert("clipped".into(), json!(true));
                 }
                 if let Some(asked) = decision.asked {
                     entry.insert("asked".into(), json!(asked));
@@ -1070,11 +1118,17 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         if let Some(goal) = board::goal_of(core, &agent) {
             let mut rules: Vec<Value> = goal::rules(core, &goal)
                 .into_iter()
+                .filter(|rule| target_id.is_none_or(|wanted_id| rule.id == wanted_id))
                 .filter(|rule| matches_query(query_ref, &[&rule.text]))
                 .map(|rule| {
+                    let (shown_text, text_clipped) = preview_field(&rule.text, full_body);
+                    any_clipped |= text_clipped;
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(rule.id));
-                    entry.insert("text".into(), json!(rule.text));
+                    entry.insert("text".into(), json!(shown_text));
+                    if text_clipped {
+                        entry.insert("clipped".into(), json!(true));
+                    }
                     entry.insert("from".into(), json!(said_by(&rule.learned)));
                     if let Some(from_id) = rule.learned.agent {
                         entry.insert("fromId".into(), json!(from_id));
@@ -1095,10 +1149,23 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
     if !totals.is_empty() {
         listed.insert("total".into(), Value::Object(totals));
-        listed.insert(
-            "hint".into(),
-            json!("Pass query (full-text BM25 search), pinned: true, about, or limit to inspect more."),
-        );
+    }
+    if !listed.contains_key("hint") {
+        let hint = match (listed.contains_key("total"), any_clipped) {
+            (true, true) => Some(
+                "Pass id to fetch a clipped entry in full, or pass query (full-text BM25 search), pinned: true, about, or limit to inspect more.",
+            ),
+            (false, true) => {
+                Some("Long entries are clipped to 500 chars; pass id to fetch the full entry.")
+            }
+            (true, false) => Some(
+                "Pass query (full-text BM25 search), pinned: true, about, or limit to inspect more.",
+            ),
+            (false, false) => None,
+        };
+        if let Some(hint) = hint {
+            listed.insert("hint".into(), json!(hint));
+        }
     }
 
     Ok(Value::Object(listed))

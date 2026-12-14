@@ -3,7 +3,7 @@
 
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use sikemux_process::clock::epoch_ms;
@@ -24,6 +24,7 @@ const AFTER_COMPACT_NOTE: &str = "Follow these; memory_list has knowledge and de
 const NOTE: &str = "Follow these. Fix a wrong one with memory_update (goal: true for a goal's rule) or decide for a decision; memory_list has full notes and decision rationales.";
 const MAX_PERSONAL_FACTS: usize = 8;
 const MAX_PERSONAL_CHARS: usize = 4_000;
+const MAX_STATIC_PREFIX_CHARS: usize = 9_200;
 const MAX_RULES_CHARS: usize = 4_000;
 const MAX_GOAL_RULES_CHARS: usize = 2_000;
 const MAX_SPACE_RULES: usize = 12;
@@ -37,6 +38,10 @@ const MAX_ORG_CHARS: usize = 1_200;
 const MAX_OVERLAP_CHARS: usize = 600;
 const MAX_KNOWLEDGE: usize = 12;
 const MAX_KNOWLEDGE_CHARS: usize = 4_000;
+const MAX_PINNED_KNOWLEDGE: usize = 6;
+const MAX_PINNED_KNOWLEDGE_CHARS: usize = 1_600;
+const TOPIC_CATALOG_MIN_ENTRIES: usize = 100;
+const MAX_TOPIC_CATALOG_CHARS: usize = 1_200;
 const MAX_FTS_KNOWLEDGE: usize = 4;
 const MAX_AGENT_NOTES: usize = 42;
 const MAX_NOTE_CHARS: usize = 180;
@@ -54,7 +59,8 @@ const MAX_DECISIONS: usize = 5;
 const NEWEST_DECISIONS: usize = 3;
 const MAX_DECISION_CHARS: usize = 180;
 const MAX_DECISIONS_SECTION_CHARS: usize = 900;
-const MAX_PINNED_DECISIONS_CHARS: usize = 2_000;
+const MAX_PINNED_DECISIONS: usize = 8;
+const MAX_PINNED_DECISIONS_CHARS: usize = 2_400;
 const AGENT_NOTES: &str = "Agent context notes:";
 
 struct PersonalBlock {
@@ -596,6 +602,366 @@ fn more_decisions_hint(omitted: usize) -> String {
     format!("- {omitted} more in memory_list (pass query for decisions & rationales).")
 }
 
+fn more_topics_hint(omitted: usize) -> String {
+    let noun = if omitted == 1 { "topic" } else { "topics" };
+    format!("- ({omitted} more {noun}; pass query or about to memory_list)")
+}
+
+fn topic_bucket(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '/'))
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.contains('/') {
+        let mut parts = clean.split('/').filter(|part| !part.is_empty());
+        let first = parts.next()?;
+        let bucket = match parts.next() {
+            Some(second) => format!("{first}/{second}"),
+            None => first.to_owned(),
+        };
+        return (bucket.chars().count() <= 48).then_some(bucket);
+    }
+    (clean.chars().count() <= 40).then_some(clean)
+}
+
+struct StaticSection {
+    header: String,
+    lines: Vec<String>,
+    /// Lower priority sections trim first when the combined Turn-1 static prefix exceeds
+    /// `MAX_STATIC_PREFIX_CHARS`.
+    priority: u8,
+}
+
+impl StaticSection {
+    fn rendered_chars(&self) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        let body: usize = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| line.chars().count() + usize::from(i > 0))
+            .sum();
+        self.header.chars().count() + 1 + body
+    }
+
+    fn render(self) -> String {
+        format!("{}\n{}", self.header, self.lines.join("\n"))
+    }
+}
+
+/// Trims lines from the end of `section` so its rendered length fits within `max_chars`,
+/// appending a compact overflow hint when at least one line remains.
+fn trim_section_to_budget(section: &mut StaticSection, max_chars: usize) -> usize {
+    let mut trimmed = 0usize;
+    while section.rendered_chars() > max_chars {
+        if section.lines.pop().is_none() {
+            break;
+        }
+        trimmed += 1;
+    }
+    if trimmed > 0 && !section.lines.is_empty() {
+        section
+            .lines
+            .push(format!("- ({trimmed} more in memory_list)"));
+        while section.rendered_chars() > max_chars && section.lines.len() > 1 {
+            let remove_at = section.lines.len() - 2;
+            section.lines.remove(remove_at);
+            trimmed += 1;
+            if let Some(last) = section.lines.last_mut() {
+                *last = format!("- ({trimmed} more in memory_list)");
+            }
+        }
+        if section.rendered_chars() > max_chars {
+            trimmed += section.lines.len().saturating_sub(1);
+            section.lines.clear();
+        }
+    }
+    trimmed
+}
+
+/// Bounds the Turn-1 static prefix to `MAX_STATIC_PREFIX_CHARS` without dropping higher-priority
+/// invariants (`Rules`, `Pinned decisions`, `Pinned knowledge`) ahead of lower-priority overflow.
+fn cap_static_prefix(mut sections: Vec<StaticSection>) -> (Vec<String>, usize) {
+    sections.retain(|section| !section.lines.is_empty());
+    let mut non_empty = sections.len();
+    let mut total: usize = sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| s.rendered_chars() + if i > 0 { 2 } else { 0 })
+        .sum();
+    if total <= MAX_STATIC_PREFIX_CHARS {
+        let rendered = sections.into_iter().map(StaticSection::render).collect();
+        return (rendered, 0);
+    }
+
+    let mut dropped = 0usize;
+    for prio in 0..=7u8 {
+        if total <= MAX_STATIC_PREFIX_CHARS {
+            break;
+        }
+        for section in sections.iter_mut().rev() {
+            if section.priority != prio || section.lines.is_empty() {
+                continue;
+            }
+            let overage = total.saturating_sub(MAX_STATIC_PREFIX_CHARS);
+            if overage == 0 {
+                break;
+            }
+            let before = section.rendered_chars();
+            let target = before.saturating_sub(overage);
+            dropped += trim_section_to_budget(section, target);
+            let after = section.rendered_chars();
+            let saved = before.saturating_sub(after);
+            total = total.saturating_sub(saved);
+            if after == 0 {
+                if non_empty > 1 {
+                    total = total.saturating_sub(2);
+                }
+                non_empty = non_empty.saturating_sub(1);
+            }
+            if total <= MAX_STATIC_PREFIX_CHARS {
+                break;
+            }
+        }
+    }
+
+    let rendered = sections
+        .into_iter()
+        .filter(|section| !section.lines.is_empty())
+        .map(StaticSection::render)
+        .collect();
+    (rendered, dropped)
+}
+
+struct PinnedKnowledgeBlock {
+    lines: Vec<String>,
+    all_pinned_ids: HashSet<u64>,
+    testing: Vec<u64>,
+    dropped: usize,
+}
+
+/// Collects pinned knowledge across non-Space, non-wide applying stores for the Turn-1 static
+/// prefix, capped at `MAX_PINNED_KNOWLEDGE` items and `MAX_PINNED_KNOWLEDGE_CHARS` chars.
+fn collect_pinned_knowledge(
+    state: &State,
+    project: &str,
+    included_personal_knowledge: &HashSet<u64>,
+    fresh_since: Option<u64>,
+) -> PinnedKnowledgeBlock {
+    let mut candidates: Vec<(usize, u64, u64, String, bool)> = Vec::new();
+    let mut all_pinned_ids = HashSet::new();
+    for (store_rank, held) in state.applying(project).enumerate() {
+        if held.store == Store::Space || state.wide.values().any(|shared| shared.key() == held.key)
+        {
+            continue;
+        }
+        let repo = (held.store == Store::Org)
+            .then(|| {
+                state
+                    .org_shared_for_key(project, &held.key)
+                    .and_then(|shared| shared.child_name.as_deref())
+            })
+            .flatten();
+        for known in &held.knowledge {
+            if !known.pinned
+                || known.superseded_by.is_some()
+                || known.stale.is_some()
+                || included_personal_knowledge.contains(&known.id)
+            {
+                continue;
+            }
+            all_pinned_ids.insert(known.id);
+            let scope = repo.map(|name| format!(" [{name}]")).unwrap_or_default();
+            let line = format!(
+                "- #{}{scope} [pinned] {}",
+                known.id,
+                crate::text::one_line(&known.text)
+            );
+            let needs_testing = fresh_since.is_some_and(|fresh_since| {
+                let fresh = known
+                    .checked
+                    .as_ref()
+                    .is_some_and(|checked| checked.at >= fresh_since);
+                known.check.is_some() && !fresh
+            });
+            candidates.push((
+                store_rank,
+                known.updated_at.unwrap_or(known.learned.at),
+                known.id,
+                line,
+                needs_testing,
+            ));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    let mut lines = Vec::new();
+    let mut testing = Vec::new();
+    let mut used_chars = 0usize;
+    let mut omitted = 0usize;
+    for (_, _, id, line, needs_testing) in candidates {
+        if lines.len() >= MAX_PINNED_KNOWLEDGE {
+            omitted += 1;
+            continue;
+        }
+        let add = line.chars().count() + usize::from(!lines.is_empty());
+        if !lines.is_empty() && used_chars + add > MAX_PINNED_KNOWLEDGE_CHARS {
+            omitted += 1;
+            continue;
+        }
+        used_chars += add;
+        lines.push(line);
+        if needs_testing {
+            testing.push(id);
+        }
+    }
+    if omitted > 0 {
+        lines.push(more_knowledge_hint(omitted));
+    }
+    PinnedKnowledgeBlock {
+        lines,
+        all_pinned_ids,
+        testing,
+        dropped: omitted,
+    }
+}
+
+/// Emits a compact 1-line-per-topic catalog when project/space/org active memory exceeds
+/// `TOPIC_CATALOG_MIN_ENTRIES`, giving agents a deterministic retrieval map in <= 1,200 chars.
+fn collect_topic_catalog(
+    state: &State,
+    project: &str,
+    standing_decisions: &[Decision],
+) -> Option<Vec<String>> {
+    let mut active_total = standing_decisions.len();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut scope_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+
+    for held in state.applying(project) {
+        if held.store == Store::Personal {
+            continue;
+        }
+        let scope_label = match held.store {
+            Store::Project => "project",
+            Store::Space => "space",
+            Store::Org => "org",
+            Store::Personal => continue,
+        };
+        for rule in &held.rules {
+            if rule.superseded_by.is_some()
+                || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
+            {
+                continue;
+            }
+            active_total += 1;
+            *scope_counts.entry(scope_label).or_default() += 1;
+            if let Some(bucket) = rule.anchored_paths.first().and_then(|p| topic_bucket(p)) {
+                *counts.entry(bucket).or_default() += 1;
+            }
+        }
+        for known in &held.knowledge {
+            if known.superseded_by.is_some() || known.stale.is_some() {
+                continue;
+            }
+            active_total += 1;
+            *scope_counts.entry(scope_label).or_default() += 1;
+            let mut tagged = false;
+            let mut seen_entry_topics = HashSet::new();
+            for tag in &known.about {
+                if let Some(bucket) = topic_bucket(tag) {
+                    if seen_entry_topics.insert(bucket.clone()) {
+                        *counts.entry(bucket).or_default() += 1;
+                        tagged = true;
+                    }
+                }
+            }
+            if !tagged {
+                if let Some(bucket) = known.anchored_paths.first().and_then(|p| topic_bucket(p)) {
+                    *counts.entry(bucket).or_default() += 1;
+                }
+            }
+        }
+    }
+    for decision in standing_decisions {
+        if let Some(bucket) = decision
+            .anchored_paths
+            .first()
+            .and_then(|p| topic_bucket(p))
+        {
+            *counts.entry(bucket).or_default() += 1;
+        }
+    }
+    if active_total <= TOPIC_CATALOG_MIN_ENTRIES {
+        return None;
+    }
+
+    let mut ranked: Vec<(String, usize)> = if !counts.is_empty() {
+        counts.into_iter().collect()
+    } else {
+        scope_counts
+            .into_iter()
+            .map(|(scope, count)| (scope.to_owned(), count))
+            .collect()
+    };
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let raw_lines: Vec<String> = ranked
+        .into_iter()
+        .map(|(topic, count)| {
+            let noun = if count == 1 { "entry" } else { "entries" };
+            format!("- {topic} ({count} {noun})")
+        })
+        .collect();
+    let (lines, _) = cap_lines(
+        raw_lines,
+        usize::MAX,
+        MAX_TOPIC_CATALOG_CHARS,
+        more_topics_hint,
+    );
+    (!lines.is_empty()).then_some(lines)
+}
+
+fn collect_pinned_decisions(standing: &[Decision]) -> (Vec<String>, HashSet<u64>, usize) {
+    let mut pinned: Vec<&Decision> = standing.iter().filter(|d| d.pinned).collect();
+    pinned.sort_by(|a, b| {
+        b.learned
+            .at
+            .cmp(&a.learned.at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let total = pinned.len();
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    let mut used_chars = 0usize;
+    for decision in pinned {
+        if lines.len() >= MAX_PINNED_DECISIONS {
+            break;
+        }
+        let line = format_decision(decision, None);
+        let add = line.chars().count() + usize::from(!lines.is_empty());
+        if !lines.is_empty() && used_chars + add > MAX_PINNED_DECISIONS_CHARS {
+            break;
+        }
+        used_chars += add;
+        seen.insert(decision.id);
+        lines.push(line);
+    }
+    let omitted = total.saturating_sub(lines.len());
+    if omitted > 0 {
+        lines.push(more_decisions_hint(omitted));
+    }
+    (lines, seen, omitted)
+}
+
 struct BindingRulesBlock {
     lines: Vec<String>,
     agent_notes: Vec<(u64, String)>,
@@ -871,7 +1237,7 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     let is_chief = crate::server::chief::is_chief(core, agent_id);
     let mut notes = Vec::new();
     let mut dropped_items = 0usize;
-    let (personal_lines, space_section, rules) = {
+    let (personal_lines, space_section, rules, pinned_knowledge_lines) = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, None, is_chief);
         dropped_items += personal.dropped_non_pinned;
@@ -890,48 +1256,62 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
                 dropped_items += 1;
             }
         }
-        (personal.lines, space_section, binding.lines)
+        let pinned_knowledge =
+            collect_pinned_knowledge(&state, &project, &personal.included_knowledge, None);
+        dropped_items += pinned_knowledge.dropped;
+        (
+            personal.lines,
+            space_section,
+            binding.lines,
+            pinned_knowledge.lines,
+        )
     };
-    let mut sections = Vec::new();
+    let pinned_decisions = super::spec::pinned_decisions(core, &project);
+    let (pinned_decision_lines, _, omitted_pinned_decisions) =
+        collect_pinned_decisions(&pinned_decisions);
+    dropped_items += omitted_pinned_decisions;
+
+    let mut static_sections = Vec::new();
     if !personal_lines.is_empty() {
-        sections.push(format!(
-            "{PERSONAL_HEADING}:\n{}",
-            personal_lines.join("\n")
-        ));
+        static_sections.push(StaticSection {
+            header: format!("{PERSONAL_HEADING}:"),
+            lines: personal_lines,
+            priority: 4,
+        });
     }
     if let Some((space_name, space_lines)) = space_section {
         if !space_lines.is_empty() {
-            sections.push(format!(
-                "Space ({}):\n{}",
-                crate::text::one_line(&space_name),
-                space_lines.join("\n")
-            ));
+            static_sections.push(StaticSection {
+                header: format!("Space ({}):", crate::text::one_line(&space_name)),
+                lines: space_lines,
+                priority: 3,
+            });
         }
     }
     if !rules.is_empty() {
-        sections.push(format!("Rules:\n{}", rules.join("\n")));
+        static_sections.push(StaticSection {
+            header: "Rules:".to_owned(),
+            lines: rules,
+            priority: 7,
+        });
     }
-    let mut pinned_decisions = super::spec::pinned_decisions(core, &project);
-    pinned_decisions.sort_by(|a, b| {
-        b.learned
-            .at
-            .cmp(&a.learned.at)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    let pinned_lines: Vec<String> = pinned_decisions
-        .iter()
-        .map(|decision| format_decision(decision, None))
-        .collect();
-    let (pinned_lines, omitted_pinned_decisions) = cap_lines(
-        pinned_lines,
-        usize::MAX,
-        MAX_PINNED_DECISIONS_CHARS,
-        more_decisions_hint,
-    );
-    dropped_items += omitted_pinned_decisions;
-    if !pinned_lines.is_empty() {
-        sections.push(format!("Pinned decisions:\n{}", pinned_lines.join("\n")));
+    if !pinned_decision_lines.is_empty() {
+        static_sections.push(StaticSection {
+            header: "Pinned decisions:".to_owned(),
+            lines: pinned_decision_lines,
+            priority: 6,
+        });
     }
+    if !pinned_knowledge_lines.is_empty() {
+        static_sections.push(StaticSection {
+            header: "Pinned knowledge:".to_owned(),
+            lines: pinned_knowledge_lines,
+            priority: 5,
+        });
+    }
+    let (mut sections, prefix_dropped) = cap_static_prefix(static_sections);
+    dropped_items += prefix_dropped;
+
     if let Some(goal) = board::briefing::goal_for(core, agent_id) {
         let (agent_rules, mut binding_rules): (Vec<_>, Vec<_>) = board::goal::rules(core, &goal)
             .into_iter()
@@ -990,19 +1370,42 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     })
 }
 
-fn path_matches_scope(target: &str, scope: &str) -> bool {
-    let target = target.trim_matches('/');
-    let scope = scope.trim_matches('/');
-    if target.is_empty() || scope.is_empty() {
+fn target_prefix_index(targets: &[String]) -> (HashSet<String>, Vec<&str>) {
+    let mut prefixes = HashSet::new();
+    let mut dir_targets = Vec::new();
+    for target in targets {
+        let clean = target.trim_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        prefixes.insert(clean.to_owned());
+        let mut cursor = clean;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if parent.contains('/') {
+                prefixes.insert(parent.to_owned());
+            }
+            cursor = parent;
+        }
+        if !super::anchor::has_known_extension(clean) {
+            dir_targets.push(clean);
+        }
+    }
+    (prefixes, dir_targets)
+}
+
+fn scope_matches_targets(scope: &str, prefixes: &HashSet<String>, dir_targets: &[&str]) -> bool {
+    let clean = scope.trim_matches('/');
+    if clean.split('/').count() < 2 {
         return false;
     }
-    target == scope
-        || target
-            .strip_prefix(scope)
+    if prefixes.contains(clean) {
+        return true;
+    }
+    dir_targets.iter().any(|dir| {
+        clean
+            .strip_prefix(dir)
             .is_some_and(|rest| rest.starts_with('/'))
-        || scope
-            .strip_prefix(target)
-            .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 fn normalize_for_project(project: &str, raw: &str) -> Option<String> {
@@ -1036,6 +1439,7 @@ pub(crate) fn jit_for_paths(
     if targets.is_empty() {
         return None;
     }
+    let (target_prefixes, dir_targets) = target_prefix_index(&targets);
     let standing = super::spec::standing_decisions(core, project);
     let mut state = core.memory().state.locked();
     let mut active_lines: Vec<(u64, String)> = Vec::new();
@@ -1043,20 +1447,23 @@ pub(crate) fn jit_for_paths(
     {
         let delivered = state.jit_delivered.get(agent_id);
         let already = |id: u64| delivered.is_some_and(|set| set.contains(&id));
-        for held in state.applying(project) {
+        'stores: for held in state.applying(project) {
             for rule in &held.rules {
+                if active_lines.len() >= MAX_JIT_ITEMS && stale_lines.len() >= MAX_JIT_STALE {
+                    break 'stores;
+                }
                 if rule.superseded_by.is_some()
                     || rule.pinned
                     || rule.learned.agent.is_none()
+                    || rule.anchored_paths.is_empty()
                     || already(rule.id)
                 {
                     continue;
                 }
-                let matched = rule.anchored_paths.iter().any(|anchor| {
-                    targets
-                        .iter()
-                        .any(|target| path_matches_scope(target, anchor))
-                });
+                let matched = rule
+                    .anchored_paths
+                    .iter()
+                    .any(|anchor| scope_matches_targets(anchor, &target_prefixes, &dir_targets));
                 if !matched {
                     continue;
                 }
@@ -1080,6 +1487,9 @@ pub(crate) fn jit_for_paths(
                 }
             }
             for known in &held.knowledge {
+                if active_lines.len() >= MAX_JIT_ITEMS && stale_lines.len() >= MAX_JIT_STALE {
+                    break 'stores;
+                }
                 if known.superseded_by.is_some() || known.pinned || already(known.id) {
                     continue;
                 }
@@ -1087,11 +1497,7 @@ pub(crate) fn jit_for_paths(
                     .anchored_paths
                     .iter()
                     .chain(known.about.iter().filter(|tag| tag.contains('/')))
-                    .any(|scope| {
-                        targets
-                            .iter()
-                            .any(|target| path_matches_scope(target, scope))
-                    });
+                    .any(|scope| scope_matches_targets(scope, &target_prefixes, &dir_targets));
                 if !matched {
                     continue;
                 }
@@ -1126,17 +1532,21 @@ pub(crate) fn jit_for_paths(
                 }
             }
         }
-        for decision in &standing {
-            if decision.pinned || decision.anchored_paths.is_empty() || already(decision.id) {
-                continue;
-            }
-            let matched = decision.anchored_paths.iter().any(|anchor| {
-                targets
+        if active_lines.len() < MAX_JIT_ITEMS {
+            for decision in &standing {
+                if active_lines.len() >= MAX_JIT_ITEMS {
+                    break;
+                }
+                if decision.pinned || decision.anchored_paths.is_empty() || already(decision.id) {
+                    continue;
+                }
+                let matched = decision
+                    .anchored_paths
                     .iter()
-                    .any(|target| path_matches_scope(target, anchor))
-            });
-            if matched && active_lines.len() < MAX_JIT_ITEMS {
-                active_lines.push((decision.id, format_decision(decision, None)));
+                    .any(|anchor| scope_matches_targets(anchor, &target_prefixes, &dir_targets));
+                if matched {
+                    active_lines.push((decision.id, format_decision(decision, None)));
+                }
             }
         }
     }
@@ -1211,6 +1621,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     } = reader;
     let fresh_since = epoch_ms().saturating_sub(FRESH_MS);
     let has_read = !read.trim().is_empty();
+    let standing = super::spec::standing_decisions(core, &project);
     let fts_knowledge: HashSet<u64> = if !has_read {
         HashSet::new()
     } else {
@@ -1245,7 +1656,16 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     let mut dropped_items = 0usize;
     let include_vault = is_chief || task_mentions_vault(&read);
     let mut org_sections = Vec::new();
-    let (personal_lines, space_section, overlap_sections, rules, knowledge) = {
+    let mut dynamic_org_knowledge = Vec::new();
+    let (
+        personal_lines,
+        space_section,
+        overlap_sections,
+        rules,
+        pinned_knowledge_lines,
+        topic_catalog,
+        mut knowledge,
+    ) = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, Some(fresh_since), include_vault);
         dropped_items += personal.dropped_non_pinned;
@@ -1259,16 +1679,23 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                 (space.name, space.lines)
             });
         let overlap_sections = collect_space_overlaps(&state, &project);
+        let mut org_non_pinned_knowledge = 0usize;
         for held in state.applying(&project) {
             let Some(shared) = (state.wide.values()).find(|shared| shared.key() == held.key) else {
                 continue;
             };
             let (mut org_rules, mut org_facts) = (Vec::new(), Vec::new());
-            let ordered_rules = held
-                .rules
-                .iter()
-                .filter(|rule| rule.pinned)
-                .chain(held.rules.iter().filter(|rule| !rule.pinned));
+            let mut ordered_rules: Vec<_> = held.rules.iter().collect();
+            ordered_rules.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| {
+                        b.updated_at
+                            .unwrap_or(b.learned.at)
+                            .cmp(&a.updated_at.unwrap_or(a.learned.at))
+                    })
+                    .then_with(|| b.id.cmp(&a.id))
+            });
             for rule in ordered_rules {
                 if rule.superseded_by.is_some()
                     || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
@@ -1292,13 +1719,18 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                     ));
                 }
             }
-            let ordered = held
-                .knowledge
-                .iter()
-                .filter(|known| known.pinned)
-                .chain(held.knowledge.iter().filter(|known| !known.pinned));
-            let mut non_pinned_knowledge = 0usize;
-            for known in ordered {
+            let mut ordered_knowledge: Vec<_> = held.knowledge.iter().collect();
+            ordered_knowledge.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| {
+                        b.updated_at
+                            .unwrap_or(b.learned.at)
+                            .cmp(&a.updated_at.unwrap_or(a.learned.at))
+                    })
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            for known in ordered_knowledge {
                 if known.superseded_by.is_some()
                     || known.stale.is_some()
                     || personal.included_knowledge.contains(&known.id)
@@ -1311,26 +1743,30 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                         .about
                         .iter()
                         .any(|about| names(&read, &about.to_lowercase()));
-                let named = if is_agent_note {
-                    has_read && (about_match || fts_knowledge.contains(&known.id))
-                } else {
-                    known.pinned
-                        || known.about.is_empty()
-                        || fts_knowledge.contains(&known.id)
-                        || about_match
-                };
-                if !named {
+                let fts_match = has_read && fts_knowledge.contains(&known.id);
+                let fresh = known
+                    .checked
+                    .as_ref()
+                    .is_some_and(|checked| checked.at >= fresh_since);
+                let needs_testing = known.check.is_some() && !fresh;
+                if is_agent_note {
+                    if about_match || fts_match {
+                        priority_notes.push(agent_note(known.id, &known.text, &known.learned));
+                        if needs_testing {
+                            testing.push(known.id);
+                        }
+                    }
                     continue;
                 }
-                if is_agent_note {
-                    priority_notes.push(agent_note(known.id, &known.text, &known.learned));
-                } else {
+                // Static org facts (pinned or general untagged) stay in the immutable Turn-1 Org
+                // section; task-matched tagged org facts ride the dynamic Knowledge tail.
+                if known.pinned || known.about.is_empty() {
                     if !known.pinned {
-                        if non_pinned_knowledge >= MAX_KNOWLEDGE {
+                        if org_non_pinned_knowledge >= MAX_KNOWLEDGE {
                             dropped_items += 1;
                             continue;
                         }
-                        non_pinned_knowledge += 1;
+                        org_non_pinned_knowledge += 1;
                     }
                     let pin = if known.pinned { " [pinned]" } else { "" };
                     org_facts.push(format!(
@@ -1338,13 +1774,24 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                         known.id,
                         crate::text::one_line(&known.text)
                     ));
-                }
-                let fresh = known
-                    .checked
-                    .as_ref()
-                    .is_some_and(|checked| checked.at >= fresh_since);
-                if known.check.is_some() && !fresh {
-                    testing.push(known.id);
+                    if needs_testing {
+                        testing.push(known.id);
+                    }
+                } else if about_match || fts_match {
+                    if org_non_pinned_knowledge >= MAX_KNOWLEDGE {
+                        dropped_items += 1;
+                        continue;
+                    }
+                    org_non_pinned_knowledge += 1;
+                    dynamic_org_knowledge.push(format!(
+                        "- #{} [{}] {}",
+                        known.id,
+                        crate::text::one_line(&shared.name),
+                        crate::text::one_line(&known.text)
+                    ));
+                    if needs_testing {
+                        testing.push(known.id);
+                    }
                 }
             }
             let (lines, omitted) = org_lines(org_rules, org_facts);
@@ -1362,10 +1809,21 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                 general_notes.push(line);
             }
         }
-        let knowledge_block = collect_knowledge(
+        let pinned_knowledge = collect_pinned_knowledge(
             &state,
             &project,
             &personal.included_knowledge,
+            Some(fresh_since),
+        );
+        dropped_items += pinned_knowledge.dropped;
+        testing.extend(pinned_knowledge.testing);
+
+        let mut skip_knowledge = personal.included_knowledge.clone();
+        skip_knowledge.extend(pinned_knowledge.all_pinned_ids);
+        let knowledge_block = collect_knowledge(
+            &state,
+            &project,
+            &skip_knowledge,
             &read,
             has_read,
             &fts_knowledge,
@@ -1374,54 +1832,94 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         dropped_items += knowledge_block.dropped;
         priority_notes.extend(knowledge_block.agent_notes);
         testing.extend(knowledge_block.testing);
+        let topic_catalog = collect_topic_catalog(&state, &project, &standing);
         (
             personal.lines,
             space_section,
             overlap_sections,
             binding.lines,
+            pinned_knowledge.lines,
+            topic_catalog,
             knowledge_block.lines,
         )
     };
     want(core, testing);
-    let mut sections = Vec::new();
+
+    let (pinned_decision_lines, pinned_decision_ids, dropped_pinned_decisions) =
+        collect_pinned_decisions(&standing);
+    dropped_items += dropped_pinned_decisions;
+
+    // 1. KV-cache-immutable Turn-1 static prefix (strictly ordered & capped <= MAX_STATIC_PREFIX_CHARS).
+    let mut static_sections = Vec::new();
     if !personal_lines.is_empty() {
-        sections.push(format!(
-            "{PERSONAL_HEADING}:\n{}",
-            personal_lines.join("\n")
-        ));
+        static_sections.push(StaticSection {
+            header: format!("{PERSONAL_HEADING}:"),
+            lines: personal_lines,
+            priority: 4,
+        });
     }
     if let Some((space_name, space_lines)) = space_section {
         if !space_lines.is_empty() {
-            sections.push(format!(
-                "Space ({}):\n{}",
-                crate::text::one_line(&space_name),
-                space_lines.join("\n")
-            ));
+            static_sections.push(StaticSection {
+                header: format!("Space ({}):", crate::text::one_line(&space_name)),
+                lines: space_lines,
+                priority: 3,
+            });
         }
     }
     for (other_name, overlap_lines) in overlap_sections {
         if !overlap_lines.is_empty() {
-            sections.push(format!(
-                "Shared from {} space (read-only):\n{}",
-                crate::text::one_line(&other_name),
-                overlap_lines.join("\n")
-            ));
+            static_sections.push(StaticSection {
+                header: format!(
+                    "Shared from {} space (read-only):",
+                    crate::text::one_line(&other_name)
+                ),
+                lines: overlap_lines,
+                priority: 1,
+            });
         }
     }
     for (org_name, org_lines) in org_sections {
-        sections.push(format!(
-            "Org ({}):\n{}",
-            crate::text::one_line(&org_name),
-            org_lines.join("\n")
-        ));
+        static_sections.push(StaticSection {
+            header: format!("Org ({}):", crate::text::one_line(&org_name)),
+            lines: org_lines,
+            priority: 2,
+        });
     }
-    sections.extend(on_board);
     if !rules.is_empty() {
-        sections.push(format!("Rules:\n{}", rules.join("\n")));
+        static_sections.push(StaticSection {
+            header: "Rules:".to_owned(),
+            lines: rules,
+            priority: 7,
+        });
     }
-    if !knowledge.is_empty() {
-        sections.push(format!("Knowledge:\n{}", knowledge.join("\n")));
+    if !pinned_decision_lines.is_empty() {
+        static_sections.push(StaticSection {
+            header: "Pinned decisions:".to_owned(),
+            lines: pinned_decision_lines,
+            priority: 6,
+        });
     }
+    if !pinned_knowledge_lines.is_empty() {
+        static_sections.push(StaticSection {
+            header: "Pinned knowledge:".to_owned(),
+            lines: pinned_knowledge_lines,
+            priority: 5,
+        });
+    }
+    if let Some(catalog_lines) = topic_catalog {
+        static_sections.push(StaticSection {
+            header: "Topics (pull details via memory_list):".to_owned(),
+            lines: catalog_lines,
+            priority: 0,
+        });
+    }
+    let (mut sections, prefix_dropped) = cap_static_prefix(static_sections);
+    dropped_items += prefix_dropped;
+
+    // 2. Dynamic per-work / per-task tail (placed after the static prefix so card/goal/task
+    //    changes never invalidate the cached Turn-1 prefix).
+    sections.extend(on_board);
     if let Some(goal) = &goal {
         let (agents_rules, mut binding_rules): (Vec<_>, Vec<_>) = (board::goal::rules(core, goal)
             .into_iter())
@@ -1454,8 +1952,15 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             ));
         }
     }
+    if !dynamic_org_knowledge.is_empty() {
+        knowledge.extend(dynamic_org_knowledge);
+    }
+    if !knowledge.is_empty() {
+        sections.push(format!("Knowledge:\n{}", knowledge.join("\n")));
+    }
     let goal = goal.as_ref().map(|goal| goal.card);
-    let (decisions, dropped_decisions) = decided(core, &project, goal, &task);
+    let (decisions, dropped_decisions) =
+        decided_dynamic(core, &project, &standing, &pinned_decision_ids, goal, &task);
     dropped_items += dropped_decisions;
     if !decisions.is_empty() {
         sections.push(format!("Decided:\n{}", decisions.join("\n")));
@@ -1482,20 +1987,23 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
-/// Pinned standing decisions always lead, followed by FTS5/BM25 matches for `task` (or newest
-/// goal/project decisions when `task` is empty or matches nothing).
-fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> (Vec<String>, usize) {
-    let standing = super::spec::standing_decisions(core, project);
-    let mut picked: Vec<&Decision> = standing.iter().filter(|d| d.pinned).collect();
-    picked.sort_by(|a, b| {
-        b.learned
-            .at
-            .cmp(&a.learned.at)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    let mut seen: HashSet<u64> = picked.iter().map(|d| d.id).collect();
+/// Dynamic non-pinned decisions matched by FTS5/BM25 for `task` (or newest goal/project decisions
+/// when `task` is empty or matches nothing), excluding pinned decisions already in the static prefix.
+fn decided_dynamic(
+    core: &Core,
+    project: &str,
+    standing: &[Decision],
+    pinned_seen: &HashSet<u64>,
+    goal: Option<u64>,
+    task: &str,
+) -> (Vec<String>, usize) {
+    let mut seen: HashSet<u64> = standing
+        .iter()
+        .filter(|d| d.pinned || pinned_seen.contains(&d.id))
+        .map(|d| d.id)
+        .collect();
 
-    let extra: Vec<&Decision> = if !task.trim().is_empty() {
+    let picked: Vec<&Decision> = if !task.trim().is_empty() {
         let hits = super::search_index(
             core,
             project,
@@ -1514,46 +2022,32 @@ fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> (Vec<St
             }
         }
         if by_rank.is_empty() {
-            fallback_decisions(&standing, goal, &seen)
+            fallback_decisions(standing, goal, &seen)
         } else {
             by_rank
         }
     } else {
-        fallback_decisions(&standing, goal, &seen)
+        fallback_decisions(standing, goal, &seen)
     };
-    picked.extend(extra);
 
     let total_picked = picked.len();
     let mut kept = Vec::new();
-    let mut pinned_kept = 0usize;
-    let mut pinned_chars = 0usize;
-    let mut non_pinned_kept = 0usize;
     let mut non_pinned_chars = 0usize;
     for decision in picked {
+        if kept.len() >= MAX_DECISIONS {
+            break;
+        }
         let line = format_decision(decision, goal);
-        if decision.pinned {
-            let add = line.chars().count() + usize::from(pinned_kept > 0);
-            if pinned_kept > 0 && pinned_chars + add > MAX_PINNED_DECISIONS_CHARS {
-                continue;
-            }
-            pinned_kept += 1;
-            pinned_chars += add;
-            kept.push(line);
-            continue;
-        }
-        if non_pinned_kept >= MAX_DECISIONS {
+        let add = line.chars().count() + usize::from(!kept.is_empty());
+        if !kept.is_empty() && non_pinned_chars + add > MAX_DECISIONS_SECTION_CHARS {
             break;
         }
-        let add = line.chars().count() + usize::from(non_pinned_kept > 0);
-        if non_pinned_kept > 0 && non_pinned_chars + add > MAX_DECISIONS_SECTION_CHARS {
-            break;
-        }
-        non_pinned_kept += 1;
         non_pinned_chars += add;
         kept.push(line);
     }
     let dropped_from_picked = total_picked.saturating_sub(kept.len());
-    let left = standing.len().saturating_sub(kept.len());
+    let total_non_pinned = standing.iter().filter(|d| !d.pinned).count();
+    let left = total_non_pinned.saturating_sub(kept.len());
     if left > 0 {
         kept.push(more_decisions_hint(left));
     }

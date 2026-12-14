@@ -203,17 +203,17 @@ fn adding(
         });
     }
     let held = holding(&mut state, &key, store)?;
-    if held.len() >= MAX_ENTRIES {
+    if held.active_len() >= MAX_ENTRIES {
         return Err(format!(
-            "That store already keeps {MAX_ENTRIES} rules and knowledge; retire some first"
+            "That store already keeps {MAX_ENTRIES} active rules and knowledge; retire some first"
         ));
     }
     let known = match &new {
         NewMemory::Rule { .. } => (held.rules.iter())
-            .find(|rule| rule.text.eq_ignore_ascii_case(&text))
+            .find(|rule| rule.superseded_by.is_none() && rule.text.eq_ignore_ascii_case(&text))
             .map(|rule| rule.id),
         NewMemory::Knowledge { .. } => (held.knowledge.iter())
-            .find(|known| known.text.eq_ignore_ascii_case(&text))
+            .find(|known| known.superseded_by.is_none() && known.text.eq_ignore_ascii_case(&text))
             .map(|known| known.id),
     };
     if let Some(id) = known {

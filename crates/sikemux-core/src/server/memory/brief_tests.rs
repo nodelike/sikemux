@@ -484,3 +484,183 @@ fn polyrepo_knowledge_enforces_global_max_knowledge_cap_across_applying_stores()
         "expected global overflow count in hint: {hint}"
     );
 }
+
+#[tokio::test]
+async fn turn1_static_prefix_precedes_on_board_stays_immutable_and_respects_hard_caps() {
+    use crate::server::ServerCore as _;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/kv-prefix-scale-project";
+    {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.to_owned(), project.to_owned());
+
+        // Add two org-wide stores with 10 non-pinned facts each to verify the global
+        // org_non_pinned_knowledge cap does not reset per store.
+        let wide_a = super::super::org::Shared::wide("org-a", "OrgA", "member-1", true, true);
+        let wide_b = super::super::org::Shared::wide("org-b", "OrgB", "member-1", true, true);
+        let key_a = wide_a.key();
+        let key_b = wide_b.key();
+        state.wide.insert("org-a".to_owned(), wide_a);
+        state.wide.insert("org-b".to_owned(), wide_b);
+        state
+            .spaces
+            .insert(project.to_owned(), "space-scale".to_owned());
+        state
+            .space_orgs
+            .insert("space-scale".to_owned(), Some("org-a".to_owned()));
+        let repo_b = super::super::org::Shared::for_test("org-b", "repo-b", None);
+        state.shared.insert(project.to_owned(), vec![repo_b]);
+
+        let mut held_a = Held::new(&key_a, Store::Org);
+        let mut held_b = Held::new(&key_b, Store::Org);
+        for i in 1..=10u64 {
+            held_a.knowledge.push(test_knowledge(
+                20_000 + i,
+                format!("OrgA wide fact #{i}"),
+                Vec::new(),
+                i,
+                false,
+            ));
+            held_b.knowledge.push(test_knowledge(
+                30_000 + i,
+                format!("OrgB wide fact #{i}"),
+                Vec::new(),
+                i,
+                false,
+            ));
+        }
+        state.held.insert(key_a.clone(), held_a);
+        state.held.insert(key_b.clone(), held_b);
+
+        // Populate 5,000+ entries including overflowing rules, pinned decisions, pinned knowledge,
+        // and tagged entries to trigger the 1-line-per-topic catalog.
+        let mut own = Held::new(project, Store::Project);
+        for i in 1..=40u64 {
+            own.rules.push(test_rule(
+                i,
+                format!("Core binding rule #{i}: {}", "r".repeat(200)),
+                i,
+                i <= 5,
+            ));
+        }
+        for i in 1..=15u64 {
+            own.knowledge.push(test_knowledge(
+                1_000 + i,
+                format!("Pinned architecture invariant #{i}: {}", "k".repeat(120)),
+                vec![format!("crates/mod-{}", i % 5)],
+                i,
+                true,
+            ));
+        }
+        for i in 1..=5_000u64 {
+            own.knowledge.push(test_knowledge(
+                50_000 + i,
+                format!("Scaled knowledge item #{i} about subsystem"),
+                vec![format!("topic-{}", i % 25)],
+                i,
+                false,
+            ));
+        }
+        for i in 1..=15u64 {
+            own.decisions.push(Decision {
+                id: 2_000 + i,
+                text: format!("Pinned architecture decision #{i}: {}", "d".repeat(120)),
+                why: Some("Long rationale omitted from brief.".to_owned()),
+                goal: None,
+                learned: person_learned(i),
+                was: None,
+                retired: None,
+                restored: None,
+                asked: None,
+                holder: None,
+                pinned: true,
+                supersedes: None,
+                superseded_by: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+                stale: None,
+            });
+        }
+        state.held.insert(project.to_owned(), own);
+        core.memory().save(&mut state, project);
+    }
+
+    let brief_turn_a = body(
+        &core,
+        Reader {
+            project: project.to_owned(),
+            goal: None,
+            read: "investigate billing latency".to_owned(),
+            task: "investigate billing latency".to_owned(),
+            on_board: vec!["The goal, card #100: Ship v1".to_owned()],
+            is_chief: false,
+        },
+    )
+    .expect("brief A");
+
+    let brief_turn_b = body(
+        &core,
+        Reader {
+            project: project.to_owned(),
+            goal: None,
+            read: "fix oauth token refresh".to_owned(),
+            task: "fix oauth token refresh".to_owned(),
+            on_board: vec!["The goal, card #999: Refactor auth".to_owned()],
+            is_chief: false,
+        },
+    )
+    .expect("brief B");
+
+    let (prefix_a, _) = brief_turn_a
+        .split_once("The goal, card #100:")
+        .expect("on_board in brief A");
+    let (prefix_b, _) = brief_turn_b
+        .split_once("The goal, card #999:")
+        .expect("on_board in brief B");
+
+    assert_eq!(
+        prefix_a, prefix_b,
+        "Turn-1 static prefix must stay byte-identical when on_board/task changes"
+    );
+    assert!(
+        prefix_a.contains("Rules:")
+            && prefix_a.contains("Pinned decisions:")
+            && prefix_a.contains("Pinned knowledge:")
+            && prefix_a.contains("Topics (pull details via memory_list):"),
+        "static prefix must include Rules, Pinned decisions, Pinned knowledge, and Topics before on_board: {prefix_a}"
+    );
+    assert!(
+        prefix_a.trim_end().chars().count() <= MAX_STATIC_PREFIX_CHARS,
+        "static prefix exceeded MAX_STATIC_PREFIX_CHARS: {} > {MAX_STATIC_PREFIX_CHARS}",
+        prefix_a.trim_end().chars().count()
+    );
+
+    let pinned_dec_section = prefix_a
+        .split("\n\n")
+        .find(|s| s.starts_with("Pinned decisions:"))
+        .expect("Pinned decisions section");
+    let pinned_dec_items = pinned_dec_section
+        .lines()
+        .skip(1)
+        .filter(|line| !line.contains("more in memory_list"))
+        .count();
+    assert!(
+        pinned_dec_items <= MAX_PINNED_DECISIONS,
+        "pinned decisions exceeded MAX_PINNED_DECISIONS: {pinned_dec_items}"
+    );
+
+    let pinned_know_section = prefix_a
+        .split("\n\n")
+        .find(|s| s.starts_with("Pinned knowledge:"))
+        .expect("Pinned knowledge section");
+    let pinned_know_items = pinned_know_section
+        .lines()
+        .skip(1)
+        .filter(|line| !line.contains("more knowledge"))
+        .count();
+    assert!(
+        pinned_know_items <= MAX_PINNED_KNOWLEDGE,
+        "pinned knowledge exceeded MAX_PINNED_KNOWLEDGE: {pinned_know_items}"
+    );
+}

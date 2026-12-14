@@ -1188,7 +1188,7 @@ fn keep(state: &mut State, store: &str, from: Keep, entry: Waiting) -> Result<()
     {
         return Ok(());
     }
-    if held.len() >= MAX_ENTRIES {
+    if held.active_len() >= MAX_ENTRIES {
         return Err(format!(
             "the org's store already keeps {MAX_ENTRIES} entries"
         ));

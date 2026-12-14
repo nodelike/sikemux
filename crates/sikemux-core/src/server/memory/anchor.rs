@@ -102,22 +102,23 @@ pub(super) fn extract_text_paths(text: &str) -> Vec<String> {
     out
 }
 
+/// Rejects overly broad path anchors that cause false-positive `CodeChanged` staleness:
+/// requires at least 2 path segments and rejects broad top-level/crate-root directories (depth <= 3).
 pub(super) fn is_too_broad_anchor(project: &Path, clean: &str) -> bool {
     let depth = clean.split('/').count();
-    let has_file_ext = has_known_extension(clean);
-    if depth <= 1 {
-        return !has_file_ext || (project.is_dir() && project.join(clean).is_dir());
+    if depth < 2 {
+        return true;
     }
-    if depth == 2 {
+    if depth <= 3 {
         if project.is_dir() {
             return project.join(clean).is_dir();
         }
-        return !has_file_ext;
+        return !has_known_extension(clean);
     }
     false
 }
 
-fn has_known_extension(s: &str) -> bool {
+pub(super) fn has_known_extension(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     PATH_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
@@ -163,22 +164,38 @@ pub(super) fn looks_like_path(s: &str) -> bool {
     has_known_extension(s)
 }
 
-fn anchor_matches_changed(anchor: &str, changed: &str) -> bool {
-    changed == anchor
-        || changed
-            .strip_prefix(anchor)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Builds an O(1) lookup index of changed files (depth >= 2) and specific ancestor directories
+/// (depth >= 4) so `on_land_diff` runs without filesystem stat syscalls or quadratic scans under
+/// the global memory lock.
+fn build_changed_index(changed_files: &[String]) -> (HashSet<String>, HashSet<String>) {
+    let mut exact = HashSet::new();
+    let mut dirs = HashSet::new();
+    for raw in changed_files {
+        let Some(clean) = normalize_repo_path(raw) else {
+            continue;
+        };
+        if clean.split('/').count() < 2 {
+            continue;
+        }
+        let mut cursor = clean.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if parent.split('/').count() >= 4 {
+                dirs.insert(parent.to_owned());
+            } else {
+                break;
+            }
+            cursor = parent;
+        }
+        exact.insert(clean);
+    }
+    (exact, dirs)
 }
 
 pub(crate) fn on_land_diff(core: &Core, project: &str, changed_files: &[String], new_sha: &str) {
-    let changed: Vec<String> = changed_files
-        .iter()
-        .filter_map(|file| normalize_repo_path(file))
-        .collect();
-    if changed.is_empty() {
+    let (changed_exact, changed_dirs) = build_changed_index(changed_files);
+    if changed_exact.is_empty() {
         return;
     }
-    let project_dir = Path::new(project);
     let now = epoch_ms();
     let mut state = core.memory().state.locked();
     let key = state.key_of(project);
@@ -195,10 +212,7 @@ pub(crate) fn on_land_diff(core: &Core, project: &str, changed_files: &[String],
             .anchored_paths
             .iter()
             .filter(|anchor| {
-                !is_too_broad_anchor(project_dir, anchor)
-                    && changed
-                        .iter()
-                        .any(|file| anchor_matches_changed(anchor, file))
+                changed_exact.contains(anchor.as_str()) || changed_dirs.contains(anchor.as_str())
             })
             .cloned()
             .collect();
@@ -225,10 +239,7 @@ pub(crate) fn on_land_diff(core: &Core, project: &str, changed_files: &[String],
             .anchored_paths
             .iter()
             .filter(|anchor| {
-                !is_too_broad_anchor(project_dir, anchor)
-                    && changed
-                        .iter()
-                        .any(|file| anchor_matches_changed(anchor, file))
+                changed_exact.contains(anchor.as_str()) || changed_dirs.contains(anchor.as_str())
             })
             .cloned()
             .collect();
