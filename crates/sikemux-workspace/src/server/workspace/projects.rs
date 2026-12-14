@@ -8,6 +8,7 @@ impl Workspaces {
         id: Option<String>,
         space: Option<String>,
     ) -> CoreResult<ProjectInfo> {
+        let (path, name) = normalize_project_input(path, name);
         let project = self.change(|saved| {
             if let Some(project) = saved.projects.iter().find(|project| project.path == path) {
                 return Ok(project.clone());
@@ -32,6 +33,7 @@ impl Workspaces {
                         .map(|name| name.to_string_lossy().into_owned())
                 })
                 .unwrap_or_else(|| path.display().to_string());
+            let name = sikemux_view::workspace::canonical_project_name(&name, &path, None);
             let project = ProjectInfo {
                 id,
                 name,
@@ -783,14 +785,183 @@ pub fn project_of(cwd: &Path, projects: &[PathBuf]) -> String {
 
 /// The folder in the main checkout matching `cwd` in a linked git worktree.
 pub(super) fn in_main_checkout(cwd: &Path) -> Option<PathBuf> {
-    let root = sikemux_process::files::repo_root(cwd)?;
-    let main = crate::git::main_checkout(root)?;
-    let inside = cwd.strip_prefix(root).ok()?;
-    Some(if inside.as_os_str().is_empty() {
-        main
-    } else {
-        main.join(inside)
-    })
+    if let Some(root) = sikemux_process::files::repo_root(cwd) {
+        if let Some(main) = crate::git::main_checkout(root) {
+            if let Ok(inside) = cwd.strip_prefix(root) {
+                return Some(if inside.as_os_str().is_empty() {
+                    main
+                } else {
+                    main.join(inside)
+                });
+            }
+        }
+    }
+    sikemux_view::workspace::worktree_main_path(cwd).filter(|main| main.is_dir())
+}
+
+/// Resolves a linked git worktree path back to its main checkout so a worktree is never
+/// registered as a project of its own or allowed to name a project after its branch folder.
+fn normalize_project_input(path: PathBuf, name: Option<String>) -> (PathBuf, Option<String>) {
+    let Some(main) = in_main_checkout(&path).filter(|main| *main != path && main.is_dir()) else {
+        return (path, name);
+    };
+    let wt_basename = path
+        .file_name()
+        .map(|file| file.to_string_lossy().into_owned());
+    let name = name.filter(|given| wt_basename.as_deref() != Some(given.trim()));
+    (main, name)
+}
+
+/// Reconciles any linked git worktree entries already persisted in `workspace.json`: merges
+/// duplicates into the main checkout project (re-homing their agents) or repoints solo entries
+/// to the main checkout so worktree branch slugs never replace the repository's name.
+pub(super) fn reconcile_worktree_projects(saved: &mut Saved) -> bool {
+    let canonical_path =
+        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
+    fn non_ws_identity(identity: Option<&str>) -> Option<&str> {
+        identity.filter(|id| !sikemux_view::workspace::is_workspace_identity(id))
+    }
+
+    let resolved: Vec<Option<PathBuf>> = saved
+        .projects
+        .iter()
+        .map(|project| {
+            if project.space_home {
+                return None;
+            }
+            in_main_checkout(&project.path)
+                .filter(|main| *main != project.path)
+                .or_else(|| sikemux_view::workspace::worktree_main_path(&project.path))
+        })
+        .collect();
+
+    if resolved.iter().all(Option::is_none) {
+        return false;
+    }
+
+    let mut by_path: HashMap<PathBuf, String> = HashMap::new();
+    let mut by_identity: HashMap<String, String> = HashMap::new();
+    for (project, main) in saved.projects.iter().zip(&resolved) {
+        if project.space_home || main.is_some() {
+            continue;
+        }
+        by_path.insert(canonical_path(&project.path), project.id.clone());
+        if let Some(identity) = non_ws_identity(project.identity.as_deref()) {
+            by_identity
+                .entry(identity.to_owned())
+                .or_insert_with(|| project.id.clone());
+        }
+    }
+
+    struct WorktreeMerge {
+        from: String,
+        to: String,
+        chief: Option<(String, u32)>,
+    }
+
+    let mut changed = false;
+    let mut merges: Vec<WorktreeMerge> = Vec::new();
+    for (project, main) in saved.projects.iter_mut().zip(resolved) {
+        let Some(main_path) = main else {
+            continue;
+        };
+        let main_key = canonical_path(&main_path);
+        let identity = non_ws_identity(project.identity.as_deref()).map(str::to_owned);
+        let target = by_path
+            .get(&main_key)
+            .or_else(|| identity.as_deref().and_then(|id| by_identity.get(id)))
+            .cloned();
+        if let Some(target_id) = target {
+            let chief = project
+                .chief
+                .as_ref()
+                .map(|id| (id.clone(), project.chief_count));
+            merges.push(WorktreeMerge {
+                from: project.id.clone(),
+                to: target_id,
+                chief,
+            });
+            changed = true;
+            continue;
+        }
+        if main_path.is_dir() {
+            let old_basename = project
+                .path
+                .file_name()
+                .map(|file| file.to_string_lossy().into_owned());
+            let canonical_name = sikemux_view::workspace::canonical_project_name(
+                &project.name,
+                &project.path,
+                project.identity.as_deref(),
+            );
+            project.path = main_path;
+            if project.name.trim().is_empty()
+                || old_basename.as_deref() == Some(project.name.trim())
+            {
+                if let Some(main_name) = project
+                    .path
+                    .file_name()
+                    .map(|file| file.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                {
+                    project.name = main_name;
+                } else {
+                    project.name = canonical_name;
+                }
+            }
+            by_path.insert(main_key, project.id.clone());
+            if let Some(id) = identity {
+                by_identity.entry(id).or_insert_with(|| project.id.clone());
+            }
+            changed = true;
+        } else {
+            let normalized = sikemux_view::workspace::canonical_project_name(
+                &project.name,
+                &project.path,
+                project.identity.as_deref(),
+            );
+            if normalized != project.name {
+                project.name = normalized;
+                changed = true;
+            }
+        }
+    }
+
+    if !merges.is_empty() {
+        let remap: HashMap<String, String> = merges
+            .iter()
+            .map(|merge| (merge.from.clone(), merge.to.clone()))
+            .collect();
+        for kept in &mut saved.agents {
+            if let Some(target) = remap.get(&kept.agent.project) {
+                kept.agent.project = target.clone();
+            }
+        }
+        for closed in &mut saved.closed {
+            if let Some(target) = remap.get(&closed.project) {
+                closed.project = target.clone();
+            }
+        }
+        for merge in &merges {
+            if let Some((chief_id, chief_count)) = &merge.chief {
+                if let Some(target) = saved
+                    .projects
+                    .iter_mut()
+                    .find(|project| project.id == merge.to)
+                {
+                    if target.chief.is_none() {
+                        target.chief = Some(chief_id.clone());
+                        target.chief_count = target.chief_count.max(*chief_count);
+                    }
+                }
+            }
+        }
+        saved
+            .projects
+            .retain(|project| !remap.contains_key(&project.id));
+    }
+
+    changed
 }
 
 pub(super) fn check_project(project: &ProjectInfo, saved: &Saved) -> CoreResult<()> {
@@ -855,14 +1026,14 @@ pub async fn add_project(core: &Arc<Core>, params: AddProjectParams) -> CoreResu
         return Err("a project's folder must be an absolute path".into());
     }
     let path = params.path;
-    let path = blocking(move || {
+    let name = params.name;
+    let (path, name) = blocking(move || {
         let path = sikemux_process::files::real_path(&path)
             .map_err(|error| CoreError::from(format!("{}: {error}", path.display())))?;
-        if path.is_dir() {
-            Ok(path)
-        } else {
-            Err(format!("{} is not a folder", path.display()).into())
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", path.display()).into());
         }
+        Ok(normalize_project_input(path, name))
     })
     .await?;
     let space = params.space.filter(|wanted| {
@@ -870,7 +1041,7 @@ pub async fn add_project(core: &Arc<Core>, params: AddProjectParams) -> CoreResu
     });
     let project = core
         .workspaces()
-        .add_project(path, params.name, params.id, space)?;
+        .add_project(path, name, params.id, space)?;
     let mut projects = core.workspaces().projects();
     core.workspaces().reaches.follow(&mut projects);
     let project = projects

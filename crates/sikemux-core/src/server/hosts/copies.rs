@@ -207,9 +207,20 @@ impl Copies {
 
     /// `host`'s project of the repository `identity`, by its id there.
     pub(super) fn project_on(&self, host: &str, identity: &str) -> Option<String> {
-        (self.heard.locked().get(host).into_iter().flatten())
-            .find(|held| held.identity.as_deref() == Some(identity))
-            .map(|held| held.id.clone())
+        let heard = self.heard.locked();
+        let mut fallback = None;
+        for held in heard
+            .get(host)
+            .into_iter()
+            .flatten()
+            .filter(|held| held.identity.as_deref() == Some(identity))
+        {
+            if !sikemux_view::workspace::is_worktree_path(&held.path) {
+                return Some(held.id.clone());
+            }
+            fallback.get_or_insert_with(|| held.id.clone());
+        }
+        fallback
     }
 
     /// The linked hosts that said they hold a copy of the record of the repository `identity`.
@@ -262,44 +273,7 @@ impl Copies {
                 continue;
             };
             let away = core.hosts().connected(&link.id).is_none();
-            for project in held {
-                if crate::server::workspace::is_managed_host_mirror(&project.path) {
-                    continue;
-                }
-                let copy = ProjectCopy {
-                    host: link.id.clone(),
-                    host_name: link.name.clone(),
-                    project: project.id.clone(),
-                    name: project.name.clone(),
-                    path: project.path.clone(),
-                    git: project.git.clone(),
-                    away,
-                };
-                let Some(identity) = &project.identity else {
-                    workspace.elsewhere.push(ProjectElsewhere {
-                        name: project.name.clone(),
-                        identity: None,
-                        copies: vec![copy],
-                    });
-                    continue;
-                };
-                let same = |known: &Option<String>| known.as_ref() == Some(identity);
-                if let Some(here) =
-                    (workspace.projects.iter_mut()).find(|here| same(&here.identity))
-                {
-                    here.copies.push(copy);
-                } else if let Some(there) =
-                    (workspace.elsewhere.iter_mut()).find(|there| same(&there.identity))
-                {
-                    there.copies.push(copy);
-                } else {
-                    workspace.elsewhere.push(ProjectElsewhere {
-                        name: project.name.clone(),
-                        identity: Some(identity.clone()),
-                        copies: vec![copy],
-                    });
-                }
-            }
+            fold_held(workspace, &link.id, &link.name, away, held);
         }
         for here in &mut workspace.projects {
             here.chief_home = self.home_of(core, here);
@@ -334,21 +308,21 @@ impl Copies {
         let heard = self.heard.locked();
         let mut home = None;
         for link in &links {
-            let held = (heard.get(&link.id).into_iter().flatten()).find(|held| {
+            for held in heard.get(&link.id).into_iter().flatten().filter(|held| {
                 (held.identity.as_deref()).is_some_and(|known| identities.contains(&known))
-            });
-            let Some((held, chief)) = held.and_then(|held| Some((held, held.chief.as_ref()?)))
-            else {
-                continue;
-            };
-            let theirs = Rank {
-                count: held.chief_count,
-                wrote: held.chief_wrote,
-                host: &link.id,
-            };
-            if best.as_ref().is_none_or(|best| theirs.over(best)) {
-                best = Some(theirs);
-                home = Some((link, chief));
+            }) {
+                let Some(chief) = held.chief.as_ref() else {
+                    continue;
+                };
+                let theirs = Rank {
+                    count: held.chief_count,
+                    wrote: held.chief_wrote,
+                    host: &link.id,
+                };
+                if best.as_ref().is_none_or(|best| theirs.over(best)) {
+                    best = Some(theirs);
+                    home = Some((link, chief));
+                }
             }
         }
         let (link, chief) = home?;
@@ -358,6 +332,72 @@ impl Copies {
             agent_id: chief.clone(),
             away_since: core.hosts().away_since(&link.id),
         })
+    }
+}
+
+fn insert_copy(copies: &mut Vec<ProjectCopy>, copy: ProjectCopy) {
+    if !sikemux_view::workspace::is_worktree_path(&copy.path) {
+        if let Some(at) = copies
+            .iter()
+            .position(|existing| sikemux_view::workspace::is_worktree_path(&existing.path))
+        {
+            copies.insert(at, copy);
+            return;
+        }
+    }
+    copies.push(copy);
+}
+
+fn fold_held(workspace: &mut Workspace, host_id: &str, host_name: &str, away: bool, held: &[Held]) {
+    for project in held {
+        if crate::server::workspace::is_managed_host_mirror(&project.path) {
+            continue;
+        }
+        let is_wt = sikemux_view::workspace::is_worktree_path(&project.path);
+        let name = sikemux_view::workspace::canonical_project_name(
+            &project.name,
+            &project.path,
+            project.identity.as_deref(),
+        );
+        let copy = ProjectCopy {
+            host: host_id.to_owned(),
+            host_name: host_name.to_owned(),
+            project: project.id.clone(),
+            name: name.clone(),
+            path: project.path.clone(),
+            git: project.git.clone(),
+            away,
+        };
+        let Some(identity) = &project.identity else {
+            workspace.elsewhere.push(ProjectElsewhere {
+                name,
+                identity: None,
+                copies: vec![copy],
+            });
+            continue;
+        };
+        let same = |known: &Option<String>| known.as_ref() == Some(identity);
+        if let Some(here) = (workspace.projects.iter_mut()).find(|here| same(&here.identity)) {
+            insert_copy(&mut here.copies, copy);
+        } else if let Some(there) =
+            (workspace.elsewhere.iter_mut()).find(|there| same(&there.identity))
+        {
+            if !is_wt
+                && there
+                    .copies
+                    .first()
+                    .is_some_and(|first| sikemux_view::workspace::is_worktree_path(&first.path))
+            {
+                there.name = name;
+            }
+            insert_copy(&mut there.copies, copy);
+        } else {
+            workspace.elsewhere.push(ProjectElsewhere {
+                name,
+                identity: Some(identity.clone()),
+                copies: vec![copy],
+            });
+        }
     }
 }
 
@@ -376,10 +416,15 @@ fn held_here(core: &Core) -> Vec<Held> {
             let path_str = project.path.to_string_lossy();
             let git = core.git().shown(&path_str).1;
             let root_commit = crate::git::remote::root_commit(&path_str);
+            let name = sikemux_view::workspace::canonical_project_name(
+                &project.name,
+                &project.path,
+                project.identity.as_deref(),
+            );
             Held {
                 git,
                 id: project.id,
-                name: project.name,
+                name,
                 path: project.path,
                 copy: (project.identity.as_deref())
                     .is_some_and(|identity| holds_copy(core, identity)),
@@ -698,5 +743,55 @@ mod tests {
         let advertised = held_here(&core);
         assert_eq!(advertised.len(), 1);
         assert_eq!(advertised[0].path, local_repo);
+    }
+
+    #[test]
+    fn fold_held_prefers_main_checkout_name_and_order_over_worktree_entry() {
+        let mut workspace = Workspace::default();
+        let projects = vec![
+            held(
+                "wt-id",
+                "feat-2-pm-executive-workflow-pptx",
+                "/home/nodelike/proj/pers/sikemux.worktrees/feat-2-pm-executive-workflow-pptx",
+                Some("github.com/nodelike/sikemux"),
+                false,
+            ),
+            held(
+                "main-id",
+                "sikemux",
+                "/home/nodelike/proj/pers/sikemux",
+                Some("github.com/nodelike/sikemux"),
+                false,
+            ),
+        ];
+
+        fold_held(&mut workspace, "temple", "temple", false, &projects);
+
+        assert_eq!(workspace.elsewhere.len(), 1);
+        let row = &workspace.elsewhere[0];
+        assert_eq!(row.name, "sikemux");
+        assert_eq!(row.copies.len(), 2);
+        assert_eq!(row.copies[0].project, "main-id");
+        assert_eq!(row.copies[0].name, "sikemux");
+        assert_eq!(row.copies[1].project, "wt-id");
+        assert_eq!(row.copies[1].name, "sikemux");
+    }
+
+    #[test]
+    fn fold_held_normalizes_solo_worktree_elsewhere_entry() {
+        let mut workspace = Workspace::default();
+        let projects = vec![held(
+            "wt-id",
+            "feat-2-pm-executive-workflow-pptx",
+            "/home/nodelike/proj/pers/sikemux.worktrees/feat-2-pm-executive-workflow-pptx",
+            Some("github.com/nodelike/sikemux"),
+            false,
+        )];
+
+        fold_held(&mut workspace, "temple", "temple", false, &projects);
+
+        assert_eq!(workspace.elsewhere.len(), 1);
+        assert_eq!(workspace.elsewhere[0].name, "sikemux");
+        assert_eq!(workspace.elsewhere[0].copies[0].name, "sikemux");
     }
 }

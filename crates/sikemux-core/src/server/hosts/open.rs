@@ -91,7 +91,9 @@ pub(crate) async fn open_baton_there(
 ) -> CoreResult<Value> {
     let repo_clone = repo.clone();
     let code = blocking(move || {
-        let project = repo_clone
+        let main = crate::git::main_checkout(&repo_clone);
+        let named_from = main.as_deref().unwrap_or(&repo_clone);
+        let project = named_from
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "project".to_owned());

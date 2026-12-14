@@ -87,6 +87,70 @@ pub fn space_id_of_home_project(project_id: &str) -> Option<&str> {
     project_id.strip_prefix(SPACE_HOME_PROJECT_PREFIX)
 }
 
+/// If `path` lies inside a `<repo>.worktrees/<branch>` checkout, returns the corresponding
+/// path inside the sibling `<repo>` main checkout.
+pub fn worktree_main_path(path: &std::path::Path) -> Option<PathBuf> {
+    let mut main = PathBuf::new();
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        if let std::path::Component::Normal(name) = component {
+            if let Some(repo) = name.to_str().and_then(|s| s.strip_suffix(".worktrees")) {
+                if !repo.is_empty() && components.next().is_some() {
+                    main.push(repo);
+                    main.extend(components);
+                    return Some(main);
+                }
+            }
+        }
+        main.push(component);
+    }
+    None
+}
+
+/// Whether `path` sits inside a `<repo>.worktrees/<branch>` linked worktree directory.
+pub fn is_worktree_path(path: &std::path::Path) -> bool {
+    worktree_main_path(path).is_some()
+}
+
+fn identity_leaf_name(identity: &str) -> Option<&str> {
+    if is_workspace_identity(identity) {
+        return None;
+    }
+    if let Some((_, within)) = identity.split_once("//") {
+        let leaf = within.trim_end_matches('/').rsplit('/').next()?.trim();
+        return (!leaf.is_empty()).then_some(leaf);
+    }
+    let mut parts = identity.splitn(3, '/');
+    let host = parts.next()?.trim();
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim().trim_end_matches('/');
+    if host.is_empty() || owner.is_empty() || repo.is_empty() || !host.contains('.') {
+        return None;
+    }
+    let leaf = repo.rsplit('/').next()?.trim();
+    (!leaf.is_empty()).then_some(leaf)
+}
+
+/// Normalizes a project's display name so a `<repo>.worktrees/<branch>` directory basename
+/// never appears as the project's name.
+pub fn canonical_project_name(
+    name: &str,
+    path: &std::path::Path,
+    identity: Option<&str>,
+) -> String {
+    if let Some(main) = worktree_main_path(path) {
+        if let Some(main_name) = main.file_name().and_then(|f| f.to_str()) {
+            if !main_name.is_empty() {
+                return main_name.to_owned();
+            }
+        }
+        if let Some(leaf) = identity.and_then(identity_leaf_name) {
+            return leaf.to_owned();
+        }
+    }
+    name.to_owned()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cloning {
@@ -458,4 +522,53 @@ pub struct AgentFace {
     pub color: u32,
     #[serde(rename = "box")]
     pub view_box: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn worktree_paths_resolve_to_main_checkout_and_repo_name() {
+        let wt = Path::new(
+            "/home/nodelike/proj/pers/sikemux.worktrees/feat-2-pm-executive-workflow-pptx",
+        );
+        assert!(is_worktree_path(wt));
+        assert_eq!(
+            worktree_main_path(wt),
+            Some(PathBuf::from("/home/nodelike/proj/pers/sikemux"))
+        );
+        assert_eq!(
+            canonical_project_name(
+                "feat-2-pm-executive-workflow-pptx",
+                wt,
+                Some("github.com/nodelike/sikemux")
+            ),
+            "sikemux"
+        );
+
+        let sub = Path::new("/home/nodelike/proj/pers/mono.worktrees/feat-x/packages/web");
+        assert_eq!(
+            worktree_main_path(sub),
+            Some(PathBuf::from("/home/nodelike/proj/pers/mono/packages/web"))
+        );
+        assert_eq!(
+            canonical_project_name("web", sub, Some("github.com/nodelike/mono//packages/web")),
+            "web"
+        );
+
+        let main = Path::new("/home/nodelike/proj/pers/sikemux");
+        assert!(!is_worktree_path(main));
+        assert_eq!(
+            canonical_project_name("Custom Name", main, Some("github.com/nodelike/sikemux")),
+            "Custom Name"
+        );
+        assert!(!is_worktree_path(Path::new(
+            "/home/nodelike/proj/.worktrees/foo"
+        )));
+        assert!(!is_worktree_path(Path::new(
+            "/home/nodelike/proj/sikemux.worktrees"
+        )));
+    }
 }
