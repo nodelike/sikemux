@@ -350,9 +350,14 @@ comparisons, write `.md` unless the job needs interactive JS. Optional YAML
 frontmatter sets `title:`, `subtitle:`, `eyebrow:`, `date:`, `author:`, and
 `theme: light | dark` (defaults to crisp light paper). Supports GFM tables,
 callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`,
-`> [!CAUTION]`), code blocks, `<details>` folds, and inline `<svg>`. Open with
-the point and what to do in plain words (~2 minutes / <=500 unfolded words);
-fold evidence, paths, and counts under `<details>`.
+`> [!CAUTION]`), code blocks, `<details>` folds, and inline `<svg>`. Write
+reports, research, audits, proposals, and design docs to read straight through
+like a cohesive, well-written report: flow naturally from problem to reasoning
+to conclusion so everything comes full circle, with clear headings, short
+paragraphs, and inline visuals or tables. Never hide core sections,
+architecture, reasoning, or trade-offs behind collapsed `<details>` accordions;
+reserve `<details>` only rarely for raw appendices (long file-path dumps, raw
+logs, or verbatim transcripts).
 
 ### Visual craft (`.html` artifacts)
 
@@ -374,7 +379,8 @@ the domain calls for it or user memory asks for it).
   left-border stripes on cards, no nested bordered boxes inside cards, no
   pill/badge soup, and no raw unstyled OS `<select>` or `<input>` widgets.
 - Prefer clean editorial sheets, strong typographic hierarchy, and scannable
-  hairline tables with expandable `<details>` rows for dense data.
+  hairline tables that read straight through (do not hide main sections or
+  findings in collapsed `<details>` drawers).
 - Sikemux injects a palette-neutral `@layer sikemux` base reset (zero hardcoded
   colors) that polishes tables, `<details>`, form controls, and scrollbars; any
   unlayered CSS you write overrides it cleanly. Add `data-sikemux-raw` on

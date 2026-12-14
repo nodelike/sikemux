@@ -108,9 +108,6 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
     let visibleChars = 0;
     let proseChars = 0;
     const MAX_AUDIT_CHARS = 200000;
-    const hasMockupAttr = (el) =>
-        Boolean(el && typeof el.hasAttribute === "function" && el.hasAttribute("data-sikemux-mockup"));
-    const isMockup = hasMockupAttr(document.body) || hasMockupAttr(document.documentElement);
     if (document.body) {
         const skip = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -213,7 +210,6 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
     }
     return JSON.stringify({
         unfoldedWords,
-        isMockup,
         visibleText: visibleChunks.join("\n"),
         proseText: proseChunks.join("\n"),
         warnings
@@ -471,7 +467,6 @@ pub(super) fn preview_mobile_check_script(wait_for_resize: bool) -> String {
     }
 }
 
-const MAX_WRITEUP_UNFOLDED_WORDS: u64 = 500;
 const SAFE_EMAIL_DOMAINS: &[&str] = &[
     "example.com",
     "example.org",
@@ -487,9 +482,7 @@ const SAFE_EMAIL_DOMAINS: &[&str] = &[
 pub(super) fn audit_preview_text(
     visible_text: &str,
     prose_text: &str,
-    unfolded_words: u64,
     roster_names: &[String],
-    is_mockup: bool,
 ) -> Vec<Value> {
     let mut warnings = Vec::new();
 
@@ -573,15 +566,6 @@ pub(super) fn audit_preview_text(
             "count": email_count,
             "samples": email_samples,
             "message": "Remove real email addresses and PII from user-facing pages.",
-        }));
-    }
-
-    if !is_mockup && unfolded_words > MAX_WRITEUP_UNFOLDED_WORDS {
-        warnings.push(json!({
-            "kind": "unfoldedTooLong",
-            "unfoldedWords": unfolded_words,
-            "limit": MAX_WRITEUP_UNFOLDED_WORDS,
-            "message": "Write-ups should have at most 500 unfolded words; fold supporting detail inside <details>.",
         }));
     }
 

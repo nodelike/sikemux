@@ -439,6 +439,12 @@ fn markdown_and_html_prepare_handle_mobile_viewport_and_responsive_rules() {
         "<!doctype html><html><head><meta name=viewport content=\"width=device-width, initial-scale=1\"></head><body><p>Hi</p></body></html>",
     );
     assert!(!custom_vp.contains("data-sikemux-auto"));
+    // Base @layer sikemux must not inject a synthetic summary::before flex item that collides with
+    // custom summary { display: flex; justify-content: space-between } layouts.
+    assert!(custom_vp
+        .contains("summary{cursor:pointer;font-weight:500;text-align:left;user-select:none}"));
+    assert!(!custom_vp.contains("summary::before"));
+    assert!(prepared_md.contains("summary{position:relative;display:block;padding-left:18px;line-height:1.55;text-align:left;"));
 }
 
 #[test]
