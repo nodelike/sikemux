@@ -192,6 +192,8 @@ impl Board {
             trust_tier: sikemux_view::work::WorkTrustTier::Internal,
             external_blocker: None,
             baton_history: Vec::new(),
+            active_asks: Vec::new(),
+            status_before_ask: None,
         });
         self.places.take();
         id

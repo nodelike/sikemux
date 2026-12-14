@@ -216,9 +216,10 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     )?,
                 };
                 let has_git_head = !auto_omitted
-                    || crate::git::Git::quick(&cwd)
-                        .trimmed(&["rev-parse", "--verify", "HEAD"])
-                        .is_ok();
+                    || (crate::git::is_git_repo(&cwd)
+                        && crate::git::Git::quick(&cwd)
+                            .trimmed(&["rev-parse", "--verify", "HEAD"])
+                            .is_ok());
                 Ok((plan, cwd, has_git_head))
             })
             .await

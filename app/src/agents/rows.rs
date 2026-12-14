@@ -794,6 +794,8 @@ mod tests {
                 deck_release_at: None,
                 outbound_hold: false,
                 work: None,
+                task_id: None,
+                work_id: None,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -841,6 +843,8 @@ mod tests {
                 deck_release_at: None,
                 outbound_hold: false,
                 work: None,
+                task_id: None,
+                work_id: None,
             },
         ];
 

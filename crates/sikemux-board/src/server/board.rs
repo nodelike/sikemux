@@ -60,6 +60,7 @@ fn launch_own(
 
 mod archive;
 mod arrival;
+pub mod ask_links;
 pub mod asked;
 pub mod audit;
 pub mod briefing;
@@ -81,6 +82,10 @@ pub mod verifier;
 mod views;
 pub mod work;
 
+pub use ask_links::{
+    card_exists, link_ask, on_ask_answered, on_ask_snooze_changed, on_ask_withdrawn,
+    working_card_id,
+};
 pub use handlers::*;
 pub use mutations::{
     add_card, add_for_trigger, change_card, check_passed, ci_card, claim_card, committed,
@@ -207,6 +212,12 @@ pub struct Card {
     /// Ordered history of handoffs and state changes recorded on this card.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) baton_history: Vec<sikemux_view::work::BatonHop>,
+    /// Open ask / question IDs explicitly linked to this work item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) active_asks: Vec<String>,
+    /// Prior status remembered when linking an ask moved an `Open` card into `Progress`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) status_before_ask: Option<CardStatus>,
 }
 
 fn is_internal_tier(tier: &sikemux_view::work::WorkTrustTier) -> bool {

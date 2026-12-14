@@ -436,13 +436,23 @@ pub(crate) fn settle(core: &Arc<Core>) {
     };
     let now = epoch_ms();
     let mut withdrawn = Vec::new();
+    let mut gone_questions: Vec<(String, Option<u64>, String)> = Vec::new();
     let mut next = None;
     {
         let mut state = core.harness().questions.state.locked();
         let before = state.open.len();
-        state
-            .open
-            .retain(|question| !gone.contains(&question.agent_id));
+        state.open.retain(|question| {
+            if gone.contains(&question.agent_id) {
+                gone_questions.push((
+                    question.project.clone(),
+                    question.task_id,
+                    question.id.clone(),
+                ));
+                false
+            } else {
+                true
+            }
+        });
         let answered = state.answered.len();
         state
             .answered
@@ -491,6 +501,9 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
     for (lead, question) in withdrawn {
         messages::withdraw(core, &lead, &question);
+    }
+    for (project, task_id, ask_id) in gone_questions {
+        crate::server::board::on_ask_withdrawn(core, &project, task_id, &ask_id);
     }
     relay(core);
     if let Some(next) = next {
