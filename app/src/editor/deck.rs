@@ -4,23 +4,28 @@
 mod html;
 mod pptx;
 mod slide;
+mod zoom;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gpui::{PinchEvent, ScrollEvent};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    actions, black, canvas, div, point, px, relative, white, AnyElement, App, AppContext,
-    BoxShadow, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Pixels, ScrollHandle, SharedString, Size,
-    StatefulInteractiveElement, Styled, Task, Window,
+    actions, black, canvas, div, point, px, relative, size, white, AnyElement, App, AppContext,
+    BoxShadow, CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled,
+    Task, Window,
 };
 
 pub(crate) use self::pptx::Deck;
 use self::pptx::Faces;
+use self::zoom::Zoom;
 use crate::theme::{self, Tokens, TEXT_2XS, TEXT_3XS_H, TEXT_XS_H};
 use crate::ui::{self, Clicks};
+use crate::workbench::actions::{TextSizeDecrease, TextSizeIncrease, TextSizeReset};
 
 actions!(
     deck,
@@ -83,6 +88,7 @@ pub(crate) struct Slides {
     strip: ScrollHandle,
     /// How the strip was last laid out, for bringing the chosen slide into sight.
     strip_laid: Cell<Option<Strip>>,
+    zoom: Zoom,
 }
 
 /// The strip's slides along its length: where the first starts, how far apart they start
@@ -139,7 +145,11 @@ impl Slides {
         let Some(deck) = &self.deck else {
             return;
         };
-        self.at = to.min(deck.slides.len().saturating_sub(1));
+        let to = to.min(deck.slides.len().saturating_sub(1));
+        if to != self.at {
+            self.zoom.fit();
+        }
+        self.at = to;
         let Some(laid) = self.strip_laid.get() else {
             return;
         };
@@ -173,6 +183,7 @@ pub(super) fn open(cx: &mut App) -> Entity<Slides> {
         focus: cx.focus_handle(),
         strip: ScrollHandle::new(),
         strip_laid: Cell::new(None),
+        zoom: Zoom::default(),
     })
 }
 
@@ -233,6 +244,24 @@ fn jump(slides: &Entity<Slides>, to: usize, window: &mut Window, cx: &mut App) {
     });
 }
 
+/// What a gesture or key does to the slide's zoom, redrawing it when that changed it.
+fn zooms(slides: &Entity<Slides>, cx: &mut App, act: impl FnOnce(&mut Zoom) -> bool) {
+    slides.update(cx, |slides, cx| {
+        if !slides.showing && act(&mut slides.zoom) {
+            cx.notify();
+        }
+    })
+}
+
+/// A zoom key's act on the slide, which is the deck's own while it is in focus.
+fn zoom_key<A: 'static>(
+    slides: &Entity<Slides>,
+    act: fn(&mut Zoom) -> bool,
+) -> impl Fn(&A, &mut Window, &mut App) {
+    let slides = slides.clone();
+    move |_, _, cx| zooms(&slides, cx, act)
+}
+
 /// The deck's pane under its bar, or all of the pane while it is presented.
 pub(super) fn view(slides: &Entity<Slides>, cx: &App) -> AnyElement {
     let focus = slides.read(cx).focus.clone();
@@ -249,6 +278,13 @@ pub(super) fn view(slides: &Entity<Slides>, cx: &App) -> AnyElement {
         }))
         .on_action(acts::<FirstSlide>(slides, |slides| slides.go(0)))
         .on_action(acts::<LastSlide>(slides, |slides| slides.go(usize::MAX)))
+        .on_action(zoom_key::<TextSizeIncrease>(slides, |zoom| {
+            zoom.scale(zoom::STEP, None)
+        }))
+        .on_action(zoom_key::<TextSizeDecrease>(slides, |zoom| {
+            zoom.scale(1. / zoom::STEP, None)
+        }))
+        .on_action(zoom_key::<TextSizeReset>(slides, Zoom::fit))
         .on_action(move |_: &LeaveShow, _, cx| {
             if !left.read(cx).showing {
                 return cx.propagate();
@@ -329,29 +365,14 @@ fn laid_out(held: &Entity<Slides>, room: Size<Pixels>, cx: &App) -> AnyElement {
         false => (wide - STRIP_WIDTH, tall - notes_tall),
         true => (wide, tall - notes_tall - STRIP_HEIGHT),
     };
-    let focused = held.clone();
-    let stage = div()
-        .id("deck-stage")
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(t.surface_sunken)
-        .clicks_keep_cursor(move |_, window, cx| {
-            let focus = focused.read(cx).focus.clone();
-            window.focus(&focus, cx);
-        })
-        .child(
-            slide::draw(
-                &deck,
-                shown,
-                fitted(stage_wide - STAGE_INSET * 2., stage_tall - STAGE_INSET * 2.),
-            )
-            .rounded(px(3.))
-            .shadow(theme::shadow_large()),
-        );
+    let stage = stage(
+        held,
+        slides,
+        &deck,
+        shown,
+        size(px(stage_wide), px(stage_tall)),
+        &t,
+    );
     let notes = notes.map(|notes| {
         div()
             .id("deck-notes")
@@ -401,6 +422,119 @@ fn laid_out(held: &Entity<Slides>, room: Size<Pixels>, cx: &App) -> AnyElement {
             .child(strip),
     }
     .into_any_element()
+}
+
+/// The chosen slide as large as fits `room` with a margin, or zoomed in on with a pinch or
+/// the zoom keys and moved with a scroll or a drag.
+fn stage(
+    held: &Entity<Slides>,
+    slides: &Slides,
+    deck: &Deck,
+    shown: &pptx::Slide,
+    room: Size<Pixels>,
+    t: &Tokens,
+) -> AnyElement {
+    let shape = deck.size.0 / deck.size.1;
+    let (wide, tall) = (
+        f32::from(room.width) - STAGE_INSET * 2.,
+        f32::from(room.height) - STAGE_INSET * 2.,
+    );
+    let fitted = wide.min(tall * shape).max(1.);
+    let fitted = size(px(fitted), px(fitted / shape));
+    let zoom = &slides.zoom;
+    let (drawn, at) = zoom.placed(room, fitted);
+    let slide = match zoom.is_zoomed() {
+        true => slide::zoomed(deck, shown, fitted.width, zoom.by()),
+        false => slide::draw(deck, shown, drawn.width),
+    };
+    let laid = held.clone();
+    let [pinched, scrolled, pressed, moved, lifted, left, clicked] = [(); 7].map(|()| held.clone());
+    div()
+        .id("deck-stage")
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .relative()
+        .overflow_hidden()
+        .bg(t.surface_sunken)
+        .when(zoom.is_zoomed(), |stage| {
+            stage.cursor(match zoom.is_dragged() {
+                true => CursorStyle::ClosedHand,
+                false => CursorStyle::OpenHand,
+            })
+        })
+        .on_pinch(move |event: &PinchEvent, _, cx| {
+            zooms(&pinched, cx, |zoom| {
+                zoom.scale(1. + event.delta, Some(event.position))
+            })
+        })
+        .on_scroll(move |event: &ScrollEvent, window, cx| {
+            let delta = event.delta.pixel_delta(window.line_height());
+            zooms(&scrolled, cx, |zoom| zoom.pan(delta))
+        })
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+            zooms(&pressed, cx, |zoom| {
+                zoom.press(event.position);
+                zoom.is_dragged()
+            })
+        })
+        .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+            if event.pressed_button == Some(MouseButton::Left) {
+                zooms(&moved, cx, |zoom| zoom.drag(event.position))
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
+            zooms(&lifted, cx, Zoom::release)
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
+            zooms(&left, cx, Zoom::release)
+        })
+        .clicks_keep_cursor(move |event, window, cx| {
+            let focus = clicked.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            if event.click_count() == 2 {
+                zooms(&clicked, cx, Zoom::fit);
+            }
+        })
+        .child(
+            canvas(
+                move |bounds, _, cx| laid.read(cx).zoom.laid(bounds, fitted),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(
+            slide
+                .absolute()
+                .left(at.x)
+                .top(at.y)
+                .rounded(px(3.))
+                .shadow(theme::shadow_large()),
+        )
+        .when(zoom.is_zoomed(), |stage| {
+            let fit = held.clone();
+            stage.child(
+                div()
+                    .id("deck-zoom")
+                    .absolute()
+                    .right(px(10.))
+                    .bottom(px(10.))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(theme::radius_2())
+                    .border(theme::border())
+                    .border_color(t.border)
+                    .bg(t.surface)
+                    .hover(|chip| chip.bg(t.surface_hover))
+                    .text_size(theme::ui_text(TEXT_2XS))
+                    .font_family(theme::mono_font())
+                    .text_color(t.text_secondary)
+                    .child(format!("{:.0}%", zoom.by() * 100.))
+                    .clicks(move |_, _, cx| zooms(&fit, cx, Zoom::fit)),
+            )
+        })
+        .into_any_element()
 }
 
 /// Every slide small, to pick from: down the pane's side, or along its foot when `narrow`.

@@ -29,7 +29,34 @@ const PICTURE_STEP: f32 = 256.;
 /// The slide `width` wide, with every length on it scaled to match.
 pub(super) fn draw(deck: &Deck, slide: &Slide, width: Pixels) -> Div {
     let scale = f32::from(width) / deck.size.0;
-    let height = px(deck.size.1 * scale);
+    let pictures = Pictures {
+        sharp: scale,
+        fitted: scale,
+    };
+    drawn_slide(deck, slide, scale, pictures)
+}
+
+/// The slide `by` times as wide as `fitted`, its pictures decoded at a few sizes only so
+/// a pinch does not decode them again at every step, and shown at `fitted` while they load.
+pub(super) fn zoomed(deck: &Deck, slide: &Slide, fitted: Pixels, by: f32) -> Div {
+    let fitted = f32::from(fitted) / deck.size.0;
+    let scale = fitted * by;
+    let pictures = Pictures {
+        sharp: (fitted * by.max(1.).log2().ceil().exp2()).max(scale),
+        fitted,
+    };
+    drawn_slide(deck, slide, scale, pictures)
+}
+
+/// The scales a slide's pictures are decoded at: `sharp` once loaded, `fitted` meanwhile.
+#[derive(Clone, Copy)]
+struct Pictures {
+    sharp: f32,
+    fitted: f32,
+}
+
+fn drawn_slide(deck: &Deck, slide: &Slide, scale: f32, pictures: Pictures) -> Div {
+    let (width, height) = (px(deck.size.0 * scale), px(deck.size.1 * scale));
     let ground = div()
         .relative()
         .flex_none()
@@ -38,7 +65,7 @@ pub(super) fn draw(deck: &Deck, slide: &Slide, width: Pixels) -> Div {
         .overflow_hidden();
     let ground = match &slide.ground {
         Paint::Picture(image) => ground.child(
-            img(decoded(image, width.max(height)))
+            img(decoded(image, deck.size.0.max(deck.size.1), pictures))
                 .absolute()
                 .size_full()
                 .object_fit(ObjectFit::Fill),
@@ -48,7 +75,7 @@ pub(super) fn draw(deck: &Deck, slide: &Slide, width: Pixels) -> Div {
     ground.children(
         (slide.layers.iter())
             .flat_map(|layer| layer.iter())
-            .map(|shape| drawn(shape, slide.ink, scale)),
+            .map(|shape| drawn(shape, slide.ink, scale, pictures)),
     )
 }
 
@@ -64,17 +91,34 @@ fn background(paint: &Paint) -> Option<Background> {
     }
 }
 
-/// The picture as it is drawn no longer than `longest`, from a copy decoded near that size.
-fn decoded(image: &Arc<Image>, longest: Pixels) -> ImageSource {
-    let stepped = (f32::from(longest) / PICTURE_STEP).ceil().max(1.) * PICTURE_STEP;
-    Picture::Sent {
-        name: SharedString::default(),
-        image: image.clone(),
+/// The picture `points` long at its longest, from a copy decoded near that size.
+fn decoded(image: &Arc<Image>, points: f32, pictures: Pictures) -> ImageSource {
+    let at = |scale: f32| {
+        let stepped = (points * scale / PICTURE_STEP).ceil().max(1.) * PICTURE_STEP;
+        Picture::Sent {
+            name: SharedString::default(),
+            image: image.clone(),
+        }
+        .source_at(px(stepped))
+    };
+    match (at(pictures.sharp), at(pictures.fitted)) {
+        (ImageSource::Custom(sharp), ImageSource::Custom(fitted))
+            if pictures.sharp != pictures.fitted =>
+        {
+            #[expect(
+                clippy::arc_with_non_send_sync,
+                reason = "GPUI asks for an Arc and draws on one thread"
+            )]
+            let either = Arc::new(move |window: &mut _, cx: &mut _| {
+                sharp(window, cx).or_else(|| fitted(window, cx))
+            });
+            ImageSource::Custom(either)
+        }
+        (sharp, _) => sharp,
     }
-    .source_at(px(stepped))
 }
 
-fn drawn(shape: &Shape, ink: Rgba, scale: f32) -> AnyElement {
+fn drawn(shape: &Shape, ink: Rgba, scale: f32, pictures: Pictures) -> AnyElement {
     let Frame { x, y, w, h } = shape.frame;
     let at = |points: f32| px(points * scale);
     let placed = div().absolute().left(at(x)).top(at(y)).w(at(w));
@@ -91,7 +135,7 @@ fn drawn(shape: &Shape, ink: Rgba, scale: f32) -> AnyElement {
             })
             .children(match &shape.fill {
                 Some(Paint::Picture(image)) => Some(
-                    img(decoded(image, at(w.max(h))))
+                    img(decoded(image, w.max(h), pictures))
                         .absolute()
                         .size_full()
                         .object_fit(ObjectFit::Fill),
@@ -162,7 +206,7 @@ fn drawn(shape: &Shape, ink: Rgba, scale: f32) -> AnyElement {
                 return placed
                     .h(at(h))
                     .child(
-                        img(decoded(image, at(w.max(h))))
+                        img(decoded(image, w.max(h), pictures))
                             .size_full()
                             .object_fit(ObjectFit::Fill)
                             .rounded(at(w.min(h) * round)),
@@ -174,7 +218,7 @@ fn drawn(shape: &Shape, ink: Rgba, scale: f32) -> AnyElement {
                 .h(at(h))
                 .overflow_hidden()
                 .child(
-                    img(decoded(image, at(whole_w.max(whole_h))))
+                    img(decoded(image, whole_w.max(whole_h), pictures))
                         .absolute()
                         .left(at(-left * whole_w))
                         .top(at(-top * whole_h))

@@ -196,7 +196,11 @@ fn scaled(natural: Size<gpui::DevicePixels>, scale: f32) -> Size<Pixels> {
 }
 
 /// Keeps a picture larger than its room covering it, and centres one smaller.
-fn clamp_pan(pan: Point<Pixels>, shown: Size<Pixels>, room: Size<Pixels>) -> Point<Pixels> {
+pub(super) fn clamp_pan(
+    pan: Point<Pixels>,
+    shown: Size<Pixels>,
+    room: Size<Pixels>,
+) -> Point<Pixels> {
     let axis = |pan: Pixels, shown: Pixels, room: Pixels| {
         let (pan, shown, room) = (f32::from(pan), f32::from(shown), f32::from(room));
         px(if shown <= room {
