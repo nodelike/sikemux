@@ -11,7 +11,7 @@ use sikemux_view::teammates::Teammate;
 use super::super::prose::{self, Prose};
 use super::super::*;
 use super::actions::{accent_deck_button, later_button};
-use super::{kbd_chip, Page, PROSE};
+use super::{kbd_chip, Page};
 
 /// Under this width Later and the three ways to take a request do not fit in one row.
 const ROOMY: f32 = 460.;
@@ -276,20 +276,16 @@ pub(super) fn card(
             };
             let details = prose.rendered.context.as_ref().map(|details| {
                 prose
-                    .selectable(prose::block(
-                        prose.pen.markdown(
-                            SharedString::from(format!("call-work-details-{}", call.id)),
-                            details,
-                            window,
-                            cx,
-                        ),
-                        Some(px(PROSE)),
-                    ))
+                    .selectable(prose::block(prose.pen.markdown(
+                        SharedString::from(format!("call-work-details-{}", call.id)),
+                        details,
+                        window,
+                        cx,
+                    )))
                     .mt(px(8.))
             });
             let what_happens = div()
                 .mt(px(16.))
-                .max_w(px(PROSE))
                 .text_size(theme::ui_text(12.))
                 .line_height(relative(1.5))
                 .text_color(t.text_tertiary)
@@ -307,7 +303,7 @@ pub(super) fn card(
         }
         CallWork::Status { .. } => {
             let under = Some(t!("On a work request you sent").to_owned());
-            let line = work_stands(call, &t).map(|line| line.mt(px(8.)).max_w(px(PROSE)));
+            let line = work_stands(call, &t).map(|line| line.mt(px(8.)));
             let note = call.from_note.as_deref().map(|note| {
                 div()
                     .mt(px(14.))

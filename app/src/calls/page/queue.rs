@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use super::super::prose;
 use super::super::*;
-use super::{Page, COLUMN, SIDE};
+use super::Page;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn queue_list(
@@ -54,8 +54,6 @@ pub(super) fn queue_list(
 
     div()
         .w_full()
-        .max_w(px(COLUMN + 2. * SIDE))
-        .mx_auto()
         .px(px(12.))
         .pt(px(4.))
         .pb(px(40.))

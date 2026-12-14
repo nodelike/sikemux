@@ -2,7 +2,7 @@ use gpui_kit::StatefulInteractiveElement;
 
 use super::super::prose;
 use super::super::*;
-use super::{Page, ARROW, ARROW_INSET, COLUMN, SIDE};
+use super::{Page, ARROW, ARROW_INSET};
 
 fn header_bar(inner: gpui_kit::Div, t: &Tokens) -> gpui_kit::Div {
     div()
@@ -15,8 +15,6 @@ fn header_bar(inner: gpui_kit::Div, t: &Tokens) -> gpui_kit::Div {
             inner
                 .h_full()
                 .w_full()
-                .max_w(px(COLUMN + 2. * SIDE))
-                .mx_auto()
                 .px(px(12.))
                 .flex()
                 .items_center()

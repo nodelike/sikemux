@@ -276,13 +276,12 @@ impl<'a> Prose<'a> {
         prefix: &str,
         call_id: &str,
         body_gap: Pixels,
-        max_width: Option<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) -> gpui_kit::Div {
         let headline = self.headline_only(prefix, call_id, window, cx);
         let body = self
-            .body(prefix, call_id, max_width, window, cx)
+            .body(prefix, call_id, window, cx)
             .map(|body| body.mt(body_gap));
         self.selectable(div().flex().flex_col().child(headline).children(body))
     }
@@ -309,7 +308,6 @@ impl<'a> Prose<'a> {
         &self,
         prefix: &str,
         call_id: &str,
-        max_width: Option<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<gpui_kit::Div> {
@@ -320,7 +318,7 @@ impl<'a> Prose<'a> {
             window,
             cx,
         );
-        Some(block(drawn, max_width))
+        Some(block(drawn))
     }
 
     pub(super) fn against_row(
@@ -383,12 +381,8 @@ impl<'a> Prose<'a> {
     }
 }
 
-pub(super) fn block(drawn: AnyElement, max_width: Option<Pixels>) -> gpui_kit::Div {
-    let mut box_ = div().min_w_0();
-    if let Some(max_width) = max_width {
-        box_ = box_.max_w(max_width);
-    }
-    box_.child(drawn)
+pub(super) fn block(drawn: AnyElement) -> gpui_kit::Div {
+    div().min_w_0().child(drawn)
 }
 
 fn trim_blank_lines(text: &str) -> &str {

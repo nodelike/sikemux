@@ -6,12 +6,8 @@ use super::super::prose::{self, Prose};
 use super::super::*;
 use super::actions::{format_option_label, tiles};
 use super::opened::opened_by;
-use super::{kbd_chip, Page, HERO_PREVIEW_HEIGHT, PROSE};
+use super::{kbd_chip, Page, HERO_PREVIEW_HEIGHT};
 use crate::ui::selectable;
-
-fn markdown_block(drawn: AnyElement) -> gpui_kit::Div {
-    prose::block(drawn, Some(px(PROSE)))
-}
 
 pub(super) fn story_card(
     call: &PersonCall,
@@ -59,7 +55,7 @@ pub(super) fn story_card(
     let has_tiles = !call.options.is_empty();
     let question = match has_tiles {
         true => prose.selectable(prose.headline_only("call-page", &call.id, window, cx)),
-        false => prose.question("call-page", &call.id, px(10.), Some(px(PROSE)), window, cx),
+        false => prose.question("call-page", &call.id, px(10.), window, cx),
     }
     .mt(px(10.));
     let hero = hero_preview(call, active_opt.as_ref(), through, &t, cx);
@@ -510,7 +506,7 @@ fn why_strip_and_drawer(
                 .child(words.to_owned())
         };
         let body = body_in_drawer
-            .then(|| prose.body("call-page", &call.id, None, window, cx))
+            .then(|| prose.body("call-page", &call.id, window, cx))
             .flatten();
         let against = prose.rendered.against.as_ref().map(|against| {
             div()
@@ -544,7 +540,7 @@ fn why_strip_and_drawer(
             )
         });
         let context = prose.rendered.context.as_ref().map(|context| {
-            markdown_block(prose.pen.markdown(
+            prose::block(prose.pen.markdown(
                 SharedString::from(format!("call-page-context-{}", call.id)),
                 context,
                 window,
@@ -557,7 +553,7 @@ fn why_strip_and_drawer(
             .iter()
             .enumerate()
             .map(|(ix, evidence)| {
-                markdown_block(prose.pen.markdown_with(
+                prose::block(prose.pen.markdown_with(
                     &prose.styles.evidence,
                     SharedString::from(format!("call-page-evidence-{ix}-{}", call.id)),
                     evidence,

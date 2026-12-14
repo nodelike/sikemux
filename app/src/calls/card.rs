@@ -463,7 +463,7 @@ pub(super) fn card(
         cx,
     );
     let question = prose
-        .question("call", &call.id, SPACE_2, None, window, cx)
+        .question("call", &call.id, SPACE_2, window, cx)
         .mt(SPACE_2)
         .mb(px(3.));
     let stands = super::page::work_stands(call, &t).map(|line| line.mt(SPACE_1));
@@ -493,15 +493,12 @@ pub(super) fn card(
     .map(|row| div().mt(SPACE_2).child(row));
     let context = prose.rendered.context.as_ref().map(|context| {
         prose
-            .selectable(prose::block(
-                prose.pen.markdown(
-                    SharedString::from(format!("call-context-{}", call.id)),
-                    context,
-                    window,
-                    cx,
-                ),
-                None,
-            ))
+            .selectable(prose::block(prose.pen.markdown(
+                SharedString::from(format!("call-context-{}", call.id)),
+                context,
+                window,
+                cx,
+            )))
             .when(prose.rendered.body.is_some(), |box_| box_.mt(SPACE_1))
     });
     let evidence_lines: Vec<gpui_kit::Div> = prose
@@ -511,16 +508,13 @@ pub(super) fn card(
         .enumerate()
         .map(|(ix, evidence)| {
             prose
-                .selectable(prose::block(
-                    prose.pen.markdown_with(
-                        &prose.styles.evidence,
-                        SharedString::from(format!("call-evidence-{ix}-{}", call.id)),
-                        evidence,
-                        window,
-                        cx,
-                    ),
-                    None,
-                ))
+                .selectable(prose::block(prose.pen.markdown_with(
+                    &prose.styles.evidence,
+                    SharedString::from(format!("call-evidence-{ix}-{}", call.id)),
+                    evidence,
+                    window,
+                    cx,
+                )))
                 .mt(SPACE_1)
         })
         .collect();

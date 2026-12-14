@@ -173,6 +173,8 @@ pub struct Composer {
     /// Stands one line tall until more is written and lets nothing behind it show through, as
     /// under a page or in a modal.
     slim: bool,
+    /// Fills its container instead of capping at the chat column width.
+    full_width: bool,
     /// Send takes a click of the mouse alone, never a key, as a step to production must.
     send_by_mouse: bool,
     on_send: Act,
@@ -219,6 +221,7 @@ impl Composer {
             text_scale: 1.,
             suggestion: None,
             slim: false,
+            full_width: false,
             send_by_mouse: false,
             on_send,
             on_stop,
@@ -227,6 +230,11 @@ impl Composer {
 
     pub fn slim(mut self) -> Self {
         self.slim = true;
+        self
+    }
+
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
         self
     }
 
@@ -561,8 +569,9 @@ impl RenderOnce for Composer {
                 )
                 .into_any_element(),
             });
+        let full_width = self.full_width;
         let has_strip = self.strip.is_some();
-        let context = self.strip.map(|strip| context_line(strip, cx));
+        let context = self.strip.map(|strip| context_line(strip, full_width, cx));
         div()
             .w_full()
             .px(SPACE_4)
@@ -582,12 +591,15 @@ impl RenderOnce for Composer {
                     strip: if has_strip { drawn.strip } else { 0. },
                 });
             })
-            .children(self.notice.map(|notice| notice_line(notice, cx)))
+            .children(
+                self.notice
+                    .map(|notice| notice_line_row(notice, full_width, cx)),
+            )
             .child({
                 let card = div()
                     .relative()
                     .w_full()
-                    .max_w(super::column::composer(cx))
+                    .when(!full_width, |card| card.max_w(super::column::composer(cx)))
                     .rounded(theme::radius_3());
                 #[cfg(test)]
                 let card = card.debug_selector(|| "composer-card".into());
@@ -698,10 +710,14 @@ const YOLO_EDGE: f32 = 0.5;
 /// A one-line notice just above the box: a send refused, something waited on, or something
 /// just done with how to take it back.
 pub fn notice_line(notice: Notice, cx: &App) -> gpui_kit::Div {
+    notice_line_row(notice, false, cx)
+}
+
+fn notice_line_row(notice: Notice, full_width: bool, cx: &App) -> gpui_kit::Div {
     let t = Tokens::get(cx).clone();
     let line = div()
         .w_full()
-        .max_w(super::column::composer(cx))
+        .when(!full_width, |line| line.max_w(super::column::composer(cx)))
         .pb(SPACE_1H)
         .px(SPACE_2H)
         .flex()
@@ -734,7 +750,7 @@ pub fn notice_line(notice: Notice, cx: &App) -> gpui_kit::Div {
 
 /// Where the chat runs, quietly under the box: its host, project and branch on the left,
 /// active triggers and its account at the right.
-fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
+fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
     let mut t = Tokens::get(cx).clone();
     if strip.fresh {
         t.text_secondary = t.text_primary;
@@ -852,7 +868,7 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
     let has_account = strip.account.is_some();
     let line = div()
         .w_full()
-        .max_w(super::column::composer(cx))
+        .when(!full_width, |line| line.max_w(super::column::composer(cx)))
         .min_w_0()
         .pt(SPACE_1H)
         .px(SPACE_2)
