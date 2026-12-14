@@ -142,11 +142,11 @@ impl Workbench {
             &provider,
             cx.weak_entity(),
             Target::new(&self.asks, place.clone()),
-            tab_place.clone(),
             self.calls.clone(),
             self.vault_cards.signal(),
             cx,
         );
+        chat.tab_place = tab_place.clone();
         chat.rescale(self.preferences().chat_text_scale as f32, cx);
         chat.said = place != tab_place
             || self.view_at(&place).is_some_and(|view| {
