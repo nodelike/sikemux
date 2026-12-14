@@ -294,7 +294,10 @@ impl Streams {
 #[cfg(test)]
 mod tests {
     use super::is_pty_not_found;
+    use crate::hosts::Place;
+    use crate::terminal::Terminals;
     use sikemux_client::client::ClientError;
+    use tokio::sync::mpsc;
 
     #[test]
     fn pty_not_found_is_detected_as_permanent_missing() {
@@ -303,5 +306,20 @@ mod tests {
         )));
         assert!(!is_pty_not_found(&ClientError::Disconnected));
         assert!(!is_pty_not_found(&ClientError::TimedOut));
+    }
+
+    #[test]
+    fn keep_retains_missing_sessions_until_live_again() {
+        let mut terminals = Terminals::default();
+        let key = terminals.key(&Place::This, 1_797_024_901_704);
+        terminals.mark_missing(key);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        terminals.keep(|_, _| false, &tx);
+        assert!(terminals.is_missing(key));
+        assert!(rx.try_recv().is_err());
+
+        terminals.keep(|_, id| id == key.session, &tx);
+        assert!(!terminals.is_missing(key));
     }
 }
