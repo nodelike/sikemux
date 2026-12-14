@@ -128,6 +128,7 @@ pub struct Terminals {
 pub struct TerminalView {
     bench: WeakEntity<Workbench>,
     id: TermKey,
+    take_drops: bool,
 }
 
 impl Render for TerminalView {
@@ -136,7 +137,7 @@ impl Render for TerminalView {
             return div().into_any_element();
         };
         let cx: &App = cx;
-        draw(bench.read(cx), &bench, self.id, window, cx)
+        draw(bench.read(cx), &bench, self.id, self.take_drops, window, cx)
     }
 }
 
@@ -600,6 +601,28 @@ pub fn pane(
     session: &str,
     cx: &mut App,
 ) -> AnyElement {
+    pane_with_drops(bench, this, place, session, true, cx)
+}
+
+/// A terminal shown inside a desk tab, leaving file drops to the desk so they open as file tabs.
+pub fn pane_for_desk(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    place: &Place,
+    session: &str,
+    cx: &mut App,
+) -> AnyElement {
+    pane_with_drops(bench, this, place, session, false, cx)
+}
+
+fn pane_with_drops(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    place: &Place,
+    session: &str,
+    take_drops: bool,
+    cx: &mut App,
+) -> AnyElement {
     let Ok(session) = session.parse::<SessionId>() else {
         return div().into_any_element();
     };
@@ -613,9 +636,16 @@ pub fn pane(
             cx.new(|_| TerminalView {
                 bench: this.downgrade(),
                 id,
+                take_drops,
             })
         })
         .clone();
+    if view.read(cx).take_drops != take_drops {
+        view.update(cx, |view, cx| {
+            view.take_drops = take_drops;
+            cx.notify();
+        });
+    }
     AnyView::from(view)
         .cached(StyleRefinement::default().size_full())
         .into_any_element()
@@ -625,6 +655,7 @@ fn draw(
     bench: &Workbench,
     this: &Entity<Workbench>,
     id: TermKey,
+    take_drops: bool,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
@@ -737,18 +768,21 @@ fn draw(
                 }
             }),
         )
-        .on_drop(window.listener_for(
-            &this,
-            move |bench, dropped: &crate::drag::DraggedPath, _, _| {
-                let paths = vec![dropped.path.to_string_lossy().into_owned()];
-                send(bench, id, TerminalInput::Paths { paths });
-            },
-        ))
-        .on_drop(
-            window.listener_for(&this, move |bench, dropped: &ExternalPaths, _, _| {
-                take_dropped(bench, id, dropped.paths())
-            }),
-        );
+        .when(take_drops, |pane| {
+            pane.on_drop(window.listener_for(
+                &this,
+                move |bench, dropped: &crate::drag::DraggedPath, _, _| {
+                    let paths = vec![dropped.path.to_string_lossy().into_owned()];
+                    send(bench, id, TerminalInput::Paths { paths });
+                },
+            ))
+            .on_drop(window.listener_for(
+                &this,
+                move |bench, dropped: &ExternalPaths, _, _| {
+                    take_dropped(bench, id, dropped.paths())
+                },
+            ))
+        });
     if let Some(terminal) = bench.terminals.open.get(&id) {
         pane = pane.track_focus(&terminal.focus);
         if terminal.link.is_some() {

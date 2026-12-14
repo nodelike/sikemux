@@ -287,4 +287,17 @@ impl TabEvents for TabListener {
                 .unwrap_or_else(|| self.agent_id.clone()),
         )
     }
+
+    fn dropped_files(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        let desk = manager
+            .display_desk(&self.tab_id)
+            .unwrap_or_else(|| self.current_owner(&manager));
+        manager.host.dropped_files(&desk, paths);
+    }
 }

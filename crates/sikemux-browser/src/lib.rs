@@ -463,4 +463,6 @@ pub trait TabEvents: Send + Sync + 'static {
     fn display_desk(&self) -> Option<String> {
         None
     }
+    /// Local files dropped onto this tab's page that the page itself did not consume.
+    fn dropped_files(&self, _paths: Vec<PathBuf>) {}
 }

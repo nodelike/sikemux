@@ -230,6 +230,9 @@ impl Workbench {
                     })
                     .detach();
             }
+            Heard::DroppedFiles { agent, paths } => {
+                self.open_dropped_files_on_desk(&agent, paths, cx);
+            }
         }
     }
 
@@ -806,6 +809,37 @@ impl Workbench {
             self.editors.update(cx, |editors, _| editors.reveal(at));
         }
         self.put_on_desk(agent, DeskItem::File(path), true, cx);
+    }
+
+    /// Opens local files dropped onto `agent`'s desk, skipping plain folders and focusing the
+    /// last opened file.
+    pub(crate) fn open_dropped_files_on_desk(
+        &mut self,
+        agent: &str,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut files = Vec::new();
+        let mut skipped_folders = 0usize;
+        for path in paths {
+            if is_plain_folder(&path) {
+                skipped_folders += 1;
+                continue;
+            }
+            files.push(path);
+        }
+        let Some(last) = files.pop() else {
+            if skipped_folders > 0 {
+                self.notify(toast::info(t!("Drop a file to open it on the desk")), cx);
+            }
+            return;
+        };
+        for path in files {
+            self.put_on_desk(agent, DeskItem::File(path), false, cx);
+        }
+        self.take_keys_when_shown(crate::keyboard::TakesKeys::File(last.clone()), cx);
+        self.open_file_on_desk(agent, last, None, None, cx);
+        self.parts.redraw_stage(cx);
     }
 
     /// Puts `item` on the agent's desk once, in front when `front`, bringing the desk out then.
@@ -1487,4 +1521,27 @@ pub(super) fn sim_active_agents(inbox: &sikemux_view::inbox::Inbox) -> HashSet<S
         .map(|row| row.agent_id.clone())
         .chain(awaiting_need)
         .collect()
+}
+
+/// Plain directories cannot open in an editor tab; macOS document bundles (iWork, rtfd) still
+/// preview through Quick Look.
+fn is_plain_folder(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        let bundle = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "pages" | "numbers" | "key" | "rtfd"
+                )
+            });
+        if bundle {
+            return false;
+        }
+    }
+    true
 }
