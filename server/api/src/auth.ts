@@ -406,31 +406,23 @@ const SIGNERS = {
 } as const;
 
 const REPLAY_CACHE_MAX = 10_000;
-const REPLAY_CLEANUP_INTERVAL_MS = 60_000;
 
 /**
  * Shared replay protection for signed host/device requests across pods, using Postgres as the
- * source of truth and a bounded in-memory cache to fast-reject immediate duplicates.
+ * source of truth and a bounded in-memory cache to fast-reject immediate duplicates. Expired rows
+ * are removed by `purgeTakenSignatures` from the periodic sweep and `purge` command.
  */
 export class SignatureReplayStore {
   private readonly db: Kysely<Tables> | null;
   private readonly seen = new Map<string, number>();
   private readonly maxEntries: number;
-  private readonly cleanupIntervalMs: number;
-  private lastCleanupAt: number;
-  private cleaning: Promise<void> | null = null;
 
   constructor(
     db: Kysely<Tables> | null = null,
-    {
-      maxEntries = REPLAY_CACHE_MAX,
-      cleanupIntervalMs = REPLAY_CLEANUP_INTERVAL_MS,
-    }: { maxEntries?: number; cleanupIntervalMs?: number } = {},
+    { maxEntries = REPLAY_CACHE_MAX }: { maxEntries?: number } = {},
   ) {
     this.db = db;
     this.maxEntries = maxEntries;
-    this.cleanupIntervalMs = cleanupIntervalMs;
-    this.lastCleanupAt = Date.now();
   }
 
   private remember(signature: string, until: number, now: number) {
@@ -444,27 +436,6 @@ export class SignatureReplayStore {
       }
     }
     this.seen.set(signature, until);
-  }
-
-  private maybePurge(now: number) {
-    if (
-      !this.db ||
-      this.cleaning ||
-      now - this.lastCleanupAt < this.cleanupIntervalMs
-    )
-      return;
-    this.lastCleanupAt = now;
-    this.cleaning = this.db
-      .deleteFrom("auth_taken_signatures")
-      .where("expires_at", "<=", new Date(now))
-      .execute()
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
-        this.cleaning = null;
-      });
   }
 
   async take(signature: string, until: number): Promise<void> {
@@ -487,7 +458,6 @@ export class SignatureReplayStore {
         this.remember(signature, until, now);
         throw unauthorized("This signed request was already made.");
       }
-      this.maybePurge(now);
     }
 
     this.remember(signature, until, now);
