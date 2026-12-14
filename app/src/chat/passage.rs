@@ -305,7 +305,8 @@ fn found_in(rows: &[ChatRow], uri: &str, quote: &str, row: Option<&str>) -> Opti
             .filter(|(_, held)| row.is_none_or(|row| row == held.id()))
     };
     let Some((_, place)) = uri.split_once('#') else {
-        let (ix, _) = (agents())
+        let (ix, _) = (rows.iter().enumerate())
+            .filter(|(_, held)| row.is_none_or(|row| row == held.id()))
             .find(|(ix, _)| super::meta::copied(rows, *ix).is_some_and(|whole| same(&whole)))?;
         return whole_answer(rows, ix);
     };
@@ -332,10 +333,11 @@ fn found_in(rows: &[ChatRow], uri: &str, quote: &str, row: Option<&str>) -> Opti
         .find_map(|(_, held)| passage(held))
 }
 
-/// The start of the answer whose last row is at `ix`.
+/// The start of the answer whose last row is at `ix`, or the prompt at `ix` alone.
 fn whole_answer(rows: &[ChatRow], ix: usize) -> Option<Found> {
-    let start = &rows.get(ix)?.message.meta.as_ref()?.from;
-    let from = rows.iter().position(|row| row.id() == start).unwrap_or(ix);
+    let start = rows.get(ix)?.message.meta.as_ref().map(|meta| &meta.from);
+    let from =
+        (start.and_then(|start| rows.iter().position(|row| row.id() == start))).unwrap_or(ix);
     (rows.get(from..=ix)?.iter()).find_map(|row| {
         let (part, left_out, markdown) = texts(row).next()?;
         Some(Found {
@@ -384,4 +386,32 @@ fn opening_run(line: &str) -> String {
         .map_or(head, |(whole, _)| whole)
         .trim_end()
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_view::chat::ChatMessage;
+
+    fn row(id: &str, role: &str, text: &str) -> ChatRow {
+        let message: ChatMessage = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "role": role,
+            "parts": [{ "kind": "text", "id": format!("{id}-text"), "text": text }],
+        }))
+        .unwrap();
+        ChatRow::new(message)
+    }
+
+    #[test]
+    fn a_reply_to_a_whole_prompt_finds_the_prompt() {
+        let rows = [
+            row("prompt", "user", "Ship the notch fix tonight."),
+            row("answer", "assistant", "On it."),
+        ];
+        let uri = format!("{REPLY_URI}prompt");
+        let found = found_in(&rows, &uri, "Ship the notch fix tonight.", Some("prompt")).unwrap();
+        assert_eq!(found.row, "prompt");
+        assert_eq!(found.part, "prompt-text");
+    }
 }

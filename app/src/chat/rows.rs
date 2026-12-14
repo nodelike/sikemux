@@ -4,6 +4,7 @@
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{ClickEvent, ElementId, Pixels};
 
+use super::draft::Quoted;
 use super::*;
 use crate::ui::Clicks;
 use sikemux_view::chat::{
@@ -2029,7 +2030,14 @@ fn with_reply(
                 .on_click(move |_, window, cx| {
                     bench
                         .update(cx, |bench, cx| {
-                            bench.reply_to(&agent, &message, Some(&part), &quote, window, cx)
+                            bench.reply_to(
+                                &agent,
+                                &message,
+                                Quoted::Part(&part),
+                                &quote,
+                                window,
+                                cx,
+                            )
                         })
                         .ok();
                     reader.update(cx, |_, cx| cx.notify());
