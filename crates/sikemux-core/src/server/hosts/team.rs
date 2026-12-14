@@ -434,10 +434,6 @@ impl Team {
         });
     }
 
-    pub(crate) fn retain_trees(&self, keep: impl Fn(&Tree) -> bool) {
-        self.change(|record| record.trees.retain(|tree| keep(tree)));
-    }
-
     pub(crate) fn remove_tree(&self, agent_id: &str) -> Option<Tree> {
         self.change(|record| {
             let index = record

@@ -1360,20 +1360,13 @@ fn not_linked(core: &Core, host: &str) -> CoreError {
 impl crate::server::part::Part for Hosts {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         use crate::server::part::on_wake;
-        let startup_prune_core = core.clone();
         vec![
             on_wake(core, |core| &core.hosts().wake, settle),
             on_wake(core, |core| &core.hosts().relink, account::relink),
             on_wake(core, |core| &core.hosts().copies.wake, copies::share),
             on_wake(core, |core| &core.hosts().rows, route::tell_rows_soon),
             tokio::spawn(machine::refresh_loop(core.clone())),
-            tokio::spawn(async move {
-                let _ = super::connection::blocking(move || {
-                    mirror::prune_mirrors(&startup_prune_core);
-                    Ok(())
-                })
-                .await;
-            }),
+            tokio::spawn(mirror::gc_loop(core.clone())),
         ]
     }
 }

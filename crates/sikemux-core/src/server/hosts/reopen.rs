@@ -22,7 +22,7 @@ use super::super::Core;
 use super::calls::{self as asks, params_of, HostAsk};
 use super::route::pin;
 use super::spawn::{self as remote, LeadParams, MAX_PROMPT_BYTES, SPAWN_WAIT};
-use super::team::Foreign;
+use super::team::{Foreign, Tree};
 use super::{call, find, name_of, Failed};
 
 /// The closed worker of `lead` called `wanted`, by name or agent id, that ran on a linked host.
@@ -202,6 +202,22 @@ pub(super) async fn reopen_here(
     };
     let project = core.workspaces().project_of(&resumed.cwd);
     remote::take_lead(core, host, &params.lead, &project);
+    if core.hosts().team.tree(&params.agent_id).is_none() {
+        if let Some(wt) = resumed.worktree {
+            core.hosts().team.add_tree(Tree {
+                agent_id: params.agent_id.clone(),
+                repo: wt.repo,
+                path: wt.path,
+                branch: wt.branch,
+                base: wt.start_sha,
+                lead_changes: None,
+                sent: None,
+                workspace_sync: false,
+                zero_commit_git: false,
+                base_manifest: None,
+            });
+        }
+    }
     let _ = core
         .hosts()
         .outbox

@@ -258,6 +258,9 @@ pub async fn remove(core: &Arc<Core>, params: RemoveWorktreeParams) -> CoreResul
             Git::at(&worktree.repo)
                 .text(&args)
                 .map_err(CoreError::from)?;
+            if worktree.path.exists() {
+                let _ = std::fs::remove_dir_all(&worktree.path);
+            }
             let deleted = unmerged == 0 || delete;
             if deleted {
                 Git::at(&worktree.repo)

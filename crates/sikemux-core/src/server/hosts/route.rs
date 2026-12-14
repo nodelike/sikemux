@@ -33,7 +33,7 @@ use super::super::names::Worker;
 use super::super::roster::{self, Reach};
 use super::super::{inbox, Core, CoreError, CoreResult};
 use super::calls::{self as asks, params_of, HostAsk};
-use super::team::{Foreign, Role, Said};
+use super::team::{Foreign, Role, Said, Tree};
 use super::{ask, call, call_id, goes_now, name_of, post, Failed, Sending};
 
 const ASK_WAIT: Duration = Duration::from_secs(30);
@@ -288,12 +288,50 @@ fn tell(
     });
 }
 
-/// An agent here was closed: a lead on another host that has no other worker here goes. Its
-/// checkout's record stays while this host keeps the session it ran, so its lead can reopen it.
+/// Removes a linked-host worker's checkout directory (including build output like `target/`).
+pub(super) fn remove_worker_tree(tree: &Tree) {
+    if tree.workspace_sync {
+        super::workspace_sync::remove_workspace_tree(tree);
+    } else {
+        super::super::worktree::remove(&tree.repo, &tree.path, &tree.branch);
+    }
+}
+
+fn tree_used_by_others(core: &Core, path: &std::path::Path, except: &str) -> bool {
+    let open = core.open_agents();
+    let other_tree =
+        core.hosts().team.trees().into_iter().any(|tree| {
+            tree.agent_id != except && open.contains(&tree.agent_id) && tree.path == path
+        });
+    if other_tree {
+        return true;
+    }
+    core.workspaces()
+        .agent_ids()
+        .into_iter()
+        .filter(|id| id != except)
+        .filter_map(|id| core.workspaces().agent(&id))
+        .any(|agent| {
+            agent.cwd.starts_with(path)
+                || agent
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|wt| wt.path.starts_with(path))
+        })
+}
+
+/// An agent here was closed: delete its own worker worktree (including `target/`), and drop a
+/// lead on another host that has no other worker here.
 fn local_gone(core: &Core, agent_id: &str) {
-    core.hosts()
-        .team
-        .retain_trees(|tree| core.names().ran_session(&tree.agent_id).is_some());
+    if let Some(tree) = core.hosts().team.remove_tree(agent_id) {
+        if !tree_used_by_others(core, &tree.path, agent_id) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || remove_worker_tree(&tree));
+            } else {
+                remove_worker_tree(&tree);
+            }
+        }
+    }
     let Some(lead) = core.names().get(agent_id).and_then(|named| named.parent) else {
         return;
     };
