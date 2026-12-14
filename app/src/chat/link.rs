@@ -1,8 +1,9 @@
 //! A link in a message: an HTML file the agent named opens as a page on its desk, another
 //! file shows in Finder, or in the editor when the agent runs on another host; a web page
 //! opens on the agent's desk, a pull request there as the Git tab shows one, or with ⌘ held
-//! where the system opens it; Sikemux's own links are followed here. Any other link, or a web
-//! address carrying a password, goes nowhere, so a link an agent wrote cannot start another app.
+//! where the system opens it; an artifact opens on the desk and host of the chat that links
+//! it, and Sikemux's other links are followed here. Any other link, or a web address carrying
+//! a password, goes nowhere, so a link an agent wrote cannot start another app.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -13,8 +14,11 @@ use url::Url;
 use crate::icons::Icon;
 use crate::workbench::Workbench;
 
-/// The mark of the service a web link leads to, when a plugin speaks for it.
+/// The mark of what a link leads to: an artifact, or a web service a plugin speaks for.
 pub fn service_mark(href: &str) -> Option<Icon> {
+    if crate::links::artifact_link(href).is_some() {
+        return Some(Icon::Presentation);
+    }
     let url = Url::parse(href).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -108,6 +112,15 @@ pub fn local_path_in(href: &str, cwd: &str, home: Option<&str>) -> Option<PathBu
 }
 
 pub fn open(href: &str, agent: &str, bench: &WeakEntity<Workbench>, window: &Window, cx: &mut App) {
+    if let Some((page, None)) = crate::links::artifact_link(href) {
+        bench
+            .update(cx, |bench, cx| {
+                let at = bench.chat_target(agent);
+                bench.open_page(&page, Some(agent), at, cx);
+            })
+            .ok();
+        return;
+    }
     if href.starts_with("sikemux://") {
         bench
             .update(cx, |bench, cx| crate::links::follow(bench, href, cx))

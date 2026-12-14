@@ -341,7 +341,10 @@ page a folder of its own). Remote `https` scripts load in desk tabs, not on
 
 Never hand the person an artifact as a file path, yours or a teammate's:
 `page_show` it. Say "artifact" to the person, never "page" (the tools keep
-`page_*`).
+`page_*`). To name an artifact in prose, link its title:
+`[Auth plan](sikemux://artifact/<id>)` draws as a chip that opens it. Never
+write a bare 32-character id to the person; ids belong in tool calls (`page`,
+`id`) and messages to other agents.
 
 ### Write-ups (`.md` preferred)
 

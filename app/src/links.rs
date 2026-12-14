@@ -81,7 +81,7 @@ fn hosts_link(link: &str) -> Option<String> {
 }
 
 /// The artifact a `sikemux://artifact/<page>` link names, and the ask it says links it.
-fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
     let url = Url::parse(link).ok()?;
     if url.scheme() != "sikemux" || url.host_str() != Some("artifact") {
         return None;

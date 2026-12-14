@@ -13,10 +13,10 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, point, px, relative, rgb, rgba, size, AnyElement, App, AvailableSpace, Bounds, Element,
-    ElementId, Font, GlobalElementId, HighlightStyle, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, LayoutId, ParentElement, Pixels, Point, SharedString, Size, Styled, TextAlign,
-    Window,
+    div, point, px, relative, rgb, rgba, size, AnyElement, AnyView, App, AvailableSpace, Bounds,
+    Element, ElementId, Font, GlobalElementId, HighlightStyle, Hsla, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels, Point, SharedString, Size,
+    Styled, TextAlign, Window,
 };
 
 use crate::markdown::{Markdown, Node, Picture, Prefixes};
@@ -137,6 +137,8 @@ pub type OnFile = Rc<dyn Fn(&str, FileKind, FilePress, &mut Window, &mut App)>;
 pub type FileIcon = Rc<dyn Fn(&str, FileKind, Pixels, &mut Window, &mut App) -> Option<AnyElement>>;
 /// The icon drawn inside the text before a link's words, by where it leads, `size` square.
 pub type LinkIcon = Rc<dyn Fn(&str, Pixels, &mut App) -> Option<AnyElement>>;
+/// The tooltip that shows a link's title while the pointer rests on it.
+pub type LinkTitle = Rc<dyn Fn(SharedString, &mut Window, &mut App) -> AnyView>;
 /// Draws a chip in place of the words it stands for.
 pub type DrawChip = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 /// The chip a link is drawn as instead of its words, by where it leads; none to draw the link.
@@ -238,6 +240,7 @@ pub struct Style {
     pub file_icon: Option<FileIcon>,
     /// Draws an icon before the words of each link it knows, such as a service's mark.
     pub link_icon: Option<LinkIcon>,
+    pub link_title: Option<LinkTitle>,
     pub fences: Option<Fences>,
     pub code: Option<CodeColours>,
     /// Gives the words it knows their own look over every other, as a scrubbed value's stand-in.
@@ -307,6 +310,7 @@ impl Default for Style {
             on_file: None,
             file_icon: None,
             link_icon: None,
+            link_title: None,
             fences: None,
             code: None,
             tints: None,

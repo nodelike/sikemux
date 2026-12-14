@@ -64,6 +64,9 @@ pub(crate) fn reading_style(text_size: f32, cx: &App) -> Style {
         table_head: t.surface_hover,
         table_ground: crate::see_through::table_ground(t),
         card: code_card(t),
+        link_title: Some(Rc::new(|title, window, cx| {
+            crate::ui::tooltip(title)(window, cx)
+        })),
         ..Style::default()
     }
 }

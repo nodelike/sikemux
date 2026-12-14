@@ -16,8 +16,8 @@ use crate::select::{Mark, Shown};
 
 use super::code::Code;
 use super::{
-    Chip, CodeRuns, Draw, FileKind, FilePress, LinkChip, Looks, OnLink, Style, FILE_ICON_EMS,
-    FILE_ICON_SPACE_EMS,
+    Chip, CodeRuns, Draw, FileKind, FilePress, LinkChip, LinkTitle, Looks, OnLink, Style,
+    FILE_ICON_EMS, FILE_ICON_SPACE_EMS,
 };
 
 impl Draw<'_> {
@@ -246,7 +246,15 @@ impl Draw<'_> {
             id: self.id("text"),
             ranges: links.iter().map(|(range, _)| range.clone()).collect(),
             hrefs: links.iter().map(|(_, href)| href.clone()).collect(),
+            titles: links
+                .iter()
+                .map(|(range, _)| {
+                    let titled = rich.titles.iter().find(|(titled, _)| titled == range);
+                    titled.map(|(_, title)| title.clone())
+                })
+                .collect(),
             on_link: style.on_link.clone(),
+            link_title: style.link_title.clone(),
         });
         let (layout, inner) = if literal.is_empty() {
             let text = StyledText::new(words)
@@ -555,24 +563,33 @@ struct ClickableLinks {
     id: ElementId,
     ranges: Vec<Range<usize>>,
     hrefs: Rc<[SharedString]>,
+    titles: Vec<Option<SharedString>>,
     on_link: Option<OnLink>,
+    link_title: Option<LinkTitle>,
 }
 
 fn wrap_links(text: StyledText, links: Option<ClickableLinks>) -> AnyElement {
     match links {
         None => text.into_any_element(),
         Some(links) => {
-            let hrefs = links.hrefs;
-            let on_link = links.on_link;
-            InteractiveText::new(links.id, text)
-                .on_click(links.ranges, move |ix, window, cx| {
-                    match (&on_link, hrefs.get(ix)) {
-                        (Some(on_link), Some(href)) => on_link(href, window, cx),
-                        (None, Some(href)) => cx.open_url(href),
-                        _ => {}
-                    }
-                })
-                .into_any_element()
+            let (hrefs, on_link) = (links.hrefs, links.on_link);
+            let mut text = InteractiveText::new(links.id, text);
+            let titled = links.titles.iter().any(Option::is_some);
+            if let (Some(link_title), true) = (links.link_title, titled) {
+                let (ranges, titles) = (links.ranges.clone(), links.titles);
+                text = text.tooltip(move |at, window, cx| {
+                    let link = ranges.iter().position(|range| range.contains(&at))?;
+                    Some(link_title(titles.get(link)?.clone()?, window, cx))
+                });
+            }
+            text.on_click(links.ranges, move |ix, window, cx| {
+                match (&on_link, hrefs.get(ix)) {
+                    (Some(on_link), Some(href)) => on_link(href, window, cx),
+                    (None, Some(href)) => cx.open_url(href),
+                    _ => {}
+                }
+            })
+            .into_any_element()
         }
     }
 }

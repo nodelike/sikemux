@@ -275,6 +275,9 @@ impl Looks {
                     })
                 },
             )),
+            link_title: Some(Rc::new(|title, window, cx| {
+                crate::ui::tooltip(title)(window, cx)
+            })),
             link_icon: Some(Rc::new(|href: &str, size, cx: &mut App| {
                 let mark = link::service_mark(href)?;
                 Some(crate::ui::picture(
