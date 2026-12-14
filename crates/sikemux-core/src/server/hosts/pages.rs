@@ -93,10 +93,11 @@ struct PageMeta {
     ask: Option<u64>,
 }
 
-/// Pushes a page just shown here to the team's lead host and the project's home host, if any.
+/// Pushes a page just shown here to the team's lead host, owner host, and the project's home host.
 pub(crate) async fn sync_shown(
     core: &Arc<Core>,
     agent_id: Option<&str>,
+    owner_agent: Option<&str>,
     project: &str,
     id: &str,
     title: &str,
@@ -105,7 +106,7 @@ pub(crate) async fn sync_shown(
     if core.remote().links().is_empty() || !crate::pages::is_page_id(id) {
         return;
     }
-    let targets = sync_targets(core, agent_id, project);
+    let targets = sync_targets(core, agent_id, owner_agent, project);
     if targets.is_empty() {
         return;
     }
@@ -114,7 +115,11 @@ pub(crate) async fn sync_shown(
     };
     let dir = data_dir.join(crate::pages::FOLDER);
     let core_pack = core.clone();
-    let agent = agent_id.unwrap_or_default().to_owned();
+    let agent = owner_agent
+        .filter(|agent| !agent.is_empty())
+        .or(agent_id)
+        .unwrap_or_default()
+        .to_owned();
     let project = project.to_owned();
     let id_owned = id.to_owned();
     let title_owned = title.to_owned();
@@ -503,10 +508,20 @@ pub(crate) fn merge_listed(
     merged
 }
 
-fn sync_targets(core: &Core, agent_id: Option<&str>, project: &str) -> Vec<String> {
+fn sync_targets(
+    core: &Core,
+    agent_id: Option<&str>,
+    owner_agent: Option<&str>,
+    project: &str,
+) -> Vec<String> {
     let mut targets = HashSet::new();
-    if let Some(host) = agent_id.and_then(|agent| route::lead_host(core, agent)) {
-        targets.insert(host);
+    for candidate in [agent_id, owner_agent].into_iter().flatten() {
+        if let Some(host) = route::lead_host(core, candidate) {
+            targets.insert(host);
+        }
+        if let Some(foreign) = core.hosts().team.get_any(candidate) {
+            targets.insert(foreign.host);
+        }
     }
     if !project.is_empty() {
         if let Some(info) = core
@@ -637,7 +652,7 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
         .unwrap_or_else(|| meta.name.clone());
     let index = &core.harness().page_index;
     if index.has_page(&meta.id) {
-        let _ = index.shown_again(&meta.id, meta.ask, true);
+        let _ = index.shown_again(&meta.id, meta.ask, true, Some(&meta.title));
     } else {
         let shown = page_index::Shown {
             id: meta.id.clone(),
@@ -667,7 +682,11 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
         };
         crate::server::chief::page_shown(core, shown);
     }
-    core.changed(What::Read(Topic::Pages));
+    core.changed(What::ReadIn(
+        Topic::Pages,
+        None,
+        Some(vec![meta.id.clone()]),
+    ));
     core.harness().page_shares.wake_now(true);
 }
 
@@ -834,45 +853,77 @@ fn unpack_page_from_path(
         None
     };
 
-    crate::pages::write_compressed_html(dir, &meta.id, &html)
-        .map_err(|error| format!("could not keep synced page {}: {error}", meta.id))?;
-    if let Some(bytes) = picture {
-        let _ = fs::write(dir.join(format!("{}.jpg", meta.id)), bytes);
-    }
-
     let media_count = read_u32(&mut reader)?;
     if media_count > MAX_MEDIA_FILES {
         return Err("too many media files in page bundle".into());
     }
+    let stage_dir = (media_count > 0).then(|| {
+        dir.join(format!(
+            ".unpack-{}-{}",
+            meta.id,
+            uuid::Uuid::new_v4().simple()
+        ))
+    });
     let mut media_total: u64 = 0;
+    if let Some(stage_root) = stage_dir.as_deref() {
+        let read_media = (|| -> Result<(), String> {
+            for _ in 0..media_count {
+                let rel_len = read_u32(&mut reader)? as usize;
+                if rel_len == 0 || rel_len > MAX_MEDIA_PATH_BYTES {
+                    return Err("invalid media path length".into());
+                }
+                let mut rel_bytes = vec![0u8; rel_len];
+                reader
+                    .read_exact(&mut rel_bytes)
+                    .map_err(|error| error.to_string())?;
+                let rel_str = String::from_utf8(rel_bytes)
+                    .map_err(|_| "media path is not UTF-8".to_owned())?;
+                let safe_rel = crate::pages::safe_relative(&rel_str)
+                    .ok_or_else(|| "unsafe media path in page bundle".to_owned())?;
+                let file_len = read_u64(&mut reader)?;
+                media_total = media_total.saturating_add(file_len);
+                if media_total > MAX_MEDIA_TOTAL_BYTES {
+                    return Err("media files exceed sync limit".into());
+                }
+                let dest = stage_root.join(safe_rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                let mut out = File::create(&dest).map_err(|error| error.to_string())?;
+                let copied = io::copy(&mut reader.by_ref().take(file_len), &mut out)
+                    .map_err(|error| error.to_string())?;
+                if copied != file_len {
+                    return Err("truncated media file in page bundle".into());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = read_media {
+            let _ = fs::remove_dir_all(stage_root);
+            return Err(error);
+        }
+    }
+
+    if let Err(error) = crate::pages::write_compressed_html(dir, &meta.id, &html) {
+        if let Some(stage_root) = stage_dir.as_deref() {
+            let _ = fs::remove_dir_all(stage_root);
+        }
+        return Err(format!("could not keep synced page {}: {error}", meta.id));
+    }
+    let picture_file = dir.join(format!("{}.jpg", meta.id));
+    if let Some(bytes) = picture {
+        let _ = fs::write(picture_file, bytes);
+    } else {
+        let _ = fs::remove_file(picture_file);
+    }
     let media_root = crate::pages::media_folder(dir, &meta.id);
-    for _ in 0..media_count {
-        let rel_len = read_u32(&mut reader)? as usize;
-        if rel_len == 0 || rel_len > MAX_MEDIA_PATH_BYTES {
-            return Err("invalid media path length".into());
-        }
-        let mut rel_bytes = vec![0u8; rel_len];
-        reader
-            .read_exact(&mut rel_bytes)
-            .map_err(|error| error.to_string())?;
-        let rel_str =
-            String::from_utf8(rel_bytes).map_err(|_| "media path is not UTF-8".to_owned())?;
-        let safe_rel = crate::pages::safe_relative(&rel_str)
-            .ok_or_else(|| "unsafe media path in page bundle".to_owned())?;
-        let file_len = read_u64(&mut reader)?;
-        media_total = media_total.saturating_add(file_len);
-        if media_total > MAX_MEDIA_TOTAL_BYTES {
-            return Err("media files exceed sync limit".into());
-        }
-        let dest = media_root.join(safe_rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let mut out = File::create(&dest).map_err(|error| error.to_string())?;
-        let copied = io::copy(&mut reader.by_ref().take(file_len), &mut out)
-            .map_err(|error| error.to_string())?;
-        if copied != file_len {
-            return Err("truncated media file in page bundle".into());
+    if media_root.exists() {
+        let _ = fs::remove_dir_all(&media_root);
+    }
+    if let Some(stage_root) = stage_dir.as_deref() {
+        if let Err(error) = fs::rename(stage_root, &media_root) {
+            let _ = fs::remove_dir_all(stage_root);
+            return Err(format!("could not place synced media: {error}"));
         }
     }
 

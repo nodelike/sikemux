@@ -1,6 +1,6 @@
 //! Browser runtime, native view surface, and local page file cache for desks.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gpui_kit::Window;
@@ -173,6 +173,12 @@ impl PageFiles {
                 let _ = std::fs::remove_file(&path);
             }
         }
+    }
+
+    pub(crate) fn is_staged(&self, path: &Path) -> bool {
+        self.folder
+            .as_deref()
+            .is_some_and(|folder| path.starts_with(folder))
     }
 
     pub(crate) fn engine(&self) -> Result<Arc<BrowserManager>, String> {

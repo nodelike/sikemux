@@ -1728,7 +1728,7 @@
           "maxLength": 120
         },
         "id": {
-          "description": "page_list id, not path+title",
+          "description": "page_list id to reopen or overwrite with path",
           "type": "string",
           "minLength": 32,
           "maxLength": 32

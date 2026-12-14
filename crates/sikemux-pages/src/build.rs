@@ -266,6 +266,25 @@ pub fn publish(dir: &Path, source: &Path, title: &str) -> Result<PageRef, String
     Ok(PageRef { id, title })
 }
 
+/// Replaces kept page `id` from `source`, updating its stored `.source` path and media folder.
+/// Returns `(resolved_title, changed)`.
+pub fn overwrite(
+    dir: &Path,
+    id: &str,
+    source: &Path,
+    title_override: Option<&str>,
+) -> Result<(String, bool), String> {
+    let resolved_title = title_override
+        .map(one_line)
+        .map(|t| t.chars().take(MAX_TITLE_CHARS).collect::<String>())
+        .filter(|t| !t.is_empty())
+        .or_else(|| title(dir, id))
+        .unwrap_or_else(|| "Page".to_owned());
+    let was = kept_as(dir, id);
+    keep(dir, id, source, &resolved_title)?;
+    Ok((resolved_title, kept_as(dir, id) != was))
+}
+
 pub fn refresh(dir: &Path, id: &str) -> Result<bool, String> {
     let Some(source) = (std::fs::read_to_string(source_file(dir, id)).ok())
         .map(PathBuf::from)
@@ -279,22 +298,50 @@ pub fn refresh(dir: &Path, id: &str) -> Result<bool, String> {
     Ok(kept_as(dir, id) != was)
 }
 
-fn kept_as(dir: &Path, id: &str) -> (Option<Vec<u8>>, u64) {
-    let media = (std::fs::read_dir(media_folder(dir, id)).into_iter())
+fn kept_as(dir: &Path, id: &str) -> (Option<Vec<u8>>, Vec<(String, u64)>) {
+    let mut media: Vec<(String, u64)> = (std::fs::read_dir(media_folder(dir, id)).into_iter())
         .flatten()
         .flatten()
-        .filter_map(|file| Some(file.metadata().ok()?.len()))
-        .sum();
+        .filter_map(|file| {
+            let name = file.file_name().to_string_lossy().into_owned();
+            let len = file.metadata().ok()?.len();
+            Some((name, len))
+        })
+        .collect();
+    media.sort();
     (read_html(dir, id).ok().map(String::into_bytes), media)
 }
 
 fn keep(dir: &Path, id: &str, source: &Path, title: &str) -> Result<(), String> {
-    let mut page = build(source, Some(&media_folder(dir, id)), None)?;
+    let stage_parent = dir.join(format!(".stage-{id}-{}", uuid::Uuid::new_v4().simple()));
+    let stage_media = stage_parent.join(id);
+    let built = build(source, Some(&stage_media), None);
+    let mut page = match built {
+        Ok(page) => page,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&stage_parent);
+            return Err(error);
+        }
+    };
     if !page.to_ascii_lowercase().contains("<title") {
         page = insert_head(&page, &format!("<title>{}</title>", escape_text(title)));
     }
     let failed = |error: std::io::Error| format!("could not keep the page: {error}");
-    write_compressed_html(dir, id, &page).map_err(failed)?;
+    if let Err(error) = write_compressed_html(dir, id, &page) {
+        let _ = std::fs::remove_dir_all(&stage_parent);
+        return Err(failed(error));
+    }
+    let target_media = media_folder(dir, id);
+    if target_media.exists() {
+        let _ = std::fs::remove_dir_all(&target_media);
+    }
+    if stage_media.is_dir() {
+        if let Err(error) = std::fs::rename(&stage_media, &target_media) {
+            let _ = std::fs::remove_dir_all(&stage_parent);
+            return Err(failed(error));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&stage_parent);
     let written_in = source.parent().unwrap_or(source);
     std::fs::write(
         written_in_file(dir, id),

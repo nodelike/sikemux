@@ -861,3 +861,97 @@ async fn superseded_snapshot_is_immutable_and_supports_versions_readback_and_cha
     assert!(latest_ctx[0].text.contains("v3 of 3 (latest)"));
     assert!(!latest_ctx[0].text.contains("superseded"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_show_with_id_and_path_overwrites_latest_and_refuses_superseded_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let src_v1 = dir.path().join("draft-v1.html");
+    let src_v2 = dir.path().join("draft-v2.html");
+    let src_fix = dir.path().join("draft-fix.html");
+    let non_artifact = dir.path().join("report.pdf");
+
+    std::fs::write(&src_v1, "<h1>Draft</h1><p>v1 original</p>").unwrap();
+    std::fs::write(&src_v2, "<h1>Draft</h1><p>v2 original</p>").unwrap();
+    std::fs::write(&src_fix, "<h1>Draft</h1><p>v2 overwritten</p>").unwrap();
+    std::fs::write(&non_artifact, b"%PDF-1.4").unwrap();
+
+    let v1_id = show_page(&core, show_request("/proj", "agent-1", &src_v1, "Draft"))
+        .await
+        .unwrap()["page"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let v2_id = show_page(&core, show_request("/proj", "agent-1", &src_v2, "Draft"))
+        .await
+        .unwrap()["page"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Overwriting superseded v1 must be refused and leave v1 intact.
+    let err = show_page(
+        &core,
+        HarnessRequest {
+            id: "ov-superseded".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": v1_id,
+                "path": src_fix.to_string_lossy(),
+            }),
+        },
+    )
+    .await
+    .expect_err("superseded snapshot must reject overwrite");
+    assert!(err.contains("older snapshot"), "{err}");
+    let read_v1 = read_page(&core, PageParams::new(&v1_id)).await.unwrap();
+    assert!(read_v1.html.contains("v1 original"));
+    assert!(!read_v1.html.contains("v2 overwritten"));
+
+    // Non-artifact file with id must be rejected.
+    let bad_ext = show_page(
+        &core,
+        HarnessRequest {
+            id: "ov-pdf".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": v2_id,
+                "path": non_artifact.to_string_lossy(),
+            }),
+        },
+    )
+    .await
+    .expect_err("non-artifact path with id must fail");
+    assert!(bad_ext.contains(".md or .html"), "{bad_ext}");
+
+    // Overwriting latest v2 replaces HTML, updates .source, and drops stale .jpg.
+    let pages_folder = dir.path().join(crate::pages::FOLDER);
+    let stale_jpg = pages_folder.join(format!("{v2_id}.jpg"));
+    std::fs::write(&stale_jpg, b"old-thumb").unwrap();
+
+    let overwritten = show_page(
+        &core,
+        HarnessRequest {
+            id: "ov-latest".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": v2_id,
+                "path": src_fix.to_string_lossy(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(overwritten["page"]["id"].as_str(), Some(v2_id.as_str()));
+    assert!(!stale_jpg.exists());
+
+    let read_v2 = read_page(&core, PageParams::new(&v2_id)).await.unwrap();
+    assert!(read_v2.html.contains("v2 overwritten"));
+    assert!(!read_v2.html.contains("v2 original"));
+}

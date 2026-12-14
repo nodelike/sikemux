@@ -298,22 +298,26 @@ impl PageIndex {
     }
 
     /// Page `id` was shown again: its week starts over, and it goes with `ask` too when it went
-    /// with none. Its `at` moves on only when it is the latest version and what it holds `changed`.
+    /// with none. Its `at` (and optional `new_title`) moves on only when it is the latest version
+    /// and what it holds `changed`.
     pub(crate) fn shown_again(
         &self,
         id: &str,
         ask: Option<u64>,
         changed: bool,
+        new_title: Option<&str>,
     ) -> Result<Option<String>, String> {
         let now = epoch_ms() as i64;
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            let title: Option<String> = tx
-                .query_row("SELECT title FROM pages WHERE id = ?1", [id], |row| {
-                    row.get(0)
-                })
+            let current: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT agent, title FROM pages WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
                 .optional()
                 .map_err(|error| error.to_string())?;
             let latest_id: Option<String> = tx
@@ -332,12 +336,48 @@ impl PageIndex {
                 .map_err(|error| error.to_string())?;
             let effective_changed =
                 changed && latest_id.as_deref().is_none_or(|latest| latest == id);
-            tx.execute(
-                "UPDATE pages SET ask = COALESCE(ask, ?2), seen = ?3, at = IIF(?4, ?3, at)
-                 WHERE id = ?1",
-                params![id, ask.map(|ask| ask as i64), now, effective_changed],
-            )
-            .map_err(|error| error.to_string())?;
+            let updated_title = if effective_changed {
+                new_title
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .filter(|title| current.as_ref().is_some_and(|(_, old)| old != title))
+            } else {
+                None
+            };
+            let result_title = updated_title
+                .map(str::to_owned)
+                .or_else(|| current.as_ref().map(|(_, title)| title.clone()));
+            if let Some(title) = updated_title {
+                tx.execute(
+                    "UPDATE pages SET title = ?2, ask = COALESCE(ask, ?3), seen = ?4, at = ?4
+                     WHERE id = ?1",
+                    params![id, title, ask.map(|ask| ask as i64), now],
+                )
+                .map_err(|error| error.to_string())?;
+                if let Some((agent, old_title)) = &current {
+                    let remaining: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM pages WHERE agent = ?1 AND title = ?2",
+                            params![agent, old_title],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(0);
+                    if remaining == 0 {
+                        let _ = tx.execute(
+                            "UPDATE OR IGNORE page_shares SET title = ?3
+                             WHERE agent = ?1 AND title = ?2",
+                            params![agent, old_title, title],
+                        );
+                    }
+                }
+            } else {
+                tx.execute(
+                    "UPDATE pages SET ask = COALESCE(ask, ?2), seen = ?3, at = IIF(?4, ?3, at)
+                     WHERE id = ?1",
+                    params![id, ask.map(|ask| ask as i64), now, effective_changed],
+                )
+                .map_err(|error| error.to_string())?;
+            }
             if effective_changed {
                 tx.execute(
                     "UPDATE page_shares
@@ -348,7 +388,7 @@ impl PageIndex {
                 .map_err(|error| error.to_string())?;
             }
             tx.commit().map_err(|error| error.to_string())?;
-            Ok(title)
+            Ok(result_title)
         })
     }
 

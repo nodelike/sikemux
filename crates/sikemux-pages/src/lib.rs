@@ -31,7 +31,7 @@ pub struct PageRef {
 }
 
 pub use assets::{read_lazy_html, read_page_asset, safe_relative, PageAssetChunk};
-pub use build::{build, publish, refresh};
+pub use build::{build, overwrite, publish, refresh};
 pub use deliverables::{
     classify, extension_of, format_bytes, inspect_file, is_artifact_source, DeliverableKind,
     DeliverableMeta, InspectedDeliverable,
