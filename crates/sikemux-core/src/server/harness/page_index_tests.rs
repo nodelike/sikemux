@@ -382,3 +382,424 @@ fn cross_agent_same_project_versions_group_pin_share_and_migrate_cleanly() {
         "migration must keep the newest share link without constraint errors"
     );
 }
+
+#[test]
+fn v7_to_v8_migration_backfills_starred_versions_and_creates_anchor_tables() {
+    use sikemux_view::assets::AssetKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(DATABASE);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pages (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, project TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL,
+                ask INTEGER, call TEXT, kept INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0, settled INTEGER, seen INTEGER NOT NULL DEFAULT 0,
+                from_teammate TEXT
+            );
+            CREATE TABLE page_shares (
+                scope TEXT NOT NULL, title TEXT NOT NULL, id TEXT NOT NULL, key TEXT NOT NULL,
+                anyone INTEGER NOT NULL, expires INTEGER NOT NULL, theme TEXT NOT NULL,
+                behind INTEGER NOT NULL DEFAULT 0, problem TEXT, told INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, title)
+            );
+            INSERT INTO pages (id, title, project, agent, name, at, seen, pinned) VALUES
+                ('11111111111111111111111111111111', 'Architecture Plan', '/proj/sikemux', 'agent-1', 'Alpha', 100, 100, 1),
+                ('22222222222222222222222222222222', 'Architecture Plan', '/proj/sikemux', 'agent-2', 'Beta', 200, 200, 0),
+                ('33333333333333333333333333333333', 'Scratch Notes', '/proj/sikemux', 'agent-1', 'Alpha', 150, 150, 0);
+            PRAGMA user_version = 7;",
+        )
+        .unwrap();
+    }
+
+    let index = PageIndex::new(Some(dir.path()));
+    let v1 = index
+        .get_asset_ref("11111111111111111111111111111111")
+        .unwrap()
+        .unwrap();
+    let v2 = index
+        .get_asset_ref("22222222222222222222222222222222")
+        .unwrap()
+        .unwrap();
+    let unpinned = index
+        .get_asset_ref("33333333333333333333333333333333")
+        .unwrap()
+        .unwrap();
+
+    assert!(v1.starred && v1.pinned);
+    assert!(v2.starred && v2.pinned);
+    assert_eq!(v1.version, 1);
+    assert_eq!(v2.version, 2);
+    assert_eq!(v1.versions, 2);
+    assert_eq!(v2.versions, 2);
+    assert_eq!(v1.latest_id, v2.id);
+    assert_eq!(v1.version_group, "project:/proj/sikemux::Architecture Plan");
+    assert_eq!(v1.version_group, v2.version_group);
+    assert_eq!(v1.asset_kind, AssetKind::Artifact);
+    assert!(!unpinned.starred && !unpinned.pinned);
+    assert_eq!(unpinned.version, 1);
+
+    // Verify user_version bumped to 8 and anchor tables + indices exist.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, ASSET_REF_ANCHORS_VERSION);
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(tables.iter().any(|name| name == "anchor_threads"));
+        assert!(tables.iter().any(|name| name == "anchor_notes"));
+        let indices: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(indices.iter().any(|name| name == "pages_work_id"));
+        assert!(indices.iter().any(|name| name == "pages_version_group"));
+        assert!(indices
+            .iter()
+            .any(|name| name == "anchor_threads_asset_resolved"));
+        assert!(indices.iter().any(|name| name == "anchor_threads_work_id"));
+    }
+
+    // Re-opening is idempotent and star/pin stay synchronized.
+    let reopened = PageIndex::new(Some(dir.path()));
+    reopened
+        .star("22222222222222222222222222222222", false)
+        .unwrap();
+    let v1_after = reopened
+        .get_asset_ref("11111111111111111111111111111111")
+        .unwrap()
+        .unwrap();
+    assert!(!v1_after.starred && !v1_after.pinned);
+    reopened
+        .pin("33333333333333333333333333333333", true)
+        .unwrap();
+    let starred_after = reopened
+        .get_asset_ref("33333333333333333333333333333333")
+        .unwrap()
+        .unwrap();
+    assert!(starred_after.starred && starred_after.pinned);
+}
+
+#[test]
+fn index_generated_asset_dedup_revision_folding_and_projection() {
+    use sikemux_view::assets::AssetKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = PageIndex::new(Some(dir.path()));
+
+    let shot_v1 = dir.path().join("shot-v1.png");
+    let shot_v2 = dir.path().join("shot-v2.png");
+    let deck_pdf = dir.path().join("summary.pdf");
+    std::fs::write(&shot_v1, b"png-1").unwrap();
+    std::fs::write(&shot_v2, b"png-2").unwrap();
+    std::fs::write(&deck_pdf, b"pdf-1").unwrap();
+
+    // First screenshot indexed with work_id + media metadata.
+    let first = index
+        .index_generated_asset(&GeneratedAssetInput {
+            title: "Login Screen".into(),
+            project: "/proj/app".into(),
+            agent: "agent-1".into(),
+            agent_name: "Builder".into(),
+            work_id: Some(42),
+            asset_kind: AssetKind::Screenshot,
+            source_path: Some(shot_v1.to_string_lossy().into_owned()),
+            media_meta_json: Some(r#"{"width":1440,"height":900}"#.into()),
+            starred: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(first.version, 1);
+    assert_eq!(first.versions, 1);
+    assert_eq!(first.work_id, Some(42));
+    assert_eq!(first.asset_kind, AssetKind::Screenshot);
+    assert!(first.starred && first.pinned);
+
+    // Re-indexing exact same (version_group, asset_kind, source_path) deduplicates in place.
+    let dedup = index
+        .index_generated_asset(&GeneratedAssetInput {
+            title: "Login Screen".into(),
+            project: "/proj/app".into(),
+            agent: "agent-1".into(),
+            agent_name: "Builder".into(),
+            asset_kind: AssetKind::Screenshot,
+            source_path: Some(shot_v1.to_string_lossy().into_owned()),
+            media_meta_json: Some(r#"{"width":1440,"height":900,"scale":2}"#.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(dedup.id, first.id);
+    assert_eq!(dedup.version, 1);
+    assert_eq!(dedup.versions, 1);
+    assert_eq!(dedup.work_id, Some(42));
+    assert!(dedup.starred);
+    assert_eq!(
+        dedup.media_meta_json.as_deref(),
+        Some(r#"{"width":1440,"height":900,"scale":2}"#)
+    );
+
+    // New source file with same title bumps revision to v2 and inherits starred + work_id.
+    let second = index
+        .index_generated_asset(&GeneratedAssetInput {
+            title: "Login Screen".into(),
+            project: "/proj/app".into(),
+            agent: "agent-2".into(),
+            agent_name: "Reviewer".into(),
+            asset_kind: AssetKind::Screenshot,
+            source_path: Some(shot_v2.to_string_lossy().into_owned()),
+            media_meta_json: Some(r#"{"width":1440,"height":900}"#.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.version, 2);
+    assert_eq!(second.versions, 2);
+    assert_eq!(second.latest_id, second.id);
+    assert_eq!(second.version_group, first.version_group);
+    assert_eq!(second.work_id, Some(42));
+    assert!(second.starred);
+
+    // Explicit-id page artifact and a PDF deliverable under different work_id.
+    let page_v1 = index
+        .index_generated_asset(&GeneratedAssetInput {
+            id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            title: "Release Spec".into(),
+            project: "/proj/app".into(),
+            agent: "agent-1".into(),
+            agent_name: "Builder".into(),
+            work_id: Some(99),
+            asset_kind: AssetKind::Markdown,
+            source_path: Some("/tmp/spec.md".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page_v1.version, 1);
+    assert_eq!(page_v1.asset_kind, AssetKind::Markdown);
+
+    let pdf = index
+        .index_generated_asset(&GeneratedAssetInput {
+            title: "Quarterly Deck".into(),
+            project: "/proj/app".into(),
+            agent: "agent-1".into(),
+            agent_name: "Builder".into(),
+            work_id: Some(42),
+            asset_kind: AssetKind::Pdf,
+            source_path: Some(deck_pdf.to_string_lossy().into_owned()),
+            media_meta_json: Some(r#"{"pages":12}"#.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(pdf.asset_kind, AssetKind::Pdf);
+
+    // Query filters: work_id, starred_only, asset_kinds, and legacy list compatibility.
+    let by_work = index
+        .list_asset_refs(&AssetQuery {
+            work_id: Some(42),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_work.len(), 2);
+    assert_eq!(by_work[0].id, second.id);
+    assert_eq!(by_work[0].versions, 2);
+    assert_eq!(by_work[1].id, pdf.id);
+
+    let starred_only = index
+        .list_asset_refs(&AssetQuery {
+            project: Some("/proj/app".into()),
+            starred_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(starred_only.len(), 1);
+    assert_eq!(starred_only[0].id, second.id);
+
+    let pdfs_only = index
+        .list_asset_refs(&AssetQuery {
+            asset_kinds: vec![AssetKind::Pdf],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(pdfs_only.len(), 1);
+    assert_eq!(pdfs_only[0].id, pdf.id);
+
+    // Legacy ListedPage query only surfaces stored page kinds (artifact/markdown/html).
+    let open = HashSet::new();
+    let legacy = index.list(&[], Some("/proj/app"), &open, 20).unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].id, page_v1.id);
+
+    // Link work updates across the version group.
+    index.link_work(&second.id, Some(77)).unwrap();
+    let v1_reloaded = index.get_asset_ref(&first.id).unwrap().unwrap();
+    assert_eq!(v1_reloaded.work_id, Some(77));
+
+    // Sweep must keep starred/work-linked non-page assets alive and never delete source_path files.
+    let pages_dir = dir.path().join("pages");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+    index.settle_and_sweep(&open, &pages_dir).unwrap();
+    assert!(shot_v2.exists());
+    assert!(deck_pdf.exists());
+    assert!(index.get_asset_ref(&second.id).unwrap().is_some());
+    assert!(index.get_asset_ref(&pdf.id).unwrap().is_some());
+}
+
+#[test]
+fn anchor_threads_and_notes_crud_roundtrip_all_targets() {
+    use sikemux_view::assets::{AnchorTarget, AnchorThreadStatus, AssetKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = PageIndex::new(Some(dir.path()));
+
+    let asset = index
+        .index_generated_asset(&GeneratedAssetInput {
+            id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+            title: "Design Review".into(),
+            project: "/proj/app".into(),
+            agent: "agent-1".into(),
+            agent_name: "Designer".into(),
+            work_id: Some(101),
+            asset_kind: AssetKind::Markdown,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let targets = [
+        AnchorTarget::MarkdownBlock {
+            heading_slug: Some("architecture".into()),
+            block_index: Some(3),
+            quote: Some("Strict MIT core boundary".into()),
+            prefix: Some("Keep ".into()),
+            suffix: Some(" clean".into()),
+        },
+        AnchorTarget::ImagePin {
+            x: 0.42,
+            y: 0.75,
+            width: Some(0.15),
+            height: Some(0.08),
+        },
+        AnchorTarget::VideoTime {
+            start_ms: 12_500,
+            end_ms: Some(15_000),
+            x: Some(0.5),
+            y: Some(0.5),
+        },
+        AnchorTarget::PdfRegion {
+            page: 4,
+            x: 0.1,
+            y: 0.2,
+            width: 0.6,
+            height: 0.12,
+        },
+        AnchorTarget::UrlSelector {
+            url: "http://localhost:3000/library".into(),
+            selector: Some("[data-testid='star-btn']".into()),
+            text_hint: Some("Star".into()),
+            viewport_w: Some(1440),
+            viewport_h: Some(900),
+        },
+    ];
+
+    let mut created_ids = Vec::new();
+    for (idx, target) in targets.iter().enumerate() {
+        let thread = index
+            .create_anchor_thread(&NewAnchorThread {
+                id: None,
+                asset_id: asset.id.clone(),
+                work_id: None,
+                asset_version: None,
+                target: target.clone(),
+                created_by: "person-1".into(),
+                created_by_name: "Alice".into(),
+                author_kind: "person".into(),
+                initial_note: Some(format!("Review note #{idx}")),
+            })
+            .unwrap();
+        assert_eq!(thread.asset_id, asset.id);
+        assert_eq!(thread.work_id, Some(101));
+        assert_eq!(thread.asset_version, 1);
+        assert_eq!(thread.target, *target);
+        assert_eq!(thread.status, AnchorThreadStatus::Open);
+        assert!(!thread.resolved);
+        assert_eq!(thread.notes.len(), 1);
+        assert_eq!(thread.notes[0].body, format!("Review note #{idx}"));
+        created_ids.push(thread.id);
+    }
+
+    // Add reply note to first thread and verify chronological ordering.
+    let reply = index
+        .add_anchor_note(&NewAnchorNote {
+            id: None,
+            thread_id: created_ids[0].clone(),
+            author_id: "agent-1".into(),
+            author_name: "Designer".into(),
+            author_kind: "agent".into(),
+            body: "Updated the section as requested.".into(),
+        })
+        .unwrap();
+    assert_eq!(reply.thread_id, created_ids[0]);
+    let loaded = index.get_anchor_thread(&created_ids[0]).unwrap().unwrap();
+    assert_eq!(loaded.notes.len(), 2);
+    assert_eq!(loaded.notes[0].body, "Review note #0");
+    assert_eq!(loaded.notes[1].body, "Updated the section as requested.");
+
+    // AssetRef projection reports 5 open / 5 total threads.
+    let projected = index.get_asset_ref(&asset.id).unwrap().unwrap();
+    assert_eq!(projected.open_thread_count, 5);
+    assert_eq!(projected.total_thread_count, 5);
+
+    // Resolve one thread and verify lifecycle fields + indexed filtering.
+    let resolved = index
+        .set_anchor_thread_resolved(&created_ids[0], true, Some("person-1"))
+        .unwrap()
+        .unwrap();
+    assert!(resolved.resolved);
+    assert_eq!(resolved.status, AnchorThreadStatus::Resolved);
+    assert!(resolved.resolved_at.is_some());
+    assert_eq!(resolved.resolved_by.as_deref(), Some("person-1"));
+
+    let open_only = index
+        .list_anchor_threads(Some(&asset.id), None, Some(false))
+        .unwrap();
+    assert_eq!(open_only.len(), 4);
+    let resolved_only = index
+        .list_anchor_threads(Some(&asset.id), None, Some(true))
+        .unwrap();
+    assert_eq!(resolved_only.len(), 1);
+    assert_eq!(resolved_only[0].id, created_ids[0]);
+    let by_work = index.list_anchor_threads(None, Some(101), None).unwrap();
+    assert_eq!(by_work.len(), 5);
+
+    let projected_after_resolve = index.get_asset_ref(&asset.id).unwrap().unwrap();
+    assert_eq!(projected_after_resolve.open_thread_count, 4);
+    assert_eq!(projected_after_resolve.total_thread_count, 5);
+
+    // Reopen resolved thread.
+    let reopened = index
+        .set_anchor_thread_resolved(&created_ids[0], false, None)
+        .unwrap()
+        .unwrap();
+    assert!(!reopened.resolved);
+    assert_eq!(reopened.status, AnchorThreadStatus::Open);
+    assert!(reopened.resolved_at.is_none());
+    assert!(reopened.resolved_by.is_none());
+
+    // Delete thread and verify removal.
+    assert!(index.delete_anchor_thread(&created_ids[0]).unwrap());
+    assert!(index.get_anchor_thread(&created_ids[0]).unwrap().is_none());
+    assert!(!index.delete_anchor_thread(&created_ids[0]).unwrap());
+    let projected_after_delete = index.get_asset_ref(&asset.id).unwrap().unwrap();
+    assert_eq!(projected_after_delete.open_thread_count, 4);
+    assert_eq!(projected_after_delete.total_thread_count, 4);
+}
