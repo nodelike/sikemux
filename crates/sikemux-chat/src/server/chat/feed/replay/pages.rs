@@ -54,6 +54,144 @@ impl Planned {
     }
 }
 
+/// Cached history reader and turn index for a single `chatFind` pass, avoiding repeated file
+/// opens, point clones, and O(N^2) re-decompression on compressed history.
+pub(in super::super) struct FindSource {
+    reader: Option<Reader>,
+    first: u64,
+    on_disk: u64,
+    next: u64,
+    end_bytes: u64,
+    points: Vec<(u64, u64, bool)>,
+    tail: Vec<(u64, ChatEvent)>,
+}
+
+impl FindSource {
+    pub(in super::super) fn preload(&self) -> Result<(), String> {
+        if let Some(reader) = &self.reader {
+            reader.preload().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn still_current(&self) -> bool {
+        self.reader.as_ref().is_none_or(Reader::still_current)
+    }
+
+    /// Reads the next chunk of events for `side` up to `budget` raw bytes, returning
+    /// `(events, opening_ask, beyond, next_boundary)`.
+    pub(in super::super) fn read_batch(
+        &self,
+        side: PageOf,
+        budget: u64,
+    ) -> Result<(Vec<(u64, ChatEvent)>, Option<u64>, bool, u64), String> {
+        let (lo, hi, beyond) = self.plan_bounds(side, budget);
+        if lo >= hi {
+            return Ok((Vec::new(), None, false, lo));
+        }
+        let mut events = match &self.reader {
+            Some(reader) if lo < self.on_disk => reader
+                .range(lo, hi.min(self.on_disk))
+                .map_err(|error| error.to_string())?,
+            _ => Vec::new(),
+        };
+        if hi > self.on_disk && !self.tail.is_empty() {
+            let start = self.tail.partition_point(|(index, _)| *index < lo);
+            for (index, event) in &self.tail[start..] {
+                if *index >= hi {
+                    break;
+                }
+                events.push((*index, event.clone()));
+            }
+        }
+        let ask = self.opening_ask(lo);
+        let boundary = match side {
+            PageOf::Before(_) => lo,
+            PageOf::After(_) | PageOf::From(_) => hi.saturating_sub(1),
+        };
+        Ok((events, ask, beyond, boundary))
+    }
+
+    fn plan_bounds(&self, side: PageOf, budget: u64) -> (u64, u64, bool) {
+        match side {
+            PageOf::Before(before) => {
+                let before = before.min(self.next);
+                if before <= self.first {
+                    return (self.first, self.first, false);
+                }
+                let pos = self.points.partition_point(|&(index, _, _)| index < before);
+                let point = self.points.get(pos).map(|&(index, at, _)| (index, at));
+                let turn = self.points[pos..]
+                    .iter()
+                    .find(|&&(_, _, starts)| starts)
+                    .map(|&(index, at, _)| (index, at));
+                let (hi, to) = match (turn, point) {
+                    (Some(t), Some(p)) if t.1.saturating_sub(p.1) <= budget => t,
+                    (_, Some(p)) => p,
+                    _ => (self.next, self.end_bytes),
+                };
+                let (mut turn_lo, mut piece_lo) = (None, None);
+                for &(index, at, starts) in self.points[..pos].iter().rev() {
+                    if to.saturating_sub(at) > budget {
+                        break;
+                    }
+                    piece_lo = Some(index);
+                    if starts {
+                        turn_lo = Some(index);
+                    }
+                }
+                let lo = turn_lo
+                    .or(piece_lo)
+                    .or_else(|| self.points[..pos].last().map(|&(index, _, _)| index))
+                    .unwrap_or(self.first);
+                (lo, hi, lo > self.first)
+            }
+            PageOf::After(after) => self.plan_forward(after.saturating_add(1), budget),
+            PageOf::From(from) => self.plan_forward(from, budget),
+        }
+    }
+
+    fn plan_forward(&self, from: u64, budget: u64) -> (u64, u64, bool) {
+        if from >= self.next {
+            return (self.next, self.next, false);
+        }
+        let pos = self.points.partition_point(|&(index, _, _)| index <= from);
+        let start = self.points[..pos]
+            .iter()
+            .rev()
+            .find(|&&(_, _, starts)| starts)
+            .or_else(|| self.points[..pos].last())
+            .map_or((self.first, 0), |&(index, at, _)| (index, at));
+        let mut hi = self.next;
+        for &(index, at, _) in &self.points[pos..] {
+            if at.saturating_sub(start.1) > budget {
+                hi = index;
+                break;
+            }
+        }
+        (start.0, hi, hi < self.next)
+    }
+
+    fn opening_ask(&self, lo: u64) -> Option<u64> {
+        let pos = self.points.partition_point(|&(index, _, _)| index <= lo);
+        let opened = self.points[..pos]
+            .iter()
+            .rev()
+            .find(|&&(_, _, starts)| starts)
+            .map(|&(index, _, _)| index)
+            .filter(|&index| index < lo)?;
+        if opened >= self.on_disk {
+            let at = self
+                .tail
+                .binary_search_by_key(&opened, |(index, _)| *index)
+                .ok()?;
+            return ask_of(&self.tail.get(at)?.1);
+        }
+        let read = self.reader.as_ref()?.range(opened, opened + 1).ok()?;
+        ask_of(&read.first()?.1)
+    }
+}
+
 /// The person's ask a prompt was filed under.
 fn ask_of(event: &ChatEvent) -> Option<u64> {
     (event.kind == ChatEventKind::Prompt)
@@ -207,6 +345,49 @@ impl Replay {
             beyond,
             ask,
             prompt,
+        })
+    }
+
+    /// Snapshots the history reader, point index, and unflushed tail once for a full-session find.
+    pub(in super::super) fn find_source(&self) -> Result<FindSource, String> {
+        let reader = self
+            .history
+            .as_ref()
+            .filter(|history| history.first().is_some())
+            .map(History::reader)
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
+        let (first, on_disk) = reader.as_ref().map_or_else(
+            || {
+                let first = self
+                    .entries
+                    .front()
+                    .map_or(self.next_index, |entry| entry.index);
+                (first, first)
+            },
+            Reader::span,
+        );
+        let mut points: Vec<(u64, u64, bool)> = reader.iter().flat_map(Reader::points).collect();
+        let mut end_bytes = reader.as_ref().map_or(0, Reader::bytes);
+        let mut tail = Vec::new();
+        for entry in self.entries.iter().filter(|entry| entry.index >= on_disk) {
+            if entry.point || entry.starts_turn {
+                points.push((entry.index, end_bytes, entry.starts_turn));
+            }
+            end_bytes += entry.bytes as u64;
+            if entry.event.kind != ChatEventKind::PermissionRequest {
+                tail.push((entry.index, entry.event.clone()));
+            }
+        }
+        Ok(FindSource {
+            reader,
+            first,
+            on_disk,
+            next: self.next_index,
+            end_bytes,
+            points,
+            tail,
         })
     }
 

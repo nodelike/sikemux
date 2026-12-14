@@ -1557,6 +1557,7 @@ impl Feed {
             feed: self,
             client,
             number,
+            cache: std::cell::RefCell::new(None),
         };
         let answer = super::find::step(&rows, params);
         let mut finding = self.finding.locked();
@@ -1648,11 +1649,34 @@ impl Feed {
 }
 
 /// The rows a find reads: those the fold holds while the place it reads from is among them,
-/// else pages of the chat's history.
+/// else lock-free pages folded directly from a cached history snapshot.
 struct FindRows<'a> {
     feed: &'a Feed,
     client: ClientId,
     number: u64,
+    cache: std::cell::RefCell<Option<(replay::FindSource, sikemux_fold::FindContext)>>,
+}
+
+impl FindRows<'_> {
+    fn load_cache(&self) -> Result<(), String> {
+        let needs_load = self
+            .cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|(source, _)| !source.still_current());
+        if !needs_load {
+            return Ok(());
+        }
+        let (source, ctx) = {
+            let mut inner = self.feed.inner.locked();
+            let ctx = self.feed.fold(&mut inner).find_context();
+            let source = inner.replay.find_source()?;
+            (source, ctx)
+        };
+        source.preload()?;
+        *self.cache.borrow_mut() = Some((source, ctx));
+        Ok(())
+    }
 }
 
 impl super::find::Rows for FindRows<'_> {
@@ -1663,28 +1687,65 @@ impl super::find::Rows for FindRows<'_> {
     ) -> Result<(Vec<sikemux_view::chat::ChatMessage>, bool), String> {
         let held = {
             let mut inner = self.feed.inner.locked();
+            self.feed.fold(&mut inner);
+            let has_older = Feed::holds_older(&inner);
             let fold = self.feed.fold(&mut inner);
             let inside = fold.floor().is_some_and(|floor| match wanted {
                 PageOf::Before(before) => before > floor,
                 PageOf::After(after) => after >= floor,
                 PageOf::From(from) => from >= floor,
             });
-            inside.then(|| fold.held(wanted, budget))
+            inside.then(|| (fold.held(wanted, budget), has_older))
         };
-        if let Some((rows, all)) = held {
-            let last = all && !matches!(wanted, PageOf::Before(_));
+        if let Some(((rows, all), has_older)) = held {
+            let last = all && (!matches!(wanted, PageOf::Before(_)) || !has_older);
             return Ok((rows, last));
         }
-        let page = self.feed.page_of(wanted, MAX_PAGE_TURNS, budget, None)?;
-        let last = match wanted {
-            PageOf::Before(_) => page.older_before.is_none(),
-            PageOf::After(_) | PageOf::From(_) => page.newer_after.is_none(),
-        };
-        let mut rows = page.rows;
-        if matches!(wanted, PageOf::Before(_)) {
-            rows.reverse();
+        self.feed.viewed();
+        let mut side = wanted;
+        loop {
+            if let PageOf::Before(before) = side {
+                if self.feed.inner.locked().has_earlier {
+                    self.feed.reach_back(before, MAX_PAGE_TURNS);
+                    *self.cache.borrow_mut() = None;
+                }
+            }
+            let mut attempt = 0;
+            let (rows, beyond, boundary) = loop {
+                attempt += 1;
+                self.load_cache()?;
+                let read = {
+                    let guard = self.cache.borrow();
+                    let Some((source, ctx)) = guard.as_ref() else {
+                        return Ok((Vec::new(), true));
+                    };
+                    match source.read_batch(side, budget as u64) {
+                        Ok((events, ask, beyond, boundary)) if source.still_current() => {
+                            let rows = sikemux_fold::rows_for_find(&events, side, ask, ctx);
+                            Ok((rows, beyond, boundary))
+                        }
+                        Ok(_) => Err(None),
+                        Err(_) if !source.still_current() => Err(None),
+                        Err(error) => Err(Some(error)),
+                    }
+                };
+                match read {
+                    Ok(done) => break done,
+                    Err(Some(error)) => return Err(error),
+                    Err(None) if attempt < 2 => {
+                        *self.cache.borrow_mut() = None;
+                    }
+                    Err(None) => return Err("that part of the chat changed; ask again".into()),
+                }
+            };
+            if !rows.is_empty() || !beyond || self.superseded() {
+                return Ok((rows, !beyond));
+            }
+            side = match side {
+                PageOf::Before(_) => PageOf::Before(boundary),
+                PageOf::After(_) | PageOf::From(_) => PageOf::After(boundary),
+            };
         }
-        Ok((rows, last))
     }
 
     fn superseded(&self) -> bool {

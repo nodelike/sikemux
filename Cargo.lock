@@ -4439,6 +4439,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "libc",
+ "memchr",
  "serde",
  "serde_json",
 ]
@@ -10781,6 +10782,7 @@ dependencies = [
 name = "sikemux-fold"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "serde",
  "serde_json",
  "sikemux-markdown",

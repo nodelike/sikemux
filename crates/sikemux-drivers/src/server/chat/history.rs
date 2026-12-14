@@ -2,12 +2,13 @@
 //! keeps only the newest part of a long chat; a phone that scrolls back past
 //! it reads the rest from here, a page of whole turns at a time.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -205,7 +206,10 @@ pub struct History {
 
 enum ReaderSource {
     Plain(File),
-    Compressed(File),
+    Compressed {
+        file: File,
+        cached: OnceLock<Vec<u8>>,
+    },
 }
 
 /// What a page needs of a history file, taken under the chat's lock so the reading itself can
@@ -1167,7 +1171,10 @@ impl History {
         let source = match &self.backing {
             Backing::None => return Ok(None),
             Backing::Plain(_) => ReaderSource::Plain(File::open(&self.path)?),
-            Backing::Compressed { path, .. } => ReaderSource::Compressed(File::open(path)?),
+            Backing::Compressed { path, .. } => ReaderSource::Compressed {
+                file: File::open(path)?,
+                cached: OnceLock::new(),
+            },
         };
         Ok(Some(Reader {
             source,
@@ -1206,6 +1213,24 @@ impl Reader {
             .map(|point| (point.index, point.offset, point.starts_turn))
     }
 
+    /// Decompresses a compressed history file once in memory so repeated range reads during
+    /// full-session search run in O(N) instead of decompressing from byte 0 on every batch.
+    pub fn preload(&self) -> io::Result<()> {
+        let ReaderSource::Compressed { file, cached } = &self.source else {
+            return Ok(());
+        };
+        if cached.get().is_some() {
+            return Ok(());
+        }
+        let mut clone = file.try_clone()?;
+        clone.seek(SeekFrom::Start(0))?;
+        let mut decoder = zstd::stream::read::Decoder::new(clone)?;
+        let mut plain = Vec::with_capacity(self.bytes as usize);
+        decoder.read_to_end(&mut plain)?;
+        let _ = cached.set(plain);
+        Ok(())
+    }
+
     /// The events from `lo` up to `hi`, each with its index, read from the page point at or
     /// before `lo`. Permission requests are left out: they were answered long ago.
     pub fn range(&self, lo: u64, hi: u64) -> io::Result<Vec<(u64, ChatEvent)>> {
@@ -1231,26 +1256,31 @@ impl Reader {
             .map_or(0, |point| point.offset);
         let to = self
             .points
-            .iter()
-            .find(|point| point.index >= hi)
+            .get(self.points.partition_point(|point| point.index < hi))
             .map_or(self.bytes, |point| point.offset);
         let len = to.saturating_sub(from);
-        let text = match &self.source {
+        let text: Cow<'_, [u8]> = match &self.source {
             ReaderSource::Plain(file) => {
                 let mut text = vec![0; len as usize];
                 crate::os::read_exact_at(file, &mut text, from)?;
-                text
+                Cow::Owned(text)
             }
-            ReaderSource::Compressed(file) => {
-                let mut clone = file.try_clone()?;
-                clone.seek(SeekFrom::Start(0))?;
-                let mut decoder = zstd::stream::read::Decoder::new(clone)?;
-                if from > 0 {
-                    io::copy(&mut decoder.by_ref().take(from), &mut io::sink())?;
+            ReaderSource::Compressed { file, cached } => {
+                if let Some(plain) = cached.get() {
+                    let start = (from as usize).min(plain.len());
+                    let end = (to as usize).min(plain.len());
+                    Cow::Borrowed(&plain[start..end])
+                } else {
+                    let mut clone = file.try_clone()?;
+                    clone.seek(SeekFrom::Start(0))?;
+                    let mut decoder = zstd::stream::read::Decoder::new(clone)?;
+                    if from > 0 {
+                        io::copy(&mut decoder.by_ref().take(from), &mut io::sink())?;
+                    }
+                    let mut text = Vec::with_capacity(len as usize);
+                    decoder.take(len).read_to_end(&mut text)?;
+                    Cow::Owned(text)
                 }
-                let mut text = Vec::with_capacity(len as usize);
-                decoder.take(len).read_to_end(&mut text)?;
-                text
             }
         };
         Ok(text

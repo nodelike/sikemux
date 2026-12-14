@@ -53,12 +53,14 @@ use sikemux_wire::protocol::PermissionMode;
 use tools::WithRow;
 
 pub use event::{ChatEvent, ChatEventKind};
-pub use find::{found_in, matches, searchable, Found, Query};
+pub use find::{
+    found_in, matches, searchable, searchable_text, Found, MatchSpan, PreparedQuery, Query,
+};
 pub use left_out::restored_parts;
 use parse::plan_entries;
 pub(crate) use parse::trailing_open_part;
 pub use parse::{call_answered, person_wrote, says_nothing, strip_trailing_lone_dash};
-pub use send::{with_trees, PageOf, PAGE_BYTES, TAIL_TURNS};
+pub use send::{rows_for_find, with_trees, FindContext, PageOf, PAGE_BYTES, TAIL_TURNS};
 pub use state::row_event;
 use state::{same_times, CardPlace, Details, GifWait, Row, Side, ToolPlace, Transcript, Within};
 pub use team::{first_words, CALM_HEADING, REPORT_OPENING};

@@ -23,31 +23,183 @@ pub(crate) struct Hit {
     pub range: Range<usize>,
 }
 
-/// The places `query` is found in `text`, in order, each a range of `text` itself.
-pub(crate) fn ranges_in(text: &str, query: &Query) -> Vec<Range<usize>> {
-    if query.text.is_empty() {
-        return Vec::new();
+/// Precomputed needle matcher so searching across many blocks avoids repeated allocations.
+pub(crate) struct PreparedQuery {
+    whole_word: bool,
+    mode: MatchMode,
+}
+
+enum MatchMode {
+    Empty,
+    Exact {
+        finder: memchr::memmem::Finder<'static>,
+        len: usize,
+    },
+    AsciiFold {
+        needle_lower: Vec<u8>,
+        anchor_idx: usize,
+        anchor_lo: u8,
+        anchor_hi: u8,
+    },
+    UnicodeFold {
+        needle_lower: String,
+    },
+}
+
+impl PreparedQuery {
+    pub(crate) fn new(query: &Query) -> Self {
+        let mode = if query.text.is_empty() {
+            MatchMode::Empty
+        } else if query.match_case {
+            MatchMode::Exact {
+                finder: memchr::memmem::Finder::new(query.text.as_bytes()).into_owned(),
+                len: query.text.len(),
+            }
+        } else if query.text.is_ascii() {
+            let needle_lower: Vec<u8> = query
+                .text
+                .as_bytes()
+                .iter()
+                .map(u8::to_ascii_lowercase)
+                .collect();
+            let anchor_idx = rarest_ascii_byte(&needle_lower);
+            let anchor_lo = needle_lower[anchor_idx];
+            let anchor_hi = anchor_lo.to_ascii_uppercase();
+            MatchMode::AsciiFold {
+                needle_lower,
+                anchor_idx,
+                anchor_lo,
+                anchor_hi,
+            }
+        } else {
+            MatchMode::UnicodeFold {
+                needle_lower: query.text.chars().flat_map(char::to_lowercase).collect(),
+            }
+        };
+        Self {
+            whole_word: query.whole_word,
+            mode,
+        }
     }
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let whole = |range: &Range<usize>| {
-        !query.whole_word
-            || (!text
-                .get(..range.start)
-                .and_then(|before| before.chars().next_back())
-                .is_some_and(word)
-                && !text
-                    .get(range.end..)
-                    .and_then(|after| after.chars().next())
-                    .is_some_and(word))
-    };
-    let found: Vec<Range<usize>> = if query.match_case {
-        found_in(text, &query.text)
-    } else if text.is_ascii() && query.text.is_ascii() {
-        found_in(&text.to_ascii_lowercase(), &query.text.to_ascii_lowercase())
-    } else {
-        folded_found_in(text, &query.text)
-    };
-    found.into_iter().filter(whole).collect()
+
+    pub(crate) fn ranges_in(&self, text: &str) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        match &self.mode {
+            MatchMode::Empty => return out,
+            MatchMode::Exact { finder, len } => {
+                let mut at = 0;
+                while at + len <= bytes.len() {
+                    let Some(rel) = finder.find(&bytes[at..]) else {
+                        break;
+                    };
+                    let start = at + rel;
+                    let end = start + len;
+                    if !self.whole_word || is_whole_word_bytes(bytes, start, end) {
+                        out.push(start..end);
+                        at = end;
+                    } else {
+                        at = start + 1;
+                    }
+                }
+            }
+            MatchMode::AsciiFold {
+                needle_lower,
+                anchor_idx,
+                anchor_lo,
+                anchor_hi,
+            } => {
+                if text.is_ascii() {
+                    let nlen = needle_lower.len();
+                    let mut at = 0;
+                    while at + nlen <= bytes.len() {
+                        let scan_from = at + anchor_idx;
+                        let scan_to = bytes.len() - (nlen - 1 - anchor_idx);
+                        let rel = if anchor_lo == anchor_hi {
+                            memchr::memchr(*anchor_lo, &bytes[scan_from..scan_to])
+                        } else {
+                            memchr::memchr2(*anchor_lo, *anchor_hi, &bytes[scan_from..scan_to])
+                        };
+                        let Some(rel) = rel else {
+                            break;
+                        };
+                        let start = at + rel;
+                        let end = start + nlen;
+                        if bytes[start..end].eq_ignore_ascii_case(needle_lower)
+                            && (!self.whole_word || is_whole_word_bytes(bytes, start, end))
+                        {
+                            out.push(start..end);
+                            at = end;
+                        } else {
+                            at = start + 1;
+                        }
+                    }
+                } else {
+                    let needle = std::str::from_utf8(needle_lower).unwrap_or_default();
+                    for range in folded_found_in(text, needle) {
+                        if !self.whole_word || is_whole_word_bytes(bytes, range.start, range.end) {
+                            out.push(range);
+                        }
+                    }
+                }
+            }
+            MatchMode::UnicodeFold { needle_lower } => {
+                for range in folded_found_in(text, needle_lower) {
+                    if !self.whole_word || is_whole_word_bytes(bytes, range.start, range.end) {
+                        out.push(range);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn rarest_ascii_byte(lower: &[u8]) -> usize {
+    lower
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &b)| ascii_freq(b))
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn ascii_freq(b: u8) -> u8 {
+    match b {
+        b' ' => 255,
+        b'e' => 240,
+        b't' => 230,
+        b'a' => 220,
+        b'o' => 210,
+        b'i' => 200,
+        b'n' => 195,
+        b's' => 190,
+        b'r' => 185,
+        b'h' => 170,
+        b'l' => 160,
+        b'd' => 150,
+        b'c' => 140,
+        b'u' => 135,
+        b'm' => 130,
+        b'f' | b'p' | b'g' | b'w' | b'y' | b'b' => 110,
+        b'v' | b'k' => 70,
+        b'x' | b'j' | b'q' | b'z' => 30,
+        _ => 90,
+    }
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_whole_word_bytes(bytes: &[u8], start: usize, end: usize) -> bool {
+    let before = start.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+    let after = bytes.get(end).copied();
+    !before.is_some_and(is_word_byte) && !after.is_some_and(is_word_byte)
+}
+
+#[cfg(test)]
+pub(crate) fn ranges_in(text: &str, query: &Query) -> Vec<Range<usize>> {
+    PreparedQuery::new(query).ranges_in(text)
 }
 
 fn found_in(hay: &str, needle: &str) -> Vec<Range<usize>> {
@@ -58,8 +210,7 @@ fn found_in(hay: &str, needle: &str) -> Vec<Range<usize>> {
 
 /// Finds `needle` in `text` with both lowered a character at a time, as `É` lowers to `é`
 /// but `İ` to two characters, and answers each place as the whole characters of `text` it covers.
-fn folded_found_in(text: &str, needle: &str) -> Vec<Range<usize>> {
-    let needle: String = needle.chars().flat_map(char::to_lowercase).collect();
+fn folded_found_in(text: &str, needle_lower: &str) -> Vec<Range<usize>> {
     let mut hay = String::with_capacity(text.len());
     let mut from: Vec<Range<usize>> = Vec::with_capacity(text.len());
     for (at, c) in text.char_indices() {
@@ -67,7 +218,7 @@ fn folded_found_in(text: &str, needle: &str) -> Vec<Range<usize>> {
         hay.extend(c.to_lowercase());
         from.resize(hay.len(), source);
     }
-    found_in(&hay, &needle)
+    found_in(&hay, needle_lower)
         .into_iter()
         .filter_map(|found| {
             let first = from.get(found.start)?;
@@ -96,10 +247,11 @@ pub struct DocFind {
 
 impl DocFind {
     pub fn new(doc: &Markdown, query: &Query) -> DocFind {
+        let prepared = PreparedQuery::new(query);
         let mut hits = Vec::new();
         for block in 0..doc.blocks().len() {
             for (n, text) in (1..).zip(doc.texts(block)) {
-                hits.extend(ranges_in(&text, query).into_iter().map(|range| Hit {
+                hits.extend(prepared.ranges_in(&text).into_iter().map(|range| Hit {
                     at: (0, 0, block, n),
                     range,
                 }));
@@ -166,5 +318,59 @@ impl DocFind {
             .try_fold(Pixels::ZERO, |sum, node| {
                 Some(sum + node.size.get()?.height + style.gap)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_respect_case_whole_word_and_unicode() {
+        let text = "Tasks subtasks tasks TASKS café CAFÉ";
+        assert_eq!(
+            ranges_in(
+                text,
+                &Query {
+                    text: "tasks".into(),
+                    match_case: false,
+                    whole_word: false,
+                }
+            ),
+            vec![0..5, 9..14, 15..20, 21..26]
+        );
+        assert_eq!(
+            ranges_in(
+                text,
+                &Query {
+                    text: "tasks".into(),
+                    match_case: false,
+                    whole_word: true,
+                }
+            ),
+            vec![0..5, 15..20, 21..26]
+        );
+        assert_eq!(
+            ranges_in(
+                text,
+                &Query {
+                    text: "Tasks".into(),
+                    match_case: true,
+                    whole_word: true,
+                }
+            ),
+            vec![0..5]
+        );
+        assert_eq!(
+            ranges_in(
+                text,
+                &Query {
+                    text: "café".into(),
+                    match_case: false,
+                    whole_word: false,
+                }
+            ),
+            vec![27..32, 33..38]
+        );
     }
 }
