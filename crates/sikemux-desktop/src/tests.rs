@@ -337,3 +337,184 @@ async fn cancel_wakes_sleeping_drive_script_immediately() {
         .unwrap_or_default()
         .contains("[human_takeover]"));
 }
+
+#[test]
+fn missing_permission_detection_matches_only_actionable_macos_tcc_gaps() {
+    use crate::helper::{
+        response_indicates_missing_accessibility, response_indicates_missing_permissions,
+        HelperCallError,
+    };
+
+    let ax_err = Err(HelperCallError::new(
+        "permission_denied",
+        "Accessibility permission is not granted on macOS.",
+    ));
+    assert!(response_indicates_missing_permissions("state", &ax_err));
+    assert!(response_indicates_missing_accessibility("state", &ax_err));
+
+    let screen_err = Err(HelperCallError::new(
+        "permission_denied",
+        "Screen Recording permission is not granted.",
+    ));
+    assert!(response_indicates_missing_permissions(
+        "screenshot",
+        &screen_err
+    ));
+    assert!(!response_indicates_missing_accessibility(
+        "screenshot",
+        &screen_err
+    ));
+
+    let other_err = Err(HelperCallError::new("window_not_found", "no window"));
+    assert!(!response_indicates_missing_permissions("state", &other_err));
+    assert!(!response_indicates_missing_accessibility(
+        "state", &other_err
+    ));
+
+    let mac_missing_ax = Ok(json!({
+        "os": "macos",
+        "permissions": {
+            "accessibility": false,
+            "screenRecording": true,
+            "inputMonitoring": false
+        }
+    }));
+    assert!(response_indicates_missing_permissions(
+        "capabilities",
+        &mac_missing_ax
+    ));
+    assert!(response_indicates_missing_accessibility(
+        "capabilities",
+        &mac_missing_ax
+    ));
+
+    let mac_missing_screen = Ok(json!({
+        "os": "macos",
+        "permissions": {
+            "accessibility": true,
+            "screenRecording": false,
+            "inputMonitoring": false
+        }
+    }));
+    assert!(response_indicates_missing_permissions(
+        "capabilities",
+        &mac_missing_screen
+    ));
+    assert!(!response_indicates_missing_accessibility(
+        "capabilities",
+        &mac_missing_screen
+    ));
+
+    let mac_ready = Ok(json!({
+        "os": "macos",
+        "permissions": {
+            "accessibility": true,
+            "screenRecording": true,
+            "inputMonitoring": false
+        }
+    }));
+    assert!(!response_indicates_missing_permissions(
+        "capabilities",
+        &mac_ready
+    ));
+    assert!(!response_indicates_missing_accessibility(
+        "capabilities",
+        &mac_ready
+    ));
+
+    let linux_missing = Ok(json!({
+        "os": "linux",
+        "permissions": {
+            "accessibility": false,
+            "screenRecording": false,
+            "inputMonitoring": false
+        }
+    }));
+    assert!(!response_indicates_missing_permissions(
+        "capabilities",
+        &linux_missing
+    ));
+    assert!(!response_indicates_missing_accessibility(
+        "capabilities",
+        &linux_missing
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn helper_client_recycles_helper_after_missing_macos_permissions() {
+    use crate::helper::{HelperClient, Program};
+
+    let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"capabilities"'*)
+      case "$line" in
+        *'"deny":true'*)
+          printf '{"id":%s,"type":"result","pid":%s,"skipPrompt":"%s","os":"macos","permissions":{"accessibility":false,"screenRecording":true,"inputMonitoring":false}}\n' "$id" "$$" "${SIKEMUX_DESKTOP_SKIP_AX_PROMPT:-}"
+          ;;
+        *)
+          printf '{"id":%s,"type":"result","pid":%s,"skipPrompt":"%s","os":"macos","permissions":{"accessibility":true,"screenRecording":true,"inputMonitoring":false}}\n' "$id" "$$" "${SIKEMUX_DESKTOP_SKIP_AX_PROMPT:-}"
+          ;;
+      esac
+      ;;
+    *'"type":"state"'*)
+      printf '{"id":%s,"type":"error","code":"permission_denied","message":"Accessibility permission is not granted on macOS."}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let program = Program {
+        path: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), script.into()],
+    };
+    let client = HelperClient::default();
+
+    let mut cap_denied = Map::new();
+    cap_denied.insert("type".into(), json!("capabilities"));
+    cap_denied.insert("deny".into(), json!(true));
+    let r1 = client
+        .call(program.clone(), cap_denied)
+        .await
+        .expect("capabilities reply 1");
+    assert_eq!(r1["skipPrompt"], json!("1"));
+    let pid1 = r1["pid"].as_u64().expect("pid1");
+
+    // Previous capabilities reported accessibility: false on macOS, so the next call must respawn
+    // to bypass macOS HIServices' per-process AXIsProcessTrusted() cache.
+    let mut cap_ok = Map::new();
+    cap_ok.insert("type".into(), json!("capabilities"));
+    let r2 = client
+        .call(program.clone(), cap_ok.clone())
+        .await
+        .expect("capabilities reply 2");
+    let pid2 = r2["pid"].as_u64().expect("pid2");
+    assert_ne!(pid1, pid2, "helper must respawn after missing macOS TCC");
+
+    // Once macOS Accessibility & Screen Recording are granted, the long-lived helper stays alive.
+    let r3 = client
+        .call(program.clone(), cap_ok.clone())
+        .await
+        .expect("capabilities reply 3");
+    let pid3 = r3["pid"].as_u64().expect("pid3");
+    assert_eq!(pid2, pid3, "healthy helper should be reused");
+
+    // A permission_denied error also marks the helper stale so the retry spawns fresh.
+    let mut state_req = Map::new();
+    state_req.insert("type".into(), json!("state"));
+    let err = client
+        .call(program.clone(), state_req)
+        .await
+        .expect_err("state should return permission_denied");
+    assert_eq!(err.code, "permission_denied");
+
+    let r4 = client
+        .call(program, cap_ok)
+        .await
+        .expect("capabilities reply 4");
+    let pid4 = r4["pid"].as_u64().expect("pid4");
+    assert_ne!(pid3, pid4, "helper must respawn after permission_denied");
+
+    client.drain();
+}

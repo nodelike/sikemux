@@ -37,6 +37,11 @@ const AX_BROWSER_SETTLE_DELAY: Duration = Duration::from_millis(100);
 const CAPTURE_WAIT: Duration = Duration::from_secs(10);
 const MACOS_ACCESSIBILITY_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+const MACOS_SCREEN_RECORDING_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+const MACOS_INPUT_MONITORING_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+const SKIP_AX_PROMPT_ENV: &str = "SIKEMUX_DESKTOP_SKIP_AX_PROMPT";
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
@@ -303,14 +308,14 @@ impl Backend {
             missing_steps.push(missing_accessibility_step());
         }
         if !screen_recording {
-            missing_steps.push(
-                "Grant Screen & System Audio Recording in System Settings -> Privacy & Security -> Screen Recording for Sikemux / sikemux-desktop.".into(),
-            );
+            missing_steps.push(format!(
+                "Grant Screen & System Audio Recording to `Sikemux` in System Settings -> Privacy & Security -> Screen Recording ({MACOS_SCREEN_RECORDING_SETTINGS_URL})."
+            ));
         }
         if !input_monitoring {
-            missing_steps.push(
-                "Optional: grant Input Monitoring in System Settings -> Privacy & Security -> Input Monitoring to enable the physical Escape kill-switch.".into(),
-            );
+            missing_steps.push(format!(
+                "Optional: grant Input Monitoring to `Sikemux` in System Settings -> Privacy & Security -> Input Monitoring ({MACOS_INPUT_MONITORING_SETTINGS_URL}) to enable the physical Escape kill-switch."
+            ));
         }
 
         Ok(Capabilities {
@@ -1264,6 +1269,9 @@ fn is_clickthrough_system_overlay(owner: &str, win_name: &str, layer: i64) -> bo
 static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
 
 fn register_for_accessibility_once() {
+    if std::env::var_os(SKIP_AX_PROMPT_ENV).is_some_and(|v| v == "1") {
+        return;
+    }
     let already_prompted = ACCESSIBILITY_PROMPTED.swap(true, Ordering::SeqCst);
     #[cfg(not(test))]
     if !already_prompted {
@@ -1280,13 +1288,13 @@ fn register_for_accessibility_once() {
 }
 
 fn missing_accessibility_step() -> String {
-    register_for_accessibility_once();
     format!(
-        "Grant Accessibility to `Sikemux Core` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If it is already listed after an update, toggle it off and back on."
+        "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If `Sikemux` is already enabled after an update or appears more than once, remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or toggle it off and back on), then retry."
     )
 }
 
 fn missing_accessibility_error() -> HelperError {
+    register_for_accessibility_once();
     HelperError::permission(format!(
         "Accessibility permission is not granted on macOS. {} For web pages prefer `browser_navigate`; if you must drive an external app or browser, call `ask` so the person can enable Accessibility and retry.",
         missing_accessibility_step()
@@ -2791,7 +2799,10 @@ mod tests {
             .contains("System Settings -> Privacy & Security -> Accessibility"));
         assert!(err.message.contains("Privacy_Accessibility"));
         assert!(err.message.contains("browser_navigate"));
-        assert!(err.message.contains("`Sikemux Core`"));
+        assert!(err.message.contains("`Sikemux`"));
+        assert!(!err.message.contains("Sikemux Core"));
+        assert!(err.message.contains("/Applications/Sikemux.app"));
         assert!(!err.message.contains("kind:"));
+        assert!(!err.message.contains('\u{2014}'));
     }
 }

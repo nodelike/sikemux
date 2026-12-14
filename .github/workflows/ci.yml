@@ -826,3 +826,6 @@ jobs:
 
       - name: Build the helpers
         run: pnpm check:helpers
+
+      - name: Run desktop helper unit tests on macOS
+        run: cargo test -p sikemux-desktop-helper --locked

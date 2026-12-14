@@ -398,6 +398,14 @@ impl Workbench {
                 sikemux_process::paths::data_dir()
             }
             fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+            #[cfg(target_os = "macos")]
+            fn request_accessibility_once(&self) {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static PROMPTED: AtomicBool = AtomicBool::new(false);
+                if !PROMPTED.swap(true, Ordering::SeqCst) {
+                    crate::snapshot::request_accessibility_prompt();
+                }
+            }
         }
         let desktop = Arc::new(sikemux_desktop::DesktopManager::new(Arc::new(DesktopHost)));
         let desks = cx.new(|cx| crate::desk::Desks::new(window, cx));

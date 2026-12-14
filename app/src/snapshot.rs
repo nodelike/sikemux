@@ -18,6 +18,8 @@ use crate::workbench::Workbench;
 
 #[cfg(target_os = "macos")]
 pub use hotkey::{listen, register};
+#[cfg(target_os = "macos")]
+pub use macos::request_accessibility_prompt;
 
 /// The command, which its shortcut also runs from any app.
 pub const COMMAND: &str = "chat.snapshot";
