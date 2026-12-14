@@ -19,6 +19,7 @@ mod pages;
 mod said;
 
 pub use pages::Anchor;
+pub(super) use pages::FindSource;
 pub use said::{session_title, title, Excerpt};
 
 /// Roughly what an event costs beyond its payload once it is on the wire.

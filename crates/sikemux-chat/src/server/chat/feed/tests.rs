@@ -237,3 +237,184 @@ async fn recovering_keeps_compressed_history_across_restart() {
     let view = recovered.fold(&mut inner).view(older);
     assert_eq!(prompts(&view.rows), asks(0..3));
 }
+
+#[tokio::test]
+async fn full_session_find_handles_large_plain_and_compressed_history() {
+    use super::super::find::{FindDirection, FindParams};
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+
+    let filler_thought =
+        "Analyzing workspace state, checking git status, reading logs, and verifying crates. "
+            .repeat(20);
+    let filler_body = concat!(
+        "## Summary\n\n",
+        "- Checked `crates/sikemux-chat/src/server/chat/feed/mod.rs` and `app/src/chat/find.rs`.\n",
+        "- Verified **streaming** updates, tool calls, and replay checkpoints.\n",
+        "- Link: [repo](https://example.com/sikemux/docs)\n\n",
+        "```rust\n",
+        "fn inspect(items: &[usize]) -> usize {\n",
+        "    items.iter().copied().sum()\n",
+        "}\n",
+        "```\n\n",
+    )
+    .repeat(12);
+
+    let turns = 500usize;
+    let mut expected_hits = 0u64;
+    {
+        let mut inner = feed.inner.lock().unwrap();
+        let history = History::open(dir.path(), "bench-find", MAX_HISTORY_BYTES);
+        inner.replay = Replay::new(MAX_REPLAY_BYTES, 120, Some(history));
+        for n in 0..turns {
+            let has_match = n % 5 != 0;
+            let prompt = if has_match {
+                expected_hits += 1;
+                format!("Turn {n}: check pending tasks status")
+            } else {
+                format!("Turn {n}: check build output")
+            };
+            inner.replay.push(
+                ChatEventKind::Prompt,
+                &json!({ "text": prompt, "paths": [] }),
+            );
+            inner.replay.push(ChatEventKind::TurnStarted, &json!({}));
+            inner.replay.push(
+                ChatEventKind::SessionUpdate,
+                &json!({
+                    "sessionId": "s",
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": format!("m{n}"),
+                        "content": { "type": "text", "text": format!("Thought {n}: tasks ignored here. {filler_thought}") }
+                    }
+                }),
+            );
+            let answer = if has_match {
+                expected_hits += 1;
+                format!("Turn {n}: finished **Tasks** review.\n\n{filler_body}")
+            } else {
+                format!("Turn {n}: build is clean.\n\n{filler_body}")
+            };
+            inner.replay.push(
+                ChatEventKind::SessionUpdate,
+                &json!({
+                    "sessionId": "s",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": format!("m{n}"),
+                        "content": { "type": "text", "text": answer }
+                    }
+                }),
+            );
+            inner.replay.push(
+                ChatEventKind::TurnCompleted,
+                &json!({ "stopReason": "end_turn" }),
+            );
+        }
+        inner.replay.settle();
+    }
+
+    let run_full_find = |limit: usize| {
+        let started = Instant::now();
+        let mut from = None;
+        let mut calls = 0usize;
+        let mut total_hits = 0usize;
+        let mut counted;
+        loop {
+            calls += 1;
+            let answer = feed
+                .find(
+                    1,
+                    &FindParams {
+                        agent_id: "agent".into(),
+                        feed: feed.id().to_owned(),
+                        query: "tasks".into(),
+                        match_case: false,
+                        whole_word: true,
+                        from: from.clone(),
+                        direction: FindDirection::Older,
+                        limit: Some(limit),
+                        count_only: false,
+                    },
+                )
+                .unwrap();
+            total_hits += answer.hits.len();
+            counted = answer.counted.matches;
+            if answer.counted.complete {
+                break;
+            }
+            from = answer.next;
+            assert!(from.is_some(), "incomplete find returned no cursor");
+        }
+        (started.elapsed(), calls, total_hits, counted)
+    };
+
+    let (plain_elapsed, plain_calls, plain_hits, plain_counted) = run_full_find(1000);
+    assert_eq!(plain_counted, expected_hits);
+    assert_eq!(plain_hits as u64, expected_hits);
+    assert_eq!(plain_calls, 1);
+
+    // Case-sensitive "Tasks" matches only the assistant answers (half of expected_hits).
+    let cs_answer = feed
+        .find(
+            1,
+            &FindParams {
+                agent_id: "agent".into(),
+                feed: feed.id().to_owned(),
+                query: "Tasks".into(),
+                match_case: true,
+                whole_word: true,
+                from: None,
+                direction: FindDirection::Older,
+                limit: Some(1000),
+                count_only: false,
+            },
+        )
+        .unwrap();
+    assert!(cs_answer.counted.complete);
+    assert_eq!(cs_answer.counted.matches, expected_hits / 2);
+
+    // Rest compresses history to .jsonl.zst and clears in-memory replay entries.
+    assert!(feed.rest() > 0);
+    let (zst_elapsed, zst_calls, zst_hits, zst_counted) = run_full_find(1000);
+    assert_eq!(zst_counted, expected_hits);
+    assert_eq!(zst_hits as u64, expected_hits);
+    assert_eq!(zst_calls, 1);
+
+    let miss_started = Instant::now();
+    let miss = feed
+        .find(
+            1,
+            &FindParams {
+                agent_id: "agent".into(),
+                feed: feed.id().to_owned(),
+                query: "nonexistent_needle".into(),
+                match_case: false,
+                whole_word: false,
+                from: None,
+                direction: FindDirection::Older,
+                limit: Some(1000),
+                count_only: false,
+            },
+        )
+        .unwrap();
+    let miss_elapsed = miss_started.elapsed();
+    assert!(miss.counted.complete);
+    assert_eq!(miss.counted.matches, 0);
+
+    eprintln!(
+        "[bench] 500 turns ({expected_hits} hits): plain={plain_elapsed:?} ({plain_calls} calls), compressed={zst_elapsed:?} ({zst_calls} calls), miss={miss_elapsed:?}"
+    );
+}
