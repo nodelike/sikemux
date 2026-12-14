@@ -817,7 +817,7 @@ impl Workbench {
         .detach();
     }
 
-    /// Pins page `id` to the top of artifact lists, or unpins it, syncing any open desk tab.
+    /// Stars page `id` so it stays at the top of artifact lists, or unstars it, syncing any open desk tab.
     pub(crate) fn pin_page(&mut self, id: &str, pinned: bool, cx: &mut Context<Self>) {
         let tabs: Vec<(String, String)> = {
             let desks = self.desks.read(cx);
@@ -854,12 +854,12 @@ impl Workbench {
             pinned,
         });
         let what = match pinned {
-            true => t!("The artifact was not pinned"),
-            false => t!("The artifact was not unpinned"),
+            true => t!("The artifact was not starred"),
+            false => t!("The artifact was not unstarred"),
         };
         let done = match pinned {
-            true => t!("Pinned to top"),
-            false => t!("Unpinned"),
+            true => t!("Starred"),
+            false => t!("Unstarred"),
         };
         self.report(
             pinning,

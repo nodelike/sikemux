@@ -46,10 +46,6 @@ impl Desks {
         self.snip_mode(agent) == Some(SnipMode::Snip)
     }
 
-    pub(crate) fn pinning(&self, agent: &str) -> bool {
-        self.snip_mode(agent) == Some(SnipMode::Pin)
-    }
-
     pub(crate) fn stop_review_mode(&mut self, agent: &str, cx: &mut Context<Self>) {
         if self.snips.remove(agent).is_some() {
             cx.notify();
@@ -160,13 +156,6 @@ impl Workbench {
     pub(crate) fn toggle_snip(&mut self, agent: &str, cx: &mut Context<Self>) {
         self.desks.update(cx, |desks, cx| {
             desks.toggle_review_mode(agent, SnipMode::Snip, cx)
-        });
-        self.parts.redraw_stage(cx);
-    }
-
-    pub(crate) fn toggle_pin_mode(&mut self, agent: &str, cx: &mut Context<Self>) {
-        self.desks.update(cx, |desks, cx| {
-            desks.toggle_review_mode(agent, SnipMode::Pin, cx)
         });
         self.parts.redraw_stage(cx);
     }

@@ -83,7 +83,7 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     };
     let sections = [
         (t!("From teammates").into(), rows(from_teammates)),
-        (t!("Pinned").into(), rows(pinned)),
+        (t!("Starred").into(), rows(pinned)),
         (t!("Working").into(), rows(working)),
         (t!("Shared").into(), rows(shared)),
         (t!("Expiring").into(), rows(going)),
@@ -225,7 +225,7 @@ fn row(
             ReceivedKind::Chat => Icon::Message,
             ReceivedKind::Screenshot => Icon::Image,
         },
-        _ if page.pinned => Icon::Pin,
+        _ if page.pinned => Icon::Star,
         _ => Icon::Presentation,
     };
     let sender_avatar = page.from_teammate.as_ref().map(|sender| {
@@ -276,9 +276,9 @@ fn row(
         .context_menu(ui::menu(move |popup, _, _| {
             let (bench_pin, pin_id) = (bench_menu.clone(), menu_id.clone());
             let (label, icon) = if pinned {
-                (t!("Unpin"), Icon::PinOff)
+                (t!("Unstar"), Icon::Star)
             } else {
-                (t!("Pin to top"), Icon::Pin)
+                (t!("Star"), Icon::Star)
             };
             popup.item(
                 PopupMenuItem::new(label)
