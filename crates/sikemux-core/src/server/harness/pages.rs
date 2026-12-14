@@ -172,43 +172,105 @@ pub(crate) async fn show_page(
     let asker = request.agent_id.clone();
     let project = crate::server::caller::project_of(core, &request);
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
-    let (page, owner_agent, should_sync) = match request.params.get("id").and_then(Value::as_str) {
+    let (page, owner_agent, content_changed, should_sync) = match request
+        .params
+        .get("id")
+        .and_then(Value::as_str)
+    {
         Some(id) => {
             let id = id.trim().to_owned();
-            if crate::pages::is_page_id(&id) && crate::pages::page_file(&dir, &id).is_none() {
+            if !crate::pages::is_page_id(&id) {
+                return Err(format!(
+                    "{id} is no page Sikemux keeps; page_list finds the kept ones"
+                ));
+            }
+            let explicit_path = request
+                .params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
+            if let Some(path) = explicit_path.as_deref() {
+                if !path.is_absolute() {
+                    return Err("path must be absolute".into());
+                }
+                if !sikemux_pages::is_artifact_source(path) {
+                    return Err("page_show with id only updates .md or .html artifacts".into());
+                }
+            }
+            let explicit_title = request
+                .params
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            if crate::pages::page_file(&dir, &id).is_none() {
                 let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
             }
             let fallback_agent = asker.clone().unwrap_or_default();
             blocking(move || {
-                let kept = crate::pages::page_file(&dir, &id).is_some();
-                if !kept {
-                    return Ok(Err(format!(
-                        "{id} is no page Sikemux keeps; page_list finds the kept ones"
-                    )));
-                }
-                let is_latest = index.is_latest(&id).unwrap_or(true);
-                let changed = if is_latest {
-                    match crate::pages::refresh(&dir, &id) {
-                        Ok(changed) => changed,
-                        Err(error) => return Ok(Err(error)),
+                    let kept = crate::pages::page_file(&dir, &id).is_some();
+                    if !kept {
+                        return Ok(Err(format!(
+                            "{id} is no page Sikemux keeps; page_list finds the kept ones"
+                        )));
                     }
-                } else {
-                    false
-                };
-                let owner = index
-                    .shown_by(&id)
-                    .map(|(agent, _)| agent)
-                    .unwrap_or(fallback_agent);
-                let title = index
-                    .shown_again(&id, ask, changed)
-                    .ok()
-                    .flatten()
-                    .or_else(|| crate::pages::title(&dir, &id))
-                    .unwrap_or_else(|| "Page".to_owned());
-                Ok(Ok((crate::pages::PageRef { id, title }, owner, changed)))
-            })
-            .await
-            .map_err(|error| error.to_string())??
+                    let is_latest = index.is_latest(&id).unwrap_or(true);
+                    let existing_title = index
+                        .title_of(&id)
+                        .or_else(|| crate::pages::title(&dir, &id));
+                    let (changed, new_title) = if let Some(path) = explicit_path.as_deref() {
+                        if !is_latest {
+                            return Ok(Err(format!(
+                                "{id} is an older snapshot and cannot be overwritten; pass the latest page id or omit id to publish a new version"
+                            )));
+                        }
+                        let target_title =
+                            explicit_title.as_deref().or(existing_title.as_deref());
+                        match crate::pages::overwrite(&dir, &id, path, target_title) {
+                            Ok((title, bytes_changed)) => {
+                                let title_changed =
+                                    existing_title.as_deref() != Some(title.as_str());
+                                (bytes_changed || title_changed, Some(title))
+                            }
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    } else if is_latest {
+                        match crate::pages::refresh(&dir, &id) {
+                            Ok(changed) => (changed, None),
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    } else {
+                        (false, None)
+                    };
+                    if changed {
+                        let _ = std::fs::remove_file(picture_path(&dir, &id));
+                    }
+                    let owner = index
+                        .shown_by(&id)
+                        .map(|(agent, _)| agent)
+                        .filter(|agent| !agent.is_empty())
+                        .unwrap_or(fallback_agent);
+                    let title_override = explicit_title.as_deref().and(new_title.as_deref());
+                    let title = index
+                        .shown_again(&id, ask, changed, title_override)
+                        .ok()
+                        .flatten()
+                        .or(new_title)
+                        .or(existing_title)
+                        .unwrap_or_else(|| "Page".to_owned());
+                    let should_sync = changed || explicit_path.is_some();
+                    Ok(Ok((
+                        crate::pages::PageRef { id, title },
+                        owner,
+                        changed,
+                        should_sync,
+                    )))
+                })
+                .await
+                .map_err(|error| error.to_string())??
         }
         None => {
             let path = PathBuf::from(required_text(&request.params, "path")?);
@@ -240,10 +302,18 @@ pub(crate) async fn show_page(
             })
             .await
             .map_err(|error| error.to_string())??;
-            (page, owner, true)
+            (page, owner, true, true)
         }
     };
-    core.changed(What::Read(Topic::Pages));
+    if content_changed {
+        core.changed(What::ReadIn(
+            Topic::Pages,
+            None,
+            Some(vec![page.id.clone()]),
+        ));
+    } else {
+        core.changed(What::Read(Topic::Pages));
+    }
     core.harness().page_shares.wake_now(true);
     let (_, kept) = pages_dir(core)?;
     let in_chat = (asker.as_deref()).is_none_or(|agent_id| core.chats().get(agent_id).is_some());
@@ -283,6 +353,7 @@ pub(crate) async fn show_page(
         crate::server::hosts::pages::sync_shown(
             core,
             asker.as_deref(),
+            (!owner_agent.is_empty()).then_some(owner_agent.as_str()),
             &project,
             &page.id,
             &page.title,

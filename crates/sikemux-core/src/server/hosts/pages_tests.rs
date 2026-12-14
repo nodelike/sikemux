@@ -5,6 +5,7 @@ use crate::server::hosts::team::{Foreign, Role};
 use crate::server::hosts::{adopt, LINK_ALPN};
 use crate::server::names::Adopted;
 use crate::server::remote::StoredLink;
+use crate::server::serving::ServeCore;
 use crate::server::ServerCore;
 use sikemux_calls::harness::{PageParams, PagesParams};
 use sikemux_calls::remote::AdmittedBy;
@@ -475,4 +476,276 @@ async fn cross_host_page_sync_list_open_and_ask() {
         late_q.page.as_ref().map(|p| p.id.as_str()),
         Some(late_ref.id.as_str())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_page_show_id_overwrite_syncs_html_mermaid_metadata_and_clears_stale_artifacts() {
+    let throne_data = tempfile::tempdir().unwrap();
+    let temple_data = tempfile::tempdir().unwrap();
+    let throne_proj_dir = tempfile::tempdir().unwrap();
+    let temple_proj_dir = tempfile::tempdir().unwrap();
+
+    let (throne, temple, _ep_a, _ep_b, throne_host, temple_host) =
+        link_cores(throne_data.path(), "throne", temple_data.path(), "temple").await;
+
+    let throne_project_info = crate::server::workspace::add_project(
+        &throne,
+        <crate::server::workspace::AddProjectParams as crate::server::workspace::AddProjectParamsExt>::at(
+            throne_proj_dir.path().to_owned(),
+        ),
+    )
+    .await
+    .expect("throne project");
+    let throne_proj = throne.workspaces().project_of(&throne_project_info.path);
+    let temple_proj = temple.workspaces().project_of(temple_proj_dir.path());
+
+    throne.names().adopt(
+        Adopted {
+            agent_id: "agent-chief",
+            name: "Chief",
+            project: throne_proj.clone(),
+            parent: None,
+            provider: "antigravity",
+            reports: false,
+            task: None,
+        },
+        ["agent-chief".to_owned()].into(),
+    );
+    for (id, name) in [("agent-okkotsu", "Okkotsu"), ("agent-vash", "Vash")] {
+        throne.hosts().team.add(foreign(
+            id,
+            &temple_host,
+            name,
+            &throne_proj,
+            Role::Worker,
+            Some("agent-chief"),
+        ));
+    }
+
+    temple.hosts().team.add(foreign(
+        "agent-chief",
+        &throne_host,
+        "Chief",
+        &temple_proj,
+        Role::Lead,
+        None,
+    ));
+    temple.names().adopt(
+        Adopted {
+            agent_id: "agent-chief",
+            name: "Chief",
+            project: temple_proj.clone(),
+            parent: None,
+            provider: "antigravity",
+            reports: true,
+            task: None,
+        },
+        ["agent-okkotsu".to_owned(), "agent-vash".to_owned()].into(),
+    );
+    for (id, name) in [("agent-okkotsu", "Okkotsu"), ("agent-vash", "Vash")] {
+        temple.names().adopt(
+            Adopted {
+                agent_id: id,
+                name,
+                project: temple_proj.clone(),
+                parent: Some("agent-chief"),
+                provider: "antigravity",
+                reports: true,
+                task: None,
+            },
+            [id.to_owned()].into(),
+        );
+    }
+
+    // 1. Worker @Okkotsu on temple publishes Kishore's exact SwishX Markdown flowchart.
+    let md_v1 = temple_proj_dir.path().join("swishx.md");
+    fs::write(
+        &md_v1,
+        r#"# SwishX Workflow & Group Approvals
+
+```mermaid
+flowchart LR
+    Req["Anyone or Columbus"] --> Work["@Chief + Subagents (Research / Prototypes / Build + Test)"]
+    Work --> Gate["Group Ask (@Product or @Engineering, quorum=1)"]
+    Gate -->|"1st Yes settles all"| Work
+    Gate -->|"Later"| Park["Park (Backlog)"]
+    Gate -.->|"30m idle"| SLA["Teams/Slack Nudge"]
+    Gate -.->|"cc"| FYI["Quiet FYI Card"]
+    Work -.->|"Done + Proof"| Done["Requester Ping"]
+```
+"#,
+    )
+    .unwrap();
+    let shown = call_harness(
+        &temple,
+        HarnessRequest {
+            id: "ov1".into(),
+            project: temple_proj.clone(),
+            agent_id: Some("agent-okkotsu".into()),
+            method: "page.show".into(),
+            params: json!({
+                "path": md_v1.to_string_lossy(),
+                "title": "SwishX Workflow & Group Approvals",
+            }),
+        },
+    )
+    .await
+    .expect("initial md page_show on temple");
+    let page_id = shown["page"]["id"].as_str().expect("page id").to_owned();
+
+    let throne_v1 = read_page(&throne, PageParams::new(&page_id))
+        .await
+        .expect("throne reads initial synced md page");
+    assert!(throne_v1.html.contains("<svg "), "mermaid must render SVG");
+    assert!(!throne_v1
+        .html
+        .contains("<figcaption>Mermaid diagram</figcaption>"));
+    assert!(!throne_v1
+        .html
+        .contains("<pre><code class=\"language-mermaid\">"));
+    let initial_shown_at = throne_v1.page.as_ref().expect("meta").shown_at;
+
+    // Seed a stale thumbnail and stale media file on throne to confirm overwrite cleans both.
+    let throne_pages = throne_data.path().join(crate::pages::FOLDER);
+    let stale_jpg = throne_pages.join(format!("{page_id}.jpg"));
+    let stale_media_dir = crate::pages::media_folder(&throne_pages, &page_id);
+    fs::write(&stale_jpg, b"stale-jpeg").unwrap();
+    fs::create_dir_all(&stale_media_dir).unwrap();
+    fs::write(stale_media_dir.join("0-stale.mp4"), b"stale-video").unwrap();
+
+    // Subscribe to throne's Topic::Pages notice so we confirm the updated page id is broadcast.
+    let (client, mut frames) =
+        crate::server::connection::ClientConn::inside(&throne, crate::server::access::Peer::App);
+    throne.register_client(client);
+    let changes_task = tokio::spawn(crate::server::changed::serve(throne.clone()));
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // 2. A second worker @Vash on temple overwrites the existing page id using a new HTML path.
+    let fixed_html = temple_proj_dir.path().join("swishx-fixed.html");
+    fs::write(
+        &fixed_html,
+        "<!doctype html><html><body><h1>SwishX Fixed</h1><svg id=\"custom-flow\"><text>Requester Ping</text></svg></body></html>",
+    )
+    .unwrap();
+    let updated = call_harness(
+        &temple,
+        HarnessRequest {
+            id: "ov2".into(),
+            project: temple_proj.clone(),
+            agent_id: Some("agent-vash".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": page_id,
+                "path": fixed_html.to_string_lossy(),
+                "title": "SwishX Workflow Updated",
+            }),
+        },
+    )
+    .await
+    .expect("remote overwrite page_show(id:, path:) on temple");
+    assert_eq!(updated["page"]["id"].as_str(), Some(page_id.as_str()));
+    assert_eq!(
+        updated["page"]["title"].as_str(),
+        Some("SwishX Workflow Updated")
+    );
+
+    let throne_v2 = read_page(&throne, PageParams::new(&page_id))
+        .await
+        .expect("throne reads overwritten page");
+    assert!(
+        throne_v2.html.contains("SwishX Fixed") && throne_v2.html.contains("id=\"custom-flow\""),
+        "throne stayed stale after remote page_show(id:, path:): {}",
+        throne_v2.html
+    );
+    assert!(
+        !stale_jpg.exists(),
+        "stale thumbnail must be removed when headless remote overwrite has no picture"
+    );
+    assert!(
+        !stale_media_dir.exists(),
+        "stale media folder must be cleared on overwrite"
+    );
+    let meta_v2 = throne_v2.page.expect("updated metadata on throne");
+    assert_eq!(meta_v2.title, "SwishX Workflow Updated");
+    assert_eq!(meta_v2.agent_id, "agent-okkotsu");
+    assert!(meta_v2.shown_at >= initial_shown_at);
+
+    // Wait briefly for coalesced Changed(Topic::Pages) notice carrying the overwritten page id.
+    let mut saw_page_id_notice = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, frames.recv()).await {
+        if frame.get(4) != Some(&(sikemux_wire::protocol::FrameKind::Control as u8)) {
+            continue;
+        }
+        if let Ok(sikemux_wire::protocol::ServerMessage::Event {
+            event:
+                sikemux_wire::protocol::Event::Changed {
+                    topic,
+                    paths: Some(paths),
+                    ..
+                },
+        }) = serde_json::from_slice(&frame[5..])
+        {
+            if topic == Topic::Pages.to_json() && paths.iter().any(|p| p == &page_id) {
+                saw_page_id_notice = true;
+                break;
+            }
+        }
+    }
+    changes_task.abort();
+    assert!(
+        saw_page_id_notice,
+        "throne must emit Changed(Topic::Pages, paths=[page_id]) so open tabs reload"
+    );
+
+    // 3. Editing the stored .source in place and calling page_show(id:) without path also syncs.
+    fs::write(
+        &fixed_html,
+        "<!doctype html><html><body><h1>SwishX Refreshed In Place</h1></body></html>",
+    )
+    .unwrap();
+    call_harness(
+        &temple,
+        HarnessRequest {
+            id: "ov3".into(),
+            project: temple_proj.clone(),
+            agent_id: Some("agent-vash".into()),
+            method: "page.show".into(),
+            params: json!({ "id": page_id }),
+        },
+    )
+    .await
+    .expect("refresh page_show(id:) on temple");
+    let throne_v3 = read_page(&throne, PageParams::new(&page_id))
+        .await
+        .expect("throne reads refreshed page");
+    assert!(throne_v3.html.contains("SwishX Refreshed In Place"));
+
+    // 4. Lead @Chief on throne overwriting a worker-owned page syncs back to temple.
+    let chief_fix = throne_proj_dir.path().join("chief-fix.html");
+    fs::write(
+        &chief_fix,
+        "<!doctype html><html><body><h1>Chief Overwrite</h1></body></html>",
+    )
+    .unwrap();
+    call_harness(
+        &throne,
+        HarnessRequest {
+            id: "ov4".into(),
+            project: throne_proj.clone(),
+            agent_id: Some("agent-chief".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": page_id,
+                "path": chief_fix.to_string_lossy(),
+            }),
+        },
+    )
+    .await
+    .expect("chief overwrite on throne");
+    let temple_v4 = read_page(&temple, PageParams::new(&page_id))
+        .await
+        .expect("temple reads chief overwrite");
+    assert!(temple_v4.html.contains("Chief Overwrite"));
 }

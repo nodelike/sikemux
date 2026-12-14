@@ -415,8 +415,13 @@ impl Workbench {
     }
 
     /// Reads every project's and session's pages held on `place` again, as after that core says
-    /// one moved or reconnected.
-    pub(crate) fn pages_moved(&mut self, place: &Place, cx: &mut Context<Self>) {
+    /// one moved or reconnected, and reloads any open desk tab whose artifact was overwritten.
+    pub(crate) fn pages_moved(
+        &mut self,
+        place: &Place,
+        updated_ids: Option<&[String]>,
+        cx: &mut Context<Self>,
+    ) {
         self.pages
             .missing_refresh
             .retain(|(stored_place, _, _)| stored_place != place);
@@ -445,6 +450,69 @@ impl Workbench {
         }
         self.reread_older_versions(place, cx);
         crate::chat::deliverable::moved(place, cx);
+        if let Some(ids) = updated_ids.filter(|ids| !ids.is_empty()) {
+            self.reload_open_pages(place, ids, cx);
+        }
+    }
+
+    fn reload_open_pages(&self, place: &Place, updated_ids: &[String], cx: &App) {
+        let local = matches!(place, Place::This);
+        let (engine, files, open_tabs): (_, _, Vec<(String, String, String)>) = {
+            let desks = self.desks.read(cx);
+            let files = desks.page_files.clone();
+            let tabs = desks
+                .strips
+                .iter()
+                .flat_map(|(agent, strip)| {
+                    let files = &files;
+                    strip.tabs.iter().filter_map(move |tab| {
+                        let file = tab.local_file.as_deref()?;
+                        if !local && !files.is_staged(file) {
+                            return None;
+                        }
+                        let page_id = sikemux_pages::page_id_of(file)?;
+                        updated_ids
+                            .iter()
+                            .any(|id| id == page_id)
+                            .then(|| (agent.clone(), tab.id.clone(), page_id.to_owned()))
+                    })
+                })
+                .collect();
+            (desks.engine.clone(), files, tabs)
+        };
+        let Some(engine) = engine else {
+            return;
+        };
+        if open_tabs.is_empty() {
+            return;
+        }
+        if local {
+            for (agent, tab_id, _) in open_tabs {
+                engine.reload_tab(&agent, &tab_id);
+            }
+            return;
+        }
+        let target = Target::new(&self.asks, place.clone());
+        let mut by_page: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (agent, tab_id, page_id) in open_tabs {
+            by_page.entry(page_id).or_default().push((agent, tab_id));
+        }
+        for (page_id, tabs) in by_page {
+            let asked =
+                target.request_typed::<call::ReadPage>(PageParams::new(&page_id).without_picture());
+            let files = files.clone();
+            let engine = engine.clone();
+            crate::desk::spawn(async move {
+                let Ok(page) = asked.await else {
+                    return;
+                };
+                if files.kept_url(&page_id, &page, false).is_ok() {
+                    for (agent, tab_id) in tabs {
+                        engine.reload_tab(&agent, &tab_id);
+                    }
+                }
+            });
+        }
     }
 
     /// Reads the pages of the project in `folder` once, to keep them from then on.

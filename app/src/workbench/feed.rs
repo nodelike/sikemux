@@ -87,7 +87,7 @@ impl Workbench {
                 }
                 self.terminals.reattach(&self.asks);
                 self.files.relist_shown(&self.target());
-                self.pages_moved(&Place::This, cx);
+                self.pages_moved(&Place::This, None, cx);
                 crate::editor::reconnected(self, cx);
                 if self.agent_setup.found.is_none() && self.agent_setup.load_error.is_some() {
                     crate::agents::setup::read(self, cx);
@@ -101,7 +101,7 @@ impl Workbench {
                     feed.reached = true;
                     feed.away_since = None;
                     let place = Place::Account(host.clone());
-                    self.pages_moved(&place, cx);
+                    self.pages_moved(&place, None, cx);
                     crate::editor::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
                     if self.agent_setup.found.is_some() {
@@ -517,7 +517,7 @@ impl Workbench {
             crate::editor::git_changed(self, &place, project.as_deref(), paths.as_deref(), cx);
         }
         if topic == Topic::Pages {
-            self.pages_moved(&place, cx);
+            self.pages_moved(&place, paths.as_deref(), cx);
         }
         if topic == Topic::AgentSignIn {
             crate::accounts::pages_moved_on(self, &place, cx);

@@ -550,3 +550,60 @@ fn markdown_mermaid_multiple_diagrams_scope_svg_ids() {
     assert!(body.contains("id=\"mmd-2-"));
     assert!(body.contains("url(#mmd-2-"));
 }
+
+#[test]
+fn publish_and_overwrite_md_renders_exact_swishx_flowchart_without_raw_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages_dir = dir.path().join("pages");
+    let src_v1 = dir.path().join("swishx-v1.md");
+    let src_v2 = dir.path().join("swishx-v2.md");
+
+    let exact_v1 = r#"# SwishX Workflow and Group Approvals
+
+```mermaid
+flowchart LR
+    Req["Anyone or Columbus"] --> Work["@Chief + Subagents (Research / Prototypes / Build + Test)"]
+    Work --> Gate["Group Ask (@Product or @Engineering, quorum=1)"]
+    Gate -->|"1st Yes settles all"| Work
+    Gate -->|"Later"| Park["Park (Backlog)"]
+    Gate -.->|"30m idle"| SLA["Teams/Slack Nudge"]
+    Gate -.->|"cc"| FYI["Quiet FYI Card"]
+    Work -.->|"Done + Proof"| Done["Requester Ping"]
+```
+"#;
+    let exact_v2 = r#"# SwishX Workflow and Group Approvals
+
+```mermaid
+flowchart LR
+    Req["Anyone or Columbus"] --> Work["@Chief + Subagents (Research / Prototype / Build)"]
+    Work --> Gate["Group Ask (@Product or @Engineering, quorum=1)"]
+    Gate -->|"1st Yes settles all"| Work
+    Gate -->|"Later"| Park["Park (Backlog)"]
+    Gate -.->|"30m idle"| SLA["Teams/Slack Nudge"]
+    Gate -.->|"cc"| FYI["Quiet FYI Card"]
+    Work -.->|"Done + Proof"| Done["Requester Ping"]
+```
+"#;
+    std::fs::write(&src_v1, exact_v1).unwrap();
+    std::fs::write(&src_v2, exact_v2).unwrap();
+
+    let kept = publish(&pages_dir, &src_v1, "SwishX Workflow").unwrap();
+    let html_v1 = read_html(&pages_dir, &kept.id).unwrap();
+    assert!(html_v1.contains("<svg "), "{html_v1}");
+    assert!(!html_v1.contains("<figcaption>Mermaid diagram</figcaption>"));
+    assert!(!html_v1.contains("<pre><code class=\"language-mermaid\">"));
+    assert!(html_v1.contains("@Chief + Subagents (Research / Prototypes / Build + Test)"));
+
+    let (title, changed) =
+        overwrite(&pages_dir, &kept.id, &src_v2, Some("SwishX Updated")).unwrap();
+    assert_eq!(title, "SwishX Updated");
+    assert!(changed);
+    let html_v2 = read_html(&pages_dir, &kept.id).unwrap();
+    assert!(html_v2.contains("<svg "), "{html_v2}");
+    assert!(!html_v2.contains("<figcaption>Mermaid diagram</figcaption>"));
+    assert!(html_v2.contains("@Chief + Subagents (Research / Prototype / Build)"));
+    assert_eq!(
+        std::fs::read_to_string(source_file(&pages_dir, &kept.id)).unwrap(),
+        src_v2.to_string_lossy()
+    );
+}
