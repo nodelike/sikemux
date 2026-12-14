@@ -64,6 +64,21 @@ impl Shared {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test(org: &str, project: &str, child_name: Option<&str>) -> Self {
+        Self {
+            org: org.to_owned(),
+            name: org.to_owned(),
+            project: project.to_owned(),
+            member: "member-1".to_owned(),
+            active: true,
+            writes: true,
+            members: BTreeMap::new(),
+            child_name: child_name.map(str::to_owned),
+            child_rel: child_name.map(str::to_owned),
+        }
+    }
+
     pub(super) fn key(&self) -> String {
         format!("org:{}:{}", self.org, self.project)
     }

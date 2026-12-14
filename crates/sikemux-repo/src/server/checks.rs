@@ -1061,6 +1061,20 @@ fn record_check_receipt(
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .filter(|hash| !hash.is_empty())
         .unwrap_or_else(|| sha.to_owned());
+    let configured_high_risk = Git::quick(dir)
+        .output(&[
+            "show",
+            &format!("{sha}:{}", crate::tasks::config::CONFIG_FILE),
+        ])
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+        .and_then(|value| crate::tasks::config::validate(&value).ok())
+        .map(|(config, _)| config.high_risk_paths)
+        .unwrap_or_else(|| match crate::tasks::config::load(dir) {
+            crate::tasks::config::ConfigLoad::Valid { config, .. } => config.high_risk_paths,
+            _ => None,
+        });
     let tier = Git::quick(dir)
         .output(&[
             "diff-tree",
@@ -1074,7 +1088,11 @@ fn record_check_receipt(
         .filter(|out| out.status.success())
         .map(|out| {
             let text = String::from_utf8_lossy(&out.stdout);
-            RiskTier::classify_paths(text.split('\0'))
+            RiskTier::classify_paths_with(text.split('\0'), |path| {
+                configured_high_risk
+                    .as_ref()
+                    .is_some_and(|globs| globs.set.is_match(path))
+            })
         })
         .unwrap_or(RiskTier::Standard);
     (core.repo_above().board_record_receipt)(

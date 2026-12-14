@@ -273,3 +273,214 @@ async fn org_section_stays_within_its_budget_and_org_notes_ride_the_notes_lane()
     let notes = (brief.split("\n\n")).find(|section| section.starts_with(AGENT_NOTES));
     assert!(notes.is_some_and(|notes| notes.contains("#50")), "{brief}");
 }
+
+fn test_rule(id: u64, text: String, at: u64, pinned: bool) -> MemoryRule {
+    MemoryRule {
+        id,
+        text,
+        sensitive: false,
+        learned: person_learned(at),
+        was: None,
+        moved: None,
+        pinned,
+        supersedes: None,
+        superseded_by: None,
+        sync_id: None,
+        updated_at: None,
+        anchored_paths: Vec::new(),
+        anchored_sha: None,
+        stale: None,
+    }
+}
+
+fn test_knowledge(id: u64, text: String, about: Vec<String>, at: u64, pinned: bool) -> Knowledge {
+    Knowledge {
+        id,
+        text,
+        about,
+        sensitive: false,
+        check: None,
+        learned: person_learned(at),
+        was: None,
+        checked: None,
+        stale: None,
+        moved: None,
+        pinned,
+        supersedes: None,
+        superseded_by: None,
+        sync_id: None,
+        updated_at: None,
+        anchored_paths: Vec::new(),
+        anchored_sha: None,
+    }
+}
+
+#[test]
+fn binding_rules_enforce_deterministic_char_cap_priority_and_overflow_pointer() {
+    let mut state = State::default();
+    let project = "/tmp/rules-budget-project";
+    state.keys.insert(project.to_owned(), project.to_owned());
+
+    let mut held = Held::new(project, Store::Project);
+    for i in 1..=40u64 {
+        let padding = "r".repeat(260);
+        held.rules.push(test_rule(
+            i,
+            format!("Project invariant #{i}: keep latency low {padding}"),
+            i,
+            matches!(i, 5 | 35),
+        ));
+    }
+    state.held.insert(project.to_owned(), held);
+
+    let first = collect_binding_rules(&state, project, true);
+    let second = collect_binding_rules(&state, project, true);
+    assert_eq!(
+        first.lines, second.lines,
+        "rules brief must be deterministic for KV-cache stability"
+    );
+    assert!(
+        first.dropped > 0,
+        "expected overflow beyond MAX_RULES_CHARS"
+    );
+    let body_lines = &first.lines[..first.lines.len() - 1];
+    let body_chars: usize = body_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| line.chars().count() + usize::from(idx > 0))
+        .sum();
+    assert!(
+        body_chars <= MAX_RULES_CHARS,
+        "rules body exceeded MAX_RULES_CHARS: {body_chars} > {MAX_RULES_CHARS}"
+    );
+    // Pinned rules lead (newest pinned first), followed by newest human rules.
+    assert!(
+        body_lines[0].starts_with("- #35 "),
+        "newest pinned rule must lead: {}",
+        body_lines[0]
+    );
+    assert!(
+        body_lines[1].starts_with("- #5 "),
+        "older pinned rule must follow newest pinned: {}",
+        body_lines[1]
+    );
+    assert!(
+        body_lines[2].starts_with("- #40 "),
+        "newest non-pinned rule must follow pinned rules: {}",
+        body_lines[2]
+    );
+    let hint = first.lines.last().unwrap();
+    assert!(
+        hint.contains(&format!("{} older", first.dropped)) && hint.contains("memory_list"),
+        "expected overflow pointer to memory_list: {hint}"
+    );
+
+    // Personal slot must also stay bounded under MAX_PERSONAL_CHARS when personal rules grow large.
+    let mut personal = Held::new(PERSONAL, Store::Personal);
+    for i in 1..=35u64 {
+        personal.rules.push(test_rule(
+            1_000 + i,
+            format!("Personal rule #{i}: {}", "p".repeat(260)),
+            i,
+            i == 30,
+        ));
+    }
+    state.held.insert(PERSONAL.to_owned(), personal);
+    let personal_block = collect_personal(&state, None, true);
+    assert!(personal_block.dropped_non_pinned > 0);
+    assert!(personal_block.lines[0].starts_with("- #1030 "));
+    assert!(personal_block.lines.last().unwrap().contains("memory_list"));
+    let personal_body_chars: usize = personal_block.lines[..personal_block.lines.len() - 1]
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| line.chars().count() + usize::from(idx > 0))
+        .sum();
+    assert!(
+        personal_body_chars <= MAX_PERSONAL_CHARS,
+        "personal block exceeded MAX_PERSONAL_CHARS: {personal_body_chars}"
+    );
+}
+
+#[test]
+fn polyrepo_knowledge_enforces_global_max_knowledge_cap_across_applying_stores() {
+    let mut state = State::default();
+    let project = "/tmp/polyrepo-root";
+    state.keys.insert(project.to_owned(), project.to_owned());
+
+    let mut own = Held::new(project, Store::Project);
+    for i in 1..=5u64 {
+        own.knowledge.push(test_knowledge(
+            i,
+            format!("Project fact #{i}"),
+            Vec::new(),
+            i,
+            false,
+        ));
+    }
+    state.held.insert(project.to_owned(), own);
+
+    let mut shared_entries = Vec::new();
+    for (repo_idx, child) in ["repo-a", "repo-b", "repo-c"].iter().enumerate() {
+        let shared =
+            super::super::org::Shared::for_test("org-1", &format!("proj-{child}"), Some(child));
+        let key = shared.key();
+        let mut org_held = Held::new(&key, Store::Org);
+        let base = ((repo_idx as u64) + 1) * 100;
+        for j in 1..=10u64 {
+            org_held.knowledge.push(test_knowledge(
+                base + j,
+                format!("{child} shared fact #{j}"),
+                Vec::new(),
+                base + j,
+                false,
+            ));
+        }
+        if *child == "repo-c" {
+            org_held.knowledge.push(test_knowledge(
+                999,
+                "repo-c billing webhook retries with exponential backoff".to_owned(),
+                vec!["billing".to_owned()],
+                1,
+                false,
+            ));
+        }
+        state.held.insert(key, org_held);
+        shared_entries.push(shared);
+    }
+    state.shared.insert(project.to_owned(), shared_entries);
+
+    let block = collect_knowledge(
+        &state,
+        project,
+        &HashSet::new(),
+        "investigate billing webhook retry",
+        true,
+        &HashSet::new(),
+        0,
+    );
+    // 5 project + 30 org general + 1 matched = 36 candidates -> globally capped at MAX_KNOWLEDGE (12) + 1 hint.
+    assert_eq!(
+        block.lines.len(),
+        MAX_KNOWLEDGE + 1,
+        "non-pinned knowledge must cap globally at MAX_KNOWLEDGE across polyrepos, got {:?}",
+        block.lines
+    );
+    assert_eq!(block.dropped, 36 - MAX_KNOWLEDGE);
+    assert!(
+        block.lines[0].contains("#999"),
+        "task-matched org knowledge should lead: {}",
+        block.lines[0]
+    );
+    // Project store (most specific) must occupy the next 5 slots before unmatched org stores.
+    for slot in &block.lines[1..6] {
+        assert!(
+            slot.contains("Project fact #"),
+            "most-specific project store must precede unmatched org stores: {slot}"
+        );
+    }
+    let hint = block.lines.last().unwrap();
+    assert!(
+        hint.contains("24 more knowledge entries in memory_list"),
+        "expected global overflow count in hint: {hint}"
+    );
+}

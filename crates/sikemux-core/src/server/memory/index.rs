@@ -173,4 +173,87 @@ mod tests {
         );
         assert_eq!(ci_hits.first().map(|h| h.id), Some(2));
     }
+
+    #[test]
+    fn fts5_decision_search_covers_project_space_and_org_stores() {
+        let (mut db, _) = Db::open(None, "memory");
+        for store in [
+            json!({
+                "key": "proj-a", "store": Store::Project, "next": 2,
+                "rules": [], "knowledge": [],
+                "decisions": [{
+                    "id": 10,
+                    "text": "Project-local caching uses sqlite wal mode.",
+                    "learned": {"at": 1},
+                }],
+            }),
+            json!({
+                "key": "space:sp-1", "store": Store::Space, "next": 2,
+                "rules": [], "knowledge": [],
+                "decisions": [{
+                    "id": 20,
+                    "text": "Space-wide deployment targets eu-central-1 kubernetes cluster.",
+                    "learned": {"at": 2},
+                }],
+            }),
+            json!({
+                "key": "org:acme:repo", "store": Store::Org, "next": 2,
+                "rules": [], "knowledge": [],
+                "decisions": [{
+                    "id": 30,
+                    "text": "Org billing ledger enforces idempotent stripe webhooks.",
+                    "learned": {"at": 3},
+                }],
+            }),
+            json!({
+                "key": "proj-other", "store": Store::Project, "next": 2,
+                "rules": [], "knowledge": [],
+                "decisions": [{
+                    "id": 40,
+                    "text": "Unrelated project also mentions idempotent stripe webhooks.",
+                    "learned": {"at": 4},
+                }],
+            }),
+        ] {
+            let mut held: Held = serde_json::from_value(store).unwrap();
+            db.save(&mut held, None).unwrap();
+        }
+
+        let applying = vec![
+            "proj-a".to_owned(),
+            "space:sp-1".to_owned(),
+            "org:acme:repo".to_owned(),
+        ];
+
+        let space_hits = db.search(
+            "proj-a",
+            &applying,
+            Some(EntryKind::Decision),
+            "eu-central-1 kubernetes deployment",
+            5,
+        );
+        assert_eq!(space_hits.first().map(|h| h.id), Some(20));
+
+        let org_hits = db.search(
+            "proj-a",
+            &applying,
+            Some(EntryKind::Decision),
+            "idempotent stripe webhooks",
+            5,
+        );
+        assert_eq!(
+            org_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![30],
+            "must find org decision and exclude unrelated proj-other decision"
+        );
+
+        let project_hits = db.search(
+            "proj-a",
+            &applying,
+            Some(EntryKind::Decision),
+            "sqlite wal caching",
+            5,
+        );
+        assert_eq!(project_hits.first().map(|h| h.id), Some(10));
+    }
 }

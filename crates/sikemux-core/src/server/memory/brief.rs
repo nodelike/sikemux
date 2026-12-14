@@ -23,15 +23,20 @@ const AFTER_COMPACT_HEADING: &str = "Project rules after compaction";
 const AFTER_COMPACT_NOTE: &str = "Follow these; memory_list has knowledge and decisions.";
 const NOTE: &str = "Follow these. Fix a wrong one with memory_update (goal: true for a goal's rule) or decide for a decision; memory_list has full notes and decision rationales.";
 const MAX_PERSONAL_FACTS: usize = 8;
+const MAX_PERSONAL_CHARS: usize = 4_000;
+const MAX_RULES_CHARS: usize = 4_000;
+const MAX_GOAL_RULES_CHARS: usize = 2_000;
 const MAX_SPACE_RULES: usize = 12;
 const MAX_SPACE_FACTS: usize = 8;
 const MAX_SPACE_CHARS: usize = 1_400;
+const MAX_SPACE_PINNED_CHARS: usize = 2_400;
 const MAX_OVERLAP_FACTS: usize = 4;
 const MAX_ORG_RULES: usize = 8;
 const MAX_ORG_FACTS: usize = 6;
 const MAX_ORG_CHARS: usize = 1_200;
 const MAX_OVERLAP_CHARS: usize = 600;
 const MAX_KNOWLEDGE: usize = 12;
+const MAX_KNOWLEDGE_CHARS: usize = 4_000;
 const MAX_FTS_KNOWLEDGE: usize = 4;
 const MAX_AGENT_NOTES: usize = 42;
 const MAX_NOTE_CHARS: usize = 180;
@@ -49,6 +54,7 @@ const MAX_DECISIONS: usize = 5;
 const NEWEST_DECISIONS: usize = 3;
 const MAX_DECISION_CHARS: usize = 180;
 const MAX_DECISIONS_SECTION_CHARS: usize = 900;
+const MAX_PINNED_DECISIONS_CHARS: usize = 2_000;
 const AGENT_NOTES: &str = "Agent context notes:";
 
 struct PersonalBlock {
@@ -88,8 +94,8 @@ fn task_mentions_vault(read: &str) -> bool {
     TERMS.iter().any(|term| names(read, term))
 }
 
-/// Cache-stable personal rules and pinned/general personal facts kept across every project.
-/// Global person rules and pinned entries are never silently dropped.
+/// Cache-stable personal rules and pinned/general personal facts kept across every project,
+/// bounded by a deterministic character budget with an overflow pointer to `memory_list`.
 fn collect_personal(state: &State, fresh_since: Option<u64>, include_vault: bool) -> PersonalBlock {
     let mut block = PersonalBlock {
         lines: Vec::new(),
@@ -101,12 +107,8 @@ fn collect_personal(state: &State, fresh_since: Option<u64>, include_vault: bool
     let Some(personal) = state.held.get(PERSONAL) else {
         return block;
     };
-    let ordered_rules = personal
-        .rules
-        .iter()
-        .filter(|rule| rule.pinned)
-        .chain(personal.rules.iter().filter(|rule| !rule.pinned));
-    for rule in ordered_rules {
+    let mut rule_candidates: Vec<(bool, u64, u64, String)> = Vec::new();
+    for rule in &personal.rules {
         if rule.superseded_by.is_some() || (!include_vault && is_personal_vault_card(&rule.text)) {
             continue;
         }
@@ -119,53 +121,92 @@ fn collect_personal(state: &State, fresh_since: Option<u64>, include_vault: bool
                 block.dropped_non_pinned += 1;
             }
         } else {
-            block.lines.push(format_binding_rule(
-                rule.id,
-                &rule.text,
+            rule_candidates.push((
                 rule.pinned,
-                &rule.learned,
-                None,
+                rule.updated_at.unwrap_or(rule.learned.at),
+                rule.id,
+                format_binding_rule(rule.id, &rule.text, rule.pinned, &rule.learned, None),
             ));
         }
     }
-    let ordered_facts = personal
-        .knowledge
-        .iter()
-        .filter(|known| known.pinned)
-        .chain(personal.knowledge.iter().filter(|known| {
-            !known.pinned && known.learned.agent.is_none() && known.about.is_empty()
-        }));
-    let mut non_pinned_facts = 0usize;
-    for known in ordered_facts {
+    rule_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    let mut used_chars = 0usize;
+    let mut overflow_omitted = 0usize;
+    for (_, _, _, line) in rule_candidates {
+        let add = line.chars().count() + usize::from(!block.lines.is_empty());
+        if !block.lines.is_empty() && used_chars + add > MAX_PERSONAL_CHARS {
+            overflow_omitted += 1;
+            continue;
+        }
+        used_chars += add;
+        block.lines.push(line);
+    }
+
+    let mut fact_candidates: Vec<(bool, u64, u64, String, bool)> = Vec::new();
+    for known in &personal.knowledge {
         if known.superseded_by.is_some()
             || known.stale.is_some()
             || (!include_vault && is_personal_vault_card(&known.text))
+            || (!known.pinned && (known.learned.agent.is_some() || !known.about.is_empty()))
         {
             continue;
         }
-        if !known.pinned {
-            if non_pinned_facts >= MAX_PERSONAL_FACTS {
-                block.dropped_non_pinned += 1;
-                continue;
-            }
-            non_pinned_facts += 1;
-        }
-        block.included_knowledge.insert(known.id);
         let pin = if known.pinned { " [pinned]" } else { "" };
-        block.lines.push(format!(
+        let line = format!(
             "- #{}{pin} {}",
             known.id,
             crate::text::one_line(&known.text)
-        ));
-        if let Some(fresh_since) = fresh_since {
+        );
+        let needs_testing = fresh_since.is_some_and(|fresh_since| {
             let fresh = known
                 .checked
                 .as_ref()
                 .is_some_and(|checked| checked.at >= fresh_since);
-            if known.check.is_some() && !fresh {
-                block.testing.push(known.id);
-            }
+            known.check.is_some() && !fresh
+        });
+        fact_candidates.push((
+            known.pinned,
+            known.updated_at.unwrap_or(known.learned.at),
+            known.id,
+            line,
+            needs_testing,
+        ));
+    }
+    fact_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    let mut non_pinned_facts = 0usize;
+    for (pinned, _, id, line, needs_testing) in fact_candidates {
+        if !pinned && non_pinned_facts >= MAX_PERSONAL_FACTS {
+            block.dropped_non_pinned += 1;
+            continue;
         }
+        let add = line.chars().count() + usize::from(!block.lines.is_empty());
+        if !block.lines.is_empty() && used_chars + add > MAX_PERSONAL_CHARS {
+            overflow_omitted += 1;
+            continue;
+        }
+        if !pinned {
+            non_pinned_facts += 1;
+        }
+        used_chars += add;
+        block.included_knowledge.insert(id);
+        block.lines.push(line);
+        if needs_testing {
+            block.testing.push(id);
+        }
+    }
+    if overflow_omitted > 0 {
+        block.dropped_non_pinned += overflow_omitted;
+        block.lines.push(more_personal_hint(overflow_omitted));
     }
     block
 }
@@ -211,21 +252,30 @@ fn collect_space_for_id(
     let mut agent_notes = Vec::new();
     let mut testing = Vec::new();
     let mut dropped_non_pinned = 0usize;
+    let mut pinned_omitted = 0usize;
     let mut used_chars = 0usize;
     let mut non_pinned_rules = 0usize;
 
-    let ordered_rules = held
+    let mut rule_candidates: Vec<_> = held
         .rules
         .iter()
-        .filter(|rule| rule.pinned)
-        .chain(held.rules.iter().filter(|rule| !rule.pinned));
-    for rule in ordered_rules {
-        if rule.superseded_by.is_some()
-            || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
-            || (!include_vault && is_personal_vault_card(&rule.text))
-        {
-            continue;
-        }
+        .filter(|rule| {
+            rule.superseded_by.is_none()
+                && !(rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
+                && (include_vault || !is_personal_vault_card(&rule.text))
+        })
+        .collect();
+    rule_candidates.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| {
+                b.updated_at
+                    .unwrap_or(b.learned.at)
+                    .cmp(&a.updated_at.unwrap_or(a.learned.at))
+            })
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    for rule in rule_candidates {
         if rule.learned.agent.is_some() && !rule.pinned {
             if agent_notes.len() < MAX_AGENT_NOTES {
                 agent_notes.push(agent_note(rule.id, &rule.text, &rule.learned));
@@ -235,8 +285,8 @@ fn collect_space_for_id(
             continue;
         }
         let formatted = format_binding_rule(rule.id, &rule.text, rule.pinned, &rule.learned, None);
+        let add = formatted.chars().count() + usize::from(!lines.is_empty());
         if !rule.pinned {
-            let add = formatted.chars().count() + usize::from(!lines.is_empty());
             if non_pinned_rules >= MAX_SPACE_RULES
                 || (!lines.is_empty() && used_chars + add > MAX_SPACE_CHARS)
             {
@@ -244,36 +294,44 @@ fn collect_space_for_id(
                 continue;
             }
             non_pinned_rules += 1;
-            used_chars += add;
-        } else {
-            used_chars += formatted.chars().count() + usize::from(!lines.is_empty());
+        } else if !lines.is_empty() && used_chars + add > MAX_SPACE_PINNED_CHARS {
+            pinned_omitted += 1;
+            continue;
         }
+        used_chars += add;
         lines.push(formatted);
     }
 
-    let ordered_facts =
-        held.knowledge
-            .iter()
-            .filter(|known| known.pinned)
-            .chain(held.knowledge.iter().filter(|known| {
-                !known.pinned && known.learned.agent.is_none() && known.about.is_empty()
-            }));
+    let mut fact_candidates: Vec<_> = held
+        .knowledge
+        .iter()
+        .filter(|known| {
+            known.superseded_by.is_none()
+                && known.stale.is_none()
+                && (include_vault || !is_personal_vault_card(&known.text))
+                && (known.pinned || (known.learned.agent.is_none() && known.about.is_empty()))
+        })
+        .collect();
+    fact_candidates.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| {
+                b.updated_at
+                    .unwrap_or(b.learned.at)
+                    .cmp(&a.updated_at.unwrap_or(a.learned.at))
+            })
+            .then_with(|| b.id.cmp(&a.id))
+    });
     let mut non_pinned_facts = 0usize;
-    for known in ordered_facts {
-        if known.superseded_by.is_some()
-            || known.stale.is_some()
-            || (!include_vault && is_personal_vault_card(&known.text))
-        {
-            continue;
-        }
+    for known in fact_candidates {
         let pin = if known.pinned { " [pinned]" } else { "" };
         let formatted = format!(
             "- #{}{pin} {}",
             known.id,
             crate::text::one_line(&known.text)
         );
+        let add = formatted.chars().count() + usize::from(!lines.is_empty());
         if !known.pinned {
-            let add = formatted.chars().count() + usize::from(!lines.is_empty());
             if non_pinned_facts >= MAX_SPACE_FACTS
                 || (!lines.is_empty() && used_chars + add > MAX_SPACE_CHARS)
             {
@@ -281,10 +339,11 @@ fn collect_space_for_id(
                 continue;
             }
             non_pinned_facts += 1;
-            used_chars += add;
-        } else {
-            used_chars += formatted.chars().count() + usize::from(!lines.is_empty());
+        } else if !lines.is_empty() && used_chars + add > MAX_SPACE_PINNED_CHARS {
+            pinned_omitted += 1;
+            continue;
         }
+        used_chars += add;
         lines.push(formatted);
         if let Some(fresh_since) = fresh_since {
             let fresh = known
@@ -295,6 +354,10 @@ fn collect_space_for_id(
                 testing.push(known.id);
             }
         }
+    }
+    if pinned_omitted > 0 {
+        dropped_non_pinned += pinned_omitted;
+        lines.push(more_space_hint(pinned_omitted));
     }
 
     if lines.is_empty() && agent_notes.is_empty() {
@@ -497,8 +560,250 @@ fn more_notes_hint(omitted: usize) -> String {
     format!("- {omitted} more in memory_list (pass query to search).")
 }
 
+fn older_rules_hint(omitted: usize) -> String {
+    let noun = if omitted == 1 {
+        "rule remains"
+    } else {
+        "rules remain"
+    };
+    format!("- {omitted} older {noun} in memory_list (pass query to search).")
+}
+
+fn more_personal_hint(omitted: usize) -> String {
+    let noun = if omitted == 1 {
+        "entry remains"
+    } else {
+        "entries remain"
+    };
+    format!("- {omitted} older personal {noun} in memory_list (pass query to search).")
+}
+
+fn more_space_hint(omitted: usize) -> String {
+    let noun = if omitted == 1 {
+        "entry remains"
+    } else {
+        "entries remain"
+    };
+    format!("- {omitted} older space {noun} in memory_list (pass query to search).")
+}
+
+fn more_knowledge_hint(omitted: usize) -> String {
+    let noun = if omitted == 1 { "entry" } else { "entries" };
+    format!("- {omitted} more knowledge {noun} in memory_list (pass query to search).")
+}
+
 fn more_decisions_hint(omitted: usize) -> String {
     format!("- {omitted} more in memory_list (pass query for decisions & rationales).")
+}
+
+struct BindingRulesBlock {
+    lines: Vec<String>,
+    agent_notes: Vec<(u64, String)>,
+    dropped: usize,
+}
+
+/// Collects project + org binding rules in deterministic, KV-cache-stable order:
+/// pinned first, then most-specific store, then newest (`updated_at`/`learned.at`), then id.
+/// Capped by `MAX_RULES_CHARS` with an overflow pointer to `memory_list`.
+fn collect_binding_rules(state: &State, project: &str, skip_wide: bool) -> BindingRulesBlock {
+    let mut candidates: Vec<(bool, usize, u64, u64, String)> = Vec::new();
+    let mut agent_notes: Vec<(u64, String)> = Vec::new();
+    for (store_rank, held) in state.applying(project).enumerate() {
+        if matches!(held.store, Store::Personal | Store::Space)
+            || (skip_wide && state.wide.values().any(|shared| shared.key() == held.key))
+        {
+            continue;
+        }
+        let repo = (held.store == Store::Org)
+            .then(|| {
+                state
+                    .org_shared_for_key(project, &held.key)
+                    .and_then(|shared| shared.child_name.as_deref())
+            })
+            .flatten();
+        for rule in &held.rules {
+            if rule.superseded_by.is_some()
+                || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
+            {
+                continue;
+            }
+            if rule.learned.agent.is_some() && !rule.pinned {
+                agent_notes.push((rule.id, agent_note(rule.id, &rule.text, &rule.learned)));
+            } else {
+                candidates.push((
+                    rule.pinned,
+                    store_rank,
+                    rule.updated_at.unwrap_or(rule.learned.at),
+                    rule.id,
+                    format_binding_rule(rule.id, &rule.text, rule.pinned, &rule.learned, repo),
+                ));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    let ordered: Vec<String> = candidates
+        .into_iter()
+        .map(|(_, _, _, _, line)| line)
+        .collect();
+    let (lines, dropped) = cap_lines(ordered, usize::MAX, MAX_RULES_CHARS, older_rules_hint);
+    BindingRulesBlock {
+        lines,
+        agent_notes,
+        dropped,
+    }
+}
+
+struct KnowledgeCandidate {
+    pinned: bool,
+    matched: bool,
+    store_rank: usize,
+    at: u64,
+    id: u64,
+    line: String,
+    needs_testing: bool,
+}
+
+struct KnowledgeBlock {
+    lines: Vec<String>,
+    agent_notes: Vec<String>,
+    testing: Vec<u64>,
+    dropped: usize,
+}
+
+/// Collects knowledge across all non-Space stores in `state.applying(project)`, enforcing
+/// `MAX_KNOWLEDGE` globally across polyrepo stores (prioritizing matched and most-specific
+/// stores first) and bounding total rendered characters by `MAX_KNOWLEDGE_CHARS`.
+fn collect_knowledge(
+    state: &State,
+    project: &str,
+    included_personal_knowledge: &HashSet<u64>,
+    read: &str,
+    has_read: bool,
+    fts_knowledge: &HashSet<u64>,
+    fresh_since: u64,
+) -> KnowledgeBlock {
+    let mut candidates: Vec<KnowledgeCandidate> = Vec::new();
+    let mut agent_notes: Vec<String> = Vec::new();
+    let mut testing: Vec<u64> = Vec::new();
+    for (store_rank, held) in state.applying(project).enumerate() {
+        if held.store == Store::Space || state.wide.values().any(|shared| shared.key() == held.key)
+        {
+            continue;
+        }
+        let repo = (held.store == Store::Org)
+            .then(|| {
+                state
+                    .org_shared_for_key(project, &held.key)
+                    .and_then(|shared| shared.child_name.as_deref())
+            })
+            .flatten();
+        for known in &held.knowledge {
+            if known.superseded_by.is_some()
+                || known.stale.is_some()
+                || included_personal_knowledge.contains(&known.id)
+            {
+                continue;
+            }
+            let is_agent_note = known.learned.agent.is_some() && !known.pinned;
+            let about_match = has_read
+                && known
+                    .about
+                    .iter()
+                    .any(|about| names(read, &about.to_lowercase()));
+            let fts_match = fts_knowledge.contains(&known.id);
+            let matched = about_match || fts_match;
+            let named = if is_agent_note {
+                has_read && matched
+            } else {
+                known.pinned || known.about.is_empty() || matched
+            };
+            if !named {
+                continue;
+            }
+            let fresh = known
+                .checked
+                .as_ref()
+                .is_some_and(|checked| checked.at >= fresh_since);
+            let needs_testing = known.check.is_some() && !fresh;
+            if is_agent_note {
+                agent_notes.push(agent_note(known.id, &known.text, &known.learned));
+                if needs_testing {
+                    testing.push(known.id);
+                }
+            } else {
+                let pin = if known.pinned { " [pinned]" } else { "" };
+                let scope = repo.map(|name| format!(" [{name}]")).unwrap_or_default();
+                let line = format!(
+                    "- #{}{scope}{pin} {}",
+                    known.id,
+                    crate::text::one_line(&known.text)
+                );
+                candidates.push(KnowledgeCandidate {
+                    pinned: known.pinned,
+                    matched,
+                    store_rank,
+                    at: known.updated_at.unwrap_or(known.learned.at),
+                    id: known.id,
+                    line,
+                    needs_testing,
+                });
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.pinned.cmp(&a.pinned).then_with(|| {
+            if a.pinned {
+                a.store_rank
+                    .cmp(&b.store_rank)
+                    .then_with(|| b.at.cmp(&a.at))
+                    .then_with(|| b.id.cmp(&a.id))
+            } else {
+                b.matched
+                    .cmp(&a.matched)
+                    .then_with(|| a.store_rank.cmp(&b.store_rank))
+                    .then_with(|| b.at.cmp(&a.at))
+                    .then_with(|| b.id.cmp(&a.id))
+            }
+        })
+    });
+
+    let mut lines = Vec::new();
+    let mut non_pinned_kept = 0usize;
+    let mut used_chars = 0usize;
+    let mut omitted = 0usize;
+    for candidate in candidates {
+        if !candidate.pinned && non_pinned_kept >= MAX_KNOWLEDGE {
+            omitted += 1;
+            continue;
+        }
+        let add = candidate.line.chars().count() + usize::from(!lines.is_empty());
+        if !lines.is_empty() && used_chars + add > MAX_KNOWLEDGE_CHARS {
+            omitted += 1;
+            continue;
+        }
+        if !candidate.pinned {
+            non_pinned_kept += 1;
+        }
+        used_chars += add;
+        lines.push(candidate.line);
+        if candidate.needs_testing {
+            testing.push(candidate.id);
+        }
+    }
+    if omitted > 0 {
+        lines.push(more_knowledge_hint(omitted));
+    }
+    KnowledgeBlock {
+        lines,
+        agent_notes,
+        testing,
+        dropped: omitted,
+    }
 }
 
 /// Whether `text` names `term` as a whole word or path prefix, such as `ai-service` in
@@ -564,10 +869,9 @@ pub(crate) fn brief(core: &Core, agent_id: &str, task: Option<&str>) -> Option<S
 pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     let project = core.names().get(agent_id)?.project;
     let is_chief = crate::server::chief::is_chief(core, agent_id);
-    let mut rules = Vec::new();
     let mut notes = Vec::new();
     let mut dropped_items = 0usize;
-    let (personal_lines, space_section) = {
+    let (personal_lines, space_section, rules) = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, None, is_chief);
         dropped_items += personal.dropped_non_pinned;
@@ -577,46 +881,16 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
             notes.extend(space.agent_notes);
             (space.name, space.lines)
         });
-        for held in state.applying(&project) {
-            if matches!(held.store, Store::Personal | Store::Space) {
-                continue;
-            }
-            let repo = (held.store == Store::Org)
-                .then(|| {
-                    state
-                        .org_shared_for_key(&project, &held.key)
-                        .and_then(|shared| shared.child_name.as_deref())
-                })
-                .flatten();
-            let ordered_rules = held
-                .rules
-                .iter()
-                .filter(|rule| rule.pinned)
-                .chain(held.rules.iter().filter(|rule| !rule.pinned));
-            for rule in ordered_rules {
-                if rule.superseded_by.is_some()
-                    || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
-                {
-                    continue;
-                }
-                if rule.learned.agent.is_some() && !rule.pinned {
-                    if notes.len() < MAX_AGENT_NOTES {
-                        notes.push(agent_note(rule.id, &rule.text, &rule.learned));
-                    } else {
-                        dropped_items += 1;
-                    }
-                } else {
-                    rules.push(format_binding_rule(
-                        rule.id,
-                        &rule.text,
-                        rule.pinned,
-                        &rule.learned,
-                        repo,
-                    ));
-                }
+        let binding = collect_binding_rules(&state, &project, false);
+        dropped_items += binding.dropped;
+        for (_, note) in binding.agent_notes {
+            if notes.len() < MAX_AGENT_NOTES {
+                notes.push(note);
+            } else {
+                dropped_items += 1;
             }
         }
-        (personal.lines, space_section)
+        (personal.lines, space_section, binding.lines)
     };
     let mut sections = Vec::new();
     if !personal_lines.is_empty() {
@@ -637,18 +911,29 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     if !rules.is_empty() {
         sections.push(format!("Rules:\n{}", rules.join("\n")));
     }
-    let pinned_decisions: Vec<String> = super::spec::pinned_decisions(core, &project)
-        .into_iter()
-        .map(|decision| format_decision(&decision, None))
+    let mut pinned_decisions = super::spec::pinned_decisions(core, &project);
+    pinned_decisions.sort_by(|a, b| {
+        b.learned
+            .at
+            .cmp(&a.learned.at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let pinned_lines: Vec<String> = pinned_decisions
+        .iter()
+        .map(|decision| format_decision(decision, None))
         .collect();
-    if !pinned_decisions.is_empty() {
-        sections.push(format!(
-            "Pinned decisions:\n{}",
-            pinned_decisions.join("\n")
-        ));
+    let (pinned_lines, omitted_pinned_decisions) = cap_lines(
+        pinned_lines,
+        usize::MAX,
+        MAX_PINNED_DECISIONS_CHARS,
+        more_decisions_hint,
+    );
+    dropped_items += omitted_pinned_decisions;
+    if !pinned_lines.is_empty() {
+        sections.push(format!("Pinned decisions:\n{}", pinned_lines.join("\n")));
     }
     if let Some(goal) = board::briefing::goal_for(core, agent_id) {
-        let (agent_rules, binding_rules): (Vec<_>, Vec<_>) = board::goal::rules(core, &goal)
+        let (agent_rules, mut binding_rules): (Vec<_>, Vec<_>) = board::goal::rules(core, &goal)
             .into_iter()
             .partition(|rule| rule.learned.agent.is_some());
         for rule in agent_rules {
@@ -658,10 +943,23 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
                 dropped_items += 1;
             }
         }
+        binding_rules.sort_by(|a, b| {
+            b.learned
+                .at
+                .cmp(&a.learned.at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         let goal_rules: Vec<String> = binding_rules
             .into_iter()
             .map(|rule| format_binding_rule(rule.id, &rule.text, false, &rule.learned, None))
             .collect();
+        let (goal_rules, omitted_goal_rules) = cap_lines(
+            goal_rules,
+            usize::MAX,
+            MAX_GOAL_RULES_CHARS,
+            older_rules_hint,
+        );
+        dropped_items += omitted_goal_rules;
         if !goal_rules.is_empty() {
             sections.push(format!(
                 "Rules of goal card #{}:\n{}",
@@ -941,13 +1239,13 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         .map(|hit| hit.id)
         .collect()
     };
-    let (mut rules, mut knowledge, mut testing) = (Vec::new(), Vec::new(), Vec::new());
+    let mut testing = Vec::new();
     let mut priority_notes = Vec::new();
     let mut general_notes = Vec::new();
     let mut dropped_items = 0usize;
     let include_vault = is_chief || task_mentions_vault(&read);
     let mut org_sections = Vec::new();
-    let (personal_lines, space_section, overlap_sections) = {
+    let (personal_lines, space_section, overlap_sections, rules, knowledge) = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, Some(fresh_since), include_vault);
         dropped_items += personal.dropped_non_pinned;
@@ -961,28 +1259,18 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                 (space.name, space.lines)
             });
         let overlap_sections = collect_space_overlaps(&state, &project);
-        let included_personal_knowledge = personal.included_knowledge;
         for held in state.applying(&project) {
-            if held.store == Store::Space {
+            let Some(shared) = (state.wide.values()).find(|shared| shared.key() == held.key) else {
                 continue;
-            }
-            let wide = (state.wide.values()).find(|shared| shared.key() == held.key);
+            };
             let (mut org_rules, mut org_facts) = (Vec::new(), Vec::new());
-            let repo = (held.store == Store::Org && wide.is_none())
-                .then(|| {
-                    state
-                        .org_shared_for_key(&project, &held.key)
-                        .and_then(|shared| shared.child_name.as_deref())
-                })
-                .flatten();
             let ordered_rules = held
                 .rules
                 .iter()
                 .filter(|rule| rule.pinned)
                 .chain(held.rules.iter().filter(|rule| !rule.pinned));
             for rule in ordered_rules {
-                if held.store == Store::Personal
-                    || rule.superseded_by.is_some()
+                if rule.superseded_by.is_some()
                     || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
                 {
                     continue;
@@ -995,15 +1283,15 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                         general_notes.push(line);
                     }
                 } else {
-                    let line =
-                        format_binding_rule(rule.id, &rule.text, rule.pinned, &rule.learned, repo);
-                    match wide {
-                        Some(_) => org_rules.push(line),
-                        None => rules.push(line),
-                    }
+                    org_rules.push(format_binding_rule(
+                        rule.id,
+                        &rule.text,
+                        rule.pinned,
+                        &rule.learned,
+                        None,
+                    ));
                 }
             }
-            // Pinned knowledge first, then general / matched knowledge.
             let ordered = held
                 .knowledge
                 .iter()
@@ -1013,7 +1301,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             for known in ordered {
                 if known.superseded_by.is_some()
                     || known.stale.is_some()
-                    || included_personal_knowledge.contains(&known.id)
+                    || personal.included_knowledge.contains(&known.id)
                 {
                     continue;
                 }
@@ -1045,16 +1333,11 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                         non_pinned_knowledge += 1;
                     }
                     let pin = if known.pinned { " [pinned]" } else { "" };
-                    let scope = repo.map(|name| format!(" [{name}]")).unwrap_or_default();
-                    let line = format!(
-                        "- #{}{scope}{pin} {}",
+                    org_facts.push(format!(
+                        "- #{}{pin} {}",
                         known.id,
                         crate::text::one_line(&known.text)
-                    );
-                    match wide {
-                        Some(_) => org_facts.push(line),
-                        None => knowledge.push(line),
-                    }
+                    ));
                 }
                 let fresh = known
                     .checked
@@ -1064,15 +1347,40 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                     testing.push(known.id);
                 }
             }
-            if let Some(shared) = wide {
-                let (lines, omitted) = org_lines(org_rules, org_facts);
-                dropped_items += omitted;
-                if !lines.is_empty() {
-                    org_sections.push((shared.name.clone(), lines));
-                }
+            let (lines, omitted) = org_lines(org_rules, org_facts);
+            dropped_items += omitted;
+            if !lines.is_empty() {
+                org_sections.push((shared.name.clone(), lines));
             }
         }
-        (personal.lines, space_section, overlap_sections)
+        let binding = collect_binding_rules(&state, &project, true);
+        dropped_items += binding.dropped;
+        for (rule_id, line) in binding.agent_notes {
+            if fts_rules.contains(&rule_id) {
+                priority_notes.push(line);
+            } else {
+                general_notes.push(line);
+            }
+        }
+        let knowledge_block = collect_knowledge(
+            &state,
+            &project,
+            &personal.included_knowledge,
+            &read,
+            has_read,
+            &fts_knowledge,
+            fresh_since,
+        );
+        dropped_items += knowledge_block.dropped;
+        priority_notes.extend(knowledge_block.agent_notes);
+        testing.extend(knowledge_block.testing);
+        (
+            personal.lines,
+            space_section,
+            overlap_sections,
+            binding.lines,
+            knowledge_block.lines,
+        )
     };
     want(core, testing);
     let mut sections = Vec::new();
@@ -1115,16 +1423,29 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         sections.push(format!("Knowledge:\n{}", knowledge.join("\n")));
     }
     if let Some(goal) = &goal {
-        let (agents_rules, binding_rules): (Vec<_>, Vec<_>) = (board::goal::rules(core, goal)
+        let (agents_rules, mut binding_rules): (Vec<_>, Vec<_>) = (board::goal::rules(core, goal)
             .into_iter())
         .partition(|rule| rule.learned.agent.is_some());
         for rule in agents_rules {
             priority_notes.push(agent_note(rule.id, &rule.text, &rule.learned));
         }
+        binding_rules.sort_by(|a, b| {
+            b.learned
+                .at
+                .cmp(&a.learned.at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         let goal_rules: Vec<String> = binding_rules
             .into_iter()
             .map(|rule| format_binding_rule(rule.id, &rule.text, false, &rule.learned, None))
             .collect();
+        let (goal_rules, omitted_goal_rules) = cap_lines(
+            goal_rules,
+            usize::MAX,
+            MAX_GOAL_RULES_CHARS,
+            older_rules_hint,
+        );
+        dropped_items += omitted_goal_rules;
         if !goal_rules.is_empty() {
             sections.push(format!(
                 "Rules of goal card #{}:\n{}",
@@ -1166,6 +1487,12 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
 fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> (Vec<String>, usize) {
     let standing = super::spec::standing_decisions(core, project);
     let mut picked: Vec<&Decision> = standing.iter().filter(|d| d.pinned).collect();
+    picked.sort_by(|a, b| {
+        b.learned
+            .at
+            .cmp(&a.learned.at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
     let mut seen: HashSet<u64> = picked.iter().map(|d| d.id).collect();
 
     let extra: Vec<&Decision> = if !task.trim().is_empty() {
@@ -1198,11 +1525,19 @@ fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> (Vec<St
 
     let total_picked = picked.len();
     let mut kept = Vec::new();
+    let mut pinned_kept = 0usize;
+    let mut pinned_chars = 0usize;
     let mut non_pinned_kept = 0usize;
     let mut non_pinned_chars = 0usize;
     for decision in picked {
         let line = format_decision(decision, goal);
         if decision.pinned {
+            let add = line.chars().count() + usize::from(pinned_kept > 0);
+            if pinned_kept > 0 && pinned_chars + add > MAX_PINNED_DECISIONS_CHARS {
+                continue;
+            }
+            pinned_kept += 1;
+            pinned_chars += add;
             kept.push(line);
             continue;
         }

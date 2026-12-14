@@ -220,7 +220,7 @@ fn shared_board_state(core: &Core, org: &str, member: &str, project: &str) -> Sh
     let tasks: Vec<TaskRow> = (board::task_rows(core, &folder).into_iter())
         .filter_map(|row| crossing(core, row))
         .collect();
-    let decisions = (super::super::memory::spec::standing_decisions(core, &folder).into_iter())
+    let decisions = (super::super::memory::spec::own_standing_decisions(core, &folder).into_iter())
         .filter(|decision| !may_hold_secret(&decision.says()))
         .map(|decision| SharedDecision {
             id: decision.id,

@@ -239,14 +239,34 @@ fn run_search(
     fts: &str,
     limit: usize,
 ) -> rusqlite::Result<Vec<SearchHit>> {
-    let places = vec!["?"; applying.len()].join(", ");
+    let mut keys: Vec<&str> = Vec::with_capacity(applying.len());
+    for key in applying {
+        if !key.is_empty() && !keys.contains(&key.as_str()) {
+            keys.push(key.as_str());
+        }
+    }
+    let extra_own = !own.is_empty() && !keys.contains(&own);
+    let scope_clause = match (keys.is_empty(), extra_own) {
+        (false, false) => {
+            let places = vec!["?"; keys.len()].join(", ");
+            format!("e.kind IN ('rule', 'knowledge', 'decision') AND e.key IN ({places})")
+        }
+        (false, true) => {
+            let places = vec!["?"; keys.len()].join(", ");
+            format!(
+                "(e.kind = 'decision' AND e.key = ?) \
+                 OR (e.kind IN ('rule', 'knowledge', 'decision') AND e.key IN ({places}))"
+            )
+        }
+        (true, true) => "e.kind = 'decision' AND e.key = ?".to_owned(),
+        (true, false) => return Ok(Vec::new()),
+    };
     let sql = format!(
         "SELECT e.kind, e.id, -bm25(entries_fts, 1.0, 2.0, 0.6) AS score
          FROM entries_fts JOIN entries e ON e.rowid = entries_fts.rowid
          WHERE entries_fts MATCH ?
            AND (? IS NULL OR e.kind = ?)
-           AND ((e.kind = 'decision' AND e.key = ?)
-             OR (e.kind IN ('rule', 'knowledge') AND e.key IN ({places})))
+           AND ({scope_clause})
          ORDER BY score DESC
          LIMIT ?"
     );
@@ -255,9 +275,11 @@ fn run_search(
         fts.to_owned().into(),
         tag.map(str::to_owned).into(),
         tag.map(str::to_owned).into(),
-        own.to_owned().into(),
     ];
-    values.extend(applying.iter().map(|key| key.clone().into()));
+    if extra_own {
+        values.push(own.to_owned().into());
+    }
+    values.extend(keys.iter().map(|key| (*key).to_owned().into()));
     values.push((limit.max(1) as i64).into());
     let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), |row| {

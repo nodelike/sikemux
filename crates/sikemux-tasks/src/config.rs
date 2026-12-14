@@ -31,6 +31,7 @@ const ROOT_FIELDS: &[&str] = &[
     "reservoir",
     "roles",
     "planFirst",
+    "highRiskPaths",
     "heavy",
     "ports",
     "env",
@@ -58,6 +59,7 @@ const HOOK_FIELDS: &[&str] = &["id", "label", "command"];
 const GENERATE_FIELDS: &[&str] = &["command", "outputs"];
 const MAX_OUTPUTS: usize = 50;
 const MAX_PLAN_FIRST: usize = 50;
+const MAX_HIGH_RISK_PATHS: usize = 50;
 const HEAVY_FIELDS: &[&str] = &["command", "final", "light", "needs"];
 const MAX_HEAVY: usize = 50;
 const CHECK_FIELDS: &[&str] = &["ci"];
@@ -326,6 +328,10 @@ pub struct ProjectConfig {
     /// project has, such as migrations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_first: Option<PathGlobs>,
+    /// Paths whose change classifies a QA proof receipt as high risk, beside the
+    /// built-in generic defaults (migrations, auth, vault, workflows, and manifests).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high_risk_paths: Option<PathGlobs>,
     /// The project's heavy commands, which wait their turn on the host beside the built-in
     /// ones. An empty list turns the line off for the project.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -606,6 +612,7 @@ pub fn validate(value: &Value) -> Result<(ProjectConfig, Vec<ConfigError>), Vec<
         .and_then(|value| parse_command(Some(value), "$.reservoir", &mut errors));
     let roles = parse_roles(root.get("roles"), &mut errors);
     let plan_first = parse_plan_first(root.get("planFirst"), &mut errors);
+    let high_risk_paths = parse_high_risk_paths(root.get("highRiskPaths"), &mut errors);
     let heavy = root
         .get("heavy")
         .map(|value| parse_heavy(value, &resources, &mut errors));
@@ -632,6 +639,7 @@ pub fn validate(value: &Value) -> Result<(ProjectConfig, Vec<ConfigError>), Vec<
         reservoir,
         roles,
         plan_first,
+        high_risk_paths,
         heavy,
         ports,
         env,
@@ -1720,6 +1728,19 @@ fn parse_plan_first(value: Option<&Value>, errors: &mut Vec<ConfigError>) -> Opt
     parse_globs(value?, "$.planFirst", "planFirst", MAX_PLAN_FIRST, errors)
 }
 
+fn parse_high_risk_paths(
+    value: Option<&Value>,
+    errors: &mut Vec<ConfigError>,
+) -> Option<PathGlobs> {
+    parse_globs(
+        value?,
+        "$.highRiskPaths",
+        "highRiskPaths",
+        MAX_HIGH_RISK_PATHS,
+        errors,
+    )
+}
+
 fn parse_globs(
     value: &Value,
     at: &str,
@@ -1917,5 +1938,53 @@ mod reading_back {
             panic!("a valid file reads back as one");
         };
         assert_eq!(config.tasks[0].id, "dev");
+    }
+
+    #[test]
+    fn high_risk_paths_parses_globs_and_rejects_traversal() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("sikemux.json"),
+            r#"{
+                "version": 1,
+                "highRiskPaths": ["crates/sikemux-wire/**", "services/billing/**/*.go"]
+            }"#,
+        )
+        .unwrap();
+        let ConfigLoad::Valid {
+            config, warnings, ..
+        } = load(project.path())
+        else {
+            panic!("config with highRiskPaths should be valid");
+        };
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let globs = config
+            .high_risk_paths
+            .expect("highRiskPaths should populate high_risk_paths");
+        assert!(globs.set.is_match("crates/sikemux-wire/src/lib.rs"));
+        assert!(globs.set.is_match("services/billing/stripe/webhook.go"));
+        assert!(!globs.set.is_match("app/src/theme.rs"));
+
+        let bad: Value = serde_json::json!({
+            "version": 1,
+            "highRiskPaths": ["../outside/**"]
+        });
+        assert!(validate(&bad).is_err());
+
+        // Repo's own sikemux.json stays valid and covers Sikemux's wire/client/mobile crates.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let ConfigLoad::Valid { config, .. } = load(repo_root) else {
+            panic!("root sikemux.json must stay valid");
+        };
+        let repo_globs = config
+            .high_risk_paths
+            .expect("root sikemux.json must declare highRiskPaths");
+        assert!(repo_globs.set.is_match("crates/sikemux-wire/src/lib.rs"));
+        assert!(repo_globs.set.is_match("crates/sikemux-client/src/lib.rs"));
+        assert!(repo_globs.set.is_match("crates/sikemux-mobile/src/lib.rs"));
     }
 }

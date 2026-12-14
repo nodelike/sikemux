@@ -443,3 +443,120 @@ async fn org_memory_refuses_secrets_pii_vault_pointers_untrusted_and_other_orgs(
         .get(ACME_WIDE)
         .is_none_or(|held| held.len() == 0));
 }
+
+#[tokio::test]
+async fn decision_retrieval_and_memory_list_include_space_and_org_decisions() {
+    use crate::server::ServerCore;
+    use sikemux_view::slice::Decision;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/multi-store-decisions".to_owned();
+    let mk_decision = |id: u64, text: &str, at: u64| Decision {
+        id,
+        text: text.to_owned(),
+        why: None,
+        goal: None,
+        learned: Learned {
+            agent: None,
+            name: None,
+            feed: None,
+            turn: None,
+            at,
+            with: None,
+            person: Some("Owner".to_owned()),
+        },
+        was: None,
+        retired: None,
+        restored: None,
+        asked: None,
+        holder: None,
+        pinned: false,
+        supersedes: None,
+        superseded_by: None,
+        anchored_paths: Vec::new(),
+        anchored_sha: None,
+        stale: None,
+    };
+
+    {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.clone(), project.clone());
+        state
+            .spaces
+            .insert(project.clone(), "platform-space".to_owned());
+        let shared = org::Shared::for_test("org-core", "shared-repo", None);
+        let org_key = shared.key();
+        state.shared.insert(project.clone(), vec![shared]);
+
+        let own = holding(&mut state, &project, Store::Project).unwrap();
+        own.decisions
+            .push(mk_decision(101, "Local repo uses tokio runtime", 1));
+        core.memory().save(&mut state, &project);
+
+        let space_k = space_key("platform-space");
+        let space = holding(&mut state, &space_k, Store::Space).unwrap();
+        space.decisions.push(mk_decision(
+            202,
+            "Platform space standardizes on opentelemetry collector",
+            2,
+        ));
+        core.memory().save(&mut state, &space_k);
+
+        let org_store = holding(&mut state, &org_key, Store::Org).unwrap();
+        org_store.decisions.push(mk_decision(
+            303,
+            "Org security baseline requires mTLS between microservices",
+            3,
+        ));
+        core.memory().save(&mut state, &org_key);
+    }
+
+    let space_hits = search_index(
+        &core,
+        &project,
+        Some(index::EntryKind::Decision),
+        "opentelemetry collector",
+        5,
+    );
+    assert_eq!(space_hits.first().map(|h| h.id), Some(202));
+
+    let org_hits = search_index(
+        &core,
+        &project,
+        Some(index::EntryKind::Decision),
+        "mTLS microservices",
+        5,
+    );
+    assert_eq!(org_hits.first().map(|h| h.id), Some(303));
+
+    let standing_ids: Vec<u64> = spec::standing_decisions(&core, &project)
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(standing_ids, vec![101, 202, 303]);
+
+    // Peer-sharing helper must stay isolated strictly to the project's own store.
+    let own_ids: Vec<u64> = spec::own_standing_decisions(&core, &project)
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(own_ids, vec![101]);
+
+    // memory_list with query finds Space and Org decisions via FTS5.
+    let listed = tool_list(
+        &core,
+        &HarnessRequest {
+            id: "list-decisions".into(),
+            method: "memory.list".into(),
+            params: json!({ "kind": "decisions", "query": "mTLS microservices" }),
+            project,
+            agent_id: Some("agent-1".into()),
+        },
+    )
+    .await
+    .expect("decision list succeeds");
+    let decisions = listed["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["id"], 303);
+    assert_eq!(decisions[0]["scope"], "org");
+}

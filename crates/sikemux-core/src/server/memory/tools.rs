@@ -684,7 +684,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
     let want_rules = matches!(kind, "all" | "rules");
     let want_knowledge = matches!(kind, "all" | "knowledge");
-    let want_decisions = matches!(kind, "all" | "decisions") && matches!(scope, "all" | "project");
+    let want_decisions = matches!(kind, "all" | "decisions");
     let want_goal = matches!(kind, "all" | "goal") && matches!(scope, "all" | "project");
 
     let mut listed = serde_json::Map::new();
@@ -976,10 +976,26 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     }
 
     if want_decisions {
-        let mut decisions: Vec<(usize, bool, u64, Value)> = goal::standing(core, &project)
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut scoped_decisions: Vec<(Store, sikemux_view::slice::Decision)> =
+            super::spec::standing_decisions_with_scope(core, &project)
+                .into_iter()
+                .filter(|(store, _)| matches_scope(*store))
+                .inspect(|(_, d)| {
+                    seen_ids.insert(d.id);
+                })
+                .collect();
+        if matches_scope(Store::Project) {
+            for decision in goal::standing(core, &project) {
+                if seen_ids.insert(decision.id) {
+                    scoped_decisions.push((Store::Project, decision));
+                }
+            }
+        }
+        let mut decisions: Vec<(usize, bool, u64, Value)> = scoped_decisions
             .into_iter()
-            .filter(|decision| !pinned_only || decision.pinned)
-            .filter_map(|decision| {
+            .filter(|(_, decision)| !pinned_only || decision.pinned)
+            .filter_map(|(store, decision)| {
                 let fts_rank = fts_ranks
                     .get(&(index::EntryKind::Decision, decision.id))
                     .copied();
@@ -993,8 +1009,15 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 if query_ref.is_some() && fts_rank.is_none() && !matches_query(query_ref, &fields) {
                     return None;
                 }
+                let scope_name = match store {
+                    Store::Project => "project",
+                    Store::Space => "space",
+                    Store::Personal => "personal",
+                    Store::Org => "org",
+                };
                 let mut entry = serde_json::Map::new();
                 entry.insert("id".into(), json!(decision.id));
+                entry.insert("scope".into(), json!(scope_name));
                 if let Some(goal) = decision.goal {
                     entry.insert("goal".into(), json!(goal));
                 }
