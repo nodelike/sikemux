@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { Level } from "pino";
 
 import { purgeAccounts, pruneHistory } from "./account/purge.ts";
+import { purgeTakenSignatures } from "./auth.ts";
 import { PaddleApi } from "./billing/paddle-api.ts";
 import { setUpPaddle } from "./billing/paddle-setup.ts";
 import {
@@ -92,6 +93,7 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
       await purgeHookDeliveries(database.db, log);
       await purgeVaultUses(database.db, log);
       await purgeModRemovals(database.db, log);
+      await purgeTakenSignatures(database.db, log);
     });
   },
   "team-audience"() {

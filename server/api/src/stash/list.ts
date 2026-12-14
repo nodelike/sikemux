@@ -30,6 +30,7 @@ export async function listStash(
   userId: string,
   taken: StashTaken,
   cursor: string | undefined,
+  options: { previewEnabled?: boolean } = {},
 ): Promise<StashList> {
   let query = db
     .selectFrom("stash_items")
@@ -61,7 +62,7 @@ export async function listStash(
   const page = rows.slice(0, PAGE);
   const last = page.at(-1);
   const list: StashList = {
-    items: await withAttachments(db, page),
+    items: await withAttachments(db, page, options),
     seenAt: user?.stash_seen_at?.toISOString() ?? null,
   };
   if (rows.length > PAGE && last)

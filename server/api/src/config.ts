@@ -97,6 +97,14 @@ export interface Config extends MigrationConfig {
   /** Cloudflare Turnstile secret key for web /bug reports; null when TURNSTILE_SECRET_KEY is unset. */
   turnstileSecretKey: string | null;
   billing: BillingSettings;
+  /** Whether link previews are fetched, stored, and returned on stash items (STASH_PREVIEW_ENABLED). */
+  stashPreviewEnabled: boolean;
+  /** Whether stash API routes and stash_items writes are enabled (FEATURE_STASH). */
+  featureStash: boolean;
+  /** Whether webhook routes, /v1/hooks/live, and hook_deliveries writes are enabled (FEATURE_HOOKS). */
+  featureHooks: boolean;
+  /** Whether plaintext link-preview metadata (title, shared_by, kind) is stored on shared pages (PAGE_PREVIEW_ENABLED). */
+  pagePreviewEnabled: boolean;
   /** Counts a host online only while it is connected, for a film that puts one to sleep. */
   presenceLiveOnly: boolean;
 }
@@ -262,6 +270,7 @@ export function loadConfig(
     optional,
     oneOf,
     flag,
+    toggle,
     port: readPort,
     readDatabaseUrl,
     readLogLevel,
@@ -384,6 +393,11 @@ export function loadConfig(
   if (presenceLiveOnly && release)
     problems.push("PRESENCE_LIVE_ONLY is for development only");
 
+  const stashPreviewEnabled = toggle("STASH_PREVIEW_ENABLED", true);
+  const featureStash = toggle("FEATURE_STASH", true);
+  const featureHooks = toggle("FEATURE_HOOKS", true);
+  const pagePreviewEnabled = toggle("PAGE_PREVIEW_ENABLED", true);
+
   const rawTrustedProxyHops = optional("TRUSTED_PROXY_HOPS");
   let trustedProxyHops = DEFAULT_TRUSTED_PROXY_HOPS;
   if (rawTrustedProxyHops !== undefined) {
@@ -431,6 +445,10 @@ export function loadConfig(
     bugPowSecret,
     turnstileSecretKey,
     billing,
+    stashPreviewEnabled,
+    featureStash,
+    featureHooks,
+    pagePreviewEnabled,
     presenceLiveOnly,
     logLevel,
   });

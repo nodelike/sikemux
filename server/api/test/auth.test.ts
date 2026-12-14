@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { SignatureReplayStore } from "../src/auth.ts";
 import { ApiFailure } from "../src/http.ts";
 import {
   APP_ORIGIN,
@@ -108,4 +109,23 @@ describe("clerkVerifier", () => {
       expect(result.message).toContain(message);
     });
   }
+});
+
+describe("SignatureReplayStore (in-memory unit fallback)", () => {
+  it("rejects duplicate signatures and bounds its in-memory fast-reject cache", async () => {
+    const store = new SignatureReplayStore(null, { maxEntries: 2 });
+    const future = Date.now() + 60_000;
+
+    await store.take("sig_a", future);
+    await expect(store.take("sig_a", future)).rejects.toMatchObject({
+      status: 401,
+      message: "This signed request was already made.",
+    });
+
+    await store.take("sig_b", future);
+    await store.take("sig_c", future);
+    await expect(store.take("sig_c", future)).rejects.toMatchObject({
+      status: 401,
+    });
+  });
 });

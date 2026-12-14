@@ -46,10 +46,12 @@ export function previewRoutes({
   database: { db },
   limiter,
   previews,
-}: Pick<Services, "database" | "limiter" | "previews">) {
+  pagePreviewEnabled = true,
+}: Pick<Services, "database" | "limiter" | "previews" | "pagePreviewEnabled">) {
   const none = () =>
     notFound("No page with a title is shared under that link.");
   const shown = async (c: Context) => {
+    if (!pagePreviewEnabled) throw none();
     const id = c.req.param("id") ?? "";
     const page =
       previews && PAGE_ID.test(id) ? await previewedPage(db, id) : null;
