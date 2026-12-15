@@ -925,3 +925,164 @@ async fn said_again_counts_agent_transcribed_rules_and_triggers_graduation() {
         .unwrap_err();
     assert!(err.contains("superseded"), "unexpected error: {err}");
 }
+
+#[test]
+fn about_code_ignores_non_code_prose_and_catches_real_code_references() {
+    use tools::about_code;
+    assert!(!about_code(
+        "Sikemux North Star Vision: A swarm of agents working amidst humans with structural clarity, functional autonomy, and zero bureaucratic methodology inside `Work`.",
+        &[],
+    ));
+    assert!(!about_code(
+        "Use `antigravity` only for Gemini models and keep copy crisp.",
+        &[],
+    ));
+    assert!(about_code(
+        "Always check crates/sikemux-core/src/lib.rs:42 before changing the protocol.",
+        &[],
+    ));
+    assert!(about_code("Keep every Cargo.toml dependency audited.", &[],));
+    assert!(about_code(
+        "Never call std::mem::forget() in a struct method or fn.",
+        &[],
+    ));
+    assert!(about_code(
+        "Run clippy with deny warnings across every crate.",
+        &[],
+    ));
+    assert!(about_code(
+        "Keep this invariant checked.",
+        &["crates/sikemux-fold/src/tools.rs".to_owned()],
+    ));
+}
+
+#[tokio::test]
+async fn knowledge_add_and_update_skip_code_check_nudge_while_code_rules_keep_it() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/memory-code-check-regression".to_owned();
+    let agent = "agent-mem-check";
+    {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.clone(), project.clone());
+    }
+
+    // Knowledge entry (even mentioning code or backticks) must not get the code-check rule nudge.
+    let added_knowledge = tool_add(
+        &core,
+        &HarnessRequest {
+            id: "add-k".into(),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "knowledge",
+                "text": "North Star Vision: structural clarity across `Work` and crates/sikemux-fold/src/tools.rs.",
+                "about": ["crates/sikemux-fold/src/tools.rs"],
+                "pinned": true
+            }),
+            project: project.clone(),
+            agent_id: Some(agent.into()),
+        },
+    )
+    .await
+    .expect("knowledge add succeeds");
+    let knowledge_note = added_knowledge["note"].as_str().unwrap();
+    assert!(
+        !knowledge_note.contains("This is about code"),
+        "unexpected code check nudge on knowledge: {knowledge_note}"
+    );
+
+    // Updating that knowledge entry must also skip the code-check rule nudge.
+    let knowledge_id = knowledge_note
+        .split_once('#')
+        .and_then(|(_, rest)| rest.split('.').next())
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .expect("knowledge id in note");
+    let updated_knowledge = tool_update(
+        &core,
+        &HarnessRequest {
+            id: "upd-k".into(),
+            method: "memory.update".into(),
+            params: json!({
+                "id": knowledge_id,
+                "text": "Updated architecture fact mentioning crates/sikemux-fold/src/tools.rs."
+            }),
+            project: project.clone(),
+            agent_id: Some(agent.into()),
+        },
+    )
+    .await
+    .expect("knowledge update succeeds");
+    assert!(
+        updated_knowledge.get("note").is_none(),
+        "unexpected note on knowledge update: {updated_knowledge}"
+    );
+
+    // Non-code rule with prose words like "structural" must not trigger the code-check nudge.
+    let prose_rule = tool_add(
+        &core,
+        &HarnessRequest {
+            id: "add-r-prose".into(),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "rule",
+                "text": "Only the Internal vs Production trust gate is structural; keep `Work` org-agnostic."
+            }),
+            project: project.clone(),
+            agent_id: Some(agent.into()),
+        },
+    )
+    .await
+    .expect("prose rule add succeeds");
+    let prose_note = prose_rule["note"].as_str().unwrap();
+    assert!(
+        !prose_note.contains("This is about code"),
+        "unexpected code check nudge on non-code rule: {prose_note}"
+    );
+
+    // Genuine code rule must still receive the code-check nudge on add and update.
+    let code_rule = tool_add(
+        &core,
+        &HarnessRequest {
+            id: "add-r-code".into(),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "rule",
+                "text": "Never unwrap in crates/sikemux-fold/src/tools.rs; enforce with clippy."
+            }),
+            project: project.clone(),
+            agent_id: Some(agent.into()),
+        },
+    )
+    .await
+    .expect("code rule add succeeds");
+    let code_note = code_rule["note"].as_str().unwrap();
+    assert!(
+        code_note.contains("This is about code"),
+        "expected code check nudge on code rule: {code_note}"
+    );
+    let rule_id = code_note
+        .split_once('#')
+        .and_then(|(_, rest)| rest.split('.').next())
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .expect("rule id in note");
+    let updated_rule = tool_update(
+        &core,
+        &HarnessRequest {
+            id: "upd-r-code".into(),
+            method: "memory.update".into(),
+            params: json!({
+                "id": rule_id,
+                "text": "Never use unwrap() in any struct method across crates."
+            }),
+            project,
+            agent_id: Some(agent.into()),
+        },
+    )
+    .await
+    .expect("code rule update succeeds");
+    assert!(
+        updated_rule["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("This is about code")),
+        "expected code check nudge on code rule update: {updated_rule}"
+    );
+}
