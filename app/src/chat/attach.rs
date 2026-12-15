@@ -30,7 +30,7 @@ use sikemux_wire::protocol::{FOR_AGENT_URI, MAX_ATTACHMENT_BYTES};
 use tokio::sync::oneshot;
 
 use super::clip::Field;
-use super::mention::{AGENT, COMMAND, EARLIER, FILE, FOLDER, SKILL, TRACKED};
+use super::mention::{self, AGENT, COMMAND, EARLIER, FILE, FOLDER, SKILL, TRACKED};
 use super::pills::{self, IMAGE};
 use super::Composing;
 use crate::agents::rows::AgentRow;
@@ -1125,7 +1125,10 @@ pub(crate) fn with_agent_chips(
     let mut chips: Vec<gpui_transcript::Chip> = look.chips.iter().cloned().collect();
     for (name, id) in named_agents(read, writer) {
         let written = format!("@{name}");
-        if texts.iter().any(|text| text.contains(written.as_str())) && seen.insert(written.clone())
+        if texts
+            .iter()
+            .any(|text| mention::contains_mention(text, written.as_str()))
+            && seen.insert(written.clone())
         {
             chips.push(mention_chip(
                 written.clone(),
@@ -1141,7 +1144,9 @@ pub(crate) fn with_agent_chips(
     let from = read.chat_target(writer);
     for agent in named {
         let written = format!("@{}", agent.name);
-        if !texts.iter().any(|text| text.contains(written.as_str()))
+        if !texts
+            .iter()
+            .any(|text| mention::contains_mention(text, written.as_str()))
             || !seen.insert(written.clone())
         {
             continue;
@@ -1491,10 +1496,30 @@ pub(super) fn written_with_pills(message: &ChatMessage) -> InputContent {
     let mut at = 0;
     let mut tokens = Vec::new();
     for span in &message.spans {
-        let Some(found) = text.get(at..).and_then(|rest| rest.find(&span.text)) else {
-            continue;
+        let start = if text
+            .get(at..)
+            .is_some_and(|rest| rest.starts_with(&span.text))
+        {
+            at
+        } else if span
+            .chip
+            .as_ref()
+            .is_some_and(|chip| !matches!(chip.kind, SentChipKind::Image | SentChipKind::Reply))
+        {
+            let Some(found) = mention::find_mention_ranges(&text, &span.text)
+                .into_iter()
+                .find(|range| range.start >= at)
+            else {
+                continue;
+            };
+            found.start
+        } else {
+            let Some(found) = text.get(at..).and_then(|rest| rest.find(&span.text)) else {
+                continue;
+            };
+            at + found
         };
-        let range = at + found..at + found + span.text.len();
+        let range = start..start + span.text.len();
         at = range.end;
         let mention = (span.chip.as_ref()).and_then(|chip| mention_of(&span.text, chip));
         if let Some(mention) = mention {
@@ -1513,7 +1538,7 @@ pub(crate) fn named(
     context: &[SentContext],
     agents: &[(String, String)],
 ) -> Vec<Mention> {
-    mentions_in(&sikemux_view::sent::sent_spans(
+    mentions_in(&mention::resolve_sent_spans(
         written,
         sikemux_view::sent::SentNames {
             attachments,

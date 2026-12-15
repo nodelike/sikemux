@@ -699,8 +699,20 @@ pub(crate) fn pieces(text: &str, named: &[crate::chat::Mention], pages: &[Page])
             label: mention.label.clone(),
             state: state_of(&mention.carried),
         };
-        let found = text.match_indices(mention.written.as_str());
-        marks.extend(found.map(|(at, written)| (at, at + written.len(), Some(pill()))));
+        let self_delimited = mention.id.starts_with("image:")
+            || mention.written.starts_with('[')
+            || mention.written.starts_with('“');
+        if self_delimited {
+            let found = text.match_indices(mention.written.as_str());
+            marks.extend(found.map(|(at, written)| (at, at + written.len(), Some(pill()))));
+        } else {
+            let found = crate::chat::find_mention_ranges(text, mention.written.as_str());
+            marks.extend(
+                found
+                    .into_iter()
+                    .map(|range| (range.start, range.end, Some(pill()))),
+            );
+        }
     }
     for page in pages {
         let carried = named.iter().any(|mention| mention.carried == page.url);

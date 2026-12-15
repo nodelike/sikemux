@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use sikemux_view::chat::{AgentLetter, LetterKind, SentContext, AGENT_URI, SKILL_URI};
-pub use sikemux_view::sent::{sent_spans, SentNames};
+pub use sikemux_view::sent::{sent_spans, SentNames, SentSpanAnchor};
 
 /// Tags Claude Code writes to itself. A finished background agent's notice
 /// carries its whole report, paragraphs and all, so these are recognised by
