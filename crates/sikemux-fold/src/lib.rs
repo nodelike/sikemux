@@ -15,7 +15,7 @@ mod own;
 mod parse;
 pub mod pickers;
 mod prompt;
-pub use prompt::{is_agent_letter, is_envelope_title, sent_spans, SentNames};
+pub use prompt::{is_agent_letter, is_envelope_title, sent_spans, SentNames, SentSpanAnchor};
 mod row;
 mod send;
 mod servers;

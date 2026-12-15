@@ -5,6 +5,7 @@
 //! chat the core opens again first), the file as a path.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -35,7 +36,8 @@ use crate::drag::DraggedChat;
 use crate::icons::Icon;
 use crate::ui::{self, DockMenu, DockRow, DockScope};
 use crate::workbench::Workbench;
-use sikemux_view::chat::{AGENT_URI, EARLIER_URI, SKILL_URI};
+use sikemux_view::chat::{SentSpan, AGENT_URI, EARLIER_URI, SKILL_URI};
+use sikemux_view::sent::SentNames;
 
 const SHOWN: usize = 8;
 const MATES_SHOWN: usize = 200;
@@ -80,7 +82,7 @@ impl Own {
 }
 
 /// A word the caret is at the end of that starts with one of the menu's triggers.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Typed {
     trigger: char,
     /// Where the word starts, in bytes.
@@ -90,21 +92,75 @@ struct Typed {
 
 fn typed(text: &str, caret: usize) -> Option<Typed> {
     let before = text.get(..caret)?;
-    let start = before
+    let word_start = before
         .char_indices()
         .rfind(|(_, ch)| ch.is_whitespace())
         .map_or(0, |(at, ch)| at + ch.len_utf8());
-    let (head, word) = before.split_at_checked(start)?;
-    let mut word = word.chars();
-    let trigger = word
+    let word = before.get(word_start..)?;
+    let offset = word
+        .char_indices()
+        .find(|(_, ch)| !matches!(ch, '(' | '[' | '{' | '"' | '\'' | '*' | '_'))
+        .map(|(at, _)| at)?;
+    let mut start = word_start + offset;
+    let mut slice = before.get(start..)?;
+    if let Some((slash_at, _)) = slice.char_indices().rfind(|(_, ch)| *ch == '/') {
+        let after_slash = slice.get(slash_at + 1..)?;
+        if after_slash.starts_with('@') && slice.starts_with('@') {
+            start += slash_at + 1;
+            slice = after_slash;
+        }
+    }
+    let (head, rest) = before.split_at_checked(start)?;
+    debug_assert_eq!(rest, slice);
+    let mut chars = rest.chars();
+    let trigger = chars
         .next()
         .filter(|first| matches!(first, '@' | '+' | '/' | '#' | '!' | '&' | '$'))
         .filter(|&first| first != '/' || head.trim().is_empty())?;
     Some(Typed {
         trigger,
         start,
-        needle: word.as_str().to_owned(),
+        needle: chars.as_str().to_owned(),
     })
+}
+
+/// Whether `name` matches a typed `@` query by full prefix or any word-start prefix.
+pub(crate) fn matches_mention_query(name: &str, needle: &str) -> bool {
+    let query = needle.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    lower.starts_with(&query)
+        || lower
+            .split_whitespace()
+            .any(|word| word.starts_with(&query))
+}
+
+/// Canonical context URI carried by a draft agent, earlier chat, or skill token.
+fn context_uri(id: &str) -> Option<String> {
+    if let Some(agent) = id.strip_prefix(AGENT) {
+        return Some(format!("{AGENT_URI}{agent}"));
+    }
+    if let Some(chat) = id.strip_prefix(EARLIER) {
+        return Some(format!("{EARLIER_URI}{chat}"));
+    }
+    if let Some(skill) = id.strip_prefix(SKILL) {
+        return Some(format!("{SKILL_URI}{skill}"));
+    }
+    None
+}
+
+pub(crate) fn contains_mention(text: &str, written: &str) -> bool {
+    sikemux_view::sent::contains_token(text, written)
+}
+
+pub(crate) fn find_mention_ranges(text: &str, written: &str) -> Vec<Range<usize>> {
+    sikemux_view::sent::find_token_ranges(text, written)
+}
+
+pub(crate) fn resolve_sent_spans(text: &str, names: SentNames<'_>) -> Vec<SentSpan> {
+    sikemux_view::sent::sent_spans(text, names)
 }
 
 /// The word the person is writing in `draft`; a pill's own words are not one.
@@ -297,19 +353,7 @@ impl Composing {
                 if !paths.iter().any(|held| held == path) {
                     paths.push(path.to_owned());
                 }
-            } else if let Some(uri) = token
-                .id()
-                .strip_prefix(AGENT)
-                .map(|agent| format!("{AGENT_URI}{agent}"))
-                .or_else(|| {
-                    let chat = token.id().strip_prefix(EARLIER)?;
-                    Some(format!("{EARLIER_URI}{chat}"))
-                })
-                .or_else(|| {
-                    let skill = token.id().strip_prefix(SKILL)?;
-                    Some(format!("{SKILL_URI}{skill}"))
-                })
-            {
+            } else if let Some(uri) = context_uri(token.id().as_ref()) {
                 if !context.iter().any(|item: &ChatContext| item.uri == uri) {
                     context.push(ChatContext {
                         uri,
@@ -733,7 +777,7 @@ impl Workbench {
             let closed = closed.await.unwrap_or_default();
             let named: Vec<Choice> = closed
                 .into_iter()
-                .filter(|closed| closed.name.to_lowercase().starts_with(&wanted))
+                .filter(|closed| matches_mention_query(&closed.name, &wanted))
                 .take(SHOWN)
                 .map(|closed| Choice::Earlier {
                     cli: closed.provider,
@@ -1136,7 +1180,7 @@ fn mate_rank(name: &str, project: &str, needle: &str) -> Option<u8> {
         return Some(1);
     }
     if let Some((agent_q, project_q)) = needle.split_once([':', '/']) {
-        let agent_ok = agent_q.is_empty() || name.starts_with(agent_q);
+        let agent_ok = agent_q.is_empty() || matches_mention_query(&name, agent_q);
         let project_ok = project_q.is_empty() || project.contains(project_q);
         if agent_ok && project_ok {
             let exact_agent = !agent_q.is_empty() && name == agent_q;
@@ -1153,14 +1197,17 @@ fn mate_rank(name: &str, project: &str, needle: &str) -> Option<u8> {
         }
         return None;
     }
-    if project == needle {
+    if name.split_whitespace().any(|word| word.starts_with(needle)) {
         return Some(2);
     }
-    if project.starts_with(needle) {
+    if project == needle {
         return Some(3);
     }
-    if project.contains(needle) {
+    if project.starts_with(needle) {
         return Some(4);
+    }
+    if project.contains(needle) {
+        return Some(5);
     }
     None
 }
@@ -1463,6 +1510,9 @@ pub fn dock(
 mod tests {
     use super::*;
     use crate::hosts::Place;
+    use gpui_kit::base::input::InputContent;
+    use sikemux_view::chat::{SentChipKind, SentContext, WOKEN_URI};
+    use sikemux_view::sent::{is_token_boundary, SentSpanAnchor};
     use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
     fn fake_row(id: &str, name: Option<&str>, project: &str, chief: bool) -> (String, AgentRow) {
@@ -1623,6 +1673,186 @@ mod tests {
     }
 
     #[test]
+    fn multi_word_display_names_are_not_truncated_in_sent_spans() {
+        let context = [
+            SentContext::new(format!("{AGENT_URI}chief-1"), "@Chief on throne".to_owned()),
+            SentContext::new(
+                format!("{WOKEN_URI}eng-2"),
+                "@Platform Eng · Deploy train".to_owned(),
+            ),
+            SentContext::new(
+                format!("{AGENT_URI}priya-3"),
+                "@Priya Nair is an agent in another project, core, not the person.".to_owned(),
+            ),
+        ];
+        let text = "Ask @Chief on throne, (@Platform Eng), and @Priya Nair.";
+        let spans = resolve_sent_spans(
+            text,
+            SentNames {
+                context: &context,
+                ..Default::default()
+            },
+        );
+        let chips: Vec<(&str, SentChipKind, Option<&str>)> = spans
+            .iter()
+            .filter_map(|span| {
+                let chip = span.chip.as_ref()?;
+                Some((span.text.as_str(), chip.kind, chip.carried.as_deref()))
+            })
+            .collect();
+        assert_eq!(
+            chips,
+            vec![
+                (
+                    "@Chief on throne",
+                    SentChipKind::Agent,
+                    Some("sikemux://agent/chief-1"),
+                ),
+                (
+                    "@Platform Eng",
+                    SentChipKind::Agent,
+                    Some("sikemux://woken/eng-2"),
+                ),
+                (
+                    "@Priya Nair",
+                    SentChipKind::Agent,
+                    Some("sikemux://agent/priya-3"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn trailing_punctuation_and_chained_mentions_keep_exact_boundaries() {
+        let agents = [
+            ("Chief on throne".to_owned(), "chief".to_owned()),
+            ("Robin".to_owned(), "robin".to_owned()),
+        ];
+        let text =
+            "(@Chief on throne), @Chief on throne's fix! _@Robin_? @Chief on throne/@Robin: done.";
+        let spans = resolve_sent_spans(
+            text,
+            SentNames {
+                agents: &agents,
+                ..Default::default()
+            },
+        );
+        let matched: Vec<&str> = spans
+            .iter()
+            .filter(|span| span.chip.is_some())
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(
+            matched,
+            vec![
+                "@Chief on throne",
+                "@Chief on throne",
+                "@Robin",
+                "@Chief on throne",
+                "@Robin",
+            ]
+        );
+        let rebuilt: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(rebuilt, text);
+    }
+
+    #[test]
+    fn boundary_checks_reject_emails_domains_and_longer_identifiers() {
+        let text = "email@Robin.com @Robin.com @Robinson @Robin2 @Robin_2 @Robin-bot user_@Robin foo-@Robin @Robin/pkg node_modules/@Robin @Platform Engineer";
+        assert!(!contains_mention(text, "@Robin"));
+        assert!(!contains_mention(text, "@Platform Eng"));
+        assert!(find_mention_ranges(text, "@Robin").is_empty());
+
+        let mixed = "email@Robin.com and @Robinson, but ping @Robin and (@Robin).";
+        let ranges = find_mention_ranges(mixed, "@Robin");
+        let hits: Vec<Option<&str>> = ranges
+            .iter()
+            .map(|range| mixed.get(range.clone()))
+            .collect();
+        assert_eq!(hits, vec![Some("@Robin"), Some("@Robin")]);
+        assert_eq!(ranges, vec![40..46, 52..58]);
+        assert!(is_token_boundary(mixed, 40, 46));
+        assert!(!is_token_boundary(mixed, 5, 11));
+        assert!(!is_token_boundary(mixed, 20, 26));
+    }
+
+    #[test]
+    fn anchored_spans_from_draft_tokens_disambiguate_nature_worker_collisions() {
+        let raw = "  🚀 Ask @Robin and @Chief on throne!  ";
+        let robin_at = raw.find("@Robin").expect("@Robin");
+        let chief_at = raw.find("@Chief on throne").expect("@Chief on throne");
+        let content = InputContent::new(raw)
+            .with_token(
+                robin_at..robin_at + "@Robin".len(),
+                InlineToken::new(format!("{AGENT}explicit-robin"), "@Robin"),
+            )
+            .expect("robin token")
+            .with_token(
+                chief_at..chief_at + "@Chief on throne".len(),
+                InlineToken::new(format!("{AGENT}chief-1"), "@Chief on throne"),
+            )
+            .expect("chief token");
+
+        let leading = raw.len() - raw.trim_start().len();
+        let trimmed = raw.trim();
+        let anchors: Vec<SentSpanAnchor> = content
+            .tokens()
+            .iter()
+            .filter_map(|span| {
+                let uri = context_uri(span.token().id().as_ref())?;
+                Some(SentSpanAnchor {
+                    start: span.range().start - leading,
+                    end: span.range().end - leading,
+                    uri,
+                })
+            })
+            .collect();
+        assert_eq!(anchors.len(), 2);
+        assert_eq!(
+            trimmed.get(anchors[0].start..anchors[0].end),
+            Some("@Robin")
+        );
+        assert_eq!(anchors[0].uri, "sikemux://agent/explicit-robin");
+        assert_eq!(
+            trimmed.get(anchors[1].start..anchors[1].end),
+            Some("@Chief on throne")
+        );
+        assert_eq!(anchors[1].uri, "sikemux://agent/chief-1");
+
+        // Even with a colliding ambient NATURE worker named Robin and a shorter Chief,
+        // the anchored byte ranges bind directly to the explicit URIs.
+        let spans = resolve_sent_spans(
+            trimmed,
+            SentNames {
+                context: &[
+                    SentContext::new(format!("{AGENT_URI}explicit-robin"), "@Robin".to_owned()),
+                    SentContext::new(format!("{AGENT_URI}chief-1"), "@Chief on throne".to_owned()),
+                ],
+                agents: &[
+                    ("Robin".to_owned(), "nature-robin".to_owned()),
+                    ("Chief".to_owned(), "ambient-chief".to_owned()),
+                ],
+                anchors: &anchors,
+                ..Default::default()
+            },
+        );
+        let carried: Vec<(&str, &str)> = spans
+            .iter()
+            .filter_map(|span| {
+                let uri = span.chip.as_ref()?.carried.as_deref()?;
+                Some((span.text.as_str(), uri))
+            })
+            .collect();
+        assert_eq!(
+            carried,
+            vec![
+                ("@Robin", "sikemux://agent/explicit-robin"),
+                ("@Chief on throne", "sikemux://agent/chief-1"),
+            ]
+        );
+    }
+
+    #[test]
     fn current_project_stays_first_and_self_is_excluded() {
         // `nameable_by` always delivers the current project's rows first.
         let nameable = vec![
@@ -1667,6 +1897,66 @@ mod tests {
         assert_eq!(
             mate_ids(&self_name),
             vec![("other-suzi", "Suzi", "moodboard-studio")]
+        );
+    }
+
+    #[test]
+    fn typed_trigger_handles_opening_punctuation_and_rejects_emails_or_midline_slash() {
+        assert_eq!(
+            typed("(@Chi", 5),
+            Some(Typed {
+                trigger: '@',
+                start: 1,
+                needle: "Chi".to_owned(),
+            })
+        );
+        assert_eq!(
+            typed("(_@Plat", 7),
+            Some(Typed {
+                trigger: '@',
+                start: 2,
+                needle: "Plat".to_owned(),
+            })
+        );
+        assert_eq!(
+            typed("@Azuma/@Swe", 11),
+            Some(Typed {
+                trigger: '@',
+                start: 7,
+                needle: "Swe".to_owned(),
+            })
+        );
+        assert_eq!(typed("email@Robin", 11), None);
+        assert_eq!(typed("node_modules/@scope", 19), None);
+        assert_eq!(typed("(/side", 6), None);
+        assert_eq!(
+            typed("  /side", 7),
+            Some(Typed {
+                trigger: '/',
+                start: 2,
+                needle: "side".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn mention_query_matches_multi_word_names_on_word_boundaries() {
+        assert!(matches_mention_query("Chief on throne", "chief"));
+        assert!(matches_mention_query("Chief on throne", "throne"));
+        assert!(matches_mention_query("Platform Eng", "eng"));
+        assert!(!matches_mention_query("Robin", "bin"));
+
+        let nameable = vec![
+            fake_row("chief-1", Some("Chief on throne"), "sikemux", true),
+            fake_row("eng-2", Some("Platform Eng"), "core", false),
+        ];
+        assert_eq!(
+            mate_ids(&ranked_mates("self", "throne", nameable.clone())),
+            vec![("chief-1", "Chief on throne", "sikemux")]
+        );
+        assert_eq!(
+            mate_ids(&ranked_mates("self", "throne:sike", nameable)),
+            vec![("chief-1", "Chief on throne", "sikemux")]
         );
     }
 }

@@ -82,6 +82,23 @@ fn real_code_spans_links_and_non_mentions_stay_code() {
     assert!(chips_in(&rich, &chips, None).is_empty());
 }
 
+#[test]
+fn multi_word_mentions_and_identifier_boundaries_match_cleanly() {
+    let rich = paragraph(json!([
+        "Ask @Chief on throne, (@Platform Eng)/@Robin's PR; ignore @Robin_2 @Robin-bot @Robin.com user_@Robin."
+    ]));
+    let chips = vec![
+        chip("@Chief on throne"),
+        chip("@Platform Eng"),
+        chip("@Robin"),
+    ];
+    let matched: Vec<&str> = chips_in(&rich, &chips, None)
+        .into_iter()
+        .filter_map(|(range, _)| rich.text.get(range))
+        .collect();
+    assert_eq!(matched, vec!["@Chief on throne", "@Platform Eng", "@Robin"]);
+}
+
 #[gpui::test]
 fn clipped_images_past_budget_do_not_oscillate_tall_preview(cx: &mut gpui::TestAppContext) {
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -526,11 +526,31 @@ pub(super) fn chips_in(
                 .chars()
                 .next_back()
                 .is_none_or(|letter| match letter {
-                    '/' => mention_before_slash(before),
+                    '/' => {
+                        bare_mention
+                            && (mention_before_slash(before)
+                                || before.strip_suffix('/').is_some_and(|head| {
+                                    let head = head.trim_end_matches(|c: char| {
+                                        matches!(c, ')' | ']' | '}' | '"' | '\'' | '_' | '*')
+                                    });
+                                    chips.iter().any(|other| {
+                                        other.written.starts_with('@')
+                                            && head.ends_with(other.written.as_ref())
+                                    })
+                                }))
+                    }
+                    '_' | '-' => before
+                        .get(..before.len() - letter.len_utf8())
+                        .and_then(|head| head.chars().next_back())
+                        .is_none_or(|prev| !prev.is_alphanumeric()),
                     letter => !letter.is_alphanumeric(),
                 })
                 && after.chars().next().is_none_or(|letter| match letter {
-                    '/' => after.get(1..).is_some_and(|rest| rest.starts_with('@')),
+                    '/' => bare_mention && after.get(1..).is_some_and(|rest| rest.starts_with('@')),
+                    '_' | '-' | '.' => after
+                        .get(letter.len_utf8()..)
+                        .and_then(|tail| tail.chars().next())
+                        .is_none_or(|next| !next.is_alphanumeric()),
                     letter => !letter.is_alphanumeric(),
                 });
             let in_code = code.iter().any(|(code, marks)| {
