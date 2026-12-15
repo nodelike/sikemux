@@ -93,6 +93,7 @@ impl RenderOnce for FindField {
                 IconButton::new("find-field-close", Icon::Close, t!("Close"))
                     .small()
                     .bare()
+                    .focusable(false)
                     .on_click(move |_, window, cx| close(window, cx)),
             )
     }
