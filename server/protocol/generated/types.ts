@@ -359,6 +359,10 @@ export interface DeviceRegistration {
   channel?: Channel;
   /** A client whose join tickets say it never signs for the person. Once set it stays set. */
   handsOnly?: boolean;
+  /** Device keys this client retired locally without reaching the server, so registering on the same account takes them off it. */
+  replaces?: DeviceKey[];
+  /** A hash identifying this app installation on this physical device, so reinstalling or rotating keys replaces the prior entry on the same account. */
+  installationId?: string;
   nonce: string;
   signature: string;
 }

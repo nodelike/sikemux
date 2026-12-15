@@ -218,7 +218,7 @@ describe("PUT /v1/devices/{key}/push", () => {
     expect((await storedTokens()).map((row) => row.token)).toEqual(["fcm-new"]);
   });
 
-  it("moves a token that another phone had to this one", async () => {
+  it("moves a token that another phone had to this one and revokes the stale duplicate", async () => {
     const before = await registered(app, "user_a", "client", {
       sessionId: "sess_phone",
     });
@@ -232,6 +232,38 @@ describe("PUT /v1/devices/{key}/push", () => {
     expect(await storedTokens()).toMatchObject([
       { device_key: after.key, token: "fcm-reinstalled" },
     ]);
+    const list = await body(
+      await call("/v1/devices", await phoneToken("user_a")),
+      "DeviceList",
+    );
+    expect(list.devices.map((d) => d.key)).toEqual([after.key]);
+    const events = await database.pool.query<{
+      type: string;
+      subject: string;
+      reason: string | null;
+    }>("select type, subject, reason from events order by id");
+    expect(events.rows).toContainEqual({
+      type: "device.revoked",
+      subject: before.key,
+      reason: "signed_out",
+    });
+  });
+
+  it("moves a token across accounts without removing the other account's device", async () => {
+    const userAPhone = await registered(app, "user_a", "client");
+    const userBPhone = await registered(app, "user_b", "client");
+    await putToken("user_a", userAPhone, "fcm-shared-handset");
+    expect(
+      (await putToken("user_b", userBPhone, "fcm-shared-handset")).status,
+    ).toBe(200);
+    expect(await storedTokens()).toMatchObject([
+      { device_key: userBPhone.key, token: "fcm-shared-handset" },
+    ]);
+    const listA = await body(
+      await call("/v1/devices", await phoneToken("user_a")),
+      "DeviceList",
+    );
+    expect(listA.devices.map((d) => d.key)).toEqual([userAPhone.key]);
   });
 
   it("refuses a signature that is not the phone's", async () => {

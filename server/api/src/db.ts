@@ -207,6 +207,11 @@ export interface Tables {
     >;
     /** Its join tickets say it never signs for the person. */
     hands_only: ColumnType<boolean, boolean | undefined, boolean>;
+    installation_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     sign_in_session: ColumnType<
       string | null,
       string | null | undefined,

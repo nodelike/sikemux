@@ -79,6 +79,8 @@ pub async fn device_join_ticket(core: &Core, params: JoinTicketParams) -> CoreRe
         platform: params.platform,
         channel: None,
         hands_only: crate::server::remote::asks_in_window().then_some(true),
+        replaces: None,
+        installation_id: None,
         nonce: params.nonce,
         signature: params.signature,
     };

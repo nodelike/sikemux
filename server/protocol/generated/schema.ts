@@ -588,6 +588,19 @@ export const schema = {
             "A client whose join tickets say it never signs for the person. Once set it stays set.",
           type: "boolean",
         },
+        replaces: {
+          description:
+            "Device keys this client retired locally without reaching the server, so registering on the same account takes them off it.",
+          type: "array",
+          items: { $ref: "#/$defs/DeviceKey" },
+          maxItems: 8,
+        },
+        installationId: {
+          description:
+            "A hash identifying this app installation on this physical device, so reinstalling or rotating keys replaces the prior entry on the same account.",
+          type: "string",
+          pattern: "^[0-9a-f]{64}$",
+        },
         nonce: { type: "string", pattern: "^[0-9a-f]{64}$" },
         signature: { type: "string", pattern: "^[0-9a-f]{128}$" },
       },

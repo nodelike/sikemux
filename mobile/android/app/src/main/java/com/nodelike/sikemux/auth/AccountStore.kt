@@ -123,12 +123,14 @@ class AccountStore(
     }
 
     suspend fun signOut() {
-        try {
-            api.removeDevice(signer.key)
-        } catch (ignored: AccountProblem) {
-            Unit
-        }
-        signOutHere(confirmed = true)
+        val confirmed =
+            try {
+                api.removeDevice(signer.key)
+                true
+            } catch (ignored: AccountProblem) {
+                false
+            }
+        signOutHere(confirmed = confirmed)
     }
 
     suspend fun signOutHere(
@@ -304,6 +306,7 @@ class AccountStore(
             }
             val challenge = api.challenge()
             val signature = signer.signRegistration(challenge.nonce, current.id)
+            val replaces = signer.replacedKeys().filter { it != signer.key }.takeIf { it.isNotEmpty() }
             val phone =
                 api.register(
                     DeviceRegistration(
@@ -311,10 +314,13 @@ class AccountStore(
                         role = DeviceRole.Client,
                         name = signer.name.take(MAX_NAME),
                         platform = DevicePlatform.Android,
+                        replaces = replaces,
+                        installationId = signer.installationId,
                         nonce = challenge.nonce,
                         signature = signature,
                     ),
                 )
+            if (replaces != null) signer.clearReplacedKeys(replaces)
             attempt = 0
             mutableState.update { AccountState.SignedIn(profile, Registration.Registered, signedInHosts(it)) }
             parseIsoEpochMs(phone.createdAt)?.let(mutablePhoneRegistered::tryEmit)

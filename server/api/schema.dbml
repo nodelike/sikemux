@@ -47,9 +47,11 @@ Table devices {
   followed_at timestamptz
   vault_pq_key text [note: '(vault_pq_key IS NULL) OR ((vault_pq_key ~ \'^[A-Za-z0-9_-]+$\') AND (length(vault_pq_key) = 1579))']
   vault_pq_key_signature text [note: '(vault_pq_key_signature IS NULL) OR ((vault_pq_key_signature ~ \'^[A-Za-z0-9_-]+$\') AND (length(vault_pq_key_signature) = 86))']
+  installation_id text [note: 'installation_id ~ \'^[0-9a-f]{64}$\'']
 
   indexes {
     (user_id, created_at) [name: 'devices_by_user', note: 'created_at desc']
+    (user_id, platform, installation_id) [name: 'devices_by_user_installation', note: 'where ((role = \'client\') AND (installation_id IS NOT NULL))']
     sign_in_session [name: 'devices_sign_in_session', note: 'where (sign_in_session IS NOT NULL)']
   }
 
