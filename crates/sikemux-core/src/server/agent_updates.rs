@@ -235,7 +235,8 @@ fn installer_command(script: &str) -> sikemux_process::command::AsyncCommand {
     }
     #[cfg(not(windows))]
     {
-        let mut command = Command::into_async(user_environment::agent_command("/bin/sh"));
+        let mut command =
+            Command::into_async(user_environment::agent_command_in_own_cgroup("/bin/sh"));
         command.args(["-c", script]);
         command
     }
@@ -408,7 +409,8 @@ fn set(core: &Core, kind: &str, updating: Option<Updating>) {
 async fn run(core: &Core, def: &AgentEntry, program: &Path) -> Result<(), String> {
     let command = match (def.update, def.install_command()) {
         (Some(args), _) => {
-            let mut command = Command::into_async(user_environment::agent_command(program));
+            let mut command =
+                Command::into_async(user_environment::agent_command_in_own_cgroup(program));
             command.args(args);
             command
         }
