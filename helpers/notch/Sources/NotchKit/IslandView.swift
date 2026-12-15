@@ -23,7 +23,7 @@ struct IslandView: View {
         .scaleEffect(island.pullScale, anchor: .top)
         .animation(.smooth, value: island.pull)
         .preferredColorScheme(.dark)
-        .environment(\.faceMotion, store.view.faceStyle.motion)
+        .environment(\.faceMotion, store.faceMotion)
         .onChange(of: store.entries) { _, entries in island.entriesChanged(entries) }
         .onChange(of: store.devices) { _, devices in island.devicesChanged(devices) }
         .onChange(of: store.calls.map(\.id), initial: true) { _, ids in island.callsChanged(ids) }
@@ -233,7 +233,7 @@ struct ClosedWings: View {
                             .matchedGeometryEffect(id: entry.id, in: marks)
                     }
                     if shown.count > 3 {
-                        Text("+\(shown.count - 3)")
+                        Text(verbatim: "+\(shown.count - 3)")
                             .font(Theme.ui(10.5, .semibold))
                             .foregroundStyle(Theme.inkDim)
                             .padding(.leading, 9)
@@ -251,7 +251,7 @@ struct ClosedWings: View {
                         } else {
                             HStack(spacing: Self.countGap) {
                                 if group.mark.showsCount(group.count) {
-                                    Text("\(group.count)").font(Theme.ui(12, .semibold)).monospacedDigit().foregroundStyle(Theme.ink)
+                                    Text(verbatim: "\(group.count)").font(Theme.ui(12, .semibold)).monospacedDigit().foregroundStyle(Theme.ink)
                                 }
                                 switch group.mark {
                                 case .mark(let mark): StateMark(mark: mark)

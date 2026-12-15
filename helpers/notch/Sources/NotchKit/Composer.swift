@@ -236,7 +236,7 @@ struct PickerMenu: View {
             }
         case .project:
             let current = island.project ?? store.defaultProject
-            all = store.view.workspace.projects.map { project in
+            all = store.projects.map { project in
                 Row(id: project.id, label: project.name, selected: project == current) { island.project = project }
             }
         }

@@ -34,6 +34,9 @@ final class CoreLink {
     private var nextRequest: UInt64 = 1
     private var replies: [UInt64: Reply] = [:]
     private var closed = false
+    private let pendingViewLock = NSLock()
+    private var pendingView: DeviceView?
+    private var viewFlushScheduled = false
 
     init(socket: String) {
         socketPath = socket
@@ -187,15 +190,42 @@ final class CoreLink {
             reply(.failure(.refused(message.message ?? "the core refused")))
         case "event":
             guard let event = message.event else { return }
-            DispatchQueue.main.async { self.onEvent?(event) }
+            if case .deviceView(let view) = event {
+                enqueueView(view)
+            } else {
+                DispatchQueue.main.async { self.onEvent?(event) }
+            }
         default:
             break
+        }
+    }
+
+    /// Keeps only the newest snapshot until the main queue catches up, so burst
+    /// updates from streaming agents or wake do not replay stale views back-to-back.
+    private func enqueueView(_ view: DeviceView) {
+        pendingViewLock.lock()
+        pendingView = view
+        let shouldSchedule = !viewFlushScheduled
+        if shouldSchedule { viewFlushScheduled = true }
+        pendingViewLock.unlock()
+        guard shouldSchedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingViewLock.lock()
+            let latest = self.pendingView
+            self.pendingView = nil
+            self.viewFlushScheduled = false
+            self.pendingViewLock.unlock()
+            if let latest { self.onEvent?(.deviceView(view: latest)) }
         }
     }
 
     private func finish(_ reason: String?) {
         guard !closed else { return }
         closed = true
+        pendingViewLock.lock()
+        pendingView = nil
+        pendingViewLock.unlock()
         source?.cancel()
         source = nil
         if fd >= 0 {

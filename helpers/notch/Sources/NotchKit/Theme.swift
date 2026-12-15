@@ -33,25 +33,61 @@ enum Theme {
         LinearGradient(colors: [accent, command, danger, warn, live, accent], startPoint: .leading, endPoint: .trailing)
     }
 
+    private struct ItalicKey: Hashable {
+        let name: String
+        let size: CGFloat
+    }
+
+    private static let fontLock = NSLock()
     private static var registered = false
+    private static var registeredFonts: Set<String> = []
+    private static var italicFonts: [ItalicKey: Font] = [:]
 
     /// Loads Figtree from `directory`, or else from the helper app's own resources;
     /// without either the island falls back to the system face.
     static func registerFonts(in directory: String?) {
+        fontLock.lock()
         guard !registered,
               let directory = directory ?? Bundle.main.resourceURL?.appendingPathComponent("Fonts").path
-        else { return }
+        else {
+            fontLock.unlock()
+            return
+        }
         registered = true
+        fontLock.unlock()
+
+        var loaded: Set<String> = []
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
         for name in names where name.hasSuffix(".ttf") {
             let url = URL(fileURLWithPath: directory).appendingPathComponent(name)
-            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+            var error: Unmanaged<CFError>?
+            let ok = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
+            let alreadyRegistered = (error?.takeRetainedValue() as Error?)
+                .map { ($0 as NSError).code == CTFontManagerError.alreadyRegistered.rawValue } ?? false
+            guard ok || alreadyRegistered,
+                  let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor]
+            else { continue }
+            for descriptor in descriptors {
+                if let postScript = CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute) as? String {
+                    loaded.insert(postScript)
+                }
+            }
         }
+        fontLock.lock()
+        registeredFonts.formUnion(loaded)
+        fontLock.unlock()
+    }
+
+    private static func hasRegisteredFont(_ name: String) -> Bool {
+        fontLock.lock()
+        let ok = registeredFonts.contains(name)
+        fontLock.unlock()
+        return ok
     }
 
     static func ui(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         let name = uiFontName(weight)
-        if NSFont(name: name, size: size) != nil {
+        if hasRegisteredFont(name) {
             return .custom(name, fixedSize: size)
         }
         return .system(size: size, weight: weight)
@@ -59,14 +95,33 @@ enum Theme {
 
     static func uiItalic(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         let name = uiFontName(weight)
+        guard hasRegisteredFont(name) else {
+            return .system(size: size, weight: weight).italic()
+        }
+        let key = ItalicKey(name: name, size: size)
+        fontLock.lock()
+        if let cached = italicFonts[key] {
+            fontLock.unlock()
+            return cached
+        }
+        fontLock.unlock()
+
+        let font: Font
         if let base = NSFont(name: name, size: size) {
             // Bundled Figtree has no italic faces; NSFont's matrix encodes size in m11/m22.
             let oblique = AffineTransform(m11: size, m12: 0, m21: size * 0.2, m22: size, tX: 0, tY: 0)
             if let slanted = NSFont(descriptor: base.fontDescriptor.withMatrix(oblique), size: 0) {
-                return Font(slanted)
+                font = Font(slanted)
+            } else {
+                font = .system(size: size, weight: weight).italic()
             }
+        } else {
+            font = .system(size: size, weight: weight).italic()
         }
-        return .system(size: size, weight: weight).italic()
+        fontLock.lock()
+        italicFonts[key] = font
+        fontLock.unlock()
+        return font
     }
 
     private static func uiFontName(_ weight: Font.Weight) -> String {

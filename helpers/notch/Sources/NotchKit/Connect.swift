@@ -18,7 +18,7 @@ struct ConnectCard: View {
                             .frame(width: 36, height: 36)
                             .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(device.name.isEmpty ? "A device" : device.name) wants to connect")
+                            Text(verbatim: "\(device.name.isEmpty ? "A device" : device.name) wants to connect")
                                 .font(Theme.ui(14, .semibold))
                                 .foregroundStyle(Theme.ink)
                                 .lineLimit(1)

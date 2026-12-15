@@ -4,16 +4,18 @@ import SwiftUI
 struct Working: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.scenePhase) private var phase
     private static let periods: [Double] = [1.2, 1.58, 0.9, 1.4, 1.05, 1.3, 0.95, 1.5, 1.15]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: still)) { timeline in
+        let paused = still || phase != .active
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: paused)) { timeline in
             let time = timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, _ in
                 for (index, period) in Self.periods.enumerated() {
                     let rect = CGRect(x: Double(index % 3) * 5, y: Double(index / 3) * 5, width: 3.5, height: 3.5)
                     context.opacity =
-                        still
+                        paused
                         ? 1 : Self.opacity(time, period: period, delay: Double(index * 230 % Int(period * 1000)) / 1000)
                     context.fill(Path(roundedRect: rect, cornerRadius: 0.75), with: .color(palette.live))
                 }

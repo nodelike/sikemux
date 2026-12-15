@@ -278,7 +278,7 @@ struct CallCard: View {
                 Button { store.focus(about.agentId) } label: {
                     HStack(spacing: 4) {
                         Text("about").foregroundStyle(Theme.inkDim)
-                        Text("@\(about.name)").font(Theme.ui(12, .medium)).foregroundStyle(Theme.inkSoft)
+                        Text(verbatim: "@\(about.name)").font(Theme.ui(12, .medium)).foregroundStyle(Theme.inkSoft)
                     }
                 }
                 .plainButton()

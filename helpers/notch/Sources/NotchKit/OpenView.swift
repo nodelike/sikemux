@@ -21,7 +21,7 @@ struct OpenHeader: View {
             } label: {
                 HStack(spacing: 6) {
                     Text("Agents").foregroundStyle(island.tab == .inbox ? Theme.ink : Theme.inkDim)
-                    Text("\(store.entries.count)").foregroundStyle(island.tab == .inbox ? Theme.inkDim : Theme.inkFaint).monospacedDigit()
+                    Text(verbatim: "\(store.entries.count)").foregroundStyle(island.tab == .inbox ? Theme.inkDim : Theme.inkFaint).monospacedDigit()
                 }
                 .font(Theme.ui(12, .semibold))
                 .padding(.horizontal, 11)
@@ -111,7 +111,7 @@ struct AgentList: View {
     private static let chrome: CGFloat = 110
 
     var body: some View {
-        if store.entries.isEmpty && store.calls.isEmpty && store.view.busy == nil {
+        if store.entries.isEmpty && store.calls.isEmpty && store.busy == nil {
             VStack(spacing: 14) {
                 Text("No agents open").font(Theme.ui(13)).foregroundStyle(Theme.inkDim)
                 Button {
@@ -137,7 +137,7 @@ struct AgentList: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     CallsInList(store: store, island: island, width: listWidth)
-                    if let busy = store.view.busy {
+                    if let busy = store.busy {
                         BusyRow(store: store, busy: busy)
                     }
                     ForEach(store.entries) { entry in
@@ -284,13 +284,13 @@ struct RowLine: View {
             if (entry.host != nil && !entry.reachable) || entry.leadName != nil || entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.mark != .idle || entry.teamNeedsYou {
                 HStack(spacing: 8) {
                     if let host = entry.host, !entry.reachable {
-                        Text("\(host) away").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
+                        Text(verbatim: "\(host) away").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
                     }
                     if let leadName = entry.leadName {
-                        Text("@\(leadName) ›").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
+                        Text(verbatim: "@\(leadName) ›").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
                     }
                     if let name = entry.name, !entry.isChief {
-                        Text("@\(name)").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
+                        Text(verbatim: "@\(name)").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
                     }
                     if entry.subagents > 0 { SubagentCount(count: entry.subagents) }
                     if entry.tasks > 0 { ShellCount(count: entry.tasks) }
@@ -391,20 +391,20 @@ struct DropTargets: View {
             target("new") {
                 IconView(icon: Icons.plus, size: 20).foregroundStyle(Theme.ink)
                 Text("New agent with this file").font(Theme.ui(13, .semibold)).foregroundStyle(Theme.ink)
-                Text("\(agentName(island.provider)) in \(island.project?.name ?? store.defaultProject?.name ?? "a project")")
+                Text(verbatim: "\(agentName(island.provider)) in \(island.project?.name ?? store.defaultProject?.name ?? "a project")")
                     .font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim)
             }
             if let asking, let question = asking.question {
                 target(Self.answering) {
                     AgentLook(entry: asking, size: 20)
-                    Text("Answer \(agentName(asking.provider))").font(Theme.ui(13, .semibold)).foregroundStyle(Theme.ink)
+                    Text(verbatim: "Answer \(agentName(asking.provider))").font(Theme.ui(13, .semibold)).foregroundStyle(Theme.ink)
                     Text(Markdown.plainLine(question.text)).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim).lineLimit(1)
                 }
             }
             if let recent, recent.id != asking?.id {
                 target(recent.id) {
                     AgentLook(entry: recent, size: 20)
-                    Text("Send to \(agentName(recent.provider))").font(Theme.ui(13, .semibold)).foregroundStyle(Theme.ink)
+                    Text(verbatim: "Send to \(agentName(recent.provider))").font(Theme.ui(13, .semibold)).foregroundStyle(Theme.ink)
                     Text(recent.title).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim).lineLimit(1)
                 }
             }

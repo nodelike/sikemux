@@ -884,7 +884,7 @@ struct MarkdownView: View {
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("\(item.number).")
+                        Text(verbatim: "\(item.number).")
                             .font(Theme.ui(style.size))
                             .monospacedDigit()
                             .foregroundStyle(Theme.inkDim)
