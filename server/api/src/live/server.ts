@@ -1,8 +1,8 @@
 import type { Server } from "node:http";
 
 import type { Verifier } from "../auth.ts";
-import { teamActive } from "../billing/team.ts";
 import type { Database } from "../db.ts";
+import type { ServerExtension } from "../extension.ts";
 import type { RateLimiter } from "../limits.ts";
 import type { Logger } from "../log.ts";
 import type { Pusher } from "../push/send.ts";
@@ -30,6 +30,7 @@ interface LiveServices {
   /** Told of every account change the hub hears of. */
   watchers?: AccountWatcher[];
   options?: Partial<LiveOptions>;
+  extension?: ServerExtension | undefined;
 }
 
 export interface Live {
@@ -49,8 +50,9 @@ export function attachLive(server: Server, services: LiveServices): Live {
   let stopping = false;
   const broadcasts = new Set<Promise<void>>();
   const hub = new Hub(options, (userId) => {
-    if (stopping) return;
-    const task = broadcastHostPresence(database.db, hub, userId, () => stopping)
+    if (stopping || !services.extension?.onHostPresenceChanged) return;
+    const task = services.extension
+      .onHostPresenceChanged(database.db, hub, userId, () => stopping)
       .catch((error: unknown) =>
         log.warn({ err: error }, "broadcasting host presence failed"),
       )
@@ -75,6 +77,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
     options,
     pusher: services.pusher,
     lastSeen,
+    extension: services.extension,
   };
   const sockets = routeSockets(server, {
     path: LIVE_PATH,
@@ -127,38 +130,4 @@ export function attachLive(server: Server, services: LiveServices): Live {
       listener = undefined;
     },
   };
-}
-
-async function broadcastHostPresence(
-  db: Database["db"],
-  hub: Hub,
-  userId: string,
-  isStopping: () => boolean,
-) {
-  const peers = await db
-    .selectFrom("org_users as self")
-    .innerJoin("orgs", "orgs.id", "self.org_id")
-    .innerJoin("org_users as peer", (join) =>
-      join
-        .onRef("peer.org_id", "=", "self.org_id")
-        .onRef("peer.user_id", "!=", "self.user_id"),
-    )
-    .select([
-      "self.org_id as org",
-      "self.id as member",
-      "peer.user_id as peerUserId",
-    ])
-    .where("self.user_id", "=", userId)
-    .where(teamActive)
-    .execute();
-  if (isStopping() || peers.length === 0) return;
-  const online = hub.hasHost(userId);
-  for (const { org, member, peerUserId } of peers) {
-    hub.notifyHostPresence(peerUserId, {
-      type: "presence",
-      org,
-      member,
-      online,
-    });
-  }
 }

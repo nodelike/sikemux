@@ -17,6 +17,7 @@ import {
   type Identity,
 } from "../auth.ts";
 import { registerDevice, signInOf } from "../devices/register.ts";
+import type { ServerExtension } from "../extension.ts";
 import { badRequest, notFound, type ApiFailure } from "../http.ts";
 import type { Places } from "../places.ts";
 
@@ -217,6 +218,7 @@ export async function pollSignIn(
 export async function finishSignIn(
   db: Kysely<Tables>,
   finish: HostSignInFinish,
+  extension?: ServerExtension,
 ) {
   const row = await waiting(db, finish.code);
   if (!row?.approved_by) throw gone();
@@ -238,6 +240,7 @@ export async function finishSignIn(
       nonce: finish.nonce,
       signature: finish.signature,
     },
+    extension,
   );
   await db
     .deleteFrom("host_sign_ins")

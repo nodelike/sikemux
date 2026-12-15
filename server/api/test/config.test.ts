@@ -17,9 +17,7 @@ const minimal = {
   JOIN_SIGNING_KEY_FILE: keyFile,
 };
 
-const proofKey = "ab".repeat(32);
 const releaseKeys = {
-  ADDRESS_PROOF_KEY: proofKey,
   CLERK_SECRET_KEY: "sk_live_abc",
 };
 const releaseMinimal = { ...minimal, ...releaseKeys };
@@ -34,7 +32,6 @@ describe("loadConfig", () => {
       featureStash: true,
       featureHooks: true,
       pagePreviewEnabled: true,
-      resend: null,
     });
   });
 
@@ -88,25 +85,6 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "99" })).toThrow(
       "TRUSTED_PROXY_HOPS must be between 0 and 32",
     );
-  });
-
-  it("reads optional Resend settings with the default sender", () => {
-    expect(
-      loadConfig({ ...minimal, RESEND_API_KEY: "re_test_123" }).resend,
-    ).toEqual({
-      apiKey: "re_test_123",
-      from: "Sikemux <invites@sikemux.com>",
-    });
-    expect(
-      loadConfig({
-        ...minimal,
-        RESEND_API_KEY: "re_test_123",
-        RESEND_FROM: "Team <team@sikemux.com>",
-      }).resend,
-    ).toEqual({
-      apiKey: "re_test_123",
-      from: "Team <team@sikemux.com>",
-    });
   });
 
   it("refuses secrets that are not Clerk's", () => {

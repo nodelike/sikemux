@@ -14,15 +14,10 @@ import {
   type ReviewAccount,
 } from "./account/review-sign-in.ts";
 import type { ClerkBackend } from "./account/clerk.ts";
-import { foldRoutes } from "./account/fold.ts";
 import { accountRoutes } from "./account/routes.ts";
-import { workAddressRoutes } from "./account/work-addresses.ts";
-import type { WorkGoogle } from "./account/work-google.ts";
 import { SignatureReplayStore, type Verifier } from "./auth.ts";
 import type { Database } from "./db.ts";
-import { allowanceRoutes } from "./billing/host.ts";
-import { billingProviderRoutes, billingRoutes } from "./billing/routes.ts";
-import type { BillingProvider } from "./billing/provider.ts";
+import type { ServerExtension } from "./extension.ts";
 import type { BugBot } from "./bugs/githubApp.ts";
 import {
   bugReportRoutes,
@@ -54,12 +49,6 @@ import type { Logger } from "./log.ts";
 import { networkRoutes } from "./network/routes.ts";
 import type { OauthBroker } from "./oauth-broker/providers.ts";
 import { oauthBrokerRoutes } from "./oauth-broker/routes.ts";
-import { membershipRoutes } from "./orgs/host.ts";
-import { orgLogoRoutes } from "./orgs/logo.ts";
-import type { InviteMailer } from "./orgs/mail.ts";
-import { invitePreviewRoutes, orgRoutes } from "./orgs/routes.ts";
-import { orgVaultRoutes } from "./orgvault/routes.ts";
-import { shareRoutes } from "./orgs/shares.ts";
 import type { Places } from "./places.ts";
 import type { PushSettings } from "./push/settings.ts";
 import { relayAccessRoutes, type RelayAccess } from "./relay/access.ts";
@@ -68,7 +57,6 @@ import { stashRoutes } from "./stash/routes.ts";
 import { updateRoutes } from "./updates/routes.ts";
 import { vaultRoutes } from "./vault/routes.ts";
 import { modRoutes } from "./mods/routes.ts";
-import { orgModRoutes } from "./mods/org.ts";
 import type { Previews } from "./pages/preview/previews.ts";
 import { previewRoutes } from "./pages/preview/routes.ts";
 import { pageRoutes } from "./pages/routes.ts";
@@ -82,10 +70,6 @@ export interface Services {
   /** The API's own public origin, which webhook addresses start with. */
   apiOrigin: string;
   verifier: Verifier;
-  /** The key proven work addresses are hashed with, or null when ADDRESS_PROOF_KEY is not set. */
-  addressProofKey: Buffer | null;
-  /** Google, for proving a work address; null when its client is not set up. */
-  workGoogle: WorkGoogle | null;
   limiter: RateLimiter;
   /** Number of trusted reverse proxies appending to X-Forwarded-For (defaults to 1). */
   trustedProxyHops?: number;
@@ -127,10 +111,6 @@ export interface Services {
   hookHosts: HookHosts;
   /** Which devices are connected to /v1/live now. */
   presence: Presence;
-  /** The TXT records at a DNS name, each one's strings joined; throws when the lookup fails. */
-  txtRecords: (name: string) => Promise<string[]>;
-  /** Sends org invite emails via Resend; null when RESEND_API_KEY is unset. */
-  inviteMail: InviteMailer | null;
   /** Stateless OAuth broker for non-DCR Remote MCP providers. */
   oauthBroker: OauthBroker;
   /** GitHub App client for filing bug reports; null when SIKEMUX_BUG_BOT_* is unset. */
@@ -141,11 +121,8 @@ export interface Services {
   bugPow: PowManager;
   /** Verifies Cloudflare Turnstile tokens for web /bug reports; null when unset. */
   turnstile: TurnstileVerifier | null;
-  billing: {
-    /** Null when BILLING_PROVIDER is not set, and buying or changing anything answers unavailable. */
-    provider: BillingProvider | null;
-    live: boolean;
-  };
+  /** Optional additive extension (e.g. commercial org/team/billing layer). */
+  extension?: ServerExtension | undefined;
 }
 
 export function createApp(services: Services) {
@@ -174,7 +151,7 @@ export function createApp(services: Services) {
   // Senders such as GitHub post every account's webhooks from a few addresses, so each webhook
   // has its own limit instead of the address's.
   app.route("/v1/hooks", hookReceiveRoutes(services));
-  app.route("/v1/billing/provider", billingProviderRoutes(services));
+  services.extension?.registerPreLimitRoutes?.(app, services);
   app.use(limit<Env>(limiter, "address", 1800, clientAddress));
   app.route("/internal/shared-pages", previewRoutes(services));
   app.use(
@@ -189,7 +166,7 @@ export function createApp(services: Services) {
         "sentry-trace",
         "baggage",
         "x-page-proof",
-        "x-org-vault-generation",
+        ...(services.extension?.extraCorsHeaders ?? []),
       ],
       exposeHeaders: ["etag", "x-request-id"],
       maxAge: 600,
@@ -199,14 +176,11 @@ export function createApp(services: Services) {
   app.route("/v1/stash", stashRoutes(services));
   // A vault rotation carries every entry sealed again, so the vault limits its own bodies too.
   app.route("/v1/vault", vaultRoutes(services));
-  app.route("/v1/orgs/:orgId/vault", orgVaultRoutes(services));
-  // A logo is a picture, so its route limits its own body too.
-  app.route("/v1/orgs/:orgId/logo", orgLogoRoutes(services));
   // A push carries many sealed documents and a mod's files are uploaded, so mods limit their own bodies too.
   app.route("/v1/mods", modRoutes(services));
-  app.route("/v1/orgs/:orgId/mods", orgModRoutes(services));
   // A shared page is uploaded whole, so pages limit their own bodies too.
   app.route("/v1/pages", pageRoutes(services));
+  services.extension?.registerRawBodyRoutes?.(app, services);
   app.use(limitBody());
 
   app.route("/v1/health", healthRoutes(database));
@@ -216,30 +190,21 @@ export function createApp(services: Services) {
   app.route("/v1/mac-sign-ins", macSignInRoutes(services));
   app.route("/v1/review-sign-in", reviewSignInRoutes(services));
   app.route("/v1/account/profile", profileRoutes(services));
-  app.route("/v1/account/allowance", allowanceRoutes(services));
   app.route("/v1/account/followed-releases", followedRoutes(services));
-  app.route("/v1/account/orgs", membershipRoutes(services));
-  const { shares, tickets } = shareRoutes(services);
-  app.route("/v1/account/shares", shares);
-  app.route("/v1/account/peer-tickets", tickets);
-  app.route("/v1/account/work-addresses", workAddressRoutes(services));
-  app.route("/v1/account", foldRoutes(services));
+  services.extension?.registerRoutes?.(app, services);
   app.route("/v1/account", accountRoutes(services));
-  app.route("/v1/orgs/join/preview", invitePreviewRoutes(services));
-  app.route("/v1/orgs", orgRoutes(services));
   app.route(
     "/v1/webhooks",
     clerkWebhookRoutes(
       database,
       webhookSecret,
-      services.billing.provider,
       services.clerk,
       services.review,
       services.stash,
+      services.extension,
     ),
   );
   app.route("/v1/hooks", hookRoutes(services));
-  app.route("/v1/billing", billingRoutes(services));
   app.route("/v1/bug-reports", bugReportRoutes(services));
   app.route("/v1/oauth/broker", oauthBrokerRoutes(services));
   app.route("/updates", updateRoutes(limiter));

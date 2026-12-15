@@ -6,7 +6,7 @@ import type { Tables } from "./db.ts";
 export type Actor =
   `user:${string}` | `device:${string}` | "clerk" | "system" | "deploy";
 
-export type AuditAction =
+export type CoreAuditAction =
   | "device.registered"
   | "device.updated"
   | "device.renamed"
@@ -22,10 +22,6 @@ export type AuditAction =
   | "account.apple_revoked"
   | "account.apple_revoke_failed"
   | "account.purged"
-  | "account.folded"
-  | "account.work_address_proven"
-  | "account.work_address_removed"
-  | "account.work_sign_in_removed"
   | "webhook.user_deleted"
   | "webhook.user_merged"
   | "update.published"
@@ -44,55 +40,10 @@ export type AuditAction =
   | "vault.personal_doc_put"
   | "vault.personal_doc_removed"
   | "vault.host_mode"
-  | "org_vault.created"
-  | "org_vault.host_vouched"
-  | "org_vault.host_let_in"
-  | "org_vault.key_added"
-  | "org_vault.rotated"
-  | "org_vault.entry_written"
-  | "org_vault.entry_removed"
-  | "org_vault.remade"
-  | "mods.purged"
-  | "org_mods.purged"
-  | "billing.checkout_opened"
-  | "billing.subscription_changed"
-  | "billing.change_taken_back"
-  | "billing.subscription_canceled"
-  | "billing.subscription_resumed"
-  | "billing.subscription_paused"
-  | "billing.subscription_resume_set"
-  | "billing.refund_requested"
-  | "org.created"
-  | "org.deleted"
-  | "org.renamed"
-  | "org.logo_changed"
-  | "org.logo_removed"
-  | "org.joined"
-  | "org.left"
-  | "org.member_removed"
-  | "org.role_changed"
-  | "org.invite_created"
-  | "org.invite_revoked"
-  | "org.team_created"
-  | "org.team_renamed"
-  | "org.team_deleted"
-  | "org.team_member_added"
-  | "org.team_member_removed"
-  | "org.domain_added"
-  | "org.domain_verified"
-  | "org.domain_joining_changed"
-  | "org.domain_ours_changed"
-  | "org.domain_removed"
-  | "org.repo_rule_added"
-  | "org.repo_rule_removed"
-  | "org.repo_request_created"
-  | "org.repo_request_approved"
-  | "org.repo_request_denied"
-  | "org.policy_changed"
-  | "org.seat_moved"
-  | "share.added"
-  | "share.moved"
-  | "share.removed";
+  | "mods.purged";
+
+/** Core audit actions plus any namespaced action registered by an extension. */
+export type AuditAction = CoreAuditAction | (string & {});
 
 interface AuditEntry {
   /** The account it happened to, or null for what belongs to none. */

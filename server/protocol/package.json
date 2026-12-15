@@ -7,7 +7,9 @@
     ".": "./src/index.ts",
     "./avatar": "./src/avatar.ts",
     "./stash": "./src/stash.ts",
-    "./release.json": "./src/release.json"
+    "./release.json": "./src/release.json",
+    "./routes.json": "./routes.json",
+    "./vectors/join.json": "./vectors/join.json"
   },
   "scripts": {
     "generate": "node scripts/generate.mjs",

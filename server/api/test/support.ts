@@ -8,7 +8,6 @@ import { inject } from "vitest";
 
 import joinVector from "../../protocol/vectors/join.json" with { type: "json" };
 import { createApp, type Services } from "../src/app.ts";
-import { StandInProvider } from "../src/billing/stand-in.ts";
 import { createPowManager } from "../src/bugs/routes.ts";
 import {
   DEFAULT_BUG_REPORT_CHANNELS,
@@ -108,8 +107,6 @@ export function testApp(
     appOrigin: APP_ORIGIN,
     apiOrigin: "https://api.sikemux.com",
     verifier,
-    addressProofKey: null,
-    workGoogle: null,
     limiter,
     relayAccess: new RelayAccess(database.db),
     clerk: null,
@@ -126,8 +123,6 @@ export function testApp(
     previews: null,
     hookHosts: new HookHosts(),
     presence: new Presence(),
-    txtRecords: async () => [],
-    inviteMail: null,
     oauthBroker: createOauthBroker({}, "https://api.sikemux.com"),
     bugBot: null,
     bugReportGate: {
@@ -136,10 +131,6 @@ export function testApp(
     },
     bugPow: createPowManager({ secret: Buffer.alloc(32, 7), difficulty: 4 }),
     turnstile: null,
-    billing: {
-      provider: new StandInProvider("https://api.sikemux.com"),
-      live: false,
-    },
     ...services,
   });
 }

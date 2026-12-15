@@ -100,7 +100,11 @@ export function macSignInRoutes({
   verifier,
   limiter,
   macSignIn,
-}: Pick<Services, "database" | "verifier" | "limiter" | "macSignIn">) {
+  extension,
+}: Pick<
+  Services,
+  "database" | "verifier" | "limiter" | "macSignIn" | "extension"
+>) {
   const perAddress = (name: string, perMinute: number) =>
     limit<Env>(limiter, name, perMinute, clientAddress);
   const traded = new Map<string, number>();
@@ -154,6 +158,7 @@ export function macSignInRoutes({
         db,
         { userId, via: "mac", issuedAt: signedInAt, macSignIn: true },
         { ...host, role: "host", nonce },
+        extension,
       );
       c.get("log").info(
         { key: row.key, added },

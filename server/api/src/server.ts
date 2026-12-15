@@ -1,4 +1,3 @@
-import { resolveTxt } from "node:dns/promises";
 import { mkdirSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import type { Server } from "node:http";
@@ -6,15 +5,9 @@ import type { Duplex } from "node:stream";
 
 import { appleSignIn } from "./account/apple.ts";
 import { clerkMacSignIn } from "./devices/mac-sign-in.ts";
-import { workGoogle } from "./account/work-google.ts";
 import { clerkBackend } from "./account/clerk.ts";
 import { sweepClerk } from "./account/clerk-sweeper.ts";
 import { ReviewAccount } from "./account/review-sign-in.ts";
-import { makeDueCalls } from "./billing/calls.ts";
-import { sweepDeletedBilling } from "./billing/deleted.ts";
-import { PaddleProvider } from "./billing/paddle.ts";
-import { PaddleApi } from "./billing/paddle-api.ts";
-import { endSandboxPlans } from "./billing/sandbox.ts";
 import { GitHubBugBot } from "./bugs/githubApp.ts";
 import {
   cloudflareTurnstileVerifier,
@@ -29,6 +22,7 @@ import {
 } from "./auth.ts";
 import type { Config } from "./config.ts";
 import { openDatabase } from "./db.ts";
+import type { ServerExtension } from "./extension.ts";
 import { RateLimiter } from "./limits.ts";
 import { HookHosts } from "./hooks/hosts.ts";
 import { attachHooks } from "./hooks/server.ts";
@@ -37,7 +31,6 @@ import { attachLive } from "./live/server.ts";
 import { createOauthBroker } from "./oauth-broker/providers.ts";
 import { openPreviews } from "./pages/preview/previews.ts";
 import { PageViewBatcher } from "./pages/store.ts";
-import { resendInviteMailer } from "./orgs/mail.ts";
 import { NO_PLACES, openPlaces } from "./places.ts";
 import type { Logger } from "./log.ts";
 import { ApnsProvider } from "./push/apns.ts";
@@ -47,7 +40,6 @@ import { RelayAccess } from "./relay/access.ts";
 import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
 import { R2Client } from "./storage/r2.ts";
-import { StandInProvider } from "./billing/stand-in.ts";
 
 /** How long a stop waits for requests in flight before closing them anyway. */
 const DRAIN_MS = 25_000;
@@ -55,7 +47,11 @@ const DRAIN_MS = 25_000;
 const GOODBYE_MS = 1_000;
 const SWEEP_MS = 60_000;
 
-export async function startServer(config: Config, log: Logger) {
+export async function startServer(
+  config: Config,
+  log: Logger,
+  extension?: ServerExtension,
+) {
   const database = openDatabase(config.databaseUrl, log);
   const verifier = clerkVerifier({
     issuer: config.clerkIssuer,
@@ -165,9 +161,6 @@ export async function startServer(config: Config, log: Logger) {
     log.info(
       "PAGE_PREVIEW_ENABLED is off: shared page titles and preview metadata are suppressed",
     );
-  const inviteMail = config.resend ? resendInviteMailer(config.resend) : null;
-  if (!inviteMail)
-    log.warn("RESEND_API_KEY is not set: email org invites answer unavailable");
   const configuredBrokerProviders = Object.keys(config.oauthBroker);
   if (configuredBrokerProviders.length > 0)
     log.info(
@@ -206,34 +199,13 @@ export async function startServer(config: Config, log: Logger) {
   const presence = config.presenceLiveOnly
     ? new Presence({ reconnectMs: 0, seenMs: 0 })
     : new Presence();
-  const billing = config.billing;
-  const provider =
-    billing.provider === "stand-in"
-      ? new StandInProvider(config.apiOrigin)
-      : billing.provider === "paddle"
-        ? new PaddleProvider({
-            api: new PaddleApi(billing.paddleKey, log),
-            apiOrigin: config.apiOrigin,
-            log,
-          })
-        : null;
-  if (provider instanceof PaddleProvider)
-    log.info(
-      { sandbox: provider.sandbox },
-      provider.sandbox
-        ? "billing goes through Paddle's sandbox"
-        : "billing goes through Paddle's live account",
-    );
-  if (provider instanceof PaddleProvider && !provider.sandbox)
-    await endSandboxPlans(database.db, log);
+  await extension?.onStart?.(database, log);
   const app = createApp({
     database,
     log,
     appOrigin: config.appOrigin,
     apiOrigin: config.apiOrigin,
     verifier,
-    addressProofKey: config.addressProofKey,
-    workGoogle: config.workGoogle ? workGoogle(config.workGoogle) : null,
     oauthBroker,
     bugBot,
     bugReportGate: config.bugReportGate,
@@ -261,10 +233,7 @@ export async function startServer(config: Config, log: Logger) {
     pageViews,
     hookHosts,
     presence,
-    txtRecords: async (name) =>
-      (await resolveTxt(name)).map((chunks) => chunks.join("")),
-    inviteMail,
-    billing: { provider, live: config.billing.live },
+    extension,
   });
   const server = serve(
     { fetch: app.fetch, hostname: config.host, port: config.port },
@@ -302,6 +271,7 @@ export async function startServer(config: Config, log: Logger) {
     pusher,
     presence,
     watchers: [shares, relayAccess, ...(hooks ? [hooks] : []), standing],
+    extension,
   });
   let sweeping = false;
   const sweep = setInterval(() => {
@@ -309,23 +279,14 @@ export async function startServer(config: Config, log: Logger) {
     sweeping = true;
     Promise.all([
       clerk &&
-        sweepClerk(database.db, clerk, config.addressProofKey, log).catch(
-          (error: unknown) =>
-            log.error({ err: error }, "retrying calls to Clerk failed"),
+        sweepClerk(database.db, clerk, log).catch((error: unknown) =>
+          log.error({ err: error }, "retrying calls to Clerk failed"),
         ),
-      provider &&
-        makeDueCalls(database.db, provider, log).catch((error: unknown) =>
-          log.error(
-            { err: error },
-            "making the calls billing owes the payment provider failed",
-          ),
+      extension
+        ?.onSweep?.(database, log)
+        .catch((error: unknown) =>
+          log.error({ err: error }, "extension background sweep failed"),
         ),
-      sweepDeletedBilling(database.db, provider, log).catch((error: unknown) =>
-        log.error(
-          { err: error },
-          "ending deleted accounts' billing with the payment provider failed",
-        ),
-      ),
       purgeTakenSignatures(database.db, log).catch((error: unknown) =>
         log.error({ err: error }, "purging expired auth signatures failed"),
       ),

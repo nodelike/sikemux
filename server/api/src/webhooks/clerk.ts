@@ -6,11 +6,8 @@ import { markDeleted } from "../account/deletion.ts";
 import { mergeAccount } from "../account/merge.ts";
 import type { ReviewAccount } from "../account/review-sign-in.ts";
 import { audit } from "../audit.ts";
-import { makeDueCalls } from "../billing/calls.ts";
-import { followAddress } from "../billing/customers.ts";
-import { endDeletedBilling } from "../billing/deleted.ts";
-import type { BillingProvider } from "../billing/provider.ts";
 import type { Database } from "../db.ts";
+import type { ServerExtension } from "../extension.ts";
 import { ApiFailure, type Env, badRequest, unauthorized } from "../http.ts";
 import { alertStaff } from "../sentry.ts";
 import type { StashFiles } from "../stash/files.ts";
@@ -84,10 +81,10 @@ const CLERK_USER_ID = /^user_[A-Za-z0-9]+$/;
 export function clerkWebhookRoutes(
   { db }: Database,
   secret: string | null,
-  provider: BillingProvider | null,
   clerk: ClerkBackend | null,
   review: ReviewAccount | null,
   stash: StashFiles | null = null,
+  extension?: ServerExtension,
 ) {
   const seen = new SeenIds();
   return new Hono<Env>().post("/clerk", async (c) => {
@@ -146,11 +143,15 @@ export function clerkWebhookRoutes(
       await reloadReview(targetUserId, sourceUserId);
 
       const log = c.get("log");
-      const result = await mergeAccount(db, {
-        sourceUserId,
-        targetUserId,
-        messageId: id,
-      });
+      const result = await mergeAccount(
+        db,
+        {
+          sourceUserId,
+          targetUserId,
+          messageId: id,
+        },
+        extension,
+      );
 
       if (!result.alreadyMerged) {
         if (result.sourceWasDeleted)
@@ -173,13 +174,12 @@ export function clerkWebhookRoutes(
             "Merged two accounts with separate active plans",
             { conflicts: result.billingConflicts },
           );
-          await endDeletedBilling(db, provider, log, sourceUserId);
         }
-        if (provider) {
-          await makeDueCalls(db, provider, log);
-          if (clerk)
-            await followAddress(db, provider, clerk, log, targetUserId);
-        }
+        await extension?.onAfterMergeAccount?.(db, clerk, log, {
+          sourceUserId,
+          targetUserId,
+          billingConflicts: result.billingConflicts,
+        });
         log.info(
           {
             targetUserId,
@@ -210,8 +210,7 @@ export function clerkWebhookRoutes(
     await reloadReview(userId);
 
     if (event.type === "user.updated") {
-      if (provider && clerk)
-        await followAddress(db, provider, clerk, c.get("log"), userId);
+      await extension?.onClerkUserUpdated?.(db, clerk, c.get("log"), userId);
       seen.remember(id);
       return c.body(null, 204);
     }
@@ -225,8 +224,9 @@ export function clerkWebhookRoutes(
         deletedInClerk: true,
       },
       stash,
+      extension,
     );
-    await endDeletedBilling(db, provider, c.get("log"), userId);
+    await extension?.onAfterDeleteAccount?.(db, c.get("log"), userId);
     await audit(db, {
       userId,
       actor: "clerk",
