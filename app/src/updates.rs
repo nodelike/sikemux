@@ -51,6 +51,7 @@ static WAITING_FOR_IDLE: AtomicBool = AtomicBool::new(false);
 static WAITING_FOR_KEYS_REST: AtomicBool = AtomicBool::new(false);
 
 static USER_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static CHECKING_REQUIRED: AtomicBool = AtomicBool::new(false);
 
 /// Starts the app again, once however many times it is asked.
 pub(crate) fn restart_once(cx: &mut App) {
@@ -307,6 +308,14 @@ struct WaitingForIdle;
 impl Drop for WaitingForIdle {
     fn drop(&mut self) {
         WAITING_FOR_IDLE.store(false, Ordering::SeqCst);
+    }
+}
+
+struct CheckingRequired;
+
+impl Drop for CheckingRequired {
+    fn drop(&mut self) {
+        CHECKING_REQUIRED.store(false, Ordering::SeqCst);
     }
 }
 
@@ -704,14 +713,50 @@ pub fn required(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEle
                 .disabled(!pressable)
                 .on_click(cx.listener(|bench, _, _, cx| install_now(bench, cx)))
         }
-        None => ui::Button::new(
-            "required-check",
-            t!("Check for updates"),
-            ui::Variant::Primary,
-        )
-        .on_click(cx.listener(|bench, _, _, _| {
-            Target::here(&bench.asks).call_typed::<call::UpdateCheck>(NoParams {});
-        })),
+        None => {
+            let checking = CHECKING_REQUIRED.load(Ordering::SeqCst);
+            ui::Button::new(
+                "required-check",
+                if checking {
+                    t!("Checking…")
+                } else {
+                    t!("Check for updates")
+                },
+                ui::Variant::Primary,
+            )
+            .disabled(checking)
+            .on_click(cx.listener(|bench, _, _, cx| {
+                if CHECKING_REQUIRED.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                bench.redraw(crate::workbench::PartSet::SHELL, cx);
+                let checked =
+                    Target::here(&bench.asks).request_typed::<call::UpdateCheck>(NoParams {});
+                let guard = CheckingRequired;
+                cx.spawn(async move |bench, cx| {
+                    let result = checked.await;
+                    drop(guard);
+                    let _ = bench.update(cx, |bench, cx| {
+                        match result {
+                            Ok(status) => {
+                                observe_status(&status);
+                                bench.reads.update = Some(status);
+                            }
+                            Err(error) => {
+                                bench.notify(crate::toast::error(error), cx);
+                            }
+                        }
+                        bench.redraw(
+                            crate::workbench::PartSet::SIDE
+                                | crate::workbench::PartSet::STAGE
+                                | crate::workbench::PartSet::SHELL,
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            }))
+        }
     };
     Some(
         div()

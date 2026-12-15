@@ -14,7 +14,7 @@ use sikemux_calls::params::NoParams;
 use sikemux_view::device::Flag;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::prefs::UpdateChannel;
-use sikemux_view::updates::UpdateState;
+use sikemux_view::updates::{UpdateState, UpdateStatus};
 
 use crate::icons::Icon;
 use crate::screens::whats_new::RELEASES;
@@ -25,7 +25,7 @@ use crate::theme::{Tokens, SPACE_1H, SPACE_2, SPACE_3H, SPACE_4, TEXT_2XS_H, TEX
 use crate::toast;
 use crate::ui;
 use crate::ui::Clicks;
-use crate::workbench::Workbench;
+use crate::workbench::{PartSet, Workbench};
 
 /// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
@@ -161,12 +161,44 @@ pub fn render(
         .update
         .as_ref()
         .filter(|status| status.updates || status.install_command.is_some());
+    let checking = pages.checking_update;
+    let pending =
+        status.filter(|status| crate::updates::is_pending_for(status, env!("CARGO_PKG_VERSION")));
     let checked = status.map(|status| {
-        let busy = matches!(
-            status.state,
-            UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
-        );
-        let (tone, last): (ui::Tone, SharedString) =
+        let (tone, last): (ui::Tone, SharedString) = if checking {
+            (ui::Tone::Pending, t!("Checking…").into())
+        } else if let Some(pending) = pending.filter(|pending| pending.state == UpdateState::Failed)
+        {
+            (
+                ui::Tone::Failed,
+                t!(
+                    "v{version} did not install: {error}",
+                    version = crate::updates::available_version(pending),
+                    error = pending.error.as_deref().unwrap_or(t!("unknown error"))
+                )
+                .into(),
+            )
+        } else if let Some(pending) = pending.filter(|pending| {
+            matches!(
+                pending.state,
+                UpdateState::Downloading | UpdateState::Installing
+            )
+        }) {
+            (
+                ui::Tone::Pending,
+                crate::updates::install_button(pending).0.into(),
+            )
+        } else if let Some(pending) = pending.filter(|pending| pending.state == UpdateState::Ready)
+        {
+            (
+                ui::Tone::Ok,
+                t!(
+                    "Update v{version} is ready to install.",
+                    version = crate::updates::available_version(pending)
+                )
+                .into(),
+            )
+        } else {
             match status.checked.as_ref().and_then(|checked| {
                 let at = chrono::DateTime::from_timestamp_millis(checked.at as i64)?;
                 Some((checked, at))
@@ -197,44 +229,124 @@ pub fn render(
                         ),
                     }
                 }
-            };
-        let check = {
-            let this = this.clone();
-            ui::Button::new("update-check", t!("Check now"), ui::Variant::Outline)
-                .disabled(busy)
+            }
+        };
+        let check = match pending.filter(|pending| {
+            pending.updates
+                && pending.install_command.is_none()
+                && matches!(
+                    pending.state,
+                    UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
+                )
+        }) {
+            Some(pending) => {
+                let (label, pressable) = crate::updates::install_button(pending);
+                let variant = if pressable && pending.state == UpdateState::Ready {
+                    ui::Variant::Primary
+                } else {
+                    ui::Variant::Outline
+                };
+                let this = this.clone();
+                let mut button = ui::Button::new("update-header-action", label, variant)
+                    .disabled(!pressable)
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |bench, cx| crate::updates::install_now(bench, cx))
+                    });
+                if pending.state == UpdateState::Ready && pressable {
+                    button = button.icon(Icon::Refresh);
+                }
+                button
+            }
+            None => {
+                let this = this.clone();
+                ui::Button::new(
+                    "update-check",
+                    if checking {
+                        t!("Checking…")
+                    } else {
+                        t!("Check now")
+                    },
+                    ui::Variant::Outline,
+                )
+                .disabled(checking)
                 .on_click(move |_, _, cx| this.update(cx, check_now))
+            }
         };
         (tone, last, check)
     });
     let updates: AnyElement = match status {
         Some(status) => {
-            let by_hand = crate::updates::is_pending_for(status, env!("CARGO_PKG_VERSION"))
-                .then(|| crate::updates::by_installer(status))
-                .flatten()
-                .map(|(version, command)| {
+            let in_app = pending
+                .filter(|pending| pending.updates && pending.install_command.is_none())
+                .map(|pending| {
                     let this = this.clone();
-                    let about = t!(
-                        "Run this in a terminal to install it: {command}",
-                        command = command
-                    );
-                    let copy = ui::Button::new(
-                        "update-copy-command",
-                        t!("Copy command"),
-                        ui::Variant::Outline,
-                    )
-                    .on_click(move |_, _, cx| {
-                        this.update(cx, |bench, cx| {
-                            crate::updates::copy_install_command(bench, &command, cx)
-                        })
-                    });
+                    let version = crate::updates::available_version(pending);
+                    let about: SharedString = match pending.state {
+                        UpdateState::Failed => t!(
+                            "v{version} did not install: {error}",
+                            version = version,
+                            error = pending.error.as_deref().unwrap_or(t!("unknown error"))
+                        )
+                        .into(),
+                        UpdateState::Ready if pending.by_itself => t!(
+                            "It restarts once you leave the keys for 10 minutes; terminals and chats carry over."
+                        )
+                        .into(),
+                        _ => t!(
+                            "v{version} is out; you have v{current}.",
+                            version = version,
+                            current = pending.current
+                        )
+                        .into(),
+                    };
+                    let (label, pressable) = crate::updates::install_button(pending);
+                    let variant = if pressable
+                        && matches!(pending.state, UpdateState::Idle | UpdateState::Ready)
+                    {
+                        ui::Variant::Primary
+                    } else {
+                        ui::Variant::Outline
+                    };
+                    let action = ui::Button::new("update-install-now", label, variant)
+                        .disabled(!pressable)
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |bench, cx| crate::updates::install_now(bench, cx))
+                        });
                     rows::row_with(
                         None,
                         t!("Update v{version}", version = version),
-                        Some(about.into()),
-                        copy,
+                        Some(about),
+                        action,
                         cx,
                     )
                 });
+            let by_hand =
+                pending
+                    .and_then(crate::updates::by_installer)
+                    .map(|(version, command)| {
+                        let this = this.clone();
+                        let about = t!(
+                            "Run this in a terminal to install it: {command}",
+                            command = command
+                        );
+                        let copy = ui::Button::new(
+                            "update-copy-command",
+                            t!("Copy command"),
+                            ui::Variant::Outline,
+                        )
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |bench, cx| {
+                                crate::updates::copy_install_command(bench, &command, cx)
+                            })
+                        });
+                        rows::row_with(
+                            None,
+                            t!("Update v{version}", version = version),
+                            Some(about.into()),
+                            copy,
+                            cx,
+                        )
+                    });
             let automatic = status.automatic.map(|on| {
                 rows::row(
                     t!("Install updates automatically"),
@@ -257,6 +369,7 @@ pub fn render(
                     channel,
                     cx,
                 ))
+                .children(in_app)
                 .children(by_hand)
                 .into_any_element()
         }
@@ -509,37 +622,166 @@ fn help_link(
     .into_any_element()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CheckOutcome {
+    Info(String),
+    Success(String),
+    Error(String),
+}
+
+impl CheckOutcome {
+    fn into_toast(self) -> gpui_kit::component::notification::Notification {
+        match self {
+            Self::Info(message) => toast::info(message),
+            Self::Success(message) => toast::success(message),
+            Self::Error(message) => toast::error(message),
+        }
+    }
+}
+
+fn check_outcome(result: Result<&UpdateStatus, &str>, own: &str) -> CheckOutcome {
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => return CheckOutcome::Error(error.to_owned()),
+    };
+    let channel = match status.checked.as_ref().map(|checked| checked.channel) {
+        Some(UpdateChannel::Nightly) => t!("nightly"),
+        Some(UpdateChannel::Staff) => t!("staff"),
+        _ => t!("stable"),
+    };
+    let available = status
+        .available
+        .as_ref()
+        .map(|release| release.version.as_str())
+        .filter(|version| sikemux_corekit::build::older_version(own, version));
+    match available {
+        None => CheckOutcome::Info(t!(
+            "Sikemux is up to date on the {channel} channel.",
+            channel = channel
+        )),
+        Some(version) if status.install_command.is_some() => CheckOutcome::Success(t!(
+            "Update v{version} is out. Settings → About has the command that installs it.",
+            version = version
+        )),
+        Some(version) => match status.state {
+            UpdateState::Idle => CheckOutcome::Success(t!(
+                "Update v{version} is ready to install.",
+                version = version
+            )),
+            UpdateState::Downloading | UpdateState::Installing => CheckOutcome::Info(format!(
+                "v{version}: {}",
+                crate::updates::install_button(status).0
+            )),
+            UpdateState::Ready => CheckOutcome::Success(format!(
+                "v{version}: {}",
+                crate::updates::install_button(status).0
+            )),
+            UpdateState::Failed => CheckOutcome::Error(t!(
+                "v{version} did not install: {error}",
+                version = version,
+                error = status.error.as_deref().unwrap_or(t!("unknown error"))
+            )),
+        },
+    }
+}
+
 /// A check the person asked for, which says how it went, as on the Mac.
 fn check_now(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    let already = super::change_pages(bench, cx, |pages, _| {
+        std::mem::replace(&mut pages.checking_update, true)
+    });
+    if already == Some(true) {
+        return;
+    }
     let checked = Target::here(&bench.asks).request_typed::<call::UpdateCheck>(NoParams {});
     cx.spawn(async move |bench, cx| {
-        let note = match checked.await {
-            Ok(status) => {
-                let channel = match status.checked.as_ref().map(|checked| checked.channel) {
-                    Some(UpdateChannel::Nightly) => t!("nightly"),
-                    Some(UpdateChannel::Staff) => t!("staff"),
-                    _ => t!("stable"),
-                };
-                match status
-                    .available
-                    .as_ref()
-                    .map(|release| &release.version)
-                    .filter(|version| {
-                        sikemux_corekit::build::older_version(env!("CARGO_PKG_VERSION"), version)
-                    }) {
-                    None => toast::info(t!("Sikemux is up to date on the {channel} channel.", channel = channel)),
-                    Some(version) if status.install_command.is_some() => toast::success(
-                        t!("Update v{version} is out. Settings → About has the command that installs it.", version = version),
-                    ),
-                    Some(version) if status.state == UpdateState::Idle => {
-                        toast::success(t!("Update v{version} is ready to install.", version = version))
-                    }
-                    Some(_) => return,
-                }
+        let result = checked.await;
+        let _ = bench.update(cx, |bench, cx| {
+            super::change_pages(bench, cx, |pages, _| {
+                pages.checking_update = false;
+            });
+            if let Ok(status) = &result {
+                crate::updates::observe_status(status);
+                bench.reads.update = Some(status.clone());
+                bench.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
             }
-            Err(error) => toast::error(error),
-        };
-        let _ = bench.update(cx, |bench, cx| bench.notify(note, cx));
+            let note = check_outcome(
+                result.as_ref().map_err(String::as_str),
+                env!("CARGO_PKG_VERSION"),
+            )
+            .into_toast();
+            bench.notify(note, cx);
+        });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use sikemux_view::prefs::UpdateChannel;
+    use sikemux_view::updates::{UpdateCheck, UpdateRelease, UpdateState, UpdateStatus};
+
+    use super::{check_outcome, CheckOutcome};
+
+    fn status(state: UpdateState, available: Option<&str>) -> UpdateStatus {
+        UpdateStatus {
+            updates: true,
+            current: "0.6.4".into(),
+            checked: Some(UpdateCheck {
+                at: 1,
+                channel: UpdateChannel::Nightly,
+                error: None,
+            }),
+            available: available.map(|version| UpdateRelease {
+                version: version.into(),
+                notes: None,
+                date: None,
+                credits: None,
+            }),
+            state,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn check_outcome_reports_every_update_state_without_silent_drop() {
+        let up_to_date = status(UpdateState::Idle, None);
+        assert!(matches!(
+            check_outcome(Ok(&up_to_date), "0.6.4"),
+            CheckOutcome::Info(msg) if msg.contains("up to date") && msg.contains("nightly")
+        ));
+
+        let idle = status(UpdateState::Idle, Some("0.6.7-nightly.267"));
+        assert!(matches!(
+            check_outcome(Ok(&idle), "0.6.4"),
+            CheckOutcome::Success(msg) if msg.contains("0.6.7-nightly.267")
+        ));
+
+        let mut ready = status(UpdateState::Ready, Some("0.6.7-nightly.267"));
+        ready.by_itself = true;
+        assert!(matches!(
+            check_outcome(Ok(&ready), "0.6.4"),
+            CheckOutcome::Success(msg) if msg.contains("0.6.7-nightly.267") && msg.contains("Restart to update")
+        ));
+
+        let mut downloading = status(UpdateState::Downloading, Some("0.6.7-nightly.267"));
+        downloading.downloaded_bytes = 50;
+        downloading.total_bytes = Some(100);
+        assert!(matches!(
+            check_outcome(Ok(&downloading), "0.6.4"),
+            CheckOutcome::Info(msg) if msg.contains("0.6.7-nightly.267") && msg.contains("50%")
+        ));
+
+        let mut failed = status(UpdateState::Failed, Some("0.6.7-nightly.267"));
+        failed.error = Some("signature mismatch".into());
+        assert!(matches!(
+            check_outcome(Ok(&failed), "0.6.4"),
+            CheckOutcome::Error(msg) if msg.contains("signature mismatch")
+        ));
+
+        assert_eq!(
+            check_outcome(Err("network offline"), "0.6.4"),
+            CheckOutcome::Error("network offline".into())
+        );
+    }
 }

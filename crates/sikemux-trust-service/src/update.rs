@@ -22,6 +22,23 @@ use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
 use sikemux_trust::{spawn, Integrity, Start, Token};
 
 use crate::service::{quote, system_folder};
+use crate::staging::{cleanup_entries, create_staged_file};
+
+struct RemoveDirOnDrop(Option<PathBuf>);
+
+impl RemoveDirOnDrop {
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
 
 /// A mark older than this belongs to an install that never started the service again.
 const REOPEN_WITHIN: Duration = Duration::from_secs(10 * 60);
@@ -60,10 +77,12 @@ pub(crate) fn apply(
         .and_then(|opened| opened)
         .map_err(|error| format!("the installer: {error}"))?;
     let folder = updates()?;
-    let _ = fs::remove_dir_all(&folder);
-    fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    let copy = folder.join(update.file());
-    let mut written = File::create_new(&copy).map_err(|error| error.to_string())?;
+    let staged = create_staged_file(&folder, &update.file()).map_err(|error| error.to_string())?;
+    let stage_dir = staged.dir;
+    let copy = staged.file_path;
+    let mut cleanup = RemoveDirOnDrop(Some(stage_dir.clone()));
+    // Declared after `cleanup` so the file handle closes before `cleanup` removes `stage_dir`.
+    let mut written = staged.file;
     let copied = io::copy(&mut source.take(LARGEST_FILE + 1), &mut written)
         .map_err(|error| error.to_string())?;
     drop(written);
@@ -87,12 +106,13 @@ pub(crate) fn apply(
         serde_json::to_vec(&mark).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    let started = run_installer(&copy, &folder);
+    let started = run_installer(&copy, &stage_dir);
     drop(held);
     if let Err(error) = started {
         let _ = fs::remove_file(&mark_file);
         return Err(format!("the installer did not start: {error}"));
     }
+    cleanup.keep();
     Ok(())
 }
 
@@ -119,6 +139,7 @@ pub(crate) fn reopen_app(program: &Path) {
     let Ok(folder) = updates() else {
         return;
     };
+    cleanup_entries(&folder);
     let _ = fs::remove_dir_all(folder);
     let Ok(mark_file) = reopen_mark() else {
         return;

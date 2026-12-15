@@ -5,5 +5,7 @@
 mod pipe;
 #[cfg(windows)]
 pub mod service;
+#[cfg(any(windows, test))]
+mod staging;
 #[cfg(windows)]
 mod update;
