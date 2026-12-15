@@ -115,51 +115,109 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use std::fs::OpenOptions;
+    use std::fs::{File, OpenOptions};
     use std::io::Write;
     use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
 
     use super::{Changed, Pressure};
 
     /// Some task stalled on memory for half a second in two, the finest an
     /// unprivileged process may ask the kernel to watch.
-    const STALLED: &[u8] = b"some 500000 2000000\0";
-    const CALM_AFTER_MS: libc::c_int = 30_000;
+    const WARN_TRIGGER: &[u8] = b"some 500000 2000000\0";
+    /// All non-idle tasks stalled on memory for half a second in two: throttle
+    /// shared build jobs to one before systemd-oomd reaches its kill threshold.
+    const CRITICAL_TRIGGER: &[u8] = b"full 500000 2000000\0";
+    const CALM_AFTER: Duration = Duration::from_secs(30);
+
+    fn open_trigger(trigger: &[u8]) -> Option<File> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/proc/pressure/memory")
+            .ok()?;
+        file.write_all(trigger).ok()?;
+        Some(file)
+    }
 
     pub(super) fn watch(changed: Changed) {
         changed(Pressure::Normal);
         let _ = std::thread::Builder::new()
             .name("sikemux-memory".into())
             .spawn(move || {
-                let Ok(mut pressure) = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open("/proc/pressure/memory")
-                else {
+                let Some(warn) = open_trigger(WARN_TRIGGER) else {
                     return;
                 };
-                if pressure.write_all(STALLED).is_err() {
-                    return;
-                }
-                let mut short = false;
-                loop {
-                    let mut wait = libc::pollfd {
-                        fd: pressure.as_raw_fd(),
+                let critical = open_trigger(CRITICAL_TRIGGER);
+                let mut fds = vec![libc::pollfd {
+                    fd: warn.as_raw_fd(),
+                    events: libc::POLLPRI,
+                    revents: 0,
+                }];
+                if let Some(ref critical) = critical {
+                    fds.push(libc::pollfd {
+                        fd: critical.as_raw_fd(),
                         events: libc::POLLPRI,
                         revents: 0,
+                    });
+                }
+                let mut current = Pressure::Normal;
+                let mut warn_until: Option<Instant> = None;
+                let mut critical_until: Option<Instant> = None;
+                loop {
+                    let now = Instant::now();
+                    let next_deadline = [warn_until, critical_until]
+                        .into_iter()
+                        .flatten()
+                        .filter(|deadline| *deadline > now)
+                        .min();
+                    let timeout_ms = next_deadline.map_or(-1, |deadline| {
+                        let ms = deadline.saturating_duration_since(now).as_millis();
+                        i32::try_from(ms.max(1)).unwrap_or(i32::MAX)
+                    });
+                    for fd in &mut fds {
+                        fd.revents = 0;
+                    }
+                    // SAFETY: `fds` points to `fds.len()` valid pollfds.
+                    let ready = unsafe {
+                        libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms)
                     };
-                    // SAFETY: `wait` is one valid pollfd.
-                    let ready = unsafe { libc::poll(&mut wait, 1, CALM_AFTER_MS) };
-                    if ready < 0 || wait.revents & libc::POLLERR != 0 {
+                    if ready < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
                         return;
                     }
-                    if (ready > 0) != short {
-                        short = ready > 0;
-                        changed(if short {
-                            Pressure::Warn
-                        } else {
-                            Pressure::Normal
-                        });
+                    if fds.iter().any(|fd| fd.revents & libc::POLLERR != 0) {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if fds
+                        .first()
+                        .is_some_and(|fd| fd.revents & libc::POLLPRI != 0)
+                    {
+                        warn_until = Some(now + CALM_AFTER);
+                    }
+                    if fds.get(1).is_some_and(|fd| fd.revents & libc::POLLPRI != 0) {
+                        critical_until = Some(now + CALM_AFTER);
+                    }
+                    if warn_until.is_some_and(|until| now >= until) {
+                        warn_until = None;
+                    }
+                    if critical_until.is_some_and(|until| now >= until) {
+                        critical_until = None;
+                    }
+                    let next = if critical_until.is_some() {
+                        Pressure::Critical
+                    } else if warn_until.is_some() {
+                        Pressure::Warn
+                    } else {
+                        Pressure::Normal
+                    };
+                    if next != current {
+                        current = next;
+                        changed(current);
                     }
                 }
             });

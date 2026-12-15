@@ -89,7 +89,7 @@ pub fn reads_options(provider: &str) -> ReadsOptions {
 /// The models and efforts `launch`'s agent offers, asked of its CLI without a chat.
 pub async fn read_options(launch: &ChatLaunch) -> Result<Value, String> {
     let mut command = sikemux_process::command::Command::into_async(
-        sikemux_process::user_environment::agent_command(&launch.program),
+        sikemux_process::user_environment::agent_command_in_own_cgroup(&launch.program),
     );
     command
         .envs(&launch.env)

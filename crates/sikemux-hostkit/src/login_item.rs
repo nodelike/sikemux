@@ -399,6 +399,7 @@ Description=Sikemux core
 [Service]
 ExecStart={command}
 {environment}Delegate=memory
+OOMPolicy=continue
 Restart=on-failure
 RestartSec=2
 StandardOutput=append:{log}

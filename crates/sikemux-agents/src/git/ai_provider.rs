@@ -360,7 +360,7 @@ fn run_codex_app_server_candidate(
     let repo = sikemux_process::files::real_path(repo)
         .map_err(|error| format!("Could not resolve repository path: {error}"))?;
     let repo = repo.to_string_lossy().into_owned();
-    let mut command = sikemux_process::user_environment::agent_command(bin);
+    let mut command = sikemux_process::user_environment::agent_command_in_own_cgroup(bin);
     on_account(&mut command, "codex", account);
     command
         .current_dir(&repo)
@@ -686,7 +686,7 @@ pub(crate) fn hermes_once(
     account: Option<&str>,
 ) -> Result<String, String> {
     run_ai_candidate(AgentKind::Hermes.entry().command, |bin| {
-        let mut command = sikemux_process::user_environment::agent_command(bin);
+        let mut command = sikemux_process::user_environment::agent_command_in_own_cgroup(bin);
         on_account(&mut command, "hermes", account);
         command
             .current_dir(repo)
@@ -724,7 +724,7 @@ fn claude_print(
     sources: &[&str],
 ) -> Result<String, String> {
     run_ai_candidate(AgentKind::Claude.entry().command, |bin| {
-        let mut command = sikemux_process::user_environment::agent_command(bin);
+        let mut command = sikemux_process::user_environment::agent_command_in_own_cgroup(bin);
         on_account(&mut command, "claude", account);
         let (entrypoint, caller) = sikemux_process::vars::CLAUDE_ENTRYPOINT;
         command

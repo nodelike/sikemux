@@ -36,7 +36,9 @@ pub fn spawn_server(
     args: &[String],
     publish: Publish,
 ) -> LspResult<ServerHandle> {
-    let mut child = sikemux_process::user_environment::command(bin)
+    let mut command = sikemux_process::user_environment::command(bin);
+    sikemux_process::cgroups::give_own_cgroup(&mut command);
+    let mut child = command
         .args(args)
         .envs(server_env(language))
         .current_dir(project)

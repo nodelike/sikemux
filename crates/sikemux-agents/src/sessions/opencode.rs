@@ -255,7 +255,7 @@ async fn session_server(executable: &Path, session_id: &str) -> Result<Server, S
         .find_map(|db| session_directory(db, session_id))
         .ok_or("session not found")?;
     let command = sikemux_process::command::Command::into_async(
-        sikemux_process::user_environment::agent_command(executable),
+        sikemux_process::user_environment::agent_command_in_own_cgroup(executable),
     );
     Server::start(command, &directory).await
 }
