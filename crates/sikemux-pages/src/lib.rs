@@ -43,9 +43,9 @@ pub use html::{
 pub use ooxml::strip_pptx_speaker_notes;
 pub use share::{for_share, for_standalone, prepare_for_share, PreparedShare, ShareAsset};
 pub use storage::{
-    compressed_file, gc_blobs, is_compressed_page, is_internal_page_url, is_page_id, media_folder,
-    page_file, page_id_of, read_file_html, read_html, remove_page_files, source_file,
-    write_compressed_html, written_in, written_in_file,
+    card_picture_file, compressed_file, gc_blobs, is_compressed_page, is_internal_page_url,
+    is_page_id, keep_card_picture, media_folder, page_file, page_id_of, read_file_html, read_html,
+    remove_page_files, source_file, write_compressed_html, written_in, written_in_file,
 };
 
 #[cfg(test)]

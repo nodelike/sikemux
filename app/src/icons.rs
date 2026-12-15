@@ -213,6 +213,7 @@ icons!(
     Swap => "swap",
     Stack => "stack",
     Star => "star",
+    StarFill => "star-fill",
     Stash => "stash",
     Status => "status",
     Steps => "steps",
@@ -327,6 +328,17 @@ icons!(
     Webflow => "webflow",
     Canva => "canva",
 );
+
+impl Icon {
+    /// The star of something starred, filled, or of something that can be, in outline.
+    pub fn star(starred: bool) -> Self {
+        if starred {
+            Icon::StarFill
+        } else {
+            Icon::Star
+        }
+    }
+}
 
 /// Whether an SVG draws in `currentColor`.
 #[expect(

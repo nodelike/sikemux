@@ -3,13 +3,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
 const ZSTD_LEVEL: i32 = 3;
 pub(crate) const BLOBS_FOLDER: &str = "blobs";
+const CARDS_FOLDER: &str = "cards";
 pub(crate) const BLOB_MARKER: &str = ";sikemux-blob=";
 const BLOB_GC_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -221,10 +222,46 @@ pub fn write_compressed_html(dir: &Path, id: &str, html: &str) -> std::io::Resul
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
+    let _ = std::fs::remove_dir_all(cards_folder(dir, id));
     Ok(target)
 }
 
+fn cards_folder(dir: &Path, id: &str) -> PathBuf {
+    dir.join(CARDS_FOLDER).join(id)
+}
+
+/// Where the Library's picture of a kept page is, taken or not, in the dark theme or the light.
+/// The name carries when the page was written, so a page written again has no picture yet.
+pub fn card_picture_file(dir: &Path, id: &str, dark: bool) -> Option<PathBuf> {
+    let written = page_file(dir, id)?.metadata().ok()?.modified().ok()?;
+    let stamp = written.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    let theme = if dark { "dark" } else { "light" };
+    Some(cards_folder(dir, id).join(format!("{theme}-{stamp}.jpg")))
+}
+
+/// Keeps `picture` at `file`, unless the page was written again since `file` was named.
+pub fn keep_card_picture(
+    dir: &Path,
+    id: &str,
+    dark: bool,
+    file: &Path,
+    picture: &[u8],
+) -> std::io::Result<bool> {
+    if card_picture_file(dir, id, dark).as_deref() != Some(file) {
+        return Ok(false);
+    }
+    let folder = cards_folder(dir, id);
+    std::fs::create_dir_all(&folder)?;
+    let temp = unique_temp_path(&folder, id);
+    let kept = std::fs::write(&temp, picture).and_then(|()| std::fs::rename(&temp, file));
+    if kept.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    kept.map(|()| true)
+}
+
 pub fn remove_page_files(dir: &Path, id: &str) {
+    let _ = std::fs::remove_dir_all(cards_folder(dir, id));
     let _ = std::fs::remove_file(compressed_file(dir, id));
     let _ = std::fs::remove_file(dir.join(format!("{id}.jpg")));
     let _ = std::fs::remove_file(written_in_file(dir, id));

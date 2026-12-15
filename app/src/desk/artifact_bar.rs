@@ -166,7 +166,7 @@ fn review_cluster(
         .gap(px(5.))
         .cursor_pointer()
         .when(starred, |btn| {
-            btn.text_color(t.accent)
+            btn.text_color(t.warn)
                 .hover(move |btn| btn.bg(t.surface_hover))
         })
         .when(!starred, |btn| {
@@ -178,7 +178,7 @@ fn review_cluster(
         } else {
             t!("Star artifact")
         }))
-        .child(ui::icon(Icon::Star, 12.5).flex_none())
+        .child(ui::icon(Icon::star(starred), 12.5).flex_none())
         .when(!narrow, |btn| {
             btn.child(
                 div()
@@ -502,7 +502,7 @@ fn switcher_menu(
                                 .justify_end()
                                 .gap(px(5.))
                                 .when(is_pinned, |marks| {
-                                    marks.child(ui::icon(Icon::Star, 11.).text_color(t.accent))
+                                    marks.child(ui::icon(Icon::StarFill, 11.).text_color(t.warn))
                                 }),
                         )
                 })
