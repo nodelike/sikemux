@@ -59,8 +59,12 @@ jobs:
       actions: read
       checks: read
       contents: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.areas.outputs.rust }}
+      core: ${{ steps.areas.outputs.core }}
+      gpui: ${{ steps.areas.outputs.gpui }}
+      backdrop: ${{ steps.areas.outputs.backdrop }}
       simulator: ${{ steps.areas.outputs.simulator }}
       helpers: ${{ steps.areas.outputs.helpers }}
       packaging: ${{ steps.areas.outputs.packaging }}
@@ -86,7 +90,10 @@ jobs:
           fi
           base=""
           if [ "$EVENT" = pull_request ]; then
-            base="$PR_BASE"
+            if [ -n "${PR_BASE:-}" ] && ! git rev-parse --verify "${PR_BASE}^{commit}" >/dev/null 2>&1; then
+              git fetch --no-tags --filter=blob:none origin "$PR_BASE" 2>/dev/null || true
+            fi
+            base="$(git merge-base "$PR_BASE" HEAD 2>/dev/null || true)"
           elif [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
             base="$PUSH_BEFORE"
           fi
@@ -120,11 +127,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           base=""
+          changed=""
           rerun=""
           if [ "$EVENT" = pull_request ]; then
-            base="$PR_BASE"
+            if [ -n "${PR_BASE:-}" ]; then
+              if ! git rev-parse --verify "${PR_BASE}^{commit}" >/dev/null 2>&1; then
+                git fetch --no-tags --filter=blob:none origin "$PR_BASE" 2>/dev/null || true
+              fi
+              base="$(git merge-base "$PR_BASE" HEAD 2>/dev/null || true)"
+            fi
+            if [ -n "$base" ]; then
+              changed="$(git diff --name-only "$base" HEAD)"
+            elif [ -n "${PR_NUMBER:-}" ]; then
+              pr_files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename' 2>/dev/null || true)"
+              count="$(printf '%s\n' "$pr_files" | grep -c . || true)"
+              if [ "$count" -gt 0 ] && [ "$count" -lt 3000 ]; then
+                base="pr#$PR_NUMBER"
+                changed="$pr_files"
+              fi
+            fi
           elif [ "$EVENT" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
             read -r run base < <(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=50" \
               --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")][0] // empty | "\(.id) \(.head_sha)"') || true
@@ -141,9 +165,11 @@ jobs:
                 case "$job" in
                   "") ;;
                   "Dependency audit" | "Frontend quality, build, and tests" | "GPUI in a real window" | "Phones in the stores" | "Rust formatting, lint, and tests") ;;
-                  "Linux compile check and core tests"*) not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" rust" ;;
+                  "Linux compile check and core tests"*) not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" core" ;;
                   "Linux packages"* | "Install the Linux packages"*) not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" packaging" ;;
-                  "Rust "* | "Core unit tests" | "GPUI app tests" | "GPUI on Linux in a real window") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" rust" ;;
+                  "Rust "* | "Core unit tests") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" core" ;;
+                  "GPUI app tests") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" gpui backdrop" ;;
+                  "GPUI on Linux in a real window") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" core gpui" ;;
                   "iOS Simulator helper") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" simulator" ;;
                   "Notch and voice helpers") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" helpers" ;;
                   *) base="" ;;
@@ -151,23 +177,74 @@ jobs:
               done <<<"$failed"
               printf 'Run %s failed or stopped in:\n%s\n' "$run" "$failed"
             fi
+            if [ -n "$base" ] && git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+              changed="$(git diff --name-only "$base" HEAD)"
+            else
+              base=""
+            fi
           fi
 
-          git merge-base --is-ancestor "$base" HEAD 2>/dev/null || base=""
-          changed="$(git diff --name-only "${base:-HEAD}" HEAD)"
           printf 'Compared with %s:\n%s\n' "${base:-nothing, so every job runs}" "$changed"
 
-          area() {
-            name="$1" needs="$2" ignores="${3:-^$}"
-            if [ -z "$base" ] || [[ " $rerun " == *" $name "* ]] ||
-              printf '%s\n' "$changed" | grep -vE "$ignores" | grep -qE "^\.github/(workflows/ci\.yml$|actions/)|$needs"; then
-              echo "$name=true" >>"$GITHUB_OUTPUT"
-            else
-              echo "$name=false" >>"$GITHUB_OUTPUT"
+          matches() {
+            local name="$1" needs="$2"
+            [ -z "$base" ] || [[ " $rerun " == *" $name "* ]] ||
+              printf '%s\n' "$changed" | grep -qE "^\.github/(workflows/ci\.yml$|actions/)|$needs"
+          }
+
+          emit() {
+            local name="$1" value="$2"
+            echo "$name=$value" >>"$GITHUB_OUTPUT"
+            if [ "$value" = false ]; then
               echo "Skipped $name: nothing it checks changed, and it passed last run" >>"$GITHUB_STEP_SUMMARY"
             fi
           }
-          area rust '^(app/|crates/|helpers/desktop/|plugins/|packaging/linux/build-packages\.txt$|Cargo\.(toml|lock)$|\.config/(hakari|nextest)\.toml$|clippy\.toml$|tools/|rust-toolchain\.toml$|mobile/ios/Sikemux/UI/BackdropKinds\.generated\.h$|shared/signin/|shared/backdrop/kinds\.generated\.ts$)'
+
+          core=false
+          gpui=false
+          backdrop=false
+
+          if matches core '^(crates/|plugins/|helpers/desktop/|app/(crates/textmate-highlight/|Cargo\.toml$|assets/icons/(check|close)\.svg$)|server/protocol/(vectors|fixtures|fixtures-core)/|shared/(signin/|chat/defaultPalette\.json$)|tools/|brand/(mark|wordmark|windows)/|packaging/(linux/build-packages\.txt$|windows/resources\.rs$)|\.github/triage/PLAYBOOK\.md$|Cargo\.(toml|lock)$|\.cargo/|\.config/(hakari|nextest)\.toml$|clippy\.toml$|rust-toolchain\.toml$|scripts/(check-rust\.sh|check-phone-deps\.mjs)$)'; then
+            core=true
+          fi
+
+          if matches backdrop '^(app/(crates/backdrop-shaders/|assets/shaders/|lib/build\.rs$|examples/backdrop_stills\.rs$|src/ui/(grain|welcome_dots)\.rs$|src/theme\.rs$)|shared/backdrop/|mobile/ios/Sikemux/UI/BackdropKinds\.generated\.h$|crates/sikemux-corekit/src/themes(\.rs$|/)|crates/sikemux-view/src/(backdrop|prefs)\.rs$|brand/icon/icon-dark-square-1024\.png$|scripts/backdrop-stills\.mjs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$)'; then
+            backdrop=true
+          fi
+
+          # Crates outside the GPUI app's workspace dependency graph do not need macOS GPUI jobs.
+          # Any other or newly added crate under crates/ defaults to triggering GPUI.
+          non_gpui_crates='^crates/sikemux-(agents|board|chat|core|drivers|git|host|kernel|markdown-wasm|mobile|remote|repo|serve|tui|workspace)/'
+          if [ "$backdrop" = true ] ||
+            matches gpui '^(app/|crates/sikemux-core/src/assets/(faces|keybindings)\.json$|server/protocol/(vectors|fixtures)/|shared/(fonts|backdrop)/|helpers/notch/Fonts/|tools/|brand/(mark|wordmark|windows)/|brand/icon/icon-dark-square-1024\.png$|packaging/(linux/build-packages\.txt$|windows/resources\.rs$)|Cargo\.(toml|lock)$|\.cargo/|\.config/(hakari|nextest)\.toml$|clippy\.toml$|rust-toolchain\.toml$|scripts/(check-rust\.sh|backdrop-stills\.mjs)$)' ||
+            printf '%s\n' "$changed" | grep -E '^crates/' | grep -qvE "$non_gpui_crates"; then
+            gpui=true
+          fi
+
+          rust=false
+          if [ "$core" = true ] || [ "$gpui" = true ] || [ "$backdrop" = true ]; then
+            rust=true
+            # Main pushes and manual/reusable runs always run full Rust coverage when any Rust area triggers.
+            if [ "$EVENT" != pull_request ]; then
+              core=true
+              gpui=true
+              backdrop=true
+            fi
+          fi
+
+          emit rust "$rust"
+          emit core "$core"
+          emit gpui "$gpui"
+          emit backdrop "$backdrop"
+
+          area() {
+            local name="$1" needs="$2"
+            if matches "$name" "$needs"; then
+              emit "$name" true
+            else
+              emit "$name" false
+            fi
+          }
           area simulator '^(helpers/sim/|crates/sikemux-simulator/|crates/helper_build\.rs$|scripts/build-sim-(helper|fixture)\.mjs$|scripts/lib/build\.mjs$|rust-toolchain\.toml$)'
           area helpers '^(helpers/(notch|voice|desktop)/|scripts/build-(notch|voice|desktop)-helper\.mjs$|scripts/generate-(notch-icons|notch-sources|wire-types)\.mjs$|crates/sikemux-(wire|view)/src/|shared/(ui|buddies|assets/agent-logos)/|brand/mark/|app/assets/icons/|crates/sikemux-core/src/assets/agent-catalog\.json$|scripts/lib/build\.mjs$|scripts/app-metadata\.mjs$)'
           area packaging '^(scripts/build-linux\.sh$|scripts/build-core\.mjs$|scripts/smoke-core\.mjs$|scripts/app-metadata\.mjs$|scripts/lib/build\.mjs$|scripts/install\.sh$|scripts/package-host\.sh$|scripts/smoke-host-install\.sh$|brand/linux/|packaging/linux/|crates/sikemux-agents/resources/sikemux_pi_tools\.ts$)'
@@ -298,6 +375,7 @@ jobs:
         run: scripts/check-rust.sh hakari
 
       - name: Check the phones' backdrop shaders match the Mac's
+        if: needs.changes.outputs.backdrop == 'true'
         run: scripts/check-rust.sh backdrop-shaders
 
       - name: Check the phone's Rust never links the core
@@ -330,9 +408,15 @@ jobs:
         uses: ./.github/actions/apt-install
 
       - name: Run Clippy
+        if: needs.changes.outputs.core == 'true'
         run: scripts/check-rust.sh clippy
 
+      - name: Build without any plugins
+        if: needs.changes.outputs.core == 'true'
+        run: scripts/check-rust.sh no-plugins
+
       - name: Run Clippy on the GPUI app
+        if: needs.changes.outputs.gpui == 'true'
         run: scripts/check-rust.sh gpui-clippy
 
   # Only the GPUI app's tests need a Mac; GitHub's Macs are scarce, so the rest run on Linux.
@@ -341,8 +425,10 @@ jobs:
   rust-core-tests:
     name: Core unit tests
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -362,6 +448,8 @@ jobs:
 
       - name: Install the Linux packages
         uses: ./.github/actions/apt-install
+        with:
+          packages: mold
 
       - name: Install cargo-nextest
         uses: ./.github/actions/install-nextest
@@ -372,8 +460,10 @@ jobs:
   rust-tests:
     name: Rust tests
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -390,6 +480,8 @@ jobs:
 
       - name: Install the Linux packages
         uses: ./.github/actions/apt-install
+        with:
+          packages: mold
 
       - name: Install cargo-nextest
         uses: ./.github/actions/install-nextest
@@ -397,11 +489,15 @@ jobs:
       - name: Run every test but the core's unit tests
         run: scripts/check-rust.sh other-tests
 
+      # nextest leaves doc tests out, so cargo runs those.
+      - name: Run the core's doc tests
+        run: cargo test --locked --doc --all-features
+
   # Branch protection requires a check of this name, which was one job before its work was split.
   rust:
     name: Rust formatting, lint, and tests
     needs: [changes, rust-format, rust-lint, rust-core-tests, rust-tests, linux]
-    if: always() && needs.changes.outputs.rust == 'true'
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (needs.changes.result == 'failure' || needs.changes.result == 'cancelled' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -422,14 +518,46 @@ jobs:
         run: scripts/prune-rust-caches.sh || true
 
       - name: Fail unless every Rust job passed
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
-        run: exit 1
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CORE: ${{ needs.changes.outputs.core }}
+          EVENT: ${{ github.event_name }}
+          RUST_FORMAT_RESULT: ${{ needs.rust-format.result }}
+          RUST_LINT_RESULT: ${{ needs.rust-lint.result }}
+          RUST_CORE_TESTS_RESULT: ${{ needs.rust-core-tests.result }}
+          RUST_TESTS_RESULT: ${{ needs.rust-tests.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+        run: |
+          failed=0
+          require() {
+            local name="$1" result="$2" required="$3"
+            if [ "$required" = true ]; then
+              if [ "$result" != success ]; then
+                echo "::error::${name} ended with ${result}, so Rust formatting, lint, and tests failed"
+                failed=1
+              fi
+            elif [ "$result" != success ] && [ "$result" != skipped ]; then
+              echo "::error::${name} ended with ${result}, so Rust formatting, lint, and tests failed"
+              failed=1
+            fi
+          }
+          require "What changed" "$CHANGES_RESULT" true
+          require "Rust formatting and workspace-hack" "$RUST_FORMAT_RESULT" true
+          require "Rust lint" "$RUST_LINT_RESULT" true
+          require "Core unit tests" "$RUST_CORE_TESTS_RESULT" "$CORE"
+          require "Rust tests" "$RUST_TESTS_RESULT" "$CORE"
+          linux_required=false
+          if [ "$EVENT" = workflow_dispatch ] && [ "$CORE" = true ]; then
+            linux_required=true
+          fi
+          require "Linux compile check and core tests (aarch64)" "$LINUX_RESULT" "$linux_required"
+          exit "$failed"
 
   # The test jobs above leave out the GPUI app, which this one builds alongside them.
   gpui:
     name: GPUI app tests
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.gpui == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -445,28 +573,35 @@ jobs:
         with:
           cache: "true"
 
+      - name: Install cargo-nextest
+        uses: ./.github/actions/install-nextest
+
       - name: Run Rust tests
         run: scripts/check-rust.sh gpui-test
 
       - name: Setup pnpm
+        if: needs.changes.outputs.backdrop == 'true'
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           run_install: false
 
       - name: Setup Node
+        if: needs.changes.outputs.backdrop == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
           cache: pnpm
 
       - name: Install the scripts' dependencies
+        if: needs.changes.outputs.backdrop == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Compare each backdrop's still frame on the Mac with the phones' shaders
+        if: needs.changes.outputs.backdrop == 'true'
         run: node scripts/backdrop-stills.mjs --out "$RUNNER_TEMP/backdrop-stills"
 
       - name: Upload the backdrop stills
-        if: failure()
+        if: failure() && needs.changes.outputs.backdrop == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backdrop-stills
@@ -485,6 +620,7 @@ jobs:
     env:
       # The runner holds no agent CLIs; the core looks only on PATH regardless.
       SIKEMUX_AGENT_SEARCH: path
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -503,7 +639,7 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            xvfb openbox x11-utils xdotool imagemagick mesa-vulkan-drivers fonts-dejavu-core
+            mold xvfb openbox x11-utils xdotool imagemagick mesa-vulkan-drivers fonts-dejavu-core
             xdg-desktop-portal xdg-desktop-portal-gtk dconf-gsettings-backend gsettings-desktop-schemas libglib2.0-bin
             gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly ffmpeg
 
@@ -544,17 +680,13 @@ jobs:
           if-no-files-found: warn
 
   # Every release also ships Linux packages, so main must keep compiling there,
-  # and the core must keep working as a Linux host.
+  # and the core must keep working as a Linux host. x86_64 is covered by rust-lint
+  # and rust-tests; aarch64 runs on workflow_dispatch (nightly).
   linux:
-    name: Linux compile check and core tests (${{ matrix.arch }})
+    name: Linux compile check and core tests (aarch64)
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    # The two architectures agreed on almost every push, so aarch64 waits for the nightly schedule.
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64","aarch64"]' || '["x86_64"]') }}
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-24.04-arm
     env:
       CORE_CRATES: -p sikemux-core -p sikemux-calls -p sikemux-corekit -p sikemux-accounts -p sikemux-tasks -p sikemux-pages -p sikemux-git -p sikemux-agents -p sikemux-kernel -p sikemux-serve -p sikemux-workspace -p sikemux-chat -p sikemux-remote -p sikemux-repo -p sikemux-board -p sikemux-drivers -p sikemux-hostkit -p sikemux-pty -p sikemux-process -p sikemux-wire -p sikemux-view -p sikemux-client -p sikemux-keychain -p sikemux-host
     steps:
@@ -570,7 +702,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           cache: "true"
-          save-cache: ${{ matrix.arch == 'x86_64' && 'true' || 'false' }}
+          save-cache: "false"
 
       # Mostly GPUI's, as Zed's script/linux lists them.
       - name: Install the Linux packages
@@ -578,13 +710,6 @@ jobs:
 
       - name: Install cargo-nextest
         uses: ./.github/actions/install-nextest
-
-      # The tests that fail most often run first, so a broken push stops the Mac jobs sooner.
-      - name: Check the agent tools fit their budgets
-        if: matrix.arch == 'x86_64'
-        run: |
-          read -ra crates <<<"$CORE_CRATES"
-          cargo nextest run --locked "${crates[@]}" -E 'test(/^tools_mcp::tests::/)'
 
       - name: Check the app compiles on Linux and passes Clippy
         run: |
@@ -594,23 +719,10 @@ jobs:
       - name: Check the GPUI app on Linux
         run: scripts/check-rust.sh gpui-clippy
 
-      - name: Build without any plugins
-        if: matrix.arch == 'x86_64'
-        run: scripts/check-rust.sh no-plugins
-
-      # On x86_64, the Rust test jobs already run these tests.
       - name: Run the core's tests on Arm Linux
-        if: matrix.arch == 'aarch64'
         run: |
           read -ra crates <<<"$CORE_CRATES"
           cargo nextest run --locked "${crates[@]}"
-
-      # nextest leaves doc tests out, so cargo runs those.
-      - name: Run the core's doc tests
-        if: matrix.arch == 'x86_64'
-        run: |
-          read -ra crates <<<"$CORE_CRATES"
-          cargo test --locked --doc "${crates[@]}"
 
   # Built as the Release workflow builds them, in Ubuntu 22.04, so they run on its glibc and newer.
   # The packages are unsigned and go nowhere but this run.

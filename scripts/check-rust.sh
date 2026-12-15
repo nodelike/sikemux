@@ -32,7 +32,13 @@ case "${1:-}" in
     cargo nextest run "${members[@]}" --all-features "${targets[@]}"
     ;;
   gpui-clippy) cargo clippy "${gpui[@]}" --all-targets -- -D warnings ;;
-  gpui-test) cargo test "${gpui[@]}" --all-targets ;;
+  gpui-test)
+    if command -v cargo-nextest >/dev/null 2>&1; then
+      cargo nextest run "${gpui[@]}" --all-targets
+    else
+      cargo test "${gpui[@]}" --all-targets
+    fi
+    ;;
   backdrop-shaders) cargo run --locked -q -p backdrop-shaders -- --check ;;
   phone-deps) node scripts/check-phone-deps.mjs ;;
   workspace-lints)

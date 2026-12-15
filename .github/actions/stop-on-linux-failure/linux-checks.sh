@@ -2,7 +2,7 @@
 set -uo pipefail
 
 jobs="repos/${GITHUB_REPOSITORY:?}/actions/runs/${GITHUB_RUN_ID:?}/attempts/${GITHUB_RUN_ATTEMPT:?}/jobs?per_page=100"
-checks='Frontend quality, build, and tests|Rust formatting and workspace-hack|Linux compile check and core tests'
+checks='Frontend quality, build, and tests|Rust formatting and workspace-hack|Rust lint|Linux compile check and core tests'
 failed="${RUNNER_TEMP:?}/failed-linux-checks"
 
 state() {
