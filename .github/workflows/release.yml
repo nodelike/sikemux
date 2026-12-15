@@ -223,6 +223,7 @@ jobs:
       actions: write
       contents: read
       checks: read
+      pull-requests: read
     uses: ./.github/workflows/ci.yml
     secrets: inherit
     with:
