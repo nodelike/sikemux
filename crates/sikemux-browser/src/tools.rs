@@ -1712,13 +1712,13 @@ async fn run(
                 .and_then(Value::as_u64)
                 .unwrap_or(PAGE_PREVIEW_WIDTH);
             let written_in = source.parent().unwrap_or(&source).to_path_buf();
-            let html = tokio::task::spawn_blocking(move || {
+            let built = tokio::task::spawn_blocking(move || {
                 let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
-                sikemux_pages::build(&source, None, Some(&root_refs))
+                sikemux_pages::build_report(&source, None, Some(&root_refs))
             })
             .await
             .map_err(|error| error.to_string())??;
-            let prepared = sikemux_pages::prepare(&html);
+            let prepared = sikemux_pages::prepare(&built.html);
             let preview_page = manager.temporary_page(
                 &format!("preview-{}.html", agent_id.replace(':', "-")),
                 prepared,
@@ -1743,14 +1743,9 @@ async fn run(
                 }
                 None => None,
             };
+            let _ = native::wait_helper(view, PREVIEW_READY_SCRIPT, PREVIEW_READY_TIMEOUT).await;
             let content_height = call(view, "contentHeight", &[]).await?;
             let console = read_records(view, "console", &[Value::Null, json!(false)]).await?;
-            let _ = native::wait_helper(
-                view,
-                "if (document.fonts && document.fonts.ready) { await Promise.race([document.fonts.ready.catch(() => {}), new Promise((r) => setTimeout(r, 300))]); } return \"ok\";",
-                Duration::from_millis(600),
-            )
-            .await;
             let lint = native::run_helper(view, PREVIEW_LINT_SCRIPT)
                 .await
                 .ok()
@@ -1779,6 +1774,9 @@ async fn run(
                 }
                 if let Some(list) = lint.get("warnings").and_then(Value::as_array) {
                     warnings.extend(list.iter().cloned());
+                }
+                if let Some(unloaded) = lint.get("unloadedImages").and_then(Value::as_array) {
+                    resolve_unloaded_image_warnings(&mut warnings, unloaded, &built.inlined_assets);
                 }
                 let visible_text = lint
                     .get("visibleText")
