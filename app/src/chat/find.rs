@@ -799,4 +799,384 @@ mod tests {
         });
         assert_eq!(whole.label(None).as_deref(), Some("998/999+"));
     }
+
+    #[gpui::test]
+    fn chat_find_bar_arrow_keys_and_buttons_step_and_keep_input_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::{
+            px, size, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+            VisualTestContext,
+        };
+        use serde_json::json;
+        use sikemux_view::device::DeviceView;
+        use sikemux_view::layout::{Layout, Pane, PaneKind, ProjectLayout, Tab};
+        use sikemux_wire::protocol::{ChatAttachment, ChatMark};
+        use tokio::sync::mpsc;
+
+        use crate::core::{Ask, ChatNews, Link, Update};
+        use crate::hosts::Place;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+            crate::chat::install(cx);
+        });
+        let (updates, from_core) = mpsc::unbounded_channel();
+        let (asks, mut asked) = mpsc::unbounded_channel();
+        let link = Link {
+            updates: from_core,
+            asks,
+        };
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench: Entity<Workbench> = made.expect("workbench");
+        window.update(|window, _| window.activate_window());
+        window.simulate_resize(size(px(1200.), px(800.)));
+
+        let mut workspace = sikemux_view::workspace::Workspace::default();
+        workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "p1",
+                "name": "sikemux",
+                "path": "/tmp/sikemux",
+                "createdAt": 1,
+            }))
+            .expect("project"),
+        );
+        workspace.agents.push(
+            serde_json::from_value(json!({
+                "id": "a1",
+                "project": "p1",
+                "provider": "claude",
+                "title": "Test Agent",
+                "cwd": "/tmp/sikemux",
+                "permissionMode": "auto",
+                "createdAt": 1,
+            }))
+            .expect("agent"),
+        );
+        let mut layout = Layout {
+            active_project: Some("p1".into()),
+            ..Layout::default()
+        };
+        layout.projects.insert(
+            "p1".into(),
+            ProjectLayout {
+                active: Some("t1".into()),
+                tabs: vec![Tab {
+                    id: "t1".into(),
+                    title: None,
+                    pane: Pane::View {
+                        id: "v1".into(),
+                        kind: PaneKind::Agent,
+                        target: "a1".into(),
+                    },
+                    preview: false,
+                }],
+            },
+        );
+        let mut inbox = sikemux_view::inbox::Inbox::default();
+        inbox.agents.push(
+            serde_json::from_value(json!({
+                "agentId": "a1",
+                "cli": "claude",
+                "title": "Test Agent",
+                "status": "idle",
+                "group": "idle",
+                "label": "Idle",
+                "unread": false,
+                "subagents": 0,
+                "tasks": 0,
+                "busy": false,
+                "failed": false,
+                "background": false,
+                "activeAt": null,
+                "face": null,
+                "project": "p1",
+            }))
+            .expect("agent shown"),
+        );
+        let view = DeviceView {
+            workspace,
+            sessions: Vec::new(),
+            chats: Vec::new(),
+            attentions: Vec::new(),
+            recent: Vec::new(),
+            inbox,
+            calls: Vec::new(),
+            now: Vec::new(),
+            pins: Vec::new(),
+            layout: Box::new(layout),
+            account: None,
+            face_style: Default::default(),
+            load: None,
+            alerts: Vec::new(),
+            updates: None,
+            chief_targets: Vec::new(),
+            host_kind: Default::default(),
+            attention: None,
+            swarm_safety: None,
+        };
+        updates
+            .send(Update::View(Place::This, Box::new(view)))
+            .expect("send view");
+
+        let settle = |window: &mut VisualTestContext| {
+            for _ in 0..4 {
+                window.update(|window, _| window.refresh());
+                window.run_until_parked();
+            }
+        };
+        settle(window);
+
+        let rows: Vec<serde_json::Value> = (1..=20u64)
+            .map(|n| {
+                json!({
+                    "id": format!("r{n}"),
+                    "role": "assistant",
+                    "fromEvent": n * 10,
+                    "parts": [{
+                        "kind": "text",
+                        "id": "p0",
+                        "text": format!("Row {n} has a task here\n\n{}", "filler line\n\n".repeat(4)),
+                    }]
+                })
+            })
+            .collect();
+        let chat_view = json!({
+            "head": sikemux_view::chat::ChatHead::default(),
+            "rows": rows,
+            "subagents": {},
+            "olderBefore": null,
+        });
+        assert!(serde_json::from_value::<sikemux_view::chat::ChatView>(chat_view.clone()).is_ok());
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        updates
+            .send(Update::Chat(
+                "a1".into(),
+                ChatNews::Attached(ChatAttachment::Live {
+                    view: chat_view,
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 1,
+                    },
+                }),
+            ))
+            .expect("send chat");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        // Open find bar and type "task"
+        window.update(|window, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_find("a1", window, cx);
+                if let Some(finding) = bench.finding_mut("a1") {
+                    let input = finding.input.clone();
+                    input.update(cx, |input, cx| input.set_value("task", window, cx));
+                }
+                bench.search("a1", cx);
+            });
+        });
+        settle(window);
+
+        let mut find_asked = None;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Chat(ChatAsk::Find { asked, .. }) = ask {
+                find_asked = Some(asked);
+            }
+        }
+        let find_asked = find_asked.expect("expected ChatAsk::Find");
+
+        // Feed core find answer with 1000 hits (newest first: r1000 .. r1), incomplete (999+ case!)
+        // Only r981..=r1000 are held in transcript (20 rows).
+        let hits: Vec<FindHit> = (1..=1000u64)
+            .rev()
+            .map(|n| {
+                let row = if n > 980 {
+                    format!("r{}", n - 980)
+                } else {
+                    format!("old{n}")
+                };
+                hit(n * 10, &row, "p0", 12)
+            })
+            .collect();
+        updates
+            .send(Update::Chat(
+                "a1".into(),
+                ChatNews::Found {
+                    asked: find_asked,
+                    found: answer(hits, 1000, false, Some(cursor(10, 1000))),
+                },
+            ))
+            .expect("send found");
+        settle(window);
+
+        // Also force away=true via hold_place and close right rail so scrollbar + chat-latest-shown + rail_edge are all active!
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.rails.tab_open = false;
+                if let Some(chat) = bench.chats.open.get("a1") {
+                    chat.hold_place(cx);
+                }
+                bench.parts.redraw_stage(cx);
+                cx.notify();
+            });
+        });
+        settle(window);
+
+        // Let spring animations finish completely
+        window
+            .background_executor
+            .advance_clock(std::time::Duration::from_secs(2));
+        settle(window);
+
+        let snap_bounds = |window: &mut VisualTestContext, id: &str| {
+            window.update(|window, _| {
+                gpui_base::test_support::snapshots(window)
+                    .into_iter()
+                    .filter(|el| el.visible())
+                    .filter(|el| el.path().iter().any(|p| p.to_string() == id))
+                    .map(|el| (el.path().to_vec(), el.bounds()))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        let settle = |window: &mut VisualTestContext| {
+            for _ in 0..4 {
+                window.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+                window.run_until_parked();
+            }
+        };
+
+        let click_button = |window: &mut VisualTestContext, id: &str| {
+            let buttons = snap_bounds(window, id);
+            assert_eq!(buttons.len(), 1, "expected exactly one `{id}` button");
+            let pos = buttons[0].1.center();
+            window.simulate_event(MouseMoveEvent {
+                position: pos,
+                pressed_button: None,
+                modifiers: Modifiers::none(),
+            });
+            settle(window);
+            window.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+                first_mouse: false,
+            });
+            settle(window);
+            window.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+            });
+            settle(window);
+        };
+
+        let state_now = |window: &mut VisualTestContext| {
+            window.update(|window, cx| {
+                let bench = bench.read(cx);
+                let chat = bench.chats.open.get("a1").expect("open chat");
+                let transcript = chat.transcript.read(cx);
+                let local = transcript
+                    .found_at()
+                    .map(|(r, p, n)| (r.to_owned(), p.to_owned(), n));
+                let local_ref = local.as_ref().map(|(r, p, n)| (r.as_str(), p.as_str(), *n));
+                let finding = chat.finding.as_ref();
+                let label = finding.and_then(|f| f.whole.label(local_ref));
+                let input_focused =
+                    finding.is_some_and(|f| f.input.read(cx).focus_handle(cx).is_focused(window));
+                let scroll_item = transcript.list().logical_scroll_top().item_ix;
+                (label, local.map(|(r, _, _)| r), input_focused, scroll_item)
+            })
+        };
+
+        // Start at 999/999+ and step 9 times with the Up arrow key to reach 990/999+.
+        assert_eq!(state_now(window).0.as_deref(), Some("999/999+"));
+        for _ in 0..9 {
+            window.simulate_keystrokes("up");
+            settle(window);
+        }
+        let (label, row, focused, scroll_at_990) = state_now(window);
+        assert_eq!(label.as_deref(), Some("990/999+"));
+        assert_eq!(row.as_deref(), Some("r11"));
+        assert!(focused, "find input should stay focused after Up key");
+
+        // Down arrow key steps newer to 991/999+, Up arrow key steps back to 990/999+.
+        window.simulate_keystrokes("down");
+        settle(window);
+        assert_eq!(state_now(window).0.as_deref(), Some("991/999+"));
+        assert_eq!(state_now(window).1.as_deref(), Some("r12"));
+
+        window.simulate_keystrokes("up");
+        settle(window);
+        assert_eq!(state_now(window).0.as_deref(), Some("990/999+"));
+        assert_eq!(state_now(window).1.as_deref(), Some("r11"));
+
+        // Clicking the Up button steps older to 989/999+, scrolls, and keeps input focus.
+        click_button(window, "find-previous");
+        let (label, row, focused, scroll_at_989) = state_now(window);
+        assert_eq!(label.as_deref(), Some("989/999+"));
+        assert_eq!(row.as_deref(), Some("r10"));
+        assert!(
+            focused,
+            "clicking find-previous must not steal focus from the find input"
+        );
+        assert!(
+            scroll_at_989 < scroll_at_990,
+            "transcript should scroll toward older match: {scroll_at_989} < {scroll_at_990}"
+        );
+
+        // Keyboard navigation still works right after clicking the arrow button.
+        window.simulate_keystrokes("shift-enter");
+        settle(window);
+        assert_eq!(state_now(window).0.as_deref(), Some("988/999+"));
+        assert_eq!(state_now(window).1.as_deref(), Some("r9"));
+
+        window.simulate_keystrokes("enter");
+        settle(window);
+        assert_eq!(state_now(window).0.as_deref(), Some("989/999+"));
+        assert_eq!(state_now(window).1.as_deref(), Some("r10"));
+
+        // Clicking the Down button steps newer to 990/999+ and keeps input focus.
+        click_button(window, "find-next");
+        let (label, row, focused, _) = state_now(window);
+        assert_eq!(label.as_deref(), Some("990/999+"));
+        assert_eq!(row.as_deref(), Some("r11"));
+        assert!(
+            focused,
+            "clicking find-next must not steal focus from the find input"
+        );
+
+        // Clicking Aa / W toggles also preserves input focus, and Escape still closes the bar.
+        click_button(window, "find-case");
+        assert!(
+            state_now(window).2,
+            "clicking find-case must not steal focus from the find input"
+        );
+        click_button(window, "find-word");
+        assert!(
+            state_now(window).2,
+            "clicking find-word must not steal focus from the find input"
+        );
+
+        window.simulate_keystrokes("escape");
+        settle(window);
+        window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("a1").expect("open chat");
+            assert!(chat.finding.is_none(), "Escape should close the find bar");
+        });
+    }
 }
