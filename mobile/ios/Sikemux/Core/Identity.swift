@@ -157,10 +157,13 @@ final class Identity {
     func replacedKeys() -> [String] {
         guard let stored = try? Keychain.app.read(Self.replacedKeysItem) else { return [] }
         var seen = Set<String>()
-        let keys = stored
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { Self.isDeviceKey($0) && seen.insert($0).inserted }
+        var keys: [String] = []
+        for part in stored.split(separator: ",") {
+            let key = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Self.isDeviceKey(key), seen.insert(key).inserted {
+                keys.append(key)
+            }
+        }
         return Array(keys.suffix(Self.maxReplacedKeys))
     }
 
