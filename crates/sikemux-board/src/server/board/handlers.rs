@@ -60,7 +60,7 @@ pub async fn update(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
 }
 
 pub async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let agent = crate::server::caller::agent_of(request, "task_list")?;
+    let _agent = crate::server::caller::agent_of(request, "task_list")?;
     let one = match request.params.get("task") {
         None | Some(Value::Null) => None,
         Some(value) => Some(card_id(value, "task")?),
@@ -78,34 +78,44 @@ pub async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         if let Some(id) = one {
             return Ok(agent_view(&core, board, board.card(id)?, true));
         }
-        let team = core.names().team_of(&agent);
-        let rank = |card: &Card| {
-            let mine = card.owner_id() == Some(agent.as_str());
-            let ours = team_of(&core, board, card).is_some_and(|ours| ours.lead == team);
-            let place = if mine {
-                0
-            } else if ours {
-                1
-            } else {
-                2
-            };
-            let status = match card.status {
-                CardStatus::Progress => 0,
-                CardStatus::Open => 1,
-                CardStatus::Done => 2,
-            };
-            (place, status, card.id)
-        };
         let all_done = request.params.get("done") == Some(&Value::Bool(true));
-        let mut done: Vec<&Card> = board.cards.iter().filter(|card| card.status == CardStatus::Done).collect();
-        done.sort_by_key(|card| std::cmp::Reverse(card.id));
-        let hidden_done = if all_done { 0 } else { done.len().saturating_sub(RECENT_DONE) };
-        let shown_done: HashSet<u64> = done.iter().take(done.len() - hidden_done).map(|card| card.id).collect();
+        let mut closed: Vec<&Card> = board
+            .cards
+            .iter()
+            .filter(|card| card.listed() && card.is_closed())
+            .collect();
+        closed.sort_by_key(|card| std::cmp::Reverse((card.ended_at().max(card.at()), card.id)));
+        let hidden_done = if all_done {
+            0
+        } else {
+            closed.len().saturating_sub(RECENT_DONE)
+        };
+        let shown_closed: HashSet<u64> = closed
+            .iter()
+            .take(closed.len() - hidden_done)
+            .map(|card| card.id)
+            .collect();
+        let rank = |card: &Card| {
+            let is_closed = card.is_closed();
+            let bucket = if is_closed {
+                2
+            } else if card.is_person_requested(board) {
+                0
+            } else {
+                1
+            };
+            let recency = if is_closed {
+                card.ended_at().max(card.at())
+            } else {
+                card.updated_at().max(card.at())
+            };
+            (bucket, std::cmp::Reverse((recency, card.id)))
+        };
         let mut cards: Vec<&Card> = board
             .cards
             .iter()
             .filter(|card| card.listed())
-            .filter(|card| card.status != CardStatus::Done || shown_done.contains(&card.id))
+            .filter(|card| !card.is_closed() || shown_closed.contains(&card.id))
             .collect();
         cards.sort_by_key(|card| rank(card));
         board.place_cards();
@@ -114,9 +124,9 @@ pub async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             .map(|card| agent_view(&core, board, card, false))
             .collect();
         board.forget_places();
-        let mut note = "Your tasks come first, then your team's. Pass task for one task in full.".to_string();
+        let mut note = "Active person-requested tasks come first, then other active tasks, newest first, with recent completed or dropped tasks at the end. Pass task for one task in full.".to_string();
         if hidden_done > 0 {
-            note.push_str(&format!(" {hidden_done} older done tasks are left out; pass done to list them."));
+            note.push_str(&format!(" {hidden_done} older completed or dropped tasks are left out; pass done to list them."));
         }
         Ok(json!({
             "project": project,

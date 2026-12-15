@@ -136,6 +136,9 @@ pub struct ChatAbove {
     /// Project and goal rules kept for the agent after a compaction, without repeating
     /// decisions, knowledge or agent notes already sent at launch.
     pub memory_after_compaction: fn(&Core, &str) -> Option<String>,
+    /// Ultra-lean active person requests and recent un-asked project artifacts handed to
+    /// `@Chief` across compactions so overnight work survives repeated compactions.
+    pub chief_compaction_continuity: fn(&Core, &str) -> Option<String>,
     /// What a chat the person starts in `cwd` is handed as it begins: the
     /// project's rules and the knowledge that names nothing in particular. A
     /// goal's rules and decisions, and knowledge about what its work names, come

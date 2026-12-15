@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use sikemux_board::server::board_state::BoardParts;
+use sikemux_process::sync::Locked;
+
 use crate::agent_accounts::status::AgentStatus;
 use crate::agent_accounts::{Book, Profile};
 use crate::launch::PermissionMode;
@@ -293,4 +296,185 @@ async fn auto_trigger_routes_pr_fan_to_neon_and_falls_back_cleanly() {
         .expect("board_launch fallback should still start usable launcher");
     assert_eq!(fallback_id, "claude:claude-work");
     assert_eq!(fallback_launch.provider, "claude");
+}
+
+#[tokio::test]
+async fn task_list_surfaces_recent_person_tasks_before_stale_and_closed_tasks() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let chief = "chief-1";
+    let worker = "worker-1";
+    core.names().name_chief(chief, PROJECT);
+    core.names().give(
+        crate::server::names::Starting {
+            agent_id: worker,
+            project: PROJECT.to_owned(),
+            provider: None,
+            resume_id: None,
+        },
+        HashSet::new(),
+    );
+
+    // Seed 24 stale in-progress worker tasks + 1 stale trigger task (would fill the old 21-card cliff).
+    let mut worker_ids = Vec::new();
+    for i in 0..24u64 {
+        let (id, _) = add_card(
+            &core,
+            PROJECT,
+            &By::Agent(worker.to_owned()),
+            Adding {
+                title: format!("Stale worker task {i}"),
+                ..Adding::default()
+            },
+            Some(worker),
+        )
+        .unwrap();
+        worker_ids.push(id);
+    }
+    let TriggerCard::TakeUp {
+        card: trigger_id, ..
+    } = fire(&core, "opened", Some("repo#1"))
+    else {
+        panic!("expected trigger card");
+    };
+
+    // Add 12 done tasks and 1 dropped in-progress task (dropped keeps status == Progress!).
+    let mut done_ids = Vec::new();
+    for i in 0..12u64 {
+        let (id, _) = add_card(
+            &core,
+            PROJECT,
+            &By::Agent(chief.to_owned()),
+            Adding {
+                title: format!("Done task {i}"),
+                ..Adding::default()
+            },
+            Some(chief),
+        )
+        .unwrap();
+        change_card(&core, PROJECT, &By::Agent(chief.to_owned()), id, done()).unwrap();
+        done_ids.push(id);
+    }
+    let (dropped_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Dropped person task".to_owned(),
+            ..Adding::default()
+        },
+        Some(worker),
+    )
+    .unwrap();
+    change_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        dropped_id,
+        Changes {
+            drop: Some(Dropping::Drop {
+                why: "obsolete".to_owned(),
+                instead: None,
+            }),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // Add an older person-created task, a newer person-asked task, and a newest active worker task.
+    let (person_older, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Older person request".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let person_asked_newer = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(PROJECT);
+        board.ask(
+            "Newest overnight Work UI redesign".to_owned(),
+            sikemux_process::clock::epoch_ms() + 10,
+            asked::Asked {
+                to: chief.to_owned(),
+                name: Some("Work UI redesign".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        )
+    };
+    let (worker_newest, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Agent(worker.to_owned()),
+        Adding {
+            title: "Newest worker follow-up".to_owned(),
+            ..Adding::default()
+        },
+        Some(worker),
+    )
+    .unwrap();
+
+    let list_req = |params: serde_json::Value| crate::cli::protocol::HarnessRequest {
+        id: "req-list".into(),
+        project: PROJECT.into(),
+        agent_id: Some(chief.into()),
+        method: "task_list".into(),
+        params,
+    };
+
+    let default_out = list(&core, &list_req(serde_json::json!({}))).await.unwrap();
+    let tasks = default_out["tasks"].as_array().unwrap();
+    let ids: Vec<u64> = tasks
+        .iter()
+        .map(|task| task["task"].as_u64().unwrap())
+        .collect();
+
+    // Active person-requested tasks come FIRST, newest first, ahead of all stale worker/trigger/closed tasks.
+    assert_eq!(ids[0], person_asked_newer);
+    assert_eq!(ids[1], person_older);
+
+    // Next come other active tasks (worker + trigger), newest first.
+    assert_eq!(ids[2], worker_newest);
+    let trigger_pos = ids.iter().position(|&id| id == trigger_id).unwrap();
+    let oldest_worker_pos = ids.iter().position(|&id| id == worker_ids[0]).unwrap();
+    assert!(trigger_pos < oldest_worker_pos);
+
+    // Closed tasks (done + dropped) appear only at the tail, capped to RECENT_DONE (10) by default.
+    let active_count = 2 + 24 + 1 + 1;
+    assert_eq!(ids.len(), active_count + 10);
+    assert!(ids[active_count..].contains(&dropped_id));
+    assert!(!ids[..active_count].contains(&dropped_id));
+    assert!(!ids.contains(&done_ids[0]));
+
+    // `done: true` surfaces all closed (done + dropped) tasks at the tail.
+    let all_done_out = list(&core, &list_req(serde_json::json!({ "done": true })))
+        .await
+        .unwrap();
+    let all_ids: Vec<u64> = all_done_out["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["task"].as_u64().unwrap())
+        .collect();
+    assert_eq!(all_ids.len(), active_count + 12 + 1);
+    assert!(all_ids[active_count..].contains(&done_ids[0]));
+    assert!(all_ids[active_count..].contains(&dropped_id));
+
+    // Single-card lookup still returns full card view.
+    let single = list(
+        &core,
+        &list_req(serde_json::json!({ "task": person_older })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(single["task"].as_u64(), Some(person_older));
+    assert_eq!(single["title"].as_str(), Some("Older person request"));
 }
