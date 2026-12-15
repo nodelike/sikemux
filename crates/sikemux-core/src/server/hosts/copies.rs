@@ -742,7 +742,10 @@ mod tests {
             .expect("add mirror directly");
         let advertised = held_here(&core);
         assert_eq!(advertised.len(), 1);
-        assert_eq!(advertised[0].path, local_repo);
+        let expected_local_repo =
+            sikemux_process::files::real_path(&local_repo).expect("canonical local repo");
+        assert_eq!(advertised[0].path, expected_local_repo);
+        assert_eq!(advertised[0].path, added.path);
     }
 
     #[test]

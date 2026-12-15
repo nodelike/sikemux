@@ -1289,7 +1289,7 @@ fn register_for_accessibility_once() {
 
 fn missing_accessibility_step() -> String {
     format!(
-        "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If `Sikemux` is already enabled after an update or appears more than once, remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or toggle it off and back on), then retry."
+        "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If `Sikemux` is already listed or appears more than once after an update, remove it with `-` and re-add `/Applications/Sikemux.app` with `+`, then retry."
     )
 }
 
@@ -2802,6 +2802,11 @@ mod tests {
         assert!(err.message.contains("`Sikemux`"));
         assert!(!err.message.contains("Sikemux Core"));
         assert!(err.message.contains("/Applications/Sikemux.app"));
+        assert!(err.message.contains("remove it with `-`"));
+        assert!(err
+            .message
+            .contains("re-add `/Applications/Sikemux.app` with `+`"));
+        assert!(!err.message.contains("toggle it off"));
         assert!(!err.message.contains("kind:"));
         assert!(!err.message.contains('\u{2014}'));
     }
