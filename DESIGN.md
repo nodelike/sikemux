@@ -23,6 +23,8 @@ made for other apps.
 - A selection on a Markdown artifact hugs the picked glyphs (an accent tint, never the
   full-width block fill) and floats a small "Add to chat" pill beside it that quotes the words
   into the artifact's own composer.
+- The Library's search is a bare line: a hairline under it at rest, the accent
+  when focused, no box or fill.
 - Freeze all, the one control that stops everyone's work, is pressed and held; it
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital

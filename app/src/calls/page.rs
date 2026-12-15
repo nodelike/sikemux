@@ -622,17 +622,7 @@ impl Render for Foot {
         let Some((owner, view)) = made.ok().flatten() else {
             return div().into_any_element();
         };
-        let composer = view.into_element().isolated().into_any_element();
-        let words = t!("Drop files to send with your message");
-        let stack = div()
-            .relative()
-            .w_full()
-            .max_w(px(ARTIFACT_FOOT_WIDTH) + theme::SPACE_4 * 2.)
-            .mx_auto()
-            .flex()
-            .flex_col()
-            .child(div().occlude().child(composer));
-        let column = takes_files(stack, &owner, words, &self.bench, cx);
+        let column = composer_column(&owner, view, &self.bench, cx);
         let (bench, agent) = (self.bench.clone(), self.agent.clone());
         div()
             .absolute()
@@ -700,6 +690,27 @@ fn composer_row(answered_with: AnyElement) -> gpui_kit::Div {
         .w_full()
         .px(px(SIDE) - theme::SPACE_4)
         .child(div().relative().w_full().child(answered_with))
+}
+
+/// The shared composer about an artifact, centred at the artifact foot's width, taking dropped
+/// files, for a caller to float over the artifact's bottom.
+pub(crate) fn composer_column(
+    owner: &str,
+    view: Entity<crate::chat::ComposerView>,
+    bench: &WeakEntity<Workbench>,
+    cx: &mut App,
+) -> AnyElement {
+    let composer = view.into_element().isolated().into_any_element();
+    let words = t!("Drop files to send with your message");
+    let stack = div()
+        .relative()
+        .w_full()
+        .max_w(px(ARTIFACT_FOOT_WIDTH) + theme::SPACE_4 * 2.)
+        .mx_auto()
+        .flex()
+        .flex_col()
+        .child(div().occlude().child(composer));
+    takes_files(stack, owner, words, bench, cx)
 }
 
 fn takes_files(

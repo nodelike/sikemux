@@ -1,4 +1,4 @@
-//! Swarm and Devices take the stage's place while the rails and the tab bar stay, as Settings
+//! Swarm, Devices and the Library take the stage's place while the rails and the tab bar stay, as Settings
 //! do: neither adds a tab, and closing one shows the tab that was in front again.
 
 use std::cell::Cell;
@@ -11,6 +11,7 @@ use crate::workbench::{PartSet, Workbench};
 pub enum Screen {
     Swarm,
     Devices,
+    Library,
 }
 
 /// The screen over the stage, and what was in front behind it when it opened.
@@ -70,12 +71,16 @@ impl Workbench {
         Some(match self.screen()? {
             Screen::Swarm => &self.swarm.focus,
             Screen::Devices => &self.hosts_page.focus,
+            Screen::Library => &self.library.focus,
         })
     }
 
     fn screen_changed(&mut self, cx: &mut Context<Self>) {
         self.watch_swarm();
         self.watch_hosts_page();
+        if self.screen() != Some(Screen::Library) {
+            self.library.put_down();
+        }
         self.redraw(PartSet::BAR | PartSet::SIDE | PartSet::STAGE, cx);
     }
 }
@@ -95,6 +100,7 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
     let page = match shown.screen {
         Screen::Swarm => crate::swarm::pane(bench, cx),
         Screen::Devices => crate::hosts::page::pane(bench, cx),
+        Screen::Library => crate::pages::library::pane(bench, window, cx),
     };
     div().flex_1().min_w_0().child(page).into_any_element()
 }
