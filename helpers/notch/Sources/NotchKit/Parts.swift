@@ -140,7 +140,7 @@ struct SubagentCount: View {
     var body: some View {
         HStack(spacing: 3) {
             IconView(icon: Icons.agent, size: 10).foregroundStyle(Theme.live)
-            Text("\(count)").font(Theme.ui(11, .medium)).monospacedDigit().foregroundStyle(Theme.ink)
+            Text(verbatim: "\(count)").font(Theme.ui(11, .medium)).monospacedDigit().foregroundStyle(Theme.ink)
         }
         .fixedSize()
         .accessibilityElement(children: .ignore)
@@ -154,7 +154,7 @@ struct ShellCount: View {
     var body: some View {
         HStack(spacing: 3) {
             IconView(icon: Icons.command, size: 11).foregroundStyle(Theme.warn)
-            Text("\(count)").font(Theme.ui(11, .medium)).monospacedDigit().foregroundStyle(Theme.ink)
+            Text(verbatim: "\(count)").font(Theme.ui(11, .medium)).monospacedDigit().foregroundStyle(Theme.ink)
         }
         .fixedSize()
         .accessibilityElement(children: .ignore)
