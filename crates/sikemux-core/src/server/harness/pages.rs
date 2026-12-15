@@ -275,7 +275,7 @@ pub(crate) async fn show_page(
     let asker = request.agent_id.clone();
     let project = crate::server::caller::project_of(core, &request);
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
-    let (page, owner_agent, content_changed, should_sync) = match requested_id {
+    let (page, owner_agent, content_changed, should_sync, archived_id) = match requested_id {
         Some(id) => {
             if !crate::pages::is_page_id(&id) {
                 return Err(format!(
@@ -308,6 +308,12 @@ pub(crate) async fn show_page(
                 let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
             }
             let fallback_agent = asker.clone().unwrap_or_default();
+            let fallback_name = asker
+                .as_deref()
+                .and_then(|agent_id| core.names().get(agent_id))
+                .map(|named| named.name)
+                .unwrap_or_default();
+            let fallback_project = project.clone();
             blocking(move || {
                 let kept = crate::pages::page_file(&dir, &id).is_some();
                 if !kept {
@@ -319,29 +325,54 @@ pub(crate) async fn show_page(
                 let existing_title = index
                     .title_of(&id)
                     .or_else(|| crate::pages::title(&dir, &id));
-                let (changed, new_title) = if let Some(path) = explicit_path.as_deref() {
-                    if !is_latest {
-                        return Ok(Err(format!(
-                            "{id} is an older snapshot and cannot be overwritten; pass the latest page id or omit id to publish a new version"
-                        )));
-                    }
-                    let target_title = explicit_title.as_deref().or(existing_title.as_deref());
-                    match crate::pages::overwrite(&dir, &id, path, target_title) {
-                        Ok((title, bytes_changed)) => {
-                            let title_changed =
-                                existing_title.as_deref() != Some(title.as_str());
-                            (bytes_changed || title_changed, Some(title))
+                let (changed, new_title, archived_id, asset_kind, source_path, media_meta_json) =
+                    if let Some(path) = explicit_path.as_deref() {
+                        if !is_latest {
+                            return Ok(Err(format!(
+                                "{id} is an older snapshot and cannot be overwritten; pass the latest page id or omit id to publish a new version"
+                            )));
                         }
-                        Err(error) => return Ok(Err(error)),
-                    }
-                } else if is_latest {
-                    match crate::pages::refresh(&dir, &id) {
-                        Ok(changed) => (changed, None),
-                        Err(error) => return Ok(Err(error)),
-                    }
-                } else {
-                    (false, None)
-                };
+                        match crate::pages::overwrite_versioned(
+                            &dir,
+                            &id,
+                            path,
+                            existing_title.as_deref(),
+                            explicit_title.as_deref(),
+                        ) {
+                            Ok(result) => {
+                                let title_changed =
+                                    existing_title.as_deref() != Some(result.title.as_str());
+                                let asset_kind = Some(match AssetKind::from_path(path) {
+                                    AssetKind::Markdown => AssetKind::Markdown,
+                                    AssetKind::Html => AssetKind::Html,
+                                    _ => AssetKind::Artifact,
+                                });
+                                let source_path = Some(path.to_string_lossy().into_owned());
+                                let media_meta_json = std::fs::metadata(path)
+                                    .ok()
+                                    .map(|meta| json!({ "bytes": meta.len() }).to_string());
+                                (
+                                    result.changed || title_changed,
+                                    Some(result.title),
+                                    result.archived_id,
+                                    asset_kind,
+                                    source_path,
+                                    media_meta_json,
+                                )
+                            }
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    } else if is_latest {
+                        match crate::pages::refresh_versioned(&dir, &id, existing_title.as_deref())
+                        {
+                            Ok(result) => {
+                                (result.changed, None, result.archived_id, None, None, None)
+                            }
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    } else {
+                        (false, None, None, None, None, None)
+                    };
                 if changed {
                     let _ = std::fs::remove_file(picture_path(&dir, &id));
                 }
@@ -349,13 +380,34 @@ pub(crate) async fn show_page(
                     .shown_by(&id)
                     .map(|(agent, _)| agent)
                     .filter(|agent| !agent.is_empty())
-                    .unwrap_or(fallback_agent);
+                    .unwrap_or_else(|| fallback_agent.clone());
                 adopt_deliverable_share_for_page(&index, &dir, &id, 0);
                 let title_override = explicit_title.as_deref().and(new_title.as_deref());
-                let title = index
-                    .shown_again(&id, ask, changed, title_override)
-                    .ok()
-                    .flatten()
+                let indexed_title = if let Some(archived) = archived_id.as_deref() {
+                    let fallback_old_title = existing_title.as_deref().unwrap_or("Page");
+                    index
+                        .archive_and_update(&page_index::RevisionUpdate {
+                            id: &id,
+                            archived_id: archived,
+                            ask,
+                            new_title: title_override,
+                            fallback_project: &fallback_project,
+                            fallback_agent: &fallback_agent,
+                            fallback_name: &fallback_name,
+                            fallback_old_title,
+                            asset_kind,
+                            source_path: source_path.as_deref(),
+                            media_meta_json: media_meta_json.as_deref(),
+                        })
+                        .ok()
+                        .flatten()
+                } else {
+                    index
+                        .shown_again(&id, ask, changed, title_override)
+                        .ok()
+                        .flatten()
+                };
+                let title = indexed_title
                     .or(new_title)
                     .or(existing_title)
                     .unwrap_or_else(|| "Page".to_owned());
@@ -365,6 +417,7 @@ pub(crate) async fn show_page(
                     owner,
                     changed,
                     should_sync,
+                    archived_id,
                 )))
             })
             .await
@@ -415,7 +468,7 @@ pub(crate) async fn show_page(
             })
             .await
             .map_err(|error| error.to_string())??;
-            (page, owner, true, true)
+            (page, owner, true, true, None)
         }
     };
     if content_changed {
@@ -473,6 +526,18 @@ pub(crate) async fn show_page(
             ask,
         )
         .await;
+        if let Some(archived_id) = archived_id.as_deref() {
+            crate::server::hosts::pages::sync_archived(
+                core,
+                asker.as_deref(),
+                (!owner_agent.is_empty()).then_some(owner_agent.as_str()),
+                &project,
+                archived_id,
+                &page.id,
+                &page.title,
+            )
+            .await;
+        }
     }
     let note = match (on_desk, in_chat) {
         (true, true) if shut => PAGE_ON_SHUT_DESK,

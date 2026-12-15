@@ -48,6 +48,20 @@ pub(crate) struct Shown {
     pub ask: Option<u64>,
 }
 
+pub(crate) struct RevisionUpdate<'a> {
+    pub id: &'a str,
+    pub archived_id: &'a str,
+    pub ask: Option<u64>,
+    pub new_title: Option<&'a str>,
+    pub fallback_project: &'a str,
+    pub fallback_agent: &'a str,
+    pub fallback_name: &'a str,
+    pub fallback_old_title: &'a str,
+    pub asset_kind: Option<AssetKind>,
+    pub source_path: Option<&'a str>,
+    pub media_meta_json: Option<&'a str>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PageVersionInfo {
     pub id: String,
@@ -542,6 +556,7 @@ impl PageIndex {
         new_title: Option<&str>,
     ) -> Result<Option<String>, String> {
         let now = epoch_ms() as i64;
+        let scope_bare = page_scope_sql("");
         let latest_sql = format!(
             "SELECT latest.id
              FROM pages AS target
@@ -553,31 +568,24 @@ impl PageIndex {
             page_scope_sql("latest"),
             page_scope_sql("target")
         );
-        let share_sql = format!(
-            "UPDATE page_shares
-             SET behind = behind + 1, problem = NULL
-             WHERE (scope, title) = (SELECT {}, p.title FROM pages AS p WHERE p.id = ?1)",
-            page_scope_sql("p")
+        let current_sql =
+            format!("SELECT {scope_bare}, title, at, from_teammate FROM pages WHERE id = ?1");
+        let max_at_sql = format!(
+            "SELECT COALESCE(MAX(at), 0) FROM pages WHERE {scope_bare} = ?1 AND title = ?2"
+        );
+        let rename_group_sql = format!(
+            "UPDATE pages
+             SET title = ?3,
+                 version_group = ?4
+             WHERE {scope_bare} = ?1 AND title = ?2 AND from_teammate IS NULL"
         );
         self.with(|connection| {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            let current: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT agent, title FROM pages WHERE id = ?1",
-                    [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?;
-            let current_scope_sql = format!(
-                "SELECT {}, title FROM pages WHERE id = ?1",
-                page_scope_sql("")
-            );
-            let current_scope: Option<(String, String)> = tx
-                .query_row(&current_scope_sql, [id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+            let current: Option<(String, String, i64, Option<String>)> = tx
+                .query_row(&current_sql, [id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })
                 .optional()
                 .map_err(|error| error.to_string())?;
@@ -587,62 +595,477 @@ impl PageIndex {
                 .map_err(|error| error.to_string())?;
             let effective_changed =
                 changed && latest_id.as_deref().is_none_or(|latest| latest == id);
+            let Some((scope, old_title, old_at, from_teammate)) = current else {
+                tx.commit().map_err(|error| error.to_string())?;
+                return Ok(None);
+            };
             let updated_title = if effective_changed {
                 new_title
                     .map(str::trim)
                     .filter(|title| !title.is_empty())
-                    .filter(|title| current.as_ref().is_some_and(|(_, old)| old != title))
+                    .filter(|title| *title != old_title)
             } else {
                 None
             };
-            let result_title = updated_title
-                .map(str::to_owned)
-                .or_else(|| current.as_ref().map(|(_, title)| title.clone()));
+            let effective_title = updated_title.unwrap_or(&old_title);
+            let new_at = if effective_changed {
+                let old_max_at: i64 = tx
+                    .query_row(&max_at_sql, params![&scope, &old_title], |row| row.get(0))
+                    .unwrap_or(old_at);
+                let target_max_at = if updated_title.is_some() {
+                    tx.query_row(&max_at_sql, params![&scope, effective_title], |row| {
+                        row.get(0)
+                    })
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                now.max(old_max_at.max(target_max_at).max(old_at) + 1)
+            } else {
+                old_at
+            };
             if let Some(title) = updated_title {
-                let rename_sql = format!(
+                let effective_group = format!("{scope}::{title}");
+                if from_teammate.is_none() {
+                    tx.execute(
+                        &rename_group_sql,
+                        params![&scope, &old_title, title, &effective_group],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let _ = tx.execute(
+                        "UPDATE OR IGNORE page_shares SET title = ?3
+                         WHERE scope = ?1 AND title = ?2",
+                        params![&scope, &old_title, title],
+                    );
+                }
+                tx.execute(
                     "UPDATE pages
                      SET title = ?2,
-                         version_group = {} || '::' || ?2,
-                         ask = COALESCE(ask, ?3),
-                         seen = ?4,
-                         at = ?4
+                         version_group = ?3,
+                         ask = COALESCE(ask, ?4),
+                         seen = ?5,
+                         at = ?6
                      WHERE id = ?1",
-                    page_scope_sql("")
-                );
-                tx.execute(
-                    &rename_sql,
-                    params![id, title, ask.map(|ask| ask as i64), now],
+                    params![
+                        id,
+                        title,
+                        &effective_group,
+                        ask.map(|ask| ask as i64),
+                        now,
+                        new_at,
+                    ],
                 )
                 .map_err(|error| error.to_string())?;
-                let scope_sql = page_scope_sql("");
-                let remaining_sql =
-                    format!("SELECT COUNT(*) FROM pages WHERE {scope_sql} = ?1 AND title = ?2");
-                if let Some((scope, old_title)) = &current_scope {
-                    let remaining: i64 = tx
-                        .query_row(&remaining_sql, params![scope, old_title], |row| row.get(0))
-                        .unwrap_or(0);
-                    if remaining == 0 {
-                        let _ = tx.execute(
-                            "UPDATE OR IGNORE page_shares SET title = ?3
-                             WHERE scope = ?1 AND title = ?2",
-                            params![scope, old_title, title],
-                        );
-                    }
-                }
             } else {
                 tx.execute(
-                    "UPDATE pages SET ask = COALESCE(ask, ?2), seen = ?3, at = IIF(?4, ?3, at)
+                    "UPDATE pages SET ask = COALESCE(ask, ?2), seen = ?3, at = ?4
                      WHERE id = ?1",
-                    params![id, ask.map(|ask| ask as i64), now, effective_changed],
+                    params![id, ask.map(|ask| ask as i64), now, new_at],
                 )
                 .map_err(|error| error.to_string())?;
             }
             if effective_changed {
-                tx.execute(&share_sql, params![id])
-                    .map_err(|error| error.to_string())?;
+                tx.execute(
+                    "UPDATE page_shares
+                     SET behind = behind + 1, problem = NULL
+                     WHERE scope = ?1 AND title = ?2",
+                    params![&scope, effective_title],
+                )
+                .map_err(|error| error.to_string())?;
             }
             tx.commit().map_err(|error| error.to_string())?;
-            Ok(result_title)
+            Ok(Some(effective_title.to_owned()))
+        })
+    }
+
+    /// Archives the prior snapshot of `update.id` under `update.archived_id` and advances
+    /// `update.id` to the next version in the same group (keeping `page_shares` and version
+    /// history unified even if the title changes).
+    pub(crate) fn archive_and_update(
+        &self,
+        update: &RevisionUpdate<'_>,
+    ) -> Result<Option<String>, String> {
+        let now = epoch_ms() as i64;
+        let scope_bare = page_scope_sql("");
+        let latest_sql = format!(
+            "SELECT latest.id
+             FROM pages AS target
+             JOIN pages AS latest
+                 ON {} = {} AND latest.title = target.title
+             WHERE target.id = ?1
+             ORDER BY latest.at DESC, latest.rowid DESC
+             LIMIT 1",
+            page_scope_sql("latest"),
+            page_scope_sql("target")
+        );
+        let current_sql = format!(
+            "SELECT {scope_bare}, title, at, version, from_teammate FROM pages WHERE id = ?1"
+        );
+        let group_bounds_sql = format!(
+            "SELECT COALESCE(MAX(at), 0), COALESCE(MAX(version), 0)
+             FROM pages
+             WHERE {scope_bare} = ?1 AND title = ?2"
+        );
+        let rename_group_sql = format!(
+            "UPDATE pages
+             SET title = ?3,
+                 version_group = ?4
+             WHERE {scope_bare} = ?1 AND title = ?2 AND from_teammate IS NULL"
+        );
+        let asset_kind_str = update.asset_kind.map(|kind| kind.as_str());
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let current: Option<(String, String, i64, i64, Option<String>)> = tx
+                .query_row(&current_sql, [update.id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .optional()
+                .map_err(|error| error.to_string())?;
+
+            let Some((scope, old_title, old_at, old_version, from_teammate)) = current else {
+                let effective_title = update
+                    .new_title
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(update.fallback_old_title);
+                let version_group = canonical_version_group(
+                    update.id,
+                    update.fallback_project,
+                    update.fallback_agent,
+                    effective_title,
+                    false,
+                );
+                let kind_str = asset_kind_str.unwrap_or("artifact");
+                let archived_at = now.saturating_sub(1);
+                tx.execute(
+                    "INSERT INTO pages
+                        (id, title, project, agent, name, at, ask, seen, pinned, starred,
+                         version_group, version, asset_kind, source_path, media_meta_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?6, 0, 0, ?7, 1, ?8, NULL, NULL)",
+                    params![
+                        update.archived_id,
+                        effective_title,
+                        update.fallback_project,
+                        update.fallback_agent,
+                        update.fallback_name,
+                        archived_at,
+                        &version_group,
+                        kind_str,
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.execute(
+                    "INSERT INTO pages
+                        (id, title, project, agent, name, at, ask, seen, pinned, starred,
+                         version_group, version, asset_kind, source_path, media_meta_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, 0, 0, ?8, 2, ?9, ?10, ?11)",
+                    params![
+                        update.id,
+                        effective_title,
+                        update.fallback_project,
+                        update.fallback_agent,
+                        update.fallback_name,
+                        now,
+                        update.ask.map(|ask| ask as i64),
+                        &version_group,
+                        kind_str,
+                        update.source_path,
+                        update.media_meta_json,
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.commit().map_err(|error| error.to_string())?;
+                return Ok(Some(effective_title.to_owned()));
+            };
+
+            let latest_id: Option<String> = tx
+                .query_row(&latest_sql, [update.id], |row| row.get(0))
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if latest_id
+                .as_deref()
+                .is_some_and(|latest| latest != update.id)
+            {
+                tx.commit().map_err(|error| error.to_string())?;
+                return Ok(Some(old_title));
+            }
+
+            let updated_title = update
+                .new_title
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .filter(|title| *title != old_title);
+            let effective_title = updated_title.unwrap_or(&old_title);
+            let effective_group = format!("{scope}::{effective_title}");
+
+            let (old_max_at, old_max_version): (i64, i64) = tx
+                .query_row(&group_bounds_sql, params![&scope, &old_title], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap_or((old_at, old_version));
+            let (target_max_at, target_max_version): (i64, i64) = if updated_title.is_some() {
+                tx.query_row(&group_bounds_sql, params![&scope, effective_title], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            let new_at = now.max(old_max_at.max(target_max_at).max(old_at) + 1);
+            let next_version = old_max_version.max(target_max_version).max(old_version) + 1;
+
+            tx.execute(
+                "INSERT INTO pages
+                    (id, title, project, agent, name, at, ask, call, kept, pinned, settled, seen,
+                     from_teammate, starred, work_id, version_group, version, asset_kind,
+                     source_path, media_meta_json)
+                 SELECT
+                    ?2, ?3, project, agent, name, at, ask, call, kept, pinned, settled, seen,
+                    from_teammate, starred, work_id, ?4, version, asset_kind,
+                    source_path, media_meta_json
+                 FROM pages
+                 WHERE id = ?1",
+                params![
+                    update.id,
+                    update.archived_id,
+                    effective_title,
+                    &effective_group,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+
+            if let Some(title) = updated_title {
+                if from_teammate.is_none() {
+                    tx.execute(
+                        &rename_group_sql,
+                        params![&scope, &old_title, title, &effective_group],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let _ = tx.execute(
+                        "UPDATE OR IGNORE page_shares SET title = ?3
+                         WHERE scope = ?1 AND title = ?2",
+                        params![&scope, &old_title, title],
+                    );
+                }
+            }
+
+            tx.execute(
+                "UPDATE pages
+                 SET title = ?2,
+                     version_group = ?3,
+                     version = ?4,
+                     at = ?5,
+                     seen = ?6,
+                     ask = COALESCE(ask, ?7),
+                     asset_kind = COALESCE(?8, asset_kind),
+                     source_path = COALESCE(?9, source_path),
+                     media_meta_json = COALESCE(?10, media_meta_json)
+                 WHERE id = ?1",
+                params![
+                    update.id,
+                    effective_title,
+                    &effective_group,
+                    next_version,
+                    new_at,
+                    now,
+                    update.ask.map(|ask| ask as i64),
+                    asset_kind_str,
+                    update.source_path,
+                    update.media_meta_json,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+
+            tx.execute(
+                "UPDATE page_shares
+                 SET behind = behind + 1, problem = NULL
+                 WHERE scope = ?1 AND title = ?2",
+                params![&scope, effective_title],
+            )
+            .map_err(|error| error.to_string())?;
+
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(Some(effective_title.to_owned()))
+        })
+    }
+
+    /// Indexes a historical archived snapshot synced from a linked host right before `latest_id`
+    /// in its version group so cross-host version history stays ordered regardless of clock skew.
+    pub(crate) fn add_archived_synced(
+        &self,
+        shown: &Shown,
+        latest_id: &str,
+    ) -> Result<bool, String> {
+        let now = epoch_ms() as i64;
+        let scope_bare = page_scope_sql("");
+        let scope_older = page_scope_sql("older");
+        let latest_sql = format!(
+            "SELECT {scope_bare}, title, project, agent, name, at, pinned, starred, work_id, version_group
+             FROM pages
+             WHERE id = ?1"
+        );
+        let max_older_sql = format!(
+            "SELECT MAX(at) FROM pages WHERE {scope_bare} = ?1 AND title = ?2 AND id != ?3"
+        );
+        let renumber_sql = format!(
+            "UPDATE pages
+             SET version = (
+                 SELECT COUNT(*) FROM pages AS older
+                 WHERE {scope_older} = ?1 AND older.title = ?2
+                   AND (older.at < pages.at OR (older.at = pages.at AND older.rowid <= pages.rowid))
+             )
+             WHERE {scope_bare} = ?1 AND title = ?2"
+        );
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM pages WHERE id = ?1 LIMIT 1",
+                    [&shown.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if exists.is_some() {
+                tx.commit().map_err(|error| error.to_string())?;
+                return Ok(false);
+            }
+            struct LatestRow {
+                scope: String,
+                title: String,
+                project: String,
+                agent: String,
+                name: String,
+                at: i64,
+                pinned: i64,
+                starred: i64,
+                work_id: Option<i64>,
+                version_group: Option<String>,
+            }
+            let latest: Option<LatestRow> = tx
+                .query_row(&latest_sql, [latest_id], |row| {
+                    Ok(LatestRow {
+                        scope: row.get(0)?,
+                        title: row.get(1)?,
+                        project: row.get(2)?,
+                        agent: row.get(3)?,
+                        name: row.get(4)?,
+                        at: row.get(5)?,
+                        pinned: row.get(6)?,
+                        starred: row.get(7)?,
+                        work_id: row.get(8)?,
+                        version_group: row.get(9)?,
+                    })
+                })
+                .optional()
+                .map_err(|error| error.to_string())?;
+
+            let Some(LatestRow {
+                scope,
+                title,
+                project,
+                agent: latest_agent,
+                name: latest_name,
+                at: latest_at,
+                pinned,
+                starred,
+                work_id,
+                version_group,
+            }) = latest
+            else {
+                let vg = canonical_version_group(
+                    &shown.id,
+                    &shown.project,
+                    &shown.agent,
+                    &shown.title,
+                    false,
+                );
+                tx.execute(
+                    "INSERT INTO pages
+                        (id, title, project, agent, name, at, ask, seen, pinned, starred,
+                         version_group, version, asset_kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, 0, 0, ?8, 1, 'artifact')",
+                    params![
+                        shown.id,
+                        shown.title,
+                        shown.project,
+                        shown.agent,
+                        shown.name,
+                        now,
+                        shown.ask.map(|ask| ask as i64),
+                        vg,
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.commit().map_err(|error| error.to_string())?;
+                return Ok(true);
+            };
+
+            let max_older_at: Option<i64> = tx
+                .query_row(&max_older_sql, params![&scope, &title, latest_id], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            let archived_at = match max_older_at {
+                Some(prev) => prev + 1,
+                None => latest_at.saturating_sub(1),
+            };
+            if archived_at >= latest_at {
+                tx.execute(
+                    "UPDATE pages SET at = ?2 WHERE id = ?1",
+                    params![latest_id, archived_at + 1],
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            let agent = if shown.agent.is_empty() {
+                latest_agent
+            } else {
+                shown.agent.clone()
+            };
+            let name = if shown.name.is_empty() {
+                latest_name
+            } else {
+                shown.name.clone()
+            };
+            let vg = version_group
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| format!("{scope}::{title}"));
+            let group_starred = pinned.max(starred);
+            tx.execute(
+                "INSERT INTO pages
+                    (id, title, project, agent, name, at, ask, seen, pinned, starred,
+                     work_id, version_group, version, asset_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, ?8, ?8, ?9, ?10, 1, 'artifact')",
+                params![
+                    shown.id,
+                    title,
+                    project,
+                    agent,
+                    name,
+                    archived_at,
+                    shown.ask.map(|ask| ask as i64),
+                    group_starred,
+                    work_id,
+                    vg,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(&renumber_sql, params![&scope, &title])
+                .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(true)
         })
     }
 

@@ -8,7 +8,8 @@ use sikemux_base::text::one_line;
 
 use crate::html::{escape_text, insert_head, prepare, title};
 use crate::storage::{
-    media_folder, read_html, source_file, write_compressed_html, written_in_file,
+    compressed_file, media_folder, page_file, read_html, remove_page_files, source_file,
+    write_compressed_html, written_in_file,
 };
 use crate::{PageRef, MAX_PAGE_BYTES, MAX_TITLE_CHARS, MIB};
 
@@ -301,6 +302,13 @@ pub fn publish(dir: &Path, source: &Path, title: &str) -> Result<PageRef, String
     Ok(PageRef { id, title })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverwriteResult {
+    pub title: String,
+    pub changed: bool,
+    pub archived_id: Option<String>,
+}
+
 /// Replaces kept page `id` from `source`, updating its stored `.source` path and media folder.
 /// Returns `(resolved_title, changed)`.
 pub fn overwrite(
@@ -309,17 +317,20 @@ pub fn overwrite(
     source: &Path,
     title_override: Option<&str>,
 ) -> Result<(String, bool), String> {
-    let normalized_override = title_override
-        .map(one_line)
-        .map(|t| t.chars().take(MAX_TITLE_CHARS).collect::<String>())
-        .filter(|t| !t.is_empty());
-    let force_title = normalized_override.is_some();
-    let resolved_title = normalized_override
-        .or_else(|| title(dir, id))
-        .unwrap_or_else(|| "Page".to_owned());
-    let was = kept_as(dir, id);
-    keep(dir, id, source, &resolved_title, force_title)?;
-    Ok((resolved_title, kept_as(dir, id) != was))
+    let result = replace_page(dir, id, source, None, title_override, false)?;
+    Ok((result.title, result.changed))
+}
+
+/// Replaces kept page `id` from `source`, archiving the previous snapshot under a fresh page id
+/// whenever rendered HTML or media actually changed.
+pub fn overwrite_versioned(
+    dir: &Path,
+    id: &str,
+    source: &Path,
+    fallback_title: Option<&str>,
+    title_override: Option<&str>,
+) -> Result<OverwriteResult, String> {
+    replace_page(dir, id, source, fallback_title, title_override, true)
 }
 
 pub fn refresh(dir: &Path, id: &str) -> Result<bool, String> {
@@ -333,10 +344,211 @@ pub fn refresh(dir: &Path, id: &str) -> Result<bool, String> {
     Ok(changed)
 }
 
+/// Refreshes kept page `id` from its recorded `.source` file, archiving the previous snapshot
+/// under a fresh page id when rendered HTML or media changed.
+pub fn refresh_versioned(
+    dir: &Path,
+    id: &str,
+    fallback_title: Option<&str>,
+) -> Result<OverwriteResult, String> {
+    let Some(source) = (std::fs::read_to_string(source_file(dir, id)).ok())
+        .map(PathBuf::from)
+        .filter(|source| source.is_file())
+    else {
+        let resolved_title = fallback_title
+            .map(one_line)
+            .map(|t| t.chars().take(MAX_TITLE_CHARS).collect::<String>())
+            .filter(|t| !t.is_empty())
+            .or_else(|| title(dir, id))
+            .unwrap_or_else(|| "Page".to_owned());
+        return Ok(OverwriteResult {
+            title: resolved_title,
+            changed: false,
+            archived_id: None,
+        });
+    };
+    replace_page(dir, id, &source, fallback_title, None, true)
+}
+
+fn replace_page(
+    dir: &Path,
+    id: &str,
+    source: &Path,
+    fallback_title: Option<&str>,
+    title_override: Option<&str>,
+    archive_previous: bool,
+) -> Result<OverwriteResult, String> {
+    let normalized_override = title_override
+        .map(one_line)
+        .map(|t| t.chars().take(MAX_TITLE_CHARS).collect::<String>())
+        .filter(|t| !t.is_empty());
+    let normalized_fallback = fallback_title
+        .map(one_line)
+        .map(|t| t.chars().take(MAX_TITLE_CHARS).collect::<String>())
+        .filter(|t| !t.is_empty());
+    let force_title = normalized_override.is_some();
+    let resolved_title = normalized_override
+        .or(normalized_fallback)
+        .or_else(|| title(dir, id))
+        .unwrap_or_else(|| "Page".to_owned());
+
+    let staging_root = dir.join(format!(".staging-{id}-{}", uuid::Uuid::new_v4().simple()));
+    let staging_media = staging_root.join(id);
+    let mut page = match build(source, Some(&staging_media), None) {
+        Ok(page) => page,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&staging_root);
+            return Err(error);
+        }
+    };
+    if force_title {
+        page = replace_title(&page, &resolved_title);
+    } else if !page.to_ascii_lowercase().contains("<title") {
+        page = insert_head(
+            &page,
+            &format!("<title>{}</title>", escape_text(&resolved_title)),
+        );
+    }
+
+    let was = kept_as(dir, id);
+    let next = staged_as(&page, &staging_media);
+    let failed = |error: std::io::Error| format!("could not keep the page: {error}");
+
+    if next == was {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        let written_in = source.parent().unwrap_or(source);
+        let _ = std::fs::write(
+            written_in_file(dir, id),
+            written_in.to_string_lossy().as_bytes(),
+        );
+        let _ = std::fs::write(source_file(dir, id), source.to_string_lossy().as_bytes());
+        return Ok(OverwriteResult {
+            title: resolved_title,
+            changed: false,
+            archived_id: None,
+        });
+    }
+
+    let target_media = media_folder(dir, id);
+    let archived_id = if archive_previous && page_file(dir, id).is_some() {
+        Some(archive_snapshot(dir, id).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&staging_root);
+        })?)
+    } else {
+        None
+    };
+
+    let mut moved_old_media = false;
+    if let Some(archive_id) = archived_id.as_deref() {
+        if target_media.is_dir() {
+            let archive_media = media_folder(dir, archive_id);
+            if let Err(error) = std::fs::rename(&target_media, &archive_media) {
+                remove_page_files(dir, archive_id);
+                let _ = std::fs::remove_dir_all(&staging_root);
+                return Err(failed(error));
+            }
+            moved_old_media = true;
+        }
+    } else if target_media.exists() {
+        let _ = std::fs::remove_dir_all(&target_media);
+    }
+
+    let rollback = |dir: &Path, archived_id: Option<&str>, moved_old_media: bool| {
+        if let Some(archive_id) = archived_id {
+            if moved_old_media {
+                let archive_media = media_folder(dir, archive_id);
+                if archive_media.is_dir() {
+                    let _ = std::fs::remove_dir_all(media_folder(dir, id));
+                    let _ = std::fs::rename(&archive_media, media_folder(dir, id));
+                }
+            }
+            remove_page_files(dir, archive_id);
+        }
+    };
+
+    if staging_media.is_dir() {
+        if let Some(parent) = target_media.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                rollback(dir, archived_id.as_deref(), moved_old_media);
+                let _ = std::fs::remove_dir_all(&staging_root);
+                return Err(failed(error));
+            }
+        }
+        if let Err(error) = std::fs::rename(&staging_media, &target_media) {
+            rollback(dir, archived_id.as_deref(), moved_old_media);
+            let _ = std::fs::remove_dir_all(&staging_root);
+            return Err(failed(error));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging_root);
+
+    if let Err(error) = write_compressed_html(dir, id, &page) {
+        rollback(dir, archived_id.as_deref(), moved_old_media);
+        return Err(failed(error));
+    }
+    let written_in = source.parent().unwrap_or(source);
+    std::fs::write(
+        written_in_file(dir, id),
+        written_in.to_string_lossy().as_bytes(),
+    )
+    .map_err(failed)?;
+    std::fs::write(source_file(dir, id), source.to_string_lossy().as_bytes()).map_err(failed)?;
+
+    Ok(OverwriteResult {
+        title: resolved_title,
+        changed: true,
+        archived_id,
+    })
+}
+
+fn archive_snapshot(dir: &Path, id: &str) -> Result<String, String> {
+    let archive_id = uuid::Uuid::new_v4().simple().to_string();
+    let failed =
+        |error: std::io::Error| format!("could not archive previous page version: {error}");
+    if media_folder(dir, id).is_dir() {
+        let html = read_html(dir, id).map_err(failed)?;
+        let rewritten = html.replace(&format!("{id}/"), &format!("{archive_id}/"));
+        if let Err(error) = write_compressed_html(dir, &archive_id, &rewritten) {
+            remove_page_files(dir, &archive_id);
+            return Err(failed(error));
+        }
+    } else if let Err(error) =
+        std::fs::copy(compressed_file(dir, id), compressed_file(dir, &archive_id))
+    {
+        remove_page_files(dir, &archive_id);
+        return Err(failed(error));
+    }
+    for (from, to) in [
+        (written_in_file(dir, id), written_in_file(dir, &archive_id)),
+        (source_file(dir, id), source_file(dir, &archive_id)),
+        (
+            dir.join(format!("{id}.jpg")),
+            dir.join(format!("{archive_id}.jpg")),
+        ),
+    ] {
+        if from.is_file() {
+            let _ = std::fs::copy(from, to);
+        }
+    }
+    Ok(archive_id)
+}
+
 #[derive(PartialEq, Eq)]
 struct KeptFingerprint {
     html: Option<[u8; 32]>,
     media: Vec<(String, [u8; 32])>,
+}
+
+fn staged_as(html: &str, media_dir: &Path) -> KeptFingerprint {
+    let mut h = Sha256::new();
+    h.update(html.as_bytes());
+    let mut media = Vec::new();
+    collect_media_hashes(media_dir, media_dir, &mut media);
+    media.sort_by(|a, b| a.0.cmp(&b.0));
+    KeptFingerprint {
+        html: Some(h.finalize().into()),
+        media,
+    }
 }
 
 fn kept_as(dir: &Path, id: &str) -> KeptFingerprint {

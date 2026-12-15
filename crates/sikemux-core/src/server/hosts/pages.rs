@@ -134,6 +134,8 @@ struct PageMeta {
     ask: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     share: Option<SyncedShare>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archived_for: Option<String>,
 }
 
 /// Pushes a page just shown here to the team's lead host, owner host, and the project's home host.
@@ -145,6 +147,54 @@ pub(crate) async fn sync_shown(
     id: &str,
     title: &str,
     ask_num: Option<u64>,
+) {
+    sync_page(
+        core,
+        agent_id,
+        owner_agent,
+        project,
+        id,
+        title,
+        ask_num,
+        None,
+    )
+    .await;
+}
+
+/// Pushes a historical snapshot archived during an in-place `page_show(id:)` revision so linked
+/// hosts keep the full version history locally.
+pub(crate) async fn sync_archived(
+    core: &Arc<Core>,
+    agent_id: Option<&str>,
+    owner_agent: Option<&str>,
+    project: &str,
+    archived_id: &str,
+    latest_id: &str,
+    title: &str,
+) {
+    sync_page(
+        core,
+        agent_id,
+        owner_agent,
+        project,
+        archived_id,
+        title,
+        None,
+        Some(latest_id),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_page(
+    core: &Arc<Core>,
+    agent_id: Option<&str>,
+    owner_agent: Option<&str>,
+    project: &str,
+    id: &str,
+    title: &str,
+    ask_num: Option<u64>,
+    archived_for: Option<&str>,
 ) {
     if core.remote().links().is_empty() || !crate::pages::is_page_id(id) {
         return;
@@ -166,8 +216,9 @@ pub(crate) async fn sync_shown(
     let project = project.to_owned();
     let id_owned = id.to_owned();
     let title_owned = title.to_owned();
+    let archived_for = archived_for.map(str::to_owned);
     let packed = blocking(move || {
-        let meta = build_meta(
+        let mut meta = build_meta(
             &core_pack,
             &id_owned,
             &title_owned,
@@ -175,6 +226,10 @@ pub(crate) async fn sync_shown(
             &project,
             ask_num,
         );
+        if archived_for.is_some() {
+            meta.share = None;
+            meta.archived_for = archived_for;
+        }
         pack_page_to_temp(&dir, &meta).map_err(crate::server::CoreError::from)
     })
     .await;
@@ -1185,6 +1240,7 @@ fn build_meta(
         root_commit,
         ask: ask_num,
         share,
+        archived_for: None,
     }
 }
 
@@ -1299,6 +1355,32 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| meta.name.clone());
     let index = &core.harness().page_index;
+    if let Some(latest_id) = meta
+        .archived_for
+        .as_deref()
+        .filter(|id| crate::pages::is_page_id(id))
+    {
+        let shown = page_index::Shown {
+            id: meta.id.clone(),
+            title: meta.title.clone(),
+            project,
+            agent: meta.agent.clone(),
+            name,
+            ask: meta.ask,
+        };
+        if let Err(error) = index.add_archived_synced(&shown, latest_id) {
+            eprintln!(
+                "sikemux core: synced archived page {} was not indexed: {error}",
+                meta.id
+            );
+        }
+        core.changed(What::ReadIn(
+            Topic::Pages,
+            None,
+            Some(vec![latest_id.to_owned()]),
+        ));
+        return;
+    }
     if index.has_page(&meta.id) {
         if !project.is_empty() {
             let _ = index.backfill_project(&meta.id, &project);

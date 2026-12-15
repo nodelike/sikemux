@@ -748,6 +748,28 @@ flowchart LR
         .await
         .expect("temple reads chief overwrite");
     assert!(temple_v4.html.contains("Chief Overwrite"));
+
+    // Both hosts must preserve the full 4-version history (v1..v4) locally.
+    let throne_versions = crate::server::harness::pages::page_versions(
+        &throne,
+        sikemux_calls::harness::PageVersionsParams {
+            id: page_id.clone(),
+        },
+    )
+    .await
+    .expect("throne versions");
+    assert_eq!(throne_versions.latest_id, page_id);
+    assert_eq!(throne_versions.versions.len(), 4);
+    let temple_versions = crate::server::harness::pages::page_versions(
+        &temple,
+        sikemux_calls::harness::PageVersionsParams {
+            id: page_id.clone(),
+        },
+    )
+    .await
+    .expect("temple versions");
+    assert_eq!(temple_versions.latest_id, page_id);
+    assert_eq!(temple_versions.versions.len(), 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
