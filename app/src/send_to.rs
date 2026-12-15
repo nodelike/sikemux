@@ -1280,6 +1280,7 @@ impl Workbench {
         let asked = target.share_deliverable(ShareDeliverableParams {
             items: vec![ShareSource::File { path, title: None }],
             title: Some(title.to_owned()),
+            share_id: None,
             told: true,
             strip_speaker_notes: true,
         });
