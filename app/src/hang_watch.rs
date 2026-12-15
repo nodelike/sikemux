@@ -32,7 +32,7 @@ fn now() -> u64 {
 /// Watches the window while it is in front: a thread of its own asks it to answer every
 /// [`BEAT_EVERY`], and the answer only notes the time, so nothing redraws.
 pub fn start(window: &Window, cx: &mut App) {
-    if !cfg!(target_os = "macos") || STARTED.get().is_some() {
+    if !cfg!(target_os = "macos") || cx.background_executor().is_test() || STARTED.get().is_some() {
         return;
     }
     let Some(directory) = autopsy_dir() else {
