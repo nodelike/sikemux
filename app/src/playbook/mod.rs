@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::base::Button as BaseButton;
@@ -632,10 +632,57 @@ fn remake_space(
     bench.parts.redraw_stage(cx);
 }
 
-pub(super) fn inherited_profile_name(bench: &Workbench, folder: &str) -> String {
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+pub(super) fn inherited_profile(bench: &Workbench, folder: &str) -> (Option<String>, String) {
+    use sikemux_view::browser_profiles::ProfileSource;
+
+    let project = bench.project_at(folder);
+    if let Some(resolved) = project.and_then(|p| p.browser_profile.as_ref()) {
+        if resolved.source != ProfileSource::Playbook {
+            let parent = (resolved.source == ProfileSource::ParentProject)
+                .then(|| resolved.source_label.clone())
+                .flatten();
+            return (parent, resolved.profile.name.clone());
+        }
+    }
+
+    if let Some(view) = bench.shown() {
+        if !project.is_some_and(|p| p.space_home) {
+            let target = normalize_lexical(Path::new(folder));
+            for ancestor in target.ancestors().skip(1) {
+                if let Some(parent) = view.workspace.projects.iter().find(|candidate| {
+                    !candidate.space_home
+                        && normalize_lexical(&candidate.path) == ancestor
+                        && candidate
+                            .browser_profile
+                            .as_ref()
+                            .is_some_and(|r| r.source == ProfileSource::Playbook)
+                }) {
+                    if let Some(resolved) = parent.browser_profile.as_ref() {
+                        return (Some(parent.name.clone()), resolved.profile.name.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let profiles = bench.browser_profiles();
-    bench
-        .project_at(folder)
+    let name = project
         .and_then(|p| p.space.as_deref())
         .and_then(|sid| {
             bench
@@ -645,7 +692,8 @@ pub(super) fn inherited_profile_name(bench: &Workbench, folder: &str) -> String 
         .and_then(|space| space.browser_profile.as_deref())
         .and_then(|pid| profiles.iter().find(|p| p.id == pid))
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| bench.global_default_browser_profile().name)
+        .unwrap_or_else(|| bench.global_default_browser_profile().name);
+    (None, name)
 }
 
 pub fn pane(
