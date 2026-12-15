@@ -40,7 +40,7 @@ fn kept(composing: &Composing, cx: &App) -> Kept {
 }
 
 impl Kept {
-    pub(super) fn of(held: Sent) -> Self {
+    pub fn of(held: Sent) -> Self {
         let tokens: Vec<DraftToken> = (held.content.tokens().iter())
             .map(|span| {
                 let token = span.token();
@@ -134,18 +134,25 @@ impl Saving {
         self.0.get() > 0
     }
 
-    pub fn save(&self, target: &Target, params: SetDraftParams, cx: &App) {
+    pub fn save_future(
+        &self,
+        target: &Target,
+        params: SetDraftParams,
+    ) -> impl std::future::Future<Output = ()> + 'static {
         self.0.set(self.0.get() + 1);
         let saved = target.request_typed::<call::SetDraft>(params);
         let saving = self.0.clone();
-        cx.foreground_executor()
-            .spawn(async move {
-                if let Err(error) = saved.await {
-                    eprintln!("sikemux: the core did not keep a draft: {error}");
-                }
-                saving.set(saving.get() - 1);
-            })
-            .detach();
+        async move {
+            if let Err(error) = saved.await {
+                eprintln!("sikemux: the core did not keep a draft: {error}");
+            }
+            saving.set(saving.get() - 1);
+        }
+    }
+
+    pub fn save(&self, target: &Target, params: SetDraftParams, cx: &App) {
+        let fut = self.save_future(target, params);
+        cx.foreground_executor().spawn(fut).detach();
     }
 }
 
@@ -182,7 +189,7 @@ fn take_one(
     drafts: &Drafts,
     cx: &mut Context<Workbench>,
 ) -> bool {
-    if composing.saving.on_its_way() {
+    if composing.saving.on_its_way() || composing.is_stashing() {
         return false;
     }
     let draft = held_key(drafts, key);
@@ -358,6 +365,40 @@ impl Workbench {
         });
     }
 
+    /// Prepares a `SetDraft` RPC for `owner` when `draft` differs from `synced`, returning a
+    /// future that completes once the core acknowledges the save so a following RPC (`StashPrompt`
+    /// or `AttachStash`) observes the flushed draft without racing `saving`.
+    pub(crate) fn flush_draft_future(
+        &mut self,
+        owner: &str,
+        draft: Kept,
+        _cx: &mut Context<Self>,
+    ) -> Option<impl std::future::Future<Output = ()> + 'static> {
+        let key = owner_draft_key(owner)?;
+        let is_page = matches!(
+            crate::calls::reply::About::of(owner),
+            Some(crate::calls::reply::About::Page { .. })
+        );
+        let composing = self.composing_mut(owner)?;
+        if draft == composing.synced {
+            return None;
+        }
+        composing.synced = draft.clone();
+        let params = SetDraftParams {
+            key,
+            text: draft.text,
+            extra: (!draft.extra.is_empty()).then_some(draft.extra),
+            rev: Some(composing.read_rev),
+        };
+        let saving = composing.saving.clone();
+        let target = if is_page {
+            Target::here(&self.asks)
+        } else {
+            self.chat_target(owner)
+        };
+        Some(saving.save_future(&target, params))
+    }
+
     /// Keeps `owner`'s draft with the core (chat drafts and per-artifact composer drafts).
     pub fn keep_draft(&mut self, owner: &str, cx: &mut Context<Self>) {
         let Some(key) = owner_draft_key(owner) else {
@@ -370,6 +411,9 @@ impl Workbench {
         let Some(composing) = self.composing_mut(owner) else {
             return;
         };
+        if composing.is_stashing() {
+            return;
+        }
         let draft = kept(composing, cx);
         if draft == composing.synced {
             return;

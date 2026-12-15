@@ -31,7 +31,7 @@ use sikemux_calls::workspace::UpdateAgentParams;
 
 /// Puts `text` at the end of the draft after a blank line, keeping what it holds, chips
 /// and all, with the caret after it.
-fn append(draft: &Entity<TextareaState>, text: &str, window: &mut Window, cx: &mut App) {
+pub(crate) fn append(draft: &Entity<TextareaState>, text: &str, window: &mut Window, cx: &mut App) {
     draft.update(cx, |draft, cx| {
         let held = draft.value();
         let kept = held.trim_end().len();
@@ -123,8 +123,9 @@ pub struct Composing {
     pub tracked_context: HashMap<String, ChatContext>,
     /// Why the core turned down the last message, until the next is sent.
     pub refusal: Option<SharedString>,
-    /// The stash item the draft was just stashed as, while it can still be put back.
-    pub stashed: Option<String>,
+    /// Where a stash operation on this composer stands: idle, saving in flight, or just stashed
+    /// with its snapshot so Undo can put it back immediately.
+    pub stash: StashState,
     pub stage: ComposeStage,
     /// The draft as the core last kept it.
     pub synced: super::draft::Kept,
@@ -161,7 +162,20 @@ impl ComposeStage {
     }
 }
 
+/// Where stashing this composer's prompt stands.
+#[derive(Default)]
+pub enum StashState {
+    #[default]
+    Idle,
+    Stashing,
+    Stashed {
+        id: String,
+        snapshot: Sent,
+    },
+}
+
 /// A message as the composer held it when it was sent.
+#[derive(Clone)]
 pub struct Sent {
     pub content: gpui_kit::base::input::InputContent,
     pub attachments: Vec<PathBuf>,
@@ -170,6 +184,32 @@ pub struct Sent {
 }
 
 impl Composing {
+    pub fn is_stashing(&self) -> bool {
+        matches!(self.stash, StashState::Stashing)
+    }
+
+    /// Whether the composer has content that can be stashed as a prompt.
+    pub fn has_stashable(&self, cx: &App) -> bool {
+        !self.draft.read(cx).value().trim().is_empty()
+            || !self.attachments.is_empty()
+            || self
+                .context
+                .iter()
+                .any(|item| item.uri.starts_with("https://") || item.uri.starts_with("http://"))
+    }
+
+    /// Adds a local attachment path when not already present, flashing its tile.
+    pub(crate) fn attach_path(&mut self, path: &std::path::Path) -> bool {
+        if self.attachments.iter().any(|held| held == path) {
+            return false;
+        }
+        if self.attachments.add(path).is_some() {
+            self.fresh = Some((path.to_path_buf(), std::time::Instant::now()));
+            return true;
+        }
+        false
+    }
+
     /// What the composer holds, to put back later.
     pub fn held(&self, cx: &App) -> Sent {
         Sent {
@@ -344,15 +384,18 @@ pub struct ComposerView {
 }
 
 impl gpui::Render for ComposerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (owner, agent) = (self.owner.clone(), self.agent.clone());
         self.bench
-            .update(cx, |bench, cx| match agent {
-                Some(agent) => {
-                    let chat = bench.chats.open.get(&agent.id)?;
-                    mounted_composer(bench, &agent, chat, cx)
+            .update(cx, |bench, cx| {
+                bench.settle_composer(&owner, window, cx);
+                match agent {
+                    Some(agent) => {
+                        let chat = bench.chats.open.get(&agent.id)?;
+                        mounted_composer(bench, &agent, chat, cx)
+                    }
+                    None => crate::calls::reply::composer(bench, &owner, cx),
                 }
-                None => crate::calls::reply::composer(bench, &owner, cx),
             })
             .ok()
             .flatten()
@@ -393,8 +436,8 @@ pub fn mounted(
         .on_action(take_suggestion(owner, cx))
         .on_action({
             let (owner, this) = (owner.to_owned(), cx.weak_entity());
-            move |_: &StashPrompt, _: &mut Window, cx: &mut App| {
-                this.update(cx, |bench, cx| bench.stash_prompt(&owner, cx))
+            move |_: &StashPrompt, window: &mut Window, cx: &mut App| {
+                this.update(cx, |bench, cx| bench.stash_prompt(&owner, window, cx))
                     .ok();
             }
         })
@@ -427,23 +470,28 @@ pub fn mounted(
         )
 }
 
-/// Why the core turned the last message down, or that it was just stashed, with Undo.
+/// Why the core turned the last message down, or that it is being / was just stashed, with Undo.
 fn sent_notice(composing: &Composing, owner: &str, this: &WeakEntity<Workbench>) -> Option<Notice> {
     composing
         .refusal
         .clone()
         .map(|refusal| Notice::Refused(refusal, None))
-        .or_else(|| {
-            let id = composing.stashed.clone()?;
-            let (this, owner) = (this.clone(), owner.to_owned());
-            let undo: Act = Rc::new(move |_: &mut Window, cx: &mut App| {
-                this.update(cx, |bench, cx| bench.unstash_prompt(&owner, &id, cx))
+        .or_else(|| match &composing.stash {
+            StashState::Idle => None,
+            StashState::Stashing => Some(Notice::Waiting(t!("Stashing…").into())),
+            StashState::Stashed { id, .. } => {
+                let (this, owner, id) = (this.clone(), owner.to_owned(), id.clone());
+                let undo: Act = Rc::new(move |window: &mut Window, cx: &mut App| {
+                    this.update(cx, |bench, cx| {
+                        bench.unstash_prompt(&owner, &id, window, cx)
+                    })
                     .ok();
-            });
-            Some(Notice::Done(
-                t!("Stashed").into(),
-                (t!("Undo").into(), undo),
-            ))
+                });
+                Some(Notice::Done(
+                    t!("Stashed").into(),
+                    (t!("Undo").into(), undo),
+                ))
+            }
         })
 }
 
@@ -1387,7 +1435,7 @@ impl Workbench {
             tracked: None,
             tracked_context: HashMap::new(),
             refusal: None,
-            stashed: None,
+            stash: StashState::Idle,
             stage: ComposeStage::Writing,
             synced: Default::default(),
             read_rev: 0,
@@ -1462,19 +1510,16 @@ impl Workbench {
         self.parts.redraw(&self.parts.stage, cx);
     }
 
-    /// Keeps what the empty draft of the chat in front says in step with how the chat stands.
-    pub(crate) fn hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.agent().map(|agent| agent.id) else {
-            self.chats.front = None;
-            return;
-        };
-        self.send_after_worktree(&agent, window, cx);
-        let Some(chat) = self.chats.open.get_mut(&agent) else {
-            return;
-        };
+    /// Applies any returned or arrived draft waiting on `owner`'s composer.
+    pub(crate) fn settle_composer(
+        &mut self,
+        owner: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut returned = false;
-        if let Some(composing) = chat.composer.as_mut() {
-            let empty = composing.draft.read(cx).value().trim().is_empty();
+        if let Some(composing) = self.composing_mut(owner) {
+            let empty = composing.is_empty(cx) && composing.context.is_empty();
             let returned_held = match std::mem::take(&mut composing.stage) {
                 ComposeStage::Returned(held) => Some(held),
                 stage => {
@@ -1489,7 +1534,20 @@ impl Workbench {
             composing.take_arrived(window, cx);
         }
         if returned {
-            self.keep_draft(&agent, cx);
+            self.keep_draft(owner, cx);
+        }
+    }
+
+    /// Keeps what the empty draft of the chat in front says in step with how the chat stands.
+    pub(crate) fn hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent().map(|agent| agent.id) else {
+            self.chats.front = None;
+            return;
+        };
+        self.send_after_worktree(&agent, window, cx);
+        self.settle_composer(&agent, window, cx);
+        if !self.chats.open.contains_key(&agent) {
+            return;
         }
         self.focus_draft(&agent, window, cx);
         let steer_first = self.steers_mid_turn();
