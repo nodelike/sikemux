@@ -4,10 +4,10 @@ use gpui_kit::{
     div, img, px, AnyElement, App, FontWeight, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, SharedString, Styled, StyledImage,
 };
-use sikemux_view::chat::GifRef;
+use sikemux_view::chat::{media_reply_quote, GifRef};
 
-use super::Drawn;
-use crate::picture::{Picture, Remote};
+use super::{content, Drawn};
+use crate::picture::{self, Picture, Remote};
 use crate::theme::{self, Tokens, SPACE_1, TEXT_3XS};
 use crate::ui;
 
@@ -15,8 +15,9 @@ use crate::ui;
 const GIF_SIDE: f32 = 300.;
 
 /// A GIF the agent sent, where it sent it, centred across the reply and credited as KLIPY asks.
-pub fn gif(id: &str, gif: &GifRef, looks: &Drawn, cx: &App) -> AnyElement {
+pub fn gif(message: &str, id: &str, gif: &GifRef, looks: &Drawn, cx: &App) -> AnyElement {
     let (width, height) = fit(gif.width, gif.height);
+    let t = Tokens::get(cx);
     let asks = looks
         .bench
         .upgrade()
@@ -30,6 +31,19 @@ pub fn gif(id: &str, gif: &GifRef, looks: &Drawn, cx: &App) -> AnyElement {
             .rounded(theme::radius_3())
             .object_fit(ObjectFit::Cover)
     });
+    let title = gif.title.trim();
+    let label = if title.is_empty() {
+        "GIF".to_owned()
+    } else {
+        format!("GIF: {title}")
+    };
+    let dims = format!("{}x{}", gif.width, gif.height);
+    let quote = media_reply_quote(
+        &label,
+        &[("URL", &gif.url), ("ID", &gif.id), ("Size", &dims)],
+    );
+    let reply = content::media_reply(message, format!("media:{id}:gif"), quote, looks.looks, cx);
+    let group = SharedString::from(format!("gif-card:{id}"));
     div()
         .w_full()
         .flex()
@@ -38,15 +52,26 @@ pub fn gif(id: &str, gif: &GifRef, looks: &Drawn, cx: &App) -> AnyElement {
         .gap(SPACE_1)
         .child(
             div()
+                .id(SharedString::from(format!("gif-frame:{id}")))
+                .group(group.clone())
+                .relative()
                 .w(px(width))
                 .h(px(height))
                 .rounded(theme::radius_3())
+                .overflow_hidden()
                 .bg(looks.bubble)
-                .children(shown),
+                .children(shown)
+                .child(picture::overlay_actions(
+                    group,
+                    Some(reply),
+                    false,
+                    false,
+                    t,
+                )),
         )
         .child(
             ui::text(t!("Powered by KLIPY"), TEXT_3XS, FontWeight::NORMAL)
-                .text_color(Tokens::get(cx).text_tertiary),
+                .text_color(t.text_tertiary),
         )
         .into_any_element()
 }

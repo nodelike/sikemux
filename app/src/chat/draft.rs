@@ -14,8 +14,8 @@ use sikemux_calls::call;
 use sikemux_calls::drafts::SetDraftParams;
 use sikemux_calls::params::AgentParams;
 use sikemux_view::chat::{
-    chat_draft_key, openings, page_draft_key, quote_cut, reply_written, DraftExtra, DraftToken,
-    REPLY_URI,
+    chat_draft_key, is_media_reply_uri, page_draft_key, quote_cut, reply_openings, reply_written,
+    DraftExtra, DraftToken, REPLY_URI,
 };
 use sikemux_wire::protocol::ChatContext;
 
@@ -300,23 +300,27 @@ impl Workbench {
                     .map(|span| span.token().text().to_string())
                     .collect();
                 let mut opening = String::new();
-                for longer in openings(&quote) {
+                for longer in reply_openings(&uri, &quote) {
                     opening = longer;
                     if !written.contains(&reply_written(&opening)) {
                         break;
                     }
                 }
+                let title = if is_media_reply_uri(&uri) {
+                    "Inline media"
+                } else {
+                    match quoted {
+                        Quoted::Prompt => "Earlier prompt",
+                        Quoted::Answer | Quoted::Part(_) => "Earlier answer",
+                    }
+                };
                 let token =
                     InlineToken::new(uri.clone(), reply_written(&opening)).with_label(opening);
                 composing.tracked_context.insert(
                     uri.clone(),
                     ChatContext {
                         uri,
-                        title: match quoted {
-                            Quoted::Prompt => "Earlier prompt",
-                            Quoted::Answer | Quoted::Part(_) => "Earlier answer",
-                        }
-                        .to_owned(),
+                        title: title.to_owned(),
                         text: quote,
                     },
                 );

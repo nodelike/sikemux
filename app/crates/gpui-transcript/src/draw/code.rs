@@ -298,6 +298,15 @@ impl Draw<'_> {
                 cx,
             );
             let copy = self.copy_button(code.text.clone(), window, cx);
+            let place = format!("b{}.{}", self.block, self.fences);
+            self.fences += 1;
+            let (reply, reply_chosen) = match &style.fence_reply {
+                Some(fence_reply) => {
+                    let (button, chosen) = fence_reply(&place, &lang, &code.text, window, cx);
+                    (Some(button), chosen)
+                }
+                None => (None, false),
+            };
             return (fences.draw)(
                 Fence {
                     id,
@@ -306,6 +315,8 @@ impl Draw<'_> {
                     code: code.text.clone(),
                     lines,
                     copy,
+                    reply,
+                    reply_chosen,
                 },
                 window,
                 cx,

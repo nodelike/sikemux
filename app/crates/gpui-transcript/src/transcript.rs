@@ -487,6 +487,21 @@ impl<R: Row> Transcript<R> {
         &self.rows
     }
 
+    /// Brings row `row` into view, when held.
+    pub fn show_row(&mut self, row: &str, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self.position(row) else {
+            return false;
+        };
+        self.chasing = None;
+        self.lit = None;
+        self.list.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+        true
+    }
+
     /// Brings `passages` of doc `doc` of row `row` into view and marks them for a moment.
     pub fn show_passages(
         &mut self,

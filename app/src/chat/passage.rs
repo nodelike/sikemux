@@ -9,7 +9,7 @@ use gpui_transcript::{Passage, Row};
 use sikemux_calls::call;
 use sikemux_calls::chat::{ChatLeftOutParams, ChatPageParams};
 use sikemux_calls::chat_find::{FindAt, FindDirection, FindHit, FindParams};
-use sikemux_view::chat::{quote_cut, ChatPart, ChatRole, REPLY_URI};
+use sikemux_view::chat::{is_media_reply_uri, quote_cut, ChatPart, ChatRole, REPLY_URI};
 
 use super::{Chat, ChatRow};
 use crate::core::Target;
@@ -111,7 +111,7 @@ impl Look {
         cx: &mut gpui_kit::AsyncApp,
     ) -> Result<bool, String> {
         let mut read = HashSet::new();
-        for words in runs_of(&self.quote) {
+        for words in runs_of(&self.uri, &self.quote) {
             let mut from = self.params.from.clone();
             loop {
                 let params = FindParams {
@@ -281,12 +281,16 @@ impl Chat {
         });
         self.transcript.update(cx, |transcript, cx| {
             transcript.list().remeasure();
-            transcript.show_passages(
-                SharedString::from(found.row),
-                &found.part,
-                found.passages,
-                cx,
-            );
+            if found.passages.is_empty() {
+                transcript.show_row(&found.row, cx);
+            } else {
+                transcript.show_passages(
+                    SharedString::from(found.row),
+                    &found.part,
+                    found.passages,
+                    cx,
+                );
+            }
         });
     }
 }
@@ -298,6 +302,23 @@ fn replied_row(uri: &str) -> Option<&str> {
 
 /// Where `rows` hold what the reply `uri` quotes, in `row` alone or the row it was made on first.
 fn found_in(rows: &[ChatRow], uri: &str, quote: &str, row: Option<&str>) -> Option<Found> {
+    if is_media_reply_uri(uri) {
+        let replied = replied_row(uri);
+        let held = rows
+            .iter()
+            .find(|held| Some(held.id()) == replied && row.is_none_or(|row| row == held.id()))?;
+        let part = uri
+            .split_once("#media:")
+            .and_then(|(_, rest)| rest.split(':').next())
+            .filter(|part| held.message.parts.iter().any(|p| p.id() == *part))
+            .unwrap_or_default();
+        return Some(Found {
+            row: held.id().to_owned(),
+            part: part.to_owned(),
+            left_out: false,
+            passages: Vec::new(),
+        });
+    }
     let same = |written: &str| quote_cut(written).trim() == quote.trim();
     let agents = || {
         (rows.iter().enumerate())
@@ -362,8 +383,39 @@ fn texts(row: &ChatRow) -> impl Iterator<Item = (&str, bool, &gpui_transcript::M
 }
 
 /// The longest runs of words in `quote`, as a reader sees them, to look for.
-fn runs_of(quote: &str) -> Vec<String> {
+fn runs_of(uri: &str, quote: &str) -> Vec<String> {
     let quote = quote.trim_end_matches('…');
+    if is_media_reply_uri(uri) {
+        let mut runs: Vec<String> = quote
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                for prefix in [
+                    "Source: ",
+                    "Caption: ",
+                    "URL: ",
+                    "Page: ",
+                    "Image: ",
+                    "Screenshot: ",
+                    "GIF: ",
+                    "Math: ",
+                ] {
+                    if let Some(rest) = line.strip_prefix(prefix) {
+                        let rest = rest.trim();
+                        return (!rest.is_empty()).then(|| opening_run(rest));
+                    }
+                }
+                None
+            })
+            .filter(|run| !run.is_empty())
+            .collect();
+        runs.sort_by_key(|run| std::cmp::Reverse(run.chars().count()));
+        runs.dedup();
+        runs.truncate(MOST_RUNS);
+        if !runs.is_empty() {
+            return runs;
+        }
+    }
     let rendered = crate::reading::render(quote);
     let mut runs: Vec<String> = (0..rendered.blocks().len())
         .flat_map(|block| rendered.texts(block))

@@ -63,6 +63,8 @@ pub struct ChatAbove {
         fn(&Arc<Core>, &str, Option<&str>, Option<crate::acp::failure::FailureKind>),
     /// Enriches a `sikemux://artifact/<id>` chat context item with version ordinal and status.
     pub artifact_context: fn(&Core, &str, &str, &str) -> Option<String>,
+    /// Resolves a `TurnShown` picture id to its saved image file on disk, when still kept.
+    pub turn_picture_path: fn(&Core, &str) -> Option<std::path::PathBuf>,
     /// What the agent is told with the person's next message, once.
     pub board_take_note: fn(&Core, &str) -> Option<ChatContext>,
     /// The agent's calls still open to the person, told with each message of theirs.

@@ -17,13 +17,14 @@ use std::sync::Arc;
 
 use base64::Engine;
 use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, size, AnyElement, App, Asset, AvailableSpace, Bounds, Context, Corners,
     DevicePixels, Div, Element, ElementId, FontWeight, Global, GlobalElementId, Hsla, Image,
     ImageCacheError, ImageFormat, ImageSource, ImgResourceLoader, InspectorElementId,
-    InteractiveElement, IntoElement, LayoutId, ObjectFit, ParentElement, Pixels, RenderImage,
-    Resource, SharedString, Size, Style as LayoutStyle, Styled, StyledImage, SvgSize, WeakEntity,
-    Window,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, ObjectFit, ParentElement, Pixels,
+    RenderImage, Resource, SharedString, Size, StatefulInteractiveElement, Style as LayoutStyle,
+    Styled, StyledImage, SvgSize, WeakEntity, Window,
 };
 use tokio::sync::mpsc;
 
@@ -651,8 +652,99 @@ fn format_of(path: &Path) -> Option<ImageFormat> {
     }
 }
 
+pub type OnMediaReply = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Reply action rendered in the top-right overlay pill of an inline media card.
+pub struct MediaReply {
+    pub id: SharedString,
+    pub chosen: bool,
+    pub on_click: OnMediaReply,
+}
+
+/// Top-right hover overlay pill on inline media cards: optional Reply button, subtle divider,
+/// and optional Expand icon. Stays visible with an accent tint while already quoted in the draft.
+pub fn overlay_actions(
+    group: SharedString,
+    reply: Option<MediaReply>,
+    expand: bool,
+    compact: bool,
+    t: &theme::Tokens,
+) -> AnyElement {
+    let (inset, btn, glyph, divider_h) = match compact {
+        true => (px(5.), px(22.), 11.5, px(12.)),
+        false => (px(8.), px(26.), 13., px(14.)),
+    };
+    let chosen = reply.as_ref().is_some_and(|reply| reply.chosen);
+    let has_reply = reply.is_some();
+    let reply_button = reply.map(|reply| {
+        let on_click = reply.on_click;
+        let label = match reply.chosen {
+            true => t!("Take out of the reply"),
+            false => t!("Reply"),
+        };
+        let (hover_bg, chosen_bg, icon_color) = (
+            t.surface_hover,
+            t.surface_chosen,
+            if reply.chosen {
+                t.accent
+            } else {
+                t.text_secondary
+            },
+        );
+        div()
+            .id(reply.id)
+            .size(btn)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(reply.chosen, |button| button.bg(chosen_bg))
+            .hover(move |button| button.bg(hover_bg))
+            .clicks(move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(ui::tooltip(label))
+            .child(ui::icon(Icon::Reply, glyph).text_color(icon_color))
+    });
+    let divider = (has_reply && expand).then(|| div().w(px(1.)).h(divider_h).bg(t.border));
+    let expand_button = expand.then(|| {
+        let (hover_bg, icon_color) = (t.surface_hover, t.text_secondary);
+        div()
+            .size(btn)
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |button| button.bg(hover_bg))
+            .child(ui::icon(Icon::Resize, glyph).text_color(icon_color))
+    });
+    div()
+        .absolute()
+        .top(inset)
+        .right(inset)
+        .flex()
+        .items_center()
+        .rounded(theme::radius_2())
+        .bg(t.surface_overlay.opacity(0.9))
+        .border_1()
+        .border_color(if chosen {
+            t.accent.opacity(0.55)
+        } else {
+            t.border_strong
+        })
+        .overflow_hidden()
+        .when(!chosen, |pill| {
+            pill.opacity(0.).group_hover(group, |pill| pill.opacity(1.))
+        })
+        .children(reply_button)
+        .children(divider)
+        .children(expand_button)
+        .into_any_element()
+}
+
 /// A picture in a transcript at its own size, no larger than `width` by `height`, which
 /// opens over the window when clicked.
+#[allow(clippy::too_many_arguments)]
 pub fn thumb(
     id: impl Into<ElementId>,
     picture: Picture,
@@ -660,8 +752,12 @@ pub fn thumb(
     height: Pixels,
     bench: WeakEntity<Workbench>,
     quiet: Hsla,
+    reply: Option<MediaReply>,
     cx: &mut App,
 ) -> Div {
+    let t = theme::Tokens::get(cx).clone();
+    let id = id.into();
+    let group = SharedString::from(format!("thumb:{id}"));
     let source = picture.source_at(width.max(height));
     let shown = match picture.fitted(size(width, height), cx) {
         Some(fitted) => img(source).w(fitted.width).h(fitted.height),
@@ -669,6 +765,8 @@ pub fn thumb(
     };
     let clickable = div()
         .id(id)
+        .group(group.clone())
+        .relative()
         .max_w(width)
         .rounded(theme::radius_2())
         .overflow_hidden()
@@ -683,7 +781,8 @@ pub fn thumb(
             ui::text(t!("Couldn't load the picture"), TEXT_XS, FontWeight::NORMAL)
                 .text_color(quiet)
                 .into_any_element()
-        }));
+        }))
+        .child(overlay_actions(group, reply, true, false, &t));
     div().flex().child(clickable)
 }
 
@@ -693,6 +792,7 @@ pub fn tile(
     id: impl Into<ElementId>,
     picture: Picture,
     bench: WeakEntity<Workbench>,
+    reply: Option<MediaReply>,
     cx: &mut App,
 ) -> AnyElement {
     let t = theme::Tokens::get(cx).clone();
@@ -757,23 +857,7 @@ pub fn tile(
                 .border_color(t.border)
                 .group_hover(group.clone(), |frame| frame.border_color(t.border_strong)),
         )
-        .child(
-            div()
-                .absolute()
-                .top(px(8.))
-                .right(px(8.))
-                .size(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme::radius_2())
-                .bg(t.surface_overlay.opacity(0.9))
-                .border_1()
-                .border_color(t.border_strong)
-                .opacity(0.)
-                .group_hover(group, |open| open.opacity(1.))
-                .child(ui::icon(Icon::Resize, 13.).text_color(t.text_secondary)),
-        )
+        .child(overlay_actions(group, reply, true, false, &t))
         .into_any_element()
 }
 

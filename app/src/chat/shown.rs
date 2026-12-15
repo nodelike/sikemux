@@ -17,11 +17,12 @@ use sikemux_calls::turn_state::TakeStepParams;
 use sikemux_view::shown::{PageShown, Picture as Shown, TurnShown, WidthShown};
 use sikemux_view::turn::TurnStep;
 
-use super::{ChatRow, Looks};
-use crate::picture::Picture;
+use super::{content, ChatRow, Looks};
+use crate::picture::{self, Picture};
 use crate::theme::{Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3};
 use crate::ui;
 use crate::workbench::Workbench;
+use sikemux_view::chat::media_reply_quote;
 
 /// How each width's pair is drawn: its name and each picture's size, from the product mockup.
 /// The page each width lays out at is this much taller than wide, so a picture keeps its shape
@@ -45,14 +46,23 @@ const FETCHED_KEPT: usize = 240;
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// The pictures of `pages`, each width's before and after side by side under its name.
-pub(super) fn pictures(pages: &[PageShown], key: &str, looks: &Looks, cx: &mut App) -> AnyElement {
+pub(super) fn pictures(
+    message: &str,
+    turn: u64,
+    pages: &[PageShown],
+    key: &str,
+    looks: &Looks,
+    cx: &mut App,
+) -> AnyElement {
     let mut drawn = Vec::new();
     for page in pages {
         let mut pairs = Vec::new();
         for &(width, name, w, h) in &WIDTHS {
             if let Some(shown) = page.widths.iter().find(|shown| shown.width == width) {
                 let key = format!("{key}:{}:{width}", page.page);
-                pairs.push(pair(shown, name, w, h, key, looks, cx));
+                pairs.push(pair(
+                    message, turn, &page.page, shown, name, w, h, key, looks, cx,
+                ));
             }
         }
         drawn.push(
@@ -74,7 +84,11 @@ pub(super) fn pictures(pages: &[PageShown], key: &str, looks: &Looks, cx: &mut A
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pair(
+    message: &str,
+    turn: u64,
+    page: &str,
     shown: &WidthShown,
     name: &str,
     width: f32,
@@ -93,7 +107,25 @@ fn pair(
     let frames: Vec<AnyElement> = (pictures.iter())
         .map(|(word, picture)| {
             let key = format!("{key}:{word}");
-            framed(picture, shown.width, width, height, key, looks, cx)
+            let label = format!("{name} · {word} ({page})");
+            let viewport = format!("{name} ({}px)", shown.width);
+            let quote = media_reply_quote(
+                &label,
+                &[
+                    ("Page", page),
+                    ("Viewport", &viewport),
+                    ("State", word),
+                    ("Picture ID", &picture.id),
+                ],
+            );
+            let reply = content::media_reply(
+                message,
+                format!("media:shown:{turn}:{}", picture.id),
+                quote,
+                looks,
+                cx,
+            );
+            framed(picture, shown.width, width, height, key, reply, looks, cx)
         })
         .collect();
     let t = Tokens::get(cx);
@@ -115,23 +147,29 @@ fn pair(
 
 /// One picture, taken at `picture_width`, cut to `width` by `height` from its top, opening full
 /// size on a click; an empty frame while it is fetched.
+#[allow(clippy::too_many_arguments)]
 fn framed(
     picture: &Shown,
     picture_width: u32,
     width: f32,
     height: f32,
     key: String,
+    reply: picture::MediaReply,
     looks: &Looks,
     cx: &mut App,
 ) -> AnyElement {
     let reader = looks.reader.clone();
     let redraw = move |cx: &mut App| reader.update(cx, |_, cx| cx.notify());
     let image = turn_picture(&picture.id, &looks.agent, &looks.bench, cx, redraw);
-    let t = Tokens::get(cx);
+    let has_image = image.is_some();
+    let t = Tokens::get(cx).clone();
     let bench = looks.bench.clone();
     let name = SharedString::from(picture.id.clone());
+    let group = SharedString::from(format!("shown-frame:{key}"));
     div()
         .id(SharedString::from(key))
+        .group(group.clone())
+        .relative()
         .w(px(width))
         .h(px(height))
         .flex_none()
@@ -161,6 +199,13 @@ fn framed(
                         .ok();
                 })
         })
+        .child(picture::overlay_actions(
+            group,
+            Some(reply),
+            has_image,
+            true,
+            &t,
+        ))
         .into_any_element()
 }
 

@@ -176,7 +176,7 @@ fn clipped_images_past_budget_do_not_oscillate_tall_preview(cx: &mut gpui::TestA
             assert!(count < 40, "render loop did not settle (renders={count})");
             let paths = self.paths.clone();
             let style = Rc::new(Style {
-                image: Some(Rc::new(move |pic: &Picture, _, _| {
+                image: Some(Rc::new(move |pic: &Picture, _, _, _| {
                     let ix: usize = pic.src.parse().unwrap();
                     LazyImage {
                         resource: Resource::Path(Arc::from(paths[ix].as_path())),

@@ -20,9 +20,9 @@ use gpui_kit::{
 };
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{
-    tracked_at, tracked_title, SentChip, SentChipKind, SentSpan, TrackedKind, AGENT_URI,
-    ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, QUOTE_URI, REPLY_URI, SIDE_URI, SKILL_URI,
-    STASH_URI, WOKEN_URI,
+    is_media_reply_uri, media_reply_label, tracked_at, tracked_title, SentChip, SentChipKind,
+    SentSpan, TrackedKind, AGENT_URI, ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, QUOTE_URI,
+    REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI, WOKEN_URI,
 };
 use sikemux_view::chat::{ChatMessage, SentContext, WhyChip, WhyKind, WhyOpen, WHY_URI};
 use sikemux_wire::protocol::ChatContext;
@@ -1899,8 +1899,14 @@ pub fn sent(
     let context: Vec<_> = context
         .filter(|(_, item)| !in_text(&item.uri))
         .map(|(index, item)| {
-            let quote = (item.quote.as_deref())
-                .map(|quote| quote.split_whitespace().collect::<Vec<_>>().join(" "));
+            let quote = (item.quote.as_deref()).map(|quote| {
+                let shown = if is_media_reply_uri(&item.uri) {
+                    media_reply_label(quote)
+                } else {
+                    quote
+                };
+                shown.split_whitespace().collect::<Vec<_>>().join(" ")
+            });
             let chip = context_chip(
                 format!("sent-context-{}-{index}", message.id),
                 &item.uri,

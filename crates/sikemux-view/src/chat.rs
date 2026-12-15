@@ -752,6 +752,7 @@ pub const QUOTE_URI: &str = "sikemux://quote/";
 pub const CALL_URI: &str = "sikemux://call/";
 pub const STASH_URI: &str = "sikemux://stash/";
 pub const REPLY_URI: &str = "sikemux://reply/";
+pub const MEDIA_REPLY_FRAGMENT: &str = "media:";
 pub const SIDE_URI: &str = "sikemux://side/";
 pub const SKILL_URI: &str = "sikemux://skill/";
 pub const QUOTE_MAX: usize = 1_200;
@@ -869,10 +870,57 @@ pub fn tracked_at(uri: &str) -> Option<(TrackedKind, &str)> {
     })
 }
 
+/// Whether `uri` is a reply to an inline media item (`sikemux://reply/<msg>#media:...`).
+pub fn is_media_reply_uri(uri: &str) -> bool {
+    uri.strip_prefix(REPLY_URI)
+        .and_then(|rest| rest.split_once('#'))
+        .is_some_and(|(_, fragment)| fragment.starts_with(MEDIA_REPLY_FRAGMENT))
+}
+
+/// The summary line of an inline media reply quote, used for concise composer and sent pills.
+pub fn media_reply_label(quote: &str) -> &str {
+    quote
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(quote)
+}
+
+/// Formats an inline media reply quote with a concise summary line first and structured metadata
+/// lines after so the agent knows unambiguously which media item was replied to.
+pub fn media_reply_quote(label: &str, details: &[(&str, &str)]) -> String {
+    let mut out = label.trim().to_owned();
+    for (key, value) in details {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(key);
+        out.push_str(": ");
+        out.push_str(value);
+    }
+    out
+}
+
 pub fn openings(quote: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
     [28, 56, 112, 224]
         .into_iter()
         .map(|most| opening_words(quote, most))
+}
+
+/// Candidate reply chip labels for `uri` and `quote`. Inline media replies use only their summary
+/// line so agent-facing metadata lines never leak into chip text or break chip matching after
+/// core enrichment.
+pub fn reply_openings(uri: &str, quote: &str) -> Vec<String> {
+    let source = if is_media_reply_uri(uri) {
+        media_reply_label(quote)
+    } else {
+        quote
+    };
+    openings(source).collect()
 }
 
 pub fn reply_written(opening: &str) -> String {
