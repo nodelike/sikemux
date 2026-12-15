@@ -1272,12 +1272,12 @@ can add a Jira or Linear ticket as a task; you cannot attach one.
 
 ### Reading tasks
 
-`task_list` lists every task: yours first, then your team's (your lead, the
-agents it started and theirs), then the rest, work in progress before open
-tasks and done ones last. Long details and results are cut short; pass `task`
-for one task in full, with the tasks under it. `waitsOn` lists the tasks it
-waits on that are not done, and `waitingOnThePerson` marks a task whose
-owner waits on the person's answer.
+`task_list` lists tasks newest first: active person-requested tasks first, then
+other active tasks, with recent completed or dropped tasks at the end (pass
+`done: true` for older completed or dropped tasks). Long details and results are
+cut short; pass `task` for one task in full, with the tasks under it. `waitsOn`
+lists the tasks it waits on that are not done, and `waitingOnThePerson` marks a
+task whose owner waits on the person's answer.
 
 ### Adding tasks
 

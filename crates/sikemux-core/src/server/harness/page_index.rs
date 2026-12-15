@@ -132,6 +132,15 @@ pub(crate) fn canonical_version_group(
     format!("{scope}::{title}")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecentArtifact {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) agent_id: String,
+    pub(crate) agent_name: String,
+    pub(crate) at: u64,
+}
+
 pub struct PageIndex {
     path: Option<PathBuf>,
     connection: Mutex<Option<Connection>>,
@@ -682,6 +691,19 @@ impl PageIndex {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_at_for_test(&self, id: &str, at: u64) {
+        let _ = self.with(|connection| {
+            connection
+                .execute(
+                    "UPDATE pages SET at = ?2 WHERE id = ?1",
+                    params![id, at as i64],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        });
+    }
+
     pub(crate) fn has_page(&self, id: &str) -> bool {
         self.with(|connection| {
             connection
@@ -731,6 +753,112 @@ impl PageIndex {
             .ok()
             .is_some_and(|at| now.saturating_sub(at) <= max_age_ms);
         (unlinked && recent).then_some(title)
+    }
+
+    /// Top `limit` newest kept artifacts in `project` created at or after `min_at` (latest
+    /// version per `(scope, title)`) that are not referenced by any open `ask`.
+    pub(crate) fn recent_unasked_project_artifacts(
+        &self,
+        project: &str,
+        min_at: u64,
+        open_call_ids: &HashSet<String>,
+        open_page_ids: &HashSet<String>,
+        limit: usize,
+    ) -> Result<Vec<RecentArtifact>, String> {
+        if limit == 0 || project.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scope_bare = page_scope_sql("");
+        let min_at = i64::try_from(min_at).unwrap_or(i64::MAX);
+        self.with(|connection| {
+            let mut open_groups: HashSet<(String, String)> = HashSet::new();
+            if !open_call_ids.is_empty() || !open_page_ids.is_empty() {
+                let group_sql = format!(
+                    "SELECT id, call, {scope_bare}, title
+                     FROM pages
+                     WHERE project = ?1
+                       AND from_teammate IS NULL
+                       AND asset_kind IN ('artifact', 'markdown', 'html')"
+                );
+                let mut stmt = connection
+                    .prepare_cached(&group_sql)
+                    .map_err(|error| error.to_string())?;
+                let rows = stmt
+                    .query_map(params![project], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?;
+                for row in rows {
+                    let (id, call, scope, title) = row.map_err(|error| error.to_string())?;
+                    let linked_open = open_page_ids.contains(&id)
+                        || call
+                            .as_deref()
+                            .is_some_and(|call| open_call_ids.contains(call));
+                    if linked_open {
+                        open_groups.insert((scope, title));
+                    }
+                }
+            }
+            let sql = format!(
+                "SELECT p.id, p.title, p.agent, p.name, p.at, p.call, p.group_scope
+                 FROM (
+                     SELECT id, title, agent, name, at, call, rowid,
+                         {scope_bare} AS group_scope,
+                         ROW_NUMBER() OVER (PARTITION BY {scope_bare}, title ORDER BY at DESC, rowid DESC) AS newest
+                     FROM pages
+                     WHERE project = ?1
+                       AND from_teammate IS NULL
+                       AND asset_kind IN ('artifact', 'markdown', 'html')
+                 ) AS p
+                 WHERE p.newest = 1 AND p.at >= ?2
+                 ORDER BY p.at DESC, p.rowid DESC"
+            );
+            let mut stmt = connection
+                .prepare_cached(&sql)
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(params![project, min_at], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?;
+            let mut out = Vec::with_capacity(limit);
+            for row in rows {
+                let (id, title, agent_id, agent_name, at, call, group_scope) =
+                    row.map_err(|error| error.to_string())?;
+                if open_page_ids.contains(&id)
+                    || call
+                        .as_deref()
+                        .is_some_and(|call| open_call_ids.contains(call))
+                    || open_groups.contains(&(group_scope, title.clone()))
+                {
+                    continue;
+                }
+                out.push(RecentArtifact {
+                    id,
+                    title,
+                    agent_id,
+                    agent_name,
+                    at: u64::try_from(at).unwrap_or(0),
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// The agent that showed page `id`, and the folder of its project.

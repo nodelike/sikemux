@@ -47,6 +47,10 @@ impl Audits {
     pub fn is_none(&self) -> bool {
         self.every.is_none() && self.runs.is_empty()
     }
+
+    pub(super) fn has_card(&self, id: u64) -> bool {
+        self.runs.iter().any(|run| run.card == id)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

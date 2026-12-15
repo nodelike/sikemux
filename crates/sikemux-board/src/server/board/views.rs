@@ -917,3 +917,43 @@ pub fn goal_of(core: &Core, agent_id: &str) -> Option<GoalRef> {
         live: text,
     })
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenPersonRequest {
+    pub id: u64,
+    pub title: String,
+    pub status: &'static str,
+    pub at: u64,
+}
+
+/// Top `limit` newest active person-requested tasks in `project` (open, in progress, or waiting on
+/// the person's review; never done or dropped).
+pub fn open_person_requests(core: &Core, project: &str, limit: usize) -> Vec<OpenPersonRequest> {
+    if limit == 0 || project.is_empty() {
+        return Vec::new();
+    }
+    let state = core.boards().state.locked();
+    let Some(board) = state.of(project) else {
+        return Vec::new();
+    };
+    let mut cards: Vec<&Card> = board
+        .cards
+        .iter()
+        .filter(|card| card.listed() && !card.is_closed() && card.is_person_requested(board))
+        .collect();
+    cards.sort_by_key(|card| std::cmp::Reverse((card.updated_at().max(card.at()), card.id)));
+    cards
+        .into_iter()
+        .take(limit)
+        .map(|card| OpenPersonRequest {
+            id: card.id,
+            title: card.display_title().to_owned(),
+            status: if waits_on_person(core, card) {
+                "needs review"
+            } else {
+                card.status.words()
+            },
+            at: card.updated_at().max(card.at()),
+        })
+        .collect()
+}

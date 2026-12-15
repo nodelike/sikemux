@@ -359,6 +359,7 @@ pub(super) fn chat_above() -> ChatAbove {
         agent_accounts_note_live: agent_accounts::note_live,
         board_standing_since: memory::spec::standing_since,
         memory_after_compaction: memory::after_compaction,
+        chief_compaction_continuity: team_told::chief_compaction_continuity,
         memory_for_chat: memory::for_chat,
         memory_revision: memory::revision,
         memory_delta: memory::delta_since,

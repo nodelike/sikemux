@@ -470,6 +470,22 @@ impl Questions {
             .collect()
     }
 
+    /// Open ask call ids and every page id attached to an open ask in `project`.
+    pub(crate) fn open_ask_page_refs(&self, project: &str) -> (HashSet<String>, HashSet<String>) {
+        let state = self.state.locked();
+        let mut call_ids = HashSet::new();
+        let mut page_ids = HashSet::new();
+        for question in &state.open {
+            if question.project == project {
+                call_ids.insert(question.id.clone());
+                for page in question.pages() {
+                    page_ids.insert(page.id.clone());
+                }
+            }
+        }
+        (call_ids, page_ids)
+    }
+
     pub(crate) fn blocks_on_person_active(
         &self,
         agent_id: &str,
