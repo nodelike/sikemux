@@ -684,6 +684,258 @@ fn page_preview_lint_warns_when_used_declared_font_fails_or_stays_unloaded() {
 }
 
 #[test]
+fn page_preview_lint_warns_on_unloaded_broken_and_undecoded_images_and_resolves_local_names() {
+    let fake_large_data = format!("data:image/jpeg;base64,{}", "A".repeat(200_000));
+    let fake_prefix: String = fake_large_data.chars().take(64).collect();
+    let fake_len = fake_large_data.len();
+
+    let run_images = |imgs_js: &str, issues_js: &str| -> Value {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let raw: String = ctx.with(|ctx| {
+            let harness = format!(
+                r#"(() => {{
+                    const imgs = ({imgs_js}).map((spec) => ({{
+                        nodeType: 1,
+                        tagName: "IMG",
+                        id: spec.id || "",
+                        hidden: !!spec.hidden,
+                        parentElement: null,
+                        complete: !!spec.complete,
+                        naturalWidth: spec.naturalWidth || 0,
+                        naturalHeight: spec.naturalHeight || 0,
+                        currentSrc: spec.currentSrc || "",
+                        _attrs: spec.attrs || {{}},
+                        _style: Object.assign({{ display: "block", visibility: "visible", opacity: "1" }}, spec.style || {{}}),
+                        getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }},
+                    }}));
+                    const issueMap = new WeakMap();
+                    for (const [idx, reason] of ({issues_js})) {{
+                        if (imgs[idx]) issueMap.set(imgs[idx], reason);
+                    }}
+                    const doc = {{ scrollWidth: 1120, clientWidth: 1120, _style: {{ fontFamily: "sans-serif" }}, hasAttribute: () => false }};
+                    const body = {{
+                        scrollWidth: 1120,
+                        _style: {{ fontFamily: "sans-serif", backgroundColor: "rgb(255, 255, 255)" }},
+                        hasAttribute: () => false,
+                        querySelectorAll: (sel) => sel === "img" ? imgs : [],
+                    }};
+                    globalThis.window = globalThis;
+                    globalThis.__sikemuxPreviewImageIssues = issueMap;
+                    globalThis.__sikemuxPreviewCssImageIssues = [];
+                    globalThis.NodeFilter = {{ SHOW_TEXT: 4 }};
+                    globalThis.getComputedStyle = (el) => (el && el._style) || {{}};
+                    globalThis.document = {{
+                        documentElement: doc,
+                        body,
+                        fonts: [],
+                        querySelector: (sel) => sel.includes("viewport") ? {{ hasAttribute: () => false, getAttribute: () => "width=device-width, initial-scale=1" }} : null,
+                        createTreeWalker: () => ({{ nextNode: () => null }}),
+                    }};
+                }})();
+                (() => {{
+                    {PREVIEW_LINT_SCRIPT}
+                }})()"#
+            );
+            ctx.eval::<String, _>(harness.as_str()).unwrap()
+        });
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    // 1. Clean loaded images produce zero unloadedImages warnings.
+    let clean = run_images(
+        &format!(
+            r#"[
+                {{ complete: true, naturalWidth: 1200, naturalHeight: 900, currentSrc: "{fake_large_data}", attrs: {{ src: "{fake_large_data}" }} }},
+                {{ complete: true, naturalWidth: 400, naturalHeight: 300, currentSrc: "shots/ok.jpg", attrs: {{ src: "shots/ok.jpg" }} }}
+            ]"#
+        ),
+        "[]",
+    );
+    assert!(
+        clean["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["kind"] != "unloadedImages"),
+        "{clean:?}"
+    );
+
+    // 2. Unloaded, broken (naturalWidth=0), and undecoded large JPEG images emit explicit warnings
+    //    and resolve inlined data: URIs back to original relative filenames.
+    let broken = run_images(
+        &format!(
+            r#"[
+                {{ complete: true, naturalWidth: 1200, naturalHeight: 900, currentSrc: "{fake_large_data}", attrs: {{ src: "{fake_large_data}" }} }},
+                {{ complete: true, naturalWidth: 0, naturalHeight: 0, currentSrc: "http://127.0.0.1:41234/0123456789abcdef0123456789abcdef/shots/missing.jpg", attrs: {{ src: "shots/missing.jpg" }} }},
+                {{ complete: false, naturalWidth: 0, naturalHeight: 0, attrs: {{ src: "shots/pending.jpg" }} }},
+                {{ complete: true, naturalWidth: 0, naturalHeight: 0, hidden: true, attrs: {{ src: "shots/hidden.jpg" }} }}
+            ]"#
+        ),
+        r#"[[0, "frame did not decode before capture"]]"#,
+    );
+    let mut warnings = broken["warnings"].as_array().cloned().unwrap_or_default();
+    let unloaded_entries = broken["unloadedImages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let inlined_assets = vec![sikemux_pages::InlinedAsset {
+        reference: "shots/ad-133k.jpg".into(),
+        data_prefix: fake_prefix,
+        data_len: fake_len,
+    }];
+    resolve_unloaded_image_warnings(&mut warnings, &unloaded_entries, &inlined_assets);
+
+    let mut result = json!({ "width": 1120 });
+    merge_mobile_check(&mut result, warnings, None);
+    assert_eq!(result["desktopCheck"]["ok"], json!(false));
+    assert_eq!(result["desktopCheck"]["issues"], json!(["unloadedImages"]));
+    let warn = result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["kind"] == "unloadedImages")
+        .expect("expected unloadedImages warning");
+    assert_eq!(warn["count"], json!(3));
+    assert_eq!(
+        warn["images"],
+        json!([
+            "shots/ad-133k.jpg (frame did not decode before capture)",
+            "shots/missing.jpg (failed to load)",
+            "shots/pending.jpg (still loading)"
+        ])
+    );
+    let msg = warn["message"].as_str().unwrap();
+    assert!(msg.contains("shots/ad-133k.jpg"), "{msg}");
+    assert!(msg.contains("shots/missing.jpg"), "{msg}");
+    assert!(msg.contains("shots/pending.jpg"), "{msg}");
+    assert!(!msg.contains("base64"), "{msg}");
+}
+
+#[test]
+fn page_preview_ready_forces_eager_sync_decode_and_catches_blank_jpeg_frames() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let report_json: String = ctx.with(|ctx| {
+        let script = format!(
+            r#"(() => {{
+                const makeImg = (src, opts) => {{
+                    const listeners = {{ load: [], error: [] }};
+                    const img = {{
+                        loading: opts.loading || "auto",
+                        decoding: opts.decoding || "auto",
+                        complete: !!opts.complete,
+                        naturalWidth: opts.naturalWidth || 0,
+                        naturalHeight: opts.naturalHeight || 0,
+                        currentSrc: src,
+                        src,
+                        _decoded: false,
+                        _blankFrame: !!opts.blankFrame,
+                        _rejectDecode: !!opts.rejectDecode,
+                        getAttribute(k) {{
+                            if (k === "src") return src;
+                            if (k === "loading") return this.loading;
+                            return null;
+                        }},
+                        addEventListener(ev, fn) {{ (listeners[ev] ||= []).push(fn); }},
+                        removeEventListener(ev, fn) {{
+                            listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn);
+                        }},
+                        _finishLoad(w, h) {{
+                            this.complete = true;
+                            this.naturalWidth = w;
+                            this.naturalHeight = h;
+                            for (const fn of (listeners.load || []).slice()) fn();
+                        }},
+                        decode() {{
+                            this._decoded = true;
+                            return this._rejectDecode ? Promise.reject(new Error("bad jpeg")) : Promise.resolve();
+                        }},
+                    }};
+                    return img;
+                }};
+                const imgs = [
+                    makeImg("data:image/jpeg;base64,/9j/lazy", {{ loading: "lazy", complete: false }}),
+                    makeImg("data:image/jpeg;base64,/9j/blank", {{ complete: true, naturalWidth: 1000, naturalHeight: 800, blankFrame: true }}),
+                    makeImg("data:image/jpeg;base64,/9j/reject", {{ complete: true, naturalWidth: 1000, naturalHeight: 800, rejectDecode: true }}),
+                ];
+                let nowMs = 0;
+                globalThis.window = globalThis;
+                globalThis.HTMLElement = function() {{}};
+                globalThis.performance = {{ now: () => nowMs }};
+                globalThis.setTimeout = (fn, ms) => {{
+                    nowMs += ms || 0;
+                    fn();
+                    return 0;
+                }};
+                globalThis.requestAnimationFrame = (fn) => {{
+                    nowMs += 16;
+                    fn(nowMs);
+                    return 0;
+                }};
+                globalThis.document = {{
+                    fonts: {{ ready: Promise.resolve() }},
+                    documentElement: {{ getElementsByTagName: () => [] }},
+                    querySelectorAll: (sel) => sel === "img" ? imgs : [],
+                    createElement: (tag) => {{
+                        if (tag !== "canvas") return {{}};
+                        let lastImg = null;
+                        return {{
+                            width: 0,
+                            height: 0,
+                            getContext: () => ({{
+                                clearRect() {{ lastImg = null; }},
+                                drawImage(img) {{ lastImg = img; }},
+                                getImageData() {{
+                                    const alpha = lastImg && lastImg._blankFrame ? 0 : 255;
+                                    const data = new Uint8ClampedArray(8 * 8 * 4);
+                                    for (let i = 3; i < data.length; i += 4) data[i] = alpha;
+                                    return {{ data }};
+                                }},
+                            }}),
+                        }};
+                    }},
+                }};
+                let result = null;
+                let failure = null;
+                (async () => {{
+                    const p = (async () => {{
+                        {PREVIEW_READY_SCRIPT}
+                    }})();
+                    imgs[0]._finishLoad(1200, 900);
+                    await p;
+                    result = JSON.stringify({{
+                        lazyLoading: imgs[0].loading,
+                        lazyDecoding: imgs[0].decoding,
+                        lazyDecoded: imgs[0]._decoded,
+                        lazyIssue: window.__sikemuxPreviewImageIssues.get(imgs[0]) || null,
+                        blankIssue: window.__sikemuxPreviewImageIssues.get(imgs[1]) || null,
+                        rejectIssue: window.__sikemuxPreviewImageIssues.get(imgs[2]) || null,
+                    }});
+                }})().catch((e) => {{ failure = String(e); }});
+                globalThis.__getReport = () => {{
+                    if (failure) throw new Error(failure);
+                    return result || "";
+                }};
+            }})()"#
+        );
+        ctx.eval::<(), _>(script.as_str()).unwrap();
+        while ctx.execute_pending_job() {}
+        ctx.eval::<String, _>("__getReport()").unwrap()
+    });
+    let report: Value = serde_json::from_str(&report_json).unwrap();
+    assert_eq!(report["lazyLoading"], json!("eager"));
+    assert_eq!(report["lazyDecoding"], json!("sync"));
+    assert_eq!(report["lazyDecoded"], json!(true));
+    assert_eq!(report["lazyIssue"], Value::Null);
+    assert_eq!(
+        report["blankIssue"],
+        json!("frame did not decode before capture")
+    );
+    assert_eq!(report["rejectIssue"], json!("decode failed"));
+}
+
+#[test]
 fn png_dimensions_reads_ihdr_width_and_height() {
     let mut header = Vec::new();
     header.extend_from_slice(b"\x89PNG\r\n\x1a\n");

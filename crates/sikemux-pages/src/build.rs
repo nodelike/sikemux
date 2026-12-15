@@ -31,12 +31,37 @@ static LOCAL_FILE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("local file pattern")
 });
 
+/// An asset reference that [`build_report`] replaced with an inline `data:` URI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlinedAsset {
+    pub reference: String,
+    pub data_prefix: String,
+    pub data_len: usize,
+}
+
+/// Built page HTML together with metadata about assets inlined during the build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltPage {
+    pub html: String,
+    pub inlined_assets: Vec<InlinedAsset>,
+}
+
 /// Reads a page, inlining local images/fonts and copying videos/audio into `media` when given.
 pub fn build(
     source: &Path,
     media: Option<&Path>,
     allowed_roots: Option<&[&Path]>,
 ) -> Result<String, String> {
+    build_report(source, media, allowed_roots).map(|built| built.html)
+}
+
+/// Like [`build`], also returning the original references of inlined `data:` assets so preview
+/// diagnostics can name the exact source file if an asset fails to load or decode.
+pub fn build_report(
+    source: &Path,
+    media: Option<&Path>,
+    allowed_roots: Option<&[&Path]>,
+) -> Result<BuiltPage, String> {
     let canonical_roots: Option<Vec<PathBuf>> = allowed_roots.map(|roots| {
         roots
             .iter()
@@ -72,6 +97,7 @@ pub fn build(
     };
     let folder = source.parent().unwrap_or(Path::new("/"));
     let mut inlined = HashMap::<String, String>::new();
+    let mut inlined_assets = Vec::new();
     let mut inlined_bytes = 0usize;
     let mut missing = Vec::new();
     let mut failure = None;
@@ -114,6 +140,11 @@ pub fn build(
             Ok(Some(data)) => {
                 if data.starts_with("data:") {
                     inlined_bytes = inlined_bytes.saturating_add(data.len());
+                    inlined_assets.push(InlinedAsset {
+                        reference: reference.to_owned(),
+                        data_prefix: data.chars().take(64).collect(),
+                        data_len: data.len(),
+                    });
                 }
                 inlined.insert(reference.to_owned(), data.clone());
                 format!("{open}{data}{close}")
@@ -146,7 +177,10 @@ pub fn build(
             page.len() as f64 / MIB as f64
         ));
     }
-    Ok(page)
+    Ok(BuiltPage {
+        html: page,
+        inlined_assets,
+    })
 }
 
 fn resolve(folder: &Path, reference: &str) -> PathBuf {

@@ -620,3 +620,65 @@ flowchart LR
         src_v2.to_string_lossy()
     );
 }
+
+#[test]
+fn build_report_inlines_large_local_jpegs_and_records_original_references() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shots = dir.path().join("shots");
+    std::fs::create_dir_all(&shots).unwrap();
+
+    let make_jpeg_payload = |size: usize, seed: u8| -> Vec<u8> {
+        let mut bytes = vec![0u8; size];
+        bytes[0] = 0xFF;
+        bytes[1] = 0xD8;
+        for (i, b) in bytes.iter_mut().enumerate().skip(2) {
+            *b = seed.wrapping_add((i % 251) as u8);
+        }
+        bytes[size - 2] = 0xFF;
+        bytes[size - 1] = 0xD9;
+        bytes
+    };
+
+    let small_bytes = make_jpeg_payload(90 * 1024, 11);
+    let mid_bytes = make_jpeg_payload(160 * 1024, 29);
+    let large_bytes = make_jpeg_payload(320 * 1024, 53);
+    std::fs::write(shots.join("card-90k.jpg"), &small_bytes).unwrap();
+    std::fs::write(shots.join("card-160k.jpg"), &mid_bytes).unwrap();
+    std::fs::write(shots.join("card-320k.jpg"), &large_bytes).unwrap();
+
+    let source = dir.path().join("index.html");
+    std::fs::write(
+        &source,
+        "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"></head><body><img src=\"shots/card-90k.jpg\"><img src=\"shots/card-160k.jpg\"><img src=\"shots/card-320k.jpg\"></body></html>",
+    )
+    .unwrap();
+
+    let built = build_report(&source, None, Some(&[dir.path()])).unwrap();
+    assert_eq!(built.inlined_assets.len(), 3);
+
+    for (reference, expected_bytes) in [
+        ("shots/card-90k.jpg", &small_bytes),
+        ("shots/card-160k.jpg", &mid_bytes),
+        ("shots/card-320k.jpg", &large_bytes),
+    ] {
+        let encoded = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(expected_bytes)
+        );
+        assert!(
+            built.html.contains(&encoded),
+            "expected {reference} ({} bytes) to be fully inlined",
+            expected_bytes.len()
+        );
+        let asset = built
+            .inlined_assets
+            .iter()
+            .find(|a| a.reference == reference)
+            .unwrap_or_else(|| panic!("missing inlined asset metadata for {reference}"));
+        assert_eq!(asset.data_len, encoded.len());
+        let expected_prefix: String = encoded.chars().take(64).collect();
+        assert_eq!(asset.data_prefix, expected_prefix);
+    }
+}
