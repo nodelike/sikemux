@@ -89,7 +89,7 @@ fn fitted_view_does_not_thrash_past_image_budget(cx: &mut TestAppContext) {
             assert!(count < 40, "preview failed to settle (renders={count})");
             let paths = self.paths.clone();
             let style = Rc::new(TranscriptStyle {
-                image: Some(Rc::new(move |pic: &MdPicture, _, _| {
+                image: Some(Rc::new(move |pic: &MdPicture, _, _, _| {
                     let ix: usize = pic.src.parse().unwrap();
                     let explicit = (
                         pic.width.map(|w| px(w as f32)),
@@ -208,11 +208,12 @@ fn scrolling_up_past_screenshots_moves_the_view_by_the_swipe_alone(cx: &mut Test
         })
         .collect();
     let strip = Rc::new(TranscriptStyle {
-        image: Some(Rc::new(|pic: &MdPicture, _, cx| {
+        image: Some(Rc::new(|pic: &MdPicture, _, _, cx| {
             tile(
                 pic.src.clone(),
                 Picture::File(PathBuf::from(pic.src.as_ref())),
                 WeakEntity::new_invalid(),
+                None,
                 cx,
             )
         })),
@@ -246,6 +247,7 @@ fn scrolling_up_past_screenshots_moves_the_view_by_the_swipe_alone(cx: &mut Test
                     px(440.),
                     WeakEntity::new_invalid(),
                     Hsla::default(),
+                    None,
                     cx,
                 )
             }))
@@ -307,4 +309,72 @@ fn scrolling_up_past_screenshots_moves_the_view_by_the_swipe_alone(cx: &mut Test
     assert!(at_top(&tops(cx)));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn media_reply_overlay_click_stops_propagation_to_tile(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::install(cx);
+    });
+    let replied = Arc::new(AtomicUsize::new(0));
+    let expanded = Arc::new(AtomicUsize::new(0));
+
+    struct TileProbe {
+        replied: Arc<AtomicUsize>,
+        expanded: Arc<AtomicUsize>,
+    }
+
+    impl Render for TileProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = theme::Tokens::get(cx).clone();
+            let replied = self.replied.clone();
+            let expanded = self.expanded.clone();
+            let group = SharedString::from("probe-tile");
+            let reply = MediaReply {
+                id: SharedString::from("probe-reply"),
+                chosen: true,
+                on_click: Rc::new(move |_, _| {
+                    replied.fetch_add(1, Ordering::Relaxed);
+                }),
+            };
+            div()
+                .id("tile-parent")
+                .group(group.clone())
+                .relative()
+                .w(px(240.))
+                .h(px(160.))
+                .clicks(move |_, _, _| {
+                    expanded.fetch_add(1, Ordering::Relaxed);
+                })
+                .child(overlay_actions(group, Some(reply), true, false, &t))
+        }
+    }
+
+    let (_, cx) = cx.add_window_view(|_, _| TileProbe {
+        replied: replied.clone(),
+        expanded: expanded.clone(),
+    });
+    cx.simulate_resize(size(px(300.), px(220.)));
+    cx.run_until_parked();
+
+    // Top-right overlay pill is inset 8px from right (240 - 8 = 232), width = 26 + 1 + 26 = 53,
+    // so Reply button spans x in [179..205], y in [8..34].
+    cx.simulate_click(point(px(192.), px(21.)), gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        replied.load(Ordering::Relaxed),
+        1,
+        "reply button should fire"
+    );
+    assert_eq!(
+        expanded.load(Ordering::Relaxed),
+        0,
+        "clicking Reply must not trigger tile lightbox/expand"
+    );
+
+    // Clicking the tile body opens the lightbox/expand handler.
+    cx.simulate_click(point(px(60.), px(80.)), gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(expanded.load(Ordering::Relaxed), 1);
 }

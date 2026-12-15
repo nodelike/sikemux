@@ -168,6 +168,7 @@ pub(super) fn row(
                     .into_any_element(),
                 Shown::Part(part) => self::part(row, part, user, pen, looks, window, cx),
                 Shown::Run(calls) => tools::run(
+                    &row.message.id,
                     &calls,
                     &row.message.named,
                     live && at + 1 == count,
@@ -324,7 +325,7 @@ pub(super) fn row(
             .px(px(ROW_SIDE))
             .children(ended.iter().map(|turn| {
                 let key = format!("shown:{}", turn.turn);
-                shown::pictures(&turn.pages, &key, looks, cx)
+                shown::pictures(&message.id, turn.turn, &turn.pages, &key, looks, cx)
             }))
     });
     let drawn = div()
@@ -1874,6 +1875,7 @@ pub(super) fn subagent(
                         self::deliverable::tiles(part, set, pen.width(), looks, window, cx)
                     }
                     Shown::Run(calls) => tools::run(
+                        &row.message.id,
                         &calls,
                         &row.message.named,
                         live && ix + 1 == rows.len() && at + 1 == count,
@@ -1916,6 +1918,159 @@ pub(super) fn subagent(
         .child(summary)
         .children(body)
         .into_any_element()
+}
+
+/// `look` with inline media Reply buttons on markdown images and custom diagram/math fences
+/// (`mermaid`, `dbml`, `math`), populating the draft reply pill with the media's caption and source.
+fn with_media_reply(
+    look: Rc<Style>,
+    row: &ChatRow,
+    part_id: &str,
+    looks: &Drawn,
+    cx: &App,
+) -> Rc<Style> {
+    let Some(bench_entity) = looks.bench.upgrade() else {
+        return look;
+    };
+    let asks = bench_entity.read(cx).asks.clone();
+    let message = row.message.id.clone();
+    let prefix = format!("{REPLY_URI}{message}#media:{part_id}:");
+    let chosen: Rc<std::collections::HashSet<String>> = Rc::new(
+        bench_entity
+            .read(cx)
+            .composing(&looks.agent)
+            .map(|composing| {
+                composing
+                    .draft
+                    .read(cx)
+                    .tokens()
+                    .iter()
+                    .map(|span| span.token().id().to_string())
+                    .filter(|id| id.starts_with(&prefix))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    );
+    let dark = Tokens::get(cx).dark;
+    let image = {
+        let (bench, agent, reader, files, message, part_id, chosen) = (
+            looks.bench.clone(),
+            looks.agent.clone(),
+            looks.reader.clone(),
+            looks.files.clone(),
+            message.clone(),
+            part_id.to_owned(),
+            chosen.clone(),
+        );
+        Rc::new(
+            move |pic: &gpui_transcript::Picture, place: &str, _: &mut Window, cx: &mut App| {
+                let src = pic.themed(dark);
+                let local = content::resolved_local_path(src, &files);
+                let quote = content::markdown_image_quote(pic, src, local.as_deref());
+                let part = format!("media:{part_id}:img.{place}");
+                let uri = format!("{REPLY_URI}{message}#{part}");
+                let is_chosen = chosen.contains(&uri);
+                let (bench_click, agent, reader, message) = (
+                    bench.clone(),
+                    agent.clone(),
+                    reader.clone(),
+                    message.clone(),
+                );
+                let reply = crate::picture::MediaReply {
+                    id: SharedString::from(format!("reply:{message}:{part}")),
+                    chosen: is_chosen,
+                    on_click: Rc::new(move |window, cx| {
+                        bench_click
+                            .update(cx, |bench, cx| {
+                                bench.reply_to(
+                                    &agent,
+                                    &message,
+                                    Quoted::Part(&part),
+                                    &quote,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .ok();
+                        reader.update(cx, |_, cx| cx.notify());
+                    }),
+                };
+                content::image(src, &files, &bench, &asks, Some(reply), cx)
+            },
+        )
+    };
+    let fence_reply = {
+        let (bench, agent, reader, message, part_id, chosen) = (
+            looks.bench.clone(),
+            looks.agent.clone(),
+            looks.reader.clone(),
+            message,
+            part_id.to_owned(),
+            chosen,
+        );
+        Rc::new(
+            move |place: &str, lang: &str, code: &str, _: &mut Window, cx: &mut App| {
+                let t = Tokens::get(cx);
+                let part = format!("media:{part_id}:diagram.{place}");
+                let uri = format!("{REPLY_URI}{message}#{part}");
+                let is_chosen = chosen.contains(&uri);
+                let quote = content::fence_reply_quote(lang, code);
+                let label = match is_chosen {
+                    true => t!("Take out of the reply"),
+                    false => t!("Reply"),
+                };
+                let (bench, agent, reader, message) = (
+                    bench.clone(),
+                    agent.clone(),
+                    reader.clone(),
+                    message.clone(),
+                );
+                let (hover_bg, chosen_bg, icon_color) = (
+                    t.surface_hover,
+                    t.surface_chosen,
+                    if is_chosen { t.accent } else { t.text_disabled },
+                );
+                let button = div()
+                    .id(SharedString::from(format!("reply:{message}:{part}")))
+                    .size(px(22.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::radius_1())
+                    .when(is_chosen, |button| button.bg(chosen_bg))
+                    .hover(move |button| button.bg(hover_bg))
+                    .clicks(move |_, window, cx| {
+                        cx.stop_propagation();
+                        bench
+                            .update(cx, |bench, cx| {
+                                bench.reply_to(
+                                    &agent,
+                                    &message,
+                                    Quoted::Part(&part),
+                                    &quote,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .ok();
+                        reader.update(cx, |_, cx| cx.notify());
+                    })
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation()
+                    })
+                    .tooltip(ui::tooltip(label))
+                    .child(ui::icon(Icon::Reply, 13.).text_color(icon_color))
+                    .into_any_element();
+                (button, is_chosen)
+            },
+        )
+    };
+    Rc::new(Style {
+        image: Some(image),
+        fence_reply: Some(fence_reply),
+        ..(*look).clone()
+    })
 }
 
 /// `look` with a reply button beside each paragraph, list item and table of the text `text`,
@@ -2147,7 +2302,11 @@ pub(super) fn part(
                 attach::with_why(look, &row.message, &looks.agent, &looks.bench, window, cx)
             };
             let look = match part {
-                ChatPart::Text { .. } if !user => with_reply(look, row, &id, pen, looks, cx),
+                ChatPart::Text { .. } if !user => {
+                    let look = with_media_reply(look, row, part.id(), looks, cx);
+                    with_reply(look, row, &id, pen, looks, cx)
+                }
+                ChatPart::Text { .. } => with_media_reply(look, row, part.id(), looks, cx),
                 _ => look,
             };
             let cut = (doc.units > LONG_TEXT && looks.reading.folds(&row.message.id, &id))
@@ -2191,7 +2350,7 @@ pub(super) fn part(
         } => self::app::app(app, &tool.title, looks.looks, &looks.reading.running, cx),
         ChatPart::Tool {
             id, gif: Some(gif), ..
-        } => gestures::gif(id, gif, looks, cx),
+        } => gestures::gif(&row.message.id, id, gif, looks, cx),
         ChatPart::Tool { tool, failure, .. } => {
             let tint = if failure.is_some() {
                 Tokens::get(cx).danger
@@ -2295,7 +2454,10 @@ pub(super) fn part(
                 .children(why.map(notice_summary))
                 .into_any_element()
         }
-        ChatPart::Content { content, .. } => content::content(id, content, looks, cx),
+        ChatPart::Content {
+            id: part_id,
+            content,
+        } => content::content(&row.message.id, part_id, id, content, looks, cx),
         ChatPart::Rotation { rotation, .. } => super::rotation::line(rotation, looks, cx),
         ChatPart::ContextHandoff { handoff, .. } => super::handoff::line(handoff, looks, cx),
     }

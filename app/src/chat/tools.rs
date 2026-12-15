@@ -349,6 +349,7 @@ fn arrivals(
 /// A run of calls: a line counting them and how long they took, and while the
 /// agent is still adding to it, or the reader opened it, each call's row.
 pub fn run(
+    message: &str,
     parts: &[&ChatPart],
     named: &[NamedAgent],
     live: bool,
@@ -462,7 +463,16 @@ pub fn run(
     );
     let body = (shown > 0.).then(|| {
         let rows = calls.iter().enumerate().map(|(ix, call)| {
-            let row = row(call, named, ix + 1 == calls.len(), kind, looks, window, cx);
+            let row = row(
+                message,
+                call,
+                named,
+                ix + 1 == calls.len(),
+                kind,
+                looks,
+                window,
+                cx,
+            );
             let id = &call.tool.tool_call_id;
             if !arriving.contains(id) {
                 return row;
@@ -525,6 +535,7 @@ fn toggle_detail(
 
 /// A call's detail unfolding under its line while the reader has it open.
 fn opened_detail(
+    message: &str,
     call: &Call,
     open: bool,
     looks: &Drawn,
@@ -539,7 +550,7 @@ fn opened_detail(
         cx,
     );
     (shown > 0.).then(|| {
-        let detail = detail(call, looks, cx);
+        let detail = detail(message, call, looks, cx);
         motion::folded(
             ElementId::Name(format!("call-body:{id}").into()),
             shown,
@@ -553,7 +564,9 @@ fn opened_detail(
 
 /// One call: a tick off the run's spine, its icon and word in the colour of what
 /// it did, what it was about, and how long it took, opening onto its detail.
+#[allow(clippy::too_many_arguments)]
 fn row(
+    message: &str,
     call: &Call,
     named: &[NamedAgent],
     last: bool,
@@ -671,7 +684,7 @@ fn row(
         .child(spine(last, looks))
         .child(line)
         .when(opens, |node| node.clicks(toggle));
-    let node = node.children(opened_detail(call, open, looks, window, cx));
+    let node = node.children(opened_detail(message, call, open, looks, window, cx));
     node.into_any_element()
 }
 
@@ -938,7 +951,7 @@ pub(super) fn spine(last: bool, looks: &Drawn) -> Div {
 }
 
 /// What an opened call did: its change, the command and what it printed, or why it failed.
-fn detail(call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
+fn detail(message: &str, call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
     let id = &call.tool.tool_call_id;
     let asked = looks.reading.tools.details.get(id);
     let held = asked.and_then(|asked| asked.detail.as_ref());
@@ -949,7 +962,7 @@ fn detail(call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
             .map(|diff| diff_body(id, &diff.lines, looks).into_any_element())
     } else if call.command().is_some() || call.output.is_some() {
         let picture = asked.and_then(|asked| asked.picture.clone());
-        Some(terminal(call, held, picture, looks, cx).into_any_element())
+        Some(terminal(message, call, held, picture, looks, cx).into_any_element())
     } else {
         call.failure.map(|failure| {
             div()
@@ -1248,6 +1261,7 @@ fn well(looks: &Drawn) -> Div {
 
 /// What a command printed: its exit code and size, then its last lines, the rest a click away.
 fn terminal(
+    message: &str,
     call: &Call,
     held: Option<&ToolDetail>,
     picture: Option<Picture>,
@@ -1332,7 +1346,8 @@ fn terminal(
         .children(lines.map(|lines| div().text_color(looks.faint).child(lines)))
         .children(more);
     let page = output.and_then(|output| output.page.as_ref());
-    let shot = picture.map(|picture| shot_card(&id, picture, page, looks, cx));
+    let shot =
+        picture.map(|picture| shot_card(message, &id, &call.tool.title, picture, page, looks, cx));
     let printed = output.filter(|_| !shown.is_empty()).map(|_| {
         well(looks)
             .relative()
@@ -1380,12 +1395,45 @@ fn terminal(
 
 /// A screenshot with the page it shows under it, its site's icon, title and address.
 fn shot_card(
+    message: &str,
     id: &str,
+    tool_title: &str,
     picture: Picture,
     page: Option<&OutputPage>,
     looks: &Drawn,
     cx: &mut App,
 ) -> Div {
+    let site_for = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| host.trim_start_matches("www.").to_owned())
+            })
+            .unwrap_or_else(|| url.to_owned())
+    };
+    let label = match page {
+        Some(page) if !page.title.trim().is_empty() => {
+            format!("Screenshot: {}", page.title.trim())
+        }
+        Some(page) if !page.url.trim().is_empty() => {
+            format!("Screenshot: {}", site_for(page.url.trim()))
+        }
+        _ if !tool_title.trim().is_empty() => format!("Screenshot: {}", tool_title.trim()),
+        _ => "Screenshot".to_owned(),
+    };
+    let mut details: Vec<(&str, &str)> = vec![("Tool", tool_title), ("Call ID", id)];
+    if let Some(page) = page {
+        if !page.title.trim().is_empty() {
+            details.push(("Page", page.title.trim()));
+        }
+        if !page.url.trim().is_empty() {
+            details.push(("URL", page.url.trim()));
+        }
+    }
+    let quote = sikemux_view::chat::media_reply_quote(&label, &details);
+    let reply =
+        super::content::media_reply(message, format!("media:{id}:shot"), quote, looks.looks, cx);
     let thumb = picture::thumb(
         SharedString::from(format!("shot:{id}")),
         picture,
@@ -1393,6 +1441,7 @@ fn shot_card(
         px(440.),
         looks.bench.clone(),
         looks.quiet,
+        Some(reply),
         cx,
     );
     let meta = page.map(|page| {

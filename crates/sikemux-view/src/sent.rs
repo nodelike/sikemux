@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::chat::{
-    openings, reply_written, tracked_title, SentChip, SentChipKind, SentContext, SentSpan,
+    reply_openings, reply_written, tracked_title, SentChip, SentChipKind, SentContext, SentSpan,
     TrackedKind, AGENT_URI, EARLIER_URI, SKILL_URI, WOKEN_URI,
 };
 
@@ -365,7 +365,8 @@ fn sent_chips(text: &str, names: &SentNames<'_>) -> Vec<(String, SentChip)> {
             let skill = chip(SentChipKind::Skill, &written, Some(&item.uri));
             found.push((written, skill));
         } else if let Some(quote) = &item.quote {
-            let opening = openings(quote)
+            let opening = reply_openings(&item.uri, quote)
+                .into_iter()
                 .rev()
                 .find(|opening| text.contains(&reply_written(opening)));
             if let Some(opening) = opening {
@@ -428,6 +429,7 @@ fn sent_chips(text: &str, names: &SentNames<'_>) -> Vec<(String, SentChip)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::{is_media_reply_uri, media_reply_quote, REPLY_URI};
 
     fn chip_texts(spans: &[SentSpan]) -> Vec<(&str, Option<&str>)> {
         spans
@@ -584,5 +586,42 @@ mod tests {
                 ("...", None),
             ]
         );
+    }
+
+    #[test]
+    fn inline_media_reply_chip_uses_summary_line_and_ignores_metadata() {
+        let uri = format!("{REPLY_URI}msg-1#media:part-1:img.b0.0");
+        assert!(is_media_reply_uri(&uri));
+        assert!(!is_media_reply_uri(&format!("{REPLY_URI}msg-1#part-1.0")));
+        assert!(!is_media_reply_uri(&format!("{REPLY_URI}msg-1")));
+
+        let quote = media_reply_quote(
+            "Image: Hero layout",
+            &[
+                ("Caption", "Hero layout"),
+                ("Source", "/abs/shots/hero.png"),
+            ],
+        );
+        let openings = reply_openings(&uri, &quote);
+        assert_eq!(openings[0], "Image: Hero layout");
+        assert!(!openings[0].contains("Source:"));
+
+        // Simulate core enrichment appending a resolved local file path after the user sent the message.
+        let enriched = format!("{quote}\nFile: /abs/shots/hero.png");
+        let ctx = SentContext::new(uri.clone(), "Inline media".into()).with_text(&enriched);
+        let text = format!("{} tighten the left padding", reply_written(&openings[0]));
+        let spans = sent_spans(
+            &text,
+            SentNames {
+                context: &[ctx],
+                ..SentNames::default()
+            },
+        );
+        assert_eq!(spans.len(), 2);
+        let chip = spans[0].chip.as_ref().expect("media reply chip");
+        assert_eq!(chip.kind, SentChipKind::Reply);
+        assert_eq!(chip.label, "Image: Hero layout");
+        assert_eq!(chip.carried.as_deref(), Some(uri.as_str()));
+        assert_eq!(spans[1].text, " tighten the left padding");
     }
 }

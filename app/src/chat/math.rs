@@ -14,7 +14,7 @@ use latex_rust::{Color, Dim, MathFont, SvgOptions};
 use resvg::usvg;
 
 use super::mermaid::{self, Drawing};
-use crate::theme::{self, Tokens, SPACE_1, SPACE_2};
+use crate::theme::{self, Tokens, SPACE_0, SPACE_1, SPACE_2};
 
 /// The size of display math's letters, in points, at the chat's own text size.
 const EM_POINTS: f32 = 12.;
@@ -78,8 +78,13 @@ pub(super) fn block(
                 .absolute()
                 .top(SPACE_1)
                 .right_0()
-                .invisible()
-                .group_hover("math", |shown| shown.visible())
+                .flex()
+                .items_center()
+                .gap(SPACE_0)
+                .when(!fence.reply_chosen, |bar| {
+                    bar.invisible().group_hover("math", |shown| shown.visible())
+                })
+                .children(fence.reply)
                 .child(fence.copy),
         )
         .clicks_keep_cursor(move |event, _, cx| {
@@ -116,6 +121,7 @@ fn source(fence: Fence, fault: Option<SharedString>, t: &Tokens) -> AnyElement {
                             .tooltip(crate::ui::tooltip(fault)),
                     )
                 })
+                .children(fence.reply)
                 .child(fence.copy),
         )
         .child(fence.lines)

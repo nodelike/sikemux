@@ -132,6 +132,7 @@ fn block(
                 .child(open)
                 .child(div().w(px(6.)))
         })
+        .children(fence.reply)
         .child(fence.copy);
     div()
         .id(ElementId::NamedChild(

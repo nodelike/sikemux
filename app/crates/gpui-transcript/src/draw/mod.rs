@@ -45,6 +45,10 @@ pub struct Fence {
     /// when the host shows the code itself.
     pub lines: AnyElement,
     pub copy: AnyElement,
+    /// Optional reply button for this diagram/math fence, when the host enables inline media reply.
+    pub reply: Option<AnyElement>,
+    /// Whether this fence is currently quoted in the draft reply.
+    pub reply_chosen: bool,
 }
 
 /// Draws the fenced code blocks of some languages in a way of its own.
@@ -105,8 +109,11 @@ pub type CodeIcon = Rc<dyn Fn(Option<&str>, &str, Pixels, &mut App) -> Option<An
 /// What a code block without a file name is called, from its language and code, and whether
 /// its lines are numbered.
 pub type CodeTitle = Rc<dyn Fn(Option<&str>, &str) -> (SharedString, bool)>;
-/// Draws a picture from its markdown node.
-pub type DrawImage = Rc<dyn Fn(&Picture, &mut Window, &mut App) -> AnyElement>;
+/// Draws a picture from its markdown node and its stable place within the markdown (e.g. `b2.0`).
+pub type DrawImage = Rc<dyn Fn(&Picture, &str, &mut Window, &mut App) -> AnyElement>;
+/// Draws a reply button for a custom-drawn fence (`fences`), returning the button and whether it
+/// is currently chosen in the draft reply.
+pub type FenceReply = Rc<dyn Fn(&str, &str, &str, &mut Window, &mut App) -> (AnyElement, bool)>;
 /// A picture's own size, when it is known before the picture is drawn. Given one, pictures
 /// side by side share a strip and each `image` fills the room the strip gives it.
 pub type PictureSize = Rc<dyn Fn(&Picture, &mut App) -> Option<Size<Pixels>>>;
@@ -242,6 +249,7 @@ pub struct Style {
     pub link_icon: Option<LinkIcon>,
     pub link_title: Option<LinkTitle>,
     pub fences: Option<Fences>,
+    pub fence_reply: Option<FenceReply>,
     pub code: Option<CodeColours>,
     /// Gives the words it knows their own look over every other, as a scrubbed value's stand-in.
     pub tints: Option<Tints>,
@@ -312,6 +320,7 @@ impl Default for Style {
             link_icon: None,
             link_title: None,
             fences: None,
+            fence_reply: None,
             code: None,
             tints: None,
             image: None,
@@ -522,6 +531,8 @@ impl Blocks {
             depth: 0,
             tasks,
             parts,
+            images: 0,
+            fences: 0,
             underlined: false,
             quoting: false,
             to_copy: None,
@@ -718,6 +729,10 @@ struct Draw<'a> {
     tasks: usize,
     /// Parts a reply can quote drawn before the next, in the whole text.
     parts: usize,
+    /// Pictures drawn so far within this block.
+    images: usize,
+    /// Custom fences drawn so far within this block.
+    fences: usize,
     /// The text being drawn is underlined, as the part whose reply button the pointer is on.
     underlined: bool,
     /// The text being drawn is inside a part a reply quotes, so nothing in it is a part of its own.

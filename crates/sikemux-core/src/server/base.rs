@@ -352,6 +352,7 @@ pub(super) fn chat_above() -> ChatAbove {
         },
         calm_reports: messages::calm_reports,
         artifact_context: harness::pages::artifact_context,
+        turn_picture_path: |core, id| core.pictures().file_of(id),
         turn_digest_result: |core, agent, ok| {
             chief::digest_delivered(core, agent, ok);
         },

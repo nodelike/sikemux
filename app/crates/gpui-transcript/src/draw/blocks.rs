@@ -385,8 +385,10 @@ impl Draw<'_> {
         let drawn: Vec<_> = pictures
             .into_iter()
             .map(|picture| {
+                let place = format!("b{}.{}", self.block, self.images);
+                self.images += 1;
                 let image = match &style.image {
-                    Some(image) => image(&picture, window, cx),
+                    Some(image) => image(&picture, &place, window, cx),
                     None => match ImageSource::from(picture.src.clone()) {
                         ImageSource::Resource(resource) => LazyImage {
                             resource,

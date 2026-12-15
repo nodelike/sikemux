@@ -180,7 +180,7 @@ impl RenderOnce for Body {
                 },
             )),
             image: Some(Rc::new(
-                move |pic: &MdPicture, _: &mut Window, _: &mut App| {
+                move |pic: &MdPicture, _: &str, _: &mut Window, _: &mut App| {
                     picture(pic, dark, &pictures, asks.as_ref(), quiet)
                 },
             )),
