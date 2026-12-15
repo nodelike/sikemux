@@ -3951,7 +3951,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -4023,7 +4023,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-apple"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "anyhow",
  "async-task",
@@ -4064,7 +4064,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-bench-metrics"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "anyhow",
  "criterion",
@@ -4075,7 +4075,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-collections"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "gpui-pre-util",
  "indexmap 2.14.2",
@@ -4085,7 +4085,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-derive-refineable"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4095,7 +4095,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-http-client"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4113,7 +4113,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-linux"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -4157,7 +4157,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macos"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -4195,7 +4195,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macros"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -4206,7 +4206,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-platform"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "anyhow",
  "gpui-pre",
@@ -4219,7 +4219,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-refineable"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "gpui-pre-derive-refineable",
 ]
@@ -4277,7 +4277,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-scheduler"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "async-task",
  "backtrace",
@@ -4293,7 +4293,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-shared-string"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -4303,7 +4303,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-sum-tree"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "gpui-pre-ztracing",
  "heapless",
@@ -4314,7 +4314,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-util"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "anyhow",
  "log",
@@ -4354,7 +4354,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4382,7 +4382,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -4412,7 +4412,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-ztracing"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 dependencies = [
  "gpui-pre-ztracing-macro",
  "tracing",
@@ -4421,7 +4421,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-ztracing-macro"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=46265955ae812cdb68f9a589224741c8d5b329f8#46265955ae812cdb68f9a589224741c8d5b329f8"
+source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
 
 [[package]]
 name = "gpui-terminal-grid"
