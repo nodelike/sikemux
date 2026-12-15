@@ -1053,8 +1053,9 @@ async fn page_show_hooks_into_index_generated_asset_with_revisions_and_metadata(
         .unwrap();
     assert_eq!(indexed_images.len(), 1);
     assert_eq!(indexed_images[0].title, "Hero Mockup");
+    let expected_png = sikemux_process::files::real_path(&png).unwrap();
     assert_eq!(
         indexed_images[0].source_path.as_deref(),
-        Some(png.to_string_lossy().as_ref())
+        Some(expected_png.to_string_lossy().as_ref())
     );
 }
