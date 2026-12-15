@@ -111,8 +111,9 @@ jobs:
           shared-key: mobile-android
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache Gradle
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.gradle/caches
@@ -136,6 +137,15 @@ jobs:
       - name: Check APK size and 16 KB ELF alignment
         run: node mobile/android/scripts/check-apk-size.mjs
 
+      - name: Save Gradle cache on main
+        if: github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
   ios:
     name: Build the iPhone app
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -155,6 +165,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-apple-ios aarch64-apple-ios-sim
+          cache: "true"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0

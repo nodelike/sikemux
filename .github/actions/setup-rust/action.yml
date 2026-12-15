@@ -58,7 +58,7 @@ runs:
       if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
-        key: ${{ env.DEPS_OPT_LEVEL && format('deps-opt-level-{0}', env.DEPS_OPT_LEVEL) || '' }}
+        key: ${{ format('{0}{1}', env.DEPS_OPT_LEVEL && format('deps-opt-level-{0}', env.DEPS_OPT_LEVEL) || '', env.RUSTFLAGS && format('-{0}', env.RUSTFLAGS) || '') }}
         shared-key: ${{ inputs.cache-from || github.job }}
         cache-on-failure: true
         save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache-from == '' && inputs.save-cache == 'true' }}
