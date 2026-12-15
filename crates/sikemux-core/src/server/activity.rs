@@ -130,6 +130,7 @@ impl ActivityCore for Core {
                 self.journal_agent(agent_id, Happened::NeedsYou);
                 super::settling::needs_person(self, agent_id);
                 self.seen().wants_a_look(agent_id);
+                super::swarm_safety::recheck(self);
             }
             Activity::Problem(message) => {
                 if super::hosts::machine::is_auth_expired_error(message) {

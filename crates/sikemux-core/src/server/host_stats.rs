@@ -172,6 +172,11 @@ impl HostWatch {
         self.state.locked().pressure
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_memory_pressure_for_test(&self, pressure: Option<Pressure>) {
+        self.state.locked().pressure = pressure;
+    }
+
     pub(crate) fn latest_sample(&self) -> (HostSample, u64, u64) {
         let state = self.state.locked();
         (state.now, state.memory_total, state.disk_total)

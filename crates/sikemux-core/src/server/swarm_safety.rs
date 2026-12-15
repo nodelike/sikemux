@@ -325,15 +325,27 @@ fn memory_snapshot(core: &Core) -> (u64, u64, u64) {
     (sample.memory_used, total, free)
 }
 
+/// Whether `chat` is actively executing a turn or starting up to run one, rather than sitting
+/// warm/idle, unstarted, waiting on sign-in, or parked waiting on a human permission or ask.
+pub(crate) fn is_chat_actively_working(core: &Core, chat: &chat::Chat) -> bool {
+    if chat.unstarted() || chat.needs_sign_in.load(Ordering::Acquire) {
+        return false;
+    }
+    if core.needs_person(chat.agent_id()) {
+        return false;
+    }
+    match chat.state_now() {
+        AgentState::Working => true,
+        AgentState::Blocked | AgentState::Stopped => false,
+        AgentState::Idle | AgentState::Unknown => chat.is_starting(),
+    }
+}
+
 fn active_chat_counts(core: &Core) -> (u32, u32) {
     let mut active_workers = 0u32;
     let mut active_agents = 0u32;
     for chat in core.chats().all() {
-        let info = chat.info();
-        let active = info.running
-            || matches!(info.state, ChatState::Starting)
-            || matches!(chat.state_now(), AgentState::Working | AgentState::Blocked);
-        if !active {
+        if !is_chat_actively_working(core, &chat) {
             continue;
         }
         active_agents += 1;
@@ -342,6 +354,50 @@ fn active_chat_counts(core: &Core) -> (u32, u32) {
         }
     }
     (active_workers, active_agents)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CapInputs {
+    frozen: bool,
+    active_workers: u32,
+    running_workers: u32,
+    base_cap: u32,
+    memory_pressure: MemoryPressureLevel,
+    memory_total_bytes: u64,
+    memory_free_bytes: u64,
+}
+
+fn effective_cap_for(
+    inputs: CapInputs,
+    frozen_reason: impl FnOnce() -> String,
+) -> (u32, Option<String>) {
+    let headroom = min_free_headroom_bytes(inputs.memory_total_bytes);
+    let low_headroom = inputs.memory_total_bytes > 0 && inputs.memory_free_bytes < headroom;
+
+    if inputs.frozen {
+        (0, Some(frozen_reason()))
+    } else if inputs.memory_pressure == MemoryPressureLevel::Critical {
+        (0, Some("Memory pressure is critical".to_owned()))
+    } else if low_headroom {
+        let cap = inputs.running_workers.min(1);
+        (
+            cap,
+            Some(format!(
+                "Low free RAM ({:.1} GiB free)",
+                inputs.memory_free_bytes as f64 / GIB as f64
+            )),
+        )
+    } else {
+        // Elevated macOS cache pressure (Warn) does not halve base_cap or hard-block spawns;
+        // genuine OOM danger is guarded by Critical pressure and low_headroom above.
+        let reason = (inputs.active_workers >= inputs.base_cap).then(|| {
+            format!(
+                "Worker cap reached ({}/{})",
+                inputs.active_workers, inputs.base_cap
+            )
+        });
+        (inputs.base_cap, reason)
+    }
 }
 
 fn evaluate(core: &Core, state: &State) -> GovernorEval {
@@ -362,32 +418,19 @@ fn evaluate(core: &Core, state: &State) -> GovernorEval {
     };
     let (running_workers, active_agents) = active_chat_counts(core);
     let active_workers = running_workers.saturating_add(state.admitted_opening);
-    let headroom = min_free_headroom_bytes(memory_total_bytes);
-    let low_headroom = memory_total_bytes > 0 && memory_free_bytes < headroom;
 
-    let (effective_cap, mut throttle_reason) = if state.frozen {
-        (0, Some(frozen_short_reason(state)))
-    } else if memory_pressure == MemoryPressureLevel::Critical {
-        (0, Some("Memory pressure is critical".to_owned()))
-    } else if low_headroom {
-        let cap = running_workers.min(1);
-        (
-            cap,
-            Some(format!(
-                "Low free RAM ({:.1} GiB free)",
-                memory_free_bytes as f64 / GIB as f64
-            )),
-        )
-    } else if memory_pressure == MemoryPressureLevel::Warn {
-        let cap = (base_cap / 2).max(1);
-        let reason = (active_workers >= cap)
-            .then(|| format!("Memory pressure elevated (cap throttled to {cap} workers)"));
-        (cap, reason)
-    } else {
-        let reason = (active_workers >= base_cap)
-            .then(|| format!("Worker cap reached ({active_workers}/{base_cap})"));
-        (base_cap, reason)
-    };
+    let (effective_cap, mut throttle_reason) = effective_cap_for(
+        CapInputs {
+            frozen: state.frozen,
+            active_workers,
+            running_workers,
+            base_cap,
+            memory_pressure,
+            memory_total_bytes,
+            memory_free_bytes,
+        },
+        || frozen_short_reason(state),
+    );
 
     let throttled = state.frozen
         || effective_cap == 0
@@ -480,8 +523,12 @@ async fn admit_spawn_within(
         }
         let eval = evaluate(core, &state);
         if eval.effective_cap > 0 && eval.active_workers < eval.effective_cap {
+            let trim_idle = eval.memory_pressure == MemoryPressureLevel::Warn;
             state.admitted_opening = state.admitted_opening.saturating_add(1);
             drop(state);
+            if trim_idle {
+                super::lifecycle::sleep_oldest_idle(core, 1);
+            }
             publish(core, false);
             return Ok(SpawnPermitGuard::new(core));
         }
@@ -1285,11 +1332,7 @@ fn spend_view_locked(core: &Core, state: &mut State, now: u64) -> SwarmSpendView
 
     let mut project_active: HashMap<String, u32> = HashMap::new();
     for chat in core.chats().all() {
-        let info = chat.info();
-        let active = info.running
-            || matches!(info.state, ChatState::Starting)
-            || matches!(chat.state_now(), AgentState::Working | AgentState::Blocked);
-        if active && !super::chief::is_chief(core, chat.agent_id()) {
+        if is_chat_actively_working(core, &chat) && !super::chief::is_chief(core, chat.agent_id()) {
             *project_active
                 .entry(agent_project(core, chat.agent_id()))
                 .or_default() += 1;
@@ -1649,10 +1692,7 @@ fn assemble_graph_telemetry(
         };
 
         let counts = host_counts.entry(host_id.clone()).or_default();
-        if matches!(
-            state,
-            SwarmAgentState::Working | SwarmAgentState::NeedsYou | SwarmAgentState::Starting
-        ) {
+        if matches!(state, SwarmAgentState::Working | SwarmAgentState::Starting) {
             counts.1 += 1;
             if !is_chief {
                 counts.0 += 1;
@@ -2143,8 +2183,13 @@ fn round4(value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
     use crate::server::ServerCore;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
 
     fn ticket(title: &str) -> SpawnTicketRequest {
         SpawnTicketRequest {
@@ -2154,6 +2199,287 @@ mod tests {
             title: title.to_owned(),
             cli: Some("antigravity".to_owned()),
         }
+    }
+
+    fn test_launch(agent_id: &str, cwd: &Path) -> ChatLaunch {
+        ChatLaunch {
+            agent_id: agent_id.to_owned(),
+            provider: "claude".to_owned(),
+            cwd: cwd.to_path_buf(),
+            program: PathBuf::from("claude"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        }
+    }
+
+    fn test_start(session_id: &str) -> ChatStart {
+        ChatStart {
+            session_id: session_id.to_owned(),
+            capabilities: json!({}),
+            setup: json!({}),
+        }
+    }
+
+    fn insert_ready_chat(core: &Arc<Core>, agent_id: &str, cwd: &Path) -> Arc<chat::Chat> {
+        let inserted = core
+            .chats()
+            .insert(
+                core,
+                test_launch(agent_id, cwd),
+                chat::Origin::default(),
+                None,
+            )
+            .expect("insert chat");
+        inserted
+            .chat
+            .mark_ready(test_start(&format!("sess-{agent_id}")));
+        inserted.chat
+    }
+
+    #[tokio::test]
+    async fn idle_unstarted_and_blocked_agents_do_not_consume_worker_cap() {
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        let root = tempfile::tempdir().expect("tempdir");
+        let proj_a = root.path().join("proj-a");
+        let proj_b = root.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).expect("proj-a");
+        std::fs::create_dir_all(&proj_b).expect("proj-b");
+        let project = add_project(&core, AddProjectParams::at(proj_a.clone()))
+            .await
+            .expect("add project");
+        core.workspaces()
+            .set_chief(&project.id, "chief-a", 1)
+            .expect("set chief");
+
+        set_config(
+            &core,
+            SwarmSafetyConfigParams {
+                max_workers: Some(2),
+                spend_warn_usd: None,
+                spend_limit_usd: None,
+            },
+        )
+        .expect("cap 2");
+
+        // 3 warm idle chats across two projects (finished turns, sitting parked).
+        for (id, dir) in [
+            ("idle-a1", &proj_a),
+            ("idle-a2", &proj_a),
+            ("idle-b1", &proj_b),
+        ] {
+            let chat = insert_ready_chat(&core, id, dir);
+            assert_eq!(chat.state_now(), AgentState::Idle);
+        }
+
+        // 3 unstarted chats (restored tabs waiting for the person; ChatInfo::state is Starting).
+        for (id, dir) in [
+            ("unstarted-a1", &proj_a),
+            ("unstarted-b1", &proj_b),
+            ("unstarted-b2", &proj_b),
+        ] {
+            let chat = chat::begin(&core, test_launch(id, dir), None, None, true, false)
+                .expect("unstarted chat");
+            assert!(chat.unstarted());
+            assert_eq!(chat.info().state, ChatState::Starting);
+        }
+
+        // 2 permission-blocked chats (turn_running is still true while state_now is Blocked).
+        for (id, dir) in [("perm-a1", &proj_a), ("perm-b1", &proj_b)] {
+            let chat = insert_ready_chat(&core, id, dir);
+            chat.start_prompted();
+            chat.hold_permission(
+                format!("req-{id}"),
+                vec!["allow".to_owned()],
+                Box::new(|_| {}),
+                json!({}),
+                json!({}),
+            );
+            assert!(chat.info().running);
+            assert_eq!(chat.state_now(), AgentState::Blocked);
+        }
+
+        // 2 ask-blocked chats (waiting on a blocking human dialog while still mid-turn).
+        for (id, dir) in [("ask-a1", &proj_a), ("ask-b1", &proj_b)] {
+            let chat = insert_ready_chat(&core, id, dir);
+            chat.start_prompted();
+            super::super::questions::ask_for_dialog(
+                &core,
+                id,
+                format!("dlg-{id}"),
+                "Need approval",
+                "Should I continue?",
+                Vec::new(),
+            )
+            .expect("open blocking ask");
+            assert!(chat.info().running);
+            assert!(core.needs_person(id));
+        }
+
+        // 1 actively working @Chief (counts toward active_agents, not active_workers).
+        let chief_chat = insert_ready_chat(&core, "chief-a", &proj_a);
+        chief_chat.start_prompted();
+
+        // 1 genuinely active worker executing a turn.
+        let working = insert_ready_chat(&core, "worker-active", &proj_b);
+        working.start_prompted();
+
+        assert_eq!(active_chat_counts(&core), (1, 2));
+        assert_eq!(hosts::machine::active_workers_here(&core, None), 1);
+        assert_eq!(hosts::machine::active_agents_here(&core), 2);
+
+        // Spawning a 2nd worker succeeds immediately instead of false-throttling on parked chats.
+        let permit = admit_spawn_within(&core, ticket("worker-2"), Duration::from_millis(50))
+            .await
+            .expect("warm idle, unstarted, and blocked chats must not block spawn");
+
+        // Now active_workers == 2 == cap, so a 3rd spawn queues until a working turn blocks on a
+        // human ask and frees its active slot via recheck.
+        let queued = tokio::spawn({
+            let core = core.clone();
+            async move { admit_spawn_within(&core, ticket("worker-3"), Duration::from_secs(2)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(core.swarm_safety().state.locked().queued.len(), 1);
+
+        super::super::questions::ask_for_dialog(
+            &core,
+            "worker-active",
+            "dlg-active".to_owned(),
+            "Need choice",
+            "Pick an option",
+            Vec::new(),
+        )
+        .expect("ask frees active slot");
+        let released = queued
+            .await
+            .expect("join")
+            .expect("queued spawn should wake when active worker blocks on human ask");
+        drop(released);
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_warn_does_not_halve_cap_while_critical_still_blocks() {
+        // Reproduce the 32 GiB Mac scenario (auto_cap = 14, 9 active workers across projects):
+        // Warn must keep effective_cap at 14 (not 7), while Critical and low free RAM still guard.
+        let total = 32 * GIB;
+        let base_cap = auto_cap_for_ram(total);
+        assert_eq!(base_cap, 14);
+
+        let (warn_cap, warn_reason) = effective_cap_for(
+            CapInputs {
+                frozen: false,
+                active_workers: 9,
+                running_workers: 9,
+                base_cap,
+                memory_pressure: MemoryPressureLevel::Warn,
+                memory_total_bytes: total,
+                memory_free_bytes: 8 * GIB,
+            },
+            || "frozen".to_owned(),
+        );
+        assert_eq!(warn_cap, 14);
+        assert_eq!(warn_reason, None);
+
+        let (at_cap, at_cap_reason) = effective_cap_for(
+            CapInputs {
+                frozen: false,
+                active_workers: 14,
+                running_workers: 14,
+                base_cap,
+                memory_pressure: MemoryPressureLevel::Warn,
+                memory_total_bytes: total,
+                memory_free_bytes: 8 * GIB,
+            },
+            || "frozen".to_owned(),
+        );
+        assert_eq!(at_cap, 14);
+        assert_eq!(at_cap_reason.as_deref(), Some("Worker cap reached (14/14)"));
+
+        let (crit_cap, crit_reason) = effective_cap_for(
+            CapInputs {
+                frozen: false,
+                active_workers: 0,
+                running_workers: 0,
+                base_cap,
+                memory_pressure: MemoryPressureLevel::Critical,
+                memory_total_bytes: total,
+                memory_free_bytes: 8 * GIB,
+            },
+            || "frozen".to_owned(),
+        );
+        assert_eq!(crit_cap, 0);
+        assert_eq!(crit_reason.as_deref(), Some("Memory pressure is critical"));
+
+        let (low_cap, low_reason) = effective_cap_for(
+            CapInputs {
+                frozen: false,
+                active_workers: 2,
+                running_workers: 2,
+                base_cap,
+                memory_pressure: MemoryPressureLevel::Warn,
+                memory_total_bytes: total,
+                memory_free_bytes: 512 * MIB,
+            },
+            || "frozen".to_owned(),
+        );
+        assert_eq!(low_cap, 1);
+        assert!(
+            low_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("Low free RAM")),
+            "expected low free RAM guard, got {low_reason:?}"
+        );
+
+        // End-to-end admit_spawn under live Core with 9 active workers and cap 14:
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        let root = tempfile::tempdir().expect("tempdir");
+        set_config(
+            &core,
+            SwarmSafetyConfigParams {
+                max_workers: Some(14),
+                spend_warn_usd: None,
+                spend_limit_usd: None,
+            },
+        )
+        .expect("cap 14");
+        for idx in 0..9 {
+            let chat = insert_ready_chat(&core, &format!("worker-{idx}"), root.path());
+            chat.start_prompted();
+        }
+
+        core.host_watch()
+            .set_memory_pressure_for_test(Some(Pressure::Warn));
+        let eval_warn = {
+            let state = core.swarm_safety().state.locked();
+            evaluate(&core, &state)
+        };
+        assert_eq!(eval_warn.memory_pressure, MemoryPressureLevel::Warn);
+        assert_eq!(eval_warn.active_workers, 9);
+        assert_eq!(eval_warn.effective_cap, 14);
+        let permit = admit_spawn_within(&core, ticket("worker-10"), Duration::from_millis(50))
+            .await
+            .expect("Warn pressure must not halve cap or block spawn within base_cap");
+        drop(permit);
+
+        core.host_watch()
+            .set_memory_pressure_for_test(Some(Pressure::Critical));
+        let blocked = admit_spawn_within(&core, ticket("worker-crit"), Duration::from_millis(40))
+            .await
+            .err()
+            .expect("Critical pressure must still throttle spawns");
+        assert!(
+            blocked.contains("Memory pressure is critical"),
+            "unexpected critical throttle error: {blocked}"
+        );
     }
 
     #[tokio::test]
