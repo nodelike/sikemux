@@ -119,6 +119,11 @@ pub fn url(id: &str, key: &str) -> String {
     format!("{}/p/{id}#{key}", crate::accounts::app_base())
 }
 
+/// Opens a sealed single-blob page payload using its link `id` and `#<key>` fragment.
+pub fn open_sealed(id: &str, key: &str, sealed: &str) -> Option<Vec<u8>> {
+    Seal::new(id, key)?.open(sealed)
+}
+
 /// How a link shows its page.
 pub struct Sharing {
     /// Whether the title and the sharer's name go unsealed, for the link's preview.

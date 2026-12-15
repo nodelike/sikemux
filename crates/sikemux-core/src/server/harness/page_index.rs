@@ -562,6 +562,16 @@ impl PageIndex {
                 )
                 .optional()
                 .map_err(|error| error.to_string())?;
+            let current_scope_sql = format!(
+                "SELECT {}, title FROM pages WHERE id = ?1",
+                page_scope_sql("")
+            );
+            let current_scope: Option<(String, String)> = tx
+                .query_row(&current_scope_sql, [id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()
+                .map_err(|error| error.to_string())?;
             let latest_id: Option<String> = tx
                 .query_row(&latest_sql, [id], |row| row.get(0))
                 .optional()
@@ -595,19 +605,18 @@ impl PageIndex {
                     params![id, title, ask.map(|ask| ask as i64), now],
                 )
                 .map_err(|error| error.to_string())?;
-                if let Some((agent, old_title)) = &current {
+                let scope_sql = page_scope_sql("");
+                let remaining_sql =
+                    format!("SELECT COUNT(*) FROM pages WHERE {scope_sql} = ?1 AND title = ?2");
+                if let Some((scope, old_title)) = &current_scope {
                     let remaining: i64 = tx
-                        .query_row(
-                            "SELECT COUNT(*) FROM pages WHERE agent = ?1 AND title = ?2",
-                            params![agent, old_title],
-                            |row| row.get(0),
-                        )
+                        .query_row(&remaining_sql, params![scope, old_title], |row| row.get(0))
                         .unwrap_or(0);
                     if remaining == 0 {
                         let _ = tx.execute(
                             "UPDATE OR IGNORE page_shares SET title = ?3
-                             WHERE agent = ?1 AND title = ?2",
-                            params![agent, old_title, title],
+                             WHERE scope = ?1 AND title = ?2",
+                            params![scope, old_title, title],
                         );
                     }
                 }
@@ -1061,6 +1070,355 @@ impl PageIndex {
         self.with(|connection| share_of_with(connection, id))
     }
 
+    pub(crate) fn share_status(&self, id: &str) -> Result<Option<(Link, Option<String>)>, String> {
+        let sql = format!(
+            "SELECT s.id, s.key, s.theme, s.told, s.problem FROM page_shares AS s
+             JOIN pages AS p ON (s.scope, s.title) = ({}, p.title)
+             WHERE p.id = ?1",
+            page_scope_sql("p")
+        );
+        self.with(|connection| {
+            connection
+                .query_row(&sql, params![id], |row| {
+                    Ok((
+                        Link {
+                            id: row.get(0)?,
+                            key: row.get(1)?,
+                            theme: row.get(2)?,
+                            told: row.get(3)?,
+                        },
+                        row.get(4)?,
+                    ))
+                })
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(crate) fn share_by_id(&self, share_id: &str) -> Result<Option<Link>, String> {
+        self.with(|connection| {
+            connection
+                .query_row(
+                    "SELECT id, key, theme, told FROM page_shares WHERE id = ?1 LIMIT 1",
+                    [share_id],
+                    |row| {
+                        Ok(Link {
+                            id: row.get(0)?,
+                            key: row.get(1)?,
+                            theme: row.get(2)?,
+                            told: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(crate) fn share_by_group(&self, agent: &str, title: &str) -> Result<Option<Link>, String> {
+        let sql = format!(
+            "SELECT s.id, s.key, s.theme, s.told
+             FROM page_shares AS s
+             JOIN pages AS p ON (s.scope, s.title) = ({}, p.title)
+             WHERE p.agent = ?1 AND p.title = ?2
+             ORDER BY p.at DESC, p.rowid DESC
+             LIMIT 1",
+            page_scope_sql("p")
+        );
+        self.with(|connection| {
+            let via_page = connection
+                .query_row(&sql, params![agent, title], |row| {
+                    Ok(Link {
+                        id: row.get(0)?,
+                        key: row.get(1)?,
+                        theme: row.get(2)?,
+                        told: row.get(3)?,
+                    })
+                })
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if via_page.is_some() {
+                return Ok(via_page);
+            }
+            let agent_scope = format!("agent:{agent}");
+            connection
+                .query_row(
+                    "SELECT id, key, theme, told FROM page_shares WHERE scope = ?1 AND title = ?2",
+                    params![agent_scope, title],
+                    |row| {
+                        Ok(Link {
+                            id: row.get(0)?,
+                            key: row.get(1)?,
+                            theme: row.get(2)?,
+                            told: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    pub(crate) fn group_of(&self, id: &str) -> Option<(String, String)> {
+        self.with(|connection| {
+            connection
+                .query_row(
+                    "SELECT agent, title FROM pages WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn group_of_share(&self, share_id: &str) -> Option<(String, String)> {
+        let sql = format!(
+            "SELECT p.agent, s.title
+             FROM page_shares AS s
+             LEFT JOIN pages AS p ON ({}, p.title) = (s.scope, s.title)
+             WHERE s.id = ?1
+             ORDER BY p.at DESC, p.rowid DESC
+             LIMIT 1",
+            page_scope_sql("p")
+        );
+        self.with(|connection| {
+            connection
+                .query_row(&sql, [share_id], |row| {
+                    let agent: Option<String> = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    Ok((agent.unwrap_or_default(), title))
+                })
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn shared_latest_pages(&self) -> Result<Vec<(String, Link)>, String> {
+        let sql = format!(
+            "SELECT (SELECT p.id FROM pages AS p
+                     WHERE {} = s.scope AND p.title = s.title
+                     ORDER BY p.at DESC, p.rowid DESC LIMIT 1) AS latest_id,
+                    s.id, s.key, s.theme, s.told
+             FROM page_shares AS s",
+            page_scope_sql("p")
+        );
+        self.with(|connection| {
+            let mut stmt = connection
+                .prepare(&sql)
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let latest_id: Option<String> = row.get(0)?;
+                    let link = Link {
+                        id: row.get(1)?,
+                        key: row.get(2)?,
+                        theme: row.get(3)?,
+                        told: row.get(4)?,
+                    };
+                    Ok(latest_id.map(|id| (id, link)))
+                })
+                .map_err(|error| error.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Some(item) = row.map_err(|error| error.to_string())? {
+                    out.push(item);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub(crate) fn adopt_deliverable_share(
+        &self,
+        page_id: &str,
+        link: &Link,
+        behind: i64,
+    ) -> Result<bool, String> {
+        let lookup_sql = format!(
+            "SELECT {}, title FROM pages WHERE id = ?1",
+            page_scope_sql("")
+        );
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let Some((scope, title)): Option<(String, String)> = tx
+                .query_row(&lookup_sql, [page_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(false);
+            };
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM page_shares WHERE scope = ?1 AND title = ?2",
+                    params![scope, title],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if existing.is_some() {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM page_shares WHERE id = ?1 AND NOT (scope = ?2 AND title = ?3)",
+                params![link.id, scope, title],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told)
+                 VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, ?6, NULL, ?7)",
+                params![scope, title, link.id, link.key, link.theme, behind, link.told],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM deliverable_shares WHERE share_id = ?1",
+                [&link.id],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn record_synced_share(
+        &self,
+        page_id: &str,
+        agent: &str,
+        title: &str,
+        link: &Link,
+    ) -> Result<bool, String> {
+        let by_id_sql = format!(
+            "SELECT {}, title FROM pages WHERE id = ?1",
+            page_scope_sql("")
+        );
+        let by_agent_sql = format!(
+            "SELECT {}, title FROM pages WHERE agent = ?1 AND title = ?2
+             ORDER BY at DESC, rowid DESC LIMIT 1",
+            page_scope_sql("")
+        );
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let target: Option<(String, String)> = tx
+                .query_row(&by_id_sql, [page_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(|error| error.to_string())?
+                .or_else(|| {
+                    if title.is_empty() {
+                        return None;
+                    }
+                    tx.query_row(&by_agent_sql, params![agent, title], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            let Some((group_scope, group_title)) = target else {
+                return Ok(false);
+            };
+            tx.execute(
+                "DELETE FROM page_shares WHERE id = ?1 AND NOT (scope = ?2 AND title = ?3)",
+                params![link.id, group_scope, group_title],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM deliverable_shares WHERE share_id = ?1",
+                [&link.id],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told)
+                 VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, 0, NULL, ?6)
+                 ON CONFLICT(scope, title) DO UPDATE SET
+                     id = excluded.id,
+                     key = excluded.key,
+                     anyone = excluded.anyone,
+                     expires = excluded.expires,
+                     theme = excluded.theme,
+                     told = excluded.told,
+                     behind = 0,
+                     problem = NULL",
+                params![
+                    group_scope,
+                    group_title,
+                    link.id,
+                    link.key,
+                    link.theme,
+                    link.told,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn drop_synced_share(
+        &self,
+        page_id: &str,
+        agent: &str,
+        title: &str,
+    ) -> Result<Option<String>, String> {
+        let by_id_sql = format!(
+            "SELECT {}, title FROM pages WHERE id = ?1",
+            page_scope_sql("")
+        );
+        let by_agent_sql = format!(
+            "SELECT {}, title FROM pages WHERE agent = ?1 AND title = ?2
+             ORDER BY at DESC, rowid DESC LIMIT 1",
+            page_scope_sql("")
+        );
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let target: Option<(String, String)> = tx
+                .query_row(&by_id_sql, [page_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(|error| error.to_string())?
+                .or_else(|| {
+                    if title.is_empty() {
+                        return None;
+                    }
+                    tx.query_row(&by_agent_sql, params![agent, title], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .or_else(|| Some((format!("agent:{agent}"), title.to_owned())))
+                });
+            let Some((group_scope, group_title)) = target else {
+                return Ok(None);
+            };
+            let removed: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM page_shares WHERE scope = ?1 AND title = ?2",
+                    params![group_scope, group_title],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if removed.is_some() {
+                tx.execute(
+                    "DELETE FROM page_shares WHERE scope = ?1 AND title = ?2",
+                    params![group_scope, group_title],
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(removed)
+        })
+    }
+
     /// The latest version of page `id`, with its live share's `behind` counter if shared.
     pub(crate) fn latest_for_page(
         &self,
@@ -1132,6 +1490,19 @@ impl PageIndex {
             if changed == 0 {
                 return Err("that page is gone".into());
             }
+            let clear_other_sql = format!(
+                "DELETE FROM page_shares
+                 WHERE id = ?2
+                   AND NOT ((scope, title) = (SELECT {}, p.title FROM pages AS p WHERE p.id = ?1))",
+                page_scope_sql("p")
+            );
+            tx.execute(&clear_other_sql, params![id, link.id])
+                .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM deliverable_shares WHERE share_id = ?1",
+                [&link.id],
+            )
+            .map_err(|error| error.to_string())?;
             tx.execute(
                 &upsert_sql,
                 params![
@@ -1333,38 +1704,47 @@ impl PageIndex {
         record: &StoredDeliverableShare,
     ) -> Result<(), String> {
         self.with(|connection| {
-            connection
-                .execute(
-                    "INSERT INTO deliverable_shares
-                        (target_key, share_id, key, title, kind, item_count, items_json,
-                         told, created_at, updated_at, problem)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                     ON CONFLICT(target_key) DO UPDATE SET
-                        share_id = excluded.share_id,
-                        key = excluded.key,
-                        title = excluded.title,
-                        kind = excluded.kind,
-                        item_count = excluded.item_count,
-                        items_json = excluded.items_json,
-                        told = excluded.told,
-                        updated_at = excluded.updated_at,
-                        problem = excluded.problem",
-                    params![
-                        record.target_key,
-                        record.share_id,
-                        record.key,
-                        record.title,
-                        record.kind,
-                        record.item_count as i64,
-                        record.items_json,
-                        record.told,
-                        record.created_at as i64,
-                        record.updated_at as i64,
-                        record.problem,
-                    ],
-                )
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            Ok(())
+            tx.execute(
+                "DELETE FROM deliverable_shares WHERE share_id = ?1 AND target_key != ?2",
+                params![record.share_id, record.target_key],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute("DELETE FROM page_shares WHERE id = ?1", [&record.share_id])
+                .map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT INTO deliverable_shares
+                    (target_key, share_id, key, title, kind, item_count, items_json,
+                     told, created_at, updated_at, problem)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(target_key) DO UPDATE SET
+                    share_id = excluded.share_id,
+                    key = excluded.key,
+                    title = excluded.title,
+                    kind = excluded.kind,
+                    item_count = excluded.item_count,
+                    items_json = excluded.items_json,
+                    told = excluded.told,
+                    updated_at = excluded.updated_at,
+                    problem = excluded.problem",
+                params![
+                    record.target_key,
+                    record.share_id,
+                    record.key,
+                    record.title,
+                    record.kind,
+                    record.item_count as i64,
+                    record.items_json,
+                    record.told,
+                    record.created_at as i64,
+                    record.updated_at as i64,
+                    record.problem,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())
         })
     }
 

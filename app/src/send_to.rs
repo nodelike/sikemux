@@ -1176,15 +1176,19 @@ impl Workbench {
             self.public_link_copied(url, cx);
             return;
         }
-        let asked = self
-            .target()
-            .request_typed::<call::SharePage>(SharePageParams {
-                id: id.to_owned(),
-                lifetime_ms: 0,
-                anyone: true,
-                told: true,
-                theme: String::new(),
-            });
+        let target = self
+            .pages
+            .place_of(id)
+            .map(|place| crate::core::Target::new(&self.asks, place))
+            .unwrap_or_else(|| self.target());
+        let asked = target.request_typed::<call::SharePage>(SharePageParams {
+            id: id.to_owned(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+        });
         self.set_link_work(Some(LinkWork::Making), cx);
         let id = id.to_owned();
         cx.spawn_in(window, async move |bench, cx| {
@@ -1208,9 +1212,12 @@ impl Workbench {
         if self.public_link_busy() {
             return;
         }
-        let stopped = self
-            .target()
-            .request_typed::<call::StopPageShare>(PageParams::new(id));
+        let target = self
+            .pages
+            .place_of(id)
+            .map(|place| crate::core::Target::new(&self.asks, place))
+            .unwrap_or_else(|| self.target());
+        let stopped = target.request_typed::<call::StopPageShare>(PageParams::new(id));
         self.set_link_work(Some(LinkWork::Stopping), cx);
         let id = id.to_owned();
         cx.spawn_in(window, async move |bench, cx| {

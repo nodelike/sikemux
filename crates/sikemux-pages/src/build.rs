@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use sikemux_base::text::one_line;
 
 use crate::html::{escape_text, insert_head, prepare, title};
@@ -259,7 +260,7 @@ pub fn publish(dir: &Path, source: &Path, title: &str) -> Result<PageRef, String
         return Err("title must be nonempty".into());
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
-    if let Err(error) = keep(dir, &id, source, &title) {
+    if let Err(error) = keep(dir, &id, source, &title, false) {
         let _ = std::fs::remove_dir_all(media_folder(dir, &id));
         return Err(error);
     }
@@ -274,14 +275,16 @@ pub fn overwrite(
     source: &Path,
     title_override: Option<&str>,
 ) -> Result<(String, bool), String> {
-    let resolved_title = title_override
+    let normalized_override = title_override
         .map(one_line)
         .map(|t| t.chars().take(MAX_TITLE_CHARS).collect::<String>())
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.is_empty());
+    let force_title = normalized_override.is_some();
+    let resolved_title = normalized_override
         .or_else(|| title(dir, id))
         .unwrap_or_else(|| "Page".to_owned());
     let was = kept_as(dir, id);
-    keep(dir, id, source, &resolved_title)?;
+    keep(dir, id, source, &resolved_title, force_title)?;
     Ok((resolved_title, kept_as(dir, id) != was))
 }
 
@@ -292,56 +295,99 @@ pub fn refresh(dir: &Path, id: &str) -> Result<bool, String> {
     else {
         return Ok(false);
     };
-    let title = title(dir, id).unwrap_or_else(|| "Page".to_owned());
-    let was = kept_as(dir, id);
-    keep(dir, id, &source, &title)?;
-    Ok(kept_as(dir, id) != was)
+    let (_, changed) = overwrite(dir, id, &source, None)?;
+    Ok(changed)
 }
 
-fn kept_as(dir: &Path, id: &str) -> (Option<Vec<u8>>, Vec<(String, u64)>) {
-    let mut media: Vec<(String, u64)> = (std::fs::read_dir(media_folder(dir, id)).into_iter())
-        .flatten()
-        .flatten()
-        .filter_map(|file| {
-            let name = file.file_name().to_string_lossy().into_owned();
-            let len = file.metadata().ok()?.len();
-            Some((name, len))
-        })
-        .collect();
-    media.sort();
-    (read_html(dir, id).ok().map(String::into_bytes), media)
+#[derive(PartialEq, Eq)]
+struct KeptFingerprint {
+    html: Option<[u8; 32]>,
+    media: Vec<(String, [u8; 32])>,
 }
 
-fn keep(dir: &Path, id: &str, source: &Path, title: &str) -> Result<(), String> {
-    let stage_parent = dir.join(format!(".stage-{id}-{}", uuid::Uuid::new_v4().simple()));
-    let stage_media = stage_parent.join(id);
-    let built = build(source, Some(&stage_media), None);
+fn kept_as(dir: &Path, id: &str) -> KeptFingerprint {
+    let html = read_html(dir, id).ok().map(|html| {
+        let mut h = Sha256::new();
+        h.update(html.as_bytes());
+        h.finalize().into()
+    });
+    let mut media = Vec::new();
+    let media_dir = media_folder(dir, id);
+    collect_media_hashes(&media_dir, &media_dir, &mut media);
+    media.sort_by(|a, b| a.0.cmp(&b.0));
+    KeptFingerprint { html, media }
+}
+
+fn collect_media_hashes(root: &Path, current: &Path, out: &mut Vec<(String, [u8; 32])>) {
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_media_hashes(root, &path, out);
+        } else if path.is_file() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let mut h = Sha256::new();
+            h.update(&bytes);
+            out.push((rel.to_string_lossy().into_owned(), h.finalize().into()));
+        }
+    }
+}
+
+fn replace_title(html: &str, title: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let tag = format!("<title>{}</title>", escape_text(title));
+    if let Some(start) = lower.find("<title") {
+        if let Some(close_rel) = lower.get(start..).and_then(|rest| rest.find("</title>")) {
+            let end = start + close_rel + "</title>".len();
+            if let (Some(before), Some(after)) = (html.get(..start), html.get(end..)) {
+                return format!("{before}{tag}{after}");
+            }
+        }
+    }
+    insert_head(html, &tag)
+}
+
+fn keep(dir: &Path, id: &str, source: &Path, title: &str, force_title: bool) -> Result<(), String> {
+    let staging_root = dir.join(format!(".staging-{id}-{}", uuid::Uuid::new_v4().simple()));
+    let staging_media = staging_root.join(id);
+    let built = build(source, Some(&staging_media), None);
     let mut page = match built {
         Ok(page) => page,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&stage_parent);
+            let _ = std::fs::remove_dir_all(&staging_root);
             return Err(error);
         }
     };
-    if !page.to_ascii_lowercase().contains("<title") {
+    if force_title {
+        page = replace_title(&page, title);
+    } else if !page.to_ascii_lowercase().contains("<title") {
         page = insert_head(&page, &format!("<title>{}</title>", escape_text(title)));
     }
     let failed = |error: std::io::Error| format!("could not keep the page: {error}");
-    if let Err(error) = write_compressed_html(dir, id, &page) {
-        let _ = std::fs::remove_dir_all(&stage_parent);
-        return Err(failed(error));
-    }
     let target_media = media_folder(dir, id);
-    if target_media.exists() {
+    if staging_media.is_dir() {
+        if target_media.exists() {
+            let _ = std::fs::remove_dir_all(&target_media);
+        }
+        if let Some(parent) = target_media.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        std::fs::rename(&staging_media, &target_media).map_err(|error| {
+            let _ = std::fs::remove_dir_all(&staging_root);
+            failed(error)
+        })?;
+    } else if target_media.exists() {
         let _ = std::fs::remove_dir_all(&target_media);
     }
-    if stage_media.is_dir() {
-        if let Err(error) = std::fs::rename(&stage_media, &target_media) {
-            let _ = std::fs::remove_dir_all(&stage_parent);
-            return Err(failed(error));
-        }
-    }
-    let _ = std::fs::remove_dir_all(&stage_parent);
+    let _ = std::fs::remove_dir_all(&staging_root);
+    write_compressed_html(dir, id, &page).map_err(failed)?;
     let written_in = source.parent().unwrap_or(source);
     std::fs::write(
         written_in_file(dir, id),
