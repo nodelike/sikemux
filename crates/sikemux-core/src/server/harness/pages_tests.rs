@@ -1428,3 +1428,208 @@ async fn explicit_page_share_with_share_id_updates_target_in_place_and_rejects_u
         "unknown shareId must not upload or mint a new share"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_show_with_same_id_creates_distinct_readable_versions_and_deduplicates_identical_content(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let src_v1 = dir.path().join("spec-v1.md");
+    let src_v2 = dir.path().join("spec-v2.md");
+    let src_v3 = dir.path().join("spec-v3.md");
+
+    std::fs::write(&src_v1, "# Architecture\n\nVersion one payload.\n").unwrap();
+    std::fs::write(&src_v2, "# Architecture\n\nVersion two payload.\n").unwrap();
+    std::fs::write(&src_v3, "# Architecture\n\nVersion three payload.\n").unwrap();
+
+    // 1. Create v1.
+    let v1_resp = show_page(
+        &core,
+        show_request("/proj", "agent-1", &src_v1, "Architecture"),
+    )
+    .await
+    .unwrap();
+    let page_id = v1_resp["page"]["id"].as_str().unwrap().to_owned();
+    let initial_versions = page_versions(
+        &core,
+        PageVersionsParams {
+            id: page_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial_versions.versions.len(), 1);
+    assert_eq!(initial_versions.latest_id, page_id);
+    assert!(artifact_context(&core, &page_id, "Architecture", "")
+        .unwrap()
+        .contains("Viewing v1 of 1."));
+
+    // 2. First update using the same id -> creates v2 while preserving v1.
+    let v2_resp = show_page(
+        &core,
+        HarnessRequest {
+            id: "update-v2".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": page_id,
+                "path": src_v2.to_string_lossy(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v2_resp["page"]["id"].as_str(), Some(page_id.as_str()));
+
+    let after_v2 = page_versions(
+        &core,
+        PageVersionsParams {
+            id: page_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_v2.latest_id, page_id);
+    assert_eq!(after_v2.versions.len(), 2);
+    assert_eq!(after_v2.versions[0].version, 2);
+    assert_eq!(after_v2.versions[0].id, page_id);
+    assert!(after_v2.versions[0].is_latest);
+    assert_eq!(after_v2.versions[1].version, 1);
+    assert_ne!(after_v2.versions[1].id, page_id);
+    assert!(!after_v2.versions[1].is_latest);
+    assert!(artifact_context(&core, &page_id, "Architecture", "")
+        .unwrap()
+        .contains("Viewing v2 of 2 (latest)."));
+
+    // 3. Re-showing the same id with identical content must not create a duplicate version.
+    show_page(
+        &core,
+        HarnessRequest {
+            id: "update-v2-dup".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": page_id,
+                "path": src_v2.to_string_lossy(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let after_dup = page_versions(
+        &core,
+        PageVersionsParams {
+            id: page_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        after_dup.versions.len(),
+        2,
+        "identical content update must not append a duplicate version"
+    );
+
+    // 4. Second update using the exact same id -> creates v3 while preserving v1 and v2.
+    let v3_resp = show_page(
+        &core,
+        HarnessRequest {
+            id: "update-v3".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": page_id,
+                "path": src_v3.to_string_lossy(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v3_resp["page"]["id"].as_str(), Some(page_id.as_str()));
+
+    let after_v3 = page_versions(
+        &core,
+        PageVersionsParams {
+            id: page_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_v3.latest_id, page_id);
+    assert_eq!(after_v3.versions.len(), 3);
+    assert_eq!(
+        after_v3
+            .versions
+            .iter()
+            .map(|v| (v.version, v.is_latest))
+            .collect::<Vec<_>>(),
+        vec![(3, true), (2, false), (1, false)]
+    );
+
+    let id_v3 = &after_v3.versions[0].id;
+    let id_v2 = &after_v3.versions[1].id;
+    let id_v1 = &after_v3.versions[2].id;
+    assert_eq!(id_v3, &page_id);
+    assert_ne!(id_v1, id_v2);
+    assert_ne!(id_v2, id_v3);
+    assert_ne!(id_v1, id_v3);
+
+    // Verify all 3 versions have distinct, readable content and accurate metadata.
+    let html_v1 = read_page(&core, PageParams::new(id_v1)).await.unwrap();
+    let html_v2 = read_page(&core, PageParams::new(id_v2)).await.unwrap();
+    let html_v3 = read_page(&core, PageParams::new(id_v3)).await.unwrap();
+    assert!(html_v1.html.contains("Version one payload."));
+    assert!(!html_v1.html.contains("Version two payload."));
+    assert!(html_v2.html.contains("Version two payload."));
+    assert!(!html_v2.html.contains("Version three payload."));
+    assert!(html_v3.html.contains("Version three payload."));
+    assert!(!html_v3.html.contains("Version one payload."));
+
+    let meta_v1 = html_v1.page.expect("v1 meta");
+    let meta_v2 = html_v2.page.expect("v2 meta");
+    let meta_v3 = html_v3.page.expect("v3 meta");
+    assert_eq!((meta_v1.version, meta_v1.versions), (1, 3));
+    assert_eq!((meta_v2.version, meta_v2.versions), (2, 3));
+    assert_eq!((meta_v3.version, meta_v3.versions), (3, 3));
+    assert_eq!(meta_v1.latest_id, page_id);
+    assert_eq!(meta_v2.latest_id, page_id);
+    assert_eq!(meta_v3.latest_id, page_id);
+
+    assert!(artifact_context(&core, &page_id, "Architecture", "")
+        .unwrap()
+        .contains("Viewing v3 of 3 (latest)."));
+    let old_ctx = artifact_context(&core, id_v1, "Architecture", "").unwrap();
+    assert!(
+        old_ctx.contains("Viewing v1 of 3 (superseded;"),
+        "{old_ctx}"
+    );
+
+    let asset = core
+        .harness()
+        .page_index
+        .get_asset_ref(&page_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((asset.version, asset.versions), (3, 3));
+
+    // Trying to overwrite an archived superseded snapshot must still be refused.
+    let err = show_page(
+        &core,
+        HarnessRequest {
+            id: "overwrite-archived-v1".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": id_v1,
+                "path": src_v3.to_string_lossy(),
+            }),
+        },
+    )
+    .await
+    .expect_err("archived v1 snapshot must stay immutable");
+    assert!(err.contains("older snapshot"), "{err}");
+}

@@ -208,6 +208,15 @@ impl Pages {
         }
     }
 
+    pub(crate) fn invalidate_versions(&mut self, ids: &[String]) {
+        self.versions.retain(|latest_id, entries| {
+            !ids.iter().any(|id| id == latest_id)
+                && !entries.as_ref().is_some_and(|versions| {
+                    versions.iter().any(|v| ids.iter().any(|id| id == &v.id))
+                })
+        });
+    }
+
     pub(crate) fn pinned_now(&mut self, id: &str, pinned: bool) {
         let target = self.page(id).cloned();
         for list in self
@@ -473,6 +482,7 @@ impl Workbench {
         crate::chat::deliverable::moved(place, cx);
         crate::editor::pages_moved(self, place, cx);
         if let Some(ids) = updated_ids.filter(|ids| !ids.is_empty()) {
+            self.pages.invalidate_versions(ids);
             self.reload_open_pages(place, ids, cx);
         }
     }
