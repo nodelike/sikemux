@@ -80,9 +80,15 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+
+      - name: Setup sccache (R2)
+        id: sccache
+        uses: ./.github/actions/setup-sccache
         with:
-          cache: "true"
-          cache-from: gpui
+          bucket: ${{ vars.SCCACHE_R2_BUCKET }}
+          endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
 
       - name: Build the window probe
         run: cargo build --example window_probe
@@ -116,6 +122,16 @@ jobs:
       - name: Pinch a page in a window, and lay a parked one out
         if: ${{ !cancelled() }}
         run: cargo test -p sikemux-browser --no-fail-fast --test page_pinch --test parked_page_size
+
+      - name: Show sccache stats
+        if: always() && steps.sccache.outputs.enabled == 'true'
+        run: |
+          {
+            echo "### sccache stats"
+            echo '```'
+            sccache --show-stats
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY" || true
 
       - name: Time a long chat of MCP apps against one as long without
         if: ${{ !cancelled() }}

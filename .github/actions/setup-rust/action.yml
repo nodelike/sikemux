@@ -10,7 +10,7 @@ inputs:
     required: false
     default: ""
   cache:
-    description: Restore and save cargo's cache, with dependencies at the job's DEPS_OPT_LEVEL
+    description: Restore and save cargo's GitHub Actions cache
     required: false
     default: "false"
   cache-from:
@@ -50,7 +50,7 @@ runs:
         rustup toolchain list
 
     - name: Build dependencies with light optimisation
-      if: inputs.cache == 'true' && env.DEPS_OPT_LEVEL != ''
+      if: env.DEPS_OPT_LEVEL != ''
       shell: bash
       run: mkdir -p "${CARGO_HOME:-$HOME/.cargo}" && printf '[profile.dev.package."*"]\nopt-level = %s\n' "$DEPS_OPT_LEVEL" >>"${CARGO_HOME:-$HOME/.cargo}/config.toml"
 
