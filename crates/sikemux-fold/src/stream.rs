@@ -629,7 +629,11 @@ impl Fold {
         self.note_reached(&call, raw);
         let detail = tools::detail(&settled);
         let id = call.tool_call_id.clone();
-        if detail.diff.is_some() || detail.output.is_some() || detail.teammate_ask.is_some() {
+        if detail.diff.is_some()
+            || detail.output.is_some()
+            || detail.teammate_ask.is_some()
+            || detail.remembered.is_some()
+        {
             self.details.insert(id.clone(), detail);
         }
         if let Some(place) = self.tools.get_mut(&(within.clone(), id)) {

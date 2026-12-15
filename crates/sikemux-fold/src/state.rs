@@ -393,6 +393,12 @@ impl Details {
             diff.lines.iter().map(|line| line.text.len() + 16).sum()
         }) + detail.output.as_ref().map_or(0, |output| {
             output.text.len() + output.image.as_ref().map_or(0, |image| image.data.len())
+        }) + detail.remembered.as_ref().map_or(0, |rem| {
+            rem.text.as_ref().map_or(0, String::len)
+                + rem.why.as_ref().map_or(0, String::len)
+                + rem.wrong.as_ref().map_or(0, String::len)
+                + rem.note.as_ref().map_or(0, String::len)
+                + rem.about.iter().map(String::len).sum::<usize>()
         });
         self.remove(&id);
         self.bytes += size;

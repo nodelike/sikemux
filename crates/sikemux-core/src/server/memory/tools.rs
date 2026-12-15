@@ -132,7 +132,7 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
     let core = core.clone();
     run(move || {
         let mut by = learned(&core, Some(&agent));
-        let (new, said, paths) = match adding {
+        let (new, is_rule, said, paths) = match adding {
             ToolAdd::Rule {
                 text,
                 person: true,
@@ -195,7 +195,7 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 });
                 let store = scope.store();
                 let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
-                let (said, paths) = (text.clone(), about.clone());
+                let said = text.clone();
                 let id = add(
                     &core,
                     &project,
@@ -211,7 +211,6 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                     by,
                 )?;
                 let note = format!("Kept as #{id}, as the person's fact.");
-                let note = json!(with_check_asked(note, &said, &paths));
                 let words = crate::text::one_line(&said);
                 if say_kept(&core, &agent, &project, id, &words, store, sensitive, true) {
                     return Ok(json!({ "note": note }));
@@ -246,7 +245,7 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                     pinned,
                     supersedes,
                 };
-                (rule, said, Vec::new())
+                (rule, true, said, Vec::new())
             }
             ToolAdd::Knowledge {
                 text,
@@ -268,11 +267,16 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                     pinned,
                     supersedes,
                 };
-                (knowledge, said, paths)
+                (knowledge, false, said, paths)
             }
         };
         let note = keep(&core, &project, new, by)?;
-        Ok(json!({ "note": with_check_asked(note, &said, &paths) }))
+        let note = if is_rule {
+            with_check_asked(note, &said, &paths)
+        } else {
+            note
+        };
+        Ok(json!({ "note": note }))
     })
     .await
 }
@@ -295,14 +299,41 @@ pub(super) fn about_code(text: &str, about: &[String]) -> bool {
     const SOURCES: [&str; 9] = [
         ".rs", ".ts", ".tsx", ".js", ".swift", ".kt", ".py", ".go", ".toml",
     ];
-    const WORDS: [&str; 10] = [
-        "`", "::", "()", "crate", "function", "method", "clippy", "compile", "struct", " fn ",
+    const SYMBOLS: [&str; 2] = ["::", "()"];
+    const WORDS: [&str; 12] = [
+        "crate",
+        "crates",
+        "function",
+        "functions",
+        "method",
+        "methods",
+        "clippy",
+        "compile",
+        "compiler",
+        "struct",
+        "structs",
+        "fn",
     ];
+    let names_source = |token: &str| {
+        let trimmed = token.trim_matches(|c: char| {
+            !c.is_alphanumeric() && !matches!(c, '/' | '.' | '_' | '-' | ':')
+        });
+        let path = trimmed
+            .split(':')
+            .next()
+            .unwrap_or(trimmed)
+            .trim_end_matches('.');
+        SOURCES.iter().any(|ext| path.ends_with(ext))
+    };
     let lower = text.to_lowercase();
-    let names_source = |word: &str| SOURCES.iter().any(|ext| word.contains(ext));
-    about.iter().any(|path| names_source(path))
-        || lower.split_whitespace().any(names_source)
-        || WORDS.iter().any(|word| lower.contains(word))
+    about.iter().any(|path| names_source(&path.to_lowercase()))
+        || lower
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
+            .any(names_source)
+        || SYMBOLS.iter().any(|sym| lower.contains(sym))
+        || lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| WORDS.contains(&word))
 }
 
 /// Filler words excluded when matching terse person corrections against distilled rules.
@@ -507,8 +538,23 @@ pub(crate) async fn tool_update(
     let core = core.clone();
     run(move || {
         renumbered_once(&core, &agent, &project, id)?;
-        let corrected = (given.text.as_deref())
-            .map(|text| with_check_asked(String::new(), text, given.about.as_deref().unwrap_or_default()))
+        let is_rule = given.goal || {
+            let state = core.memory().state.locked();
+            let found = state
+                .applying(&project)
+                .any(|held| held.rules.iter().any(|rule| rule.id == id));
+            found
+        };
+        let corrected = is_rule
+            .then_some(given.text.as_deref())
+            .flatten()
+            .map(|text| {
+                with_check_asked(
+                    String::new(),
+                    text,
+                    given.about.as_deref().unwrap_or_default(),
+                )
+            })
             .filter(|asked| !asked.is_empty());
         let update = MemoryUpdateParams {
             goal: given.goal.then(|| goal_card(&core, &agent)).transpose()?,
