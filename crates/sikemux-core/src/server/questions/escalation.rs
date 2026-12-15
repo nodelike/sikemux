@@ -36,6 +36,7 @@ pub(crate) fn reply_read(core: &Arc<Core>, agent_id: &str) {
     offers_in_reply(core, agent_id);
     checks_in_reply(core, agent_id);
     waits_in_reply(core, agent_id);
+    prose_ask_in_reply(core, agent_id);
 }
 
 /// Whether the reply to a repeating check's firing says the agent still waits on it. A firing
@@ -92,12 +93,12 @@ fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
     let lead = (core.names().name(&to)).map_or("your lead".to_owned(), |name| format!("@{name}"));
     let browser_nudge = super::super::goals::first_live_page(core, agent_id).map(|page| {
         format!(
-            " You have a live browser tab open ({}, {}); for login or 2FA check `vault_list` / `vault_fill` (passwords + TOTP) first. If you are waiting on the person for a CAPTCHA, passkey/Touch ID, non-Vault OTP, or other manual step in that tab, fill every known non-CAPTCHA form field and required checkbox first (reloading right before filling if a reCAPTCHA v3 form sat open >1 min), then call `ask` with a short `title` and `tabId: \"{}\"` and end your turn instead of pausing in chat: that pins your tab and lets them take it over directly.",
+            " You have a live browser tab open ({}, {}); for login or 2FA check `vault` (action: \"list\" / \"fill\", passwords + TOTP) first. If you are waiting on the person for a CAPTCHA, passkey/Touch ID, non-Vault OTP, or other manual step in that tab, fill every known non-CAPTCHA form field and required checkbox first (reloading right before filling if a reCAPTCHA v3 form sat open >1 min), then call `ask` with a short `title` and `tabId: \"{}\"` and end your turn instead of pausing in chat: that pins your tab and lets them take it over directly.",
             page.id, page.url, page.id
         )
     });
     let text = format!(
-        "Your turn ended saying you wait, but nothing is set to wake you, so you would sit until someone writes to you. If you are blocked on the person (missing credentials/secrets → vault_request; access, manual step, or choice → ask), call that tool now instead of waiting in prose. If you wait on a process, CI, or agent, set trigger_add for it now (process, agent or ci when it is one, else every with a check that prints once it is ready, and a timeout). A repeating check that already fired is no wait unless the turn it prompted ended saying you still wait, so remove it and set it again. If it is not yours to wait on, say plainly what is left for {lead} and end your turn.{}",
+        "Your turn ended saying you wait, but nothing is set to wake you, so you would sit until someone writes to you. If you are blocked on the person (missing credentials/secrets -> `vault` action: \"request\"; access, manual step, or choice -> `ask`), call that tool now instead of waiting in prose. If you wait on a process, CI, or agent, set `trigger` (action: \"add\") for it now (process, agent or ci when it is one, else every with a check that prints once it is ready, and a timeout). A repeating check that already fired is no wait unless the turn it prompted ended saying you still wait, so remove it and set it again. If it is not yours to wait on, say plainly what is left for {lead} and end your turn.{}",
         browser_nudge.unwrap_or_default()
     );
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
@@ -126,6 +127,111 @@ pub(super) fn unwoken(core: &Core, agent_id: &str) -> Option<String> {
         || now.workers_busy(agent_id)
         || crate::server::turn_state::set_a_wake(core, agent_id);
     (!woken).then_some(to)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProseAskBounce {
+    DeliverableArtifact {
+        page_id: String,
+        title: String,
+        prompt: String,
+    },
+    ProseOffer {
+        prompt: String,
+    },
+}
+
+/// Detects when `@Chief` ends a turn referencing a newly created unlinked artifact with a
+/// review/sign-off offer, OR ends with an actionable prose offer/question for the person without
+/// having raised an `ask` card.
+pub(super) fn prose_ask_candidate(core: &Core, agent_id: &str) -> Option<ProseAskBounce> {
+    if core.names().reports_to(agent_id).is_some() || !super::super::chief::is_chief(core, agent_id)
+    {
+        return None;
+    }
+    let chat = core.chats().get(agent_id)?;
+    if core.harness().mailbox.has_waiting(agent_id) || chat.feed.has_queued() {
+        return None;
+    }
+    let now = core.agent_now(agent_id);
+    if now.in_background() || now.waits_on_something() {
+        return None;
+    }
+    let reply = chat.feed.last_answer()?;
+    let asks = asked_in(&reply);
+    let prompt = asks.last()?.text.clone();
+    let (has_open_ask, already_rule_bounced, linked_pages) = {
+        let state = core.harness().questions.state.locked();
+        let has_open_ask = state
+            .open
+            .iter()
+            .any(|q| q.agent_id == agent_id && q.asks_person());
+        let already_rule_bounced = state.followed_rules.contains_key(agent_id);
+        let linked_pages: HashSet<String> = state
+            .open
+            .iter()
+            .chain(state.answered.iter().map(|a| &a.question))
+            .flat_map(|q| q.pages().map(|p| p.id.clone()))
+            .collect();
+        (has_open_ask, already_rule_bounced, linked_pages)
+    };
+    if has_open_ask || already_rule_bounced {
+        return None;
+    }
+    for id in artifact_ids_in(&reply) {
+        if linked_pages.contains(&id) {
+            continue;
+        }
+        if let Some(title) = core
+            .harness()
+            .page_index
+            .recent_unlinked_title(&id, LAST_PAGE_MS)
+        {
+            return Some(ProseAskBounce::DeliverableArtifact {
+                page_id: id,
+                title,
+                prompt,
+            });
+        }
+    }
+    Some(ProseAskBounce::ProseOffer { prompt })
+}
+
+fn prose_ask_in_reply(core: &Arc<Core>, agent_id: &str) {
+    let caught = prose_ask_candidate(core, agent_id);
+    let mut state = core.harness().questions.state.locked();
+    let Some(bounce) = caught else {
+        state.prose_ask_bounced.remove(agent_id);
+        return;
+    };
+    if state
+        .prose_ask_bounced
+        .insert(agent_id.to_owned(), true)
+        .is_some()
+    {
+        return;
+    }
+    state.prose_ask_bounced.insert(agent_id.to_owned(), false);
+    drop(state);
+    let text = match bounce {
+        ProseAskBounce::DeliverableArtifact {
+            page_id,
+            title,
+            prompt,
+        } => format!(
+            "Your turn ended referencing deliverable artifact \"{title}\" ({page_id}) with a prose offer/question (\"{prompt}\") instead of calling `ask`. Raise `ask` now with `page: \"{page_id}\"`, a short `title`, your `pick`, and concrete `choices` so it surfaces in Asks / Story Deck / notch / mobile. If nothing actually needs the person's review or go-ahead, say so plainly and end your turn without offering."
+        ),
+        ProseAskBounce::ProseOffer { prompt } => format!(
+            "Your turn ended with a prose offer/question for the person (\"{prompt}\") instead of calling `ask`. Raise `ask` now with a short `title`, your `pick`, and concrete `choices` (and `page` if an artifact goes with it) so it surfaces in Asks / Story Deck / notch / mobile. If nothing actually needs the person, end your turn without an offer."
+        ),
+    };
+    let (core, agent_id) = (core.clone(), agent_id.to_owned());
+    tokio::spawn(async move {
+        let why = "Sent by Sikemux itself because your turn ended with a prose ask or unlinked deliverable artifact instead of calling ask, not by the person.";
+        if let Err(error) = messages::send_back(&core, agent_id, text, why).await {
+            eprintln!("sikemux core: a prose ask was not sent back: {error}");
+        }
+    });
 }
 
 pub(crate) fn sent_back_unwoken(core: &Core, agent_id: &str) -> bool {
@@ -257,6 +363,9 @@ pub(crate) fn prune_agents(core: &Core, active: &HashSet<String>) {
         .followed_rules
         .retain(|agent, _| active.contains(agent));
     state.unwoken.retain(|agent, _| active.contains(agent));
+    state
+        .prose_ask_bounced
+        .retain(|agent, _| active.contains(agent));
 }
 
 /// Moves on questions their lead left, drops those of agents that are gone,

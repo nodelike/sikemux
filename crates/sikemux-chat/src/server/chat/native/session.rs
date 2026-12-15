@@ -584,15 +584,7 @@ pub async fn run<B: Backend>(
                 )
                 .await
             }
-            None => {
-                if crate::agent_catalog::AgentKind::from_name(&provider)
-                    == Some(crate::agent_catalog::AgentKind::Antigravity)
-                {
-                    sikemux_corekit::cli::manifest::gateway_instructions(false, false, &[])
-                } else {
-                    sikemux_corekit::cli::manifest::instructions(false)
-                }
-            }
+            None => sikemux_corekit::cli::manifest::instructions(false),
         };
         Some(instructions)
     } else {

@@ -127,6 +127,12 @@ impl Acp {
         let offers_tools = servers
             .iter()
             .any(|server| server == crate::launch::tools::TOOLS_SERVER);
+        if is_antigravity(launch) && offers_tools {
+            accounts::remove_stale_mcp_instructions(
+                account.as_ref(),
+                crate::launch::tools::TOOLS_SERVER,
+            );
+        }
         let startup_log = (is_antigravity(launch) && account.is_none() && offers_tools)
             .then(accounts::StartupLog::new);
         let (process, writer, lines) = spawn(launch, account.as_ref(), startup_log.as_ref())?;
@@ -392,12 +398,6 @@ impl Acp {
             let mut ag = serde_json::Map::new();
             if let Some(append) = Self::antigravity_system_prompt(tools, extras, brief) {
                 ag.insert("systemPrompt".into(), json!({ "append": append }));
-            }
-            if offers {
-                ag.insert(
-                    "eagerMcpServers".into(),
-                    json!([crate::launch::tools::TOOLS_SERVER]),
-                );
             }
             if !ag.is_empty() {
                 meta.get_or_insert_with(Meta::new)

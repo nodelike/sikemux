@@ -1243,7 +1243,7 @@ pub(crate) fn resolve_for(
     match (here.as_slice(), reachable.as_slice(), allowed.as_slice()) {
         ([agent], _, _) | ([], [agent], _) => Ok((*agent).clone()),
         ([], [], []) => Err(teammates_work(core, project, wanted).unwrap_or_else(|| format!(
-            "No open agent is called {wanted}; agent_list shows the agents you can message. One you started that closed is read by agent_read and reopened by agent_send; any other is found by agent_sessions, or who_wrote for its commit, and reopened by agent_spawn with resume set to its sessionId"
+            "No open agent is called {wanted}; `agent` (action: \"list\") shows the agents you can message. One you started that closed is read by `agent` (action: \"read\") and reopened by `agent` (action: \"send\"); any other is found by `agent` (action: \"sessions\"), or `who_wrote` for its commit, and reopened by `agent` (action: \"spawn\") with resume set to its sessionId"
         ))),
         ([], [], elsewhere) => Err(format!(
             "No agent in your project or on your team is called {}. {}; pass its agent id if you mean it",

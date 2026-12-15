@@ -700,6 +700,30 @@ impl PageIndex {
         .flatten()
     }
 
+    /// Returns the page's title when `id` was created within `max_age_ms` and has not been
+    /// linked to any open or closed ask call yet.
+    pub(crate) fn recent_unlinked_title(&self, id: &str, max_age_ms: u64) -> Option<String> {
+        let now = epoch_ms();
+        let (title, at, call): (String, i64, Option<String>) = self
+            .with(|connection| {
+                connection
+                    .query_row(
+                        "SELECT title, at, call FROM pages WHERE id = ?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|error| error.to_string())
+            })
+            .ok()
+            .flatten()?;
+        let unlinked = call.as_deref().is_none_or(|c| c.trim().is_empty());
+        let recent = u64::try_from(at)
+            .ok()
+            .is_some_and(|at| now.saturating_sub(at) <= max_age_ms);
+        (unlinked && recent).then_some(title)
+    }
+
     /// The agent that showed page `id`, and the folder of its project.
     pub(crate) fn shown_by(&self, id: &str) -> Option<(String, String)> {
         self.with(|connection| {

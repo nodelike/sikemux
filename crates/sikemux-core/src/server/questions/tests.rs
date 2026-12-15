@@ -1971,3 +1971,231 @@ async fn lead_can_attach_worker_page_show_artifact_on_ask() {
         Some("Worker Proposal")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chief_deliverable_artifact_and_casual_prose_offer_bounces_once() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::names::Adopted;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_chat::server::chat::{ChatCommand, Delivery, Origin as ChatOrigin, Whose};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_fold::ChatEventKind;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    // Reply-level detection: casual offers without '?' trigger; polite closings & status updates do not.
+    assert!(super::asks_in(
+        "Here is the deep dive. Say the word if you want me to kick off Layer 0 + Layer 1."
+    ));
+    assert!(super::asks_in(
+        "Plan is ready. Let me know if you want me to proceed with Option A."
+    ));
+    assert!(!super::asks_in(
+        "Shipped PR #412 and verified CI green. Let me know if you need anything else."
+    ));
+    assert!(!super::asks_in(
+        "Updated the config and ran clippy cleanly."
+    ));
+
+    let data = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        AddProjectParams::at(project_dir.path().to_owned()),
+    )
+    .await
+    .expect("project");
+    let project_path = core.workspaces().project_of(project_dir.path());
+
+    let spawn_mock_chat = |core: &Arc<Core>,
+                           agent_id: &str,
+                           name: &str,
+                           parent: Option<&str>|
+     -> (Arc<crate::server::chat::Chat>, Arc<StdMutex<Vec<String>>>) {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent_id,
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": project.path,
+                "title": name,
+                "permissionMode": "auto",
+                "asleep": false,
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+        core.names().adopt(
+            Adopted {
+                agent_id,
+                name,
+                project: project_path.clone(),
+                parent,
+                provider: "antigravity",
+                reports: parent.is_some(),
+                task: None,
+            },
+            ["chief".to_owned(), "lillie".to_owned()].into(),
+        );
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "antigravity".into(),
+            cwd: project.path.clone(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let mut inserted = core
+            .chats()
+            .insert(core, launch, ChatOrigin::default(), None)
+            .expect("chat inserted");
+        inserted.chat.mark_ready(ChatStart {
+            session_id: format!("ses-{agent_id}"),
+            capabilities: serde_json::Value::Null,
+            setup: serde_json::Value::Null,
+        });
+        let received: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen = received.clone();
+        let chat = inserted.chat.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = inserted.queue.recv().await {
+                if let ChatCommand::Letter { text, reply, .. } = cmd {
+                    seen.lock().unwrap().push(text);
+                    let _ = reply.send(Delivery::NewTurn);
+                }
+            }
+        });
+        (chat, received)
+    };
+
+    let (chief_chat, chief_letters) = spawn_mock_chat(&core, "chief", "Chief", None);
+    let (lillie_chat, _lillie_letters) = spawn_mock_chat(&core, "lillie", "Lillie", Some("chief"));
+    core.workspaces()
+        .set_chief(&project.id, "chief", 1)
+        .expect("set chief");
+
+    let record_reply = |chat: &Arc<crate::server::chat::Chat>, text: &str| {
+        chat.feed
+            .prompted(None, "update", &[], &[], Whose::PERSON, None);
+        chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            serde_json::json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": text },
+                },
+            }),
+        );
+        chat.feed
+            .emit(ChatEventKind::TurnCompleted, serde_json::json!({}));
+    };
+
+    // Worker creates a deliverable artifact (page_show).
+    let md_path = project_dir.path().join("deep-dive.md");
+    std::fs::write(&md_path, "# Deep Dive\n\nFindings.\n").unwrap();
+    let shown = crate::server::harness::pages::show_page(
+        &core,
+        HarnessRequest {
+            id: "w1".into(),
+            project: project_path.clone(),
+            agent_id: Some("lillie".into()),
+            method: "page.show".into(),
+            params: serde_json::json!({
+                "path": md_path.to_string_lossy(),
+                "title": "Tool Reliability Deep Dive",
+            }),
+        },
+    )
+    .await
+    .expect("page_show");
+    let page_id = shown["page"]["id"].as_str().expect("page id").to_owned();
+
+    // 1. Worker scratch/deliverable reply with casual offer MUST NOT trigger Chief prose-ask bounce.
+    record_reply(
+        &lillie_chat,
+        &format!(
+            "Draft ready: [Tool Reliability Deep Dive](sikemux://artifact/{page_id}). Say the word if you want me to dig deeper."
+        ),
+    );
+    assert_eq!(
+        super::escalation::prose_ask_candidate(&core, "lillie"),
+        None
+    );
+
+    // 2. Chief plain status update referencing artifact with no offer MUST NOT trigger.
+    record_reply(
+        &chief_chat,
+        &format!(
+            "Archived the notes in [Tool Reliability Deep Dive](sikemux://artifact/{page_id})."
+        ),
+    );
+    assert_eq!(super::escalation::prose_ask_candidate(&core, "chief"), None);
+
+    // 3. Chief referencing unlinked deliverable artifact with casual offer triggers DeliverableArtifact bounce ONCE.
+    record_reply(
+        &chief_chat,
+        &format!(
+            "@Lillie finished [Tool Reliability Deep Dive](sikemux://artifact/{page_id}). Say the word if you want me to kick off Layer 0 + Layer 1."
+        ),
+    );
+    assert!(matches!(
+        super::escalation::prose_ask_candidate(&core, "chief"),
+        Some(super::escalation::ProseAskBounce::DeliverableArtifact { page_id: ref id, .. }) if id == &page_id
+    ));
+    super::reply_read(&core, "chief");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        chief_letters.lock().unwrap().len(),
+        1,
+        "first turn end must bounce @Chief once"
+    );
+    assert!(chief_letters.lock().unwrap()[0].contains(&page_id));
+
+    // Second consecutive turn end without calling ask must NOT loop.
+    super::reply_read(&core, "chief");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        chief_letters.lock().unwrap().len(),
+        1,
+        "bounded 1-shot guard must not bounce a second time"
+    );
+
+    // Clean turn resets the 1-shot guard.
+    record_reply(&chief_chat, "All checks passed.");
+    super::reply_read(&core, "chief");
+
+    // 4. Once linked to an open ask, the guardrail does NOT fire.
+    super::ask(
+        &core,
+        &HarnessRequest {
+            id: "c1".into(),
+            project: project_path,
+            agent_id: Some("chief".into()),
+            method: "agent.ask".into(),
+            params: serde_json::json!({
+                "question": "Kick off Layer 0 + Layer 1?",
+                "page": page_id,
+                "choices": [{ "label": "Ship it" }],
+            }),
+        },
+    )
+    .await
+    .expect("chief ask");
+    record_reply(
+        &chief_chat,
+        &format!(
+            "Raised the ask for [Tool Reliability Deep Dive](sikemux://artifact/{page_id}). Say the word if you want changes."
+        ),
+    );
+    assert_eq!(super::escalation::prose_ask_candidate(&core, "chief"), None);
+}
