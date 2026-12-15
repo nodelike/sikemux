@@ -313,6 +313,34 @@ fn has_raw_opt_out(html: &str) -> bool {
         .contains("data-sikemux-raw")
 }
 
+/// A Markdown write-up whose frontmatter picks no theme, given the viewer's theme and marked
+/// `data-theme-auto` so [`markdown_theme_script`] can switch it live. `None` for any other page.
+pub fn markdown_in_theme(html: &str, dark: bool) -> Option<String> {
+    if !head_prefix(html, 4096).contains("<style id=\"sikemux-md\">") {
+        return None;
+    }
+    let open = html.find("<html")?;
+    let close = open + html.get(open..)?.find('>')?;
+    if html.get(open..close)?.contains("data-theme") {
+        return None;
+    }
+    let theme = if dark { "dark" } else { "light" };
+    Some(format!(
+        "{} data-theme=\"{theme}\" data-theme-auto{}",
+        html.get(..close)?,
+        html.get(close..)?
+    ))
+}
+
+/// Switches a page [`markdown_in_theme`] themed, leaving every other page alone.
+pub fn markdown_theme_script(dark: bool) -> &'static str {
+    if dark {
+        "(()=>{const r=document.documentElement;if(r.hasAttribute(\"data-theme-auto\"))r.dataset.theme=\"dark\"})()"
+    } else {
+        "(()=>{const r=document.documentElement;if(r.hasAttribute(\"data-theme-auto\"))r.dataset.theme=\"light\"})()"
+    }
+}
+
 /// Builds a sanitized `:root` CSS rule from custom properties for host panels.
 pub fn theme_rule(dark: bool, variables: &BTreeMap<String, String>) -> String {
     let mut rule = format!(

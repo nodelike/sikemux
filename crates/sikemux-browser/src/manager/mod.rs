@@ -394,6 +394,19 @@ impl BrowserManager {
         page::install_shortcuts(move |shortcut| host.shortcut(shortcut));
     }
 
+    /// Serves Markdown write-ups with no theme of their own in the app's theme, and switches
+    /// the ones already open.
+    pub fn set_dark_pages(&self, dark: bool) {
+        local_files::set_dark_pages(dark);
+        let views: Vec<Tab> = (self.agents.locked().values())
+            .flat_map(|agent| agent.views.values().cloned())
+            .collect();
+        let script = sikemux_pages::markdown_theme_script(dark);
+        for view in views {
+            crate::native::run_unanswered(&view, script);
+        }
+    }
+
     pub fn drain(&self, why: &str) {
         self.tab_display_desk
             .write()

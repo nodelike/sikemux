@@ -17,7 +17,7 @@ mod width;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::InputState;
@@ -429,11 +429,20 @@ impl Desks {
         });
         if let Some(engine) = &engine {
             let _ = page_files.engine.set(Arc::downgrade(engine));
+            engine.set_dark_pages(cx.try_global::<Tokens>().is_some_and(|t| t.dark));
         }
         let theming = cx.observe_global::<Tokens>({
             let page_files = page_files.clone();
+            let engine = engine.as_ref().map(Arc::downgrade);
+            let mut dark = None;
             move |_, cx| {
-                *page_files.ground.locked() = crate::theme::page_ground_rgb(Tokens::get(cx));
+                let tokens = Tokens::get(cx);
+                *page_files.ground.locked() = crate::theme::page_ground_rgb(tokens);
+                if dark.replace(tokens.dark) != Some(tokens.dark) {
+                    if let Some(engine) = engine.as_ref().and_then(Weak::upgrade) {
+                        engine.set_dark_pages(tokens.dark);
+                    }
+                }
             }
         });
         let hearing = engine.is_some().then_some(hearing);

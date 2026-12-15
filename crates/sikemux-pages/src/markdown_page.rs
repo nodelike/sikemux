@@ -19,7 +19,8 @@ struct Frontmatter {
     eyebrow: Option<String>,
     date: Option<String>,
     author: Option<String>,
-    dark: bool,
+    /// `Some(dark)` when the frontmatter picks a theme; otherwise the reader's theme decides.
+    dark: Option<bool>,
 }
 
 pub(crate) fn render(markdown: &str) -> String {
@@ -30,8 +31,10 @@ pub(crate) fn render(markdown: &str) -> String {
 
     let mut doc = String::with_capacity(body_html.len() + EDITORIAL_CSS.len() + 512);
     doc.push_str("<!doctype html>\n<html lang=\"en\" data-sikemux-raw");
-    if meta.dark {
-        doc.push_str(" data-theme=\"dark\"");
+    match meta.dark {
+        Some(true) => doc.push_str(" data-theme=\"dark\""),
+        Some(false) => doc.push_str(" data-theme=\"light\""),
+        None => {}
     }
     doc.push_str(">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     if let Some(title) = &meta.title {
@@ -128,7 +131,8 @@ fn parse_frontmatter(source: &str) -> (Frontmatter, &str) {
             "eyebrow" | "kicker" | "category" => meta.eyebrow = Some(value),
             "date" => meta.date = Some(value),
             "author" => meta.author = Some(value),
-            "theme" | "mode" => meta.dark = value.eq_ignore_ascii_case("dark"),
+            "theme" | "mode" if value.eq_ignore_ascii_case("dark") => meta.dark = Some(true),
+            "theme" | "mode" if value.eq_ignore_ascii_case("light") => meta.dark = Some(false),
             _ => {}
         }
     }
@@ -178,7 +182,7 @@ struct TableState {
     col: usize,
 }
 
-fn markdown_to_html(body: &str, dark: bool) -> String {
+fn markdown_to_html(body: &str, dark: Option<bool>) -> String {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -557,21 +561,25 @@ const WIDE_DIAGRAM_PX: f64 = 740.0;
 const SCROLL_DIAGRAM_PX: f64 = 1800.0;
 const SCROLL_DIAGRAM_MIN_SCALE: f64 = 0.55;
 
-fn render_mermaid_block(out: &mut String, source: &str, dark: bool, index: usize) {
+/// Without a frontmatter theme the diagram is drawn in both palettes and CSS shows the one
+/// matching the reader's theme, since its colours are baked into the SVG.
+fn render_mermaid_block(out: &mut String, source: &str, dark: Option<bool>, index: usize) {
     let trimmed = source.trim();
     if !trimmed.is_empty() {
-        let theme = mermaid_theme(dark);
-        if let Ok(svg) = mermaid_svg::render_with(trimmed, &theme) {
-            let svg = scope_svg_ids(&svg, index);
-            let width = svg_width(&svg);
-            let wide = width.is_some_and(|w| w > WIDE_DIAGRAM_PX);
-            let svg = preserve_wide_readability(&svg, width);
-            let class = if wide {
-                "md-mermaid md-mermaid-svg md-mermaid-wide"
-            } else {
-                "md-mermaid md-mermaid-svg"
-            };
-            let _ = writeln!(out, "<figure class=\"{class}\">{svg}</figure>");
+        let prefix = format!("mmd-{index}-");
+        let drawn = match dark {
+            Some(dark) => mermaid_figure(trimmed, dark, &prefix, ""),
+            None => mermaid_figure(trimmed, false, &prefix, " md-mermaid-light")
+                .zip(mermaid_figure(
+                    trimmed,
+                    true,
+                    &format!("{prefix}dark-"),
+                    " md-mermaid-dark",
+                ))
+                .map(|(light, dark)| light + &dark),
+        };
+        if let Some(figures) = drawn {
+            out.push_str(&figures);
             return;
         }
     }
@@ -580,6 +588,21 @@ fn render_mermaid_block(out: &mut String, source: &str, dark: bool, index: usize
         "<figure class=\"md-mermaid\"><figcaption>Mermaid diagram</figcaption><pre><code class=\"language-mermaid\">{}</code></pre></figure>",
         escape_html(source)
     );
+}
+
+fn mermaid_figure(source: &str, dark: bool, id_prefix: &str, variant: &str) -> Option<String> {
+    let svg = mermaid_svg::render_with(source, &mermaid_theme(dark)).ok()?;
+    let svg = scope_svg_ids(&svg, id_prefix);
+    let width = svg_width(&svg);
+    let wide = if width.is_some_and(|w| w > WIDE_DIAGRAM_PX) {
+        " md-mermaid-wide"
+    } else {
+        ""
+    };
+    let svg = preserve_wide_readability(&svg, width);
+    Some(format!(
+        "<figure class=\"md-mermaid md-mermaid-svg{wide}{variant}\">{svg}</figure>\n"
+    ))
 }
 
 fn svg_width(svg: &str) -> Option<f64> {
@@ -600,8 +623,7 @@ fn preserve_wide_readability(svg: &str, width: Option<f64>) -> Cow<'_, str> {
     Cow::Owned(format!("<svg style=\"min-width:{min_w}px\"{rest}"))
 }
 
-fn scope_svg_ids(svg: &str, index: usize) -> String {
-    let prefix = format!("mmd-{index}-");
+fn scope_svg_ids(svg: &str, prefix: &str) -> String {
     let scoped = SVG_ID_ATTR.replace_all(svg, format!("id=\"{prefix}$1\""));
     let scoped = SVG_URL_REF.replace_all(&scoped, format!("=\"url(#{prefix}$1)\""));
     SVG_ARIA_REF
@@ -615,24 +637,24 @@ fn mermaid_theme(dark: bool) -> mermaid_svg::Theme {
     );
     if dark {
         mermaid_svg::Theme {
-            fg: Cow::Borrowed("#eceef2"),
-            fg_muted: Cow::Borrowed("#a1a7b3"),
-            bg: Cow::Borrowed("#181a1f"),
-            actor_fill: Cow::Borrowed("#22252c"),
-            actor_stroke: Cow::Borrowed("#3f4451"),
-            lifeline: Cow::Borrowed("#343842"),
-            arrow_stroke: Cow::Borrowed("#8b92a1"),
+            fg: Cow::Borrowed("#e7e5ef"),
+            fg_muted: Cow::Borrowed("#a6a3b3"),
+            bg: Cow::Borrowed("#131316"),
+            actor_fill: Cow::Borrowed("#1b1b1f"),
+            actor_stroke: Cow::Borrowed("#38363f"),
+            lifeline: Cow::Borrowed("#2e2d33"),
+            arrow_stroke: Cow::Borrowed("#8b8898"),
             note_fill: Cow::Borrowed("#2c2415"),
             note_stroke: Cow::Borrowed("#b48628"),
-            activation_fill: Cow::Borrowed("#14161a"),
-            activation_stroke: Cow::Borrowed("#3f4451"),
-            frame_label_fill: Cow::Borrowed("#22252c"),
-            flow_node_fill: Cow::Borrowed("#22252c"),
-            flow_node_stroke: Cow::Borrowed("#3f4451"),
-            flow_edge_stroke: Cow::Borrowed("#8b92a1"),
-            flow_label_bg: Cow::Borrowed("#181a1f"),
-            flow_cluster_fill: Cow::Borrowed("#14161a"),
-            flow_cluster_stroke: Cow::Borrowed("#343842"),
+            activation_fill: Cow::Borrowed("#0f0f12"),
+            activation_stroke: Cow::Borrowed("#38363f"),
+            frame_label_fill: Cow::Borrowed("#1b1b1f"),
+            flow_node_fill: Cow::Borrowed("#1b1b1f"),
+            flow_node_stroke: Cow::Borrowed("#38363f"),
+            flow_edge_stroke: Cow::Borrowed("#8b8898"),
+            flow_label_bg: Cow::Borrowed("#131316"),
+            flow_cluster_fill: Cow::Borrowed("#0f0f12"),
+            flow_cluster_stroke: Cow::Borrowed("#2e2d33"),
             font_family: font,
             font_size: 13.5,
             responsive: false,
@@ -724,6 +746,18 @@ fn escape_attr(text: &str) -> String {
     out
 }
 
+/// Aura Noir's reading palette, shared by `theme: dark` and a dark reader with no frontmatter theme.
+macro_rules! dark_tokens {
+    () => {
+        concat!(
+            "--md-bg:#0b0b0d;--md-ink:#e7e5ef;--md-muted:#a6a3b3;--md-faint:#7d7a8a;",
+            "--md-line:#232327;--md-line-strong:#323137;--md-surface:#131316;",
+            "--md-accent:#b69aff;--md-note:#82b8ff;--md-tip:#5fe3a8;--md-warn:#ffca85;--md-danger:#ff7a7a;",
+            "color-scheme:dark}",
+        )
+    };
+}
+
 const EDITORIAL_CSS: &str = concat!(
     ":root{",
     "--md-bg:#fcfcfb;--md-ink:#18181b;--md-muted:#52525b;--md-faint:#71717a;",
@@ -731,10 +765,14 @@ const EDITORIAL_CSS: &str = concat!(
     "--md-accent:#1d4ed8;--md-note:#1d4ed8;--md-tip:#15803d;--md-warn:#b45309;--md-danger:#b91c1c;",
     "color-scheme:light}",
     "html[data-theme=\"dark\"]{",
-    "--md-bg:#111214;--md-ink:#eceef2;--md-muted:#a1a7b3;--md-faint:#717784;",
-    "--md-line:#262930;--md-line-strong:#343842;--md-surface:#181a1f;",
-    "--md-accent:#60a5fa;--md-note:#60a5fa;--md-tip:#4ade80;--md-warn:#fbbf24;--md-danger:#f87171;",
-    "color-scheme:dark}",
+    dark_tokens!(),
+    "@media (prefers-color-scheme:dark){:root:not([data-theme=\"light\"]){",
+    dark_tokens!(),
+    "}",
+    ".md-mermaid-dark{display:none}",
+    "html[data-theme=\"dark\"] .md-mermaid-light{display:none}",
+    "html[data-theme=\"dark\"] .md-mermaid-dark{display:block}",
+    "@media (prefers-color-scheme:dark){html:not([data-theme=\"light\"]) .md-mermaid-light{display:none}html:not([data-theme=\"light\"]) .md-mermaid-dark{display:block}}",
     "*,*::before,*::after{box-sizing:border-box}",
     "html{background:var(--md-bg);color:var(--md-ink);font-family:-apple-system,BlinkMacSystemFont,\"SF Pro Text\",\"Segoe UI\",Roboto,system-ui,sans-serif;font-size:16px;line-height:1.68;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;-webkit-text-size-adjust:100%}",
     "body{margin:0;overflow-wrap:break-word}",
@@ -806,7 +844,8 @@ const EDITORIAL_CSS: &str = concat!(
     "@media (max-width:640px){.md-doc{padding:20px max(16px,env(safe-area-inset-right)) max(56px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}.md-header{margin-bottom:22px;padding-bottom:16px}.md-subtitle{font-size:16px}h2{font-size:19px}h3{font-size:16px}pre{padding:11px 12px;font-size:13px}.md-callout{padding:11px 13px;font-size:14.5px}details{padding:9px 12px}summary{min-height:32px}table{font-size:13.5px}th,td{padding:8px 9px}}",
     "@page{size:auto;margin:18mm 16mm}",
     "@media print{",
-    ":root,html[data-theme=\"dark\"]{--md-bg:#fff;--md-ink:#18181b;--md-muted:#52525b;--md-faint:#71717a;--md-line:#e4e4e7;--md-line-strong:#d4d4d8;--md-surface:#f4f4f5;--md-accent:#1d4ed8;--md-note:#1d4ed8;--md-tip:#15803d;--md-warn:#b45309;--md-danger:#b91c1c;color-scheme:light}",
+    ".md-mermaid-light{display:block!important}.md-mermaid-dark{display:none!important}",
+    ":root,:root:not([data-theme=\"light\"]),html[data-theme=\"dark\"]{--md-bg:#fff;--md-ink:#18181b;--md-muted:#52525b;--md-faint:#71717a;--md-line:#e4e4e7;--md-line-strong:#d4d4d8;--md-surface:#f4f4f5;--md-accent:#1d4ed8;--md-note:#1d4ed8;--md-tip:#15803d;--md-warn:#b45309;--md-danger:#b91c1c;color-scheme:light}",
     ".md-doc{max-width:none;padding:0}",
     ".md-table-wrap,.md-code,.md-mermaid,pre{overflow:visible}",
     ".md-doc>.md-mermaid-wide{width:auto;max-width:100%;margin-left:0;transform:none}",

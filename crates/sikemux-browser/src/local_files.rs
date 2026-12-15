@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sikemux_process::sync::Locked;
@@ -17,6 +18,13 @@ use sikemux_base::http::{content_type, parse_range, percent_decode};
 /// How many files and folders may be shown at once. Shares no tab shows are let go first.
 const MAX_SHARES: usize = 64;
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
+
+/// Whether the app is dark, which a Markdown write-up with no theme of its own is served in.
+static DARK_PAGES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_dark_pages(dark: bool) {
+    DARK_PAGES.store(dark, Ordering::Relaxed);
+}
 
 /// An in-memory page served over loopback until dropped.
 pub struct TemporaryPage {
@@ -374,17 +382,17 @@ impl Folder {
         let answer = self.answer(&request);
         match answer {
             Answer::File(path) => {
-                if sikemux_pages::is_compressed_page(&path) {
-                    if let Ok(html) = sikemux_pages::read_file_html(&path) {
-                        return send_bytes(
-                            &mut stream,
-                            html.as_bytes(),
-                            "text/html; charset=utf-8",
-                            request.range,
-                            head_only,
-                        )
-                        .await;
-                    }
+                if let Some(html) = page_html(&path) {
+                    let dark = DARK_PAGES.load(Ordering::Relaxed);
+                    let html = sikemux_pages::markdown_in_theme(&html, dark).unwrap_or(html);
+                    return send_bytes(
+                        &mut stream,
+                        html.as_bytes(),
+                        "text/html; charset=utf-8",
+                        request.range,
+                        head_only,
+                    )
+                    .await;
                 }
                 send_file(&mut stream, &path, request.range, head_only).await
             }
@@ -497,6 +505,27 @@ impl Folder {
 }
 
 /// The request path as folder names under the root, refusing `..`, hidden names and anything undecodable.
+/// A kept page, or a plain `.html` Markdown write-up, read whole so it can be themed.
+fn page_html(path: &Path) -> Option<String> {
+    if sikemux_pages::is_compressed_page(path) {
+        return sikemux_pages::read_file_html(path).ok();
+    }
+    let html = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !html {
+        return None;
+    }
+    let mut head = Vec::with_capacity(4096);
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut head)
+        .ok()?;
+    let marked = String::from_utf8_lossy(&head).contains("<style id=\"sikemux-md\">");
+    marked.then(|| std::fs::read_to_string(path).ok()).flatten()
+}
+
 fn safe_relative(rest: &str) -> Option<PathBuf> {
     let mut relative = PathBuf::new();
     for segment in rest.split('/').filter(|segment| !segment.is_empty()) {

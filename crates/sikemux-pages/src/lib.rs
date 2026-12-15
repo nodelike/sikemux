@@ -37,8 +37,8 @@ pub use deliverables::{
     DeliverableMeta, InspectedDeliverable,
 };
 pub use html::{
-    insert_head, network_closed, network_closed_lazy, prepare, text_excerpt, theme_rule,
-    themed_panel, title,
+    insert_head, markdown_in_theme, markdown_theme_script, network_closed, network_closed_lazy,
+    prepare, text_excerpt, theme_rule, themed_panel, title,
 };
 pub use ooxml::strip_pptx_speaker_notes;
 pub use share::{for_share, for_standalone, prepare_for_share, PreparedShare, ShareAsset};
