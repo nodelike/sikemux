@@ -155,6 +155,9 @@ pub struct ListedPage {
     pub shared: Option<PageShare>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_teammate: Option<PageSender>,
+    /// The stored asset kind (`markdown`, `html`, `artifact`, ...).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

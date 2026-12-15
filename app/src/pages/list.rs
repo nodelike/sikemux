@@ -12,7 +12,7 @@ use sikemux_calls::harness::{ListedPage, ReceivedKind};
 
 use super::{folder_of, life_words};
 use crate::agents::searched;
-use crate::agents::{page_body, page_header, rail_empty};
+use crate::agents::{page_body, page_header_with, rail_empty};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::rail::Rail;
@@ -30,7 +30,16 @@ pub(crate) struct Arranged {
 }
 
 pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
-    let body = page_body().child(page_header(t!("Artifacts"), bench, cx));
+    let open_library = ui::IconButton::new(
+        "pages-open-library",
+        Icon::Maximize,
+        t!("Open project Library"),
+    )
+    .small()
+    .glyph(13.)
+    .on_click(cx.listener(|bench, _, _, cx| bench.show_library(cx)))
+    .into_any_element();
+    let body = page_body().child(page_header_with(t!("Library"), [open_library], bench, cx));
     let Some(project) = bench.project() else {
         return body
             .child(rail_empty(
@@ -324,6 +333,7 @@ mod tests {
                 problem: None,
             }),
             from_teammate: None,
+            kind: String::new(),
         }
     }
 

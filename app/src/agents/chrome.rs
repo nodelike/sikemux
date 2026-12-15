@@ -135,8 +135,8 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
         ))
         .child(page(
             "page-pages",
-            Icon::Presentation,
-            t!("Artifacts").into(),
+            Icon::Library,
+            t!("Library").into(),
             TabRailPage::Pages,
             cx,
         ))
@@ -174,6 +174,18 @@ pub(crate) fn page_header(
     let t = Tokens::get(cx).clone();
     let title = ui::text(title, TEXT_XS, FontWeight::MEDIUM).text_color(t.text_primary);
     header_frame(title, [], bench, cx)
+}
+
+/// A rail page's header with `buttons` at its end.
+pub(crate) fn page_header_with(
+    title: impl Into<SharedString>,
+    buttons: impl IntoIterator<Item = AnyElement>,
+    bench: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let t = Tokens::get(cx).clone();
+    let title = ui::text(title, TEXT_XS, FontWeight::MEDIUM).text_color(t.text_primary);
+    header_frame(title, buttons, bench, cx)
 }
 
 pub(super) fn other_host(bench: &Workbench) -> Option<SharedString> {

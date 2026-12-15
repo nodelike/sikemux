@@ -604,7 +604,9 @@ impl Workbench {
         if words.is_empty() && paths.is_empty() {
             return;
         }
-        let title = self.page_title(agent, id, cx).unwrap_or_default();
+        let title = (self.page_title(agent, id, cx))
+            .or_else(|| self.pages.page(id).map(|page| page.title.clone()))
+            .unwrap_or_default();
         context.push(ChatContext {
             uri: format!("{ARTIFACT_URI}{id}"),
             text: format!("Written over the artifact \"{title}\" (page id {id})."),

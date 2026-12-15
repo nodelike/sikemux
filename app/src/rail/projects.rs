@@ -946,18 +946,21 @@ fn surfaces(
                 .into_any_element(),
         );
     }
-    let pages = crate::workbench::actions::FocusPages::ID;
+    let in_library = workbench.screen() == Some(crate::stage_screen::Screen::Library);
+    let library = bench.clone();
     let pages = tree_row(
-        "surface-pages".into(),
-        Icon::Presentation,
-        n!("Artifacts"),
+        "surface-library".into(),
+        Icon::Library,
+        n!("Library"),
+        in_library,
         false,
-        false,
-        keymap::hint(pages, cx),
+        None,
         cx,
     )
-    .clicks(move |_, window, cx| keymap::dispatch(pages, window, cx));
-    let pages = keyed.row("surface-pages", t!("Artifacts"), pages, cx);
+    .clicks(move |_, _, cx| {
+        let _ = library.update(cx, |bench, cx| bench.show_library(cx));
+    });
+    let pages = keyed.row("surface-library", t!("Library"), pages, cx);
     let playbook = crate::workbench::actions::FocusPlaybook::ID;
     let playbook = tree_row(
         "surface-playbook".into(),

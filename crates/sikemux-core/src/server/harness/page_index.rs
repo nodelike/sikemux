@@ -805,7 +805,7 @@ impl PageIndex {
             };
             let mut sql = format!(
                 "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.group_pinned, p.call, p.settled,
-                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate, p.versions, p.id, p.group_scope FROM (
+                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate, p.versions, p.id, p.group_scope, p.asset_kind FROM (
                     SELECT *,
                         {scope_bare} AS group_scope,
                         COUNT(*) OVER version AS versions,
@@ -895,7 +895,8 @@ impl PageIndex {
                    AND (v.at < p.at OR (v.at = p.at AND v.rowid <= p.rowid))),
                 (SELECT l.id FROM pages AS l
                  WHERE {scope_l} = {scope_p} AND l.title = p.title
-                 ORDER BY l.at DESC, l.rowid DESC LIMIT 1)
+                 ORDER BY l.at DESC, l.rowid DESC LIMIT 1),
+                NULL, p.asset_kind
              FROM pages AS p
              LEFT JOIN page_shares AS s
                  ON (s.scope, s.title) = ({scope_p}, p.title)
@@ -1811,6 +1812,7 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
             None => None,
         },
         from_teammate,
+        kind: row.get::<_, Option<String>>(18)?.unwrap_or_default(),
     })
 }
 

@@ -99,6 +99,7 @@ pub struct Workbench {
     /// Playbook tab and its chats; none while the first read is out.
     pub(crate) playbooks: HashMap<String, Option<sikemux_view::playbook::Playbook>>,
     pub(crate) pages: crate::pages::Pages,
+    pub(crate) library: crate::pages::library::Library,
     /// The search over the tab rail's mods.
     pub(crate) mod_search: crate::agents::searched::Search,
     pub shown: crate::screens::experience::Shown,
@@ -434,6 +435,7 @@ impl Workbench {
             playbook_opens_on: None,
             playbooks: HashMap::new(),
             pages: crate::pages::Pages::new(window, cx),
+            library: crate::pages::library::Library::new(window, cx),
             mod_search: crate::agents::searched::Search::new(t!("Find a mod"), window, cx),
             kept_running_told: false,
             open_waits: Vec::new(),

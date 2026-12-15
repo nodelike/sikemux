@@ -1,6 +1,7 @@
 //! A project's Pages: every page its agents showed, listed on the tab rail in sections by how
 //! long Sikemux keeps them. Each opens as a tab on an agent's desk.
 
+pub(crate) mod library;
 pub(crate) mod list;
 mod versions;
 
@@ -959,6 +960,7 @@ mod tests {
             life,
             shared: None,
             from_teammate: None,
+            kind: String::new(),
         }
     }
 
