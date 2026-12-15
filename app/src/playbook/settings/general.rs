@@ -14,7 +14,7 @@ use super::layout::{match_row, setting_row, value_pill, value_row, GUTTER_GAP, G
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::playbook::{inherited_profile_name, PlaybookTab};
+use crate::playbook::{inherited_profile, PlaybookTab};
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, TEXT_XS};
 use crate::toast;
 use crate::ui::{select, Button, IconButton, Pick, Variant};
@@ -98,9 +98,21 @@ pub(super) fn general_group(
     }
 
     if let Some(project) = project.filter(|_| match_row(query, "browser profile default")) {
-        let preferences = bench.preferences();
-        let pinned_profile_id = preferences.project_browser_profiles.get(folder).cloned();
-        let inherited_name = inherited_profile_name(bench, folder);
+        let pinned_profile_id = project
+            .browser_profile
+            .as_ref()
+            .map(|resolved| {
+                (resolved.source == sikemux_view::browser_profiles::ProfileSource::Playbook)
+                    .then(|| resolved.profile.id.clone())
+            })
+            .unwrap_or_else(|| {
+                bench
+                    .preferences()
+                    .project_browser_profiles
+                    .get(folder)
+                    .cloned()
+            });
+        let (inherited_parent, inherited_name) = inherited_profile(bench, folder);
         let trigger = crate::browser_profiles::profile_picker_trigger(
             SharedString::from(format!("home-set-browser-profile-{}", project.id)),
             bench,
@@ -110,6 +122,7 @@ pub(super) fn general_group(
                 project_name: project.name.clone(),
                 pinned_profile_id,
                 inherited_name,
+                inherited_parent,
             },
             gpui_kit::Anchor::TopRight,
             false,
@@ -118,6 +131,14 @@ pub(super) fn general_group(
         let hint = project.browser_profile.as_ref().map(|resolved| {
             let text: SharedString = match resolved.source {
                 sikemux_view::browser_profiles::ProfileSource::Playbook => t!("pinned here").into(),
+                sikemux_view::browser_profiles::ProfileSource::ParentProject => {
+                    match resolved.source_label.as_deref() {
+                        Some(parent) if !parent.is_empty() => {
+                            format!("inherited from {parent}").into()
+                        }
+                        _ => t!("inherited from parent project").into(),
+                    }
+                }
                 sikemux_view::browser_profiles::ProfileSource::Space => {
                     match resolved.source_label.as_deref() {
                         Some(space) if !space.is_empty() => format!("from Space {space}").into(),

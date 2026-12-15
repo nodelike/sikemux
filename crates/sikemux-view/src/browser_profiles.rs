@@ -37,6 +37,7 @@ pub enum ProfileSource {
     TabOverride,
     AgentOverride,
     Playbook,
+    ParentProject,
     Space,
     Global,
 }
