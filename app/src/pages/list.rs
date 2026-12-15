@@ -224,8 +224,8 @@ fn row(
         (None, None) => life_words(page.life, page.shown_at),
     };
     let ink = match (open_on.is_some(), page.pinned) {
-        (true, _) => t.accent,
-        (false, true) => t.text_secondary,
+        (_, true) => t.warn,
+        (true, false) => t.accent,
         (false, false) => t.text_tertiary,
     };
     let mark = match &page.from_teammate {
@@ -234,7 +234,7 @@ fn row(
             ReceivedKind::Chat => Icon::Message,
             ReceivedKind::Screenshot => Icon::Image,
         },
-        _ if page.pinned => Icon::Star,
+        _ if page.pinned => Icon::StarFill,
         _ => Icon::Presentation,
     };
     let sender_avatar = page.from_teammate.as_ref().map(|sender| {
@@ -285,7 +285,7 @@ fn row(
         .context_menu(ui::menu(move |popup, _, _| {
             let (bench_pin, pin_id) = (bench_menu.clone(), menu_id.clone());
             let (label, icon) = if pinned {
-                (t!("Unstar"), Icon::Star)
+                (t!("Unstar"), Icon::StarFill)
             } else {
                 (t!("Star"), Icon::Star)
             };

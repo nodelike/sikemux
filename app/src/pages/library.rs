@@ -3,24 +3,22 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    actions, canvas, div, img, px, Anchor, AnyElement, App, AppContext, Context, Entity,
-    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding, ObjectFit, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    WeakEntity, Window,
+    actions, canvas, div, img, px, uniform_list, Anchor, AnyElement, App, AppContext, Context,
+    Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding, ObjectFit,
+    ParentElement, Render, SharedString, Styled, StyledImage, Subscription, WeakEntity, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::harness::{ListedPage, PageParams};
 use sikemux_view::workspace::ProjectInfo;
 
 use super::folder_of;
-use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::send_to::SendSubject;
 use crate::stage_screen::Screen;
@@ -119,7 +117,7 @@ pub(crate) struct Library {
     foot: Option<Entity<ReaderFoot>>,
     foot_height: Rc<Cell<f32>>,
     width: Rc<Cell<f32>>,
-    thumbs: RefCell<HashMap<String, Option<PathBuf>>>,
+    pub(super) cards: RefCell<super::cards::Cards>,
     _typing: Subscription,
 }
 
@@ -142,7 +140,7 @@ impl Library {
             foot: None,
             foot_height: Rc::new(Cell::new(0.)),
             width: Rc::new(Cell::new(0.)),
-            thumbs: RefCell::default(),
+            cards: RefCell::default(),
             _typing: typing,
         }
     }
@@ -152,25 +150,12 @@ impl Library {
         self.reading = None;
         self.view = None;
         self.failed = None;
+        self.cards.borrow_mut().drawing();
     }
 
     fn words(&self, cx: &App) -> Vec<String> {
         let value = self.search.read(cx).value().to_lowercase();
         value.split_whitespace().map(str::to_owned).collect()
-    }
-
-    fn thumb(&self, id: &str, place: &Place) -> Option<PathBuf> {
-        if *place != Place::This {
-            return None;
-        }
-        let mut thumbs = self.thumbs.borrow_mut();
-        let found = thumbs.entry(id.to_owned()).or_insert_with(|| {
-            let path = sikemux_process::paths::data_dir()?
-                .join("pages")
-                .join(format!("{id}.jpg"));
-            path.is_file().then_some(path)
-        });
-        found.clone()
     }
 }
 
@@ -183,7 +168,7 @@ fn chief_of(project: &ProjectInfo) -> Option<String> {
 impl Workbench {
     /// Opens the project's Library in the stage's place.
     pub(crate) fn show_library(&mut self, cx: &mut Context<Self>) {
-        self.library.thumbs.borrow_mut().clear();
+        self.library.cards.borrow_mut().clear();
         self.library.put_down();
         self.show_screen(Screen::Library, cx);
     }
@@ -199,10 +184,12 @@ impl Workbench {
             self.library.words(cx),
         );
         let found = listed.iter().filter(|page| {
-            let text = format!("{} {}", page.title, page.id).to_lowercase();
-            scope.holds(page)
-                && kind.is_none_or(|kind| Kind::of(page) == kind)
-                && words.iter().all(|word| text.contains(word.as_str()))
+            scope.holds(page) && kind.is_none_or(|kind| Kind::of(page) == kind) && {
+                words.is_empty() || {
+                    let text = format!("{} {}", page.title, page.id).to_lowercase();
+                    words.iter().all(|word| text.contains(word.as_str()))
+                }
+            }
         });
         Some(found.collect())
     }
@@ -377,7 +364,11 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
     let lib = &bench.library;
     let scopes = [
         (Scope::All, None, t!("All")),
-        (Scope::Starred, Some(Icon::Star), t!("Starred")),
+        (
+            Scope::Starred,
+            Some(Icon::star(lib.scope == Scope::Starred)),
+            t!("Starred"),
+        ),
         (Scope::Shared, Some(Icon::Share), t!("Shared")),
     ]
     .into_iter()
@@ -421,7 +412,7 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
     let content = match found {
         None => div().flex_1().into_any_element(),
         Some(found) if found.is_empty() => empty(bench, all == 0, cx),
-        Some(found) => grid(bench, &found, cx),
+        Some(found) => grid(bench, found.len(), cx),
     };
     div()
         .size_full()
@@ -591,22 +582,44 @@ fn empty(bench: &Workbench, nothing_yet: bool, cx: &mut Context<Workbench>) -> A
         .into_any_element()
 }
 
-fn grid(bench: &Workbench, found: &[&ListedPage], cx: &mut Context<Workbench>) -> AnyElement {
+fn grid(bench: &Workbench, found: usize, cx: &mut Context<Workbench>) -> AnyElement {
     let width = bench.library.width.clone();
     let columns = match width.get() {
         0. => 4,
         wide => (((wide - SIDE * 2. + GAP) / (CARD_MIN + GAP)).floor() as usize).max(1),
     };
-    let rows: Vec<_> = (found.chunks(columns))
-        .map(|chunk| {
-            let spare = columns - chunk.len();
-            div()
-                .flex()
-                .gap(px(GAP))
-                .children(chunk.iter().map(|page| card(bench, page, cx)))
-                .children((0..spare).map(|_| div().flex_1().min_w_0()))
-        })
-        .collect();
+    let room = (width.get() - SIDE * 2.).max(0.);
+    // Rows are as tall as their width makes them, so they wait for it to be measured.
+    let rows = (width.get() > 0.).then(|| {
+        uniform_list(
+            "library-grid",
+            found.div_ceil(columns),
+            cx.processor(
+                move |bench: &mut Workbench, shown: Range<usize>, window, cx| {
+                    bench.library.cards.borrow_mut().drawing();
+                    let found = bench.library_pages(cx).unwrap_or_default();
+                    let rows: Vec<_> = (found.chunks(columns).skip(shown.start).take(shown.len()))
+                        .map(|chunk| {
+                            let spare = columns - chunk.len();
+                            div()
+                                .w(px(room))
+                                .flex()
+                                .gap(px(GAP))
+                                .pb(px(GAP))
+                                .children(chunk.iter().map(|page| card(bench, page, window, cx)))
+                                .children((0..spare).map(|_| div().flex_1().min_w_0()))
+                        })
+                        .collect();
+                    bench.take_card_pictures(cx);
+                    rows
+                },
+            ),
+        )
+        .size_full()
+        .pt(theme::SPACE_5)
+        .px(px(SIDE))
+        .pb(px(32. - GAP))
+    });
     let this = cx.weak_entity();
     let measure = canvas(
         move |bounds, _, cx| {
@@ -627,32 +640,29 @@ fn grid(bench: &Workbench, found: &[&ListedPage], cx: &mut Context<Workbench>) -
         .min_h_0()
         .relative()
         .child(measure)
-        .child(
-            div()
-                .id("library-grid")
-                .size_full()
-                .overflow_y_scroll()
-                .pt(theme::SPACE_5)
-                .px(px(SIDE))
-                .pb(px(32.))
-                .flex()
-                .flex_col()
-                .gap(px(GAP))
-                .children(rows),
-        )
+        .children(rows)
         .into_any_element()
 }
 
-fn card(bench: &Workbench, page: &ListedPage, cx: &mut Context<Workbench>) -> AnyElement {
+fn card(
+    bench: &Workbench,
+    page: &ListedPage,
+    window: &Window,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let kind = Kind::of(page);
     let glyph = move || ui::icon(kind.icon(), 22.).text_color(t.text_disabled);
-    let media = match bench.library.thumb(&page.id, &bench.place()) {
+    let corner = (theme::radius_3() - theme::border()).max(px(0.));
+    let picture = (bench.library.cards.borrow_mut()).picture(page, &bench.place(), t.dark);
+    let media = match picture {
         Some(path) => {
             let fallback = RefCell::new(Some(glyph()));
-            img(crate::picture::Picture::File(path).source_at(px(320.)))
+            let longest = px(240. * window.scale_factor().min(2.));
+            img(crate::picture::Picture::File(path).source_at(longest))
                 .size_full()
-                .object_fit(ObjectFit::Cover)
+                .rounded_t(corner)
+                .object_fit(ObjectFit::Fill)
                 .with_fallback(move || {
                     let mark = fallback.borrow_mut().take();
                     div()
@@ -717,6 +727,7 @@ fn card(bench: &Workbench, page: &ListedPage, cx: &mut Context<Workbench>) -> An
                 .relative()
                 .w_full()
                 .aspect_ratio(1.6)
+                .rounded_t(corner)
                 .bg(t.surface_sunken)
                 .flex()
                 .items_center()
@@ -784,7 +795,7 @@ fn star_button(key: String, id: &str, pinned: bool, cx: &mut Context<Workbench>)
     let t = Tokens::get(cx).clone();
     let label = if pinned { t!("Unstar") } else { t!("Star") };
     let id = id.to_owned();
-    ui::IconButton::new(SharedString::from(key), Icon::Star, label)
+    ui::IconButton::new(SharedString::from(key), Icon::star(pinned), label)
         .small()
         .glyph(13.)
         .when(pinned, |star| star.tint(t.warn))

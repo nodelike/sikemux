@@ -25,6 +25,9 @@ made for other apps.
   into the artifact's own composer.
 - The Library's search is a bare line: a hairline under it at rest, the accent
   when focused, no box or fill.
+- A Library card's picture shows the artifact's whole width from its top, in the
+  theme worn, and follows the card's rounded corners inside its border.
+- A starred artifact has a filled amber star everywhere; one that isn't has the outline.
 - Freeze all, the one control that stops everyone's work, is pressed and held; it
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital

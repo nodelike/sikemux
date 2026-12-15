@@ -8,8 +8,17 @@ use sikemux_process::sync::Locked;
 use crate::manager::BrowserManager;
 use crate::native::EVAL_TIMEOUT;
 
-use super::page_ops::{call, call_page_settle, screenshot};
+use super::page_ops::{call, call_page_settle, screenshot, screenshot_png};
 use super::{FULL_PAGE_SHOT_TIMEOUT, LOAD_TIMEOUT, MAX_PAGE_HEIGHT};
+
+/// What an off-screen picture takes: the view as a JPEG, the view lossless at the screen's own
+/// pixels, or one element.
+#[derive(Clone, Copy)]
+enum Shot<'a> {
+    View,
+    Sharp,
+    Element(&'a str),
+}
 
 impl BrowserManager {
     /// Exports tab `tab_id` as a lossless PNG (either full page or visible viewport).
@@ -104,6 +113,15 @@ impl BrowserManager {
         self.private_picture_at(agent_id, url, fixed).await
     }
 
+    /// [`Self::artifact_picture`] as a lossless PNG at the screen's own pixels, for the
+    /// Library's cards.
+    pub async fn artifact_picture_png(&self, agent_id: &str, url: &str) -> Result<Vec<u8>, String> {
+        let fixed = crate::viewport::Viewport::sized(1024, 640)?;
+        let shot = Shot::Sharp;
+        self.picture_in(&self.private_picturer, true, agent_id, url, fixed, shot)
+            .await
+    }
+
     /// A picture of `url` laid out at `fixed`, loaded again in a view of its own off screen, so
     /// the agent's tab and whatever the person is doing in it are left alone. The view is made
     /// on the first picture and kept, as making one holds up the window for a frame.
@@ -113,7 +131,7 @@ impl BrowserManager {
         url: &str,
         fixed: crate::viewport::Viewport,
     ) -> Result<Vec<u8>, String> {
-        self.picture_in(&self.picturer, false, agent_id, url, fixed, None)
+        self.picture_in(&self.picturer, false, agent_id, url, fixed, Shot::View)
             .await
     }
 
@@ -125,7 +143,8 @@ impl BrowserManager {
         url: &str,
         fixed: crate::viewport::Viewport,
     ) -> Result<Vec<u8>, String> {
-        self.picture_in(&self.private_picturer, true, agent_id, url, fixed, None)
+        let shot = Shot::View;
+        self.picture_in(&self.private_picturer, true, agent_id, url, fixed, shot)
             .await
     }
 
@@ -145,7 +164,7 @@ impl BrowserManager {
             agent_id,
             url,
             fixed,
-            Some(selector),
+            Shot::Element(selector),
         )
         .await
     }
@@ -157,7 +176,7 @@ impl BrowserManager {
         agent_id: &str,
         url: &str,
         fixed: crate::viewport::Viewport,
-        selector: Option<&str>,
+        shot: Shot<'_>,
     ) -> Result<Vec<u8>, String> {
         let user_agent = fixed.user_agent().unwrap_or_else(crate::user_agent);
         let size = (f64::from(fixed.width), f64::from(fixed.height));
@@ -179,8 +198,10 @@ impl BrowserManager {
         let taken = async {
             view.loaded(LOAD_TIMEOUT).await?;
             call_page_settle(view.view()).await;
-            let Some(selector) = selector else {
-                return screenshot(view.view(), None, None).await;
+            let selector = match shot {
+                Shot::View => return screenshot(view.view(), None, None).await,
+                Shot::Sharp => return screenshot_png(view.view(), None, None).await,
+                Shot::Element(selector) => selector,
             };
             let landed = call(view.view(), "pageAt", &[]).await?;
             let page = |url: &str| url.split(['?', '#']).next().unwrap_or(url).to_owned();

@@ -101,6 +101,7 @@ const DRAWN = {
   briefcase: [ICONS, "IconBriefcase"],
   flask: [ICONS, "IconFlask"],
   star: [ICONS, "IconStar"],
+  "star-fill": [ICONS, "IconStarFill"],
   heart: [ICONS, "IconHeart"],
   bolt: [ICONS, "IconBolt"],
   leaf: [ICONS, "IconLeaf"],
