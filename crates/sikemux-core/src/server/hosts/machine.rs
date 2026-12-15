@@ -13,7 +13,6 @@ use sikemux_process::memory_pressure::Pressure;
 use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
 use sikemux_view::device::HostKind;
-use sikemux_wire::protocol::{AgentState, ChatState};
 
 use crate::agent_accounts::status::AgentStatus as AccountStatus;
 use crate::agent_accounts::usage;
@@ -726,18 +725,11 @@ fn pressure_here(core: &Core, input: PressureInput) -> HostPressure {
     }
 }
 
-fn is_chat_active(chat: &crate::server::chat::Chat) -> bool {
-    let info = chat.info();
-    info.running
-        || matches!(info.state, ChatState::Starting)
-        || matches!(chat.state_now(), AgentState::Working | AgentState::Blocked)
-}
-
-fn active_agents_here(core: &Core) -> u32 {
+pub(crate) fn active_agents_here(core: &Core) -> u32 {
     core.chats()
         .all()
         .into_iter()
-        .filter(|chat| is_chat_active(chat))
+        .filter(|chat| crate::server::swarm_safety::is_chat_actively_working(core, chat))
         .count() as u32
 }
 
@@ -746,7 +738,7 @@ pub(crate) fn active_workers_here(core: &Core, caller: Option<&str>) -> u32 {
         .all()
         .into_iter()
         .filter(|chat| {
-            if !is_chat_active(chat) {
+            if !crate::server::swarm_safety::is_chat_actively_working(core, chat) {
                 return false;
             }
             let id = chat.agent_id();

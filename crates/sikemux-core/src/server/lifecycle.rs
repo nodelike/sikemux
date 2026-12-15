@@ -348,6 +348,31 @@ pub(crate) fn sleep_idle(core: &Core) -> usize {
         .count()
 }
 
+/// Gently puts up to `limit` oldest off-screen reloadable idle chats to sleep when RAM is tight.
+pub(crate) fn sleep_oldest_idle(core: &Core, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let mut candidates: Vec<(u64, String)> = core
+        .chats()
+        .ids()
+        .into_iter()
+        .filter(|agent_id| {
+            may_sleep(core, agent_id) && !core.seen().viewed(agent_id) && left_alone(core, agent_id)
+        })
+        .map(|agent_id| {
+            let quiet = core.seen().quiet_since(&agent_id).unwrap_or(0);
+            (quiet, agent_id)
+        })
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .take(limit)
+        .filter(|(_, agent_id)| sleep(core, agent_id))
+        .count()
+}
+
 /// Puts to sleep the chats that have sat idle off every screen long enough.
 pub(crate) async fn serve(core: Arc<Core>) {
     settle_terminals(&core);

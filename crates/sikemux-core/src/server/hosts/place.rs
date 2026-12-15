@@ -942,10 +942,7 @@ fn active_foreign_workers_on(core: &Core, host_id: &str) -> u32 {
         .filter(|worker| {
             worker.role == ForeignRole::Worker
                 && worker.pending.is_none()
-                && matches!(
-                    worker.status,
-                    AgentStatus::Working | AgentStatus::Starting | AgentStatus::Blocked
-                )
+                && matches!(worker.status, AgentStatus::Working | AgentStatus::Starting)
         })
         .count() as u32
 }

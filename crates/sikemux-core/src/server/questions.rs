@@ -418,6 +418,8 @@ fn open(
     }
     state.open.extend(questions.iter().cloned());
     core.harness().questions.changed(&mut state);
+    drop(state);
+    super::swarm_safety::recheck(core);
     Ok(questions)
 }
 
