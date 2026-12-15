@@ -25,12 +25,15 @@ pub struct LimitHeaders {
     pub remaining: Option<&'static str>,
     /// When the count starts again, in seconds since the epoch.
     pub reset: Option<&'static str>,
+    /// Which separate limit bucket the answer belongs to, such as GitHub's `core` or `search`.
+    pub resource: Option<&'static str>,
 }
 
 impl LimitHeaders {
     pub const RETRY_AFTER: Self = Self {
         remaining: None,
         reset: None,
+        resource: None,
     };
 }
 
@@ -42,10 +45,10 @@ struct State {
     strikes: u32,
 }
 
-/// Each account has a limit of its own.
+/// Each account, and each separate limit bucket it reports, has a limit of its own.
 pub struct RateLimits {
     headers: LimitHeaders,
-    states: Mutex<BTreeMap<String, State>>,
+    states: Mutex<BTreeMap<String, BTreeMap<String, State>>>,
 }
 
 fn number(headers: &HeaderMap, name: &str) -> Option<u64> {
@@ -96,18 +99,30 @@ impl RateLimits {
             .then(|| backoff(strikes.saturating_add(1)))
     }
 
+    fn resource<'a>(&self, headers: &'a HeaderMap, bucket: &'a str) -> &'a str {
+        self.headers
+            .resource
+            .and_then(|name| headers.get(name)?.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(bucket)
+    }
+
     /// The wait this answer means, when it says a limit is spent.
     pub fn wait_for(
         &self,
         account: &str,
+        bucket: &str,
         status: StatusCode,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Option<u64> {
+        let bucket = self.resource(headers, bucket);
         let strikes = self
             .states
             .locked()
             .get(account)
+            .and_then(|buckets| buckets.get(bucket))
             .map_or(0, |state| state.strikes);
         self.spent(status, headers, body, strikes)
     }
@@ -116,22 +131,24 @@ impl RateLimits {
     pub fn short_wait(
         &self,
         account: &str,
+        bucket: &str,
         status: StatusCode,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Option<Duration> {
-        self.wait_for(account, status, headers, body)
+        self.wait_for(account, bucket, status, headers, body)
             .filter(|secs| *secs <= SHORT_WAIT_SECS)
             .map(|secs| Duration::from_secs(secs.max(1)))
     }
 
     /// Refuses a request while a spent limit has not yet reset.
-    pub fn check<S>(&self, account: &str) -> Result<(), ServiceError<S>> {
+    pub fn check<S>(&self, account: &str, bucket: &str) -> Result<(), ServiceError<S>> {
         let now = epoch_secs();
         match self
             .states
             .locked()
             .get(account)
+            .and_then(|buckets| buckets.get(bucket))
             .and_then(|state| state.held_until)
         {
             Some(until) if until > now => Err(ServiceError::RateLimited {
@@ -146,12 +163,21 @@ impl RateLimits {
     pub fn observe(
         &self,
         account: &str,
+        bucket: &str,
         status: StatusCode,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Option<u64> {
+        let bucket = self.resource(headers, bucket);
         let mut states = self.states.locked();
-        let state = states.entry(account.to_owned()).or_default();
+        let buckets = match states.get_mut(account) {
+            Some(buckets) => buckets,
+            None => states.entry(account.to_owned()).or_default(),
+        };
+        let state = match buckets.get_mut(bucket) {
+            Some(state) => state,
+            None => buckets.entry(bucket.to_owned()).or_default(),
+        };
         let spent = self
             .spent(status, headers, body, state.strikes)
             .map(|wait| wait.max(1));
@@ -182,6 +208,7 @@ mod tests {
     const GITHUB: LimitHeaders = LimitHeaders {
         remaining: Some("x-ratelimit-remaining"),
         reset: Some("x-ratelimit-reset"),
+        resource: Some("x-ratelimit-resource"),
     };
 
     fn headers(pairs: &[(&'static str, &str)]) -> Result<HeaderMap, String> {
@@ -203,7 +230,7 @@ mod tests {
             ("x-ratelimit-remaining", "0"),
             ("x-ratelimit-reset", &reset),
         ])?;
-        let wait = limits.wait_for("a", StatusCode::FORBIDDEN, &spent, b"{}");
+        let wait = limits.wait_for("a", "core", StatusCode::FORBIDDEN, &spent, b"{}");
         assert!(
             wait.is_some_and(|wait| (118..=120).contains(&wait)),
             "{wait:?}"
@@ -217,14 +244,17 @@ mod tests {
         let some_left = headers(&[("x-ratelimit-remaining", "4000")])?;
         let body = br#"{"message":"Resource not accessible by integration"}"#;
         assert_eq!(
-            limits.wait_for("a", StatusCode::FORBIDDEN, &some_left, body),
+            limits.wait_for("a", "core", StatusCode::FORBIDDEN, &some_left, body),
             None
         );
         let after = headers(&[("retry-after", "5")])?;
-        assert_eq!(limits.wait_for("a", StatusCode::OK, &after, b""), None);
+        assert_eq!(
+            limits.wait_for("a", "core", StatusCode::OK, &after, b""),
+            None
+        );
         let secondary = br#"{"message":"You have exceeded a secondary rate limit."}"#;
         assert_eq!(
-            limits.wait_for("a", StatusCode::FORBIDDEN, &some_left, secondary),
+            limits.wait_for("a", "core", StatusCode::FORBIDDEN, &some_left, secondary),
             Some(60)
         );
         let reset = (epoch_secs() + 1800).to_string();
@@ -233,7 +263,13 @@ mod tests {
             ("x-ratelimit-reset", &reset),
         ])?;
         assert_eq!(
-            limits.wait_for("a", StatusCode::TOO_MANY_REQUESTS, &burst, secondary),
+            limits.wait_for(
+                "a",
+                "core",
+                StatusCode::TOO_MANY_REQUESTS,
+                &burst,
+                secondary
+            ),
             Some(60)
         );
         Ok(())
@@ -244,19 +280,88 @@ mod tests {
     ) -> Result<(), String> {
         let limits = RateLimits::new(GITHUB);
         let some_left = headers(&[("x-ratelimit-remaining", "12")])?;
-        limits.observe("a", StatusCode::OK, &some_left, b"");
-        assert!(limits.check::<Test>("a").is_ok());
-        limits.observe("a", StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), b"");
+        limits.observe("a", "core", StatusCode::OK, &some_left, b"");
+        assert!(limits.check::<Test>("a", "core").is_ok());
+        limits.observe(
+            "a",
+            "core",
+            StatusCode::TOO_MANY_REQUESTS,
+            &HeaderMap::new(),
+            b"",
+        );
         assert!(matches!(
-            limits.check::<Test>("a"),
+            limits.check::<Test>("a", "core"),
             Err(ServiceError::RateLimited { resets_in_secs: Some(secs) }) if (59..=60).contains(&secs)
         ));
-        assert!(limits.check::<Test>("another").is_ok());
+        assert!(limits.check::<Test>("another", "core").is_ok());
         assert_eq!(
-            limits.observe("a", StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), b""),
+            limits.observe(
+                "a",
+                "core",
+                StatusCode::TOO_MANY_REQUESTS,
+                &HeaderMap::new(),
+                b""
+            ),
             Some(120)
         );
         assert_eq!(backoff(20), LONGEST_WAIT_SECS);
+        Ok(())
+    }
+
+    #[test]
+    fn spending_one_resource_bucket_does_not_hold_back_another() -> Result<(), String> {
+        let limits = RateLimits::new(GITHUB);
+        let reset = (epoch_secs() + 31).to_string();
+        let search_spent = headers(&[
+            ("x-ratelimit-limit", "30"),
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset),
+            ("x-ratelimit-resource", "search"),
+        ])?;
+        let wait = limits.observe(
+            "github.com:",
+            "search",
+            StatusCode::FORBIDDEN,
+            &search_spent,
+            b"{}",
+        );
+        assert!(wait.is_some_and(|secs| (29..=31).contains(&secs)));
+        assert!(matches!(
+            limits.check::<Test>("github.com:", "search"),
+            Err(ServiceError::RateLimited { resets_in_secs: Some(secs) }) if (29..=31).contains(&secs)
+        ));
+        assert!(limits.check::<Test>("github.com:", "core").is_ok());
+
+        // Even when a caller defaults to `core`, a response naming a separate resource header
+        // must not hold back `core`.
+        let specialized = headers(&[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset),
+            ("x-ratelimit-resource", "dependency_snapshots"),
+        ])?;
+        limits.observe(
+            "github.com:",
+            "core",
+            StatusCode::FORBIDDEN,
+            &specialized,
+            b"{}",
+        );
+        assert!(limits.check::<Test>("github.com:", "core").is_ok());
+        assert!(limits
+            .check::<Test>("github.com:", "dependency_snapshots")
+            .is_err());
+
+        // Strikes in `search` do not escalate backoff in `core`.
+        assert_eq!(
+            limits.observe(
+                "github.com:",
+                "core",
+                StatusCode::TOO_MANY_REQUESTS,
+                &HeaderMap::new(),
+                b""
+            ),
+            Some(60)
+        );
         Ok(())
     }
 }

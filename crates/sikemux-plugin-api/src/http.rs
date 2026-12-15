@@ -316,14 +316,31 @@ impl<S: Service> Http<S> {
         request: RequestBuilder,
         read: Read,
     ) -> Result<Answer, ServiceError<S>> {
+        self.exchange_in(account, "", request, read).await
+    }
+
+    /// Like `exchange`, scoped to one named rate-limit bucket (such as GitHub's `core` or `search`).
+    pub async fn exchange_in(
+        &self,
+        account: &str,
+        bucket: &str,
+        request: RequestBuilder,
+        read: Read,
+    ) -> Result<Answer, ServiceError<S>> {
         let mut request = request;
         let mut waited = false;
         loop {
-            self.check(account)?;
+            self.check_in(account, bucket)?;
             let again = request.try_clone().filter(|_| !waited);
             let mut answer = self.ask(request, read).await?;
             let pause = self.limits.as_ref().and_then(|limits| {
-                limits.short_wait(account, answer.status, &answer.headers, &answer.bytes)
+                limits.short_wait(
+                    account,
+                    bucket,
+                    answer.status,
+                    &answer.headers,
+                    &answer.bytes,
+                )
             });
             match (pause, again) {
                 (Some(pause), Some(retry)) => {
@@ -332,8 +349,13 @@ impl<S: Service> Http<S> {
                     request = retry;
                 }
                 _ => {
-                    answer.spent =
-                        self.observe(account, answer.status, &answer.headers, &answer.bytes);
+                    answer.spent = self.observe_in(
+                        account,
+                        bucket,
+                        answer.status,
+                        &answer.headers,
+                        &answer.bytes,
+                    );
                     return Ok(answer);
                 }
             }
@@ -342,9 +364,14 @@ impl<S: Service> Http<S> {
 
     /// Refuses a request while `account`'s limit is spent.
     pub fn check(&self, account: &str) -> Result<(), ServiceError<S>> {
+        self.check_in(account, "")
+    }
+
+    /// Refuses a request while `account`'s limit in `bucket` is spent.
+    pub fn check_in(&self, account: &str, bucket: &str) -> Result<(), ServiceError<S>> {
         self.limits
             .as_ref()
-            .map_or(Ok(()), |limits| limits.check(account))
+            .map_or(Ok(()), |limits| limits.check(account, bucket))
     }
 
     /// Keeps what an answer says of the limit, and says how long to hold off if it is spent.
@@ -355,17 +382,39 @@ impl<S: Service> Http<S> {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Option<u64> {
+        self.observe_in(account, "", status, headers, body)
+    }
+
+    /// Keeps what an answer says of `bucket`'s limit, and says how long to hold off if it is spent.
+    pub fn observe_in(
+        &self,
+        account: &str,
+        bucket: &str,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<u64> {
         self.limits
             .as_ref()
-            .and_then(|limits| limits.observe(account, status, headers, body))
+            .and_then(|limits| limits.observe(account, bucket, status, headers, body))
     }
 
     /// What a refused answer that was not read yet means, such as a file's.
     pub async fn refusal(&self, account: &str, response: Response) -> ServiceError<S> {
+        self.refusal_in(account, "", response).await
+    }
+
+    /// Like `refusal`, recording any rate limit under `bucket`.
+    pub async fn refusal_in(
+        &self,
+        account: &str,
+        bucket: &str,
+        response: Response,
+    ) -> ServiceError<S> {
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = read_body(response, MAX_ANSWER).await.unwrap_or_default();
-        let spent = self.observe(account, status, &headers, &bytes);
+        let spent = self.observe_in(account, bucket, status, &headers, &bytes);
         S::refused(status, &bytes, spent)
     }
 }
@@ -462,6 +511,12 @@ pub trait Api: Service {
     /// Each account has a rate limit of its own.
     fn account(session: &Self::Session) -> &str;
 
+    /// Which separate rate-limit bucket a request to `path` spends from, when
+    /// the service keeps more than one.
+    fn limit_bucket(_path: &str) -> &'static str {
+        ""
+    }
+
     /// A request to `path` with the session's address and credential.
     fn request(
         session: &Self::Session,
@@ -513,7 +568,9 @@ impl<A: Api> Calls<A> {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let answer = http.exchange(A::account(session), request, read).await?;
+        let answer = http
+            .exchange_in(A::account(session), A::limit_bucket(path), request, read)
+            .await?;
         if answer.status == StatusCode::UNAUTHORIZED {
             A::turned_down(session).await;
         }
@@ -620,7 +677,12 @@ impl<A: Api> Calls<A> {
             .header(reqwest::header::CONTENT_TYPE, kind)
             .body(bytes);
         let answer = http
-            .exchange(A::account(&session), request, Read::ALL)
+            .exchange_in(
+                A::account(&session),
+                A::limit_bucket(path),
+                request,
+                Read::ALL,
+            )
             .await?;
         if answer.status == StatusCode::UNAUTHORIZED {
             A::turned_down(&session).await;
