@@ -1003,3 +1003,200 @@ async fn library_federates_unpushed_remote_pages_normalizes_project_and_merges_c
     assert_eq!(all_versions.versions[0].id, v2.id);
     assert_eq!(all_versions.versions[1].id, v1.id);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_host_ui_share_and_remote_agent_share_use_one_canonical_link() {
+    use sikemux_calls::harness::SharePageParams;
+    use sikemux_process::sync::Locked;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let stored: Arc<std::sync::Mutex<HashMap<String, String>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let stored_srv = stored.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let stored = stored_srv.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                if stream.read_line(&mut first).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let lower = line.trim().to_ascii_lowercase();
+                    if lower.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                if length > 0 {
+                    let _ = stream.read_exact(&mut body).await;
+                }
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let link_id = path.strip_prefix("/v1/pages/").unwrap_or("").to_owned();
+                let answer = if method == "PUT" {
+                    stored
+                        .locked()
+                        .insert(link_id.clone(), String::from_utf8(body).unwrap());
+                    json!({ "id": link_id, "expiresAt": 0, "views": 0 }).to_string()
+                } else {
+                    "{}".to_owned()
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let throne_data = tempfile::tempdir().unwrap();
+    let temple_data = tempfile::tempdir().unwrap();
+    let temple_proj_dir = tempfile::tempdir().unwrap();
+    let (throne, temple, _ep_a, _ep_b, throne_host, temple_host) =
+        link_cores(throne_data.path(), "throne", temple_data.path(), "temple").await;
+    throne.remote().set_accounts_api(&api_base);
+    temple.remote().set_accounts_api(&api_base);
+
+    let temple_proj = temple.workspaces().project_of(temple_proj_dir.path());
+    throne.hosts().team.add(foreign(
+        "agent-worker",
+        &temple_host,
+        "Worker",
+        "/throne/proj",
+        Role::Worker,
+        Some("agent-chief"),
+    ));
+    temple.hosts().team.add(foreign(
+        "agent-chief",
+        &throne_host,
+        "Chief",
+        &temple_proj,
+        Role::Lead,
+        None,
+    ));
+    temple.names().adopt(
+        Adopted {
+            agent_id: "agent-worker",
+            name: "Worker",
+            project: temple_proj.clone(),
+            parent: Some("agent-chief"),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        ["agent-worker".to_owned()].into(),
+    );
+
+    let html_path = temple_proj_dir.path().join("deck.html");
+    fs::write(
+        &html_path,
+        "<!doctype html><body><p>v1 cross-host</p></body>",
+    )
+    .unwrap();
+    let shown = call_harness(
+        &temple,
+        HarnessRequest {
+            id: "s1".into(),
+            project: temple_proj.clone(),
+            agent_id: Some("agent-worker".into()),
+            method: "page.show".into(),
+            params: json!({
+                "path": html_path.to_string_lossy(),
+                "title": "Cross Host Deck",
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
+
+    // UI on throne creates the public link — must sync canonically back to temple.
+    let ui_share = crate::server::harness::pages::share_page(
+        &throne,
+        SharePageParams {
+            id: page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let rest = ui_share.url.rsplit("/p/").next().unwrap();
+    let (link_id, key) = rest.split_once('#').unwrap();
+
+    // Temple's page_list(id:) immediately sees the throne UI share (no split).
+    let temple_listed = call_harness(
+        &temple,
+        HarnessRequest {
+            id: "l1".into(),
+            project: temple_proj.clone(),
+            agent_id: Some("agent-worker".into()),
+            method: "page.list".into(),
+            params: json!({ "id": page_id }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        temple_listed["page"]["shared"]["url"].as_str(),
+        Some(ui_share.url.as_str())
+    );
+
+    // Even if temple lost its local share record (e.g. offline when throne shared), explicit
+    // page_share(id:, shareId:) resolves the key from throne and updates link_id in place.
+    temple.harness().page_index.drop_share(link_id).unwrap();
+    fs::write(
+        &html_path,
+        "<!doctype html><body><p>v2 cross-host</p></body>",
+    )
+    .unwrap();
+    call_harness(
+        &temple,
+        HarnessRequest {
+            id: "s2".into(),
+            project: temple_proj.clone(),
+            agent_id: Some("agent-worker".into()),
+            method: "page.show".into(),
+            params: json!({ "id": page_id }),
+        },
+    )
+    .await
+    .unwrap();
+
+    let updated = crate::server::harness::pages::share_page(
+        &temple,
+        SharePageParams {
+            id: page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: Some(link_id.to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.url, ui_share.url);
+    assert_eq!(stored.locked().len(), 1);
+    let sealed = stored.locked().get(link_id).cloned().unwrap();
+    let plain = crate::server::share::page::open_sealed(link_id, key, &sealed).unwrap();
+    let payload: Value = serde_json::from_slice(&plain).unwrap();
+    assert!(payload["html"].as_str().unwrap().contains("v2 cross-host"));
+}

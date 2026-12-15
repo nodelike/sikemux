@@ -158,6 +158,17 @@ impl Pages {
             .or_else(|| self.older.get(id))
     }
 
+    /// The host holding page `id`, as last listed, if known.
+    pub(crate) fn place_of(&self, id: &str) -> Option<Place> {
+        self.listed.iter().find_map(|((place, _), pages)| {
+            pages
+                .as_ref()?
+                .iter()
+                .any(|page| page.id == id || page.latest_id == id)
+                .then(|| place.clone())
+        })
+    }
+
     /// The link page `id` is shared through, as its project's list last said.
     pub(crate) fn share_of(&self, id: &str) -> Option<&PageShare> {
         self.page(id)?.shared.as_ref()
@@ -166,6 +177,19 @@ impl Pages {
     /// Page `id` is shared through `share` now, or no longer, as the core answered, until its
     /// list is read again.
     pub(crate) fn shared_now(&mut self, id: &str, share: Option<PageShare>) {
+        let group = self
+            .page(id)
+            .map(|p| (p.agent_id.clone(), p.agent.clone(), p.title.clone()));
+        let matches = |page: &ListedPage| -> bool {
+            page.id == id
+                || group.as_ref().is_some_and(|(agent_id, agent, title)| {
+                    if !agent_id.is_empty() && !page.agent_id.is_empty() {
+                        page.agent_id == *agent_id && page.title == *title
+                    } else {
+                        !agent.is_empty() && page.agent == *agent && page.title == *title
+                    }
+                })
+        };
         for page in self
             .listed
             .values_mut()
@@ -173,7 +197,12 @@ impl Pages {
             .flatten()
             .flatten()
         {
-            if page.id == id {
+            if matches(page) {
+                page.shared = share.clone();
+            }
+        }
+        for page in self.older.values_mut() {
+            if matches(page) {
                 page.shared = share.clone();
             }
         }

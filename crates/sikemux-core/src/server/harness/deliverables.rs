@@ -17,7 +17,7 @@ use sikemux_view::chat::{
 };
 
 use super::page_index::{self, StoredDeliverableShare};
-use super::pages::{share_page, stop_page_share};
+use super::pages::{share_page, stop_page_share, stop_page_share_by_id};
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
 use crate::server::parts::Parts;
@@ -561,6 +561,7 @@ pub(crate) async fn share_deliverable(
                     anyone: true,
                     told: params.told,
                     theme: String::new(),
+                    share_id: params.share_id.clone(),
                 },
             )
             .await?;
@@ -596,6 +597,96 @@ pub(crate) async fn share_deliverable(
                 items: vec![item],
             });
         }
+        if params
+            .share_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(ShareSource::File { path, title }) = params.items.first() {
+                let src_path = PathBuf::from(path);
+                if src_path.is_absolute() && sikemux_pages::is_artifact_source(&src_path) {
+                    if let Ok(dir) = pages_dir(core) {
+                        let index = core.harness().page_index.clone();
+                        let canonical = canonical_path_string(&src_path);
+                        let file_key = format!("file:{canonical}");
+                        let matched_page = blocking(move || {
+                            if index
+                                .deliverable_share_by_key(&file_key)
+                                .map_err(CoreError::from)?
+                                .is_some()
+                            {
+                                return Ok(None);
+                            }
+                            for (page_id, _) in
+                                index.shared_latest_pages().map_err(CoreError::from)?
+                            {
+                                let Some(recorded) = std::fs::read_to_string(
+                                    crate::pages::source_file(&dir, &page_id),
+                                )
+                                .ok()
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty()) else {
+                                    continue;
+                                };
+                                if canonical_path_string(Path::new(&recorded)) == canonical {
+                                    let _ =
+                                        crate::pages::overwrite(&dir, &page_id, &src_path, None);
+                                    return Ok(Some(page_id));
+                                }
+                            }
+                            Ok(None)
+                        })
+                        .await?;
+                        if let Some(page_id) = matched_page {
+                            let page_share = share_page(
+                                core,
+                                SharePageParams {
+                                    id: page_id.clone(),
+                                    lifetime_ms: 0,
+                                    anyone: true,
+                                    told: params.told,
+                                    theme: String::new(),
+                                    share_id: None,
+                                },
+                            )
+                            .await?;
+                            let dir = pages_dir(core)?;
+                            let index = core.harness().page_index.clone();
+                            let title_override = title.clone().or_else(|| params.title.clone());
+                            let item = blocking(move || {
+                                inspect_page_ref(&index, &dir, &page_id, title_override.as_deref())
+                                    .map_err(CoreError::from)
+                            })
+                            .await?;
+                            let share_id = page_share
+                                .url
+                                .rsplit("/p/")
+                                .next()
+                                .and_then(|rest| rest.split('#').next())
+                                .unwrap_or_default()
+                                .to_owned();
+                            let now = epoch_ms();
+                            let share = DeliverableShare {
+                                share_id,
+                                url: page_share.url,
+                                title: item.name.clone(),
+                                kind: "Artifact".to_owned(),
+                                item_count: 1,
+                                created_at: now,
+                                updated_at: now,
+                                problem: page_share.problem,
+                            };
+                            return Ok(DeliverableShareResult {
+                                share,
+                                items: vec![item],
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let pages_folder = pages_dir(core).ok();
@@ -606,21 +697,71 @@ pub(crate) async fn share_deliverable(
     })
     .await?;
 
-    let index = core.harness().page_index.clone();
-    let key_lookup = bundle.target_key.clone();
-    let existing = blocking(move || {
-        index
-            .deliverable_share_by_key(&key_lookup)
-            .map_err(CoreError::from)
-    })
-    .await?;
-
+    let requested_share_id = params
+        .share_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
     let now = epoch_ms();
-    let (mut share_id, mut link_key, created_at, was_existing) = match existing {
-        Some(stored) => (stored.share_id, stored.key, stored.created_at, true),
-        None => {
-            let (id, key) = crate::server::share::page::new_link()?;
-            (id, key, now, false)
+    let (mut share_id, mut link_key, created_at, was_existing, was_explicit) = if let Some(req_id) =
+        requested_share_id
+    {
+        let index = core.harness().page_index.clone();
+        let req_lookup = req_id.clone();
+        let local = blocking(move || {
+            if let Some(stored) = index
+                .deliverable_share_by_id(&req_lookup)
+                .map_err(CoreError::from)?
+            {
+                return Ok(Some((stored.share_id, stored.key, stored.created_at)));
+            }
+            if let Some(link) = index.share_by_id(&req_lookup).map_err(CoreError::from)? {
+                return Ok(Some((link.id, link.key, now)));
+            }
+            Ok(None)
+        })
+        .await?;
+        let found = match local {
+            Some(found) => Some(found),
+            None => {
+                if let Some(arc) = core.arc() {
+                    crate::server::hosts::pages::find_share_elsewhere(
+                        &arc,
+                        crate::server::hosts::pages::FindPageShareParams {
+                            share_id: Some(req_id.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map(|link| (link.id, link.key, now))
+                } else {
+                    None
+                }
+            }
+        };
+        let Some((id, key, created)) = found else {
+            return Err(format!(
+                    "share {req_id} was not found on this host or linked hosts; its encryption key is required to update it in place"
+                )
+                .into());
+        };
+        (id, key, created, true, true)
+    } else {
+        let index = core.harness().page_index.clone();
+        let key_lookup = bundle.target_key.clone();
+        let existing = blocking(move || {
+            index
+                .deliverable_share_by_key(&key_lookup)
+                .map_err(CoreError::from)
+        })
+        .await?;
+        match existing {
+            Some(stored) => (stored.share_id, stored.key, stored.created_at, true, false),
+            None => {
+                let (id, key) = crate::server::share::page::new_link()?;
+                (id, key, now, false, false)
+            }
         }
     };
 
@@ -685,7 +826,7 @@ pub(crate) async fn share_deliverable(
 
     match upload_once(share_id.clone(), link_key.clone()).await {
         Ok(()) => {}
-        Err(PutError::Ended) if was_existing => {
+        Err(PutError::Ended) if was_existing && !was_explicit => {
             // Link was previously ended on the server; mint a fresh link and retry once.
             let old_id = share_id.clone();
             let index_drop = core.harness().page_index.clone();
@@ -699,6 +840,18 @@ pub(crate) async fn share_deliverable(
             share_id = new_id;
             link_key = new_key;
             upload_once(share_id.clone(), link_key.clone()).await?;
+        }
+        Err(PutError::Ended) if was_explicit => {
+            let old_id = share_id.clone();
+            let index_drop = core.harness().page_index.clone();
+            let _ = blocking(move || {
+                let _ = index_drop.delete_deliverable_share_by_id(&old_id);
+                let _ = index_drop.drop_share(&old_id);
+                Ok(())
+            })
+            .await;
+            core.changed(What::Read(Topic::Pages));
+            return Err(PutError::Ended.into());
         }
         Err(error) => return Err(error.into()),
     }
@@ -741,20 +894,25 @@ pub(crate) async fn stop_deliverable_share(
     core: &Core,
     params: StopDeliverableShareParams,
 ) -> CoreResult<()> {
-    if params.items.len() == 1 {
+    let explicit_share_id = params
+        .share_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    if explicit_share_id.is_none() && params.items.len() == 1 {
         if let Some(ShareSource::Page { id, .. }) = params.items.first() {
             return stop_page_share(core, PageParams::new(id)).await;
         }
     }
     let index = core.harness().page_index.clone();
-    let stored = if let Some(share_id) = params
-        .share_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
+    let stored = if let Some(share_id) = explicit_share_id {
         let id = share_id.to_owned();
-        blocking(move || index.deliverable_share_by_id(&id).map_err(CoreError::from)).await?
+        let found =
+            blocking(move || index.deliverable_share_by_id(&id).map_err(CoreError::from)).await?;
+        if found.is_none() && stop_page_share_by_id(core, share_id).await? {
+            return Ok(());
+        }
+        found
     } else if let Some(path) = params
         .path
         .as_deref()

@@ -514,6 +514,7 @@ fn share(key: &str, slot: Slot, window: &mut Window, cx: &mut App) {
         title,
         told: true,
         strip_speaker_notes: true,
+        share_id: None,
     });
     let reader = held.reader.clone();
     redraw(&reader, cx);

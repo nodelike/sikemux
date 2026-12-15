@@ -88,6 +88,8 @@ host_asks! {
     PullPage "pullPage" pages::PullPageParams;
     KeepSpaceBlob "keepSpaceBlob" space_blobs::KeepSpaceBlobParams;
     PullSpaceBlob "pullSpaceBlob" space_blobs::PullSpaceBlobParams;
+    SyncPageShare "syncPageShare" pages::SyncPageShareParams;
+    FindPageShare "findPageShare" pages::FindPageShareParams;
     FreezeSwarm "freezeSwarm" super::super::swarm_safety::HostFreezeParams;
     UnfreezeSwarm "unfreezeSwarm" super::super::swarm_safety::HostUnfreezeParams;
 }
@@ -277,6 +279,8 @@ async fn dispatch(
         KeepSpaceBlob::METHOD => {
             space_blobs::keep_here(core, host, read::<KeepSpaceBlob>(params)?, body).await
         }
+        SyncPageShare::METHOD => pages::sync_share_here(core, read::<SyncPageShare>(params)?).await,
+        FindPageShare::METHOD => pages::find_share_here(core, read::<FindPageShare>(params)?).await,
         FreezeSwarm::METHOD => {
             super::super::swarm_safety::host_freeze_here(core, read::<FreezeSwarm>(params)?)
         }

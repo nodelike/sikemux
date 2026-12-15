@@ -96,6 +96,11 @@ async fn stand_in_server(state: Arc<Mutex<ServerState>>) -> String {
                                     .to_string(),
                             )
                         }
+                        "POST" => (
+                            503,
+                            json!({ "error": { "code": "unavailable", "message": "direct uploads disabled in test" } })
+                                .to_string(),
+                        ),
                         _ => (404, "{}".to_owned()),
                     }
                 };
@@ -173,6 +178,7 @@ async fn a_shared_page_retries_failed_uploads_without_reviving_or_reordering() {
             anyone: true,
             told: false,
             theme: String::new(),
+            share_id: None,
         },
     )
     .await
@@ -1054,5 +1060,371 @@ async fn page_show_hooks_into_index_generated_asset_with_revisions_and_metadata(
     assert_eq!(
         indexed_images[0].source_path.as_deref(),
         Some(expected_png.to_string_lossy().as_ref())
+    );
+}
+
+fn parse_share_url(url: &str) -> (String, String) {
+    let rest = url.rsplit("/p/").next().expect("share url /p/");
+    let (id, key) = rest.split_once('#').expect("share url #key");
+    (id.to_owned(), key.to_owned())
+}
+
+fn open_stored_json(state: &Arc<Mutex<ServerState>>, link_id: &str, key: &str) -> Value {
+    let sealed = state
+        .locked()
+        .stored
+        .get(link_id)
+        .cloned()
+        .expect("stored sealed payload");
+    let plain = crate::server::share::page::open_sealed(link_id, key, &sealed)
+        .expect("decrypt with original link key");
+    serde_json::from_slice(&plain).expect("valid json payload")
+}
+
+#[tokio::test]
+async fn page_show_by_id_updates_shared_artifact_in_place_without_splitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(ServerState::default()));
+    let base = stand_in_server(state.clone()).await;
+    const SHORT_BACKOFF: Backoff = Backoff {
+        first: Duration::from_millis(20),
+        cap: Duration::from_millis(50),
+    };
+
+    let core = signed_in_core(dir.path(), &base);
+    let uploader = tokio::spawn(serve_uploads_with(
+        core.clone(),
+        dir.path().to_owned(),
+        SHORT_BACKOFF,
+    ));
+
+    let src_v1 = dir.path().join("screenshots-v1.html");
+    std::fs::write(&src_v1, "<!doctype html><body><p>v1 snapshot</p></body>").unwrap();
+    let shown = show_page(
+        &core,
+        show_request("/proj", "agent-1", &src_v1, "Store Screenshots"),
+    )
+    .await
+    .unwrap();
+    let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
+
+    let shared = share_page(
+        &core,
+        SharePageParams {
+            id: page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (link_id, key) = parse_share_url(&shared.url);
+    let v1_payload = open_stored_json(&state, &link_id, &key);
+    assert!(v1_payload["html"].as_str().unwrap().contains("v1 snapshot"));
+
+    // Update in place via page(action: "show", id:, path:, title:) pointing at a new file.
+    let src_v2 = dir.path().join("screenshots-v2.html");
+    std::fs::write(
+        &src_v2,
+        "<!doctype html><body><p>v2 updated snapshot</p></body>",
+    )
+    .unwrap();
+    let updated = show_page(
+        &core,
+        HarnessRequest {
+            id: "show-v2".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.show".into(),
+            params: json!({
+                "id": page_id,
+                "path": src_v2.to_string_lossy(),
+                "title": "Store Screenshots v2",
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["page"]["id"].as_str(), Some(page_id.as_str()));
+    assert_eq!(
+        updated["shared"]["url"].as_str(),
+        Some(shared.url.as_str()),
+        "updating by id must keep the same share URL"
+    );
+
+    wait_until(|| state.locked().puts >= 2).await;
+    assert_eq!(
+        state.locked().stored.len(),
+        1,
+        "updating a shared artifact must not create a second shareId"
+    );
+    let v2_payload = open_stored_json(&state, &link_id, &key);
+    assert!(
+        v2_payload["html"]
+            .as_str()
+            .unwrap()
+            .contains("v2 updated snapshot"),
+        "existing link must decrypt to v2 HTML: {v2_payload}"
+    );
+    assert_eq!(v2_payload["title"].as_str(), Some("Store Screenshots v2"));
+
+    // page(action: "list", id:) reports the exact same share URL.
+    let listed = list_pages(
+        &core,
+        &HarnessRequest {
+            id: "list-1".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.list".into(),
+            params: json!({ "id": page_id }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed["page"]["shared"]["url"].as_str(),
+        Some(shared.url.as_str())
+    );
+
+    uploader.abort();
+}
+
+#[tokio::test]
+async fn ui_share_and_mcp_page_share_use_one_canonical_share_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(ServerState::default()));
+    let base = stand_in_server(state.clone()).await;
+    let core = signed_in_core(dir.path(), &base);
+
+    // Case 1: UI shares via SharePage; MCP shares via page_share(id:) and page_share(path:).
+    let src_a = dir.path().join("report-a.html");
+    std::fs::write(&src_a, "<!doctype html><body><p>alpha v1</p></body>").unwrap();
+    let shown_a = show_page(&core, show_request("/proj", "agent-1", &src_a, "Report A"))
+        .await
+        .unwrap();
+    let id_a = shown_a["page"]["id"].as_str().unwrap().to_owned();
+
+    let ui_shared = share_page(
+        &core,
+        SharePageParams {
+            id: id_a.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mcp_by_id = share_page_tool(
+        &core,
+        &HarnessRequest {
+            id: "share-id".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.share".into(),
+            params: json!({ "id": id_a }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_by_id["url"].as_str(), Some(ui_shared.url.as_str()));
+
+    std::fs::write(&src_a, "<!doctype html><body><p>alpha v2</p></body>").unwrap();
+    let mcp_by_path = share_page_tool(
+        &core,
+        &HarnessRequest {
+            id: "share-path".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.share".into(),
+            params: json!({ "path": src_a.to_string_lossy() }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mcp_by_path["url"].as_str(),
+        Some(ui_shared.url.as_str()),
+        "sharing the artifact's source path must reuse the UI share link"
+    );
+    let (link_a, key_a) = parse_share_url(&ui_shared.url);
+    let decrypted_a = open_stored_json(&state, &link_a, &key_a);
+    assert!(decrypted_a["html"].as_str().unwrap().contains("alpha v2"));
+    assert_eq!(state.locked().stored.len(), 1);
+
+    // Case 2: Source file shared first via deliverable_shares (page_share(path:)), then shown and
+    // shared via UI SharePage — must adopt the existing shareId instead of creating a split share.
+    let src_b = dir.path().join("report-b.html");
+    std::fs::write(&src_b, "<!doctype html><body><p>beta v1</p></body>").unwrap();
+    let path_first = share_page_tool(
+        &core,
+        &HarnessRequest {
+            id: "share-b-path".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.share".into(),
+            params: json!({ "path": src_b.to_string_lossy() }),
+        },
+    )
+    .await
+    .unwrap();
+    let path_first_url = path_first["url"].as_str().unwrap().to_owned();
+
+    let shown_b = show_page(&core, show_request("/proj", "agent-1", &src_b, "Report B"))
+        .await
+        .unwrap();
+    let id_b = shown_b["page"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        shown_b["shared"]["url"].as_str(),
+        Some(path_first_url.as_str()),
+        "page_show should unify an existing deliverable share for its source file"
+    );
+
+    let ui_shared_b = share_page(
+        &core,
+        SharePageParams {
+            id: id_b.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ui_shared_b.url, path_first_url);
+    assert_eq!(state.locked().stored.len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_page_share_with_share_id_updates_target_in_place_and_rejects_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(ServerState::default()));
+    let base = stand_in_server(state.clone()).await;
+    let core = signed_in_core(dir.path(), &base);
+
+    // Create two artifacts so we have a known shareId S1 recorded in page_shares and a separate
+    // shareId S2 recorded on the target artifact (reproducing a split-share state).
+    let src_s1 = dir.path().join("orig.html");
+    std::fs::write(&src_s1, "<!doctype html><body><p>orig v1</p></body>").unwrap();
+    let shown_s1 = show_page(&core, show_request("/proj", "agent-orig", &src_s1, "Orig"))
+        .await
+        .unwrap();
+    let orig_page_id = shown_s1["page"]["id"].as_str().unwrap().to_owned();
+    let s1 = share_page(
+        &core,
+        SharePageParams {
+            id: orig_page_id,
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (s1_id, s1_key) = parse_share_url(&s1.url);
+
+    let src_target = dir.path().join("target.html");
+    std::fs::write(&src_target, "<!doctype html><body><p>target v2</p></body>").unwrap();
+    let shown_target = show_page(
+        &core,
+        show_request("/proj", "agent-1", &src_target, "Target"),
+    )
+    .await
+    .unwrap();
+    let target_page_id = shown_target["page"]["id"].as_str().unwrap().to_owned();
+    let s2 = share_page(
+        &core,
+        SharePageParams {
+            id: target_page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (s2_id, _) = parse_share_url(&s2.url);
+    assert_ne!(s1_id, s2_id);
+
+    // Explicit page(action: "share", id:, shareId: s1_id) must honor s1_id and overwrite s1_id
+    // in place with target_page_id's HTML encrypted under s1_key.
+    let updated = share_page_tool(
+        &core,
+        &HarnessRequest {
+            id: "explicit-share".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.share".into(),
+            params: json!({
+                "id": target_page_id,
+                "shareId": s1_id,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["shareId"].as_str(), Some(s1_id.as_str()));
+    assert_eq!(updated["url"].as_str(), Some(s1.url.as_str()));
+    let decrypted = open_stored_json(&state, &s1_id, &s1_key);
+    assert!(
+        decrypted["html"].as_str().unwrap().contains("target v2"),
+        "explicit shareId must update target snapshot in place: {decrypted}"
+    );
+
+    // page_list(id:) now reflects s1 as the canonical share for target_page_id.
+    let listed = list_pages(
+        &core,
+        &HarnessRequest {
+            id: "list-target".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.list".into(),
+            params: json!({ "id": target_page_id }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed["page"]["shared"]["url"].as_str(),
+        Some(s1.url.as_str())
+    );
+
+    // Passing an unknown shareId must fail clearly instead of silently creating a new link.
+    let puts_before = state.locked().puts;
+    let err = share_page_tool(
+        &core,
+        &HarnessRequest {
+            id: "unknown-share".into(),
+            project: "/proj".into(),
+            agent_id: Some("agent-1".into()),
+            method: "page.share".into(),
+            params: json!({
+                "id": target_page_id,
+                "shareId": "AAAAAAAAAAAAAAAAAAAAAA",
+            }),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("AAAAAAAAAAAAAAAAAAAAAA"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        state.locked().puts,
+        puts_before,
+        "unknown shareId must not upload or mint a new share"
     );
 }

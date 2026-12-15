@@ -42,6 +42,41 @@ const MAX_MEDIA_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const SYNC_WAIT: Duration = Duration::from_secs(10);
 const LIST_WAIT: Duration = Duration::from_secs(3);
 const FETCH_WAIT: Duration = Duration::from_secs(5);
+const SHARE_WAIT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SyncedShare {
+    pub id: String,
+    pub key: String,
+    #[serde(default)]
+    pub told: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SyncPageShareParams {
+    pub page_id: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<SyncedShare>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FindPageShareParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +132,8 @@ struct PageMeta {
     root_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ask: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    share: Option<SyncedShare>,
 }
 
 /// Pushes a page just shown here to the team's lead host, owner host, and the project's home host.
@@ -718,12 +755,19 @@ pub(crate) fn merge_listed(
             .entry(page.id.clone())
             .and_modify(|(is_local, existing)| {
                 if !*is_local && page.shown_at > existing.shown_at {
+                    let prev_shared = existing.shared.clone();
                     *existing = page.clone();
+                    if existing.shared.is_none() {
+                        existing.shared = prev_shared;
+                    }
                 } else {
                     existing.versions = existing.versions.max(page.versions);
                     existing.version = existing.version.max(page.version);
                     if existing.latest_id.is_empty() {
                         existing.latest_id = page.latest_id.clone();
+                    }
+                    if existing.shared.is_none() {
+                        existing.shared = page.shared.clone();
                     }
                     existing.pinned |= page.pinned;
                     if existing.shared.is_none() {
@@ -794,6 +838,248 @@ pub(crate) fn merge_listed(
     merged.sort_by_key(|page| (!page.pinned, Reverse(page.shown_at)));
     merged.truncate(limit);
     merged
+}
+
+/// Broadcasts a canonical page share (or its removal when `share` is `None`) to reachable linked
+/// hosts so UI and remote agents always update the same `/p/<id>#<key>` link.
+pub(crate) async fn sync_share_to_linked_hosts(
+    core: &Arc<Core>,
+    page_id: &str,
+    agent: &str,
+    title: &str,
+    share: Option<page_index::Link>,
+) {
+    let hosts: Vec<String> = core
+        .remote()
+        .links()
+        .into_iter()
+        .filter(|link| core.hosts().reachable(&link.id))
+        .map(|link| link.id)
+        .collect();
+    if hosts.is_empty() {
+        return;
+    }
+    let payload = SyncPageShareParams {
+        page_id: page_id.to_owned(),
+        agent: agent.to_owned(),
+        title: title.to_owned(),
+        share: share.map(|link| SyncedShare {
+            id: link.id,
+            key: link.key,
+            told: link.told,
+        }),
+    };
+    let params = params_of::<asks::SyncPageShare>(&payload);
+    let mut sends = JoinSet::new();
+    for host in hosts {
+        let (core, params) = (core.clone(), params.clone());
+        sends.spawn(async move {
+            let _ = tokio::time::timeout(
+                SHARE_WAIT,
+                ask(
+                    &core,
+                    &host,
+                    asks::SyncPageShare::METHOD,
+                    params,
+                    None,
+                    SHARE_WAIT,
+                ),
+            )
+            .await;
+        });
+    }
+    let until = tokio::time::Instant::now() + SHARE_WAIT;
+    while tokio::time::timeout_at(until, sends.join_next())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {}
+    sends.abort_all();
+}
+
+/// Records or clears a page share pushed by a linked host.
+pub(super) async fn sync_share_here(core: &Arc<Core>, params: SyncPageShareParams) -> Answer {
+    if core.config().data_dir.is_none() {
+        return Ok(Value::Null);
+    }
+    let index = core.harness().page_index.clone();
+    match params.share {
+        Some(synced) => {
+            let link = page_index::Link {
+                id: synced.id,
+                key: synced.key,
+                theme: String::new(),
+                told: synced.told,
+            };
+            let updated = blocking(move || {
+                index
+                    .record_synced_share(&params.page_id, &params.agent, &params.title, &link)
+                    .map_err(crate::server::CoreError::from)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            if updated {
+                core.changed(What::Read(Topic::Pages));
+            }
+        }
+        None => {
+            let removed = blocking(move || {
+                index
+                    .drop_synced_share(&params.page_id, &params.agent, &params.title)
+                    .map_err(crate::server::CoreError::from)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            if let Some(link_id) = removed {
+                core.harness().page_shares.forget_gate(&link_id);
+                core.changed(What::Read(Topic::Pages));
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// Queries reachable linked hosts for an existing share link by `share_id`, `page_id`, or
+/// `(agent, title)`.
+pub(crate) async fn find_share_elsewhere(
+    core: &Arc<Core>,
+    query: FindPageShareParams,
+) -> Option<page_index::Link> {
+    let hosts: Vec<String> = core
+        .remote()
+        .links()
+        .into_iter()
+        .filter(|link| core.hosts().reachable(&link.id))
+        .map(|link| link.id)
+        .collect();
+    if hosts.is_empty() {
+        return None;
+    }
+    let params = params_of::<asks::FindPageShare>(&query);
+    let mut asks = JoinSet::new();
+    for host in hosts {
+        let (core, params) = (core.clone(), params.clone());
+        asks.spawn(async move {
+            let value = tokio::time::timeout(
+                SHARE_WAIT,
+                ask(
+                    &core,
+                    &host,
+                    asks::FindPageShare::METHOD,
+                    params,
+                    None,
+                    SHARE_WAIT,
+                ),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            serde_json::from_value::<Option<SyncedShare>>(value)
+                .ok()
+                .flatten()
+        });
+    }
+    let until = tokio::time::Instant::now() + SHARE_WAIT;
+    let mut found = None;
+    while let Ok(Some(done)) = tokio::time::timeout_at(until, asks.join_next()).await {
+        if let Ok(Some(synced)) = done {
+            found = Some(page_index::Link {
+                id: synced.id,
+                key: synced.key,
+                theme: String::new(),
+                told: synced.told,
+            });
+            break;
+        }
+    }
+    asks.abort_all();
+    found
+}
+
+/// Answers a linked host's `FindPageShare` lookup from this host's local share tables.
+pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParams) -> Answer {
+    if core.config().data_dir.is_none() {
+        return Ok(Value::Null);
+    }
+    let index = core.harness().page_index.clone();
+    let found = blocking(move || {
+        if let Some(share_id) = params
+            .share_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(link) = index
+                .share_by_id(share_id)
+                .map_err(crate::server::CoreError::from)?
+            {
+                return Ok(Some(SyncedShare {
+                    id: link.id,
+                    key: link.key,
+                    told: link.told,
+                }));
+            }
+            if let Some(stored) = index
+                .deliverable_share_by_id(share_id)
+                .map_err(crate::server::CoreError::from)?
+            {
+                return Ok(Some(SyncedShare {
+                    id: stored.share_id,
+                    key: stored.key,
+                    told: stored.told,
+                }));
+            }
+            return Ok(None);
+        }
+        if let Some(page_id) = params
+            .page_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(link) = index
+                .share_of(page_id)
+                .map_err(crate::server::CoreError::from)?
+            {
+                return Ok(Some(SyncedShare {
+                    id: link.id,
+                    key: link.key,
+                    told: link.told,
+                }));
+            }
+            let key = format!("page:{page_id}");
+            if let Some(stored) = index
+                .deliverable_share_by_key(&key)
+                .map_err(crate::server::CoreError::from)?
+            {
+                return Ok(Some(SyncedShare {
+                    id: stored.share_id,
+                    key: stored.key,
+                    told: stored.told,
+                }));
+            }
+        }
+        if let (Some(agent), Some(title)) = (
+            params.agent.as_deref(),
+            params.title.as_deref().filter(|t| !t.is_empty()),
+        ) {
+            if let Some(link) = index
+                .share_by_group(agent, title)
+                .map_err(crate::server::CoreError::from)?
+            {
+                return Ok(Some(SyncedShare {
+                    id: link.id,
+                    key: link.key,
+                    told: link.told,
+                }));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    serde_json::to_value(found).map_err(|error| error.to_string())
 }
 
 fn sync_targets(
@@ -879,6 +1165,17 @@ fn build_meta(
     } else {
         project_repo_markers(core, project)
     };
+    let share = core
+        .harness()
+        .page_index
+        .share_of(id)
+        .ok()
+        .flatten()
+        .map(|link| SyncedShare {
+            id: link.id,
+            key: link.key,
+            told: link.told,
+        });
     PageMeta {
         id: id.to_owned(),
         title: title.to_owned(),
@@ -887,6 +1184,7 @@ fn build_meta(
         project_identity,
         root_commit,
         ask: ask_num,
+        share,
     }
 }
 
@@ -1020,6 +1318,17 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
                 "sikemux core: synced page {} was not indexed: {error}",
                 meta.id
             );
+        }
+    }
+    if let Some(share) = &meta.share {
+        if index.share_of(&meta.id).ok().flatten().is_none() {
+            let link = page_index::Link {
+                id: share.id.clone(),
+                key: share.key.clone(),
+                theme: String::new(),
+                told: share.told,
+            };
+            let _ = index.record_synced_share(&meta.id, &meta.agent, &meta.title, &link);
         }
     }
     if notify_chief && !meta.agent.is_empty() {

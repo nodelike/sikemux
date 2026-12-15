@@ -227,6 +227,8 @@ pub struct SharePageParams {
     pub told: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub theme: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -275,6 +277,8 @@ pub struct ShareDeliverableParams {
     pub told: bool,
     #[serde(default = "default_true")]
     pub strip_speaker_notes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
