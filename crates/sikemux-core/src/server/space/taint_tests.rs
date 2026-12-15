@@ -10,22 +10,36 @@ fn shared_promotion_allows_verified_page_ids_and_blocks_real_hex_secrets() {
     let artifact_payload =
         format!(r#"{{"artifactId":"{page_id}","summary":"Live Browser Tab Streaming to Mobile"}}"#);
     assert!(taint
-        .check_shared_promotion(None, &artifact_payload, &artifact_payload, "project", known)
+        .check_shared_promotion(
+            None,
+            &artifact_payload,
+            &artifact_payload,
+            None,
+            "project",
+            known,
+        )
         .is_ok());
 
     let path_payload = format!(r#"{{"ref":"pages/{page_id}.html"}}"#);
     assert!(taint
-        .check_shared_promotion(None, &path_payload, &path_payload, "project", known)
+        .check_shared_promotion(None, &path_payload, &path_payload, None, "project", known)
         .is_ok());
 
     let secret_payload = format!(r#"{{"apiKeyRef":"{unknown_hex}"}}"#);
     assert!(taint
-        .check_shared_promotion(None, &secret_payload, &secret_payload, "project", known)
+        .check_shared_promotion(
+            None,
+            &secret_payload,
+            &secret_payload,
+            None,
+            "project",
+            known,
+        )
         .is_err());
 
     let mixed_payload = format!(r#"{{"artifactId":"{page_id}","leaked":"{unknown_hex}"}}"#);
     assert!(taint
-        .check_shared_promotion(None, &mixed_payload, &mixed_payload, "project", known)
+        .check_shared_promotion(None, &mixed_payload, &mixed_payload, None, "project", known)
         .is_err());
 }
 
@@ -41,7 +55,7 @@ fn shared_promotion_allows_design_tokens_and_sikemux_ids_and_reports_category_wi
         "notes": "Surface token: #0b0b0d, border token: --surface-raised, hover token: rgba(255, 255, 255, 0.06), accent token: var(--surface-active, #1e1e21)"
     }"#;
     assert!(taint
-        .check_shared_promotion(None, design_spec, design_spec, "project", none_known)
+        .check_shared_promotion(None, design_spec, design_spec, None, "project", none_known)
         .is_ok());
 
     let assigned_secret = "prod_live_k8x9m2p4";
@@ -51,6 +65,7 @@ fn shared_promotion_allows_design_tokens_and_sikemux_ids_and_reports_category_wi
             None,
             &assignment_payload,
             &assignment_payload,
+            None,
             "project",
             none_known,
         )
@@ -65,6 +80,7 @@ fn shared_promotion_allows_design_tokens_and_sikemux_ids_and_reports_category_wi
             None,
             &prefix_payload,
             &prefix_payload,
+            None,
             "project",
             none_known,
         )
@@ -75,10 +91,105 @@ fn shared_promotion_allows_design_tokens_and_sikemux_ids_and_reports_category_wi
     let hex_secret = "9f4c12ab83de7650123456789abcdef0";
     let hex_payload = format!(r#"{{"raw":"{hex_secret}"}}"#);
     let hex_err = taint
-        .check_shared_promotion(None, &hex_payload, &hex_payload, "project", none_known)
+        .check_shared_promotion(
+            None,
+            &hex_payload,
+            &hex_payload,
+            None,
+            "project",
+            none_known,
+        )
         .unwrap_err();
     assert!(hex_err.contains("(high_entropy_key)"));
     assert!(!hex_err.contains(hex_secret));
+}
+
+#[test]
+fn shared_promotion_exempts_preexisting_tokens_but_blocks_new_secrets_and_known_keys() {
+    let taint = TaintRegistry::default();
+    let pruned_page_id = "7ac43cdc1234567890abcdef12345678";
+    let new_unknown_hex = "9f4c12ab83de7650123456789abcdef0";
+    let mutated_page_id = "7ac43cdc1234567890abcdef12345679";
+    let never_known = |_: &str| false;
+
+    let existing = format!(
+        r#"{{"tracks":[{{"id":30,"artifact":"{pruned_page_id}","notes":"line1\n{pruned_page_id}"}}]}}"#
+    );
+
+    // Updating an unrelated field while preserving the pruned/non-local page ID succeeds.
+    let updated_ok = format!(
+        r#"{{"tracks":[{{"id":30,"artifact":"{pruned_page_id}","notes":"line1\n{pruned_page_id}"}},{{"id":31,"summary":"Added track"}}]}}"#
+    );
+    assert!(taint
+        .check_shared_promotion(
+            None,
+            &updated_ok,
+            &updated_ok,
+            Some(&existing),
+            "project",
+            never_known,
+        )
+        .is_ok());
+
+    // Newly introduced unknown 32-char hex token is still blocked.
+    let added_hex = format!(
+        r#"{{"tracks":[{{"id":30,"artifact":"{pruned_page_id}"}},{{"id":31,"token":"{new_unknown_hex}"}}]}}"#
+    );
+    assert!(taint
+        .check_shared_promotion(
+            None,
+            &added_hex,
+            &added_hex,
+            Some(&existing),
+            "project",
+            never_known,
+        )
+        .is_err());
+
+    // Mutating a pre-existing page ID by even 1 character makes it a new token -> blocked.
+    let mutated = format!(r#"{{"tracks":[{{"id":30,"artifact":"{mutated_page_id}"}}]}}"#);
+    assert!(taint
+        .check_shared_promotion(
+            None,
+            &mutated,
+            &mutated,
+            Some(&existing),
+            "project",
+            never_known,
+        )
+        .is_err());
+
+    // Newly introduced real secret (known prefix, PEM, password=) is still blocked.
+    let added_api_key = format!(
+        r#"{{"tracks":[{{"id":30,"artifact":"{pruned_page_id}"}}],"key":"sk-live-1234567890abcdef123456"}}"#
+    );
+    assert!(taint
+        .check_shared_promotion(
+            None,
+            &added_api_key,
+            &added_api_key,
+            Some(&existing),
+            "project",
+            never_known,
+        )
+        .is_err());
+
+    // Even if a known secret prefix somehow existed before, it is NEVER exempted.
+    let existing_with_known_secret = r#"{"leaked":"sk-live-1234567890abcdef123456"}"#;
+    assert!(taint
+        .check_shared_promotion(
+            None,
+            existing_with_known_secret,
+            existing_with_known_secret,
+            Some(existing_with_known_secret),
+            "project",
+            never_known,
+        )
+        .is_err());
+
+    // Candidate extraction skips pre-existing IDs and returns only newly added 32-char hex IDs.
+    let candidates = unknown_page_id_candidates(&added_hex, Some(&existing));
+    assert_eq!(candidates, vec![new_unknown_hex.to_owned()]);
 }
 
 #[test]

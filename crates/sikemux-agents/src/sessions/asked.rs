@@ -570,6 +570,18 @@ fn is_secret_shaped_value(val: &str, allow_css_token: bool) -> bool {
     false
 }
 
+pub fn is_secret_token_char(c: char) -> bool {
+    is_token_char(c)
+}
+
+pub fn is_known_secret_key(token: &str) -> bool {
+    known_key(token)
+}
+
+pub fn is_high_entropy_key(token: &str) -> bool {
+    !known_key(token) && long_key(token)
+}
+
 fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "_-+=".contains(c)
 }
