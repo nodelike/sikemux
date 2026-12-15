@@ -50,7 +50,7 @@ pub async fn image(data_dir: &Path, input: ImageRef) -> GithubResult<String> {
     .await?;
     if !response.status().is_success() {
         let account = token_owner.get().map_or("", String::as_str);
-        return Err(client::failure(account, response).await);
+        return Err(client::failure(account, "media", response).await);
     }
     images::read_image(response).await
 }

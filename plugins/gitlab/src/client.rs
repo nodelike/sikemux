@@ -19,6 +19,7 @@ pub static HTTP: Http<Gitlab> = Http::with_limits(
     LimitHeaders {
         remaining: Some("ratelimit-remaining"),
         reset: Some("ratelimit-reset"),
+        resource: None,
     },
 );
 pub static API: Calls<Gitlab> = Calls::new();
