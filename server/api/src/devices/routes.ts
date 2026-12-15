@@ -21,7 +21,13 @@ import { removeDevice } from "./removal.ts";
 export function deviceRoutes(
   services: Pick<
     Services,
-    "database" | "verifier" | "limiter" | "clerk" | "push" | "join"
+    | "database"
+    | "verifier"
+    | "limiter"
+    | "clerk"
+    | "push"
+    | "join"
+    | "extension"
   >,
 ) {
   const {
@@ -29,6 +35,7 @@ export function deviceRoutes(
     verifier,
     limiter,
     clerk,
+    extension,
   } = services;
 
   return (
@@ -56,6 +63,7 @@ export function deviceRoutes(
             db,
             c.get("identity"),
             registration,
+            extension,
           );
           c.get("log").info(
             { key: row.key, role: row.role, added },
@@ -86,14 +94,18 @@ export function deviceRoutes(
                 sessionId !== undefined && device.clerk_session_id === sessionId
                   ? ("signed_out" as const)
                   : ("removed" as const);
-              await removeDevice(trx, {
-                userId,
-                key,
-                reason,
-                actor: `user:${userId}`,
-                detail: { via },
-                endsSession: clerk !== null,
-              });
+              await removeDevice(
+                trx,
+                {
+                  userId,
+                  key,
+                  reason,
+                  actor: `user:${userId}`,
+                  detail: { via },
+                  endsSession: clerk !== null,
+                },
+                extension,
+              );
               const signOut =
                 clerk && device.role === "host" && reason === "removed"
                   ? await signOutAfterHostRemoval(

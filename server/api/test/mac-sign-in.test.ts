@@ -160,7 +160,7 @@ it("refuses a Mac sign-in until a host removal has signed the account out and it
   await database.pool.query(
     "update host_removal_sign_outs set clerk_retry_at = now()",
   );
-  await sweepClerk(database.db, clerk, null, log);
+  await sweepClerk(database.db, clerk, log);
   expect((await trade()).status).toBe(401);
 
   await database.pool.query(
@@ -429,7 +429,7 @@ it("keeps a Mac sign-in waiting out a removed phone's session after the phone si
     "This account was just signed out somewhere. Try again in 11 minutes.",
   );
   await database.pool.query("update ended_sessions set clerk_retry_at = now()");
-  await sweepClerk(database.db, clerk, null, log);
+  await sweepClerk(database.db, clerk, log);
   expect(clerk.revoked).toEqual(["sess_phone"]);
   expect((await tradeCode(app)).status).toBe(401);
 
@@ -482,7 +482,7 @@ it("finishes `sikemux login` codes a Mac signed in just before a removed phone's
   };
   expect((await approvedAndFinished()).status).toBe(201);
   await database.pool.query("update ended_sessions set clerk_retry_at = now()");
-  await sweepClerk(database.db, clerk, null, log);
+  await sweepClerk(database.db, clerk, log);
   expect((await approvedAndFinished()).status).toBe(201);
 });
 

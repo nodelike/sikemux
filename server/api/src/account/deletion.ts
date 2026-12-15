@@ -1,21 +1,16 @@
 import release from "@sikemux/protocol/release.json" with { type: "json" };
-import { sql, type Kysely, type Transaction } from "kysely";
+import { sql, type Kysely } from "kysely";
 
 import { audit, type Actor } from "../audit.ts";
 import type { Tables } from "../db.ts";
 import { removeDevice } from "../devices/removal.ts";
-import { holdsOpenSubscriptions } from "../billing/deleted.ts";
-import { payerLeft } from "../billing/payer.ts";
 import { appendEvent, notifyAccount } from "../events/log.ts";
-import { conflict } from "../http.ts";
+import type { ServerExtension } from "../extension.ts";
 import type { Logger } from "../log.ts";
-import { membersOf, orgsChanged } from "../orgs/shared.ts";
-import { dropUnshared } from "../orgvault/projects.ts";
 import { endAccountPages } from "../pages/store.ts";
 import { retryLater } from "../retry.ts";
 import { removePageFiles, type StashFiles } from "../stash/files.ts";
 import { endSessionInClerk, type ClerkBackend } from "./clerk.ts";
-import { dropSeatProofs } from "./proofs.ts";
 
 /**
  * How long a deleted account can still be restored. Then the sign-in is deleted in Clerk and
@@ -60,6 +55,7 @@ export async function markDeleted(
   db: Kysely<Tables>,
   { userId, actor, via, deletedInClerk }: DeletionRequest,
   stash: StashFiles | null = null,
+  extension?: ServerExtension,
 ): Promise<Deletion> {
   const { deletion, storedPages } = await db
     .transaction()
@@ -89,16 +85,19 @@ export async function markDeleted(
         };
       }
 
-      const orgs = await leaveOrgs(trx, userId, actor, {
-        handOver: deletedInClerk,
-      });
+      const extraDetail = extension?.onBeforeDeleteAccount
+        ? await extension.onBeforeDeleteAccount(trx, userId, actor, {
+            handOver: deletedInClerk,
+          })
+        : {};
+      const openSubscriptions = extension?.hasOpenSubscriptions
+        ? await extension.hasOpenSubscriptions(trx, userId)
+        : false;
       const marked = await trx
         .updateTable("users")
         .set({
           billing_attempts: 0,
-          billing_retry_at: (await holdsOpenSubscriptions(trx, userId))
-            ? sql<Date>`now()`
-            : null,
+          billing_retry_at: openSubscriptions ? sql<Date>`now()` : null,
           deleted_at: sql<Date>`now()`,
           purge_after: sql<Date>`now() + make_interval(days => ${PURGE_AFTER_DAYS})`,
           clerk_deleted_at: deletedInClerk ? sql<Date>`now()` : null,
@@ -118,18 +117,22 @@ export async function markDeleted(
         .orderBy("created_at")
         .execute();
       for (const { key } of devices)
-        await removeDevice(trx, {
-          userId,
-          key,
-          reason: "account_deleted",
-          actor,
-        });
+        await removeDevice(
+          trx,
+          {
+            userId,
+            key,
+            reason: "account_deleted",
+            actor,
+          },
+          extension,
+        );
       await appendEvent(trx, { userId, type: "account.deleted" });
       await audit(trx, {
         userId,
         actor,
         action: "account.deletion_requested",
-        detail: { via, devices: devices.length, ...orgs },
+        detail: { via, devices: devices.length, ...extraDetail },
       });
       if (deletedInClerk) await auditClerkDeletion(trx, userId, actor);
       return {
@@ -146,102 +149,13 @@ export async function markDeleted(
 }
 
 /**
- * Takes the person out of every org they share with others. An org's only owner is refused,
- * unless `handOver`, when the org passes to its longest-standing admin, else member. An org they
- * are alone in stays theirs, with its pending invites revoked, until it is erased with them.
- */
-async function leaveOrgs(
-  trx: Transaction<Tables>,
-  userId: string,
-  actor: Actor,
-  { handOver }: { handOver: boolean },
-) {
-  const why = "account_deleted";
-  const memberships = await trx
-    .selectFrom("org_users")
-    .select("org_id")
-    .where("user_id", "=", userId)
-    .orderBy("org_id")
-    .execute();
-  const counts = { orgsLeft: 0, orgsHandedOver: 0, orgsKept: 0 };
-  for (const { org_id: orgId } of memberships) {
-    await trx
-      .selectFrom("orgs")
-      .select("id")
-      .where("id", "=", orgId)
-      .forUpdate()
-      .execute();
-    const members = await trx
-      .selectFrom("org_users")
-      .select(["user_id", "role"])
-      .where("org_id", "=", orgId)
-      .orderBy("joined_at")
-      .orderBy("user_id")
-      .execute();
-    const others = members.filter((member) => member.user_id !== userId);
-    if (!others.length) {
-      await trx
-        .updateTable("org_invites")
-        .set({ revoked_at: sql<Date>`now()` })
-        .where("org_id", "=", orgId)
-        .where("accepted_at", "is", null)
-        .where("revoked_at", "is", null)
-        .execute();
-      counts.orgsKept += 1;
-      continue;
-    }
-    const mine = members.find((member) => member.user_id === userId);
-    if (mine?.role === "owner" && !others.some((o) => o.role === "owner")) {
-      if (!handOver)
-        throw conflict(
-          "You are the only owner of an org with other members: make one of them an owner first.",
-        );
-      const heir = others.find((o) => o.role === "admin") ?? others[0];
-      if (heir) {
-        await trx
-          .updateTable("org_users")
-          .set({ role: "owner" })
-          .where("org_id", "=", orgId)
-          .where("user_id", "=", heir.user_id)
-          .execute();
-        await audit(trx, {
-          userId: heir.user_id,
-          actor,
-          action: "org.role_changed",
-          subject: orgId,
-          detail: { from: heir.role, to: "owner", why },
-        });
-      }
-      counts.orgsHandedOver += 1;
-    }
-    await trx
-      .deleteFrom("org_users")
-      .where("org_id", "=", orgId)
-      .where("user_id", "=", userId)
-      .execute();
-    await payerLeft(trx, orgId, userId);
-    await dropSeatProofs(trx, orgId, [userId]);
-    await dropUnshared(trx, orgId);
-    await audit(trx, {
-      userId,
-      actor,
-      action: "org.left",
-      subject: orgId,
-      detail: { role: mine?.role, why },
-    });
-    await orgsChanged(trx, await membersOf(trx, orgId));
-    counts.orgsLeft += 1;
-  }
-  return counts;
-}
-
-/**
  * Takes back a deletion while the sign-in is still in Clerk. Devices removed by the deletion stay
  * removed: each signs in again. Returns false when Clerk has already deleted the sign-in.
  */
 export async function restoreAccount(
   db: Kysely<Tables>,
   userId: string,
+  extension?: ServerExtension,
 ): Promise<boolean> {
   return db.transaction().execute(async (trx) => {
     const user = await trx
@@ -252,13 +166,11 @@ export async function restoreAccount(
       .executeTakeFirst();
     if (!user?.deleted_at) return true;
     if (user.clerk_deleted_at) return false;
-    const folded = await trx
-      .selectFrom("account_folds")
-      .select("id")
-      .where("from_user", "=", userId)
-      .where("done_at", "is not", null)
-      .executeTakeFirst();
-    if (folded) return false;
+    if (
+      extension?.canRestoreAccount &&
+      !(await extension.canRestoreAccount(trx, userId))
+    )
+      return false;
     await trx
       .updateTable("users")
       .set({

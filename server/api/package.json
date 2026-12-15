@@ -2,6 +2,12 @@
   "name": "@sikemux/api",
   "private": true,
   "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts",
+    "./test/*": "./test/*.ts",
+    "./migrations": "./migrations"
+  },
   "scripts": {
     "dev": "node --env-file-if-exists=.env --watch src/main.ts",
     "stand-in-clerk": "node dev/stand-in-clerk.ts",

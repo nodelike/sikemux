@@ -18,11 +18,23 @@ const LOCK = 73_550_401;
 
 /** Reads `0001_name.sql`, `0002_name.sql`, … and refuses gaps, repeats and stray files. */
 export async function readMigrations(dir: string): Promise<Migration[]> {
-  const files = (await readdir(dir))
-    .filter((file) => !file.startsWith("."))
-    .sort();
+  return readMigrationDirs([dir]);
+}
+
+/** Reads sequentially numbered SQL migrations across one or more directories (core then extensions). */
+export async function readMigrationDirs(
+  dirs: readonly string[],
+): Promise<Migration[]> {
+  const entries: { file: string; fullPath: string }[] = [];
+  for (const dir of dirs) {
+    const files = (await readdir(dir))
+      .filter((file) => !file.startsWith("."))
+      .sort();
+    for (const file of files) entries.push({ file, fullPath: join(dir, file) });
+  }
+  entries.sort((a, b) => a.file.localeCompare(b.file));
   const migrations: Migration[] = [];
-  for (const file of files) {
+  for (const { file, fullPath } of entries) {
     const match = FILE.exec(file);
     if (!match?.[1] || !match[2])
       throw new Error(`${file} is not named like 0001_create_users.sql`);
@@ -32,7 +44,7 @@ export async function readMigrations(dir: string): Promise<Migration[]> {
         `${file} should be number ${String(migrations.length + 1).padStart(4, "0")}`,
       );
     }
-    const sql = await readFile(join(dir, file), "utf8");
+    const sql = await readFile(fullPath, "utf8");
     const checksum = createHash("sha256").update(sql).digest("hex");
     migrations.push({ version, name: match[2], sql, checksum });
   }

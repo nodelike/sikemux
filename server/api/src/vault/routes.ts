@@ -74,7 +74,11 @@ export function vaultRoutes({
   verifier,
   limiter,
   stash,
-}: Pick<Services, "database" | "verifier" | "limiter" | "stash">) {
+  extension,
+}: Pick<
+  Services,
+  "database" | "verifier" | "limiter" | "stash" | "extension"
+>) {
   const asHost = requireIdentity(verifier, db, { accept: ["host"] });
   const asUploadingHost = requireIdentity(verifier, db, {
     accept: ["host"],
@@ -117,7 +121,12 @@ export function vaultRoutes({
       asHost,
       perUser(limiter, "vault-pq-key", 30),
       async (c) => {
-        await setVaultPqKey(db, asker(c), await readBody(c, "VaultPqKeyPut"));
+        await setVaultPqKey(
+          db,
+          asker(c),
+          await readBody(c, "VaultPqKeyPut"),
+          extension,
+        );
         return c.body(null, 204);
       },
     )
@@ -183,7 +192,7 @@ export function vaultRoutes({
       "/personal",
       asHost,
       perUser(limiter, "vault-personal-get", 120),
-      async (c) => c.json(await personalState(db, asker(c))),
+      async (c) => c.json(await personalState(db, asker(c), extension)),
     )
     .put(
       "/personal/entries/:id",
@@ -193,7 +202,9 @@ export function vaultRoutes({
       async (c) => {
         const id = personalId(c);
         const body = await readBody(c, "VaultPersonalEntryPut");
-        return c.json(await putPersonalEntry(db, asker(c), id, body));
+        return c.json(
+          await putPersonalEntry(db, asker(c), id, body, extension),
+        );
       },
     )
     .delete(
@@ -222,12 +233,20 @@ export function vaultRoutes({
         const id = personalId(c);
         const revision = revisionOf(c, PERSONAL_REVISION);
         return c.json(
-          await putPersonalDoc(db, stored(), asker(c), id, revision, {
-            declared: Number(c.req.header("content-length") ?? 0),
-            body: c.req.raw.body ?? (async function* () {})(),
-            checkBody: c.get("checkBody"),
-            log: c.get("log"),
-          }),
+          await putPersonalDoc(
+            db,
+            stored(),
+            asker(c),
+            id,
+            revision,
+            {
+              declared: Number(c.req.header("content-length") ?? 0),
+              body: c.req.raw.body ?? (async function* () {})(),
+              checkBody: c.get("checkBody"),
+              log: c.get("log"),
+            },
+            extension,
+          ),
         );
       },
     )

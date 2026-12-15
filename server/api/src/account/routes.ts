@@ -10,10 +10,6 @@ import type { AuthEnv } from "../auth.ts";
 import { isWeb, requireIdentity, requireRecentSignIn } from "../auth.ts";
 import { notFound, readBody, readOptionalBody } from "../http.ts";
 import { perUser } from "../limits.ts";
-import { planOf } from "../billing/allowance.ts";
-import { makeDueCalls } from "../billing/calls.ts";
-import { endDeletedBilling } from "../billing/deleted.ts";
-import { teamAccess } from "../billing/team.ts";
 import { revokeAppleSignIn } from "./apple.ts";
 import { markDeleted, PURGE_AFTER_DAYS, restoreAccount } from "./deletion.ts";
 import { takeRemovals } from "./sign-ins.ts";
@@ -26,8 +22,8 @@ export function accountRoutes({
   clerk,
   appleSignIn: apple,
   push: { app },
-  billing: { provider, live },
   stash,
+  extension,
 }: Pick<
   Services,
   | "database"
@@ -36,9 +32,18 @@ export function accountRoutes({
   | "clerk"
   | "appleSignIn"
   | "push"
-  | "billing"
   | "stash"
+  | "extension"
 >) {
+  const planOfUser = (userId: string) =>
+    extension?.accountPlan
+      ? extension.accountPlan(db, userId)
+      : Promise.resolve("free" as const);
+  const teamOfUser = (userId: string) =>
+    extension?.accountTeamAccess
+      ? extension.accountTeamAccess(db, userId)
+      : Promise.resolve("shut" as const);
+
   return new Hono<AuthEnv>()
     .use(requireIdentity(verifier, db, { allowDeleted: true }))
     .get("/", async (c) => {
@@ -49,8 +54,8 @@ export function accountRoutes({
         .where("id", "=", userId)
         .executeTakeFirst();
       const [plan, team] = await Promise.all([
-        planOf(db, userId),
-        teamAccess(db, live, userId),
+        planOfUser(userId),
+        teamOfUser(userId),
       ]);
       const body: Account =
         user?.deleted_at && user.purge_after
@@ -73,18 +78,22 @@ export function accountRoutes({
     })
     .post("/restore", perUser(limiter, "restore-account", 10), async (c) => {
       const identity = c.get("identity");
-      if (!(await restoreAccount(db, identity.userId)))
+      if (!(await restoreAccount(db, identity.userId, extension)))
         throw notFound(
           "The account is already deleted and can no longer be restored.",
         );
       c.get("log").info("restored an account");
-      if (provider) await makeDueCalls(db, provider, c.get("log"));
+      await extension?.onAfterRestoreAccount?.(
+        db,
+        c.get("log"),
+        identity.userId,
+      );
       const body: Account = {
         status: "active",
         restorableDays: PURGE_AFTER_DAYS,
         staff: await isStaff(db, identity.userId),
-        plan: await planOf(db, identity.userId),
-        team: await teamAccess(db, live, identity.userId),
+        plan: await planOfUser(identity.userId),
+        team: await teamOfUser(identity.userId),
       };
       return c.json(body);
     })
@@ -121,10 +130,11 @@ export function accountRoutes({
             deletedInClerk: false,
           },
           stash,
+          extension,
         );
         const log = c.get("log");
         log.info({ at: deletion.requestedAt }, "deleted an account");
-        await endDeletedBilling(db, provider, log, identity.userId);
+        await extension?.onAfterDeleteAccount?.(db, log, identity.userId);
         await revokeAppleSignIn(db, apple, clerk, log, {
           userId: identity.userId,
           code: request?.appleAuthorizationCode,

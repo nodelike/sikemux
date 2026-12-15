@@ -25,9 +25,10 @@ export function hostSignInRoutes({
   limiter,
   appOrigin,
   places,
+  extension,
 }: Pick<
   Services,
-  "database" | "verifier" | "limiter" | "appOrigin" | "places"
+  "database" | "verifier" | "limiter" | "appOrigin" | "places" | "extension"
 >) {
   const perAddress = (name: string, perMinute: number) =>
     limit<AuthEnv>(limiter, name, perMinute, clientAddress);
@@ -99,7 +100,11 @@ export function hostSignInRoutes({
       })
       .post("/finish", perAddress("host-sign-in-finish", 10), async (c) => {
         const finish = await readBody(c, "HostSignInFinish");
-        const { row: device, added } = await finishSignIn(db, finish);
+        const { row: device, added } = await finishSignIn(
+          db,
+          finish,
+          extension,
+        );
         c.get("log").info(
           { key: device.key, added },
           "signed in a host by code",

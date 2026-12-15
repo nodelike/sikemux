@@ -10,8 +10,8 @@ import {
 } from "../auth.ts";
 import type { Tables } from "../db.ts";
 import { appendEvent } from "../events/log.ts";
+import type { ServerExtension } from "../extension.ts";
 import { ApiFailure, badRequest, forbidden, unauthorized } from "../http.ts";
-import { vaultChanged } from "../orgvault/change.ts";
 import { proveKey } from "./challenge.ts";
 import { removeDevice } from "./removal.ts";
 import { registrationMessage } from "./signature.ts";
@@ -54,6 +54,7 @@ export async function registerDevice(
   db: Kysely<Tables>,
   { userId, via, sessionId, issuedAt, deviceKey, macSignIn }: Registrant,
   registration: DeviceRegistration,
+  extension?: ServerExtension,
 ): Promise<{ row: Selectable<Tables["devices"]>; added: boolean }> {
   if (via === "host" && registration.role !== "client")
     throw forbidden("A host may add only its own app to the account.");
@@ -297,13 +298,7 @@ export async function registerDevice(
         .execute();
     }
     if (!existing && registration.role === "host") {
-      const vaults = await trx
-        .selectFrom("org_users")
-        .innerJoin("org_vaults", "org_vaults.org_id", "org_users.org_id")
-        .select("org_users.org_id")
-        .where("org_users.user_id", "=", userId)
-        .execute();
-      for (const { org_id } of vaults) await vaultChanged(trx, org_id);
+      await extension?.onHostRegistered?.(trx, userId, registration.key);
     }
     await audit(trx, {
       userId,

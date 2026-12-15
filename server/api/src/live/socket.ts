@@ -16,6 +16,7 @@ import { removeDevice } from "../devices/removal.ts";
 import { liveMessage, signedBy } from "../devices/signature.ts";
 import { backlog } from "../events/backlog.ts";
 import { latestEventId } from "../events/log.ts";
+import type { ServerExtension } from "../extension.ts";
 import type { Logger } from "../log.ts";
 import type { Pusher } from "../push/send.ts";
 import {
@@ -92,6 +93,7 @@ interface LiveContext extends SocketContext {
   options: LiveOptions;
   pusher: Pusher;
   lastSeen: LastSeenBatcher;
+  extension?: ServerExtension | undefined;
 }
 
 export const LIVE_SOCKET: SocketKind = {
@@ -481,12 +483,16 @@ export class LiveSocket extends ChallengedSocket<
   private async leave(device: Device) {
     await this.writeCursor(device);
     await this.context.db.transaction().execute((trx) =>
-      removeDevice(trx, {
-        userId: device.userId,
-        key: device.key,
-        reason: "signed_out",
-        actor: `device:${device.key}`,
-      }),
+      removeDevice(
+        trx,
+        {
+          userId: device.userId,
+          key: device.key,
+          reason: "signed_out",
+          actor: `device:${device.key}`,
+        },
+        this.context.extension,
+      ),
     );
     this.log.info(
       { key: device.key.slice(0, 8), role: device.role },

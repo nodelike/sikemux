@@ -4,14 +4,7 @@ import type { Level } from "pino";
 
 import { purgeAccounts, pruneHistory } from "./account/purge.ts";
 import { purgeTakenSignatures } from "./auth.ts";
-import { PaddleApi } from "./billing/paddle-api.ts";
-import { setUpPaddle } from "./billing/paddle-setup.ts";
-import {
-  loadConfig,
-  loadMigrationConfig,
-  loadPaddleSetupConfig,
-  loadPurgeConfig,
-} from "./config.ts";
+import { loadConfig, loadMigrationConfig, loadPurgeConfig } from "./config.ts";
 import { openDatabase, type Database } from "./db.ts";
 import { createLogger } from "./log.ts";
 import { migrate, readMigrations } from "./migrations.ts";
@@ -24,12 +17,6 @@ import { purgePages } from "./pages/store.ts";
 import { purgeStash } from "./stash/purge.ts";
 import { purgeVaultUses } from "./vault/purge.ts";
 import { purgeModRemovals } from "./mods/purge.ts";
-import {
-  setTeamAudience,
-  setTeamVaults,
-  TEAM_AUDIENCES,
-  TEAM_VAULTS,
-} from "./billing/team-audience.ts";
 
 function startLogging(level: Level) {
   const log = createLogger(level);
@@ -95,46 +82,6 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
       await purgeModRemovals(database.db, log);
       await purgeTakenSignatures(database.db, log);
     });
-  },
-  "team-audience"() {
-    const audience = TEAM_AUDIENCES.find((known) => known === process.argv[3]);
-    if (!audience) {
-      startLogging("info").fatal(
-        `usage: team-audience <${TEAM_AUDIENCES.join("|")}>`,
-      );
-      process.exitCode = 2;
-      return;
-    }
-    return withDatabase(
-      loadMigrationConfig(process.env),
-      "setting who Team is open to failed",
-      ({ db }, log) => setTeamAudience(db, audience, log),
-    );
-  },
-  "team-vaults"() {
-    const vaults = TEAM_VAULTS.find((known) => known === process.argv[3]);
-    if (!vaults) {
-      startLogging("info").fatal(
-        `usage: team-vaults <${TEAM_VAULTS.join("|")}>`,
-      );
-      process.exitCode = 2;
-      return;
-    }
-    return withDatabase(
-      loadMigrationConfig(process.env),
-      "setting whether orgs' vaults are open failed",
-      ({ db }, log) => setTeamVaults(db, vaults, log),
-    );
-  },
-  async "paddle-setup"() {
-    const config = loadPaddleSetupConfig(process.env);
-    const log = startLogging(config.logLevel);
-    try {
-      await setUpPaddle(new PaddleApi(config.paddleKey, log), config, log);
-    } catch (error) {
-      log.fatal({ err: error }, "setting up Paddle failed");
-      process.exitCode = 1;
-    }
   },
   async "check-stash"() {
     const log = startLogging("info");
