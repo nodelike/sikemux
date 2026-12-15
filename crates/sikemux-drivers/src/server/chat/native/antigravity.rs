@@ -40,9 +40,9 @@ const MAX_ASKED_QUESTIONS: usize = 16;
 /// built-ins (`ask_question`, `schedule`, `<artifacts>`/`brain/`, `file://` links, `swarm`).
 pub const COLLISIONS: &str = "Sikemux overrides these Antigravity built-ins:\n\
 - Questions: call Sikemux `ask` (not `ask_question`) so choices reach Story Deck, your lead, notch, and mobile.\n\
-- Waits and schedules: call Sikemux `trigger_add` (not `schedule`) for waits >1 min or recurring schedules so they survive close and show in the rail.\n\
-- Artifacts and links: ignore `<artifacts>`/`brain/` and `file://` links; use bare file paths, `page_show` Artifacts (`page_preview` first for `.html`) + brief summary for plans/specs/reports/mockups, and inline `![caption](/abs/path.png)` for standalone images.\n\
-- Teammates: reach Sikemux agents with `agent_*` tools (prefix `@`), never `send_message` or `swarm`.";
+- Waits and schedules: call Sikemux `trigger` (`action: \"add\"`, not `schedule`) for waits >1 min or recurring schedules so they survive close and show in the rail.\n\
+- Artifacts and links: ignore `<artifacts>`/`brain/` and `file://` links; use bare file paths, `page` (`action: \"show\"`; `action: \"preview\"` first for `.html`) Artifacts + brief summary for plans/specs/reports/mockups, and inline `![caption](/abs/path.png)` for standalone images.\n\
+- Teammates: reach Sikemux agents with `agent` tools (prefix `@`), never `send_message` or `swarm`.";
 
 /// Remembers recent live `ask_question` tool inputs so the matching `elicitation/create`
 /// request carries the full original choices and headers into Sikemux's question deck.

@@ -138,7 +138,7 @@ fn answer_with(
     }
     if !askable(core, target) {
         return Err(format!(
-            "Sikemux cannot read {shown}'s transcript to answer a question. Call agent_read on {shown} without one to see its screen."
+            "Sikemux cannot read {shown}'s transcript to answer a question. Call `agent` (action: \"read\") on {shown} without a question to see its screen."
         ));
     }
     let project_context = sibling_chief_context(core, target);
@@ -281,7 +281,7 @@ pub(super) fn model_answer(
         .or(missing_error)
         .unwrap_or_else(|| "no quick model is available on this host".to_owned());
     Err(format!(
-        "Could not answer about {}: {why}. Call agent_read without a question to read its turns.",
+        "Could not answer about {}: {why}. Call `agent` (action: \"read\") without a question to read its turns.",
         super::names::at_name(name)
     ))
 }

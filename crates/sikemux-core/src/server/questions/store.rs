@@ -263,6 +263,10 @@ pub(super) struct State {
     /// The agents whose last turn ended saying they wait with nothing set to wake them: false when
     /// that turn sent them back, true when they ended so again after being sent back.
     pub(super) unwoken: HashMap<String, bool>,
+    /// Bounded 1-shot guard for `@Chief` turns ending with a prose offer/question or unlinked
+    /// deliverable artifact instead of calling `ask`: false after the single bounce, true if it
+    /// repeats on the next turn end.
+    pub(super) prose_ask_bounced: HashMap<String, bool>,
     /// Oldest first.
     pub(super) answered: Vec<Answered>,
     /// Something changed that the window has not been sent yet.

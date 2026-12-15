@@ -338,7 +338,7 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
         }
     }
     let antigravity = AgentKind::from_name(&launch.provider) == Some(AgentKind::Antigravity);
-    match tools.chat_server(&launch.agent_id, antigravity, antigravity) {
+    match tools.chat_server(&launch.agent_id, false, antigravity) {
         Ok(server) => launch.mcp_servers = vec![server],
         Err(error) => {
             eprintln!("sikemux core: Sikemux tools are unavailable to this chat: {error}")
@@ -348,22 +348,11 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
 
 pub(crate) async fn tool_instructions(
     core: &Core,
-    provider: &str,
+    _provider: &str,
     agent_id: &str,
     cwd: &Path,
 ) -> String {
     let simulator = simulator_offered(core, agent_id, cwd).await;
-    if AgentKind::from_name(provider) == Some(AgentKind::Antigravity) {
-        let resources = crate::tasks::config::names_resources_near(cwd);
-        let plugins = super::plugins::agent_tools(core, &cwd.to_string_lossy())
-            .await
-            .ok()
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
-        return sikemux_corekit::cli::manifest::gateway_instructions(
-            simulator, resources, &plugins,
-        );
-    }
     sikemux_corekit::cli::manifest::instructions(simulator)
 }
 

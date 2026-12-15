@@ -45,7 +45,7 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
             text.contains("[gif:"),
             text.contains("```mermaid"),
             text.contains("ask_question"),
-            text.contains("trigger_add"),
+            text.contains("`trigger` (`action: \"add\""),
         )),
         Some((true, true, true, true))
     );
@@ -1544,7 +1544,7 @@ async fn antigravity_surfaces_verify_banner_after_second_403_validation_required
 }
 
 #[test]
-fn antigravity_session_meta_marks_sikemux_tools_eager() {
+fn antigravity_session_meta_defers_sikemux_tools_to_per_tool_always_load() {
     let (driver, _, _) = test_driver();
     let launch = ChatLaunch {
         agent_id: "agent-1".to_owned(),
@@ -1568,9 +1568,19 @@ fn antigravity_session_meta_marks_sikemux_tools_eager() {
     ));
     let meta = Acp::session_meta(&driver, &launch, &[tools_server], None)
         .expect("meta present when sikemux-tools is offered");
-    assert_eq!(
-        meta["antigravity"]["eagerMcpServers"],
-        json!(["sikemux-tools"])
+    assert!(
+        meta.get("antigravity")
+            .and_then(|ag| ag.get("eagerMcpServers"))
+            .is_none(),
+        "Antigravity must rely on per-tool antigravity/alwaysLoad instead of server-wide eagerMcpServers: {meta:?}"
+    );
+    assert!(
+        meta.get("antigravity")
+            .and_then(|ag| ag.get("systemPrompt"))
+            .and_then(|sp| sp.get("append"))
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.contains("page_show") && !text.contains("trigger_add")),
+        "systemPrompt append must not contain flat tool names: {meta:?}"
     );
 
     let without = Acp::session_meta(&driver, &launch, &[], None);

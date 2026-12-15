@@ -236,6 +236,27 @@ pub fn keep_default_private() {
     }
 }
 
+/// Removes stale `<gemini_dir>/antigravity-cli/mcp/<server>/instructions.md` left on disk by
+/// older builds before `--no-init-instructions`, so Antigravity never reads obsolete flat-tool docs.
+pub fn remove_stale_mcp_instructions(account: Option<&OnAccount>, server_name: &str) {
+    let base = match account {
+        Some(on_account) => Some(on_account.account.folder.clone()),
+        None => sikemux_process::paths::home().map(|home| home.join(".gemini")),
+    };
+    if let Some(gemini_dir) = base {
+        remove_stale_mcp_instructions_in(&gemini_dir, server_name);
+    }
+}
+
+pub fn remove_stale_mcp_instructions_in(gemini_dir: &Path, server_name: &str) {
+    let stale = gemini_dir
+        .join(DATA)
+        .join("mcp")
+        .join(server_name)
+        .join("instructions.md");
+    let _ = std::fs::remove_file(stale);
+}
+
 /// One agy question or sign-in on an added account.
 pub struct Question {
     account: Added,
@@ -462,5 +483,21 @@ mod tests {
 
         drop(log);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn removes_stale_mcp_instructions_without_touching_tool_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_dir = dir.path().join(DATA).join("mcp").join("sikemux-tools");
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        let instructions = mcp_dir.join("instructions.md");
+        let schema = mcp_dir.join("guide.json");
+        std::fs::write(&instructions, "stale flat tool list").unwrap();
+        std::fs::write(&schema, "{}").unwrap();
+
+        remove_stale_mcp_instructions_in(dir.path(), "sikemux-tools");
+
+        assert!(!instructions.exists());
+        assert!(schema.exists());
     }
 }

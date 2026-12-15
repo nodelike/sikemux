@@ -199,7 +199,7 @@ fn the_simulator_tools_are_listed_only_where_they_work_and_stay_within_budget() 
     assert!(Manifest::load()
         .offering(true)
         .instructions()
-        .contains("sim attach"));
+        .contains("`sim` (`attach`)"));
     assert!(Manifest::load()
         .offering(true)
         .instructions()
@@ -459,10 +459,36 @@ fn a_guide_topic_is_served_alone_and_an_unknown_one_lists_the_rest() {
 }
 
 #[test]
-fn length_limits_are_checked_but_never_sent() {
+fn length_limits_are_checked_and_only_hard_rejected_prose_caps_are_sent() {
     let manifest = Manifest::load();
-    let served = serde_json::to_string(&manifest.declarations(&[], false)).expect("declarations");
-    assert!(!served.contains("maxLength") && !served.contains("minLength"));
+    let declarations = manifest.declarations(&[], false);
+    let served = serde_json::to_string(&declarations).expect("declarations");
+    assert!(!served.contains("minLength"));
+
+    let find = |name: &str| {
+        declarations
+            .iter()
+            .find(|decl| decl.get("name").and_then(Value::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("missing declaration {name}"))
+    };
+    assert_eq!(
+        find("decide").pointer("/inputSchema/properties/text/maxLength"),
+        Some(&json!(1000))
+    );
+    assert_eq!(
+        find("memory").pointer("/inputSchema/properties/text/maxLength"),
+        Some(&json!(1000))
+    );
+    assert_eq!(
+        find("process").pointer("/inputSchema/properties/command/maxLength"),
+        Some(&json!(4096))
+    );
+    assert_eq!(
+        find("browser").pointer("/inputSchema/properties/url/maxLength"),
+        None,
+        "non-prose fields keep maxLength stripped"
+    );
+
     let navigate = manifest.tool("browser_navigate").expect("browser_navigate");
     assert!(navigate
         .validate(&json!({ "url": "x".repeat(9000) }))
@@ -2183,5 +2209,263 @@ fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
     assert!(
         offer.manifest().is_offered(&[], false, "sim"),
         "lazy resolution upgrades built manifest with simulator tools"
+    );
+}
+
+#[test]
+fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
+    let manifest = Manifest::load().offering(true);
+    let offer = Offer::with_gateway(manifest, Some(Vec::new()));
+    let captured: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+    let record = |method: &str, params: &Value| -> Result<Value, String> {
+        captured.locked().push((method.to_owned(), params.clone()));
+        Ok(json!({ "ok": true }))
+    };
+
+    // Flat names and dot/prefixed names dispatch transparently through call_gateway.
+    for (flat, args, expected_method) in [
+        (
+            "page_show",
+            json!({ "path": "/tmp/report.md", "title": "Deep Dive" }),
+            "page.show",
+        ),
+        ("agent_close", json!({ "agents": "@Hinami" }), "agent.close"),
+        ("agent_read", json!({ "agent": "@Lillie" }), "agent.read"),
+        ("memory_list", json!({}), "memory.list"),
+        (
+            "mcp_sikemux-tools_page_show",
+            json!({ "id": "0123456789abcdef0123456789abcdef" }),
+            "page.show",
+        ),
+    ] {
+        let res = call_gateway(
+            &offer,
+            &unreachable_app,
+            &record,
+            GATEWAY_CALL,
+            &json!({ "name": flat, "arguments": args }),
+        );
+        assert_eq!(res["isError"], json!(false), "{flat} failed: {res}");
+        let last = captured.locked().last().cloned().expect("recorded");
+        assert_eq!(last.0, expected_method, "wrong method for {flat}");
+    }
+    assert_eq!(
+        captured.locked()[1].1,
+        json!({ "agents": ["@Hinami"] }),
+        "agent_close coerces single string to string[]"
+    );
+
+    // call(name: "guide") delegates directly to guide instead of rejecting.
+    let via_call = call_gateway(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "guide", "arguments": { "tool": "page_show" } }),
+    );
+    assert_eq!(via_call["isError"], json!(false), "{via_call}");
+    let schema_text = field(&via_call["content"][0], "text");
+    assert!(
+        schema_text.contains("page (action: \"show\")"),
+        "{schema_text}"
+    );
+
+    // guide(tool: "agent_send") returns the focused action schema directly.
+    let guide_flat = call_gateway(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        "guide",
+        &json!({ "tool": "agent_send" }),
+    );
+    assert_eq!(guide_flat["isError"], json!(false), "{guide_flat}");
+    assert!(field(&guide_flat["content"][0], "text").contains("agent (action: \"send\")"));
+
+    // Unambiguous missing action in call_gateway infers the single matching action.
+    let inferred = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "agent", "arguments": { "title": "Audit", "prompt": "Check logs" } }),
+    );
+    assert_eq!(inferred["isError"], json!(false), "{inferred}");
+    assert_eq!(captured.locked().last().unwrap().0, "agent.spawn");
+
+    // Ambiguous missing action (e.g. agents shared by close/stop/wait, or empty) still fails cleanly.
+    for args in [json!({}), json!({ "agents": ["@Hinami"] })] {
+        let ambiguous = call_gateway(
+            &offer,
+            &unreachable_app,
+            &unreachable_app,
+            GATEWAY_CALL,
+            &json!({ "name": "agent", "arguments": args }),
+        );
+        assert_eq!(ambiguous["isError"], json!(true), "{ambiguous}");
+        let amb_text = field(&ambiguous["content"][0], "text");
+        assert!(
+            amb_text.contains("'action' is a required property"),
+            "{amb_text}"
+        );
+        assert!(amb_text.contains("Actions (* = required):"), "{amb_text}");
+    }
+
+    // Top-5 parameter coercions: ask.choices string[] + ask.title >30 chars, trigger.add in/ci/process,
+    // agent.list models: bool, who_wrote integer target, task.update [id].
+    let ask_res = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({
+            "name": "ask",
+            "arguments": {
+                "title": "Ship Layer 0 and Layer 1 Reliability Fix Today",
+                "question": "Ready to ship Layer 0 + Layer 1?",
+                "choices": ["Ship now", "Hold for review"]
+            }
+        }),
+    );
+    assert_eq!(ask_res["isError"], json!(false), "{ask_res}");
+    let ask_params = captured.locked().last().unwrap().1.clone();
+    assert_eq!(
+        ask_params["choices"],
+        json!([{ "label": "Ship now" }, { "label": "Hold for review" }])
+    );
+    let ask_title = ask_params["title"].as_str().expect("title");
+    assert!(ask_title.chars().count() <= 30, "{ask_title}");
+    assert!(ask_title.ends_with('…'), "{ask_title}");
+
+    let trig_res = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({
+            "name": "trigger",
+            "arguments": {
+                "action": "add",
+                "title": "Check CI",
+                "prompt": "Check CI run",
+                "in": "2h",
+                "every": "4m",
+                "ci": { "runId": 48896139575u64 },
+                "process": { "executionId": "exec-9" }
+            }
+        }),
+    );
+    assert_eq!(trig_res["isError"], json!(false), "{trig_res}");
+    let trig_params = captured.locked().last().unwrap().1.clone();
+    assert_eq!(trig_params["in"], json!(7200));
+    assert_eq!(trig_params["every"], json!(240));
+    assert_eq!(trig_params["ci"], json!("48896139575"));
+    assert_eq!(trig_params["process"], json!("exec-9"));
+
+    let models_true = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "agent", "arguments": { "action": "list", "models": true } }),
+    );
+    assert_eq!(models_true["isError"], json!(false), "{models_true}");
+    assert_eq!(captured.locked().last().unwrap().1["models"], json!("all"));
+
+    let who_res = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "who_wrote", "arguments": { "target": 48896139575u64 } }),
+    );
+    assert_eq!(who_res["isError"], json!(false), "{who_res}");
+    assert_eq!(
+        captured.locked().last().unwrap().1["target"],
+        json!("48896139575")
+    );
+
+    let task_res = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": { "action": "update", "task": [2904], "status": "done" } }),
+    );
+    assert_eq!(task_res["isError"], json!(false), "{task_res}");
+    assert_eq!(captured.locked().last().unwrap().1["task"], json!(2904));
+}
+
+#[test]
+fn antigravity_top8_native_families_marked_always_load_and_plugins_stay_lazy() {
+    let manifest = Manifest::load().offering(false);
+    let bb_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/bitbucket/manifest.json");
+    let bb_raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(bb_path).expect("bb manifest"))
+            .expect("json");
+    let bb_family = bb_raw.get("family").cloned().expect("family");
+    let bb_tools: Vec<Tool> = bb_raw["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| {
+            let mut tool = tool.clone();
+            tool["family"] = bb_family.clone();
+            serde_json::from_value(tool).expect("bb tool")
+        })
+        .collect();
+
+    let decls = manifest.declarations(&bb_tools, false);
+    let mut ag_eager: Vec<String> = decls
+        .iter()
+        .filter(|decl| decl.pointer("/_meta/antigravity~1alwaysLoad") == Some(&json!(true)))
+        .filter_map(|decl| decl.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    ag_eager.sort();
+
+    let mut expected: Vec<String> = manifest::ANTIGRAVITY_ALWAYS_LOAD
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    expected.sort();
+    assert_eq!(ag_eager, expected);
+
+    // Claude's eager list remains strictly git_commit only.
+    let claude_eager: Vec<String> = decls
+        .iter()
+        .filter(|decl| decl.pointer("/_meta/anthropic~1alwaysLoad") == Some(&json!(true)))
+        .filter_map(|decl| decl.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert_eq!(claude_eager, vec!["git_commit".to_owned()]);
+
+    // Plugins and long-tail core tools stay lazy (no antigravity/alwaysLoad).
+    for lazy in [
+        "bitbucket",
+        "memory",
+        "space",
+        "process",
+        "vault",
+        "who_wrote",
+    ] {
+        let decl = decls
+            .iter()
+            .find(|decl| decl.get("name").and_then(Value::as_str) == Some(lazy))
+            .unwrap_or_else(|| panic!("expected lazy tool {lazy} in declarations"));
+        assert_eq!(
+            decl.pointer("/_meta/antigravity~1alwaysLoad"),
+            None,
+            "{lazy} must remain lazy on Antigravity: {decl}"
+        );
+    }
+
+    // Eager Top-8 + guide byte budget stays lean (currently ~19.0 KB; plugins stay lazy).
+    let eager_bytes: usize = decls
+        .iter()
+        .filter(|decl| decl.pointer("/_meta/antigravity~1alwaysLoad") == Some(&json!(true)))
+        .map(|decl| serde_json::to_string(decl).expect("json").len())
+        .sum();
+    assert!(
+        eager_bytes <= 20_000,
+        "Antigravity Top-8 eager schemas grew past budget: {eager_bytes} bytes"
     );
 }

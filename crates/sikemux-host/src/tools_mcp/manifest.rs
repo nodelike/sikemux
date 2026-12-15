@@ -260,12 +260,14 @@ impl Manifest {
         );
         vec![
             always_load_antigravity(declaration(
+                None,
                 &self.guide.name,
                 "Read Sikemux workflow topics, search tools (query), inspect a connector's actions (connector), or inspect one tool's parameters (tool) before calling it.",
                 &guide_props,
                 &[],
             )),
             always_load_antigravity(declaration(
+                None,
                 GATEWAY_CALL,
                 &format!(
                     "Invoke a Sikemux tool by name. Call {} with tool: \"<name>\" first if unsure of its parameters.",
@@ -359,11 +361,13 @@ impl Manifest {
         setup: bool,
         name: &str,
     ) -> Option<(String, String)> {
+        let name = strip_mcp_prefix(name);
         self.declarations(plugins, setup)
             .into_iter()
             .find_map(|decl| {
                 let family = decl.get("name")?.as_str()?;
-                let action = name.strip_prefix(family)?.strip_prefix('_')?;
+                let rest = name.strip_prefix(family)?;
+                let action = rest.strip_prefix('_').or_else(|| rest.strip_prefix('.'))?;
                 let actions = decl
                     .pointer("/inputSchema/properties/action/enum")
                     .and_then(Value::as_array)?;
@@ -375,18 +379,40 @@ impl Manifest {
             })
     }
 
+    pub fn infer_family_action(
+        &self,
+        plugins: &[Tool],
+        name: &str,
+        arguments: &Value,
+    ) -> Option<String> {
+        let object = arguments.as_object()?;
+        if object.contains_key(family::ACTION) {
+            return None;
+        }
+        let tools = self.with(plugins);
+        let families = self.families_with(plugins);
+        let family = families.iter().find(|family| family.name == name)?;
+        let members = family.members(&tools);
+        family::infer_action(&members, object).map(|(action, _)| action.to_owned())
+    }
+
     pub fn tool_schema_text(
         &self,
         plugins: &[Tool],
         setup: bool,
         name: &str,
     ) -> Result<String, String> {
+        let name = strip_mcp_prefix(name);
         if !self.is_offered(plugins, setup, name) {
             if let Some((family, action)) = self.family_hint(plugins, setup, name) {
-                return Err(format!(
-                    "'{name}' is action '{action}' of '{family}'. Call {} with tool: \"{family}\", then call '{family}' with action: \"{action}\" in arguments.",
-                    self.guide.name
-                ));
+                let tools = self.with(plugins);
+                let families = self.families_with(plugins);
+                if let Some(found) = families.iter().find(|item| item.name == family) {
+                    let members = found.members(&tools);
+                    if let Some((resolved, tool)) = family::named(&found.name, &members, &action) {
+                        return Ok(format_action_schema(&found.name, resolved, tool));
+                    }
+                }
             }
             return Err(format!(
                 "Tool '{name}' is not available here. Call {} with no arguments to list available tools.",
@@ -575,11 +601,21 @@ impl Manifest {
         let families = self.families_with(plugins);
         let mut declared = family::declarations(&families, built_in);
         declared.push(declaration(
+            None,
             &self.guide.name,
             &self.guide.description,
             &guide_properties(&self.guide_text),
             &[],
         ));
+        for decl in &mut declared {
+            if decl
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| ANTIGRAVITY_ALWAYS_LOAD.contains(&name))
+            {
+                merge_always_load_antigravity(decl);
+            }
+        }
         declared.extend(family::declarations(&families, theirs));
         declared
     }
@@ -653,30 +689,68 @@ fn guide_properties(guide: &str) -> Map<String, Value> {
     properties
 }
 
-/// Length limits are still checked here, but an agent never needs to read
-/// them, so they are left out of what every request carries.
-fn advertised(schema: &Value) -> Value {
+fn keep_advertised_max_length(tool: Option<&str>, field: &str) -> bool {
+    matches!(
+        (tool, field),
+        (Some("decide"), "text" | "why")
+            | (Some("memory_add"), "text")
+            | (Some("memory_update"), "text" | "wrong")
+            | (Some("process_start"), "command")
+    )
+}
+
+/// Length limits are stripped from advertised schemas except on hard-rejected prose/command fields.
+fn advertised(schema: &Value, keep_max_length: bool) -> Value {
     match schema {
         Value::Object(fields) => Value::Object(
             fields
                 .iter()
-                .filter(|(key, _)| !matches!(key.as_str(), "maxLength" | "minLength"))
-                .map(|(key, value)| (key.clone(), advertised(value)))
+                .filter(|(key, _)| match key.as_str() {
+                    "minLength" => false,
+                    "maxLength" => keep_max_length,
+                    _ => true,
+                })
+                .map(|(key, value)| (key.clone(), advertised(value, false)))
                 .collect(),
         ),
-        Value::Array(items) => Value::Array(items.iter().map(advertised).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(|v| advertised(v, false)).collect()),
         other => other.clone(),
     }
 }
 
-fn always_load_antigravity(mut declared: Value) -> Value {
-    if let Some(fields) = declared.as_object_mut() {
-        fields.insert("_meta".into(), json!({ "antigravity/alwaysLoad": true }));
+fn advertised_properties(tool: Option<&str>, properties: &Map<String, Value>) -> Value {
+    Value::Object(
+        properties
+            .iter()
+            .map(|(field, schema)| {
+                (
+                    field.clone(),
+                    advertised(schema, keep_advertised_max_length(tool, field)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn merge_always_load_antigravity(declared: &mut Value) {
+    let Some(fields) = declared.as_object_mut() else {
+        return;
+    };
+    let meta = fields
+        .entry("_meta".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(meta_obj) = meta.as_object_mut() {
+        meta_obj.insert("antigravity/alwaysLoad".to_owned(), json!(true));
     }
+}
+
+fn always_load_antigravity(mut declared: Value) -> Value {
+    merge_always_load_antigravity(&mut declared);
     declared
 }
 
 fn declaration(
+    tool: Option<&str>,
     name: &str,
     description: &str,
     properties: &Map<String, Value>,
@@ -687,7 +761,7 @@ fn declaration(
         "description": description,
         "inputSchema": {
             "type": "object",
-            "properties": advertised(&Value::Object(properties.clone())),
+            "properties": advertised_properties(tool, properties),
             "required": required,
             "additionalProperties": false,
         },
@@ -709,6 +783,7 @@ impl Tool {
 
     pub fn declaration(&self) -> Value {
         let mut declared = declaration(
+            Some(&self.name),
             &self.name,
             &self.description,
             &self.properties,
@@ -829,6 +904,72 @@ impl Tool {
 
     fn settle_named(&self, object: &mut Map<String, Value>) {
         match self.name.as_str() {
+            "ask" => {
+                if let Some(Value::Array(items)) = object.get_mut("choices") {
+                    for item in items.iter_mut() {
+                        if let Value::String(label) = item {
+                            let label = std::mem::take(label);
+                            *item = json!({ "label": label });
+                        }
+                    }
+                }
+                if let Some(Value::String(title)) = object.get_mut("title") {
+                    let trimmed = title.trim();
+                    if trimmed.chars().count() > 30 {
+                        let clipped: String = trimmed.chars().take(29).collect();
+                        *title = format!("{}…", clipped.trim_end());
+                    }
+                }
+            }
+            "trigger_add" => {
+                for field in ["in", "every"] {
+                    if let Some(Value::String(text)) = object.get(field) {
+                        if let Some(secs) = parse_compact_duration_secs(text) {
+                            object.insert(field.to_owned(), json!(secs));
+                        }
+                    }
+                }
+                coerce_id_field(
+                    object,
+                    "ci",
+                    &[
+                        "runId", "run_id", "run", "id", "url", "commit", "sha", "branch", "ref",
+                    ],
+                );
+                coerce_id_field(
+                    object,
+                    "process",
+                    &[
+                        "executionId",
+                        "execution_id",
+                        "processId",
+                        "process_id",
+                        "id",
+                        "name",
+                    ],
+                );
+                coerce_id_field(
+                    object,
+                    "rundeck",
+                    &["executionId", "execution_id", "id", "url"],
+                );
+            }
+            "agent_list" => match object.get("models") {
+                Some(Value::Bool(true)) => {
+                    object.insert("models".to_owned(), json!("all"));
+                }
+                Some(Value::Bool(false)) => {
+                    object.remove("models");
+                }
+                _ => {}
+            },
+            "who_wrote" => {
+                if let Some(Value::Number(n)) = object.get("target") {
+                    if n.is_i64() || n.is_u64() {
+                        object.insert("target".to_owned(), Value::String(n.to_string()));
+                    }
+                }
+            }
             "process_start" if object.contains_key("command") => {
                 if let Some(value) = object.remove("name") {
                     object.entry("label").or_insert(value);
@@ -994,6 +1135,105 @@ fn numeric_f64(value: &Value) -> Option<f64> {
 
 /// Whether a timeout given under another name counts seconds. A bare `timeout` under 1000
 /// does too: nobody waits less than a second on purpose, and shells and Python taught seconds.
+/// Top-8 hot core tools/families plus `guide` stamped with `antigravity/alwaysLoad`
+/// so Antigravity gets native typed schemas while long-tail core tools and plugins stay lazy.
+pub const ANTIGRAVITY_ALWAYS_LOAD: &[&str] = &[
+    "browser",
+    "agent",
+    "page",
+    "trigger",
+    "git_commit",
+    "task",
+    "decide",
+    "ask",
+    "guide",
+];
+
+pub fn strip_mcp_prefix(name: &str) -> &str {
+    name.strip_prefix("mcp__sikemux-tools__")
+        .or_else(|| name.strip_prefix("mcp_sikemux-tools_"))
+        .unwrap_or(name)
+}
+
+/// Parses compact human duration strings like `"90s"`, `"4m"`, `"2h"`, `"1h30m"`, `"1d"`,
+/// or `"5 min"` into whole seconds. Plain integer strings return `None` so normal parsing handles them.
+fn parse_compact_duration_secs(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut total: i64 = 0;
+    let mut parts = 0;
+    while i < bytes.len() {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let num_start = i;
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+        {
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let amount: f64 = trimmed.get(num_start..i)?.parse().ok()?;
+        if !amount.is_finite() || amount < 0.0 {
+            return None;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let unit_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+            i += 1;
+        }
+        if i == unit_start {
+            return None;
+        }
+        let unit = trimmed.get(unit_start..i)?.to_ascii_lowercase();
+        let multiplier: f64 = match unit.as_str() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600.0,
+            "d" | "day" | "days" => 86_400.0,
+            _ => return None,
+        };
+        let added = (amount * multiplier).round();
+        if !added.is_finite() || added > (i64::MAX as f64) {
+            return None;
+        }
+        total = total.checked_add(added as i64)?;
+        parts += 1;
+    }
+    (parts > 0).then_some(total)
+}
+
+fn coerce_id_field(object: &mut Map<String, Value>, field: &str, keys: &[&str]) {
+    let replacement = match object.get(field) {
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Some(Value::String(n.to_string())),
+        Some(Value::Object(map)) => keys.iter().find_map(|key| match map.get(*key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                Some(Value::String(s.trim().to_owned()))
+            }
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {
+                Some(Value::String(n.to_string()))
+            }
+            _ => None,
+        }),
+        _ => None,
+    };
+    if let Some(value) = replacement {
+        object.insert(field.to_owned(), value);
+    }
+}
+
 fn in_seconds(name: &str, value: &Value) -> bool {
     let name = name.to_ascii_lowercase();
     name.ends_with("seconds")
@@ -1046,6 +1286,20 @@ fn settle_value(value: &mut Value, schema: &Value) {
         }
         Value::String(text) if schema.get("type") == Some(&json!("array")) => {
             *value = json!([std::mem::take(text)]);
+            settle_value(value, schema);
+        }
+        Value::Array(items)
+            if expects_only_integer(schema)
+                && items.len() == 1
+                && items.first().is_some_and(|item| {
+                    item.is_i64()
+                        || item.is_u64()
+                        || item
+                            .as_str()
+                            .is_some_and(|s| s.trim().parse::<i64>().is_ok())
+                }) =>
+        {
+            *value = items.remove(0);
             settle_value(value, schema);
         }
         Value::Array(items)

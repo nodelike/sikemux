@@ -181,6 +181,93 @@ pub(super) const OPEN_ASKS: [&str; 9] = [
     "what ", "which ", "who ", "whom ", "whose ", "where ", "when ", "why ", "how ",
 ];
 
+/// Casual actionable offers or sign-off prompts without a trailing `?` that leave the person
+/// to reply in chat instead of tapping an `ask` card (e.g. "Say the word if you want me to kick off...").
+const CASUAL_OFFERS: [&str; 17] = [
+    "say the word if ",
+    "say the word when ",
+    "say the word and ",
+    "just say the word",
+    "just say when",
+    "give me the go-ahead",
+    "give the go-ahead",
+    "give me the green light",
+    "give the green light",
+    "let me know if you want",
+    "let me know if you'd like",
+    "let me know if you would like",
+    "let me know when you want",
+    "let me know when you'd like",
+    "let me know how you'd like",
+    "tell me if you want",
+    "tell me if you'd like",
+];
+
+/// Polite non-actionable closings that should never be treated as an offer awaiting sign-off.
+const POLITE_CLOSINGS: [&str; 6] = [
+    "let me know if you need anything else",
+    "let me know if you have any questions",
+    "let me know if anything else comes up",
+    "let me know if you run into",
+    "let me know if anything looks off",
+    "let me know if you spot",
+];
+
+/// Whether a sentence is an actionable casual offer or go-ahead prompt even without `?`.
+pub(super) fn casual_offer(sentence: &str) -> bool {
+    let lower = sentence.replace('\u{2019}', "'").to_lowercase();
+    let asked = after_lead_in(&lower);
+    if POLITE_CLOSINGS
+        .iter()
+        .any(|closing| asked.contains(closing))
+    {
+        return false;
+    }
+    if CASUAL_OFFERS.iter().any(|phrase| asked.contains(phrase)) {
+        return true;
+    }
+    let ready_to_act = [
+        "ready to kick off",
+        "ready to start",
+        "ready to proceed",
+        "ready whenever you",
+        "happy to kick off",
+        "happy to start",
+        "happy to implement",
+        "happy to ship",
+    ]
+    .iter()
+    .any(|phrase| asked.contains(phrase));
+    ready_to_act
+        && [
+            "if you",
+            "whenever you",
+            "once you",
+            "on your go-ahead",
+            "on your word",
+        ]
+        .iter()
+        .any(|cue| asked.contains(cue))
+}
+
+/// Extracts unique 32-hex artifact IDs referenced via `sikemux://artifact/<id>` in `reply`.
+pub(super) fn artifact_ids_in(reply: &str) -> Vec<String> {
+    const PREFIX: &str = "sikemux://artifact/";
+    let mut ids = Vec::new();
+    let mut rest = reply;
+    while let Some((_, after)) = rest.split_once(PREFIX) {
+        let id: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect();
+        if crate::pages::is_page_id(&id) && !ids.contains(&id) {
+            ids.push(id);
+        }
+        rest = after;
+    }
+    ids
+}
+
 /// The paragraph's last sentence, without its emphasis, when it asks the person something, offers
 /// more or asks them to choose, read after a lead-in such as "Next step:". Only remarks on the
 /// choice may follow it, which show with it.
@@ -208,7 +295,8 @@ pub(super) fn last_ask(paragraph: &str) -> Option<Ask> {
     let leaves = asked.starts_with("if you")
         && !asked.contains(" or ")
         && OFFERS.iter().any(|opening| asked.starts_with(opening));
-    if !asks && !leaves && !chooses(&sentence) {
+    let casual = casual_offer(&sentence);
+    if !asks && !leaves && !casual && !chooses(&sentence) {
         return None;
     }
     let polar = !is_choice(&sentence) && answers_yes_or_no(&sentence);
