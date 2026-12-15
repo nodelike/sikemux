@@ -247,9 +247,14 @@ fn blind_fill_and_memory_list_do_not_trigger_taint_false_positives() {
     assert!(core
         .space()
         .taint()
-        .check_shared_promotion(Some("agent-ops"), "summary", "summary", "project", |_| {
-            false
-        })
+        .check_shared_promotion(
+            Some("agent-ops"),
+            "summary",
+            "summary",
+            None,
+            "project",
+            |_| false,
+        )
         .is_ok());
 }
 
@@ -321,9 +326,14 @@ fn lethal_trifecta_blocks_external_egress_until_cleared() {
     assert!(core
         .space()
         .taint()
-        .check_shared_promotion(Some(agent), "plain note", "plain note", "project", |_| {
-            false
-        })
+        .check_shared_promotion(
+            Some(agent),
+            "plain note",
+            "plain note",
+            None,
+            "project",
+            |_| false,
+        )
         .is_err());
 
     core.space().taint().clear(agent);
@@ -345,9 +355,14 @@ fn lethal_trifecta_blocks_external_egress_until_cleared() {
     assert!(core
         .space()
         .taint()
-        .check_shared_promotion(Some(agent), "plain note", "plain note", "project", |_| {
-            false
-        })
+        .check_shared_promotion(
+            Some(agent),
+            "plain note",
+            "plain note",
+            None,
+            "project",
+            |_| false,
+        )
         .is_ok());
 }
 
