@@ -322,7 +322,7 @@ struct CallCard: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(Self.hostAndPath(tab.url)).font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1)
                     HStack(spacing: 5) {
-                        Text("@\(owner.name)'s browser tab").lineLimit(1)
+                        Text(verbatim: "@\(owner.name)'s browser tab").lineLimit(1)
                         Circle().fill(Theme.warn).frame(width: 5, height: 5)
                         Text("Waiting").fixedSize()
                     }
