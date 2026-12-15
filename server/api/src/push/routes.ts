@@ -7,6 +7,7 @@ import { audit } from "../audit.ts";
 import { allow, type AuthEnv } from "../auth.ts";
 import { proveKey } from "../devices/challenge.ts";
 import { ownedDevice } from "../devices/owned.ts";
+import { removeDevice } from "../devices/removal.ts";
 import { pushTokenMessage } from "../devices/signature.ts";
 import { badRequest, readBody } from "../http.ts";
 import { perUser } from "../limits.ts";
@@ -42,7 +43,45 @@ export function pushTokenRoutes({
       });
 
       const updatedAt = await db.transaction().execute(async (trx) => {
-        await ownedDevice(trx, userId, key, { role: "client", lock: true });
+        await sql`select pg_advisory_xact_lock(hashtext('push_tokens'), hashtext(${registration.token}))`.execute(
+          trx,
+        );
+        const device = await ownedDevice(trx, userId, key, {
+          role: "client",
+          lock: true,
+        });
+
+        const holders = await trx
+          .selectFrom("push_tokens")
+          .innerJoin("devices", "devices.key", "push_tokens.device_key")
+          .select([
+            "push_tokens.device_key",
+            "devices.user_id",
+            "devices.role",
+            "devices.platform",
+            "devices.registered_by",
+          ])
+          .where("push_tokens.token", "=", registration.token)
+          .where("push_tokens.device_key", "<>", key)
+          .orderBy("push_tokens.device_key")
+          .execute();
+        for (const holder of holders) {
+          if (
+            holder.user_id === userId &&
+            holder.role === "client" &&
+            holder.platform === device.platform &&
+            holder.registered_by === null
+          ) {
+            await removeDevice(trx, {
+              userId,
+              key: holder.device_key,
+              reason: "signed_out",
+              actor: `user:${userId}`,
+              detail: { via: "push_token", replacedBy: key },
+              endsSession: false,
+            });
+          }
+        }
 
         await trx
           .deleteFrom("push_tokens")

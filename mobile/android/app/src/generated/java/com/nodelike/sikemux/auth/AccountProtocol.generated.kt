@@ -149,6 +149,16 @@ data class DeviceRegistration(
     val channel: ReleaseChannel? = null,
     /** A client whose join tickets say it never signs for the person. Once set it stays set. */
     val handsOnly: Boolean? = null,
+    /**
+     * Device keys this client retired locally without reaching the server, so registering on the same account takes
+     * them off it.
+     */
+    val replaces: List<DeviceKey>? = null,
+    /**
+     * A hash identifying this app installation on this physical device, so reinstalling or rotating keys replaces
+     * the prior entry on the same account.
+     */
+    val installationId: String? = null,
     val nonce: String,
     val signature: String,
 )

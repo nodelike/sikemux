@@ -5,6 +5,12 @@ interface DeviceSigner {
 
     val name: String
 
+    val installationId: String?
+
+    suspend fun replacedKeys(): List<String>
+
+    suspend fun clearReplacedKeys(keys: List<String>)
+
     suspend fun signRegistration(
         nonce: String,
         userId: String,

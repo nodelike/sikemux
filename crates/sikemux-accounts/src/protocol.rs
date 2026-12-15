@@ -496,6 +496,12 @@ pub struct DeviceRegistration {
     /// A client whose join tickets say it never signs for the person. Once set it stays set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hands_only: Option<bool>,
+    /// Device keys this client retired locally without reaching the server, so registering on the same account takes them off it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Vec<DeviceKey>>,
+    /// A hash identifying this app installation on this physical device, so reinstalling or rotating keys replaces the prior entry on the same account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<String>,
     pub nonce: String,
     pub signature: String,
 }

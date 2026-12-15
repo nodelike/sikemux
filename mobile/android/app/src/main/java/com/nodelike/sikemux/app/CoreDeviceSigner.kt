@@ -30,6 +30,13 @@ internal class CoreDeviceSigner(
                 identityStore.deviceName().also { cachedName = it }
             }
 
+    override val installationId: String?
+        get() = identityStore.installationId()
+
+    override suspend fun replacedKeys(): List<String> = identityStore.replacedKeys()
+
+    override suspend fun clearReplacedKeys(keys: List<String>) = identityStore.clearReplacedKeys(keys)
+
     override suspend fun signRegistration(
         nonce: String,
         userId: String,
