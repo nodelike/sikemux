@@ -138,7 +138,7 @@ fn answer_with(
     }
     if !askable(core, target) {
         return Err(format!(
-            "Sikemux cannot read {shown}'s transcript to answer a question. Call `agent` (action: \"read\") on {shown} without a question to see its screen."
+            "Sikemux cannot read {shown}'s transcript to answer a question. Call `agent` (action: \"read\") on {shown} without one to see its screen."
         ));
     }
     let project_context = sibling_chief_context(core, target);

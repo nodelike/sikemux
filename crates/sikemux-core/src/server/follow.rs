@@ -1031,7 +1031,7 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     };
     if target.reach == Reach::Remote {
         if question.is_some() {
-            return Err("An agent on another host can't be asked a question yet. Call `agent` (action: \"read\") without a question to read its turns.".into());
+            return Err("An agent on another host can't be asked a question yet. Call `agent` (action: \"read\") without one to read its turns.".into());
         }
         return super::hosts::route::read(core, &caller, &target.agent_id, cursor).await;
     }
