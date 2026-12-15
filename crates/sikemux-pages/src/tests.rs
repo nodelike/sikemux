@@ -492,9 +492,14 @@ fn markdown_mermaid_renders_flowchart_as_inline_svg() {
     let body = html.split_once("<main class=\"md-doc\">").unwrap().1;
 
     assert!(
-        body.contains("<figure class=\"md-mermaid md-mermaid-svg md-mermaid-wide\"><svg "),
+        body.contains(
+            "<figure class=\"md-mermaid md-mermaid-svg md-mermaid-wide md-mermaid-light\"><svg "
+        ),
         "{body}"
     );
+    assert!(body.contains(
+        "<figure class=\"md-mermaid md-mermaid-svg md-mermaid-wide md-mermaid-dark\"><svg "
+    ));
     assert!(!body.contains("<pre><code class=\"language-mermaid\">"));
     assert!(body.contains("Anyone or Columbus"));
     assert!(body.contains("@Chief + Subagents (Research / Prototypes / Build)"));
@@ -503,9 +508,10 @@ fn markdown_mermaid_renders_flowchart_as_inline_svg() {
     assert!(body.contains("30m idle"));
     assert!(body.contains("Done + Proof"));
     assert!(body.contains("Requester Ping"));
-    // Light theme uses light editorial palette and omits dark theme attr on <html>.
+    // No frontmatter theme: both palettes are drawn and <html> carries no theme.
     assert!(body.contains("#18181b"));
     assert!(body.contains("#f4f4f5"));
+    assert!(body.contains("#e7e5ef"));
     assert!(html.contains("<html lang=\"en\" data-sikemux-raw>"));
 }
 
@@ -519,9 +525,10 @@ fn markdown_mermaid_dark_frontmatter_uses_dark_palette() {
     assert!(html.contains("<html lang=\"en\" data-sikemux-raw data-theme=\"dark\">"));
     assert!(body.contains("<figure class=\"md-mermaid md-mermaid-svg md-mermaid-wide\"><svg "));
     assert!(!body.contains("<pre><code class=\"language-mermaid\">"));
-    assert!(body.contains("#eceef2"));
-    assert!(body.contains("#181a1f"));
-    assert!(body.contains("#22252c"));
+    assert!(!body.contains("md-mermaid-light"));
+    assert!(body.contains("#e7e5ef"));
+    assert!(body.contains("#131316"));
+    assert!(body.contains("#1b1b1f"));
 }
 
 #[test]
@@ -542,7 +549,7 @@ fn markdown_mermaid_invalid_source_falls_back_gracefully() {
 
 #[test]
 fn markdown_mermaid_multiple_diagrams_scope_svg_ids() {
-    let md = "```mermaid\nflowchart LR\n    A --> B\n```\n\n```mermaid\nflowchart LR\n    C --> D\n```\n";
+    let md = "---\ntheme: light\n---\n```mermaid\nflowchart LR\n    A --> B\n```\n\n```mermaid\nflowchart LR\n    C --> D\n```\n";
     let html = crate::markdown_page::render(md);
     let body = html.split_once("<main class=\"md-doc\">").unwrap().1;
 
