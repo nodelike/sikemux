@@ -87,10 +87,10 @@ private struct Reel: View {
         let title: String
         let place: String
         let doing: String
-        let state: State
+        let state: RowState
     }
 
-    private enum State {
+    private enum RowState {
         case working, needs, done
     }
 
