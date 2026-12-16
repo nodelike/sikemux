@@ -530,7 +530,7 @@ fn open_project_tasks(this: &Entity<Workbench>, folder: String, cx: &mut App) {
         });
         if let Some(agent_id) = agent_id {
             bench.open_agent(&agent_id, cx);
-            crate::task_list::show_section(bench, &agent_id, None, cx);
+            bench.show_tasks(&agent_id, cx);
         }
     });
 }

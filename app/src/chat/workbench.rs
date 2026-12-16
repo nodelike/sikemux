@@ -77,7 +77,9 @@ impl Workbench {
             return chat.target.clone();
         }
         let place = match About::of(agent) {
-            Some(About::Page { agent, .. }) => return self.chat_target(agent),
+            Some(About::Page { agent, .. } | About::Work { agent, .. }) => {
+                return self.chat_target(agent)
+            }
             Some(About::Call(call)) => self.call_at(call).map(|(place, _)| place),
             None => self.agent_by_id(agent).map(|row| row.place),
         };

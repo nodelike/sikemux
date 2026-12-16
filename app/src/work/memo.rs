@@ -1,0 +1,443 @@
+//! One Work as a memo read top to bottom: where it stands, who held it, what it needs now,
+//! what it made, and a bar to steer it. No tabs; folds keep the long parts out of the way.
+
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+};
+
+use super::list::{actions, button, proof};
+use super::model::{WorkItem, WorkKey, WorkState};
+use super::parts::{self, cap};
+use super::Page;
+use crate::icons::Icon;
+use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4};
+use crate::ui::{self, Clicks};
+
+const COLUMN: f32 = 720.;
+const SIDE: f32 = 40.;
+
+pub(super) fn memo(
+    page: &mut Page,
+    item: &WorkItem,
+    window: &mut Window,
+    cx: &mut Context<Page>,
+) -> AnyElement {
+    let this = cx.entity().downgrade();
+    let composer = steer(page, item, window, cx);
+    let surface = Tokens::get(cx).surface;
+    let column = div()
+        .w_full()
+        .max_w(px(COLUMN))
+        .mx_auto()
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .child(back(&this, cx))
+        .child(head(item, cx))
+        .child(trail(page, item, &this, cx))
+        .children(summary(item, cx))
+        .child(state_card(page, item, &this, cx))
+        .children((!item.proof.is_empty()).then(|| {
+            div()
+                .child(cap(t!("Proof"), Some(item.proof.len().to_string()), cx))
+                .child(proof(item, cx).border_t_0())
+        }))
+        .children(outputs(item, cx));
+    let scroll = div()
+        .id(SharedString::from(format!("work-memo-{}", page.agent)))
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&page.memo_scroll)
+        .pt(px(16.))
+        .pb(px(28.))
+        .px(px(SIDE))
+        .child(column);
+    super::root(page, cx)
+        .bg(surface)
+        .child(scroll)
+        .children(composer.map(|composer| {
+            div().flex_none().px(px(SIDE) - SPACE_4).child(
+                div()
+                    .w_full()
+                    .max_w(px(COLUMN) + SPACE_4 * 2.)
+                    .mx_auto()
+                    .child(div().occlude().child(composer)),
+            )
+        }))
+        .into_any_element()
+}
+
+fn back(this: &WeakEntity<Page>, cx: &App) -> Div {
+    let this = this.clone();
+    div()
+        .flex()
+        .child(
+            button("work-back", t!("Work"), ui::Variant::Ghost)
+                .icon(Icon::ArrowLeft)
+                .tooltip(t!("Back to Work (Esc)"))
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |page, cx| page.back(cx));
+                }),
+        )
+        .text_color(Tokens::get(cx).text_secondary)
+}
+
+fn head(item: &WorkItem, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let words: Vec<&str> = [item.group.as_deref(), item.stage.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap(SPACE_2)
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(SPACE_3)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme::ui_text(theme::TEXT_XL))
+                        .line_height(theme::ui_text(26.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child(item.title.clone()),
+                )
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .gap(SPACE_1H)
+                        .child(parts::state_badge(item, cx))
+                        .children(parts::trust_badge(item.trust, cx)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .text_size(theme::ui_text(theme::TEXT_XS_H))
+                .text_color(t.text_tertiary)
+                .child(t!("Asked by"))
+                .child(parts::holder_pill(&item.requester, cx))
+                .when(!words.is_empty(), |it| it.child(words.join(" · ")))
+                .child(t!("{age} ago", age = ui::time::age(item.since))),
+        )
+}
+
+/// Who held the Work in turn, with every hand-off a click away.
+fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let toggle = (item.trail.len() > 1).then(|| {
+        let this = this.clone();
+        div()
+            .id("work-history")
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .cursor_pointer()
+            .text_size(theme::ui_text(theme::TEXT_XS_H))
+            .text_color(t.text_tertiary)
+            .hover(|it| it.text_color(t.text_secondary))
+            .child(ui::icon(Icon::History, 12.).text_color(t.text_tertiary))
+            .child(t!("History ({count})", count = item.trail.len()))
+            .clicks(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| {
+                    page.history_open = !page.history_open;
+                    cx.notify();
+                });
+            })
+    });
+    let history = (page.history_open).then(|| {
+        div()
+            .mt(SPACE_2)
+            .flex()
+            .flex_col()
+            .gap(SPACE_1H)
+            .children(item.trail.iter().rev().map(|hop| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(SPACE_2)
+                    .text_size(theme::ui_text(theme::TEXT_XS_H))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_none()
+                            .text_color(t.text_tertiary)
+                            .font_features(theme::tabular())
+                            .child(ui::time::clock(hop.at)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(parts::holder_words(&hop.who)),
+                    )
+                    .children(hop.note.clone().map(|note| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(t.text_secondary)
+                            .line_clamp(3)
+                            .child(note)
+                    }))
+            }))
+    });
+    div()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_3)
+                .child(parts::trail(&item.trail, cx))
+                .child(div().flex_1())
+                .children(toggle),
+        )
+        .children(history)
+}
+
+fn summary(item: &WorkItem, cx: &App) -> Option<Div> {
+    let words = item.context.clone().or_else(|| match item.state {
+        WorkState::NeedsYou => None,
+        _ => Some(item.line.clone()).filter(|line| !line.is_empty()),
+    })?;
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(SPACE_1)
+            .child(ui::meta(
+                t!(
+                    "Live summary · updated {when}",
+                    when = ui::time::ago(item.since)
+                ),
+                cx,
+            ))
+            .child(parts::prose(words, 12, cx)),
+    )
+}
+
+/// What the Work needs now, and the buttons that do it, shaped by its state alone.
+fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let id = match &item.key {
+        WorkKey::Call(id) => format!("call-{id}"),
+        WorkKey::Task(id) => format!("task-{id}"),
+    };
+    let color = parts::state_color(item.state, t);
+    let open = {
+        let (this, key) = (this.clone(), item.key.clone());
+        let words = match item.key {
+            WorkKey::Call(_) => t!("Open in Calls"),
+            WorkKey::Task(_) => t!("Open"),
+        };
+        button(&format!("{id}-source"), words, ui::Variant::Ghost)
+            .icon(Icon::Window)
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| page.open_source(&key, cx));
+            })
+    };
+    let (heading, body, buttons): (String, Option<String>, Div) = match item.state {
+        WorkState::NeedsYou => match (&item.key, item.snoozed_until) {
+            (WorkKey::Call(call), Some(until)) => {
+                let (this, call) = (this.clone(), call.clone());
+                let wake = button(&format!("{id}-wake"), t!("Wake now"), ui::Variant::Primary)
+                    .icon(Icon::Bell)
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |page, cx| page.wake(&call, cx));
+                    });
+                (
+                    t!("Snoozed until {time}", time = ui::time::clock(until)),
+                    item.ask.clone(),
+                    div().flex().gap(SPACE_1H).child(wake).child(open),
+                )
+            }
+            _ => (
+                t!("Your call").to_owned(),
+                item.ask.clone(),
+                actions(item, page.proof_open.contains(&item.key), this, cx).child(open),
+            ),
+        },
+        WorkState::Running => (
+            t!("Running").to_owned(),
+            Some(t!("Nothing is needed from you. It comes back here if it needs you.").to_owned()),
+            div().flex().child(open),
+        ),
+        WorkState::BlockedExternal => {
+            let this = this.clone();
+            let check = button(
+                &format!("{id}-check"),
+                t!("Check now"),
+                ui::Variant::Outline,
+            )
+            .icon(Icon::Refresh)
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| page.check_now(cx));
+            });
+            (
+                t!("Blocked · External").to_owned(),
+                Some(item.line.clone()),
+                div().flex().gap(SPACE_1H).child(check).child(open),
+            )
+        }
+        WorkState::WithOthers => (
+            match item.holder() {
+                Some(holder) => t!("With {who}", who = parts::holder_words(holder)),
+                None => t!("With others").to_owned(),
+            },
+            Some(t!("Nothing is needed from you until it comes back.").to_owned()),
+            div().flex().child(open),
+        ),
+        WorkState::Done => (
+            t!("Done {when}", when = ui::time::ago(item.since)),
+            Some(item.line.clone()).filter(|line| !line.is_empty()),
+            div().flex().child(open),
+        ),
+    };
+    let choices = (item.state == WorkState::NeedsYou && item.snoozed_until.is_none())
+        .then(|| {
+            (item.choices.iter()).filter_map(|choice| {
+                let detail = choice.detail.as_ref()?;
+                Some(
+                    div()
+                        .flex()
+                        .gap(SPACE_2)
+                        .text_size(theme::ui_text(theme::TEXT_XS_H))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .when(choice.picked, |it| it.text_color(t.accent))
+                                .child(choice.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(t.text_secondary)
+                                .child(detail.clone()),
+                        ),
+                )
+            })
+        })
+        .into_iter()
+        .flatten();
+    div()
+        .p(px(16.))
+        .flex()
+        .flex_col()
+        .gap(SPACE_3)
+        .rounded(theme::radius_3())
+        .border_1()
+        .border_color(t.line_soft)
+        .bg(t.surface_raised)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .text_size(theme::ui_text(theme::TEXT_SM))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .child(ui::icon(parts::state_icon(item.state), 13.).text_color(color))
+                .child(heading),
+        )
+        .children(body.map(|body| {
+            div()
+                .text_size(theme::ui_text(theme::TEXT_MD))
+                .line_height(theme::ui_text(21.))
+                .text_color(t.text_primary)
+                .child(body)
+        }))
+        .children(choices)
+        .children(item.runs.clone().map(|runs| {
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_1H)
+                .text_size(theme::ui_text(theme::TEXT_XS_H))
+                .text_color(t.warn)
+                .child(ui::icon(Icon::ShieldBolt, 12.).text_color(t.warn))
+                .child(t!("Runs on yes: {what}", what = runs))
+        }))
+        .child(buttons)
+}
+
+/// What the Work made, folded to its titles; each opens beside the memo.
+fn outputs(item: &WorkItem, cx: &mut Context<Page>) -> Option<Div> {
+    if item.outputs.is_empty() {
+        return None;
+    }
+    let t = Tokens::get(cx).clone();
+    let this = cx.entity().downgrade();
+    let chips = item.outputs.iter().enumerate().map(|(at, output)| {
+        let (this, page_id, work) = (this.clone(), output.page.clone(), item.clone());
+        div()
+            .id(SharedString::from(format!("work-output-{at}")))
+            .h(px(26.))
+            .px(SPACE_2)
+            .flex()
+            .items_center()
+            .gap(SPACE_1H)
+            .rounded(theme::radius_2())
+            .border_1()
+            .border_color(t.line_soft)
+            .cursor_pointer()
+            .hover(|it| it.bg(t.surface_hover))
+            .text_size(theme::ui_text(theme::TEXT_XS_H))
+            .text_color(t.text_primary)
+            .child(ui::icon(Icon::File, 12.).text_color(t.text_tertiary))
+            .child(div().max_w(px(260.)).truncate().child(output.title.clone()))
+            .clicks(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| page.open_output(&page_id, &work, cx));
+            })
+    });
+    Some(
+        div()
+            .child(cap(
+                t!("Outputs & attachments"),
+                Some(item.outputs.len().to_string()),
+                cx,
+            ))
+            .child(
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .flex_wrap()
+                    .gap(SPACE_1H)
+                    .children(chips),
+            ),
+    )
+}
+
+/// The shared composer, writing to whoever holds the Work; none once it is with others.
+fn steer(
+    page: &Page,
+    item: &WorkItem,
+    window: &mut Window,
+    cx: &mut Context<Page>,
+) -> Option<AnyElement> {
+    let owner = page.steer_owner(item)?;
+    let hint = match item.state {
+        WorkState::NeedsYou => t!("Answer, ask a question, or steer this work…"),
+        _ => t!("Ask a question or steer this work…"),
+    };
+    let view = (page.bench)
+        .update(cx, |bench, cx| {
+            bench.reply_view(&owner, hint.into(), window, cx)
+        })
+        .ok()
+        .flatten()?;
+    Some(view.into_element().isolated().into_any_element())
+}
