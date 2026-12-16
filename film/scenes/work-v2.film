@@ -48,14 +48,17 @@ settle 2
 key cmd-alt-7
 settle 4
 snap work-v2-dark
+click 862,792
+settle 2
+snap work-v2-radar-dark
 click 809,198
 settle 2
-click "History (3)"
+click 1032,256
 settle 2
 snap work-v2-memo-dark
 prefer themeId aura-day
 settle 3
 snap work-v2-memo-light
-key escape
+click 791,145
 settle 2
 snap work-v2-light
