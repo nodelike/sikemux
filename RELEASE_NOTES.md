@@ -1,1 +1,193 @@
-Written by scripts/stamp-nightly.sh for nightlies and scripts/promote.sh for stable releases.
+# Sikemux v0.6.7
+
+Promoted from `v0.6.7-nightly.289`.
+
+## What's New
+
+- Fix CI triggers rejecting pending reruns as ended stopped
+- Keychain: save names holding a colon on Windows
+- Remote: let a paired device start a saved chat again
+- Fix commit-SHA CI trigger ending early while siblings run
+- Browser: dispatch macOS print delegate callback to main thread
+- Iphone: tapping an agent that runs in a terminal opens its terminal
+- Tapping a terminal-mode agent on iPhone opens its terminal and lets full-control phones type into it
+- Spawn: carry uncommitted files into local own worktrees
+- Fold: strip Antigravity trailing and inter-tool lone dashes
+- CSV and TSV files open as a table; Text in the toolbar shows the file to edit
+- Excel and OpenDocument spreadsheets (.xlsx, .xlsm, .xlsb, .xls, .ods) open as a table with a tab per sheet; Quick Look is one click away
+- In a CSV or TSV table, double-click a cell or press Enter to edit it; Enter or Tab keeps the change in the file, Esc drops it
+- Editor: keep a table's cell edits on the cell they were made in
+- Editor: guess a CSV's delimiter from how steady it is per row
+- A sheet that can't be read now says why, and a very large sheet says how many of its rows are shown
+- Theme: draw tables over their pane's surface, not a second one
+- Editor: let Cmd-W find a CSV shown as a table
+- Fix review findings in table view and workbook viewer
+- A quote's Copy button in a chat answer now sits under its reply button, not beside it
+- Tui: add sikemux-tui, a terminal client for Sikemux
+- Whats-new: the rail fits its contributors without scrolling
+- Tui: keep quiet text and lines readable over a wallpaper
+- Tui: open the active project by itself, without chevrons
+- Fix inline screenshot base64 corruption during Vault redaction
+- Wake target agent when handing over a desk browser tab
+- Tui: add Kitty Graphics brand marks, static buddies, and idle sleep
+- Fix git guard repo matching for external and nested repos
+- Show steered messages immediately and preserve order across compaction
+- Allow project `@Chief` to stop any agent in its project
+- Centre TUI marks on their tree column and draw them pixel for pixel
+- A table in a chat answer has a reply button beside it, with its Copy button under that
+- Tui: focus active project agent when switching projects
+- Updates: abort stalled installs and isolate temp archives
+- Core: allow read-only hosts and themes calls for local peers
+- Upgrade: resolve symlinks when checking running core binary
+- Fix agent_read(question) missing turns and leaking lone dashes
+- The composer model picker now offers 1-click remote install and sign-in for agents missing or signed out on linked hosts…
+- The desktop app now remembers its window size, position, display, and maximized or fullscreen state across relaunches and updates
+- Fix Linux auto-restart into updated overlay version
+- Use sikemux_process::files::real_path in Linux startup cleanup
+- Language servers now start automatically for open projects without an editor trust banner and can still be disabled per project in Project Settings or the command palette
+- Multi-host auto-placement now bursts omitted-host spawns across healthy linked peers when this host is busy…
+- Fix remote agent_close leaving closed foreign workers in agent_list
+- The terminal app's side lists space their rows out when the terminal is tall enough, and its side panes are wider on wide terminals
+- Browser: allow /tmp and per-agent temp roots in page_preview
+- Browser: keep page_preview width in CSS logical pixels on Linux HiDPI
+- Browser: gate PARKED_ORIGIN import in manager.rs off Linux
+- Sync page_show artifacts across linked hosts and ask
+- Dmg: colour the installer wave in Aura Noir
+- Artifacts now open in separate tabs without interrupting typing, disable browser back/forward swipe gestures, and persist unsaved composer drafts per artifact
+- Icons changed across the Mac, the island, the phones and the web: Share is three linked dots, Devices is a laptop, Safe mode is a shield and YOLO a filled bolt…
+- Opened projects run sikemux.json tasks, previews, actions, hooks, checks, and generators automatically without a per-project trust modal
+- Chats on a linked host that is out of reach are hidden from the agent rail, the project's faces and the notch island…
+- Core: add atomic renameProject call with store and harness migration
+- Core: align Tasks::rename_project with main and flush Kept rename writes
+- Excel workbooks and CSV tables open in a denser Ledger view with a formula bar, cell and range selection with live Sum, Avg and Count, find, and a Share menu
+- Right-click a project, or open its Settings, and choose Rename folder… to rename its folder on disk
+- Add core artifact version ordinals, pageVersions Call, and retention
+- Start the Rename folder dialog's refusal with a capital
+- Tools: tighten page_list schema description under 3600B budget
+- The Devices page closes with the cross in its top-right corner or with Escape, the way Settings does
+- Escape empties the Devices search before closing the page
+- Remove unused git.* read methods (git.log, git.branches, git.overview, git.commitsNaming, git.show, git.stashList, git.remotes…
+- An artifact with more than one version shows a clickable version chip in its header
+- Commit: resolve exact deleted paths before suffix matching
+- Wire: restore generated accounts/protocol.rs output
+- Add Phase 1 bug reporting server API and protocol
+- Adds the `bug` MCP tool (`diagnose`, `report`) and `sikemux bug` CLI for filing scrubbed bug reports with human approval
+- Core: move pii_scrub into sikemux-core after Wave 4A corekit slimming
+- Auto-placement now skips hosts whose CLI OAuth has expired and reports `<cli>:auth-expired` until credentials recover…
+- Remote hosts now bootstrap large git repos shallow-first, skip SSH clone stalls on Open on host, advertise warm cached mirrors with automatic LRU disk pruning…
+- Drop the stray space in the cancelled bug report note
+- Report a bug from Help > Report a Bug…, Settings > About, the command palette, or Report this on a failed chat
+- Agents now auto-emit remote harness install and sign-in cards when a linked host needs a CLI installed or re-authenticated…
+- Allow ambient gh/env GitHub tokens in accountFor and CI watches
+- Swap Devices toolbar and Open Devices icons
+- Clarify that agents only call bug_report when the person asks
+- Show the pointing hand over notch island controls
+- Pre-decode CSS background images before macOS full-page snapshots
+- Add share kind previews and universal v3 share manifest types
+- Agents can hand over workspace deliverables and share single files or multi-file sets through one permanent public link via page_show and page_share
+- Keep page_show and page_share tool schemas within MCP description budget
+- Add swarm safety governor, global freeze, and spend breaker core
+- Added `sikemux safety` CLI commands for inspecting the RAM spawn governor and live $/hr burn rate…
+- Regenerate tool_rows.rs and guard agent-tools/docs freshness at land
+- A sign-in card for another host installs, signs in and retries with one click, in the chat and on the desk's Asks page
+- Sending a new chat to a host without the project syncs it from the host chip, with no dialog
+- Resolve relative paths entries in the film's fake agent
+- Files an agent hands over (workbooks, decks, PDFs, documents, pictures) show as tiles in its reply
+- A shared link with files now opens them on the page: spreadsheets, CSV, slide decks, PDFs and images show in place, other files offer a download…
+- Draw a deck's tile as its first slide and mark each tile's kind
+- Fit deliverable tiles to a narrow chat and keep Share in place
+- Cut a narrow tile's name on one line and shorten what it holds
+- Hosts: box Tree in Checked::Ready for Windows clippy
+- Teammate work requests now arrive in Asks (Story Deck) with Research, Build, and Discard triage, creating tracked tasks, waking `@Chief`, and sending accepted…
+- Agents can now send work requests, artifacts…
+- Wire Target::send_work_request RPC helper in desktop client
+- Carry work request facts on calls and name repo-free team spaces
+- Asks: take a teammate's work request as Research or Build, or discard it, with an optional note
+- Keep the page title in a narrow Asks pane, one online count in Team
+- Raise open-file limit at desktop app startup to prevent EMFILE SIGABRT
+- Core+view: add Swarm Wall & Canvas telemetry plumbing to SwarmSafety
+- Swarm-safety: avoid indexing_slicing clippy errors in clash pairing
+- Send to Teammate: the note is a box of several lines (Return sends, Shift+Return adds a line)
+- Sync all reaches a project's checkouts
+- Film the Swarm page: wall, map, limits, sync and freeze
+- When an account is past due or signed out, "Leave them stopped" now holds: Sikemux does not ask again about those chats until they run again
+- Accounts: refresh stale offers and guard retry/limit calls
+- The Send to teammate dialog has a one-line header, and a work request's title and details share one box
+- Antigravity sign-in on Linux and remote hosts opens the browser and completes on its own; no code to paste
+- Dragging a terminal selection past the top or bottom edge scrolls and keeps selecting; long wrapped web addresses open and double-click select whole
+- A new computer gets the account vault once you paste the code it shows on a computer that already has it, or approve it there
+- Account vault: keep let-in off the wire until its UI lands
+- Allow attachment-only prompt stashes and surface server error reasons
+- Stop managed host mirrors from leaking as duplicate sidebar projects
+- The @ mention menu now lists all matching open agents across every project (scrollable) and filters by project name or `<agent>`:`<project>`
+- Fenced ```mermaid blocks in Markdown artifacts now render directly as inline light/dark SVGs on both local desk tabs and shared links
+- The `sign_in` tool now accepts `addAccount: true` for multi-account harnesses (`claude`, `codex`, `antigravity`)…
+- Calling page_show with an existing id and a new path now overwrites the artifact in place, syncs it across linked hosts, and reloads open artifact tabs
+- Desktop automation on macOS now names Sikemux in Accessibility, Screen Recording, and Input Monitoring prompts…
+- Browser: pre-fill CAPTCHA handoffs and skip recorder in subframes
+- Desktop Asks list, header, detail view, and reply composer now span the full pane width instead of a narrow centered column
+- Update docs-site/src/content/docs/browser/agents-and-pages.mdx to replace "folds its evidence away" with cohesive straight-through report guidance (reserving `<details>` only for raw appendices)
+- Treat remote host-projects checkouts as managed in git_commit
+- Sync and pull Space blobs across linked hosts
+- PPTX deck viewer Share menu now supports public links (with copy and stop sharing) and sending decks to teammates alongside existing copy and chat actions
+- Document optional `highRiskPaths` globs in `sikemux.json` for configuring high-risk QA proof file patterns
+- Deck: set each run of a PPTX paragraph at its own size
+- The notch island shows the browser tab an agent hands over on an ask, with Take over
+- Sign desktop OAuth broker requests and honor telemetry hard-off flags
+- Agents your chief starts on a linked host now show under it in the Agents rail, and HOSTS counts them on that host's row
+- Agents link artifacts by title, [Title](sikemux://artifact/`<id>`), which opens the artifact from chat and asks
+- Pinch, Cmd+= and Cmd+- zoom a PowerPoint slide; drag or scroll to move around it, double-click or Cmd+0 to fit it again
+- Fix missing remote artifacts and cross-worker version grouping
+- Run remote harness sign-in loopback relay on Tokio runtime
+- Trim static CLI instructions back within lean word budget
+- Cap default CARGO_BUILD_JOBS to 1 on hosts with 8 GiB RAM or less
+- Snips taken on an open artifact now go to that artifact's own composer instead of the main chat
+- Clicking the Asks bell on the desk always opens the full Asks list; from a single ask it returns to the list
+- Chat Cmd+F now lands on the most recent match (N/N), keeps your active match pinned as older history loads or new messages stream…
+- Fix clippy lints in chat find and replay helpers
+- Dragging local files onto any Desk pane or tab bar opens them in Desk tabs
+- Clicking a linked-host worker in the Agents rail now opens its live chat tab inside the current project without switching hosts or failing when the worker runs in a host mirror
+- Mentions of linked-host agents (`@Name`) now render as clickable agent pills in chat and autocomplete, and open the remote agent tab in place
+- Fix clippy lints in remote worker rows and Chat::new
+- Fix 70s agent_spawn ghost timeout and pty not found attach flood
+- Fix false positives in space secret detector and report category
+- Center SendToTeammate modal vertically and safely on small windows
+- `memory_list` now clips long multi-item previews to 500 characters (pass `id` to read an entry in full), ranks search results by authority (pinned…
+- The + at the end of the top bar's tabs now opens a menu with Agent (Cmd+N) and Terminal (Cmd+T)
+- Browser: resolve macOS clippy lints in drag-drop handler
+- Add AssetRef schema, index_generated_asset, and AnchorThread storage
+- Swarm and Devices open over the window like Settings and no longer add a tab to the tab bar; press Esc or the close button to return
+- Preserve linked-host worker session titles and Buddy marks
+- Artifacts are kept with the Star button in the artifact bar (or Star in the Artifacts list menu); starred ones sit under Starred
+- Memory: implement Phase 2 hygiene, scoped ranking, budgets, and goal decoupling
+- Closing a linked-host worker now deletes its worktree and build output immediately, and startup/periodic GC reclaims orphaned host-project worktrees
+- Markdown artifacts follow Sikemux's light or dark theme unless their frontmatter sets `theme`
+- Fix: keep worktree branch names from replacing project names
+- The Connectors page on app.sikemux.com shows each connector with the hosts that used it and when, without agent names or use counts
+- Hover a prompt you sent in Agent Chat and press Reply to quote it in your next message
+- Simplify vault usage telemetry to hosts-only metadata
+- Selecting text on a Markdown artifact shows an "Add to chat" pill that quotes the selection into the artifact's composer
+- Promoted agent-generated artifacts now stay permanently until deleted instead of expiring after 7 days…
+- Each project has a Library in its tree: every artifact as a card, narrowed by All, Starred or Shared, by type, and by search
+- Github: scope rate-limit cooldowns by resource bucket
+- Fix FindBar arrow-key navigation and button focus theft
+- Chat: preserve multi-word mention spans and strict token boundaries
+- Settings > About now shows immediate checking progress, inline update and restart actions, and clear status feedback when checking for updates
+- Library cards show a sharp, full-width preview that follows light and dark mode, and starred pages show a filled star
+- Swarm-safety: count active turns only and keep cap on Warn
+- Child projects nested inside a parent project folder now inherit the parent project's pinned browser profile unless explicitly overridden
+- Phone reinstalls and forced sign-outs now replace the existing device entry instead of creating duplicate phone entries in Settings -> Devices…
+- Ship tool reliability Layer 0 + Layer 1 and Chief ask guardrail
+- Browser: decode preview images and warn on unloaded assets
+- Fix artifact in-place share updates and ignored shareId
+- Pass share_id: None in deck ShareDeliverableParams initializer
+- You can now hover any inline image, screenshot, GIF…
+- Bump sikemux/gpui to fix Linux wgpu surface configure OOM panic
+- Linux: harden cgroup v2 and systemd-oomd worker isolation
+- Notch,ios: eliminate remaining Sentry main-thread app hangs
+- Notch: use Text(verbatim:) for tab owner label in CallCard
+- Fix task_list ordering and chief post-compaction continuity
+- Archive prior snapshot on page_show(id:) updates so versions advance
+- Show full remembered and decided text in expanded tool rows
+- Fix Shared Space write-promotion gate false positives on existing tokens
+- Stash: live popover sync, instant take/write, and double-stash guard
