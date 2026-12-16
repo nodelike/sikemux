@@ -191,7 +191,7 @@ fn card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> AnyE
         .children(why)
         .children(ask)
         .children(runs_line(item, cx))
-        .child(actions(item, proof_open, open, this, cx))
+        .child(actions(item, Some(proof_open), open, this, cx))
         .when(proof_open, |it| it.child(proof(item, cx)))
         .into_any_element()
 }
@@ -232,9 +232,10 @@ pub(super) fn runs_line(item: &WorkItem, cx: &App) -> Option<Div> {
 }
 
 /// The choices on a line of their own, then the quiet ones: Snooze, the proof fold, and `open`.
+/// `proof_open` is None where the proof already shows in full.
 pub(super) fn actions(
     item: &WorkItem,
-    proof_open: bool,
+    proof_open: Option<bool>,
     open: ui::Button,
     this: &WeakEntity<Page>,
     cx: &App,
@@ -268,7 +269,7 @@ pub(super) fn actions(
             .on_click(move |_, window, cx| {
                 let _ = this.update(cx, |page, cx| page.choose(&chosen, &option, window, cx));
             });
-        if yes || (choice.picked && item.production) {
+        if item.production && at == 0 {
             tap = tap.icon(Icon::ShieldBolt);
         }
         if choice.picked {
@@ -298,7 +299,7 @@ pub(super) fn actions(
                 }),
         );
     }
-    if !item.proof.is_empty() {
+    if let Some(proof_open) = proof_open.filter(|_| !item.proof.is_empty()) {
         let (this, key) = (this.clone(), item.key.clone());
         let words = t!("Proof ({count})", count = item.proof.len());
         quiet = quiet.child(
@@ -398,6 +399,7 @@ fn row(
             .text_color(t.text_tertiary)
             .child(item.line.clone())
     });
+    let lone = said.is_none();
     let second = (said.is_some() || trailing.is_some()).then(|| {
         div()
             .pl(px(21.))
@@ -406,10 +408,8 @@ fn row(
             .items_center()
             .gap(SPACE_2)
             .children(said)
-            .when(trailing.is_some(), |it| {
-                it.child(div().flex_1())
-                    .children(trailing.map(|trailing| div().flex_none().child(trailing)))
-            })
+            .when(lone, |it| it.child(div().flex_1()))
+            .children(trailing.map(|trailing| div().flex_none().child(trailing)))
     });
     div()
         .id(SharedString::from(format!(
