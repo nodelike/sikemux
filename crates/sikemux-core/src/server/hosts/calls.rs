@@ -209,85 +209,143 @@ async fn dispatch(
     params: Value,
     body: Option<Received>,
 ) -> Answer {
-    match method {
+    type BoxFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>;
+    let future: BoxFuture<'_> = match method {
         "join" => {
             let mut reply = introduction(core);
             if let Some(fields) = reply.as_object_mut() {
                 fields.insert("result".into(), "allowed".into());
             }
-            Ok(reply)
+            return Ok(reply);
         }
         "unlink" => {
             if core.remote().forget_link(host) {
                 super::unlinked(core, host, "the person there removed the link");
             }
-            Ok(Value::Null)
+            return Ok(Value::Null);
         }
-        Spawn::METHOD => spawn::start_here(core, host, read::<Spawn>(params)?, body).await,
-        Reopen::METHOD => reopen::reopen_here(core, host, read::<Reopen>(params)?).await,
-        OpenProject::METHOD => open::open_here(core, read::<OpenProject>(params)?, body).await,
-        TakeSession::METHOD => transfer::take_here(core, read::<TakeSession>(params)?, body).await,
-        UntakeSession::METHOD => transfer::untake_here(core, read::<UntakeSession>(params)?).await,
-        Hire::METHOD => answered(route::hire_here(core, host, read::<Hire>(params)?)),
-        Forget::METHOD => answered(route::forget_here(core, host, read::<Forget>(params)?)),
-        "deliver" => route::deliver_here(core, host, params).await,
-        Read::METHOD => route::read_here(core, read::<Read>(params)?).await,
-        Close::METHOD => answered(route::close_here(core, host, read::<Close>(params)?)),
-        Halt::METHOD => route::halt_here(core, host, read::<Halt>(params)?).await,
-        Permit::METHOD => answered(route::permit_here(core, host, read::<Permit>(params)?)),
-        Act::METHOD => answered(route::act_here(core, read::<Act>(params)?).await),
-        Workers::METHOD => route::workers_here(core, host, read::<Workers>(params)?),
+        Spawn::METHOD => {
+            let params = read::<Spawn>(params)?;
+            Box::pin(spawn::start_here(core, host, params, body))
+        }
+        Reopen::METHOD => {
+            let params = read::<Reopen>(params)?;
+            Box::pin(reopen::reopen_here(core, host, params))
+        }
+        OpenProject::METHOD => {
+            let params = read::<OpenProject>(params)?;
+            Box::pin(open::open_here(core, params, body))
+        }
+        TakeSession::METHOD => {
+            let params = read::<TakeSession>(params)?;
+            Box::pin(transfer::take_here(core, params, body))
+        }
+        UntakeSession::METHOD => {
+            let params = read::<UntakeSession>(params)?;
+            Box::pin(transfer::untake_here(core, params))
+        }
+        Hire::METHOD => return answered(route::hire_here(core, host, read::<Hire>(params)?)),
+        Forget::METHOD => return answered(route::forget_here(core, host, read::<Forget>(params)?)),
+        "deliver" => Box::pin(route::deliver_here(core, host, params)),
+        Read::METHOD => {
+            let params = read::<Read>(params)?;
+            Box::pin(route::read_here(core, params))
+        }
+        Close::METHOD => return answered(route::close_here(core, host, read::<Close>(params)?)),
+        Halt::METHOD => {
+            let params = read::<Halt>(params)?;
+            Box::pin(route::halt_here(core, host, params))
+        }
+        Permit::METHOD => return answered(route::permit_here(core, host, read::<Permit>(params)?)),
+        Act::METHOD => {
+            let params = read::<Act>(params)?;
+            Box::pin(async move { answered(route::act_here(core, params).await) })
+        }
+        Workers::METHOD => return route::workers_here(core, host, read::<Workers>(params)?),
         Status::METHOD => {
             read::<Status>(params)?;
-            machine::status_answer(core).await
+            Box::pin(machine::status_answer(core))
         }
         HarnessState::METHOD => {
-            machine::harness_state_here(core, host, read::<HarnessState>(params)?)
+            return machine::harness_state_here(core, host, read::<HarnessState>(params)?);
         }
-        Happened::METHOD => answered(route::happened_here(core, host, read::<Happened>(params)?)),
-        Team::METHOD => answered(route::team_here(core, host, read::<Team>(params)?)),
-        Worked::METHOD => answered(route::worked_here(core, host, read::<Worked>(params)?)),
-        Stop::METHOD => answered(route::stop_here(core, host, read::<Stop>(params)?)),
-        "question" => super::super::questions::relayed_here(core, host, params),
-        "answer" => super::super::questions::answer_relayed(core, host, params).await,
+        Happened::METHOD => {
+            return answered(route::happened_here(core, host, read::<Happened>(params)?));
+        }
+        Team::METHOD => return answered(route::team_here(core, host, read::<Team>(params)?)),
+        Worked::METHOD => return answered(route::worked_here(core, host, read::<Worked>(params)?)),
+        Stop::METHOD => return answered(route::stop_here(core, host, read::<Stop>(params)?)),
+        "question" => return super::super::questions::relayed_here(core, host, params),
+        "answer" => Box::pin(super::super::questions::answer_relayed(core, host, params)),
         QuestionClosed::METHOD => {
             let params = read::<QuestionClosed>(params)?;
-            super::super::questions::closed_elsewhere(core, host, &params.id)
+            return super::super::questions::closed_elsewhere(core, host, &params.id);
         }
-        PassOn::METHOD => route::pass_on_here(core, host, read::<PassOn>(params)?),
-        Copies::METHOD => copies::heard(core, host, read::<Copies>(params)?),
-        Admitted::METHOD => admitted::heard(core, host, read::<Admitted>(params)?),
-        RemoveDevice::METHOD => admitted::heard_removed(core, &read::<RemoveDevice>(params)?),
-        ChiefCopy::METHOD => chief_copy::heard(core, read::<ChiefCopy>(params)?),
-        RecordCopy::METHOD => record::heard(core, host, read::<RecordCopy>(params)?),
-        RecordAct::METHOD => record::act_here(core, read::<RecordAct>(params)?).await,
-        TakeChat::METHOD => chat_move::take_here(core, read::<TakeChat>(params)?).await,
-        SearchChats::METHOD => search::here(core, read::<SearchChats>(params)?).await,
-        Agent::METHOD => peers::here(core, read::<Agent>(params)?),
+        PassOn::METHOD => return route::pass_on_here(core, host, read::<PassOn>(params)?),
+        Copies::METHOD => return copies::heard(core, host, read::<Copies>(params)?),
+        Admitted::METHOD => return admitted::heard(core, host, read::<Admitted>(params)?),
+        RemoveDevice::METHOD => {
+            return admitted::heard_removed(core, &read::<RemoveDevice>(params)?);
+        }
+        ChiefCopy::METHOD => return chief_copy::heard(core, read::<ChiefCopy>(params)?),
+        RecordCopy::METHOD => return record::heard(core, host, read::<RecordCopy>(params)?),
+        RecordAct::METHOD => {
+            let params = read::<RecordAct>(params)?;
+            Box::pin(record::act_here(core, params))
+        }
+        TakeChat::METHOD => {
+            let params = read::<TakeChat>(params)?;
+            Box::pin(chat_move::take_here(core, params))
+        }
+        SearchChats::METHOD => {
+            let params = read::<SearchChats>(params)?;
+            Box::pin(search::here(core, params))
+        }
+        Agent::METHOD => return peers::here(core, read::<Agent>(params)?),
         BrowserCall::METHOD => {
-            browser_mesh::call_here(core, host, read::<BrowserCall>(params)?).await
+            let params = read::<BrowserCall>(params)?;
+            Box::pin(browser_mesh::call_here(core, host, params))
         }
         BrowserTunnel::METHOD => {
-            browser_mesh::open_tunnel_here(core, host, read::<BrowserTunnel>(params)?).await
+            let params = read::<BrowserTunnel>(params)?;
+            Box::pin(browser_mesh::open_tunnel_here(core, host, params))
         }
-        HandOffChief::METHOD => rehome::hand_off_here(core, read::<HandOffChief>(params)?),
+        HandOffChief::METHOD => return rehome::hand_off_here(core, read::<HandOffChief>(params)?),
         TakeBaton::METHOD => {
-            super::super::batons::take_baton_here(core, read::<TakeBaton>(params)?).await
+            let params = read::<TakeBaton>(params)?;
+            Box::pin(super::super::batons::take_baton_here(core, params))
         }
-        KeepPage::METHOD => pages::keep_here(core, host, read::<KeepPage>(params)?, body).await,
-        ListPages::METHOD => pages::list_here(core, read::<ListPages>(params)?).await,
+        KeepPage::METHOD => {
+            let params = read::<KeepPage>(params)?;
+            Box::pin(pages::keep_here(core, host, params, body))
+        }
+        ListPages::METHOD => {
+            let params = read::<ListPages>(params)?;
+            Box::pin(pages::list_here(core, params))
+        }
         KeepSpaceBlob::METHOD => {
-            space_blobs::keep_here(core, host, read::<KeepSpaceBlob>(params)?, body).await
+            let params = read::<KeepSpaceBlob>(params)?;
+            Box::pin(space_blobs::keep_here(core, host, params, body))
         }
-        SyncPageShare::METHOD => pages::sync_share_here(core, read::<SyncPageShare>(params)?).await,
-        FindPageShare::METHOD => pages::find_share_here(core, read::<FindPageShare>(params)?).await,
+        SyncPageShare::METHOD => {
+            let params = read::<SyncPageShare>(params)?;
+            Box::pin(pages::sync_share_here(core, params))
+        }
+        FindPageShare::METHOD => {
+            let params = read::<FindPageShare>(params)?;
+            Box::pin(pages::find_share_here(core, params))
+        }
         FreezeSwarm::METHOD => {
-            super::super::swarm_safety::host_freeze_here(core, read::<FreezeSwarm>(params)?)
+            return super::super::swarm_safety::host_freeze_here(
+                core,
+                read::<FreezeSwarm>(params)?,
+            );
         }
         UnfreezeSwarm::METHOD => {
-            super::super::swarm_safety::host_unfreeze_here(core, read::<UnfreezeSwarm>(params)?)
-                .await
+            let params = read::<UnfreezeSwarm>(params)?;
+            Box::pin(super::super::swarm_safety::host_unfreeze_here(core, params))
         }
-        _ => Err(format!("this host does not know {method}")),
-    }
+        _ => return Err(format!("this host does not know {method}")),
+    };
+    future.await
 }

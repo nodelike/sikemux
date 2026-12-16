@@ -77,6 +77,12 @@ impl Secrets {
     }
 }
 
+async fn spawn_blocking_erased(
+    work: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send + 'static>,
+) -> Result<Box<dyn std::any::Any + Send>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
+}
+
 /// Runs work that starts a process or touches the Keychain or the disk on a
 /// thread meant for blocking, away from the few threads every plugin shares.
 pub async fn blocking<T, S>(
@@ -86,9 +92,15 @@ where
     T: Send + 'static,
     S: 'static,
 {
-    tokio::task::spawn_blocking(vault::carry(work))
-        .await
-        .map_err(|error| ServiceError::Transport(error.to_string()))?
+    let boxed = spawn_blocking_erased(Box::new(vault::carry(move || {
+        Box::new(work()) as Box<dyn std::any::Any + Send>
+    })))
+    .await
+    .map_err(|error| ServiceError::Transport(error.to_string()))?;
+    boxed
+        .downcast::<Result<T, ServiceError<S>>>()
+        .map(|result| *result)
+        .map_err(|_| ServiceError::Transport("blocking worker result type mismatch".into()))?
 }
 
 /// The token the person entered, or the one it names when it is a 1Password `op://` reference,

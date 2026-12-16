@@ -421,10 +421,10 @@ jobs:
     permissions:
       contents: read
     # What the core compiles in. The app starts a core rather than running one, and links no plugin.
-    # The core links whole on every channel: in pieces it came out 44.0 MB against 35.3 MB, which
-    # pushed a nightly's update past its budget.
+    # Thin LTO produces a smaller compressed core in both .app.tar.gz (-296 KB) and ULMO DMG
+    # (-539 KB) than fat LTO when the ARM64 machine outliner is off, and cuts link time.
     env: &compiled_into_core
-      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_LTO: thin
       BITBUCKET_OAUTH_SECRET: ${{ secrets.BITBUCKET_OAUTH_SECRET }}
       JIRA_OAUTH_SECRET: ${{ secrets.JIRA_OAUTH_SECRET }}
       VERCEL_OAUTH_SECRET: ${{ secrets.VERCEL_OAUTH_SECRET }}
@@ -548,7 +548,9 @@ jobs:
     needs: [plan, sign-helpers]
     if: ${{ !cancelled() && needs.sign-helpers.result == 'success' }}
     env:
-      CARGO_PROFILE_RELEASE_LTO: &lto ${{ needs.plan.outputs.channel == 'stable' && 'fat' || 'thin' }}
+      # Thin LTO produces a smaller compressed app (both .app.tar.gz and ULMO DMG)
+      # than fat LTO while keeping hot crates at opt-level = 3 and halving link time.
+      CARGO_PROFILE_RELEASE_LTO: &lto thin
     runs-on: macos-26
     timeout-minutes: 90
     permissions:
