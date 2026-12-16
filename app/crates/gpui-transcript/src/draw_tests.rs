@@ -481,3 +481,91 @@ fn h3_heading_chip_has_no_trailing_tracking_gap_and_isolated_text_style(
         "hidden chip run should not add spurious letter-spacing width, got {hidden_run_width:?}"
     );
 }
+
+#[gpui::test]
+fn ordered_list_markers_do_not_wrap_when_scaled_or_wide(cx: &mut gpui::TestAppContext) {
+    struct ListView {
+        doc: Rc<Markdown>,
+        style: Rc<Style>,
+        select: crate::DocSelect,
+    }
+
+    impl gpui::Render for ListView {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let pen = self.select.pen(self.style.clone(), &self.doc, None);
+            div()
+                .w(px(600.))
+                .child(pen.markdown("doc", &self.doc, window, cx))
+        }
+    }
+
+    let cases = [
+        (
+            "editorial_scaled_12",
+            12usize,
+            Rc::new(
+                Style {
+                    editorial: true,
+                    ..Style::default()
+                }
+                .scaled(2.0),
+            ),
+        ),
+        (
+            "editorial_100",
+            100usize,
+            Rc::new(Style {
+                editorial: true,
+                ..Style::default()
+            }),
+        ),
+        (
+            "plain_scaled_12",
+            12usize,
+            Rc::new(Style::default().scaled(2.0)),
+        ),
+    ];
+
+    for (label, count, style) in cases {
+        let items: Vec<_> = (1..=count)
+            .map(|n| json!({ "t": "li", "c": [format!("Item {n}")] }))
+            .collect();
+        let doc = Rc::new(Markdown::new(
+            &json!([{ "t": "ol", "start": 1, "c": items }]),
+            0,
+        ));
+        let line_height = style.text_size * style.line_height;
+
+        let (view, cx) = cx.add_window_view({
+            let style = style.clone();
+            move |_, _| ListView {
+                doc,
+                style,
+                select: crate::DocSelect::default(),
+            }
+        });
+        cx.simulate_resize(size(px(600.), px(4000.)));
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, _| {
+            let shown = view.select.shown.borrow();
+            assert_eq!(shown.len(), count, "{label}: expected one text layout per item");
+            let marker_col_w = shown[0].layout.bounds().left();
+            assert!(
+                marker_col_w > px(22.),
+                "{label}: marker column should widen beyond 22px, got {marker_col_w:?}"
+            );
+            for pair in shown.windows(2) {
+                let step = pair[1].layout.bounds().top() - pair[0].layout.bounds().top();
+                assert!(
+                    step < line_height * 1.6,
+                    "{label}: marker wrapped onto a second line (step={step:?}, line_height={line_height:?})"
+                );
+            }
+        });
+    }
+}
