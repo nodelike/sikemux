@@ -827,6 +827,7 @@ mod tests {
 
     #[tokio::test]
     async fn export_403_acl_denial_keeps_connector_signed_in_and_jobs_succeeds() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = StandIn::start();
         let session = server.session();
 
