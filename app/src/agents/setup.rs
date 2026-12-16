@@ -118,6 +118,7 @@ pub struct Sheet {
     /// The command the sheet runs, in /bin/sh on macOS and Linux and in the login shell on
     /// Windows; the sheet ends with its exit code.
     command: String,
+    config_path: Option<String>,
     env: HashMap<String, String>,
     session: Option<SessionId>,
     /// The core has listed its session, so its leaving the list means it ended.
@@ -915,6 +916,7 @@ pub fn installer(kind: &str, label: &str, command: String) -> Sheet {
         label: label.to_owned(),
         shown: command.clone(),
         command,
+        config_path: None,
         env: HashMap::new(),
         session: None,
         seen: false,
@@ -1022,6 +1024,7 @@ pub fn signing_in(
         label: agent.label.clone(),
         shown,
         command,
+        config_path: folder.map(str::to_owned),
         env,
         session: None,
         seen: false,
@@ -1293,11 +1296,16 @@ fn ended(
     }
     sheet.phase = Phase::Checking;
     let kind = sheet.kind.clone();
+    let install = sheet.install;
+    let config_path = sheet.config_path.clone();
     note_tried(bench);
-    let config = bench
-        .accounts
-        .current(&kind)
-        .and_then(|profile| profile.config_path.clone());
+    let config = match install {
+        true => bench
+            .accounts
+            .current(&kind)
+            .and_then(|profile| profile.config_path.clone()),
+        false => config_path,
+    };
     let asks = bench.asks.clone();
     cx.spawn(async move |bench, cx| {
         let forgot = Target::here(&asks).request_typed::<call::ForgetAgentStatus>(Forget {
@@ -1305,7 +1313,7 @@ fn ended(
             config_path: config.clone(),
         });
         let _ = forgot.await;
-        let (status, _) = availability(&asks, &kind, config).await;
+        let (status, _) = availability(&asks, &kind, config.clone()).await;
         let _ = bench.update(cx, |bench, cx| {
             let missing = matches!(status, AgentStatus::Missing | AgentStatus::Broken { .. });
             let ready = matches!(status, AgentStatus::Ready { .. });
@@ -1317,7 +1325,11 @@ fn ended(
             if let Some(sheet) = setup.running(session) {
                 sheet.phase = Phase::Done(found.then_some(status));
             }
-            if !missing || ready {
+            let active = bench
+                .accounts
+                .current(&kind)
+                .and_then(|profile| profile.config_path.clone());
+            if (!missing || ready) && config == active {
                 Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(
                     SyncSignInHarnessParams {
                         kind: kind.clone(),
