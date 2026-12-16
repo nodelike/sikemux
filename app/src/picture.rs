@@ -157,9 +157,12 @@ struct DecodedThumb {
 /// shrunk copy.
 enum Thumbnail {}
 
-/// How many thumbnails decode at once: each holds its whole picture until it is shrunk, so
-/// twenty pasted together would otherwise hold twenty screenshots at their full size.
+/// How many large pictures decode at once: each holds its whole decoded buffer until shrunk,
+/// so twenty pasted screenshots do not all sit uncompressed in memory together.
 static DECODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Pre-sized thumbnails (such as Library cards) are small enough to decode more concurrently.
+static SMALL_DECODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+const SMALL_THUMB_BYTES: usize = 256 * 1024;
 
 impl Asset for Thumbnail {
     type Source = Thumb;
@@ -174,9 +177,13 @@ impl Asset for Thumbnail {
             let unreadable = |error: String| ImageCacheError::Asset(error.into());
             let image = match thumb.picture {
                 Shrunk::File(path) => {
-                    let _decoding = DECODING.acquire().await;
                     let read =
                         std::fs::read(path).map_err(|error| unreadable(error.to_string()))?;
+                    let _decoding = if read.len() <= SMALL_THUMB_BYTES {
+                        SMALL_DECODING.acquire().await
+                    } else {
+                        DECODING.acquire().await
+                    };
                     return shrink(&read, thumb.longest)
                         .map(|image| DecodedThumb { image, scale: 1.0 })
                         .map_err(unreadable);

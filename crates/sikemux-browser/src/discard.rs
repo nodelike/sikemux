@@ -105,6 +105,7 @@ impl TabStrip {
 
 impl BrowserManager {
     pub async fn relieve(&self, pressure: Pressure) {
+        self.card_pool.clear();
         if self
             .relieving
             .swap(true, std::sync::atomic::Ordering::AcqRel)

@@ -1,5 +1,6 @@
 //! Lossless PNG and PDF export operations on BrowserManager.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::json;
@@ -8,15 +9,19 @@ use sikemux_process::sync::Locked;
 use crate::manager::BrowserManager;
 use crate::native::EVAL_TIMEOUT;
 
-use super::page_ops::{call, call_page_settle, screenshot, screenshot_png};
+use super::page_ops::{call, call_page_settle, screenshot, screenshot_jpeg_at};
 use super::{FULL_PAGE_SHOT_TIMEOUT, LOAD_TIMEOUT, MAX_PAGE_HEIGHT};
 
-/// What an off-screen picture takes: the view as a JPEG, the view lossless at the screen's own
-/// pixels, or one element.
+const CARD_VIEWPORT: (f64, f64) = (1024.0, 640.0);
+const CARD_WIDTH: u32 = 960;
+const CARD_JPEG_QUALITY: f64 = 0.88;
+const CARD_LOAD_TIMEOUT: Duration = Duration::from_secs(6);
+const CARD_SHOT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// What an off-screen picture takes: the view as a JPEG or one element.
 #[derive(Clone, Copy)]
 enum Shot<'a> {
     View,
-    Sharp,
     Element(&'a str),
 }
 
@@ -107,19 +112,60 @@ impl BrowserManager {
         }
     }
 
-    /// Captures a card thumbnail of a local artifact offscreen without opening a desk tab.
-    pub async fn artifact_picture(&self, agent_id: &str, url: &str) -> Result<Vec<u8>, String> {
-        let fixed = crate::viewport::Viewport::sized(1024, 640)?;
-        self.private_picture_at(agent_id, url, fixed).await
+    /// Captures a crisp 960x600 JPEG card thumbnail of `url` using the bounded off-screen pool.
+    pub async fn artifact_card_jpeg(&self, agent_id: &str, url: &str) -> Result<Vec<u8>, String> {
+        let user_agent = crate::user_agent();
+        let _permit = self.card_pool.acquire().await?;
+        let mut view = match self.card_pool.pop_idle() {
+            Some(mut view) => {
+                view.load(url, CARD_VIEWPORT, user_agent);
+                view
+            }
+            None => crate::preview::Preview::open(
+                self.host(),
+                agent_id,
+                url,
+                CARD_VIEWPORT,
+                user_agent,
+                true,
+            )?,
+        };
+        let taken = async {
+            view.loaded(CARD_LOAD_TIMEOUT).await?;
+            call_page_settle(view.view()).await;
+            screenshot_jpeg_at(
+                view.view(),
+                CARD_WIDTH,
+                CARD_JPEG_QUALITY,
+                CARD_SHOT_TIMEOUT,
+            )
+            .await
+        }
+        .await;
+        if taken.is_ok() {
+            let stamp = self.card_pool.return_idle(view);
+            if let Some(manager) = self.this() {
+                crate::spawn(async move {
+                    tokio::time::sleep(crate::preview::CARD_IDLE_LINGER).await;
+                    manager.card_pool.reap_if_idle(stamp);
+                });
+            }
+        }
+        taken
     }
 
-    /// [`Self::artifact_picture`] as a lossless PNG at the screen's own pixels, for the
-    /// Library's cards.
-    pub async fn artifact_picture_png(&self, agent_id: &str, url: &str) -> Result<Vec<u8>, String> {
-        let fixed = crate::viewport::Viewport::sized(1024, 640)?;
-        let shot = Shot::Sharp;
-        self.picture_in(&self.private_picturer, true, agent_id, url, fixed, shot)
-            .await
+    /// Captures a crisp 960x600 JPEG card thumbnail directly from a local artifact file using an
+    /// ephemeral loopback listener that never touches the persistent local-file share table.
+    pub async fn artifact_card_file_jpeg(
+        &self,
+        path: &Path,
+        media: Option<&Path>,
+        written_in: Option<&Path>,
+    ) -> Result<Vec<u8>, String> {
+        let served = self
+            .local_files
+            .temporary_page_file(path, media, written_in)?;
+        self.artifact_card_jpeg("", served.url()).await
     }
 
     /// A picture of `url` laid out at `fixed`, loaded again in a view of its own off screen, so
@@ -200,7 +246,6 @@ impl BrowserManager {
             call_page_settle(view.view()).await;
             let selector = match shot {
                 Shot::View => return screenshot(view.view(), None, None).await,
-                Shot::Sharp => return screenshot_png(view.view(), None, None).await,
                 Shot::Element(selector) => selector,
             };
             let landed = call(view.view(), "pageAt", &[]).await?;

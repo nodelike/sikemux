@@ -1125,6 +1125,39 @@ pub(crate) async fn screenshot(
     }
 }
 
+/// Captures the visible viewport scaled directly to at most `max_width` pixels as a JPEG.
+pub(crate) async fn screenshot_jpeg_at(
+    view: &Tab,
+    max_width: u32,
+    quality: f64,
+    limit: Duration,
+) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "linux")]
+    use crate::linux::page;
+    #[cfg(target_os = "macos")]
+    use crate::macos as page;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    use crate::no_engine::page;
+    #[cfg(windows)]
+    use crate::windows::page;
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let sender = std::sync::Mutex::new(Some(sender));
+    view.run(move |webview| {
+        let done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send> = Box::new(move |result| {
+            if let Some(sender) = sender.locked().take() {
+                let _ = sender.send(result);
+            }
+        });
+        page::snapshot_jpeg_at(webview, max_width, quality, done);
+    });
+    match tokio::time::timeout(limit, receiver).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("screenshot was abandoned".into()),
+        Err(_) => Err("the card screenshot timed out".into()),
+    }
+}
+
 /// Lossless PNG capture of the visible viewport, an element `area`, or the whole page down to
 /// `height` at native/Retina pixel resolution.
 pub(crate) async fn screenshot_png(

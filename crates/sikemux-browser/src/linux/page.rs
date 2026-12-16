@@ -332,6 +332,57 @@ pub fn snapshot_jpeg(
     });
 }
 
+/// Captures the visible viewport scaled to at most `max_width` pixels as a JPEG.
+pub fn snapshot_jpeg_at(
+    webview: &WebView,
+    max_width: u32,
+    quality: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    let quality = ((quality * 100.0).round().clamp(35.0, 92.0) as u8).to_string();
+    let max_width = max_width.max(1) as i32;
+    snapshot(webview, SnapshotRegion::Visible, move |picture| {
+        let pixbuf = match picture.map(|(pixbuf, _)| pixbuf.copy()) {
+            Ok(Some(pixbuf)) => pixbuf,
+            Ok(None) => return done(Err("could not encode the page image".into())),
+            Err(error) => return done(Err(error)),
+        };
+        let (bytes, alpha, width, height, stride) = (
+            pixbuf.read_pixel_bytes(),
+            pixbuf.has_alpha(),
+            pixbuf.width(),
+            pixbuf.height(),
+            pixbuf.rowstride(),
+        );
+        std::thread::spawn(move || {
+            let pixbuf = gdk_pixbuf::Pixbuf::from_bytes(
+                &bytes,
+                gdk_pixbuf::Colorspace::Rgb,
+                alpha,
+                8,
+                width,
+                height,
+                stride,
+            );
+            let fitted = if width > max_width && width > 0 && height > 0 {
+                let target_h = ((i64::from(height) * i64::from(max_width) + i64::from(width) / 2)
+                    / i64::from(width))
+                .max(1) as i32;
+                pixbuf
+                    .scale_simple(max_width, target_h, gdk_pixbuf::InterpType::Bilinear)
+                    .unwrap_or(pixbuf)
+            } else {
+                pixbuf
+            };
+            done(
+                fitted
+                    .save_to_bufferv("jpeg", &[("quality", &quality)])
+                    .map_err(|_| "could not encode the page image".to_string()),
+            );
+        });
+    });
+}
+
 /// The whole page down to `height` CSS pixels, at most `most` of them.
 pub fn full_page_jpeg(
     webview: &WebView,
