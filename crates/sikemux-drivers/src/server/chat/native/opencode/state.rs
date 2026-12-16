@@ -15,6 +15,7 @@ use crate::server::chat::states::{self, Subagent, UNNAMED_TASK};
 
 use super::super::session::TurnEnd;
 use super::tools::{self, Call};
+use super::v1_events;
 
 /// What one event does to the chat.
 pub enum Effect {
@@ -202,6 +203,23 @@ impl Session {
 
     /// The event `event`, from the stream or the session's log.
     pub fn handle(&mut self, event: &Value) -> Vec<Effect> {
+        let Some(events) = v1_events::translated(event) else {
+            return self.handle_current(event);
+        };
+        let seen = event
+            .pointer("/durable/seq")
+            .and_then(Value::as_u64)
+            .is_some_and(|seq| seq <= self.seq && text(&event["data"], "sessionID") == self.id);
+        if seen {
+            return Vec::new();
+        }
+        events
+            .iter()
+            .flat_map(|event| self.handle_current(event))
+            .collect()
+    }
+
+    fn handle_current(&mut self, event: &Value) -> Vec<Effect> {
         let data = &event["data"];
         let kind = text(event, "type");
         match kind {
