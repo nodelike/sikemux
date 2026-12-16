@@ -46,8 +46,22 @@ fn statuses_read_as_a_state_and_its_details() {
         serde_json::json!({ "state": "ready", "account": "subscription" })
     );
     assert_eq!(
-        serde_json::to_value(AgentStatus::SignedOut).unwrap(),
+        serde_json::to_value(AgentStatus::signed_out()).unwrap(),
         serde_json::json!({ "state": "signedOut" })
+    );
+    assert_eq!(
+        serde_json::from_value::<AgentStatus>(serde_json::json!({ "state": "signedOut" })).unwrap(),
+        AgentStatus::signed_out()
+    );
+    assert_eq!(
+        serde_json::to_value(AgentStatus::SignedOut {
+            reason: Some("billing plan selection is required".into())
+        })
+        .unwrap(),
+        serde_json::json!({
+            "state": "signedOut",
+            "reason": "billing plan selection is required"
+        })
     );
     assert_eq!(
         serde_json::to_value(AgentStatus::Broken {
@@ -138,7 +152,7 @@ async fn pi_is_asked_with_auth_check() {
         let signed_out = fake_cli(dir.path(), &[], ("", not_ready));
         assert_eq!(
             check_sign_in("pi", &signed_out, None, BTreeMap::new()).await,
-            AgentStatus::SignedOut
+            AgentStatus::signed_out()
         );
     }
     let older = fake_cli(dir.path(), &[], ("", 64));
@@ -177,7 +191,7 @@ async fn claude_answers_through_its_account_check() {
     );
     assert_eq!(
         check_sign_in("claude", &signed_out, None, BTreeMap::new()).await,
-        AgentStatus::SignedOut
+        AgentStatus::signed_out()
     );
 }
 
@@ -221,7 +235,7 @@ fn opencode_counts_its_credentials_and_provider_keys() {
     assert_eq!(opencode_status(none, []), free);
     assert_eq!(
         opencode_status(none, [("OPENCODE_DISABLE_FREE_MODELS", "1")]),
-        AgentStatus::SignedOut
+        AgentStatus::signed_out()
     );
     assert_eq!(
         opencode_status(none, [("OPENCODE_DISABLE_FREE_MODELS", "0")]),
@@ -277,6 +291,84 @@ fn codex_says_who_is_signed_in() {
     let key = parse_codex_status(&json!({ "account": { "type": "apiKey" } }));
     assert_eq!(key.method.as_deref(), Some("apiKey"));
     assert!(!parse_codex_status(&json!({ "account": null })).signed_in);
+}
+
+#[test]
+fn antigravity_models_preserves_account_gate_reasons_as_signed_out() {
+    let billing = antigravity_models_status(
+        Some(1),
+        "\x1b[31mError: authentication failed: account eligibility check failed: billing plan selection is required.\x1b[0m\n\n\x1b]8;;https://example.com\x07Run /logout to sign in with another account.\x1b]8;;\x07\n",
+        false,
+    );
+    assert_eq!(
+        billing,
+        AgentStatus::SignedOut {
+            reason: Some(
+                "authentication failed: account eligibility check failed: billing plan selection is required.\nRun /logout to sign in with another account."
+                    .into()
+            ),
+        }
+    );
+
+    let org_blocked = antigravity_models_status(
+        Some(1),
+        "ERROR: Antigravity is disabled for your organization. Contact your workspace admin.\n",
+        false,
+    );
+    assert_eq!(
+        org_blocked,
+        AgentStatus::SignedOut {
+            reason: Some(
+                "Antigravity is disabled for your organization. Contact your workspace admin."
+                    .into()
+            ),
+        }
+    );
+
+    let long_dump = format!(
+        "debug line 1\ndebug line 2\ndebug line 3\nError: account is not eligible: {}\nextra 1\nextra 2\nextra 3\n",
+        "x".repeat(400)
+    );
+    match antigravity_models_status(Some(1), &long_dump, false) {
+        AgentStatus::SignedOut {
+            reason: Some(reason),
+        } => {
+            assert!(reason.starts_with("account is not eligible:"));
+            assert!(reason.ends_with('…'));
+            assert!(reason.chars().count() <= MAX_ANTIGRAVITY_REASON_CHARS);
+        }
+        other => panic!("expected bounded SignedOut reason, got {other:?}"),
+    }
+
+    // Genuine missing/expired token stays plain SignedOut even if agy suggests `/logout`.
+    assert_eq!(
+        antigravity_models_status(
+            Some(1),
+            "Error: authentication failed: token expired. Run /logout to sign in with another account.\n",
+            false,
+        ),
+        AgentStatus::signed_out()
+    );
+    assert_eq!(
+        antigravity_models_status(
+            Some(1),
+            "Error: Not signed in. Run `agy login` to sign in.\n",
+            false,
+        ),
+        AgentStatus::signed_out()
+    );
+
+    // Non-auth transient failure remains Unknown, and GEMINI_API_KEY overrides failure as Ready.
+    assert_eq!(
+        antigravity_models_status(Some(1), "Error: connection timed out\n", false),
+        AgentStatus::Unknown
+    );
+    assert_eq!(
+        antigravity_models_status(Some(1), "Error: billing plan selection is required\n", true),
+        AgentStatus::Ready {
+            account: Some("apiKey".into())
+        }
+    );
 }
 
 #[tokio::test]

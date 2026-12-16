@@ -15,7 +15,7 @@ pub use sikemux_calls::agent_accounts::{
 pub use sikemux_calls::agent_accounts::{
     AccountUsage, Adding, Installed, KeptReset, Saving, UsedReset, UsingReset,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
@@ -755,7 +755,7 @@ pub(super) async fn check_launchers(core: &Arc<Core>) {
                 &launcher.agent.provider,
                 launcher.agent.config_path.as_deref(),
             );
-            if cached.is_some_and(|cached| cached != status::AgentStatus::SignedOut) {
+            if cached.is_some_and(|cached| !cached.is_signed_out()) {
                 return None;
             }
             let core = core.clone();
@@ -859,7 +859,7 @@ async fn availability_within(
     if matches!(status, status::AgentStatus::Ready { .. })
         && core.hosts().machines.is_local_auth_expired(provider)
     {
-        status = status::AgentStatus::SignedOut;
+        status = status::AgentStatus::signed_out();
     }
     Ok(Availability {
         program,
@@ -1055,7 +1055,7 @@ pub(crate) fn turn_ended(
 }
 
 fn signed_out(core: &Core, provider: &str, config_path: Option<&str>) {
-    let signed_out = status::AgentStatus::SignedOut;
+    let signed_out = status::AgentStatus::signed_out();
     core.workspaces()
         .note_status(provider, config_path, &signed_out);
     status::remember(provider, config_path, signed_out);
@@ -1247,7 +1247,9 @@ fn note_sign_in(
     lookup: &Result<usage::Usage, String>,
 ) {
     let cached = status::cached(provider, config_path);
-    let was_out = cached == Some(status::AgentStatus::SignedOut);
+    let was_out = cached
+        .as_ref()
+        .is_some_and(status::AgentStatus::is_signed_out);
     match lookup {
         Err(error) if error == usage::SIGNED_OUT => {
             if !was_out {
@@ -1329,6 +1331,17 @@ fn kept_resets(account: &AccountUsage, offered: &[Candidate], now: u64) -> Vec<K
         .collect()
 }
 
+/// Environment the host's core needs on the agent's own login so sign-in and probes agree.
+fn login_env(kind: &str) -> BTreeMap<String, String> {
+    match kind {
+        "antigravity" => antigravity::file_store(None)
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
 /// The agents found on this host, each on the account chosen for it. An agent that
 /// keeps accounts is listed even when it is not found, so its account can be set up.
 pub(super) async fn installed(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
@@ -1399,6 +1412,7 @@ pub(super) async fn installed(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
             latest: None,
             updating: None,
             unlocks: Vec::new(),
+            login_env: login_env(def.kind),
         })
     }))
     .await
@@ -1446,9 +1460,10 @@ fn setup_list(mut agents: Vec<Installed>) -> Vec<Installed> {
         latest: None,
         updating: None,
         unlocks: Vec::new(),
+        login_env: login_env(def.kind),
     }));
     agents.sort_by_key(|agent| {
-        let ready = agent.available && agent.status != status::AgentStatus::SignedOut;
+        let ready = agent.available && !agent.status.is_signed_out();
         let at = catalog.iter().position(|def| def.kind == agent.kind);
         let featured = at
             .and_then(|at| catalog.get(at))
@@ -1483,6 +1498,7 @@ mod tests {
             latest: None,
             updating: None,
             unlocks: Vec::new(),
+            login_env: BTreeMap::new(),
         }
     }
 
@@ -1508,10 +1524,10 @@ mod tests {
 
     #[test]
     fn setup_puts_ready_agents_first_then_claude_and_codex_then_the_rest() {
-        use status::AgentStatus::{Missing, Ready, SignedOut};
+        use status::AgentStatus::{Missing, Ready};
         let ordered = setup_list(vec![
             agent("grok", Missing, false),
-            agent("codex", SignedOut, true),
+            agent("codex", status::AgentStatus::signed_out(), true),
             agent(
                 "opencode",
                 Ready {

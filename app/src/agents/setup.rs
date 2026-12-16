@@ -2,7 +2,7 @@
 //! sign-ins run with the agent's own command where the person can watch it, in a box
 //! over the window.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
@@ -52,6 +52,7 @@ pub struct Found {
     pub free_models: bool,
     install: Option<String>,
     login: Option<Vec<String>>,
+    login_env: BTreeMap<String, String>,
     /// Where its program is, once found.
     program: Option<String>,
     pub status: AgentStatus,
@@ -118,6 +119,7 @@ pub struct Sheet {
     /// The command the sheet runs, in /bin/sh on macOS and Linux and in the login shell on
     /// Windows; the sheet ends with its exit code.
     command: String,
+    config_path: Option<String>,
     env: HashMap<String, String>,
     session: Option<SessionId>,
     /// The core has listed its session, so its leaving the list means it ended.
@@ -149,7 +151,7 @@ impl Sheet {
     fn can_run_again(&self) -> bool {
         match &self.phase {
             Phase::Failed(_) | Phase::Refused(_) => true,
-            Phase::Done(Some(AgentStatus::SignedOut)) => !self.install,
+            Phase::Done(Some(AgentStatus::SignedOut { .. })) => !self.install,
             Phase::Running | Phase::Checking | Phase::Done(_) => false,
         }
     }
@@ -476,6 +478,7 @@ fn found_of(bench: &Workbench, listed: Vec<Installed>) -> Vec<Found> {
                 free_models: entry.is_some_and(|entry| entry.free_models),
                 install: entry.and_then(|entry| entry.install.clone()),
                 login: entry.and_then(|entry| entry.login.clone()),
+                login_env: agent.login_env,
                 program: agent.available.then_some(agent.command),
                 status: agent.status,
                 label: agent.label,
@@ -864,7 +867,7 @@ pub fn next_step(bench: &Workbench, agent: &Found) -> Option<(&'static str, Shee
     match agent.status {
         AgentStatus::Missing => installing(agent).map(|sheet| (t!("Install"), sheet)),
         AgentStatus::Broken { .. } => installing(agent).map(|sheet| (t!("Reinstall"), sheet)),
-        AgentStatus::SignedOut => {
+        AgentStatus::SignedOut { .. } => {
             let folder = bench
                 .accounts
                 .current(&agent.kind)
@@ -880,7 +883,7 @@ pub fn status_label(status: &AgentStatus) -> &'static str {
     match status {
         AgentStatus::Missing => t!("Not installed"),
         AgentStatus::Broken { .. } => t!("Not working"),
-        AgentStatus::SignedOut => t!("Signed out"),
+        AgentStatus::SignedOut { .. } => t!("Signed out"),
         AgentStatus::Ready { account } => match account.as_deref() {
             Some("apiKey") => t!("Ready · API key"),
             Some("subscription") => t!("Ready · subscription"),
@@ -915,6 +918,7 @@ pub fn installer(kind: &str, label: &str, command: String) -> Sheet {
         label: label.to_owned(),
         shown: command.clone(),
         command,
+        config_path: None,
         env: HashMap::new(),
         session: None,
         seen: false,
@@ -1003,7 +1007,11 @@ pub fn signing_in(
         .chain(args)
         .map(|word| quoted(&word))
         .collect();
-    let mut env = HashMap::new();
+    let mut env: HashMap<String, String> = agent
+        .login_env
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     if let (Some(variable), Some(folder)) = (variable, folder) {
         env.insert(
             variable.to_owned(),
@@ -1022,6 +1030,7 @@ pub fn signing_in(
         label: agent.label.clone(),
         shown,
         command,
+        config_path: folder.map(str::to_owned),
         env,
         session: None,
         seen: false,
@@ -1293,11 +1302,16 @@ fn ended(
     }
     sheet.phase = Phase::Checking;
     let kind = sheet.kind.clone();
+    let install = sheet.install;
+    let config_path = sheet.config_path.clone();
     note_tried(bench);
-    let config = bench
-        .accounts
-        .current(&kind)
-        .and_then(|profile| profile.config_path.clone());
+    let config = match install {
+        true => bench
+            .accounts
+            .current(&kind)
+            .and_then(|profile| profile.config_path.clone()),
+        false => config_path,
+    };
     let asks = bench.asks.clone();
     cx.spawn(async move |bench, cx| {
         let forgot = Target::here(&asks).request_typed::<call::ForgetAgentStatus>(Forget {
@@ -1305,11 +1319,15 @@ fn ended(
             config_path: config.clone(),
         });
         let _ = forgot.await;
-        let (status, _) = availability(&asks, &kind, config).await;
+        let (status, _) = availability(&asks, &kind, config.clone()).await;
         let _ = bench.update(cx, |bench, cx| {
             let missing = matches!(status, AgentStatus::Missing | AgentStatus::Broken { .. });
             let ready = matches!(status, AgentStatus::Ready { .. });
             let found = !matches!(status, AgentStatus::Missing);
+            let failed = match &status {
+                AgentStatus::SignedOut { reason } => reason.clone(),
+                _ => None,
+            };
             let setup = &mut bench.agent_setup;
             if found {
                 setup.behind.retain(|sheet| sheet.session != Some(session));
@@ -1317,7 +1335,11 @@ fn ended(
             if let Some(sheet) = setup.running(session) {
                 sheet.phase = Phase::Done(found.then_some(status));
             }
-            if !missing || ready {
+            let active = bench
+                .accounts
+                .current(&kind)
+                .and_then(|profile| profile.config_path.clone());
+            if (!missing || ready) && config == active {
                 Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(
                     SyncSignInHarnessParams {
                         kind: kind.clone(),
@@ -1325,7 +1347,7 @@ fn ended(
                         missing,
                         signed_in: ready,
                         added_account: false,
-                        failed: None,
+                        failed,
                     },
                 );
             }
@@ -1395,7 +1417,10 @@ fn state(sheet: &Sheet) -> String {
             label = label,
             status = status_label(status).to_lowercase()
         ),
-        (Phase::Done(Some(AgentStatus::SignedOut)), false) => t!(
+        (Phase::Done(Some(AgentStatus::SignedOut { reason: Some(reason) })), false) => {
+            reason.clone()
+        }
+        (Phase::Done(Some(AgentStatus::SignedOut { reason: None })), false) => t!(
             "{label} still reads as signed out. Try again, or check the output above.",
             label = label
         ),

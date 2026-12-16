@@ -106,7 +106,7 @@ fn harnesses(
 
             let tone = match agent.status {
                 CliStatus::Ready { .. } | CliStatus::Unknown => ui::Tone::Ok,
-                CliStatus::SignedOut => ui::Tone::Pending,
+                CliStatus::SignedOut { .. } => ui::Tone::Pending,
                 CliStatus::Missing => ui::Tone::Idle,
                 CliStatus::Broken { .. } => ui::Tone::Failed,
             };
@@ -118,7 +118,7 @@ fn harnesses(
                     .into(),
                 (Some(Updating::Failed { reason }), _) => reason.clone().into(),
                 (_, CliStatus::Missing) => t!("Not installed").into(),
-                (_, CliStatus::SignedOut) => t!("Signed out").into(),
+                (_, CliStatus::SignedOut { .. }) => t!("Signed out").into(),
                 (_, CliStatus::Broken { .. }) => t!("Not working").into(),
                 (_, status) => match &agent.version {
                     Some(version) => {
@@ -129,7 +129,7 @@ fn harnesses(
             };
             let detail_color = match (&agent.updating, &agent.status) {
                 (Some(Updating::Failed { .. }), _) | (_, CliStatus::Broken { .. }) => t.danger,
-                (_, CliStatus::SignedOut) => t.warn,
+                (_, CliStatus::SignedOut { .. }) => t.warn,
                 _ => t.text_tertiary,
             };
             let action: Option<AnyElement> = if agent.updating_now() {
@@ -172,7 +172,7 @@ fn harnesses(
                             .into_any_element(),
                         )
                     }
-                    CliStatus::SignedOut => {
+                    CliStatus::SignedOut { .. } => {
                         let place = host.place.clone();
                         let kind = agent.kind.clone();
                         Some(

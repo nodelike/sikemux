@@ -218,8 +218,12 @@ pub enum CliStatus {
     Missing,
     /// A binary was found but does not run.
     Broken { reason: String },
-    /// Installed, with no usable credentials.
-    SignedOut,
+    /// Installed, with no usable credentials. `reason` carries an account-level rejection such
+    /// as eligibility or billing plan selection when the CLI reported one.
+    SignedOut {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Installed and signed in. `account` is the kind of sign-in when the CLI says, never who.
     #[serde(rename_all = "camelCase")]
     Ready { account: Option<String> },
@@ -228,12 +232,20 @@ pub enum CliStatus {
 }
 
 impl CliStatus {
+    pub const fn signed_out() -> Self {
+        Self::SignedOut { reason: None }
+    }
+
+    pub fn is_signed_out(&self) -> bool {
+        matches!(self, Self::SignedOut { .. })
+    }
+
     /// What a device is told: `ready`, `signedOut` and so on.
     pub fn state(&self) -> &'static str {
         match self {
             Self::Missing => "missing",
             Self::Broken { .. } => "broken",
-            Self::SignedOut => "signedOut",
+            Self::SignedOut { .. } => "signedOut",
             Self::Ready { .. } => "ready",
             Self::Unknown => "unknown",
         }
@@ -243,7 +255,12 @@ impl CliStatus {
     pub fn refusal(&self, label: &str) -> Option<String> {
         match self {
             Self::Missing => Some(format!("{label} is not installed on this host")),
-            Self::SignedOut => Some(format!("{label} is signed out on this host{NEEDS_SIGN_IN}")),
+            Self::SignedOut {
+                reason: Some(reason),
+            } => Some(format!("{label}: {reason}{NEEDS_SIGN_IN}")),
+            Self::SignedOut { reason: None } => {
+                Some(format!("{label} is signed out on this host{NEEDS_SIGN_IN}"))
+            }
             Self::Broken { .. } => Some(format!("{label} does not start on this host")),
             Self::Ready { .. } | Self::Unknown => None,
         }
