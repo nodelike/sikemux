@@ -452,6 +452,10 @@ impl SinkPort for ChatSink {
     fn tool_instructions(&self) -> Option<&str> {
         self.tool_instructions.as_deref()
     }
+
+    fn gifs_enabled(&self) -> bool {
+        self.chat.gifs_enabled()
+    }
 }
 
 /// Sends `command` to the chat's loop again once the running turn has ended.

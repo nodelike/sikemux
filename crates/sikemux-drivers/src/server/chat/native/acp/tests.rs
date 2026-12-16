@@ -60,6 +60,56 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
     assert_eq!(Acp::antigravity_system_prompt(None, &[], None), None);
 }
 
+#[tokio::test]
+async fn reaction_gif_prompt_instruction_respects_sink_gifs_enabled() {
+    assert_eq!(
+        crate::server::gestures::prompt_lines(true),
+        &[
+            crate::server::gestures::PERSONALITY,
+            crate::server::gestures::CHAT_VISUALS,
+        ]
+    );
+    assert_eq!(
+        crate::server::gestures::prompt_lines(false),
+        &[crate::server::gestures::CHAT_VISUALS]
+    );
+
+    let (driver, sink, _rx) = test_driver();
+    let launch = test_launch("antigravity");
+    let servers = vec![McpServer::Stdio(
+        agent_client_protocol::schema::v1::McpServerStdio::new(
+            crate::launch::tools::TOOLS_SERVER,
+            "/usr/bin/true",
+        ),
+    )];
+
+    sink.gifs.store(true, std::sync::atomic::Ordering::Relaxed);
+    let with_gifs = Acp::session_meta(&driver, &launch, &servers, None)
+        .and_then(|meta| meta.get("antigravity").cloned())
+        .and_then(|ag| {
+            ag.pointer("/systemPrompt/append")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect("system prompt append when gifs enabled");
+    assert!(with_gifs.contains("[gif:"));
+    assert!(with_gifs.contains("```mermaid"));
+
+    sink.gifs.store(false, std::sync::atomic::Ordering::Relaxed);
+    let without_gifs = Acp::session_meta(&driver, &launch, &servers, None)
+        .and_then(|meta| meta.get("antigravity").cloned())
+        .and_then(|ag| {
+            ag.pointer("/systemPrompt/append")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect("system prompt append when gifs disabled");
+    assert!(!without_gifs.contains("[gif:"));
+    assert!(!without_gifs.contains(crate::server::gestures::PERSONALITY));
+    assert!(without_gifs.contains("```mermaid"));
+    assert!(without_gifs.contains("ask_question"));
+}
+
 #[test]
 fn antigravity_compact_focus_keeps_rules_and_falls_back_when_empty() {
     assert_eq!(
@@ -83,6 +133,7 @@ struct StubSink {
     questions: Mutex<Vec<Value>>,
     work_started: Mutex<usize>,
     after_compact: Mutex<Option<String>>,
+    gifs: std::sync::atomic::AtomicBool,
     done: tokio::sync::Notify,
 }
 
@@ -95,6 +146,7 @@ impl StubSink {
             questions: Mutex::new(Vec::new()),
             work_started: Mutex::new(0),
             after_compact: Mutex::new(None),
+            gifs: std::sync::atomic::AtomicBool::new(true),
             done: tokio::sync::Notify::new(),
         })
     }
@@ -199,6 +251,9 @@ impl super::super::session::SinkPort for StubSink {
     fn hold(&self, _request: Value, _kept: Value, _respond: Respond) {}
     fn telling(&self) -> &Telling {
         self
+    }
+    fn gifs_enabled(&self) -> bool {
+        self.gifs.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

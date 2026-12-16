@@ -120,6 +120,7 @@ pub struct Preferences {
     pub swarm_max_workers: u32,
     pub swarm_spend_warn_usd: Option<f64>,
     pub swarm_spend_limit_usd: Option<f64>,
+    pub reaction_gifs: ReactionGifs,
 }
 
 macro_rules! preference_changes {
@@ -243,6 +244,7 @@ preference_changes! {
     SwarmMaxWorkers swarm_max_workers: u32 => Host,
     SwarmSpendWarnUsd swarm_spend_warn_usd: Option<f64> => Person,
     SwarmSpendLimitUsd swarm_spend_limit_usd: Option<f64> => Person,
+    ReactionGifs reaction_gifs: ReactionGifs => Person,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,7 +456,44 @@ impl Default for Preferences {
             swarm_max_workers: 0,
             swarm_spend_warn_usd: Some(25.0),
             swarm_spend_limit_usd: None,
+            reaction_gifs: ReactionGifs::default(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReactionGifs {
+    #[default]
+    PersonalOnly,
+    Always,
+    Off,
+}
+
+impl ReactionGifs {
+    pub fn enabled(self, is_org_project: bool) -> bool {
+        match self {
+            Self::PersonalOnly => !is_org_project,
+            Self::Always => true,
+            Self::Off => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaction_gifs_default_disables_org_and_keeps_personal() {
+        let prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.reaction_gifs, ReactionGifs::PersonalOnly);
+        assert!(ReactionGifs::PersonalOnly.enabled(false));
+        assert!(!ReactionGifs::PersonalOnly.enabled(true));
+        assert!(ReactionGifs::Always.enabled(false));
+        assert!(ReactionGifs::Always.enabled(true));
+        assert!(!ReactionGifs::Off.enabled(false));
+        assert!(!ReactionGifs::Off.enabled(true));
     }
 }
 

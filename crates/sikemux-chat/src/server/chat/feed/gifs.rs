@@ -29,6 +29,10 @@ pub struct Cut {
 }
 
 impl Cut {
+    pub fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     pub fn take(&mut self, kind: ChatEventKind, payload: Value) -> Vec<Piece> {
         let Some((session, text)) = reply_text(kind, &payload) else {
             let mut pieces: Vec<Piece> = (self.held.drain())
@@ -127,7 +131,11 @@ fn unfinished_ask(text: &str) -> usize {
         && tail.len() <= OPENS.len() + LONGEST_ASK
         && !tail.contains(['\n', ']']);
     if opening || open_ask {
-        start
+        if text.get(..start).is_some_and(|head| head.ends_with(' ')) {
+            start - 1
+        } else {
+            start
+        }
     } else {
         text.len()
     }

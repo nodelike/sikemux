@@ -386,17 +386,15 @@ impl Acp {
         if driver.antigravity {
             let offers = servers::offers_sikemux_tools(servers);
             let tools = offers.then(|| driver.sink.tool_instructions()).flatten();
-            let extras: &[&str] = if offers {
-                &[
-                    crate::server::gestures::PERSONALITY,
-                    crate::server::gestures::CHAT_VISUALS,
-                    antigravity::COLLISIONS,
-                ]
-            } else {
-                &[]
-            };
+            let mut extras: Vec<&str> = Vec::new();
+            if offers {
+                extras.extend(crate::server::gestures::prompt_lines(
+                    driver.sink.gifs_enabled(),
+                ));
+                extras.push(antigravity::COLLISIONS);
+            }
             let mut ag = serde_json::Map::new();
-            if let Some(append) = Self::antigravity_system_prompt(tools, extras, brief) {
+            if let Some(append) = Self::antigravity_system_prompt(tools, &extras, brief) {
                 ag.insert("systemPrompt".into(), json!({ "append": append }));
             }
             if !ag.is_empty() {

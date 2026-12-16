@@ -210,4 +210,6 @@ pub struct ChatAbove {
     pub new_edits: fn() -> Box<dyn Any + Send + Sync>,
     /// A new secret for an agent to name itself by.
     pub new_token: fn() -> String,
+    /// Whether inline reaction GIFs (`[gif: ...]`) are enabled for `agent_id` in `cwd`.
+    pub gifs_enabled: fn(&Core, &str, &Path) -> bool,
 }

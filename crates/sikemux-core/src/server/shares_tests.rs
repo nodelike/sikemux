@@ -849,3 +849,164 @@ async fn auto_connect_skips_ambiguous_multi_org_existing_org_and_inactive_or_hid
         BTreeSet::from(["org-a".to_owned(), "org-b".to_owned()])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reaction_gifs_disabled_by_default_in_org_projects_and_overridable_in_settings() {
+    use crate::server::chat::{Chat, ChatEventKind};
+    use crate::server::preferences;
+    use crate::server::workspace::{
+        add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+        SpacesParams, UpdateProjectParams,
+    };
+    use crate::server::ServerCore;
+    use serde_json::json;
+    use sikemux_view::prefs::{PreferenceChange, ReactionGifs};
+    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-personal".into(),
+                    name: "Personal".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-acme".into(),
+                    name: "Acme".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-acme".into()),
+                    chief: Some("agent-acme-chief".into()),
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let personal_dir = root.path().join("personal-app");
+    let org_dir = root.path().join("acme-app");
+    let shared_dir = root.path().join("shared-lib");
+    let anywhere_dir = root.path().join("scratch");
+    for dir in [&personal_dir, &org_dir, &shared_dir, &anywhere_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let personal = add_project(&core, AddProjectParams::at(personal_dir.clone()))
+        .await
+        .unwrap();
+    let org_proj = add_project(&core, AddProjectParams::at(org_dir.clone()))
+        .await
+        .unwrap();
+    let shared = add_project(&core, AddProjectParams::at(shared_dir.clone()))
+        .await
+        .unwrap();
+
+    update_project(
+        &core,
+        UpdateProjectParams::space(personal.id.clone(), Some("space-personal".into())),
+    )
+    .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(org_proj.id.clone(), Some("space-acme".into())),
+    )
+    .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(shared.id.clone(), Some("space-personal".into())),
+    )
+    .unwrap();
+    board::person_share(
+        &core,
+        shared.path.to_string_lossy().into_owned(),
+        Some("org-acme".into()),
+    )
+    .await
+    .unwrap();
+
+    // Default preference is PersonalOnly: OFF in org projects/spaces/chiefs, ON in personal.
+    assert_eq!(
+        core.preferences().get().reaction_gifs,
+        ReactionGifs::PersonalOnly
+    );
+    assert!(gifs_enabled(&core, "agent-personal", &personal_dir));
+    assert!(!gifs_enabled(&core, "agent-org", &org_dir));
+    assert!(!gifs_enabled(&core, "agent-acme-chief", &anywhere_dir));
+    assert!(!gifs_enabled(&core, "agent-shared", &shared_dir));
+
+    let make_chat = |agent_id: &str, cwd: &Path| {
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "claude".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            cwd: cwd.to_path_buf(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            permission_mode: PermissionMode::Auto,
+            resume_id: None,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (chat, _rx) = Chat::for_core_test(Arc::downgrade(&core), launch, false);
+        chat
+    };
+
+    let emit_chunk = |chat: &Chat, text: &str| {
+        chat.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": text }
+                }
+            }),
+        );
+    };
+
+    // Org project suppresses [gif: ...] cleanly with zero raw tag leak and zero Gif events.
+    let org_chat = make_chat("agent-org", &org_dir);
+    assert!(!org_chat.gifs_enabled());
+    emit_chunk(&org_chat, "Deployed! [gif: celebration] All green.");
+    emit_chunk(&org_chat, " [gi");
+    emit_chunk(&org_chat, "f: thumbs up]");
+    let org_text = org_chat.feed.folded_text();
+    assert_eq!(org_text, "Deployed! All green.");
+    assert!(!org_text.contains("[gif:"));
+    assert_eq!(org_chat.feed.gif_event_count(), 0);
+
+    // Personal project keeps [gif: ...] enabled unchanged.
+    let personal_chat = make_chat("agent-personal", &personal_dir);
+    assert!(personal_chat.gifs_enabled());
+    emit_chunk(&personal_chat, "Deployed! [gif: celebration]");
+    assert_eq!(personal_chat.feed.gif_event_count(), 1);
+
+    // User Settings override: Always enables GIFs in org projects too.
+    preferences::set(&core, PreferenceChange::ReactionGifs(ReactionGifs::Always)).unwrap();
+    assert!(gifs_enabled(&core, "agent-personal", &personal_dir));
+    assert!(gifs_enabled(&core, "agent-org", &org_dir));
+    assert!(gifs_enabled(&core, "agent-acme-chief", &anywhere_dir));
+    assert!(gifs_enabled(&core, "agent-shared", &shared_dir));
+    assert!(org_chat.gifs_enabled());
+    emit_chunk(&org_chat, "Back on! [gif: wave]");
+    assert_eq!(org_chat.feed.gif_event_count(), 1);
+
+    // User Settings override: Off disables GIFs everywhere including personal projects.
+    preferences::set(&core, PreferenceChange::ReactionGifs(ReactionGifs::Off)).unwrap();
+    assert!(!gifs_enabled(&core, "agent-personal", &personal_dir));
+    assert!(!gifs_enabled(&core, "agent-org", &org_dir));
+}

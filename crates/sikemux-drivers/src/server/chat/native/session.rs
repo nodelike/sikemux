@@ -460,6 +460,11 @@ pub trait SinkPort: Send + Sync {
     fn tool_instructions(&self) -> Option<&str> {
         None
     }
+
+    /// Whether inline reaction GIFs (`[gif: ...]`) are enabled for this chat's project.
+    fn gifs_enabled(&self) -> bool {
+        true
+    }
 }
 
 impl std::ops::Deref for dyn SinkPort {
