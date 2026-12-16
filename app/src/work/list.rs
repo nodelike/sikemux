@@ -385,7 +385,10 @@ fn row(
         )
         .children(parts::trust_badge(item.production, cx))
         .children(holder.and_then(|holder| parts::holder_pill(holder, cx)))
-        .child(parts::age(item.since, cx));
+        .child(match item.snoozed_until {
+            Some(until) => parts::stamp(t!("until {time}", time = ui::time::clock(until)), cx),
+            None => parts::age(item.since, cx),
+        });
     let said = (!item.line.is_empty()).then(|| {
         div()
             .flex_1()
@@ -464,26 +467,17 @@ fn snoozed(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) ->
                 return row(item, this, None, cx);
             };
             let (wake_this, call) = (this.clone(), call.clone());
-            let until =
-                (item.snoozed_until).map(|until| t!("until {time}", time = ui::time::clock(until)));
-            let wake = div()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .children(until.map(|until| ui::meta(until, cx)))
-                .child(
-                    button(
-                        &format!("{}-wake", key_id(&item.key)),
-                        t!("Wake"),
-                        ui::Variant::Ghost,
-                    )
-                    .icon(Icon::Bell)
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = wake_this.update(cx, |page, cx| page.wake(&call, cx));
-                    }),
-                )
-                .into_any_element();
+            let wake = button(
+                &format!("{}-wake", key_id(&item.key)),
+                t!("Wake"),
+                ui::Variant::Ghost,
+            )
+            .icon(Icon::Bell)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = wake_this.update(cx, |page, cx| page.wake(&call, cx));
+            })
+            .into_any_element();
             row(item, this, Some(wake), cx)
         });
     div()

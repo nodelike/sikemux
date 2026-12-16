@@ -150,7 +150,8 @@ pub(super) fn trail(hops: &[BatonHop], cx: &App) -> Option<Div> {
         }
         _ => whos,
     };
-    if steps.is_empty() {
+    // One place alone repeats the meta line above it.
+    if steps.len() < 2 {
         return None;
     }
     let last = steps.len() - 1;
@@ -194,11 +195,16 @@ pub(super) fn prose(words: impl Into<gpui_kit::SharedString>, lines: usize, cx: 
 }
 
 pub(super) fn age(at: u64, cx: &App) -> Div {
+    stamp(ui::time::age(at), cx)
+}
+
+/// A row's right-hand time, in the age's quiet figures.
+pub(super) fn stamp(words: impl Into<gpui_kit::SharedString>, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex_none()
         .text_size(theme::ui_text(theme::TEXT_2XS_H))
         .text_color(t.text_tertiary)
         .font_features(theme::tabular())
-        .child(ui::time::age(at))
+        .child(words.into())
 }

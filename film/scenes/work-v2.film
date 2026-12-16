@@ -1,7 +1,8 @@
 # Work on the Tasks desk beside the chief's chat: three cards need the person (a live-store price
-# behind the Production gate, a one-tap wording pick, one more past the fold), one waits snoozed,
-# and the quiet radar counts what runs, waits outside, and finished today. Opening the price card
-# shows its memo with the hand-off history and the steer box. Shot in Dark, then Light.
+# behind the Production gate, a wording pick handed from Support to Marketing, a launch day), one
+# waits snoozed, and the quiet radar opens Blocked by itself. Then the Blocked memo, the gift
+# note's memo with its History, Running and one of its memos, Done today with the snoozed fold.
+# Shot in Dark, then Light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -46,9 +47,97 @@ settle 3
 front Chief
 settle 2
 key cmd-alt-7
-settle 4
+settle 62
 snap work-v2-dark
 move 910,600
 scroll -500
 settle 2
-snap work-v2-scrolled-dark
+snap work-v2-blocked-dark
+click 889,810
+settle 2
+snap work-v2-blocked-memo-dark
+key escape
+settle 2
+move 910,600
+scroll 900
+settle 1
+click 883,414
+settle 2
+click "History (2)"
+settle 2
+snap work-v2-gift-memo-dark
+key escape
+settle 2
+move 910,600
+scroll -500
+settle 1
+click "Running"
+settle 2
+snap work-v2-running-dark
+click 900,810
+settle 2
+snap work-v2-running-memo-dark
+key escape
+settle 2
+move 910,600
+scroll -500
+settle 1
+click "Done today"
+settle 1
+click "1 snoozed"
+settle 1
+move 910,600
+scroll -500
+settle 2
+snap work-v2-done-dark
+click "1 snoozed"
+settle 1
+click "Blocked"
+settle 1
+move 910,600
+scroll 900
+settle 1
+prefer themeId aura-day
+settle 3
+snap work-v2-light
+move 910,600
+scroll -500
+settle 2
+snap work-v2-blocked-light
+click 889,810
+settle 2
+snap work-v2-blocked-memo-light
+key escape
+settle 2
+move 910,600
+scroll 900
+settle 1
+click 883,414
+settle 2
+click "History (2)"
+settle 2
+snap work-v2-gift-memo-light
+key escape
+settle 2
+move 910,600
+scroll -500
+settle 1
+click "Running"
+settle 2
+snap work-v2-running-light
+click 900,810
+settle 2
+snap work-v2-running-memo-light
+key escape
+settle 2
+move 910,600
+scroll -500
+settle 1
+click "Done today"
+settle 1
+click "1 snoozed"
+settle 1
+move 910,600
+scroll -500
+settle 2
+snap work-v2-done-light
