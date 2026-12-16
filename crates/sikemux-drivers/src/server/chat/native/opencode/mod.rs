@@ -19,7 +19,7 @@ use crate::launch::PermissionMode;
 use crate::server::chat::prompt::command_parts;
 use crate::sessions::for_agent::context_text;
 use crate::sessions::opencode_server::{
-    new_password, ready_url, start_gate, Client, Refused, PASSWORD_ENV, READY_WAIT, SERVE_ARGS,
+    new_password, ready_url, server_env, start_gate, Client, Refused, READY_WAIT, SERVE_ARGS,
 };
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -514,24 +514,18 @@ pub fn replay_saved(
 
 async fn ready(process: &Process, lines: &mut Lines) -> Result<String, String> {
     let started = tokio::time::timeout(READY_WAIT, async {
-        loop {
-            tokio::select! {
-                biased;
-                line = lines.next::<Value>() => {
-                    let Some(line) = line else {
-                        let error = process
-                            .exit_or("OpenCode's server stopped".to_owned())
-                            .await;
-                        return Err(process.start_error(error));
-                    };
-                    if let Ok(url) = ready_url(&line) {
-                        return Ok(url);
+        tokio::select! {
+            biased;
+            url = lines.next_with(|line| ready_url(std::str::from_utf8(line).ok()?)) => {
+                match url {
+                    Some(url) => Ok(url),
+                    None => {
+                        let error = process.exit_or("OpenCode's server stopped".to_owned()).await;
+                        Err(process.start_error(error))
                     }
                 }
-                exited = process.exited() => {
-                    return Err(process.start_error(exited));
-                }
             }
+            exited = process.exited() => Err(process.start_error(exited)),
         }
     })
     .await;
@@ -551,11 +545,12 @@ impl Backend for Opencode {
     ) -> Result<(Self, Opened), String> {
         let password = new_password();
         let gate = start_gate().await;
-        let (process, _writer, mut lines) = Process::spawn(
+        let (mut process, _writer, mut lines) = Process::spawn(
             launch,
             SERVE_ARGS.map(str::to_owned),
-            [(PASSWORD_ENV.to_owned(), password.clone())],
+            server_env(&password).map(|(key, value)| (key.to_owned(), value.to_owned())),
         )?;
+        process.stop_gently(std::time::Duration::from_secs(2));
         let url = ready(&process, &mut lines).await?;
         drop(gate);
         let failed = |error: String| process.start_error(error);

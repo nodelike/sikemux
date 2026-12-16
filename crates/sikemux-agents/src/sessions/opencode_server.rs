@@ -1,6 +1,5 @@
 //! `opencode serve`, spoken to over HTTP on the port it reports, with a password of its own.
-//! A [`Server`] starts one for a short ask and is gone once its input closes; a [`Client`]
-//! speaks to one whoever started it.
+//! A [`Server`] starts one for a short ask. A [`Client`] speaks to one whoever started it.
 
 use sikemux_process::command::Stdio;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,6 @@ use std::time::Duration;
 use serde_json::Value;
 use sikemux_process::command::{AsyncChild, AsyncCommand};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::ChildStdin;
 use tokio::sync::mpsc;
 
 pub const READY_WAIT: Duration = Duration::from_secs(60);
@@ -18,7 +16,7 @@ const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
 static STARTUP: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
-/// Serializes `opencode serve --stdio` startups so concurrent launches do not collide on
+/// Serializes `opencode serve` startups so concurrent launches do not collide on
 /// first-run SQLite database creation and migrations.
 pub struct StartGate(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
 
@@ -31,11 +29,15 @@ pub async fn start_gate() -> StartGate {
     )
 }
 
-/// The arguments that start a server for one owner, which leaves once its input closes.
-pub const SERVE_ARGS: [&str; 4] = ["serve", "--stdio", "--port", "0"];
+pub const SERVE_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
 
-/// The variable OpenCode's server reads its password from.
-pub const PASSWORD_ENV: &str = "OPENCODE_PASSWORD";
+pub fn server_env(password: &str) -> [(&'static str, &str); 3] {
+    [
+        ("OPENCODE_PASSWORD", password),
+        ("OPENCODE_SERVER_PASSWORD", password),
+        ("OPENCODE_SERVER_USERNAME", "opencode"),
+    ]
+}
 
 pub fn new_password() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -57,12 +59,14 @@ fn encode_directory(value: &str) -> String {
 }
 
 /// Where the server listens, from the one line it prints once it does.
-pub fn ready_url(line: &Value) -> Result<String, String> {
-    Ok(line["url"]
-        .as_str()
-        .ok_or("OpenCode's server named no address")?
+pub fn ready_url(line: &str) -> Option<String> {
+    let line = line.trim();
+    let line = line.strip_prefix("opencode ").unwrap_or(line);
+    line.strip_prefix("server listening on http://127.0.0.1:")?
         .trim_end_matches('/')
-        .to_owned())
+        .parse::<std::num::NonZeroU16>()
+        .ok()
+        .map(|port| format!("http://127.0.0.1:{port}"))
 }
 
 /// Speaks to one server for one directory. Clones share it.
@@ -305,8 +309,6 @@ impl EventReader {
 /// A server started for one short ask.
 pub struct Server {
     client: Client,
-    /// OpenCode serves for as long as this stays open.
-    lease: Option<ChildStdin>,
     child: AsyncChild,
 }
 
@@ -367,10 +369,8 @@ async fn read_ready(
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(ready) = serde_json::from_str::<Value>(trimmed) {
-                    if let Ok(url) = ready_url(&ready) {
-                        return Ok(url);
-                    }
+                if let Some(url) = ready_url(trimmed) {
+                    return Ok(url);
                 }
                 last.clear();
                 last.push_str(trimmed);
@@ -394,18 +394,19 @@ impl Server {
         directory: &Path,
     ) -> Result<Self, String> {
         let password = new_password();
+        #[cfg(unix)]
+        command.process_group(0);
         command
             .args(SERVE_ARGS)
             .current_dir(directory)
-            .env(PASSWORD_ENV, &password)
-            .stdin(Stdio::piped())
+            .envs(server_env(&password))
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         let mut child = command
             .spawn()
             .map_err(|error| format!("Could not start OpenCode's server: {error}"))?;
-        let lease = child.stdin.take();
         let stdout = child
             .stdout
             .take()
@@ -415,7 +416,6 @@ impl Server {
             .map_err(|_| "OpenCode's server did not start in time".to_owned())??;
         Ok(Self {
             client: Client::new(url, password, directory),
-            lease,
             child,
         })
     }
@@ -430,18 +430,19 @@ impl Server {
         }
     }
 
-    /// Ends the lease and waits for the server to leave.
     pub async fn close(mut self) {
-        drop(self.lease.take());
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            sikemux_process::terminate_tree(pid, false);
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                return;
+            }
+            sikemux_process::terminate_tree(pid, true);
         }
-        if tokio::time::timeout(Duration::from_secs(5), self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.kill().await;
-        }
+        let _ = self.child.kill().await;
     }
 }
 
@@ -454,7 +455,7 @@ mod tests {
         #[cfg(unix)]
         {
             let script = format!(
-                "mkdir '{}' || exit 1; sleep 0.12; rmdir '{}'; printf '{{\"url\":\"http://127.0.0.1:1\"}}\\n'; cat >/dev/null",
+                "mkdir '{}' || exit 1; sleep 0.12; rmdir '{}'; printf 'server listening on http://127.0.0.1:1\\n'; exec sleep 60",
                 lock.display(),
                 lock.display()
             );
@@ -473,9 +474,9 @@ mod tests {
                  New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null\n\
                  Start-Sleep -Milliseconds 120\n\
                  Remove-Item -Path $lock -Force\n\
-                 [Console]::Out.WriteLine('{{\"url\":\"http://127.0.0.1:1\"}}')\n\
+                 [Console]::Out.WriteLine('server listening on http://127.0.0.1:1')\n\
                  [Console]::Out.Flush()\n\
-                 [void][Console]::In.ReadToEnd()\n"
+                 Start-Sleep -Seconds 60\n"
             );
             std::fs::write(&script_path, script).unwrap();
             #[allow(clippy::disallowed_methods)]
@@ -542,11 +543,22 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn ignores_preamble_lines_until_ready_url_arrives() {
+    async fn starts_with_supported_argv_and_skips_the_preamble() {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(
             sh_command(
-                "printf 'migrating database\\n'; sleep 0.05; printf '{\"url\":\"http://127.0.0.1:42\"}\\n'; cat >/dev/null",
+                r#"
+                set -e
+                test "$#" -eq 5
+                test "$1" = serve
+                test "$2" = --hostname
+                test "$3" = 127.0.0.1
+                test "$4" = --port
+                test "$5" = 0
+                printf 'migrating database\n'
+                printf 'opencode server listening on http://127.0.0.1:42\n'
+                exec sleep 60
+                "#,
             ),
             dir.path(),
         )
