@@ -86,7 +86,8 @@ fn entry(detail: &JobDetail, with_options: bool) -> JobEntry {
         id: detail.id.clone(),
         description: detail.description.clone(),
         disabled: !detail.execution_enabled,
-        options: with_options.then(|| detail.options.iter().map(OptionEntry::from).collect()),
+        options: (with_options && !detail.summary_only)
+            .then(|| detail.options.iter().map(OptionEntry::from).collect()),
     }
 }
 
@@ -212,15 +213,24 @@ pub async fn find_jobs(
         }
         _ => Vec::new(),
     };
+    let has_summary_only = matched.iter().any(|detail| detail.summary_only);
+    let note = if !with_options {
+        Some(format!(
+            "{} jobs; options are shown for {MOST_JOBS_WITH_OPTIONS} or fewer, so narrow the filter",
+            matched.len()
+        ))
+    } else if has_summary_only {
+        Some("options omitted because this token lacks jobs/export permission".into())
+    } else {
+        None
+    };
     Ok(JobList {
-        jobs: matched.iter().map(|detail| entry(detail, with_options)).collect(),
+        jobs: matched
+            .iter()
+            .map(|detail| entry(detail, with_options))
+            .collect(),
         closest,
-        note: (!with_options).then(|| {
-            format!(
-                "{} jobs; options are shown for {MOST_JOBS_WITH_OPTIONS} or fewer, so narrow the filter",
-                matched.len()
-            )
-        }),
+        note,
     })
 }
 
@@ -263,7 +273,16 @@ pub async fn resolve(
         exact
     };
     match candidates.as_slice() {
-        [detail] => Ok((*detail).clone()),
+        [detail] => {
+            if detail.summary_only {
+                match jobs::job_detail(session, detail.id.clone()).await {
+                    Ok(full) => return Ok(full),
+                    Err(RundeckError::Forbidden(_)) => return Ok((*detail).clone()),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok((*detail).clone())
+        }
         [] => {
             let paths: Vec<String> = all.iter().map(qualified).collect();
             let near = closest(&paths, wanted);
@@ -426,6 +445,9 @@ pub struct RunAsk {
 }
 
 fn check_options(detail: &JobDetail, given: &HashMap<String, String>) -> RundeckResult<()> {
+    if detail.summary_only {
+        return Ok(());
+    }
     let known: Vec<&str> = detail
         .options
         .iter()
@@ -654,4 +676,203 @@ pub async fn plan(
         plan,
         branch_option,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::Arc;
+
+    use serde_json::{json, Value};
+    use sikemux_plugin_api::{FailureCategory, PluginError};
+
+    use super::*;
+    use crate::auth;
+    use crate::config::{Saved, Settings};
+    use crate::definition;
+
+    const DEPLOY_JOB_ID: &str = "11111111-1111-1111-1111-111111111111";
+
+    struct StandIn {
+        url: String,
+        user_info_status: Arc<AtomicU16>,
+    }
+
+    impl StandIn {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let user_info_status = Arc::new(AtomicU16::new(200));
+            let status_flag = Arc::clone(&user_info_status);
+            std::thread::spawn(move || {
+                while let Ok((stream, _)) = listener.accept() {
+                    serve(stream, status_flag.load(Ordering::SeqCst));
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}"),
+                user_info_status,
+            }
+        }
+
+        fn session(&self) -> Session {
+            Session {
+                url: self.url.clone(),
+                token: "Abcd1secret".into(),
+                user: String::new(),
+                allow_insecure_private_http: true,
+            }
+        }
+
+        fn saved(&self) -> Saved {
+            Saved {
+                settings: Settings {
+                    url: self.url.clone(),
+                    allow_insecure_private_http: true,
+                    ..Settings::default()
+                },
+                token: Some("Abcd1secret".into()),
+            }
+        }
+    }
+
+    fn write_json(stream: &mut TcpStream, status: &str, body: Value) {
+        let text = body.to_string();
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            text.len()
+        );
+        stream
+            .write_all(format!("{head}{text}").as_bytes())
+            .unwrap();
+    }
+
+    fn serve(mut stream: TcpStream, user_info_status: u16) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        if reader.read_line(&mut first).unwrap() == 0 {
+            return;
+        }
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                break;
+            }
+        }
+        let path = first.split_whitespace().nth(1).unwrap_or("");
+        match path {
+            "/api/41/user/info" => match user_info_status {
+                200 => write_json(&mut stream, "200 OK", json!({ "login": "deploy-bot" })),
+                401 => write_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    json!({ "error": true, "errorCode": "unauthorized", "message": "Invalid token" }),
+                ),
+                _ => write_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    json!({ "error": true, "errorCode": "unauthorized", "message": "(Token:Abcd1****) is not authorized for: /api/41/user/info" }),
+                ),
+            },
+            "/api/41/system/info" => write_json(
+                &mut stream,
+                "403 Forbidden",
+                json!({
+                    "error": true,
+                    "errorCode": "unauthorized",
+                    "message": "(Token:Abcd1****) is not authorized for: /api/41/system/info"
+                }),
+            ),
+            p if p.starts_with("/api/44/project/demo/jobs/export") => write_json(
+                &mut stream,
+                "403 Forbidden",
+                json!({
+                    "error": true,
+                    "errorCode": "unauthorized",
+                    "message": "(Token:Abcd1****) is not authorized for: /api/44/project/demo/jobs/export"
+                }),
+            ),
+            p if p.starts_with(&format!("/api/44/job/{DEPLOY_JOB_ID}")) => write_json(
+                &mut stream,
+                "403 Forbidden",
+                json!({
+                    "error": true,
+                    "errorCode": "unauthorized",
+                    "message": format!("(Token:Abcd1****) is not authorized for: /api/44/job/{DEPLOY_JOB_ID}")
+                }),
+            ),
+            "/api/41/project/demo/jobs" => write_json(
+                &mut stream,
+                "200 OK",
+                json!([{
+                    "id": DEPLOY_JOB_ID,
+                    "name": "deploy-api",
+                    "group": "prod",
+                    "project": "demo",
+                    "description": "Deploy API",
+                    "enabled": true,
+                    "scheduled": false,
+                    "scheduleEnabled": true
+                }]),
+            ),
+            other => write_json(
+                &mut stream,
+                "404 Not Found",
+                json!({ "error": true, "message": format!("unexpected path {other}") }),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn export_403_acl_denial_keeps_connector_signed_in_and_jobs_succeeds() {
+        let server = StandIn::start();
+        let session = server.session();
+
+        let export_ask = serde_json::from_value(json!({
+            "job": "prod/deploy-api",
+            "project": "demo"
+        }))
+        .unwrap();
+        let err = definition::export(&session, export_ask)
+            .await
+            .err()
+            .expect("export should fail with 403 ACL denial");
+        assert!(matches!(err, RundeckError::Forbidden(_)), "{err:?}");
+        let plugin_err = PluginError::from(err);
+        assert_eq!(plugin_err.category, FailureCategory::Forbidden);
+        assert_eq!(plugin_err.status, Some(403));
+        assert!(
+            !plugin_err.message.contains("sign-in failed"),
+            "{}",
+            plugin_err.message
+        );
+
+        let status = auth::status_for(Ok(server.saved())).await;
+        assert!(status.ok, "status should remain ok: {:?}", status.message);
+        assert!(status.configured);
+        assert!(!status.auth_failed);
+        assert!(status.message.is_none(), "{:?}", status.message);
+        assert_eq!(status.details.user, "deploy-bot");
+
+        let list = find_jobs(&session, Some("demo".into()), None)
+            .await
+            .expect("jobs listing should fall back to /project/{project}/jobs and succeed");
+        assert_eq!(list.jobs.len(), 1);
+        assert_eq!(list.jobs[0].id, DEPLOY_JOB_ID);
+        assert_eq!(list.jobs[0].path, "prod/deploy-api");
+        assert!(list.jobs[0].options.is_none());
+
+        // Revoked tokens rejected on /user/info still flip auth_failed on status.
+        for rejected in [401u16, 403u16] {
+            server.user_info_status.store(rejected, Ordering::SeqCst);
+            let bad = auth::status_for(Ok(server.saved())).await;
+            assert!(!bad.ok, "HTTP {rejected} on /user/info must fail status");
+            assert!(
+                bad.auth_failed,
+                "HTTP {rejected} on /user/info must set auth_failed"
+            );
+        }
+    }
 }

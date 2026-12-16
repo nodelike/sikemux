@@ -13,6 +13,7 @@ fn failure(category: FailureCategory, status: Option<u16>) -> PluginFailure {
 fn a_signed_out_plugin_tells_the_agent_who_can_fix_it() {
     for signed_out in [
         failure(FailureCategory::Unconfigured, None),
+        failure(FailureCategory::Auth, None),
         failure(FailureCategory::Http, Some(401)),
     ] {
         assert!(explain(&signed_out).contains("Call sign_in"));
@@ -20,6 +21,21 @@ fn a_signed_out_plugin_tells_the_agent_who_can_fix_it() {
     assert_eq!(
         explain(&failure(FailureCategory::BadParams, None)),
         "sikemux.signoz: signoz: not configured"
+    );
+    let forbidden = PluginFailure {
+        status: Some(403),
+        ..PluginFailure::new(
+            "sikemux.rundeck",
+            FailureCategory::Forbidden,
+            "rundeck: not allowed: (Token:Abcd1****) is not authorized for: /api/44/project/demo/jobs/export",
+        )
+    };
+    let explained = explain(&forbidden);
+    assert!(!explained.contains("not signed in"), "{explained}");
+    assert!(!explained.contains("Call sign_in"), "{explained}");
+    assert_eq!(
+        explained,
+        "sikemux.rundeck: rundeck: not allowed: (Token:Abcd1****) is not authorized for: /api/44/project/demo/jobs/export"
     );
 }
 

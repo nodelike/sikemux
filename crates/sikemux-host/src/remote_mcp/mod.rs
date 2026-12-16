@@ -1522,7 +1522,11 @@ fn mcp_failure(plugin_id: &str, error: McpCallError) -> PluginFailure {
             status, message, ..
         } => PluginFailure {
             plugin: plugin_id.to_owned(),
-            category: FailureCategory::Auth,
+            category: if status == 403 {
+                FailureCategory::Forbidden
+            } else {
+                FailureCategory::Auth
+            },
             message,
             status: Some(status),
         },
@@ -1668,5 +1672,30 @@ mod tests {
             "unexpected error: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn plain_403_from_remote_mcp_is_forbidden_while_401_is_auth() {
+        let forbidden = mcp_failure(
+            "mcp.posthog",
+            McpCallError::AuthRequired {
+                status: 403,
+                challenge: oauth::AuthChallenge::default(),
+                message: "HTTP 403: access denied".into(),
+            },
+        );
+        assert_eq!(forbidden.category, FailureCategory::Forbidden);
+        assert_eq!(forbidden.status, Some(403));
+
+        let unauth = mcp_failure(
+            "mcp.posthog",
+            McpCallError::AuthRequired {
+                status: 401,
+                challenge: oauth::AuthChallenge::default(),
+                message: "HTTP 401: invalid token".into(),
+            },
+        );
+        assert_eq!(unauth.category, FailureCategory::Auth);
+        assert_eq!(unauth.status, Some(401));
     }
 }

@@ -20,6 +20,8 @@ pub struct JobDetail {
     pub node_filter: Option<String>,
     pub options: Vec<JobOption>,
     pub steps: Vec<String>,
+    #[serde(skip)]
+    pub summary_only: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -166,11 +168,18 @@ fn parse_job_detail(definition: &Value) -> RundeckResult<JobDetail> {
         group: text(job, "group"),
         project: text(job, "project").unwrap_or_default(),
         description: text(job, "description"),
-        execution_enabled: job.get("executionEnabled").is_none() || flag(job, "executionEnabled"),
+        execution_enabled: if job.get("executionEnabled").is_some() {
+            flag(job, "executionEnabled")
+        } else if job.get("enabled").is_some() {
+            flag(job, "enabled")
+        } else {
+            true
+        },
         schedule_enabled: job.get("scheduleEnabled").is_none() || flag(job, "scheduleEnabled"),
-        scheduled: job
-            .get("schedule")
-            .is_some_and(|schedule| !schedule.is_null()),
+        scheduled: flag(job, "scheduled")
+            || job
+                .get("schedule")
+                .is_some_and(|schedule| !schedule.is_null()),
         node_filter: job
             .pointer("/nodefilters/filter")
             .and_then(|filter| match filter {
@@ -179,6 +188,7 @@ fn parse_job_detail(definition: &Value) -> RundeckResult<JobDetail> {
             }),
         options: parse_options(job.get("options")),
         steps,
+        summary_only: false,
     })
 }
 
@@ -203,14 +213,24 @@ pub async fn job_detail(session: &Session, job_id: String) -> RundeckResult<JobD
 }
 
 /// Every job in the project with its definition, in one request.
+/// Falls back to `/project/{project}/jobs` when the token lacks export rights.
 pub async fn definitions(session: &Session, project: &str) -> RundeckResult<Vec<JobDetail>> {
-    let definitions: Value = get_json_at_version(
+    let project_seg = seg(project)?;
+    let (definitions, summary_only) = match get_json_at_version(
         session,
         JOB_DEFINITION_API_VERSION,
-        &format!("/project/{}/jobs/export", seg(project)?),
+        &format!("/project/{project_seg}/jobs/export"),
         &[("format", "json".into())],
     )
-    .await?;
+    .await
+    {
+        Ok(value) => (value, false),
+        Err(RundeckError::Forbidden(_)) => (
+            get_json(session, &format!("/project/{project_seg}/jobs"), &[]).await?,
+            true,
+        ),
+        Err(error) => return Err(error),
+    };
     let Value::Array(items) = definitions else {
         return Ok(Vec::new());
     };
@@ -221,6 +241,7 @@ pub async fn definitions(session: &Session, project: &str) -> RundeckResult<Vec<
             if detail.project.is_empty() {
                 detail.project = project.to_string();
             }
+            detail.summary_only = summary_only;
             detail
         })
         .collect())
