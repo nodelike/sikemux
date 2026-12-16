@@ -15,11 +15,9 @@ use sikemux_calls::board::{
 };
 use sikemux_calls::call;
 use sikemux_view::task_list::{
-    AskingOff, ProjectTasks, SharedBy, TaskFact, TaskOf, TaskRow, TaskSection, TeammateAsk,
-    TeammateAsks,
+    AskingOff, ProjectTasks, SharedBy, TaskOf, TaskRow, TaskSection, TeammateAsk, TeammateAsks,
 };
 use sikemux_view::teammates::{Teammate, TeammateTrust, TeammateTrustState};
-use sikemux_view::workspace::PullChecks;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::core::{Ask, Target};
@@ -682,72 +680,6 @@ fn more(key: &str, count: usize, t: &Tokens) -> gpui_kit::Stateful<Div> {
         .text_color(t.text_tertiary)
         .child(ui::icon(Icon::Chevron, 12.).text_color(t.text_disabled))
         .child(t!("{count} more", count = count))
-}
-
-fn checks_words(checks: Option<PullChecks>, pull: bool) -> Option<&'static str> {
-    Some(match (checks?, pull) {
-        (PullChecks::Pending, true) => t!("checks running"),
-        (PullChecks::Passing, true) => t!("checks passed"),
-        (PullChecks::Failing, true) => t!("checks failed"),
-        (PullChecks::Pending, false) => t!("CI running"),
-        (PullChecks::Passing, false) => t!("CI green"),
-        (PullChecks::Failing, false) => t!("CI red"),
-    })
-}
-
-/// The muted line beside a row's title, saying what the core checked of it.
-pub(crate) fn fact_words(row: &TaskRow) -> String {
-    if let Some(dropped) = &row.dropped {
-        return match &dropped.instead {
-            Some(instead) => t!("superseded by {title}", title = instead),
-            None => dropped.why.clone(),
-        };
-    }
-    let with = |head: String, checks: Option<&str>| match checks {
-        Some(checks) => format!("{head} · {checks}"),
-        None => head,
-    };
-    match &row.fact {
-        None => String::new(),
-        Some(TaskFact::Landed { sha, checks }) => with(
-            t!("landed {sha}", sha = sha.get(..7).unwrap_or(sha)),
-            checks_words(*checks, false),
-        ),
-        Some(TaskFact::Pull { number, checks }) => with(
-            t!("PR #{number}", number = number),
-            checks_words(*checks, true),
-        ),
-        Some(TaskFact::Commits { count, checks }) => with(
-            match count {
-                1 => t!("1 commit").to_owned(),
-                count => t!("{count} commits", count = count),
-            },
-            checks_words(*checks, false),
-        ),
-        Some(TaskFact::NoCommits) => t!("no commits yet").to_owned(),
-        Some(TaskFact::NobodySince { at }) => {
-            t!("nobody since {time}", time = ui::time::clock(*at))
-        }
-        Some(TaskFact::Call {
-            choices,
-            page,
-            pictures,
-            ..
-        }) => {
-            let mut parts = Vec::new();
-            if *page {
-                parts.push(t!("artifact").to_owned());
-            }
-            match (pictures, choices) {
-                (0, 0) => {}
-                (0, 1) => parts.push(t!("1 choice").to_owned()),
-                (0, choices) => parts.push(t!("{count} choices", count = choices)),
-                (1, _) => parts.push(t!("1 picture").to_owned()),
-                (pictures, _) => parts.push(t!("{count} pictures", count = pictures)),
-            }
-            parts.join(" · ")
-        }
-    }
 }
 
 /// A person, by their picture and name, and the agent of theirs on a task, by its mark and name.

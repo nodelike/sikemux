@@ -1,37 +1,13 @@
-//! What the Work surface draws, projected from what the core already sends a project: its tasks,
-//! its calls and its batons. Every Work lands in one of five states, whatever kind of work it
-//! is; groups and stages are only words the work carries, never a list the app knows.
-//! The core's own Work projection replaces [`project`] once it ships; the shapes stay.
+//! What the Work surface draws: the core's Work stream for the project (ADR 0010), joined with
+//! the call each card answers so the card can say what is asked. States, trust, counts, hand-offs
+//! and outside waits are the core's; this only shapes them for drawing.
 
 use std::collections::HashSet;
 
-use sikemux_calls::baton::BatonPacket;
 use sikemux_view::calls::{CallState, PersonCall};
-use sikemux_view::task_list::{ProjectTasks, TaskFact, TaskOf, TaskRow, TaskSection};
-use sikemux_view::workspace::PullChecks;
-
-/// Where a Work stands, the only states the surface knows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum WorkState {
-    NeedsYou,
-    Running,
-    BlockedExternal,
-    WithOthers,
-    Done,
-}
-
-/// Whether saying yes changes something outside: the one gate the surface draws on its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TrustTier {
-    Internal,
-    Production,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum WorkKey {
-    Call(String),
-    Task(u64),
-}
+use sikemux_view::task_list::{ProjectTasks, TaskOf, TaskSection};
+pub(crate) use sikemux_view::work::{ExternalBlocker, QuietRadarCounts, WorkState};
+use sikemux_view::work::{WorkStreamItem, WorkStreamView, WorkTrustTier};
 
 /// Who held a Work, as the surface names them: never an agent's name or harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +22,8 @@ pub(crate) struct BatonHop {
     pub who: Holder,
     pub at: u64,
     pub note: Option<String>,
+    /// The org's own words for the groups it passed between, when it has any.
+    pub groups: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,25 +38,28 @@ pub(crate) struct Choice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Output {
     pub page: String,
-    pub title: String,
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkItem {
-    pub key: WorkKey,
+    /// The core's id for the Work.
+    pub key: String,
+    pub task: Option<u64>,
+    /// The call it answers, while one is open.
+    pub call: Option<String>,
     pub title: String,
     pub state: WorkState,
-    pub trust: TrustTier,
-    /// When it last changed hands, Unix ms.
+    pub production: bool,
+    /// When it last moved, Unix ms.
     pub since: u64,
-    /// One or two lines of why it is here, for the card and the memo's summary.
+    /// The core's one line on where it stands.
+    pub line: String,
+    /// Why it is here, when the asker said more than the line.
     pub context: Option<String>,
     /// The question put to the person, while one waits.
     pub ask: Option<String>,
-    /// What a row says after the title.
-    pub line: String,
     pub requester: Holder,
-    /// The org's own words for where the Work sits, when it has any.
     pub group: Option<String>,
     pub stage: Option<String>,
     pub choices: Vec<Choice>,
@@ -88,9 +69,12 @@ pub(crate) struct WorkItem {
     pub runs: Option<String>,
     pub outputs: Vec<Output>,
     pub trail: Vec<BatonHop>,
+    pub blocker: Option<ExternalBlocker>,
     /// The agent to steer it through, when one holds it.
     pub agent: Option<String>,
     pub snoozed_until: Option<u64>,
+    /// Why it was dropped, for a dropped task still undoable today.
+    pub dropped: Option<String>,
 }
 
 impl WorkItem {
@@ -99,310 +83,265 @@ impl WorkItem {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct QuietRadarCounts {
-    pub running: usize,
-    pub blocked: usize,
-    pub with_others: usize,
-    pub done_today: usize,
-}
-
-impl QuietRadarCounts {
-    pub(crate) fn of(&self, state: WorkState) -> usize {
-        match state {
-            WorkState::Running => self.running,
-            WorkState::BlockedExternal => self.blocked,
-            WorkState::WithOthers => self.with_others,
-            WorkState::Done => self.done_today,
-            WorkState::NeedsYou => 0,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkBoard {
-    /// Production gates first, then the oldest wait.
     pub needs_you: Vec<WorkItem>,
     pub snoozed: Vec<WorkItem>,
-    /// Everything moving or finished today, newest first.
+    /// Everything moving, or done today, newest first.
     pub radar: Vec<WorkItem>,
+    /// Tasks dropped today, kept so a drop can be undone.
+    pub dropped: Vec<WorkItem>,
     pub counts: QuietRadarCounts,
 }
 
 impl WorkBoard {
-    pub(crate) fn find(&self, key: &WorkKey) -> Option<&WorkItem> {
+    pub(crate) fn find(&self, key: &str) -> Option<&WorkItem> {
         (self.needs_you.iter())
             .chain(&self.snoozed)
             .chain(&self.radar)
-            .find(|item| &item.key == key)
+            .chain(&self.dropped)
+            .find(|item| item.key == key)
     }
 
     pub(crate) fn in_state(&self, state: WorkState) -> impl Iterator<Item = &WorkItem> {
         self.radar.iter().filter(move |item| item.state == state)
     }
+
+    pub(crate) fn count(&self, state: WorkState) -> u32 {
+        match state {
+            WorkState::NeedsYou => self.counts.needs_you,
+            WorkState::Running => self.counts.running,
+            WorkState::BlockedExternal => self.counts.blocked_external,
+            WorkState::WithOthers => self.counts.with_others,
+            WorkState::Done => self.counts.done_today,
+        }
+    }
 }
 
-/// What the projection reads: the project's calls only, those the person just answered left out.
 pub(crate) struct Sources<'a> {
     pub tasks: Option<&'a ProjectTasks>,
+    /// The project's calls, those the person just answered left out.
     pub calls: Vec<&'a PersonCall>,
-    pub batons: &'a [BatonPacket],
+    /// Names the project's agents go by, drawn as "Agents".
+    pub agents: HashSet<&'a str>,
     /// Where today starts on the person's clock, Unix ms.
     pub today: u64,
-    /// The line a task row says about itself.
-    pub fact: &'a dyn Fn(&TaskRow) -> String,
 }
 
 pub(crate) fn project(from: Sources) -> WorkBoard {
     let mut board = WorkBoard::default();
-    let mut seen: HashSet<WorkKey> = HashSet::new();
-    for call in &from.calls {
-        let Some(item) = of_call(call, from.today) else {
+    let Some(stream) = from.tasks.and_then(|tasks| tasks.work.as_ref()) else {
+        return board;
+    };
+    let answered = |id: &str| !from.calls.iter().any(|call| call.id == id);
+    for item in &stream.items {
+        let call = (item.ask_id.as_deref()).and_then(|id| from.calls.iter().find(|c| c.id == id));
+        if item.state == WorkState::NeedsYou && item.ask_id.as_deref().is_some_and(answered) {
             continue;
-        };
-        seen.insert(item.key.clone());
-        place(&mut board, item);
-    }
-    if let Some(list) = from.tasks {
-        for row in &list.rows {
-            if let Some(item) = of_task(row, None, &from) {
-                if seen.insert(item.key.clone()) {
-                    place(&mut board, item);
-                }
-            }
         }
-        for task in (list.teammates.iter()).filter(|task| task.row.section != TaskSection::ForYou) {
-            if let Some(item) = of_task(&task.row, Some(&task.person.name), &from) {
-                if seen.insert(item.key.clone()) {
-                    place(&mut board, item);
-                }
-            }
+        let shown = of_item(item, call.copied(), &from);
+        match shown.state {
+            WorkState::NeedsYou => board.needs_you.push(shown),
+            WorkState::Done if !item.is_done_today() => {}
+            _ => board.radar.push(shown),
         }
     }
+    board.counts = counts(stream, &board);
     board.needs_you.sort_by(|one, other| {
-        (other.trust == TrustTier::Production)
-            .cmp(&(one.trust == TrustTier::Production))
+        (other.production)
+            .cmp(&one.production)
             .then(one.since.cmp(&other.since))
     });
-    board
-        .snoozed
-        .sort_by_key(|item| item.snoozed_until.unwrap_or(u64::MAX));
     board.radar.sort_by_key(|one| std::cmp::Reverse(one.since));
+    board.snoozed = snoozed(&from);
+    board.dropped = dropped(&from);
     board
 }
 
-fn place(board: &mut WorkBoard, item: WorkItem) {
-    let counts = &mut board.counts;
-    match item.state {
-        WorkState::NeedsYou if item.snoozed_until.is_some() => return board.snoozed.push(item),
-        WorkState::NeedsYou => return board.needs_you.push(item),
-        WorkState::Running => counts.running += 1,
-        WorkState::BlockedExternal => counts.blocked += 1,
-        WorkState::WithOthers => counts.with_others += 1,
-        WorkState::Done => counts.done_today += 1,
-    }
-    board.radar.push(item);
-}
-
-fn requester_of(call: &PersonCall) -> Holder {
-    match &call.from_person {
-        Some(person) => Holder::Person(person.name.clone()),
-        None => Holder::Agents,
+/// The core's counts, less the calls the person answered a moment ago.
+fn counts(stream: &WorkStreamView, board: &WorkBoard) -> QuietRadarCounts {
+    QuietRadarCounts {
+        needs_you: board.needs_you.len() as u32,
+        ..stream.counts
     }
 }
 
-fn of_call(call: &PersonCall, today: u64) -> Option<WorkItem> {
-    let requester = requester_of(call);
-    let mut trail = vec![
-        BatonHop {
-            who: requester.clone(),
-            at: call.raised_at,
-            note: call.context.clone(),
-        },
-        BatonHop {
-            who: Holder::You,
-            at: call.raised_at,
-            note: None,
-        },
-    ];
-    let (state, since, line) = match call.state {
-        CallState::Open => match &call.forwarded {
-            Some(forwarded) => {
-                trail.push(BatonHop {
-                    who: Holder::Person(forwarded.to.name.clone()),
-                    at: forwarded.at,
-                    note: forwarded.note.clone(),
-                });
-                let line = t!("Waiting on {name}", name = forwarded.to.name);
-                (WorkState::WithOthers, forwarded.at, line)
-            }
-            None => (WorkState::NeedsYou, call.raised_at, call.question.clone()),
-        },
-        _ => {
-            let at = crate::calls::settled_at(call);
-            if at < today {
-                return None;
-            }
-            (WorkState::Done, at, answer_words(call))
-        }
-    };
-    let context = (call.context.clone())
+fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> WorkItem {
+    let holder = |name: &str| holder_of(name, &from.agents);
+    let trail = (item.baton_history.iter())
+        .map(|hop| BatonHop {
+            who: holder(&hop.actor),
+            at: hop.at,
+            note: Some(hop.summary.clone()).filter(|words| !words.trim().is_empty()),
+            groups: groups(hop.from_group.as_deref(), hop.to_group.as_deref()),
+        })
+        .collect();
+    let row_agent = (item.task_id)
+        .and_then(|id| {
+            from.tasks?
+                .rows
+                .iter()
+                .find(|row| row.of == TaskOf::Task { id })
+        })
+        .and_then(|row| row.holder.as_ref())
+        .map(|holder| holder.agent_id.clone());
+    let pages = call
+        .map(|call| call.pages().collect::<Vec<_>>())
+        .unwrap_or_default();
+    WorkItem {
+        key: item.id.clone(),
+        task: item.task_id,
+        call: item.ask_id.clone().filter(|_| call.is_some()),
+        title: item.title.clone(),
+        state: item.state,
+        production: item.trust_tier == WorkTrustTier::Production,
+        since: item.updated_at,
+        line: item.one_line_summary.clone(),
+        context: call.and_then(context_of),
+        ask: (call.filter(|_| item.state == WorkState::NeedsYou)).map(|call| call.question.clone()),
+        requester: (item.requester.as_deref()).map_or(Holder::You, holder),
+        group: item.group.clone(),
+        stage: item.stage.clone(),
+        choices: (item.quick_actions.iter())
+            .map(|action| Choice {
+                id: action.id.clone(),
+                label: action.label.clone(),
+                detail: action.detail.clone(),
+                picked: action.recommended,
+            })
+            .collect(),
+        proof: call
+            .map(proof_of)
+            .unwrap_or_else(|| item.proof_summary.iter().cloned().collect()),
+        runs: call.and_then(|call| call.action.clone()),
+        outputs: (item.artifact_ids.iter())
+            .map(|id| Output {
+                page: id.clone(),
+                title: (pages.iter().find(|page| &page.id == id)).map(|page| page.title.clone()),
+            })
+            .collect(),
+        trail,
+        blocker: item.external_blocker.clone(),
+        agent: call.map(|call| call.asker.agent_id.clone()).or(row_agent),
+        snoozed_until: None,
+        dropped: None,
+    }
+}
+
+/// A name from the core: the person, a teammate by name, or one of the project's agents.
+fn holder_of(name: &str, agents: &HashSet<&str>) -> Holder {
+    let bare = name.trim_start_matches('@');
+    match bare {
+        "You" => Holder::You,
+        "Owner" | "Team" => Holder::Agents,
+        _ if agents.contains(bare) => Holder::Agents,
+        _ => Holder::Person(bare.to_owned()),
+    }
+}
+
+fn groups(from: Option<&str>, to: Option<&str>) -> Option<String> {
+    match (from, to) {
+        (Some(from), Some(to)) if from != to => Some(format!("{from} → {to}")),
+        (_, Some(one)) | (Some(one), None) => Some(one.to_owned()),
+        (None, None) => None,
+    }
+}
+
+fn context_of(call: &PersonCall) -> Option<String> {
+    (call.context.clone())
         .or_else(|| (call.headline != call.name()).then(|| call.headline.clone()))
-        .filter(|words| !words.trim().is_empty());
+        .filter(|words| !words.trim().is_empty())
+}
+
+fn proof_of(call: &PersonCall) -> Vec<String> {
     let mut proof: Vec<String> = (call.evidence.iter())
         .map(|evidence| evidence.what.clone())
         .collect();
     proof.extend((call.assumption.iter()).map(|assumed| t!("Assumes {what}", what = assumed)));
     proof.extend((call.against.iter()).map(|against| t!("Against: {what}", what = against)));
-    Some(WorkItem {
-        key: WorkKey::Call(call.id.clone()),
-        title: call.name().to_owned(),
-        state,
-        trust: match call.action {
-            Some(_) => TrustTier::Production,
-            None => TrustTier::Internal,
-        },
-        since,
-        context,
-        ask: (state == WorkState::NeedsYou).then(|| call.question.clone()),
-        line,
-        requester,
-        group: None,
-        stage: None,
-        choices: (call.options.iter())
-            .map(|option| Choice {
-                id: option.id.clone(),
-                label: crate::calls::short_option_label(option),
-                detail: option.detail.clone(),
-                picked: call.pick.as_deref() == Some(option.id.as_str()),
-            })
-            .collect(),
-        proof,
-        runs: call.action.clone(),
-        outputs: (call.pages())
-            .map(|page| Output {
-                page: page.id.clone(),
-                title: page.title.clone(),
-            })
-            .collect(),
-        trail,
-        agent: Some(call.asker.agent_id.clone()),
-        snoozed_until: call.snoozed_until.filter(|_| call.snoozed()),
-    })
+    proof
 }
 
-fn answer_words(call: &PersonCall) -> String {
-    let Some(answer) = &call.answer else {
-        return t!("Settled").to_owned();
-    };
-    let chosen = (answer.option.as_deref())
-        .and_then(|id| call.options.iter().find(|option| option.id == id))
-        .map(crate::calls::short_option_label);
-    match (chosen, &answer.words) {
-        (Some(label), _) => t!("You chose {label}", label = label),
-        (None, Some(words)) => words.clone(),
-        (None, None) => t!("Answered").to_owned(),
-    }
-}
-
-/// Whether a task waits on something outside the org: today, only checks still running.
-fn waits_outside(fact: Option<&TaskFact>) -> bool {
-    matches!(
-        fact,
-        Some(
-            TaskFact::Pull {
-                checks: Some(PullChecks::Pending),
-                ..
-            } | TaskFact::Landed {
-                checks: Some(PullChecks::Pending),
-                ..
-            } | TaskFact::Commits {
-                checks: Some(PullChecks::Pending),
-                ..
+/// Snoozed calls sit out of the core's stream until their deck; the person can wake them early.
+fn snoozed(from: &Sources) -> Vec<WorkItem> {
+    let mut items: Vec<WorkItem> = (from.calls.iter())
+        .filter(|call| call.state == CallState::Open && call.snoozed() && call.forwarded.is_none())
+        .map(|call| {
+            let requester = match &call.from_person {
+                Some(person) => Holder::Person(person.name.clone()),
+                None => Holder::You,
+            };
+            WorkItem {
+                key: format!("call:{}", call.id),
+                task: None,
+                call: Some(call.id.clone()),
+                title: call.name().to_owned(),
+                state: WorkState::NeedsYou,
+                production: call.action.is_some(),
+                since: call.raised_at,
+                line: call.question.clone(),
+                context: context_of(call),
+                ask: Some(call.question.clone()),
+                requester: requester.clone(),
+                group: None,
+                stage: None,
+                choices: Vec::new(),
+                proof: proof_of(call),
+                runs: call.action.clone(),
+                outputs: Vec::new(),
+                trail: vec![BatonHop {
+                    who: requester,
+                    at: call.raised_at,
+                    note: None,
+                    groups: None,
+                }],
+                blocker: None,
+                agent: Some(call.asker.agent_id.clone()),
+                snoozed_until: call.snoozed_until,
+                dropped: None,
             }
-        )
-    )
+        })
+        .collect();
+    items.sort_by_key(|item| item.snoozed_until.unwrap_or(u64::MAX));
+    items
 }
 
-fn of_task(row: &TaskRow, teammate: Option<&String>, from: &Sources) -> Option<WorkItem> {
-    let TaskOf::Task { id } = row.of else {
-        return None;
+/// Tasks dropped today, which the core leaves out of the stream.
+fn dropped(from: &Sources) -> Vec<WorkItem> {
+    let Some(tasks) = from.tasks else {
+        return Vec::new();
     };
-    let state = match row.section {
-        TaskSection::Dropped => return None,
-        TaskSection::ForYou => WorkState::NeedsYou,
-        TaskSection::Finished | TaskSection::Verified | TaskSection::Opened => {
-            if row.since < from.today {
+    (tasks.rows.iter())
+        .filter(|row| row.section == TaskSection::Dropped && row.since >= from.today)
+        .filter_map(|row| {
+            let TaskOf::Task { id } = row.of else {
                 return None;
-            }
-            WorkState::Done
-        }
-        _ if teammate.is_some() => WorkState::WithOthers,
-        _ if waits_outside(row.fact.as_ref()) => WorkState::BlockedExternal,
-        TaskSection::Moving | TaskSection::Queued => WorkState::Running,
-    };
-    let holder = match teammate {
-        Some(name) => Holder::Person(name.clone()),
-        None if state == WorkState::NeedsYou => Holder::You,
-        None => Holder::Agents,
-    };
-    let mut trail = Vec::new();
-    if row.asked {
-        trail.push(BatonHop {
-            who: Holder::You,
-            at: row.since,
-            note: None,
-        });
-    }
-    if let Some(agent) = row.holder.as_ref().map(|holder| &holder.agent_id) {
-        let mut batons: Vec<&BatonPacket> = (from.batons.iter())
-            .filter(|baton| baton.source_agent_id.as_ref() == Some(agent))
-            .collect();
-        batons.sort_by_key(|baton| baton.created_at);
-        trail.extend(batons.into_iter().map(|baton| BatonHop {
-            who: Holder::Agents,
-            at: baton.created_at,
-            note: Some(baton.summary.clone()).filter(|summary| !summary.trim().is_empty()),
-        }));
-    }
-    if trail.last().map(|hop| &hop.who) != Some(&holder) {
-        trail.push(BatonHop {
-            who: holder.clone(),
-            at: row.since,
-            note: None,
-        });
-    }
-    let line = match (state, (from.fact)(row)) {
-        (WorkState::BlockedExternal, _) => t!("Waiting on outside checks").to_owned(),
-        (WorkState::Running, words) if words.is_empty() => match row.section {
-            TaskSection::Queued => t!("Queued").to_owned(),
-            _ => t!("Moving").to_owned(),
-        },
-        (_, words) => words,
-    };
-    Some(WorkItem {
-        key: WorkKey::Task(id),
-        title: row.title.clone(),
-        state,
-        trust: TrustTier::Internal,
-        since: row.since,
-        context: (row.dropped.as_ref()).map(|dropped| dropped.why.clone()),
-        ask: None,
-        line,
-        requester: match row.asked {
-            true => Holder::You,
-            false => trail.first().map_or(Holder::Agents, |hop| hop.who.clone()),
-        },
-        group: None,
-        stage: None,
-        choices: Vec::new(),
-        proof: (row.proof.iter())
-            .map(|badge| badge.label.clone())
-            .collect(),
-        runs: None,
-        outputs: Vec::new(),
-        trail,
-        agent: row.holder.as_ref().map(|holder| holder.agent_id.clone()),
-        snoozed_until: None,
-    })
+            };
+            let why = row.dropped.as_ref().map(|dropped| dropped.why.clone());
+            Some(WorkItem {
+                key: format!("task:{id}"),
+                task: Some(id),
+                call: None,
+                title: row.title.clone(),
+                state: WorkState::Done,
+                production: false,
+                since: row.since,
+                line: why.clone().unwrap_or_else(|| t!("Dropped").to_owned()),
+                context: None,
+                ask: None,
+                requester: Holder::You,
+                group: None,
+                stage: None,
+                choices: Vec::new(),
+                proof: Vec::new(),
+                runs: None,
+                outputs: Vec::new(),
+                trail: Vec::new(),
+                blocker: None,
+                agent: row.holder.as_ref().map(|holder| holder.agent_id.clone()),
+                snoozed_until: None,
+                dropped: Some(why.unwrap_or_default()),
+            })
+        })
+        .collect()
 }

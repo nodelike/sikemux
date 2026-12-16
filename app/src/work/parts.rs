@@ -3,7 +3,7 @@
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{div, px, App, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled};
 
-use super::model::{BatonHop, Holder, TrustTier, WorkItem, WorkState};
+use super::model::{BatonHop, Holder, WorkItem, WorkState};
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2};
 use crate::ui;
@@ -51,9 +51,10 @@ pub(super) fn state_color(state: WorkState, t: &Tokens) -> Hsla {
 pub(super) fn state_badge(item: &WorkItem, cx: &App) -> Div {
     let t = Tokens::get(cx);
     let color = state_color(item.state, t);
-    let words = match item.snoozed_until {
-        Some(_) => t!("Snoozed"),
-        None => state_words(item.state),
+    let words = match (item.snoozed_until, &item.dropped) {
+        (Some(_), _) => t!("Snoozed"),
+        (_, Some(_)) => t!("Dropped"),
+        _ => state_words(item.state),
     };
     pill(t)
         .text_color(color)
@@ -62,9 +63,9 @@ pub(super) fn state_badge(item: &WorkItem, cx: &App) -> Div {
 }
 
 /// Said only when a yes changes something outside: Internal Work wears nothing.
-pub(super) fn trust_badge(trust: TrustTier, cx: &App) -> Option<Div> {
+pub(super) fn trust_badge(production: bool, cx: &App) -> Option<Div> {
     let t = Tokens::get(cx);
-    (trust == TrustTier::Production).then(|| {
+    production.then(|| {
         pill(t)
             .text_color(t.warn)
             .child(ui::icon(Icon::ShieldBolt, 11.).text_color(t.warn))

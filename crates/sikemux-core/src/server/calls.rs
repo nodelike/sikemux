@@ -649,7 +649,7 @@ calls! { core, client, method, params;
     "board" = Board: Watch, any_program => board::board(&core, params).await?,
     "projectTasks" = ProjectTasks: Watch => super::task_list::read(&core, params).await?,
     "workStream": Watch => answer(super::work::read(&core, parse(params)?).await?),
-    "workCheckExternal": Full => answer(super::work::check_external(&core, parse(params)?).await?),
+    "workCheckExternal" = WorkCheckExternal: Full => super::work::check_external(&core, params).await?,
     "teammateAsking" = TeammateAsking: Full, counted => super::teammate_asks::set_asking(&core, params).await?,
     "setTeammateAskTrust" = SetTeammateAskTrust: Full, counted => super::teammate_asks::set_trust(&core, params).await?,
     "boardUpdate" = BoardUpdate: Full, counted => board::person_update(&core, params).await?,

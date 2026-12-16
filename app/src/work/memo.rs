@@ -7,8 +7,8 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
-use super::list::{actions, button, proof};
-use super::model::{WorkItem, WorkKey, WorkState};
+use super::list::{actions, button, check_button, key_id, proof};
+use super::model::{WorkItem, WorkState};
 use super::parts::{self, cap};
 use super::Page;
 use crate::icons::Icon;
@@ -116,7 +116,7 @@ fn head(item: &WorkItem, cx: &App) -> Div {
                         .flex()
                         .gap(SPACE_1H)
                         .child(parts::state_badge(item, cx))
-                        .children(parts::trust_badge(item.trust, cx)),
+                        .children(parts::trust_badge(item.production, cx)),
                 ),
         )
         .child(
@@ -183,14 +183,22 @@ fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                             .text_color(t.text_primary)
                             .child(parts::holder_words(&hop.who)),
                     )
-                    .children(hop.note.clone().map(|note| {
+                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_color(t.text_secondary)
-                            .line_clamp(3)
-                            .child(note)
-                    }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(hop.note.clone().map(|note| {
+                                div().text_color(t.text_secondary).line_clamp(3).child(note)
+                            }))
+                            .children(
+                                hop.groups
+                                    .clone()
+                                    .map(|groups| div().text_color(t.text_tertiary).child(groups)),
+                            ),
+                    )
             }))
     });
     div()
@@ -230,26 +238,23 @@ fn summary(item: &WorkItem, cx: &App) -> Option<Div> {
 /// What the Work needs now, and the buttons that do it, shaped by its state alone.
 fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let id = match &item.key {
-        WorkKey::Call(id) => format!("call-{id}"),
-        WorkKey::Task(id) => format!("task-{id}"),
-    };
+    let id = key_id(&item.key);
     let color = parts::state_color(item.state, t);
     let open = {
-        let (this, key) = (this.clone(), item.key.clone());
-        let words = match item.key {
-            WorkKey::Call(_) => t!("Open in Calls"),
-            WorkKey::Task(_) => t!("Open"),
+        let (this, work) = (this.clone(), item.clone());
+        let words = match item.call {
+            Some(_) => t!("Open in Calls"),
+            None => t!("Open"),
         };
         button(&format!("{id}-source"), words, ui::Variant::Ghost)
             .icon(Icon::Window)
             .on_click(move |_, _, cx| {
-                let _ = this.update(cx, |page, cx| page.open_source(&key, cx));
+                let _ = this.update(cx, |page, cx| page.open_source(&work, cx));
             })
     };
     let (heading, body, buttons): (String, Option<String>, Div) = match item.state {
-        WorkState::NeedsYou => match (&item.key, item.snoozed_until) {
-            (WorkKey::Call(call), Some(until)) => {
+        WorkState::NeedsYou => match (&item.call, item.snoozed_until) {
+            (Some(call), Some(until)) => {
                 let (this, call) = (this.clone(), call.clone());
                 let wake = button(&format!("{id}-wake"), t!("Wake now"), ui::Variant::Primary)
                     .icon(Icon::Bell)
@@ -274,20 +279,19 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
             div().flex().child(open),
         ),
         WorkState::BlockedExternal => {
-            let this = this.clone();
-            let check = button(
-                &format!("{id}-check"),
-                t!("Check now"),
-                ui::Variant::Outline,
-            )
-            .icon(Icon::Refresh)
-            .on_click(move |_, _, cx| {
-                let _ = this.update(cx, |page, cx| page.check_now(cx));
-            });
+            let check = (item.blocker.as_ref())
+                .filter(|blocker| blocker.can_check_now)
+                .map(|_| check_button(page, item, this));
             (
                 t!("Blocked · External").to_owned(),
                 Some(item.line.clone()),
-                div().flex().gap(SPACE_1H).child(check).child(open),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .children(check)
+                    .child(open)
+                    .children(blocker_note(item, cx)),
             )
         }
         WorkState::WithOthers => (
@@ -298,11 +302,26 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
             Some(t!("Nothing is needed from you until it comes back.").to_owned()),
             div().flex().child(open),
         ),
-        WorkState::Done => (
-            t!("Done {when}", when = ui::time::ago(item.since)),
-            Some(item.line.clone()).filter(|line| !line.is_empty()),
-            div().flex().child(open),
-        ),
+        WorkState::Done => match (item.dropped.as_ref(), item.task) {
+            (Some(_), Some(task)) => {
+                let this = this.clone();
+                let undo = button(&format!("{id}-undrop"), t!("Undo"), ui::Variant::Outline)
+                    .icon(Icon::Undo)
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |page, cx| page.undrop(task, cx));
+                    });
+                (
+                    t!("Dropped {when}", when = ui::time::ago(item.since)),
+                    Some(item.line.clone()).filter(|line| !line.is_empty()),
+                    div().flex().gap(SPACE_1H).child(undo).child(open),
+                )
+            }
+            _ => (
+                t!("Done {when}", when = ui::time::ago(item.since)),
+                Some(item.line.clone()).filter(|line| !line.is_empty()),
+                div().flex().child(open),
+            ),
+        },
     };
     let choices = (item.state == WorkState::NeedsYou && item.snoozed_until.is_none())
         .then(|| {
@@ -374,6 +393,17 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
         .child(buttons)
 }
 
+/// When the core last looked outside, and when it looks next.
+fn blocker_note(item: &WorkItem, cx: &App) -> Option<Div> {
+    let blocker = item.blocker.as_ref()?;
+    let words = match (blocker.last_checked_at, blocker.next_check_at) {
+        (Some(last), _) => t!("Checked {when}", when = ui::time::ago(last)),
+        (None, Some(next)) => t!("Next check {time}", time = ui::time::clock(next)),
+        (None, None) => t!("Waiting {age}", age = ui::time::age(blocker.since)),
+    };
+    Some(div().pl(SPACE_1H).child(ui::meta(words, cx)))
+}
+
 /// What the Work made, folded to its titles; each opens beside the memo.
 fn outputs(item: &WorkItem, cx: &mut Context<Page>) -> Option<Div> {
     if item.outputs.is_empty() {
@@ -398,7 +428,14 @@ fn outputs(item: &WorkItem, cx: &mut Context<Page>) -> Option<Div> {
             .text_size(theme::ui_text(theme::TEXT_XS_H))
             .text_color(t.text_primary)
             .child(ui::icon(Icon::File, 12.).text_color(t.text_tertiary))
-            .child(div().max_w(px(260.)).truncate().child(output.title.clone()))
+            .child(
+                div().max_w(px(260.)).truncate().child(
+                    output
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| t!("Page").to_owned()),
+                ),
+            )
             .clicks(move |_, _, cx| {
                 let _ = this.update(cx, |page, cx| page.open_output(&page_id, &work, cx));
             })

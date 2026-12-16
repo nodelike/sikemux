@@ -385,6 +385,7 @@ crate::calls! {
     "boards" Boards (crate::params::NoParams) -> Vec<crate::board::ProjectBoard>;
     "board" Board (crate::board::BoardParams) -> crate::board::ProjectBoard;
     "projectTasks" ProjectTasks (crate::board::BoardParams) -> sikemux_view::task_list::ProjectTasks;
+    "workCheckExternal" WorkCheckExternal (crate::work::WorkCheckExternalParams) -> crate::work::WorkCheckExternalResult;
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;
