@@ -35,7 +35,7 @@ pub(super) fn memo(
         .flex_col()
         .gap(px(18.))
         .child(head(item, cx))
-        .child(trail(page, item, &this, cx))
+        .children(trail(page, item, &this, cx))
         .children(summary(item, cx))
         .child(state_card(page, item, &this, cx))
         .children((!item.proof.is_empty()).then(|| {
@@ -109,7 +109,7 @@ fn head(item: &WorkItem, cx: &App) -> Div {
 }
 
 /// Who held the Work in turn, with every hand-off a click away.
-fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div {
+fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Option<Div> {
     let t = Tokens::get(cx);
     let toggle = (item.trail.len() > 1).then(|| {
         let this = this.clone();
@@ -175,17 +175,23 @@ fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                     )
             }))
     });
-    div()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_3)
-                .children(parts::trail(&item.trail, cx))
-                .child(div().flex_1())
-                .children(toggle.map(|toggle| div().mr(px(-9.)).child(toggle))),
-        )
-        .children(history)
+    let strip = parts::trail(&item.trail, cx);
+    if strip.is_none() && toggle.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_3)
+                    .children(strip)
+                    .child(div().flex_1())
+                    .children(toggle.map(|toggle| div().mr(px(-9.)).child(toggle))),
+            )
+            .children(history),
+    )
 }
 
 /// The core's line on where a Work stands; a call's context sits in its state card instead.
