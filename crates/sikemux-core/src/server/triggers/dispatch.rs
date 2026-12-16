@@ -348,11 +348,15 @@ pub(crate) fn external_waits(
     core: &Core,
     folder: &str,
 ) -> Vec<sikemux_board::server::board::work::WorkExternalTrigger> {
+    let project_ids: Vec<String> = (core.workspaces().projects().into_iter())
+        .filter(|project| project.path == std::path::Path::new(folder))
+        .map(|project| project.id)
+        .collect();
     let project_agents: std::collections::HashSet<String> = core
         .workspaces()
         .agents()
         .into_iter()
-        .filter(|agent| agent.project == folder)
+        .filter(|agent| project_ids.contains(&agent.project))
         .map(|agent| agent.id)
         .collect();
     let now = epoch_ms();

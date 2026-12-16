@@ -464,14 +464,22 @@ fn radar(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) -> A
             .child(words)
     });
     let strip = div()
-        .h(px(26.))
+        .min_h(px(26.))
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(SPACE_2)
         .whitespace_nowrap()
         .text_size(theme::ui_text(theme::TEXT_XS_H))
         .child(ui::caps(t!("Quiet radar"), cx))
-        .child(div().flex().items_center().gap(SPACE_1).children(buckets))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(SPACE_1)
+                .children(buckets),
+        )
         .children(dropped_toggle(page, board, this, cx))
         .child(div().flex_1().h(px(1.)).bg(t.line));
     let dropped = (page.dropped_open).then(|| {

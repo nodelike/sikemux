@@ -48,7 +48,7 @@ settle 2
 key cmd-alt-7
 settle 4
 snap work-v2-dark
-click "Annual plan price to $96"
+click 809,198
 settle 2
 click "History (3)"
 settle 2
