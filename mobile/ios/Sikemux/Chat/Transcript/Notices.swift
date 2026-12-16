@@ -110,7 +110,7 @@ struct AgentNoticeLine: View {
                 notice.severity == .error ? palette.danger : notice.severity == .warning ? palette.warn : palette.inkDim
             NoticeLine {
                 HStack(spacing: 8) {
-                    IconView(icon: notice.severity == .info ? Icons.inbox : Icons.warning, size: 12)
+                    IconView(icon: notice.severity == .info ? Icons.info : Icons.warning, size: 12)
                         .foregroundStyle(tint)
                     Text(notice.title).font(Theme.ui(12.5)).foregroundStyle(
                         notice.severity == .error ? tint : palette.inkDim

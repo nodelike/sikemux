@@ -54,6 +54,9 @@ fn stage_shown(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) 
     if bench.settings.read(cx).is_open() {
         return crate::settings::view(bench, window, cx);
     }
+    if bench.screen().is_some() {
+        return crate::stage_screen::view(bench, window, cx);
+    }
     if bench
         .strip()
         .is_some_and(|strip| bench.tabs(&strip).is_empty())

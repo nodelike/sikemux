@@ -16,8 +16,6 @@ public enum VideoStreamCodec: String, Sendable {
 /// The transport/container framing for compressed video streams.
 public enum VideoStreamTransport: String, Sendable {
   case annexB = "annex-b"
-  case mpegts
-  case fmp4
 }
 
 /// The encoders an MJPEG stream may use. Hardware encoding is required by default; software
@@ -40,7 +38,6 @@ public enum VideoStreamFormat: Hashable, Sendable {
   case compressedVideo(withCodec: VideoStreamCodec, transport: VideoStreamTransport)
   case mjpeg(encoder: MJPEGEncoderSelection)
   case minicap
-  case bgra
 }
 
 extension VideoStreamFormat: CustomStringConvertible {
@@ -54,8 +51,6 @@ extension VideoStreamFormat: CustomStringConvertible {
       return "MJPEG (software encoder permitted)"
     case .minicap:
       return "Minicap"
-    case .bgra:
-      return "BGRA"
     }
   }
 }

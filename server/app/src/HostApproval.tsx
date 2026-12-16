@@ -1,10 +1,10 @@
 import { useAuth } from "@clerk/react";
-import { platformName } from "@shared/remote/access";
+import { platformName } from "./shared/remote/access";
 import type { PendingHost } from "@sikemux/protocol";
-import { errorCode, orReverify } from "@shared/account/account";
+import { errorCode, orReverify } from "./shared/account/account";
 import { useEffect, useRef, useState, type SubmitEvent } from "react";
 
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import {
   IconArrowLeft,
   IconClock,

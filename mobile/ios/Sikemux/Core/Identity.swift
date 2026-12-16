@@ -1,5 +1,7 @@
+import CryptoKit
 import Foundation
 import SikemuxCore
+import UIKit
 
 /// This phone's key, made once and kept in the Keychain, and the phone on the network made from it.
 @MainActor
@@ -7,6 +9,9 @@ final class Identity {
     static let shared = Identity()
 
     private static let keyItem = "sikemux.device-key"
+    private static let replacedKeysItem = "sikemux.replaced-keys"
+    private static let installationIdItem = "sikemux.installation-id"
+    private static let maxReplacedKeys = 8
     /// Coming online takes a second; one that has not by now never will, and the next call starts again.
     private static let onlineWait: Duration = .seconds(12)
     /// Cap endpoint close so a wedged socket after sleep never holds up the next bind.
@@ -134,12 +139,60 @@ final class Identity {
         return goOffline()
     }
 
+    func installationId() -> String? {
+        if let stored = try? Keychain.app.read(Self.installationIdItem), Self.isDeviceKey(stored) {
+            return stored
+        }
+        let bundle = Bundle.main.bundleIdentifier ?? "com.nodelike.sikemux"
+        let computed: String
+        if let vendor = UIDevice.current.identifierForVendor?.uuidString {
+            computed = SHA256.hash(data: Data("sikemux-installation-v1|\(bundle)|\(vendor)".utf8)).hex
+        } else {
+            computed = newDeviceKey().hex
+        }
+        try? Keychain.app.write(Self.installationIdItem, computed)
+        return computed
+    }
+
+    func replacedKeys() -> [String] {
+        guard let stored = try? Keychain.app.read(Self.replacedKeysItem) else { return [] }
+        var seen = Set<String>()
+        var keys: [String] = []
+        for part in stored.split(separator: ",") {
+            let key = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Self.isDeviceKey(key), seen.insert(key).inserted {
+                keys.append(key)
+            }
+        }
+        return Array(keys.suffix(Self.maxReplacedKeys))
+    }
+
+    func clearReplacedKeys(_ sent: [String]) {
+        guard !sent.isEmpty else { return }
+        let drop = Set(sent)
+        let remaining = replacedKeys().filter { !drop.contains($0) }
+        if remaining.isEmpty {
+            Keychain.app.delete(Self.replacedKeysItem)
+        } else {
+            try? Keychain.app.write(Self.replacedKeysItem, remaining.joined(separator: ","))
+        }
+    }
+
     /// Makes this phone a new device: the account may still hold the old key, and anything it signed for that
     /// account must not follow the phone into another one.
     func rotateKey() async {
+        let hadKey = identity != nil || ((try? Keychain.app.read(Self.keyItem)) != nil)
+        if hadKey, let previous = try? deviceIdentity().id(), Self.isDeviceKey(previous) {
+            let updated = (replacedKeys().filter { $0 != previous } + [previous]).suffix(Self.maxReplacedKeys)
+            try? Keychain.app.write(Self.replacedKeysItem, updated.joined(separator: ","))
+        }
         Keychain.app.delete(Self.keyItem)
         identity = nil
         await goOffline()?.value
+    }
+
+    private static func isDeviceKey(_ text: String) -> Bool {
+        text.count == 64 && text.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
     }
 
     private func key() throws -> Data {

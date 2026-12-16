@@ -3034,6 +3034,98 @@ mod transcript {
             "turn-ending error must drop lone dash: {ended_texts:?}"
         );
     }
+
+    /// @Chief on Antigravity emitted "\n\n-" both right after real prose before
+    /// turn_completed and between a tool_call and its tool_call_update.
+    #[test]
+    fn antigravity_trailing_and_inter_tool_lone_dashes_do_not_leak_into_text() {
+        let said = |text: &str| json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } });
+        let texts_of = |rows: &[ChatMessage]| -> Vec<String> {
+            rows.iter()
+                .filter(|row| row.role == ChatRole::Assistant)
+                .flat_map(|row| &row.parts)
+                .filter_map(|part| match part {
+                    ChatPart::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Real prose followed by a "\n\n-" filler chunk before turn_completed.
+        let mut prose = Chat::running();
+        prose
+            .update(said("All checks passed on `main`."))
+            .update(said("\n\n-"));
+        prose.flush();
+        prose.turn_completed(Some("end_turn"));
+        let changes = prose.flush();
+        assert!(
+            changes.iter().any(|change| matches!(
+                change,
+                ChatChange::Part { part: ChatPart::Text { text, .. }, .. }
+                if text == "All checks passed on `main`."
+            )),
+            "trimming trailing lone dash must resend the cleaned text part: {changes:?}"
+        );
+        assert_eq!(texts_of(&prose.rows()), ["All checks passed on `main`."]);
+
+        // 2. "\n\n-" between tool_call and tool_call_update must not survive or prefix later text.
+        let mut mid_tool = Chat::running();
+        mid_tool
+            .update(json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "promote.sh", "kind": "execute", "status": "in_progress" }))
+            .update(said("\n\n-"))
+            .update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "title": "promote.sh", "status": "completed" }));
+        mid_tool.flush();
+        assert!(
+            texts_of(&mid_tool.rows()).is_empty(),
+            "tool_call_update must drop the stray dash emitted while the tool ran"
+        );
+        mid_tool
+            .update(said("Promoted cleanly."))
+            .turn_completed(Some("end_turn"));
+        assert_eq!(texts_of(&mid_tool.rows()), ["Promoted cleanly."]);
+
+        // 3. "-" emitted before update_steps must drop rather than prefix later text.
+        let mut steps = Chat::running();
+        steps
+            .update(said("-"))
+            .update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "s1",
+                "title": "update_steps",
+                "status": "completed",
+                "rawInput": { "steps": [{ "title": "Verify", "status": "in_progress" }] }
+            }))
+            .update(said("Step updated."))
+            .turn_completed(Some("end_turn"));
+        assert_eq!(texts_of(&steps.rows()), ["Step updated."]);
+
+        // 4. Real markdown (lists, horizontal rules, code fences) and user "-" stay intact.
+        let mut preserved = Chat::new();
+        preserved
+            .prompt(json!({ "text": "-", "paths": [] }))
+            .turn_started()
+            .update(said("- item one\n- item two\n\n---"))
+            .turn_completed(Some("end_turn"));
+        let rows = preserved.rows();
+        let user_texts: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.role == ChatRole::User)
+            .flat_map(|row| &row.parts)
+            .filter_map(|part| match part {
+                ChatPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, ["-"]);
+        assert_eq!(texts_of(&rows), ["- item one\n- item two\n\n---"]);
+
+        let mut fenced = Chat::running();
+        fenced
+            .update(said("```text\n-\n```"))
+            .turn_completed(Some("end_turn"));
+        assert_eq!(texts_of(&fenced.rows()), ["```text\n-\n```"]);
+    }
 }
 
 mod tool_labels {
@@ -4900,4 +4992,286 @@ fn antigravity_native_acp_tools_and_run_prefix_render_cleanly() {
     assert_eq!(generic.row.verb.as_deref(), Some("run"));
     assert_eq!(generic.row.target, "custom_acp_tool");
     assert_eq!(generic.row.activity.as_deref(), Some("run custom_acp_tool"));
+}
+
+#[test]
+fn remembered_and_decided_tool_calls_expand_full_text_instead_of_raw_json() {
+    use sikemux_view::chat::RememberedKind;
+
+    let vision = "Sikemux North Star Vision: A swarm of agents working and getting any kind of work done amidst the humans. Built for how frontier teams operate today, from a solo builder to a large organization, with one-second clarity for humans and autonomous agent swarms underneath.";
+    let updated_vision = "Updated North Star Vision: Autonomous agent swarms working alongside humans across any kind of work, with zero hardcoded org charts or fixed lifecycles.";
+    let decision_text = "Own folded tool details in core so Mac GPUI, iOS, Android, TUI, and Web Share all display the full remembered text consistently.";
+    let decision_why = "Clients stay thin and never duplicate MCP argument parsing or boilerplate output stripping.";
+
+    let mut chat = Chat::running();
+    chat.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "mem-add-direct",
+        "title": "mcp__sikemux-tools__memory_add",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "kind": "knowledge",
+            "text": vision,
+            "pinned": true,
+            "scope": "personal",
+            "about": ["crates/sikemux-fold/src/tools.rs"]
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "mem-add-direct",
+        "status": "completed",
+        "rawOutput": "{\"note\":\"Kept as #135.\"}"
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "mem-add-gateway",
+        "name": "mcp_sikemux-tools_call",
+        "title": "Run mcp_sikemux-tools_call",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "name": "memory",
+            "arguments": {
+                "action": "add",
+                "kind": "knowledge",
+                "pinned": true,
+                "text": vision
+            }
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "mem-add-gateway",
+        "status": "completed",
+        "rawOutput": { "result": { "content": [{ "type": "text", "text": "{\"note\":\"Kept as #136.\"}" }] } }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "mem-update-family",
+        "title": "mcp__sikemux-tools__memory",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "action": "update",
+            "id": 135,
+            "text": updated_vision,
+            "pinned": false
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "mem-update-family",
+        "status": "completed",
+        "rawOutput": "{\"id\":135}"
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "mem-update-gateway-note",
+        "name": "mcp_sikemux-tools_call",
+        "title": "Run mcp_sikemux-tools_call",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "name": "memory",
+            "arguments": {
+                "action": "update",
+                "id": 135,
+                "wrong": "said again"
+            }
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "mem-update-gateway-note",
+        "status": "completed",
+        "rawOutput": "{\"id\":135,\"note\":\"Counted #135 as said again; the rule is unchanged\"}"
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "decide-direct",
+        "title": "mcp__sikemux-tools__decide",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "text": decision_text,
+            "why": decision_why,
+            "pinned": true,
+            "supersedes": 950
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "decide-direct",
+        "status": "completed",
+        "rawOutput": "{\"goal\":2939,\"note\":\"Decision #978 is kept on goal #2939.\"}"
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "decide-retire-gateway",
+        "name": "mcp_sikemux-tools_call",
+        "title": "Run mcp_sikemux-tools_call",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "name": "decide",
+            "arguments": {
+                "decision": 978,
+                "retire": true
+            }
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "decide-retire-gateway",
+        "status": "completed",
+        "rawOutput": "{\"goal\":2939,\"note\":\"Goal #2939's decision #978 is retired.\"}"
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "mem-add-failed",
+        "title": "mcp__sikemux-tools__memory_add",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "kind": "rule",
+            "text": "Duplicate rule"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "mem-add-failed",
+        "status": "failed",
+        "rawOutput": "Sikemux already keeps that, as #135"
+    }));
+
+    let view = chat.fold.view(false);
+    let tool_part = |id: &str| {
+        view.rows
+            .iter()
+            .flat_map(|row| row.parts.iter())
+            .find_map(|part| match part {
+                ChatPart::Tool { tool, output, .. } if tool.tool_call_id == id => {
+                    Some((tool.clone(), output.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing tool part {id}"))
+    };
+
+    // 1. Direct memory_add keeps concise row and expands full remembered text + metadata.
+    let (direct_tool, direct_out_summary) = tool_part("mem-add-direct");
+    assert_eq!(direct_tool.row.verb.as_deref(), Some("remember"));
+    assert!(direct_out_summary.is_some());
+    let direct_detail = chat.fold.tool_detail("mem-add-direct").unwrap();
+    let direct_rem = direct_detail.remembered.as_deref().unwrap();
+    assert_eq!(direct_rem.id, Some(135));
+    assert_eq!(direct_rem.kind, Some(RememberedKind::Knowledge));
+    assert_eq!(direct_rem.text.as_deref(), Some(vision));
+    assert_eq!(direct_rem.pinned, Some(true));
+    assert_eq!(direct_rem.scope.as_deref(), Some("personal"));
+    assert_eq!(direct_rem.about, vec!["crates/sikemux-fold/src/tools.rs"]);
+    assert_eq!(direct_rem.note, None);
+    let direct_text = &direct_detail.output.as_ref().unwrap().text;
+    assert!(direct_text.contains(vision));
+    assert!(direct_text.contains("#135 · knowledge · pinned · personal"));
+    assert!(!direct_text.contains("{\"note\""));
+
+    // 2. Gateway-wrapped mcp_sikemux-tools_call memory(action: "add") also expands full text.
+    let (gw_tool, gw_out_summary) = tool_part("mem-add-gateway");
+    assert_eq!(gw_tool.row.verb.as_deref(), Some("remember"));
+    assert!(gw_out_summary.is_some());
+    let gw_detail = chat.fold.tool_detail("mem-add-gateway").unwrap();
+    let gw_rem = gw_detail.remembered.as_deref().unwrap();
+    assert_eq!(gw_rem.id, Some(136));
+    assert_eq!(gw_rem.kind, Some(RememberedKind::Knowledge));
+    assert_eq!(gw_rem.text.as_deref(), Some(vision));
+    assert_eq!(gw_rem.pinned, Some(true));
+    assert_eq!(gw_rem.note, None);
+    assert!(gw_detail.output.as_ref().unwrap().text.contains(vision));
+
+    // 3. Family memory(action: "update") shows full updated text and unpinned state.
+    let (upd_tool, upd_out_summary) = tool_part("mem-update-family");
+    assert_eq!(upd_tool.row.verb.as_deref(), Some("update"));
+    assert!(upd_out_summary.is_some());
+    let upd_detail = chat.fold.tool_detail("mem-update-family").unwrap();
+    let upd_rem = upd_detail.remembered.as_deref().unwrap();
+    assert_eq!(upd_rem.id, Some(135));
+    assert_eq!(upd_rem.text.as_deref(), Some(updated_vision));
+    assert_eq!(upd_rem.pinned, Some(false));
+    let upd_text = &upd_detail.output.as_ref().unwrap().text;
+    assert!(upd_text.contains(updated_vision));
+    assert!(upd_text.contains("#135 · unpinned"));
+
+    // 4. Gateway memory(action: "update") keeps non-boilerplate note and wrong reason.
+    let gw_upd_detail = chat.fold.tool_detail("mem-update-gateway-note").unwrap();
+    let gw_upd_rem = gw_upd_detail.remembered.as_deref().unwrap();
+    assert_eq!(gw_upd_rem.id, Some(135));
+    assert_eq!(gw_upd_rem.wrong.as_deref(), Some("said again"));
+    assert_eq!(
+        gw_upd_rem.note.as_deref(),
+        Some("Counted #135 as said again; the rule is unchanged")
+    );
+
+    // 5. Direct decide shows full decision text, why rationale, goal, pinned, and supersedes.
+    let (dec_tool, dec_out_summary) = tool_part("decide-direct");
+    assert_eq!(dec_tool.row.verb.as_deref(), Some("decide"));
+    assert!(dec_out_summary.is_some());
+    let dec_detail = chat.fold.tool_detail("decide-direct").unwrap();
+    let dec_rem = dec_detail.remembered.as_deref().unwrap();
+    assert_eq!(dec_rem.id, Some(978));
+    assert_eq!(dec_rem.kind, Some(RememberedKind::Decision));
+    assert_eq!(dec_rem.text.as_deref(), Some(decision_text));
+    assert_eq!(dec_rem.why.as_deref(), Some(decision_why));
+    assert_eq!(dec_rem.pinned, Some(true));
+    assert_eq!(dec_rem.goal, Some(2939));
+    assert_eq!(dec_rem.supersedes, Some(950));
+    assert_eq!(dec_rem.note, None);
+    let dec_text = &dec_detail.output.as_ref().unwrap().text;
+    assert!(dec_text.contains(decision_text));
+    assert!(dec_text.contains(decision_why));
+    assert!(dec_text.contains("#978 · decision · pinned · goal #2939 · supersedes #950"));
+    assert!(!dec_text.contains("{\"goal\""));
+
+    // 6. Gateway decide(retire: true) surfaces retired metadata cleanly.
+    let ret_detail = chat.fold.tool_detail("decide-retire-gateway").unwrap();
+    let ret_rem = ret_detail.remembered.as_deref().unwrap();
+    assert_eq!(ret_rem.id, Some(978));
+    assert_eq!(ret_rem.kind, Some(RememberedKind::Decision));
+    assert!(ret_rem.retired);
+    assert_eq!(ret_rem.goal, Some(2939));
+    assert_eq!(ret_rem.note, None);
+
+    // 7. Failed memory_add keeps its real error output instead of a remembered card.
+    let failed_detail = chat.fold.tool_detail("mem-add-failed").unwrap();
+    assert!(failed_detail.remembered.is_none());
+    assert_eq!(
+        failed_detail.output.as_ref().unwrap().text,
+        "Sikemux already keeps that, as #135"
+    );
+
+    // 8. Replay detail_of matches live fold for gateway-wrapped calls.
+    let replay_raw = json!({
+        "toolCallId": "replay-1",
+        "name": "mcp_sikemux-tools_call",
+        "title": "Run mcp_sikemux-tools_call",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": {
+            "name": "memory",
+            "arguments": {
+                "action": "add",
+                "kind": "knowledge",
+                "pinned": true,
+                "text": vision
+            }
+        },
+        "rawOutput": "{\"note\":\"Kept as #135.\"}"
+    });
+    let replayed = detail_of(replay_raw.as_object().unwrap(), None);
+    let replayed_rem = replayed.remembered.as_deref().unwrap();
+    assert_eq!(replayed_rem.id, Some(135));
+    assert_eq!(replayed_rem.text.as_deref(), Some(vision));
+    assert!(replayed.output.as_ref().unwrap().text.contains(vision));
 }

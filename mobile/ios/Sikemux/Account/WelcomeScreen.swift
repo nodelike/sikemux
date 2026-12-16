@@ -79,16 +79,18 @@ struct WelcomeScreen: View {
 private struct Reel: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.scenePhase) private var phase
+    @State private var drifting = false
 
     private struct Line {
         let provider: String
         let title: String
         let place: String
         let doing: String
-        let state: State
+        let state: RowState
     }
 
-    private enum State {
+    private enum RowState {
         case working, needs, done
     }
 
@@ -118,20 +120,21 @@ private struct Reel: View {
     private static let rowHeight: CGFloat = 56
     private static let period: TimeInterval = 26
 
+    private var shouldDrift: Bool { !still && phase == .active }
+
     var body: some View {
-        TimelineView(.animation(paused: still)) { context in
-            let progress =
-                still
-                ? 0
-                : context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: Self.period) / Self.period
-            VStack(spacing: 0) {
-                ForEach(0..<(Self.lines.count * 2), id: \.self) { index in
-                    row(Self.lines[index % Self.lines.count])
-                }
+        let span = Self.rowHeight * CGFloat(Self.lines.count)
+        VStack(spacing: 0) {
+            ForEach(0..<(Self.lines.count * 2), id: \.self) { index in
+                row(Self.lines[index % Self.lines.count])
             }
-            .offset(y: -progress * Self.rowHeight * CGFloat(Self.lines.count))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
+        .offset(y: drifting ? -span : 0)
+        .animation(
+            drifting ? .linear(duration: Self.period).repeatForever(autoreverses: false) : nil,
+            value: drifting
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.horizontal, 16)
         .frame(maxHeight: 340, alignment: .top)
         .clipped()
@@ -140,6 +143,9 @@ private struct Reel: View {
         .padding(.top, 8)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        .onAppear { drifting = shouldDrift }
+        .onDisappear { drifting = false }
+        .onChange(of: shouldDrift) { _, active in drifting = active }
     }
 
     private func row(_ line: Line) -> some View {
@@ -149,7 +155,8 @@ private struct Reel: View {
                 Text(line.title).font(Theme.row).tracking(-0.15).foregroundStyle(palette.ink).lineLimit(1)
                 HStack(spacing: 4) {
                     IconView(icon: Icons.folders, size: 11).foregroundStyle(palette.live)
-                    Text("\(line.place) · \(line.doing)").font(Theme.ui(12.5)).foregroundStyle(palette.tertiary)
+                    Text(verbatim: "\(line.place) · \(line.doing)").font(Theme.ui(12.5)).foregroundStyle(
+                        palette.tertiary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

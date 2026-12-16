@@ -18,11 +18,18 @@ import { foldRoutes } from "./account/fold.ts";
 import { accountRoutes } from "./account/routes.ts";
 import { workAddressRoutes } from "./account/work-addresses.ts";
 import type { WorkGoogle } from "./account/work-google.ts";
-import type { Verifier } from "./auth.ts";
+import { SignatureReplayStore, type Verifier } from "./auth.ts";
 import type { Database } from "./db.ts";
 import { allowanceRoutes } from "./billing/host.ts";
 import { billingProviderRoutes, billingRoutes } from "./billing/routes.ts";
 import type { BillingProvider } from "./billing/provider.ts";
+import type { BugBot } from "./bugs/githubApp.ts";
+import {
+  bugReportRoutes,
+  type PowManager,
+  type TurnstileVerifier,
+} from "./bugs/routes.ts";
+import type { BugReportGate } from "./config.ts";
 import { deviceRoutes } from "./devices/routes.ts";
 import { healthRoutes } from "./health/routes.ts";
 import type { HookHosts } from "./hooks/hosts.ts";
@@ -37,7 +44,12 @@ import {
 } from "./http.ts";
 import type { Presence } from "./live/hub.ts";
 import type { JoinSigner } from "./join/signer.ts";
-import { clientAddress, limit, type RateLimiter } from "./limits.ts";
+import {
+  clientAddress,
+  DEFAULT_TRUSTED_PROXY_HOPS,
+  limit,
+  type RateLimiter,
+} from "./limits.ts";
 import type { Logger } from "./log.ts";
 import { networkRoutes } from "./network/routes.ts";
 import type { OauthBroker } from "./oauth-broker/providers.ts";
@@ -53,8 +65,6 @@ import type { PushSettings } from "./push/settings.ts";
 import { relayAccessRoutes, type RelayAccess } from "./relay/access.ts";
 import type { StashFiles } from "./stash/files.ts";
 import { stashRoutes } from "./stash/routes.ts";
-import type { R2Client } from "./storage/r2.ts";
-import { updateAssetRoutes } from "./updates/assets.ts";
 import { updateRoutes } from "./updates/routes.ts";
 import { vaultRoutes } from "./vault/routes.ts";
 import { modRoutes } from "./mods/routes.ts";
@@ -77,6 +87,18 @@ export interface Services {
   /** Google, for proving a work address; null when its client is not set up. */
   workGoogle: WorkGoogle | null;
   limiter: RateLimiter;
+  /** Number of trusted reverse proxies appending to X-Forwarded-For (defaults to 1). */
+  trustedProxyHops?: number;
+  /** Shared replay protection store for signed requests; defaults to a per-app Postgres-backed store. */
+  replayStore?: SignatureReplayStore;
+  /** Whether link previews are fetched, stored, and returned on stash items (defaults to true). */
+  stashPreviewEnabled?: boolean;
+  /** Whether stash routes and stash_items writes are enabled (defaults to true). */
+  featureStash?: boolean;
+  /** Whether webhook routes and hook_deliveries writes are enabled (defaults to true). */
+  featureHooks?: boolean;
+  /** Whether plaintext link-preview metadata (title, shared_by, kind) is stored on shared pages (defaults to true). */
+  pagePreviewEnabled?: boolean;
   relayAccess: RelayAccess;
   /** Clerk's Backend API, or null when CLERK_SECRET_KEY is not set. */
   clerk: ClerkBackend | null;
@@ -97,8 +119,6 @@ export interface Services {
   relayAccessToken: string | null;
   /** Where stashed files are kept, or null when the stash is not set up. */
   stash: StashFiles | null;
-  /** Cloudflare R2 client for serving Expo OTA assets and large blobs, or null. */
-  r2: R2Client | null;
   /** Where a share link's preview comes from, or null when the API does not run from a release. */
   previews: Previews | null;
   /** Batches shared-page view increments when wired by the server. */
@@ -113,6 +133,14 @@ export interface Services {
   inviteMail: InviteMailer | null;
   /** Stateless OAuth broker for non-DCR Remote MCP providers. */
   oauthBroker: OauthBroker;
+  /** GitHub App client for filing bug reports; null when SIKEMUX_BUG_BOT_* is unset. */
+  bugBot: BugBot | null;
+  /** Channel allowlist and rolling 24h cap for POST /v1/bug-reports. */
+  bugReportGate: BugReportGate;
+  /** Issues and verifies signed-out desktop bug report PoW challenges. */
+  bugPow: PowManager;
+  /** Verifies Cloudflare Turnstile tokens for web /bug reports; null when unset. */
+  turnstile: TurnstileVerifier | null;
   billing: {
     /** Null when BILLING_PROVIDER is not set, and buying or changing anything answers unavailable. */
     provider: BillingProvider | null;
@@ -132,8 +160,16 @@ export function createApp(services: Services) {
     webhookSecret,
   } = services;
   const app = new Hono<Env>();
+  const replayStore =
+    services.replayStore ?? new SignatureReplayStore(database.db);
 
-  app.use(requestContext(log));
+  app.use(
+    requestContext(
+      log,
+      services.trustedProxyHops ?? DEFAULT_TRUSTED_PROXY_HOPS,
+      replayStore,
+    ),
+  );
   app.route("/internal", relayAccessRoutes(relayAccess, relayAccessToken));
   // Senders such as GitHub post every account's webhooks from a few addresses, so each webhook
   // has its own limit instead of the address's.
@@ -204,9 +240,9 @@ export function createApp(services: Services) {
   );
   app.route("/v1/hooks", hookRoutes(services));
   app.route("/v1/billing", billingRoutes(services));
+  app.route("/v1/bug-reports", bugReportRoutes(services));
   app.route("/v1/oauth/broker", oauthBrokerRoutes(services));
-  app.route("/updates", updateRoutes(database, limiter));
-  app.route("/updates", updateAssetRoutes(services.r2, limiter));
+  app.route("/updates", updateRoutes(limiter));
 
   app.notFound((c) =>
     errorResponse(

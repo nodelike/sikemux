@@ -27,6 +27,8 @@ pub const SYSTEM_ROOT: &str = "/usr/lib/sikemux";
 pub const SYSTEM_CORE: &str = "/usr/lib/sikemux/sikemux-host";
 /// System package desktop app written by `.deb` and Arch packages.
 pub const SYSTEM_APP: &str = "/usr/lib/sikemux/sikemux";
+/// System package terminal client written by `.deb` and Arch packages.
+pub const SYSTEM_TUI: &str = "/usr/lib/sikemux/sikemux-tui";
 /// Thin overlay launcher entrypoints installed by `.deb` and Arch packages.
 pub const LAUNCHER_APP: &str = "/usr/bin/sikemux";
 pub const LAUNCHER_CORE: &str = "/usr/bin/sikemux-host";
@@ -134,6 +136,19 @@ pub fn is_overlay_app_under(versions_dir: &Path, path: &Path) -> bool {
         return true;
     }
     after_version == Path::new("app").join(INSTALLED_APP_PROGRAM)
+}
+
+/// Whether `path` is `<versions_dir>/<ver>/sikemux-tui` for a single version segment.
+pub fn is_overlay_tui_under(versions_dir: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(versions_dir) else {
+        return false;
+    };
+    let mut components = relative.components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (Some(Component::Normal(_)), Some(Component::Normal(file)), None)
+            if file == sikemux_process::names::TUI_PROGRAM
+    )
 }
 
 /// Whether `path` (canonicalized or symlink path) is a system- or overlay-installed Linux core.

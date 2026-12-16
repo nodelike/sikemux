@@ -503,12 +503,17 @@ impl MenuRow {
 /// A short label that appears after a pointer rests on its anchor.
 pub struct TooltipView {
     text: SharedString,
+    beside: bool,
 }
+
+/// How far left of the pointer a tooltip beside it ends: clear of a 24px button's glyph,
+/// wherever on the button the pointer is.
+const BESIDE: f32 = 20.;
 
 impl Render for TooltipView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::get(cx);
-        div()
+        let tip = div()
             .max_w(px(360.))
             .px(px(9.))
             .py(px(5.))
@@ -523,18 +528,46 @@ impl Render for TooltipView {
             .line_height(crate::theme::ui_text(TEXT_LG))
             .text_color(t.text_primary)
             .child(self.text.clone())
+            .when(self.beside, |tip| {
+                tip.flex_none().mr(px(BESIDE)).whitespace_nowrap()
+            })
             .with_animation(
                 "tooltip-in",
                 motion::entrance(motion::TOOLTIP_IN),
                 |tip, shown| tip.opacity(shown),
-            )
+            );
+        match self.beside {
+            // A box of no size sits at the pointer, and the tip overflows it leftwards, half
+            // above and half below.
+            true => div()
+                .size_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(tip)
+                .into_any_element(),
+            false => tip.into_any_element(),
+        }
     }
 }
 
 /// What `.tooltip()` takes, for a tooltip that says `text`.
 pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    tooltip_placed(text, false)
+}
+
+/// The same, `beside` the pointer rather than under it: level with it and to its left. For a
+/// column of controls at a pane's right edge, where a tooltip under the pointer covers the
+/// control below and runs past the pane.
+pub fn tooltip_placed(
+    text: impl Into<SharedString>,
+    beside: bool,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();
-    move |_, cx| cx.new(|_| TooltipView { text: text.clone() }).into()
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| TooltipView { text, beside }).into()
+    }
 }
 
 /// A tooltip laid out as a small card rather than a line of text.

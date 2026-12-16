@@ -1,28 +1,20 @@
-use sikemux_plugin_api::{http, Service, ServiceError};
+use sikemux_plugin_api::http;
 
-pub struct Slack;
-
-impl Service for Slack {
-    const ID: &'static str = "slack";
-    const NAME: &'static str = "Slack";
+sikemux_plugin_api::service!(Slack(SlackError, SlackResult) {
+    id: "slack",
+    name: "Slack",
     const SIGNED_OUT: &'static str = "no workspace is signed in";
-
     fn said(body: &[u8]) -> Option<String> {
         http::quoted(body)
     }
-}
+});
 
-pub type SlackError = ServiceError<Slack>;
-pub type SlackResult<T> = Result<T, SlackError>;
-
-/// The token lacks a scope a call needs; Slack names it.
 pub fn missing_scope(scope: &str) -> SlackError {
     SlackError::Forbidden(format!(
         "the token cannot do this; add the {scope} scope to the Slack app and sign in again"
     ))
 }
 
-/// Slack's error codes as a sentence, for the ones people meet.
 pub fn in_words(code: &str) -> String {
     match code {
         "channel_not_found" => "that channel does not exist, or this account cannot see it".into(),

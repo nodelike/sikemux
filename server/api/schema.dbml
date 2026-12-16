@@ -47,9 +47,11 @@ Table devices {
   followed_at timestamptz
   vault_pq_key text [note: '(vault_pq_key IS NULL) OR ((vault_pq_key ~ \'^[A-Za-z0-9_-]+$\') AND (length(vault_pq_key) = 1579))']
   vault_pq_key_signature text [note: '(vault_pq_key_signature IS NULL) OR ((vault_pq_key_signature ~ \'^[A-Za-z0-9_-]+$\') AND (length(vault_pq_key_signature) = 86))']
+  installation_id text [note: 'installation_id ~ \'^[0-9a-f]{64}$\'']
 
   indexes {
     (user_id, created_at) [name: 'devices_by_user', note: 'created_at desc']
+    (user_id, platform, installation_id) [name: 'devices_by_user_installation', note: 'where ((role = \'client\') AND (installation_id IS NOT NULL))']
     sign_in_session [name: 'devices_sign_in_session', note: 'where (sign_in_session IS NOT NULL)']
   }
 
@@ -333,7 +335,7 @@ Table vault_uses {
 
   indexes {
     last_at [name: 'vault_uses_by_age']
-    (user_id, entry_id, host_key, actor) [name: 'vault_uses_by_day']
+    (user_id, entry_id, host_key) [name: 'vault_uses_by_entry_host', unique]
     (user_id, last_at) [name: 'vault_uses_by_user', note: 'last_at desc']
   }
 
@@ -846,6 +848,7 @@ Table pages {
   updated_at timestamptz [not null, default: `now()`]
   title text [note: '(char_length(title) >= 1) AND (char_length(title) <= 200)']
   shared_by text [note: '(char_length(shared_by) >= 1) AND (char_length(shared_by) <= 80)']
+  kind text [note: '(char_length(kind) >= 1) AND (char_length(kind) <= 40)']
 
   indexes {
     expires_at [name: 'pages_expiry']
@@ -914,6 +917,7 @@ Table page_uploads {
   assets jsonb [not null]
   expires_at timestamptz [not null]
   created_at timestamptz [not null, default: `now()`]
+  kind text [note: '(char_length(kind) >= 1) AND (char_length(kind) <= 40)']
 
   indexes {
     expires_at [name: 'page_uploads_expiry']
@@ -1015,6 +1019,85 @@ Table org_repo_requests {
   Note: '((status = \'pending\') AND (decided_by IS NULL) AND (decided_at IS NULL)) OR ((status <> \'pending\') AND (decided_at IS NOT NULL))'
 }
 
+Table bug_reports {
+  id uuid [pk, default: `gen_random_uuid()`]
+  github_issue_number integer [not null]
+  github_issue_url text [not null]
+  reporter_hash text [not null]
+  dedupe_key text [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (reporter_hash, dedupe_key, created_at) [name: 'bug_reports_dedupe_idx', note: 'created_at desc']
+  }
+}
+
+Table vault_vouches {
+  user_id text [not null]
+  host_key text [not null]
+  by_key text [not null]
+  at bigint [not null, note: 'at > 0']
+  signature text [not null, note: 'signature ~ \'^[A-Za-z0-9_-]{86}$\'']
+  introduction text [note: '(introduction ~ \'^[A-Za-z0-9_-]+$\') AND (length(introduction) <= 180000)']
+
+  indexes {
+    (user_id, host_key, by_key) [pk]
+    host_key [name: 'vault_vouches_by_host']
+  }
+
+  Note: 'host_key <> by_key'
+}
+
+Table vault_personal_entries {
+  user_id text [not null]
+  id text [not null, note: 'id ~ \'^[0-9a-f]{64}$\'']
+  generation integer [not null, note: 'generation >= 1']
+  sealed text [not null, note: '(sealed ~ \'^[A-Za-z0-9_-]+$\') AND (length(sealed) <= 87400)']
+  revision integer [not null, note: 'revision >= 1']
+  updated_by text [not null]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, id) [pk]
+  }
+}
+
+Table vault_personal_docs {
+  user_id text [not null]
+  id text [not null, note: 'id ~ \'^[0-9a-f]{64}$\'']
+  stored_as text [not null, unique, note: 'stored_as ~ \'^[A-Za-z0-9_-]{22}$\'']
+  size bigint [not null, note: '(size >= 1) AND (size <= 33554432)']
+  revision integer [not null, note: 'revision >= 1']
+  updated_by text [not null]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, id) [pk]
+  }
+}
+
+Table vault_host_modes {
+  user_id text [not null]
+  host_key text [not null]
+  mode text [not null, note: 'mode = ANY (ARRAY[\'full\', \'on_demand\'])']
+  set_by text [not null]
+  set_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, host_key) [pk]
+    host_key [name: 'vault_host_modes_by_host']
+  }
+}
+
+Table auth_taken_signatures {
+  signature text [pk]
+  expires_at timestamptz [not null]
+
+  indexes {
+    expires_at [name: 'auth_taken_signatures_expires_at']
+  }
+}
+
 Ref: devices.user_id > users.id [delete: cascade]
 Ref: update_channels.update_id > updates.id [delete: cascade]
 Ref: events.user_id > users.id [delete: cascade]
@@ -1080,3 +1163,9 @@ Ref: org_mod_purges.org_id > org_mod_counters.org_id [delete: cascade]
 Ref: org_mod_files.org_id > org_mod_counters.org_id [delete: cascade]
 Ref: org_repo_rules.org_id > orgs.id [delete: cascade]
 Ref: org_repo_requests.org_id > orgs.id [delete: cascade]
+Ref: vault_vouches.host_key > devices.key [delete: cascade]
+Ref: vault_vouches.user_id > vaults.user_id [delete: cascade]
+Ref: vault_personal_entries.user_id > vaults.user_id [delete: cascade]
+Ref: vault_personal_docs.user_id > vaults.user_id [delete: cascade]
+Ref: vault_host_modes.host_key > devices.key [delete: cascade]
+Ref: vault_host_modes.user_id > vaults.user_id [delete: cascade]

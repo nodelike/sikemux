@@ -7,6 +7,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use sikemux_plugin_api::signin::require_token;
 use sikemux_plugin_api::store;
 use sikemux_plugin_api::{SignInStatus, SignedInAs, StreamSink};
 
@@ -174,10 +175,7 @@ pub struct TokenSignIn {
 
 /// Signs in with an access token, replacing any account signed in before.
 pub async fn sign_in(data_dir: &Path, input: TokenSignIn) -> VercelResult<()> {
-    let token = input.token.trim().to_string();
-    if token.is_empty() {
-        return Err(VercelError::BadArg("no access token was given".into()));
-    }
+    let token = require_token(&input.token, "no access token was given")?;
     if token.chars().any(char::is_whitespace) {
         return Err(VercelError::BadArg(
             "that is not a Vercel access token; make one at vercel.com/account/tokens".into(),

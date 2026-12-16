@@ -11,7 +11,6 @@ pub struct AgentName {
     pub parent: Option<String>,
 }
 
-/// A closed agent the person named, which can be opened again as itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClosedAgent {
@@ -30,7 +29,6 @@ pub struct RenameAgentParams {
     pub name: String,
 }
 
-/// Hires an agent for a standing role: it is called `name` and keeps `role`, a line.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HireAgentParams {
@@ -45,7 +43,6 @@ pub struct ClosedAgentsParams {
     pub cwd: PathBuf,
 }
 
-/// The list of words new agents are named from, picked in settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NameTheme {

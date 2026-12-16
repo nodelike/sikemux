@@ -25,7 +25,6 @@ use crate::server::repo_events::{commit_made, CommitMade};
 use crate::server::Core;
 use crate::tasks::config::{self, ConfigLoad};
 use crate::trailers::Commit;
-use sikemux_wire::protocol::PermissionMode;
 
 const ATTEMPTS: usize = 4;
 /// Files a commit's answer lists as left out; the rest are counted.
@@ -187,6 +186,14 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     && crate::server::worktree::snapshot::in_git(&tree.path)
             });
         if !has_git_worktree && crate::server::worktree::snapshot::find_root(&agent_dir).is_some() {
+            if land {
+                if let Some(sent) = (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push) {
+                    return Ok(CallResult::Git(Box::new(Done {
+                        queued: Some(Landing::AtLead(sent?)),
+                        ..Done::default()
+                    })));
+                }
+            }
             let snap = crate::server::worktree::snapshot::commit_workspace(
                 &agent_dir,
                 &agent_id,
@@ -210,6 +217,16 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     && !in_or_holds_git(&project)
                     && !workspace_root.as_deref().is_some_and(in_or_holds_git) =>
             {
+                if land {
+                    if let Some(sent) =
+                        (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push)
+                    {
+                        return Ok(CallResult::Git(Box::new(Done {
+                            queued: Some(Landing::AtLead(sent?)),
+                            ..Done::default()
+                        })));
+                    }
+                }
                 let snap = crate::server::worktree::snapshot::commit_workspace(
                     &agent_dir,
                     &agent_id,
@@ -596,6 +613,7 @@ pub fn checkout_for(
                 &own,
                 worktree.as_deref(),
                 project,
+                workspace_root.as_deref(),
                 &mut changed,
                 &mut holding,
             )
@@ -671,15 +689,79 @@ pub fn checkout_for(
     }
 }
 
+fn clean_join(base: &Path, rel: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in base.join(rel).components() {
+        match part {
+            Component::ParentDir => {
+                clean.pop();
+            }
+            Component::CurDir => {}
+            part => clean.push(part),
+        }
+    }
+    clean
+}
+
+fn real_path_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(real) = sikemux_process::files::real_path(path) {
+        return real;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut real) = sikemux_process::files::real_path(parent) {
+            for part in tail.into_iter().rev() {
+                real.push(part);
+            }
+            return real;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn in_git_tree_or_index(top: &Path, inside_git: &str) -> bool {
+    if inside_git.is_empty() {
+        return false;
+    }
+    let committed = format!("HEAD:{inside_git}");
+    if git(top, &["cat-file", "-e", &committed]).is_ok() {
+        return true;
+    }
+    let literal = format!(":(top,literal){inside_git}");
+    git(top, &["ls-files", "-z", "--", &literal]).is_ok_and(|out| !out.is_empty())
+}
+
+fn exact_in_root(folder: &Path, given: &Path) -> Option<PathBuf> {
+    let candidate = clean_join(folder, given);
+    if candidate.symlink_metadata().is_ok() {
+        return Some(candidate);
+    }
+    let top = candidate
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists())?;
+    let inside = candidate.strip_prefix(top).ok()?;
+    in_git_tree_or_index(top, &super::git_path(inside)).then_some(candidate)
+}
+
 /// Where the relative `path` an agent in `own` named lies: in its folder (or
-/// its git worktree first when `own` is outside git), then the project's, then
-/// the one file it changed whose path ends so, else the single checkout holding
-/// its uncommitted edits. Absolute paths stay as they are.
+/// its git worktree first when `own` is outside git), then the project's
+/// (matching both on-disk files and git HEAD/index paths such as deletions
+/// before falling back to suffix matching), then a unique uncommitted checkout
+/// or child repo, then the one file it changed whose path ends so. Absolute
+/// paths stay as they are.
 fn placed(
     path: &str,
     own: &Path,
     worktree: Option<&Path>,
     project: &Path,
+    workspace_root: Option<&Path>,
     changed: &mut impl FnMut() -> HashSet<String>,
     holding: &mut Option<Vec<PathBuf>>,
 ) -> String {
@@ -687,43 +769,51 @@ fn placed(
     if given.is_absolute() {
         return path.to_owned();
     }
-    let own_in_git = own.ancestors().any(|folder| folder.join(".git").exists());
-    let roots: [Option<&Path>; 3] = if own_in_git {
-        [Some(own), worktree, Some(project)]
+    let own_top = own.ancestors().find(|folder| folder.join(".git").exists());
+    let own_in_git = own_top.is_some();
+    let raw_roots: [Option<&Path>; 4] = if own_in_git {
+        [Some(own), own_top, worktree, Some(project)]
     } else {
-        [worktree, Some(own), Some(project)]
+        [worktree, Some(own), Some(project), None]
     };
-    if let Some(found) = roots
-        .into_iter()
-        .flatten()
-        .map(|folder| folder.join(given))
-        .find(|place| place.symlink_metadata().is_ok())
-    {
-        return found.to_string_lossy().into_owned();
+    let mut seen: Vec<&Path> = Vec::with_capacity(4);
+    for folder in raw_roots.into_iter().flatten() {
+        if seen.contains(&folder) {
+            continue;
+        }
+        seen.push(folder);
+        if let Some(found) = exact_in_root(folder, given) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
+    let files = changed();
+    if !own_in_git && worktree.is_none() {
+        let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
+        if let [top] = tops.as_slice() {
+            if let Some(found) = exact_in_root(top, given) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+        for parent in [Some(project), workspace_root].into_iter().flatten() {
+            match repo_below(parent, given) {
+                Ok(Some(repo)) => {
+                    return clean_join(&repo, given).to_string_lossy().into_owned();
+                }
+                Ok(None) => {}
+                Err(_) => return clean_join(project, given).to_string_lossy().into_owned(),
+            }
+        }
     }
     let normalized = super::git_path(given);
     let ending = format!(
         "/{}",
         normalized.trim_start_matches("./").trim_end_matches('/')
     );
-    let files = changed();
     let mut ends = files
         .iter()
         .filter(|file| super::git_path(Path::new(file)).ends_with(&ending));
     if let (Some(file), None) = (ends.next(), ends.next()) {
         return file.clone();
-    }
-    if !own_in_git && worktree.is_none() {
-        let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
-        if let [top] = tops.as_slice() {
-            let candidate = top.join(given);
-            let committed = format!("HEAD:{normalized}");
-            if candidate.symlink_metadata().is_ok()
-                || git(top, &["cat-file", "-e", &committed]).is_ok()
-            {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
     }
     let folder = if own_in_git {
         own
@@ -781,7 +871,7 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
         return Ok(None);
     }
     let inside_git = super::git_path(inside);
-    let committed = format!("HEAD:{inside_git}");
+    let inside_git = inside_git.trim_start_matches("./").trim_end_matches('/');
     let mut direct: Vec<PathBuf> = Vec::new();
     let mut trees: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -805,10 +895,7 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
             }
         }
     }
-    let has_path = |repo: &PathBuf| {
-        repo.join(inside).symlink_metadata().is_ok()
-            || git(repo, &["cat-file", "-e", &committed]).is_ok()
-    };
+    let has_path = |repo: &PathBuf| exact_in_root(repo, inside).is_some();
     direct.retain(has_path);
     trees.retain(has_path);
     let mut holding: Vec<PathBuf> = direct.iter().chain(&trees).cloned().collect();
@@ -891,7 +978,7 @@ pub fn commit(
         if changes.is_empty() {
             return Err(Refusal::NothingYours(nothing_yours(&left)));
         }
-        let unformatted = format(core, agent_id, &diff.top, &mut changes)?;
+        let unformatted = format(&diff.top, &mut changes)?;
         let lacking = unresolved(&diff, &changes)?;
         let warning = (!lacking.is_empty()).then(|| {
             format!(
@@ -984,25 +1071,17 @@ pub fn commit(
 }
 
 /// Runs each change through the `format` of the land checks its path matches, giving back what
-/// each change held before when that changed it. A format that fails refuses the commit. Like
-/// a task, it runs unasked for an agent the person let run anything.
-fn format(
-    core: &Core,
-    agent_id: &str,
-    top: &Path,
-    changes: &mut [Change],
-) -> Result<Vec<Option<Vec<u8>>>, Refusal> {
+/// each change held before when that changed it. A format that fails refuses the commit.
+fn format(top: &Path, changes: &mut [Change]) -> Result<Vec<Option<Vec<u8>>>, Refusal> {
     let mut before = vec![None; changes.len()];
-    let formats = |config: &config::ProjectConfig| {
-        (config.land_checks.iter()).any(|check| check.format.is_some())
-    };
     let ConfigLoad::Valid { config, .. } = config::load(top) else {
         return Ok(before);
     };
-    let bypass = (core.workspaces().run_of(agent_id))
-        .is_some_and(|run| run.permission_mode == PermissionMode::Bypass);
-    let trusted = || bypass || super::generate::trust_needed_for(core, top, top, formats).is_none();
-    if !formats(&config) || !trusted() {
+    if !config
+        .land_checks
+        .iter()
+        .any(|check| check.format.is_some())
+    {
         return Ok(before);
     }
     for (change, before) in changes.iter_mut().zip(&mut before) {
@@ -1138,17 +1217,8 @@ fn unresolved(diff: &Diff, changes: &[Change]) -> Result<Vec<String>, String> {
 
 /// `path`, given from `dir` or whole, from the top of the checkout.
 pub fn in_checkout(top: &Path, dir: &Path, path: &str) -> Result<String, String> {
-    let mut clean = PathBuf::new();
-    for part in dir.join(path).components() {
-        match part {
-            Component::ParentDir => {
-                clean.pop();
-            }
-            Component::CurDir => {}
-            part => clean.push(part),
-        }
-    }
-    let real = sikemux_process::files::real_path(&clean).unwrap_or(clean);
+    let clean = clean_join(dir, Path::new(path));
+    let real = real_path_or_ancestor(&clean);
     real.strip_prefix(top)
         .map(super::git_path)
         .map_err(|_| format!("{path} is outside this checkout"))
@@ -1854,232 +1924,5 @@ fn merge(top: &Path, shared: &str, before: Option<&str>, committed: &str) -> Opt
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_line_others_may_have_written_does_not_split_an_agents_change() {
-        let old = b".a {\n  color: red;\n}\n";
-        let new = b".a {\n  color: red;\n}\n.b {\n  color: blue;\n}\n";
-        let hunks = [Hunk {
-            start: 4,
-            count: 3,
-            removed: 0,
-        }];
-        let (me, unsure) = (0, 1);
-        let owner = |line| Some(if line == 6 { unsure } else { me });
-        let mut tally = Tally::default();
-        let content = splice(
-            old,
-            new,
-            &hunks,
-            &mut tally,
-            owner,
-            |_| None,
-            |author| author == Some(me),
-            |_| false,
-        );
-        assert_eq!(content.as_deref(), Some(&new[..]));
-        assert!(tally.left.is_empty());
-    }
-
-    /// 13 `git_commit` calls from ~/proj/swishx, whose repositories lie one level down, failed with
-    /// ".../lib/ads/ads.types.ts is not in a git checkout".
-    fn author(agent_id: &str, shared: &[&str]) -> super::super::owners::Author {
-        super::super::owners::Author {
-            agent_id: agent_id.to_owned(),
-            name: agent_id.to_owned(),
-            cli: "claude".to_owned(),
-            model: None,
-            feed: String::new(),
-            shared: shared.iter().map(|id| (*id).to_owned()).collect(),
-            open: true,
-        }
-    }
-
-    fn appended(path: &str, author: usize) -> FileOwners {
-        FileOwners {
-            path: path.to_owned(),
-            lines: vec![super::super::owners::Run {
-                start: 2,
-                count: 1,
-                author,
-                over: None,
-            }],
-            removed: Vec::new(),
-            notes: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn named_paths_limit_the_commit_and_take_the_lockfile_along() {
-        let top = tempfile::tempdir().unwrap();
-        let top = sikemux_process::files::real_path(top.path()).unwrap();
-        let files = ["Cargo.toml", "Cargo.lock", "a.rs", "b.rs"];
-        for file in files {
-            std::fs::write(top.join(file), "x\n").unwrap();
-        }
-        let git = |args: &[&str]| run(&top, args, None, None).unwrap();
-        git(&["init", "-q"]);
-        git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qm",
-            "base",
-        ]);
-        for file in files {
-            std::fs::write(top.join(file), "x\ny\n").unwrap();
-        }
-        let owners = Owners {
-            authors: vec![author("me", &[]), author("", &["birch", "quartz"])],
-            files: vec![
-                appended("Cargo.lock", 1),
-                appended("Cargo.toml", 0),
-                appended("a.rs", 0),
-                appended("b.rs", 0),
-            ],
-        };
-        let diff = super::super::owners::read_diff(&top, false, false, None, false).unwrap();
-        let mine = HashSet::from([0]);
-        let changes = plan(&owners, &diff, mine, &["Cargo.toml".to_owned()], &[], false)
-            .unwrap()
-            .changes;
-        let taken: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
-        assert_eq!(taken, ["Cargo.toml", "Cargo.lock"]);
-    }
-
-    #[test]
-    fn lines_others_may_have_written_go_in_only_from_a_named_file() {
-        let top = tempfile::tempdir().unwrap();
-        let top = sikemux_process::files::real_path(top.path()).unwrap();
-        let files = ["seen.rs", "protocol.rs"];
-        for file in files {
-            std::fs::write(top.join(file), "x\n").unwrap();
-        }
-        let git = |args: &[&str]| run(&top, args, None, None).unwrap();
-        git(&["init", "-q"]);
-        git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qm",
-            "base",
-        ]);
-        for file in files {
-            std::fs::write(top.join(file), "x\ny\n").unwrap();
-        }
-        let owners = Owners {
-            authors: vec![author("towhee", &[]), author("", &["towhee", "dolphin"])],
-            files: vec![appended("protocol.rs", 1), appended("seen.rs", 0)],
-        };
-        let diff = super::super::owners::read_diff(&top, false, false, None, false).unwrap();
-        let taken = |named: &[&str]| {
-            let named: Vec<String> = named.iter().map(|path| (*path).to_owned()).collect();
-            let changes = plan(&owners, &diff, HashSet::from([0, 1]), &named, &[], false)
-                .unwrap()
-                .changes;
-            changes
-                .into_iter()
-                .map(|change| change.path)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(taken(&[]), ["seen.rs"]);
-        assert_eq!(taken(&["protocol.rs"]), ["protocol.rs"]);
-    }
-
-    /// @Xiaolan merged origin/main into her branch, settled the clash and committed with
-    /// git_commit, which gave the commit HEAD alone as parent: the PR listed 119 of main's files.
-    #[test]
-    fn committing_a_merge_keeps_what_it_merged_as_a_parent() {
-        use super::super::tests_git::git_in;
-        let top = tempfile::tempdir().unwrap();
-        let top = sikemux_process::files::real_path(top.path()).unwrap();
-        git_in(&top, &["init", "-q", "-b", "main"]);
-        git_in(&top, &["config", "user.name", "t"]);
-        git_in(&top, &["config", "user.email", "t@t"]);
-        std::fs::write(top.join("a.txt"), "one\n").unwrap();
-        git_in(&top, &["add", "."]);
-        git_in(&top, &["commit", "-qm", "base"]);
-        git_in(&top, &["checkout", "-qb", "feature"]);
-        std::fs::write(top.join("a.txt"), "one, the feature's\n").unwrap();
-        git_in(&top, &["commit", "-qam", "feature"]);
-        git_in(&top, &["checkout", "-q", "main"]);
-        std::fs::write(top.join("a.txt"), "one, main's\n").unwrap();
-        std::fs::write(top.join("b.txt"), "only on main\n").unwrap();
-        git_in(&top, &["add", "."]);
-        git_in(&top, &["commit", "-qm", "main"]);
-        let main = git_in(&top, &["rev-parse", "main"]);
-        git_in(&top, &["checkout", "-q", "feature"]);
-        assert!(run(&top, &["merge", "main"], None, None).is_err());
-        std::fs::write(top.join("a.txt"), "one, both\n").unwrap();
-
-        let diff = super::super::owners::read_diff(&top, false, false, None, false).unwrap();
-        let underway = Underway::of(&top).unwrap();
-        assert_eq!(
-            underway.message.as_deref(),
-            Some("Merge branch 'main' into feature")
-        );
-        let merging = underway.paths(&diff).unwrap();
-        assert_eq!(merging, ["a.txt", "b.txt"]);
-        let nobody = Owners {
-            authors: Vec::new(),
-            files: Vec::new(),
-        };
-        let changes = plan(&nobody, &diff, HashSet::new(), &[], &merging, false)
-            .unwrap()
-            .changes;
-        let message = underway.message.clone().unwrap();
-        let (commit, _, blobs) = build(&diff, &underway.merged, &changes, |_| message).unwrap();
-        let head = diff.base.clone().unwrap();
-        git_in(&top, &["update-ref", "refs/heads/feature", &commit, &head]);
-        underway.finish();
-        share(&top, &changes, &blobs, true).unwrap();
-
-        assert_eq!(
-            git_in(&top, &["rev-list", "--parents", "-1", "HEAD"]),
-            format!("{commit} {head} {main}")
-        );
-        assert_eq!(git_in(&top, &["status", "--porcelain"]), "");
-        assert!(!top.join(".git/MERGE_HEAD").exists());
-        assert_eq!(
-            git_in(&top, &["diff", "--name-only", "main", "HEAD"]),
-            "a.txt"
-        );
-    }
-
-    #[test]
-    fn a_path_in_two_repositories_goes_to_the_one_where_it_changed() {
-        let root = tempfile::tempdir().unwrap();
-        let root = sikemux_process::files::real_path(root.path()).unwrap();
-        for repo in ["web", "web-build"] {
-            let repo = root.join(repo);
-            std::fs::create_dir_all(repo.join("src/[id]")).unwrap();
-            std::fs::write(repo.join("src/[id]/api.ts"), "a\n").unwrap();
-            std::fs::create_dir_all(repo.join("src/i")).unwrap();
-            std::fs::write(repo.join("src/i/api.ts"), "a\n").unwrap();
-            let git = |args: &[&str]| run(&repo, args, None, None).unwrap();
-            git(&["init", "-q"]);
-            git(&["add", "."]);
-            git(&[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-qm",
-                "base",
-            ]);
-        }
-        std::fs::write(root.join("web/src/[id]/api.ts"), "b\n").unwrap();
-        std::fs::write(root.join("web-build/src/i/api.ts"), "b\n").unwrap();
-        let place = root.join("src/[id]/api.ts");
-        assert_eq!(repo_below(&root, &place).unwrap(), Some(root.join("web")));
-    }
-}
+#[path = "commit_tests.rs"]
+mod tests;

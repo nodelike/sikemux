@@ -152,8 +152,10 @@ pub async fn list(data_dir: &Path, input: RunQuery) -> GithubResult<RunPage> {
         .per_page
         .unwrap_or(DEFAULT_PER_PAGE)
         .clamp(1, MAX_PER_PAGE);
-    if let Some(page) = feed::runs(&input, per_page) {
-        return Ok(page);
+    if !input.fresh {
+        if let Some(page) = feed::runs(&input, per_page) {
+            return Ok(page);
+        }
     }
     let workflow_id = input.workflow_id.as_deref().map(numeric).transpose()?;
     let page = input.page.unwrap_or(1).max(1);
@@ -304,8 +306,10 @@ fn latest() -> [(&'static str, String); 1] {
 
 /// A run and its jobs, from what its repository's events told when that still holds.
 pub async fn detail(data_dir: &Path, input: RunRef) -> GithubResult<RunDetail> {
-    if let Some(detail) = feed::detail(&input.repo, numeric(&input.run_id)?) {
-        return Ok(detail);
+    if !input.fresh {
+        if let Some(detail) = feed::detail(&input.repo, numeric(&input.run_id)?) {
+            return Ok(detail);
+        }
     }
     let jobs_path = run_path(&input, "/jobs")?;
     let (row, jobs) = futures::future::join(
@@ -331,12 +335,18 @@ pub async fn rerun(data_dir: &Path, input: Rerun) -> GithubResult<()> {
     let body = json!({ "enable_debug_logging": input.debug });
     client::API
         .write(data_dir, Method::POST, &path, Some(&body))
-        .await
+        .await?;
+    feed::invalidate(&input.run.repo, numeric(&input.run.run_id)?);
+    Ok(())
 }
 
 pub async fn cancel(data_dir: &Path, input: RunRef) -> GithubResult<()> {
     let path = run_path(&input, "/cancel")?;
-    client::API.write(data_dir, Method::POST, &path, None).await
+    client::API
+        .write(data_dir, Method::POST, &path, None)
+        .await?;
+    feed::invalidate(&input.repo, numeric(&input.run_id)?);
+    Ok(())
 }
 
 pub async fn delete_logs(data_dir: &Path, input: RunRef) -> GithubResult<()> {
@@ -350,7 +360,9 @@ pub async fn delete(data_dir: &Path, input: RunRef) -> GithubResult<()> {
     let path = run_path(&input, "")?;
     client::API
         .write(data_dir, Method::DELETE, &path, None)
-        .await
+        .await?;
+    feed::remove(&input.repo, numeric(&input.run_id)?);
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -394,7 +406,13 @@ pub async fn rerun_job(data_dir: &Path, input: RerunJob) -> GithubResult<()> {
     let body = json!({ "enable_debug_logging": input.debug });
     client::API
         .write(data_dir, Method::POST, &path, Some(&body))
-        .await
+        .await?;
+    if let Some(run_id) = input.job.run_id.as_deref() {
+        feed::invalidate(&input.job.repo, numeric(run_id)?);
+    } else {
+        feed::invalidate_job(&input.job.repo, numeric(&input.job.job_id)?);
+    }
+    Ok(())
 }
 
 /// An earlier try of the same run, which GitHub keeps whole.

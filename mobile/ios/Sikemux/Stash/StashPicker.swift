@@ -50,7 +50,7 @@ struct StashPicker: View {
             if let onStashPrompt {
                 Button(action: onStashPrompt) {
                     HStack(spacing: 10) {
-                        IconView(icon: Icons.stack, size: 16).foregroundStyle(palette.ink)
+                        IconView(icon: Icons.stash, size: 16).foregroundStyle(palette.ink)
                         Text("Stash this prompt").font(Theme.ui(14.5, .medium)).foregroundStyle(palette.ink)
                         Spacer()
                         Text("Clears the composer").font(Theme.ui(12)).foregroundStyle(palette.tertiary)
@@ -142,7 +142,7 @@ struct StashPicker: View {
             }
         } else {
             empty(
-                icon: Icons.stack, title: "Nothing stashed",
+                icon: Icons.stash, title: "Nothing stashed",
                 detail: "Share a link, a photo or a file to Sikemux from any app to keep it here."
             ) { EmptyView() }
         }

@@ -13,11 +13,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sikemux_plugin_api::codehost::answers;
 use sikemux_plugin_api::codehost::asks::{
-    Dispatch, ExcerptQuery, JobRef, RepoRef, Rerun, RerunJob, RunQuery, RunRef, WorkflowRef,
+    Dispatch, JobRef, RepoRef, Rerun, RerunJob, RunQuery, RunRef, WorkflowRef,
 };
 use sikemux_plugin_api::codehost::{
-    Job, JobLog, LogExcerpt, LogLine, Outcome, Run, RunDetail, RunPage, RunTiming, Workflow,
-    WorkflowFile,
+    Job, JobLog, LogLine, Outcome, Run, RunDetail, RunPage, RunTiming, Workflow, WorkflowFile,
 };
 use sikemux_plugin_api::http::Read;
 use sikemux_plugin_api::terminal::plain;
@@ -438,42 +437,14 @@ pub fn lines_of(text: &str, truncated: bool) -> Vec<LogLine> {
         .collect()
 }
 
-/// A job that has not started yet has no log, which reads as an empty one.
 pub async fn log(data_dir: &Path, input: JobRef) -> GitlabResult<JobLog> {
     let path = input
         .repo
         .path(&format!("/jobs/{}/trace", number(&input.job_id, "job")?))?;
-    let answer = client::API
-        .send(
-            data_dir,
-            Method::GET,
-            &path,
-            &[],
-            None,
-            Read::Tail(MAX_LOG_BYTES),
-        )
-        .await?;
-    if answer.status.as_u16() == 404 {
-        return Ok(JobLog {
-            lines: Vec::new(),
-            expired: false,
-            truncated: false,
-        });
-    }
-    if !answer.status.is_success() {
-        return Err(answer.refused());
-    }
-    Ok(JobLog {
-        lines: lines_of(&String::from_utf8_lossy(&answer.bytes), answer.cut),
-        expired: false,
-        truncated: answer.cut,
+    answers::fetch_job_log(&client::API, data_dir, &path, MAX_LOG_BYTES, |text| {
+        lines_of(text, false)
     })
-}
-
-/// The end of a job's log for an agent, optionally only the lines that mention something.
-pub async fn excerpt(data_dir: &Path, input: ExcerptQuery) -> GitlabResult<LogExcerpt> {
-    let whole = log(data_dir, input.job).await?;
-    Ok(answers::log_excerpt(whole, input.pick))
+    .await
 }
 
 async fn file(data_dir: &Path, repo: &RepoRef) -> GitlabResult<String> {

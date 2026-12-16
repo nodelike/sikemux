@@ -67,6 +67,7 @@ const METHODS: &[Method] = &[
     acting("sikemux."),
     on_desk("vault.fill", "fill from Vault"),
     acting("vault."),
+    acting("bug."),
     plumbing(acting(COMMIT_FOOTER_METHOD)),
     plumbing(acting(COMMIT_MADE_METHOD)),
     plumbing(acting(GIT_GUARD_METHOD)),

@@ -292,7 +292,7 @@ impl AgentMenu {
             }
             popup = popup.item(
                 PopupMenuItem::new(if pinned { t!("Unpin") } else { t!("Pin") })
-                    .icon(Icon::Pin)
+                    .icon(if pinned { Icon::PinOff } else { Icon::Pin })
                     .on_click(self.on_bench(move |bench, _| {
                         Target::here(&bench.asks).call_typed::<call::SetPinnedChats>(PinnedParams {
                             chats: chats.clone(),
@@ -325,22 +325,20 @@ impl AgentMenu {
         );
         if self.asleep {
             let (row, place, local) = (id.clone(), asked, record.is_some());
-            popup = popup.item(
-                PopupMenuItem::new(t!("Resume"))
-                    .icon(Icon::Resume)
-                    .on_click(self.on_bench(move |bench, cx| match local {
-                        true => bench.open_agent(&row, cx),
-                        false => {
-                            Target::new(&bench.asks, place.clone()).call_typed::<call::ReopenAgent>(
-                                AgentParams {
-                                    agent_id: row.clone(),
-                                },
-                            )
-                        }
-                    })),
-            );
+            popup = popup.item(PopupMenuItem::new(t!("Resume")).icon(Icon::Run).on_click(
+                self.on_bench(move |bench, cx| match local {
+                    true => bench.open_agent(&row, cx),
+                    false => {
+                        Target::new(&bench.asks, place.clone()).call_typed::<call::ReopenAgent>(
+                            AgentParams {
+                                agent_id: row.clone(),
+                            },
+                        )
+                    }
+                }),
+            ));
         } else if record.is_none_or(|agent| agent.resume_id.is_some()) {
-            popup = popup.item(PopupMenuItem::new(t!("Sleep")).icon(Icon::Power).on_click(
+            popup = popup.item(PopupMenuItem::new(t!("Sleep")).icon(Icon::Moon).on_click(
                 self.on_bench({
                     let (id, place) = (id.clone(), asked);
                     move |bench, _| {
@@ -360,7 +358,7 @@ impl AgentMenu {
                 } else {
                     t!("Keep Alive")
                 })
-                .icon(Icon::Pin)
+                .icon(Icon::Coffee)
                 .on_click({
                     let (id, keep_alive) = (id.clone(), !agent.keep_alive);
                     self.on_bench(move |bench, _| {
@@ -488,7 +486,7 @@ impl AgentMenu {
         let link = self.link.clone();
         popup.item(
             PopupMenuItem::new(t!("Copy Link"))
-                .icon(Icon::Copy)
+                .icon(Icon::Link)
                 .disabled(link.is_none())
                 .on_click(move |_, window, cx| {
                     if let Some(link) = &link {

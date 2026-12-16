@@ -1,9 +1,13 @@
 //! Whether a plugin is signed in, as whom, and whether its sign-in still works,
 //! in the one shape Settings reads for every plugin.
 
+use std::future::Future;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::service::{Service, ServiceError};
+use crate::{reply, PluginError, PluginResult, StreamSink};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,4 +68,45 @@ pub fn people_in<'a>(workspaces: impl Iterator<Item = (&'a str, &'a str)>) -> Op
         .map(|(person, workspace)| format!("{person} in {workspace}"))
         .collect();
     (!named.is_empty()).then(|| named.join(", "))
+}
+
+pub fn require_token<S>(raw: &str, empty_message: &str) -> Result<String, ServiceError<S>> {
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        return Err(ServiceError::BadArg(empty_message.into()));
+    }
+    Ok(token)
+}
+
+pub async fn account_signed_in<D, E, Fut>(
+    sign_in: impl Future<Output = Result<String, E>>,
+    status: impl FnOnce() -> Fut,
+) -> PluginResult<Value>
+where
+    D: Serialize,
+    E: Into<PluginError>,
+    Fut: Future<Output = D>,
+{
+    let id = sign_in.await.map_err(Into::into)?;
+    reply(crate::account::as_account(Some(id), status()).await)
+}
+
+pub async fn browser_stream<D, E, StatusFut>(
+    method: &str,
+    sink: &StreamSink,
+    sign_in: impl Future<Output = Result<(), E>>,
+    status: impl FnOnce() -> StatusFut,
+) -> PluginResult<()>
+where
+    D: Serialize,
+    E: Into<PluginError>,
+    StatusFut: Future<Output = D>,
+{
+    match method {
+        "signInWithBrowser" => {
+            sign_in.await.map_err(Into::into)?;
+            sink.send(reply(status().await)?)
+        }
+        _ => Err(PluginError::unknown_method(method)),
+    }
 }

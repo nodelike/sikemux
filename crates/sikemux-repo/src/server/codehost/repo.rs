@@ -404,10 +404,12 @@ pub const CI_START_WAIT_MS: u64 = 3 * 60 * 1000;
 pub enum Checks {
     /// Nothing has run on the commit yet.
     None,
-    /// `workflow`'s run, at `url`, is among those still going.
+    /// `workflow`'s run, at `url`, is among those still going; `running` is true once
+    /// at least one in-flight run is `in_progress`.
     Running {
         workflow: String,
         url: Option<String>,
+        running: bool,
     },
     Passed,
     /// What failed, a line each.
@@ -418,25 +420,42 @@ pub enum Checks {
 }
 
 /// How the CI runs on `sha` went, the one way a code host's checks on a commit
-/// are read: only the `workflows` named count when any are, and until each of
-/// those has run, nothing has. A failed job fails them at once, while other
-/// runs or jobs are still queued or going.
+/// are read: only the `workflows` named count when any are, and while any run
+/// on the commit is still in flight, they stay running.
 pub async fn commit_checks(
     repo: &Repo,
     branch: Option<&str>,
     sha: &str,
     workflows: &[String],
 ) -> Result<Checks, String> {
-    let runs = runs_on(repo, branch, sha, workflows).await?;
+    commit_checks_inner(repo, branch, sha, workflows, false).await
+}
+
+pub async fn commit_checks_fresh(
+    repo: &Repo,
+    branch: Option<&str>,
+    sha: &str,
+    workflows: &[String],
+) -> Result<Checks, String> {
+    commit_checks_inner(repo, branch, sha, workflows, true).await
+}
+
+async fn commit_checks_inner(
+    repo: &Repo,
+    branch: Option<&str>,
+    sha: &str,
+    workflows: &[String],
+    fresh: bool,
+) -> Result<Checks, String> {
+    let runs = runs_on(repo, branch, sha, workflows, fresh).await?;
+    if runs.iter().any(going) {
+        return Ok(verdict(&runs, &[], workflows));
+    }
     let mut ends = Vec::with_capacity(runs.len());
     for run in &runs {
-        ends.push(if going(run) {
-            failed_so_far(repo, run).await
-        } else {
-            match conclusion(run) {
-                Some(Conclusion::Failed) => Some(failed_or_stopped(repo, run).await),
-                other => other,
-            }
+        ends.push(match conclusion(run) {
+            Some(Conclusion::Failed) => Some(failed_or_stopped(repo, run, fresh).await),
+            other => other,
         });
     }
     Ok(verdict(&runs, &ends, workflows))
@@ -444,11 +463,33 @@ pub async fn commit_checks(
 
 fn going(run: &Value) -> bool {
     run["status"].as_str() != Some("completed")
+        || run["conclusion"].as_str().is_none_or(str::is_empty)
 }
 
-/// How the runs on a commit stand, given how each ended, or for one still going,
-/// whether a job of it has already failed.
+fn active(run: &Value) -> bool {
+    run["status"].as_str() == Some("in_progress")
+}
+
+/// How the runs on a commit stand once every in-flight run on it has completed.
 fn verdict(runs: &[Value], ends: &[Option<Conclusion>], workflows: &[String]) -> Checks {
+    if let Some(in_flight) = runs
+        .iter()
+        .find(|run| active(run))
+        .or_else(|| runs.iter().find(|run| going(run)))
+    {
+        return Checks::Running {
+            workflow: text(in_flight, "name").unwrap_or_default(),
+            url: text(in_flight, "url"),
+            running: active(in_flight),
+        };
+    }
+    let all_ran = workflows.iter().all(|workflow| {
+        runs.iter()
+            .any(|run| text(run, "name").as_ref() == Some(workflow))
+    });
+    if runs.is_empty() || !all_ran {
+        return Checks::None;
+    }
     let ended = |wanted: Conclusion| -> Vec<String> {
         runs.iter()
             .zip(ends)
@@ -470,19 +511,6 @@ fn verdict(runs: &[Value], ends: &[Option<Conclusion>], workflows: &[String]) ->
     if !failed.is_empty() {
         return Checks::Failed(failed.join("\n"));
     }
-    if let Some(going) = runs.iter().find(|run| going(run)) {
-        return Checks::Running {
-            workflow: text(going, "name").unwrap_or_default(),
-            url: text(going, "url"),
-        };
-    }
-    let all_ran = workflows.iter().all(|workflow| {
-        runs.iter()
-            .any(|run| text(run, "name").as_ref() == Some(workflow))
-    });
-    if runs.is_empty() || !all_ran {
-        return Checks::None;
-    }
     let stopped = ended(Conclusion::Stopped);
     if stopped.is_empty() {
         Checks::Passed
@@ -497,11 +525,12 @@ async fn runs_on(
     branch: Option<&str>,
     sha: &str,
     workflows: &[String],
+    fresh: bool,
 ) -> Result<Vec<Value>, String> {
     let page = repo
         .call(
             "runs",
-            json!({ "headSha": sha, "branch": branch, "perPage": 50 }),
+            json!({ "headSha": sha, "branch": branch, "perPage": 50, "fresh": fresh }),
         )
         .await?;
     let listed = page.get("runs").and_then(Value::as_array);
@@ -546,21 +575,19 @@ fn conclusion(run_or_job: &Value) -> Option<Conclusion> {
 
 /// A run GitHub calls failed whose jobs were only cancelled, as when a newer
 /// push supersedes it, says nothing of the change.
-async fn failed_or_stopped(repo: &Repo, run: &Value) -> Conclusion {
-    match self::run(repo, &run["id"]).await {
+async fn failed_or_stopped(repo: &Repo, run: &Value, fresh: bool) -> Conclusion {
+    if run["conclusion"].as_str() == Some("startup_failure") {
+        return Conclusion::Failed;
+    }
+    let read = if fresh {
+        self::run_fresh(repo, &run["id"]).await
+    } else {
+        self::run(repo, &run["id"]).await
+    };
+    match read {
         Ok(detail) => jobs_conclusion(&detail),
         Err(_) => Conclusion::Failed,
     }
-}
-
-/// `Failed` once a job of the running `run` has failed, so its commit's CI
-/// fails without waiting on the rest.
-async fn failed_so_far(repo: &Repo, run: &Value) -> Option<Conclusion> {
-    let detail = self::run(repo, &run["id"]).await.ok()?;
-    let jobs = detail.get("jobs")?.as_array()?;
-    (jobs.iter())
-        .any(|job| conclusion(job) == Some(Conclusion::Failed))
-        .then_some(Conclusion::Failed)
 }
 
 /// How a run that ended as failed went, by its jobs in `detail`.
@@ -600,7 +627,7 @@ pub struct FailedJob {
 pub async fn failed_jobs(repo: &Repo, sha: &str, workflows: &[String]) -> Option<Vec<FailedJob>> {
     let read = async {
         let mut failed = Vec::new();
-        let runs = runs_on(repo, None, sha, workflows).await?;
+        let runs = runs_on(repo, None, sha, workflows, false).await?;
         for run in runs
             .iter()
             .filter(|run| conclusion(run) == Some(Conclusion::Failed))
@@ -695,6 +722,12 @@ pub async fn run(repo: &Repo, id: &Value) -> Result<Value, String> {
     Ok(repo.call("run", json!({ "runId": id })).await?)
 }
 
+pub async fn run_fresh(repo: &Repo, id: &Value) -> Result<Value, String> {
+    Ok(repo
+        .call("run", json!({ "runId": id, "fresh": true }))
+        .await?)
+}
+
 /// The last `lines` lines of a job's log.
 pub async fn log_tail(
     repo: &Repo,
@@ -735,112 +768,5 @@ fn digits(rest: &str) -> Option<Value> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn host(manifest: &str) -> Host {
-        let manifest = plugged::manifest::Manifest::from_json(manifest).expect("a manifest");
-        let spec = manifest.code_host.expect("a code host");
-        Host {
-            plugin: "sikemux.test",
-            spec: Box::leak(Box::new(spec)),
-        }
-    }
-
-    fn compare(host: &Host, server: &str, slug: &str, branch: &str) -> Result<String, String> {
-        let (owner, name) = slug.rsplit_once('/').expect("owner/name");
-        let repo = RemoteRepo {
-            host: server.to_owned(),
-            owner: owner.to_owned(),
-            name: name.to_owned(),
-        };
-        compare_address(host.spec, &repo, branch)
-    }
-
-    #[test]
-    fn a_failed_run_fails_the_commit_while_another_is_pending() {
-        let failed = json!({ "name": "CI", "status": "completed", "conclusion": "failure" });
-        let pending = json!({ "name": "Mobile CI", "status": "pending", "conclusion": null });
-        let checks = verdict(&[failed, pending], &[Some(Conclusion::Failed), None], &[]);
-        assert!(matches!(checks, Checks::Failed(lines) if lines.starts_with("CI: failure")));
-
-        let passed = json!({ "name": "CI", "status": "completed", "conclusion": "success" });
-        let pending = json!({ "name": "Mobile CI", "status": "queued", "conclusion": null });
-        let runs = [passed.clone(), pending];
-        let checks = verdict(&runs, &[Some(Conclusion::Passed), None], &[]);
-        assert!(matches!(checks, Checks::Running { workflow, .. } if workflow == "Mobile CI"));
-
-        let ends = [Some(Conclusion::Passed), Some(Conclusion::Passed)];
-        let checks = verdict(&[passed.clone(), passed], &ends, &[]);
-        assert!(matches!(checks, Checks::Passed));
-    }
-
-    #[test]
-    fn a_run_the_push_did_not_start_says_nothing_of_its_commit() {
-        let sha = "26a6b52066857907fbc812878526edb9a0459ae7";
-        let run = |id: &str, event: &str, path: &str, conclusion: &str| {
-            json!({
-                "id": id, "name": path, "sha": sha, "branch": "main", "event": event,
-                "path": path, "status": "completed", "conclusion": conclusion,
-            })
-        };
-        let dependabot = "dynamic/dependabot/dependabot-updates";
-        let ci = ".github/workflows/ci.yml";
-        let listed = [
-            run("45324290334", "dynamic", dependabot, "failure"),
-            run("45324284287", "dynamic", dependabot, "failure"),
-            run(
-                "45324251150",
-                "workflow_run",
-                ".github/workflows/nightly.yml",
-                "skipped",
-            ),
-            run(
-                "45324251240",
-                "workflow_run",
-                ".github/workflows/mobile-release.yml",
-                "cancelled",
-            ),
-            run("45324238742", "push", ci, "cancelled"),
-        ];
-        let checks = that_check(listed.iter(), sha, &[]);
-        let ids: Vec<_> = checks.iter().map(|run| run["id"].as_str()).collect();
-        assert_eq!(ids, [Some("45324238742")]);
-    }
-
-    #[test]
-    fn pull_request_urls_only_point_at_known_hosts() {
-        let github = host(include_str!("../../../../../plugins/github/manifest.json"));
-        let bitbucket = host(include_str!(
-            "../../../../../plugins/bitbucket/manifest.json"
-        ));
-        let gitlab = host(include_str!("../../../../../plugins/gitlab/manifest.json"));
-        assert_eq!(
-            compare(&github, "github.com", "nodelike/sikemux", "feat/x").as_deref(),
-            Ok("https://github.com/nodelike/sikemux/compare/feat/x?expand=1")
-        );
-        assert_eq!(
-            compare(&bitbucket, "bitbucket.org", "team/app", "feat/x").as_deref(),
-            Ok("https://bitbucket.org/team/app/pull-requests/new?source=feat%2Fx")
-        );
-        assert_eq!(
-            compare(&gitlab, "gitlab.com", "team/app", "feat/x").as_deref(),
-            Ok("https://gitlab.com/team/app/-/merge_requests/new?merge_request%5Bsource_branch%5D=feat%2Fx")
-        );
-        assert_eq!(
-            compare(&gitlab, "gitlab.acme.dev", "platform/payments/billing-api", "fix").as_deref(),
-            Ok("https://gitlab.acme.dev/platform/payments/billing-api/-/merge_requests/new?merge_request%5Bsource_branch%5D=fix")
-        );
-        assert_eq!(
-            compare(&github, "github.com", "o/r", "a#b?c d").as_deref(),
-            Ok("https://github.com/o/r/compare/a%23b%3Fc%20d?expand=1")
-        );
-        assert!(github.public("github.com") && bitbucket.public("bitbucket.org"));
-        assert!(gitlab.public("gitlab.com") && gitlab.public("gitlab.acme.dev"));
-        for server in ["github.com.evil.test", "evil.test", "evilgitlab.com"] {
-            for host in [&github, &bitbucket, &gitlab] {
-                assert!(!host.public(server), "{server}");
-            }
-        }
-    }
-}
+#[path = "repo_tests.rs"]
+mod tests;

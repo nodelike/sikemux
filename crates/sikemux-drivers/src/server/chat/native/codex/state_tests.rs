@@ -1,0 +1,403 @@
+use super::super::super::session::TurnEnd;
+use super::*;
+use sikemux_view::chat::StopReason;
+
+fn session() -> Session {
+    Session::new("thread".into())
+}
+
+fn notify(session: &mut Session, method: &str, params: Value) -> Vec<Effect> {
+    session.handle(method, &params)
+}
+
+fn updates(effects: &[Effect]) -> Vec<&Value> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Update(_, update) => Some(update),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ended(effects: &[Effect]) -> Option<(u64, &TurnEnd)> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::End(turn, end) => Some((*turn, end)),
+        _ => None,
+    })
+}
+
+fn turn(id: &str, status: &str, error: Value) -> Value {
+    json!({ "threadId": "thread", "turn": { "id": id, "items": [], "status": status, "error": error } })
+}
+
+#[test]
+fn a_turn_the_stream_dropped_ends_as_the_networks_failure() {
+    let mut session = session();
+    session.turns.begin(2, None, None, None);
+    session.started(2, "turn-n");
+    let error = json!({ "message": "stream disconnected before completion", "codexErrorInfo": { "responseStreamDisconnected": {} } });
+    let effects = notify(
+        &mut session,
+        "turn/completed",
+        turn("turn-n", "failed", error),
+    );
+    match ended(&effects) {
+        Some((2, TurnEnd::Failed { failure, .. })) => {
+            assert_eq!(failure.kind, FailureKind::Network);
+            assert_eq!(
+                failure.details.as_deref(),
+                Some("stream disconnected before completion")
+            );
+        }
+        _ => panic!("the turn should have failed for want of the network"),
+    }
+}
+
+#[test]
+fn each_retry_codex_makes_is_a_warning_with_its_attempt() {
+    let mut session = Session::new("thread".into());
+    let retry = json!({
+        "error": { "message": "Reconnecting... 1/5", "codexErrorInfo": { "responseStreamDisconnected": {} } },
+        "willRetry": true, "threadId": "thread", "turnId": "turn-a",
+    });
+    notify(&mut session, "error", retry.clone());
+    let effects = notify(&mut session, "error", retry);
+    let [Effect::Update(thread, update)] = effects.as_slice() else {
+        panic!("a retry should tell the chat");
+    };
+    assert_eq!(thread, "thread");
+    let notice = &update["_meta"]["jetbrains"]["air"]["sessionFailure"];
+    assert_eq!(notice["severity"], "warning");
+    assert_eq!(notice["category"], "connection");
+    assert_eq!(notice["attempt"], 2);
+    assert_eq!(notice["title"], "Reconnecting... 1/5");
+}
+
+#[test]
+fn a_prompted_turn_ends_when_codex_completes_it() {
+    let mut session = session();
+    session
+        .turns
+        .begin(1, None, Some("msg-1".into()), Some("Fix it".into()));
+    assert!(session.started(1, "turn-a").is_empty());
+    assert!(notify(
+        &mut session,
+        "turn/started",
+        json!({ "threadId": "thread", "turn": { "id": "turn-a" } })
+    )
+    .is_empty());
+    notify(
+        &mut session,
+        "thread/tokenUsage/updated",
+        json!({
+            "threadId": "thread", "turnId": "turn-a",
+            "tokenUsage": { "last": { "totalTokens": 10, "inputTokens": 8, "cachedInputTokens": 2, "outputTokens": 2 },
+                            "total": {}, "modelContextWindow": 1000 },
+        }),
+    );
+    let effects = notify(
+        &mut session,
+        "turn/completed",
+        turn("turn-a", "completed", Value::Null),
+    );
+    assert_eq!(updates(&effects)[0]["title"], "Fix it");
+    match ended(&effects) {
+        Some((1, TurnEnd::Completed(payload))) => {
+            assert_eq!(payload["stopReason"], "end_turn");
+            assert_eq!(payload["usage"]["inputTokens"], 6);
+        }
+        _ => panic!("the turn should have completed"),
+    }
+    assert_eq!(session.turns.active(), None);
+}
+
+#[test]
+fn a_usage_limit_says_when_it_resets() {
+    let now = sikemux_process::clock::epoch_ms();
+    let said = |at: &str| {
+        resets_at(&format!("You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at {at}."))
+    };
+    let later = said("Oct 12th, 2099 2:46 AM").expect("a day ahead");
+    assert!(later > now + 300 * 86_400_000);
+    let today = said("11:59 PM").expect("a clock");
+    let a_day_with_a_clock_change = 25 * 3_600_000;
+    assert!(today > now && today <= now + a_day_with_a_clock_change);
+    assert_eq!(said("Oct 12th, 2025 2:46 AM"), None);
+    assert_eq!(
+        resets_at("You've hit your usage limit, or try again later."),
+        None
+    );
+}
+
+#[test]
+fn a_usage_limit_fails_the_turn_for_another_account() {
+    let mut session = session();
+    session.turns.begin(2, None, None, None);
+    session.started(2, "turn-b");
+    let error = json!({
+        "message": "You've hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Oct 12th, 2026 2:46 AM.",
+        "codexErrorInfo": "usageLimitExceeded", "additionalDetails": null, "misalignment": null,
+    });
+    notify(
+        &mut session,
+        "thread/status/changed",
+        json!({ "threadId": "thread", "status": { "type": "systemError" } }),
+    );
+    notify(
+        &mut session,
+        "error",
+        json!({ "error": error, "willRetry": false, "threadId": "thread", "turnId": "turn-b" }),
+    );
+    let effects = notify(
+        &mut session,
+        "turn/completed",
+        turn("turn-b", "failed", error),
+    );
+    match ended(&effects) {
+        Some((2, TurnEnd::Failed { failure, response })) => {
+            assert_eq!(failure.kind, FailureKind::Limit);
+            assert!(failure.title.starts_with("You've hit your usage limit"));
+            let response = response.as_ref().unwrap();
+            assert_eq!(response["stopReason"], "end_turn");
+        }
+        _ => panic!("the turn should have failed"),
+    }
+}
+
+#[test]
+fn failures_are_told_apart_by_their_cause() {
+    let kind = |info: Value| failure(&json!({ "message": "m", "codexErrorInfo": info })).kind;
+    assert_eq!(kind(json!("unauthorized")), FailureKind::SignIn);
+    assert_eq!(
+        kind(json!({ "responseStreamDisconnected": { "httpStatusCode": 401 } })),
+        FailureKind::SignIn
+    );
+    assert_eq!(
+        kind(json!({ "httpConnectionFailed": { "httpStatusCode": 429 } })),
+        FailureKind::Limit
+    );
+    assert_eq!(kind(json!("rateLimitExceeded")), FailureKind::Limit);
+    assert_eq!(kind(json!("contextWindowExceeded")), FailureKind::Other);
+    assert_eq!(kind(json!("other")), FailureKind::Other);
+    assert_eq!(
+        kind(json!({ "responseStreamDisconnected": { "httpStatusCode": null } })),
+        FailureKind::Network
+    );
+    assert_eq!(kind(Value::Null), FailureKind::Other);
+}
+
+#[test]
+fn a_failed_turn_without_an_error_notification_uses_the_turns_own() {
+    let mut session = session();
+    session.turns.begin(3, None, None, None);
+    session.started(3, "turn-c");
+    let effects = notify(
+        &mut session,
+        "turn/completed",
+        turn(
+            "turn-c",
+            "failed",
+            json!({ "message": "stream disconnected", "codexErrorInfo": "other" }),
+        ),
+    );
+    match ended(&effects) {
+        Some((3, TurnEnd::Failed { failure, .. })) => {
+            assert_eq!(failure.kind, FailureKind::Other);
+            assert_eq!(failure.title, "stream disconnected");
+        }
+        _ => panic!("the turn should have failed"),
+    }
+}
+
+#[test]
+fn a_stop_interrupts_the_turn_once_codex_names_it() {
+    let mut session = session();
+    session.turns.begin(4, None, None, None);
+    assert!(session.cancel().is_empty());
+    let effects = session.started(4, "turn-d");
+    assert!(matches!(effects.as_slice(), [Effect::Interrupt(id)] if id == "turn-d"));
+    let effects = session.interrupted("turn-d");
+    match ended(&effects) {
+        Some((4, TurnEnd::Completed(payload))) => {
+            assert_eq!(payload["stopReason"], "cancelled")
+        }
+        _ => panic!("the turn should have been cancelled"),
+    }
+    let late = notify(
+        &mut session,
+        "item/agentMessage/delta",
+        json!({
+            "threadId": "thread", "turnId": "turn-d", "itemId": "m", "delta": "late",
+        }),
+    );
+    assert!(late.is_empty());
+    assert!(notify(
+        &mut session,
+        "turn/completed",
+        turn("turn-d", "interrupted", Value::Null)
+    )
+    .is_empty());
+}
+
+#[test]
+fn work_codex_starts_itself_is_its_own_turn() {
+    let mut session = session();
+    let effects = notify(
+        &mut session,
+        "turn/started",
+        json!({ "threadId": "thread", "turn": { "id": "auto" } }),
+    );
+    assert!(matches!(effects.as_slice(), [Effect::WorkStarted]));
+    assert_eq!(session.turns.active().as_deref(), Some("auto"));
+    let effects = notify(
+        &mut session,
+        "turn/completed",
+        turn("auto", "completed", Value::Null),
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::WorkEnded(StopReason::EndTurn)]
+    ));
+}
+
+#[test]
+fn a_turn_ends_while_its_subagents_still_work() {
+    let mut session = session();
+    session.turns.begin(5, None, None, None);
+    session.started(5, "turn-e");
+    notify(
+        &mut session,
+        "item/completed",
+        json!({ "threadId": "thread", "turnId": "turn-e", "item": {
+        "type": "collabAgentToolCall", "id": "c", "tool": "spawnAgent", "status": "completed",
+        "senderThreadId": "thread", "receiverThreadIds": ["kid"], "prompt": "Look",
+        "agentsStates": {},
+    } }),
+    );
+    let effects = notify(
+        &mut session,
+        "turn/completed",
+        turn("turn-e", "completed", Value::Null),
+    );
+    assert!(matches!(ended(&effects), Some((5, TurnEnd::Completed(_)))));
+    notify(
+        &mut session,
+        "item/started",
+        json!({ "threadId": "thread", "item": {
+        "type": "subAgentActivity", "id": "a", "kind": "started", "agentThreadId": "kid", "agentPath": "/root/kid",
+    } }),
+    );
+    let effects = notify(
+        &mut session,
+        "turn/completed",
+        json!({ "threadId": "kid", "turn": { "id": "k", "status": "completed" } }),
+    );
+    assert_eq!(
+        updates(&effects)[0]["sessionUpdate"],
+        "subagent_state_update"
+    );
+    assert!(ended(&effects).is_none());
+}
+
+#[test]
+fn approvals_find_the_edit_they_are_about() {
+    let mut session = session();
+    notify(
+        &mut session,
+        "item/started",
+        json!({ "threadId": "thread", "turnId": "t", "item": {
+        "type": "fileChange", "id": "edit-1", "status": "inProgress",
+        "changes": [{ "path": "/nowhere/a.txt", "kind": { "type": "add" }, "diff": "x" }],
+    } }),
+    );
+    let Reply::Ask(question) = session.question(
+        "item/fileChange/requestApproval",
+        &json!({ "threadId": "thread", "turnId": "t", "itemId": "edit-1" }),
+    ) else {
+        panic!("an edit should be asked about");
+    };
+    assert_eq!(
+        question.request["toolCall"]["locations"],
+        json!([{ "path": "/nowhere/a.txt" }])
+    );
+    assert!(matches!(
+        session.question(
+            "item/tool/requestUserInput",
+            &json!({ "threadId": "thread" })
+        ),
+        Reply::PutQuestion
+    ));
+    assert!(matches!(
+        session.question("item/tool/call", &json!({})),
+        Reply::Refuse
+    ));
+}
+
+#[test]
+fn a_tool_server_approval_lands_on_the_call_waiting_for_it() {
+    let mut session = session();
+    notify(
+        &mut session,
+        "item/started",
+        json!({ "threadId": "thread", "item": {
+        "type": "mcpToolCall", "id": "call_1", "server": "s", "tool": "t", "status": "inProgress",
+        "arguments": {}, "result": null, "error": null,
+    } }),
+    );
+    let Reply::Ask(question) = session.question(
+        "mcpServer/elicitation/request",
+        &json!({
+            "threadId": "thread", "serverName": "s", "mode": "form", "message": "Run?",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": { "codex_approval_kind": "mcp_tool_call" },
+        }),
+    ) else {
+        panic!("a tool approval should be asked about");
+    };
+    assert_eq!(question.request["toolCall"]["toolCallId"], "call_1");
+}
+
+#[test]
+fn warnings_become_notices_and_failed_tool_servers_a_failed_call() {
+    let mut session = session();
+    session.starting_servers.insert("sikemux-tools".into());
+    let effects = notify(
+        &mut session,
+        "warning",
+        json!({ "threadId": "thread", "message": "Skills shortened" }),
+    );
+    let notice = updates(&effects)[0];
+    assert_eq!(notice["sessionUpdate"], "notice");
+    assert_eq!(notice["title"], "Skills shortened");
+    let effects = notify(
+        &mut session,
+        "mcpServer/startupStatus/updated",
+        json!({
+            "threadId": "thread", "name": "sikemux-tools", "status": "failed", "error": "spawn failed",
+        }),
+    );
+    let update = updates(&effects)[0];
+    assert_eq!(update["title"], "mcp__sikemux-tools__startup");
+    assert_eq!(update["status"], "failed");
+    assert!(notify(
+        &mut session,
+        "mcpServer/startupStatus/updated",
+        json!({
+            "threadId": "thread", "name": "sikemux-tools", "status": "failed", "error": "again",
+        })
+    )
+    .is_empty());
+}
+
+#[test]
+fn other_threads_do_not_move_the_chats_turns() {
+    let mut session = session();
+    let effects = notify(
+        &mut session,
+        "turn/started",
+        json!({ "threadId": "elsewhere", "turn": { "id": "x" } }),
+    );
+    assert!(effects.is_empty());
+    assert_eq!(session.turns.active(), None);
+}

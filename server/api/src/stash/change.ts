@@ -36,11 +36,12 @@ export async function shownItem(
   db: Kysely<Tables>,
   userId: string,
   id: string,
+  options: { previewEnabled?: boolean } = {},
 ): Promise<StashItem> {
   const row = await ownedItem(db, userId, id);
   if (row.attachments_missing > 0)
     throw notFound("That prompt is still receiving its attachments.");
-  return shownAs(db, row);
+  return shownAs(db, row, options);
 }
 
 /** A new note, or taken once it is used, with a prompt's attachments taken alongside it. */
@@ -49,6 +50,7 @@ export async function updateItem(
   userId: string,
   id: string,
   update: StashUpdate,
+  options: { previewEnabled?: boolean } = {},
 ): Promise<StashItem> {
   if (update.taken === false)
     throw badRequest("A taken item cannot be untaken.");
@@ -78,7 +80,7 @@ export async function updateItem(
     await announce(trx, userId, "stash.changed", id);
     return row;
   });
-  return shownAs(db, row);
+  return shownAs(db, row, options);
 }
 
 /** Deletes the account's item `id` with a prompt's attachments, answering the ids of those that had files. */

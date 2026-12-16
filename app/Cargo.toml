@@ -58,8 +58,8 @@ libc = "0.2"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 serde_json = "1"
 sha2 = "0.11"
-sikemux-agents = { path = "../crates/sikemux-agents" }
-sikemux-base = { path = "../crates/sikemux-base" }
+sikemux-accounts = { path = "../crates/sikemux-accounts" }
+sikemux-pages = { path = "../crates/sikemux-pages" }
 sikemux-calls = { path = "../crates/sikemux-calls" }
 sikemux-client = { path = "../crates/sikemux-client" }
 sikemux-corekit = { path = "../crates/sikemux-corekit" }

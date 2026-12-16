@@ -84,10 +84,10 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 fn starts_at_boot() -> Option<PathBuf> {
     #[cfg(windows)]
-    if sikemux_trust::service::auto_starts() {
+    if sikemux_trust_service::service::auto_starts() {
         return Some(PathBuf::from(format!(
             "Windows service ({})",
-            sikemux_trust::service::NAME
+            sikemux_trust_service::service::NAME
         )));
     }
     login_item::path(IDENTIFIER).filter(|path| path.exists())

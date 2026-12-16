@@ -25,9 +25,9 @@ use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
 use sikemux_calls::call;
-use sikemux_git::files::FileKind as CoreFileKind;
-use sikemux_git::files::FileKindsParams;
 use sikemux_markdown::paths::{normalized, parse, PathRef};
+use sikemux_view::files::FileKind as CoreFileKind;
+use sikemux_view::files::FileKindsParams;
 
 /// How long the names a screenful asks about are gathered before they go out as one ask.
 const GATHER: Duration = Duration::from_millis(16);

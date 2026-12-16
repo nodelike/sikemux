@@ -37,9 +37,11 @@ use super::connection::blocking;
 use super::drafts::Delivery;
 use super::{attachments, Core, CoreError, CoreResult};
 
+mod cache;
 mod deliver;
 mod words;
 
+use cache::*;
 pub(crate) use deliver::*;
 use words::*;
 
@@ -51,10 +53,19 @@ const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
 /// One page of the account's stash, newest first; by default only what has not been used.
 pub(crate) async fn list(core: &Core, params: ListParams) -> CoreResult<ShownStash> {
     if core.remote().signed_in_api().is_none() {
+        StashState::shared().locked().clear();
         return Ok(ShownStash::default());
     }
     let taken = params.taken.unwrap_or(StashTaken::False);
-    let list = page(core, taken, params.cursor.as_deref()).await?;
+    let started_gen = StashState::shared().locked().generation();
+    let mut list = page(core, taken, params.cursor.as_deref()).await?;
+    {
+        let mut state = StashState::shared().locked();
+        if taken == StashTaken::False {
+            state.filter_untaken(started_gen, &mut list.items);
+        }
+        state.remember_list(&list.items);
+    }
     let references: Vec<&str> = (list.items.iter())
         .flat_map(|item| item.links.iter().flatten())
         .map(|link| link.url.as_str())
@@ -151,7 +162,20 @@ fn item_path(id: &str) -> CoreResult<String> {
 }
 
 async fn item(core: &Core, id: &str) -> CoreResult<StashItem> {
-    as_host(core, Method::GET, &item_path(id)?, None).await
+    let fetched: StashItem = as_host(core, Method::GET, &item_path(id)?, None).await?;
+    StashState::shared().locked().remember_item(&fetched);
+    Ok(fetched)
+}
+
+async fn cached_or_fetch_item(core: &Core, id: &str) -> CoreResult<StashItem> {
+    if let Some(cached) = StashState::shared()
+        .locked()
+        .get_item(id)
+        .filter(is_complete_item)
+    {
+        return Ok(cached);
+    }
+    item(core, id).await
 }
 
 async fn take(core: &Core, id: &str) -> CoreResult<()> {
@@ -167,6 +191,18 @@ async fn take(core: &Core, id: &str) -> CoreResult<()> {
 
 /// Takes an item out of the account's stash for good, on every device.
 pub(crate) async fn remove(core: &Core, params: StashItemParams) -> CoreResult<()> {
+    let forgotten = {
+        let mut state = StashState::shared().locked();
+        state.clear_taken(&params.id);
+        state.forget_item(&params.id)
+    };
+    if let Some(dir) = core.config().attachment_dir.clone() {
+        let _ = blocking(move || {
+            remove_cached_files(&dir, &forgotten);
+            Ok(())
+        })
+        .await;
+    }
     host_request(core, Method::DELETE, &item_path(&params.id)?, None).await?;
     core.changed(What::Read(Topic::Stash));
     Ok(())
@@ -182,7 +218,7 @@ pub(crate) async fn see(core: &Core, params: SeeParams) -> CoreResult<StashSeen>
 
 /// The item's file, kept on this host for the person to open.
 pub(crate) async fn keep(core: &Core, params: StashItemParams) -> CoreResult<StashKept> {
-    let item = item(core, &params.id).await?;
+    let item = cached_or_fetch_item(core, &params.id).await?;
     if !has_file(&item) {
         return Err(CoreError::from("that item has no file"));
     }
@@ -193,7 +229,7 @@ pub(crate) async fn keep(core: &Core, params: StashItemParams) -> CoreResult<Sta
 
 /// A picture in the stash, in base64, for an app to show small.
 pub(crate) async fn picture(core: &Core, params: StashItemParams) -> CoreResult<PictureData> {
-    let item = item(core, &params.id).await?;
+    let item = cached_or_fetch_item(core, &params.id).await?;
     let mime = item.mime.clone().unwrap_or_default();
     if item.kind != StashKind::Image || !mime.starts_with("image/") {
         return Err(CoreError::from("that item is not a picture"));
@@ -204,7 +240,7 @@ pub(crate) async fn picture(core: &Core, params: StashItemParams) -> CoreResult<
     {
         return Err(CoreError::from("that picture is too large to show small"));
     }
-    let bytes = file(core, &item, MAX_PICTURE_BYTES).await?;
+    let bytes = file_cached(core, &item, MAX_PICTURE_BYTES).await?;
     Ok(PictureData {
         mime,
         data: STANDARD.encode(bytes),
@@ -213,12 +249,15 @@ pub(crate) async fn picture(core: &Core, params: StashItemParams) -> CoreResult<
 
 /// Puts a stash item in the draft of one of this host's chats, unsent, and marks it used; or
 /// with `draft` false only keeps its file where the chat's agent can read it.
-pub(crate) async fn attach(core: &Core, params: AttachStashParams) -> CoreResult<AttachedStash> {
+pub(crate) async fn attach(
+    core: &Arc<Core>,
+    params: AttachStashParams,
+) -> CoreResult<AttachedStash> {
     let non_agent = params.agent_id == sikemux_view::chat::START_COMPOSER;
     if !non_agent && core.workspaces().agent(&params.agent_id).is_none() {
         return Err(CoreError::from("that chat is no longer on this host"));
     }
-    let item = item(core, &params.id).await?;
+    let item = cached_or_fetch_item(core, &params.id).await?;
     if params.draft == Some(false) {
         let paths = files(core, &item).await?;
         return Ok(AttachedStash::new(params.agent_id, paths));
@@ -226,14 +265,35 @@ pub(crate) async fn attach(core: &Core, params: AttachStashParams) -> CoreResult
     let _delivering = Delivering::start(&item.id)
         .ok_or_else(|| CoreError::from("that item is already on its way to a chat"))?;
     let paths = into_draft(core, &item, &params.agent_id).await?;
-    take(core, &item.id).await?;
+    StashState::shared().locked().mark_taken_in_flight(&item.id);
     core.changed(What::Read(Topic::Stash));
+    let bg_core = core.clone();
+    let taken_id = item.id.clone();
+    tokio::spawn(async move {
+        match take(&bg_core, &taken_id).await {
+            Ok(()) => {
+                StashState::shared().locked().mark_taken_done(&taken_id);
+            }
+            Err(error) if error.to_string().contains("404") => {
+                StashState::shared().locked().mark_taken_done(&taken_id);
+            }
+            Err(error) => {
+                eprintln!("sikemux core: could not mark stash item {taken_id} taken: {error}");
+                StashState::shared().locked().clear_taken(&taken_id);
+                bg_core.changed(What::Read(Topic::Stash));
+            }
+        }
+    });
     Ok(AttachedStash::new(params.agent_id, paths))
 }
 
 /// Downloads the item's file, when it has one, and adds it with the item's words to the
 /// draft of `agent_id`'s chat.
-async fn into_draft(core: &Core, item: &StashItem, agent_id: &str) -> CoreResult<Vec<PathBuf>> {
+async fn into_draft(
+    core: &Arc<Core>,
+    item: &StashItem,
+    agent_id: &str,
+) -> CoreResult<Vec<PathBuf>> {
     let paths = files(core, item).await?;
     let key = sikemux_view::chat::chat_draft_key(agent_id);
     let said = match item.kind {
@@ -261,36 +321,64 @@ async fn into_draft(core: &Core, item: &StashItem, agent_id: &str) -> CoreResult
 }
 
 /// The item's files kept on this host: its own, or each of a prompt's.
-async fn files(core: &Core, item: &StashItem) -> CoreResult<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+async fn files(core: &Arc<Core>, item: &StashItem) -> CoreResult<Vec<PathBuf>> {
     match item.kind {
         StashKind::Prompt => {
-            for file in item.attachments.iter().flatten() {
-                paths.push(download(core, file).await?);
+            let attachments: Vec<StashItem> = item.attachments.iter().flatten().cloned().collect();
+            if attachments.is_empty() {
+                return Ok(Vec::new());
             }
+            if let [only] = attachments.as_slice() {
+                return Ok(vec![download(core, only).await?]);
+            }
+            let mut set = tokio::task::JoinSet::new();
+            for (index, file) in attachments.into_iter().enumerate() {
+                let core = core.clone();
+                set.spawn(async move {
+                    let path = download(&core, &file).await?;
+                    CoreResult::Ok((index, path))
+                });
+            }
+            let mut ordered = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                let pair = joined.map_err(|error| CoreError::from(error.to_string()))??;
+                ordered.push(pair);
+            }
+            ordered.sort_by_key(|(index, _)| *index);
+            Ok(ordered.into_iter().map(|(_, path)| path).collect())
         }
-        _ if has_file(item) => paths.push(download(core, item).await?),
-        _ => {}
+        _ if has_file(item) => Ok(vec![download(core, item).await?]),
+        _ => Ok(Vec::new()),
     }
-    Ok(paths)
 }
 
 /// The most a prompt's text can be, as the accounts server takes it.
 const MAX_PROMPT_CHARS: usize = 16_000;
 const MAX_PROMPT_FILES: usize = 20;
 
+struct PreparedUpload {
+    name: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
 /// Keeps what is written in `agent_id`'s draft, its files and the links it holds as one prompt
 /// in the Stash, and empties the draft.
 pub(crate) async fn stash_prompt(
-    core: &Core,
+    core: &Arc<Core>,
     params: StashPromptParams,
 ) -> CoreResult<StashedPrompt> {
+    if core.remote().signed_in_api().is_none() {
+        return Err(CoreError::from("this host is not signed in"));
+    }
+    let _stashing = Stashing::start(&params.agent_id)
+        .ok_or_else(|| CoreError::from("this prompt is already being stashed"))?;
     let key = sikemux_view::chat::chat_draft_key(&params.agent_id);
     let draft = core
         .drafts()
         .chat_draft(&params.agent_id)
         .ok_or_else(|| CoreError::from("there is nothing written to stash"))?;
-    let extra = draft.extra.unwrap_or_default();
+    let extra = draft.extra.clone().unwrap_or_default();
     let files: Vec<PathBuf> = extra.attachments.iter().map(PathBuf::from).collect();
     let links = extra
         .context
@@ -316,53 +404,196 @@ pub(crate) async fn stash_prompt(
             "a stashed prompt can carry at most 20 files",
         ));
     }
-    let body = json!({ "kind": "prompt", "text": text, "attachmentCount": files.len() });
-    let prompt: StashItem = as_host(core, Method::POST, "/v1/stash", Some(body)).await?;
-    for file in files {
-        upload(core, &prompt.id, file).await?;
-    }
+    let prepared = read_uploads(files).await?;
+    // Clear the draft ahead of network I/O so another stash trigger cannot read it twice and so
+    // a new message typed while uploading is not overwritten when the upload finishes.
     core.drafts().set(&key, String::new(), None)?;
-    super::drafts::changed(core, vec![key]);
+    super::drafts::changed(core, vec![key.clone()]);
+
+    let body = json!({ "kind": "prompt", "text": text, "attachmentCount": prepared.len() });
+    let mut prompt: StashItem = match as_host(core, Method::POST, "/v1/stash", Some(body)).await {
+        Ok(prompt) => prompt,
+        Err(error) => {
+            restore_draft_if_empty(core, &params.agent_id, &key, draft.text, draft.extra);
+            return Err(error);
+        }
+    };
+    let uploaded = match upload_all(core, &prompt.id, prepared).await {
+        Ok(uploaded) => uploaded,
+        Err(error) => {
+            if let Ok(path) = item_path(&prompt.id) {
+                let _ = host_request(core, Method::DELETE, &path, None).await;
+            }
+            restore_draft_if_empty(core, &params.agent_id, &key, draft.text, draft.extra);
+            return Err(error);
+        }
+    };
+    prompt.attachments = Some(uploaded);
+    StashState::shared().locked().remember_item(&prompt);
     core.changed(What::Read(Topic::Stash));
     Ok(StashedPrompt { id: prompt.id })
 }
 
-/// Sends one of a prompt's files to the Stash, as part of prompt `id`.
-async fn upload(core: &Core, id: &str, file: PathBuf) -> CoreResult<()> {
-    let read = file.clone();
-    let (bytes, mime) = blocking(move || {
-        let size = std::fs::metadata(&read)
-            .map_err(|error| CoreError::from(format!("{}: {error}", read.display())))?
-            .len();
-        if size > MAX_ITEM_BYTES {
-            return Err(CoreError::from(format!(
-                "{} is larger than the 25 MB a stash item can be",
-                read.display()
-            )));
+const MAX_STASH_NAME_UTF16: usize = 255;
+
+/// Encodes a filename for `x-stash-name` so `decodeURIComponent` on the accounts server
+/// recovers spaces and Unicode intact while meeting its 255 UTF-16 code unit and control-char rules.
+fn encode_stash_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    let base = if trimmed.is_empty() { "file" } else { trimmed };
+    let fitted = clamp_stash_name(base, MAX_STASH_NAME_UTF16);
+    let mut encoded = String::with_capacity(fitted.len());
+    for byte in fitted.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*byte as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(encoded, "%{byte:02X}");
+            }
         }
-        let bytes = std::fs::read(&read)
-            .map_err(|error| CoreError::from(format!("{}: {error}", read.display())))?;
-        let mime = crate::http::mime_of(&read).unwrap_or("application/octet-stream");
-        Ok((bytes, mime.to_owned()))
+    }
+    encoded
+}
+
+fn clamp_stash_name(name: &str, max_utf16: usize) -> String {
+    if name.encode_utf16().count() <= max_utf16 {
+        return name.to_owned();
+    }
+    let ext = name
+        .rfind('.')
+        .filter(|&dot| dot > 0 && dot + 1 < name.len())
+        .and_then(|dot| name.get(dot..))
+        .filter(|ext| ext.encode_utf16().count() <= 32);
+    let budget = max_utf16.saturating_sub(ext.map_or(0, |ext| ext.encode_utf16().count()));
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in name.chars() {
+        let len = ch.len_utf16();
+        if used + len > budget {
+            break;
+        }
+        out.push(ch);
+        used += len;
+    }
+    if let Some(ext) = ext {
+        out.push_str(ext);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "file".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn restore_draft_if_empty(
+    core: &Core,
+    agent_id: &str,
+    key: &str,
+    text: String,
+    extra: Option<sikemux_view::chat::DraftExtra>,
+) {
+    let still_empty = core.drafts().chat_draft(agent_id).is_none_or(|current| {
+        current.text.is_empty() && current.extra.as_ref().is_none_or(|extra| extra.is_empty())
+    });
+    if still_empty && core.drafts().set(key, text, extra).is_ok() {
+        super::drafts::changed(core, vec![key.to_owned()]);
+    }
+}
+
+async fn read_uploads(files: Vec<PathBuf>) -> CoreResult<Vec<PreparedUpload>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    blocking(move || {
+        let mut prepared = Vec::with_capacity(files.len());
+        for file in files {
+            let size = std::fs::metadata(&file)
+                .map_err(|error| CoreError::from(format!("{}: {error}", file.display())))?
+                .len();
+            if size > MAX_ITEM_BYTES {
+                return Err(CoreError::from(format!(
+                    "{} is larger than the 25 MB a stash item can be",
+                    file.display()
+                )));
+            }
+            let bytes = std::fs::read(&file)
+                .map_err(|error| CoreError::from(format!("{}: {error}", file.display())))?;
+            let mime = crate::http::mime_of(&file)
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let name = file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_owned());
+            prepared.push(PreparedUpload { name, mime, bytes });
+        }
+        Ok(prepared)
     })
-    .await?;
-    let name = file
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_owned());
+    .await
+}
+
+async fn upload_all(
+    core: &Arc<Core>,
+    prompt_id: &str,
+    prepared: Vec<PreparedUpload>,
+) -> CoreResult<Vec<StashItem>> {
+    if prepared.is_empty() {
+        return Ok(Vec::new());
+    }
+    if prepared.len() == 1 {
+        return match prepared.into_iter().next() {
+            Some(one) => Ok(vec![upload(core, prompt_id, one).await?]),
+            None => Ok(Vec::new()),
+        };
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (index, file) in prepared.into_iter().enumerate() {
+        let core = core.clone();
+        let id = prompt_id.to_owned();
+        set.spawn(async move {
+            let kept = upload(&core, &id, file).await?;
+            CoreResult::Ok((index, kept))
+        });
+    }
+    let mut ordered = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        let pair = joined.map_err(|error| CoreError::from(error.to_string()))??;
+        ordered.push(pair);
+    }
+    ordered.sort_by_key(|(index, _)| *index);
+    Ok(ordered.into_iter().map(|(_, item)| item).collect())
+}
+
+/// Sends one of a prompt's files to the Stash, as part of prompt `id`, and warms the local
+/// disk cache with its bytes so taking the prompt back into a composer hits disk immediately.
+async fn upload(core: &Core, id: &str, file: PreparedUpload) -> CoreResult<StashItem> {
+    let cache_bytes = file.bytes.clone();
     let upload = Upload {
-        bytes,
-        content_type: mime,
+        bytes: file.bytes,
+        content_type: file.mime,
         headers: vec![
-            (
-                "x-stash-name",
-                url::form_urlencoded::byte_serialize(name.as_bytes()).collect(),
-            ),
+            ("x-stash-name", encode_stash_name(&file.name)),
             ("x-stash-prompt", id.to_owned()),
         ],
     };
-    host_send(core, Method::POST, "/v1/stash", Some(upload)).await?;
-    Ok(())
+    let response = host_send(core, Method::POST, "/v1/stash", Some(upload)).await?;
+    let kept: StashItem = response
+        .json()
+        .await
+        .map_err(|error| CoreError::from(format!("the accounts server answered badly: {error}")))?;
+    if let Some(dir) = core.config().attachment_dir.clone() {
+        let kept_id = kept.id.clone();
+        let _ = blocking(move || {
+            write_cached_file(&dir, &kept_id, &cache_bytes);
+            Ok(())
+        })
+        .await;
+    }
+    Ok(kept)
 }
 
 fn has_file(item: &StashItem) -> bool {
@@ -416,10 +647,32 @@ async fn download(core: &Core, item: &StashItem) -> CoreResult<PathBuf> {
         .attachment_dir
         .clone()
         .ok_or_else(|| CoreError::from("this host has nowhere to keep files"))?;
-    let bytes = file(core, item, MAX_ITEM_BYTES).await?;
+    let bytes = file_cached(core, item, MAX_ITEM_BYTES).await?;
     let name = item.name.clone().unwrap_or_default();
     let mime = item.mime.clone().unwrap_or_default();
     blocking(move || attachments::save_bytes(&dir, &name, &mime, &bytes)).await
+}
+
+/// Reads the item's bytes from the local stash cache when present; otherwise fetches them from the
+/// accounts server and populates the cache.
+async fn file_cached(core: &Core, item: &StashItem, most: u64) -> CoreResult<Vec<u8>> {
+    if let Some(dir) = core.config().attachment_dir.clone() {
+        let id = item.id.clone();
+        if let Ok(Some(cached)) = blocking(move || Ok(read_cached_file(&dir, &id, most))).await {
+            return Ok(cached);
+        }
+    }
+    let bytes = file(core, item, most).await?;
+    if let Some(dir) = core.config().attachment_dir.clone() {
+        let id = item.id.clone();
+        let copy = bytes.clone();
+        let _ = blocking(move || {
+            write_cached_file(&dir, &id, &copy);
+            Ok(())
+        })
+        .await;
+    }
+    Ok(bytes)
 }
 
 /// The item's file, refused once it runs past `most` bytes.
@@ -442,4 +695,24 @@ async fn file(core: &Core, item: &StashItem, most: u64) -> CoreResult<Vec<u8>> {
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_stash_name, encode_stash_name, MAX_STASH_NAME_UTF16};
+
+    #[test]
+    fn encode_stash_name_uses_percent_20_strips_controls_and_clamps_preserving_extension() {
+        assert_eq!(
+            encode_stash_name("Dushyant recording (1).mp3"),
+            "Dushyant%20recording%20%281%29.mp3"
+        );
+        assert_eq!(encode_stash_name("  \n\t\x00  "), "file");
+        assert_eq!(encode_stash_name("track\r\nname.mp3"), "trackname.mp3");
+
+        let long = format!("{}.mp3", "a".repeat(300));
+        let clamped = clamp_stash_name(&long, MAX_STASH_NAME_UTF16);
+        assert!(clamped.ends_with(".mp3"));
+        assert!(clamped.encode_utf16().count() <= MAX_STASH_NAME_UTF16);
+    }
 }

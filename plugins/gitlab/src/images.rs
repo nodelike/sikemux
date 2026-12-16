@@ -1,67 +1,38 @@
-// Avatars and pictures GitLab shows beside its text. The window only draws
-// images the app holds itself, so each is fetched here and handed over as a
-// `data:` address. A token only ever goes to its own account's server.
-
 use std::path::Path;
 
 use reqwest::Url;
-use sikemux_plugin_api::account::{as_account, chosen};
+use sikemux_plugin_api::account::as_account;
 use sikemux_plugin_api::codehost::asks::ImageRef;
 use sikemux_plugin_api::images;
-use sikemux_plugin_api::store::Accounts;
-use sikemux_plugin_api::Service;
 
-use crate::client::{self, Session};
-use crate::config::{self, Account};
-use crate::error::{Gitlab, GitlabError, GitlabResult};
+use crate::client;
+use crate::error::GitlabResult;
 
-/// Whether an image may be fetched, and if so with which account's token: only
-/// an account on the image's own server sends one. Gravatar and GitLab's own
-/// image hosts need none.
-fn access<'a>(url: &Url, accounts: &'a [Account]) -> Option<Option<&'a Account>> {
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return None;
-    }
-    let host = url.host_str()?;
-    let with_port = match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
-    };
-    if let Some(account) = accounts.iter().find(|account| account.host == with_port) {
-        return Some(Some(account));
-    }
-    let public = host == "gitlab.com"
+fn is_public(_url: &Url, host: &str) -> bool {
+    host == "gitlab.com"
         || host.ends_with(".gitlab-static.net")
         || host == "secure.gravatar.com"
-        || host == "www.gravatar.com";
-    public.then_some(None)
+        || host == "www.gravatar.com"
 }
 
 pub async fn image(data_dir: &Path, input: ImageRef) -> GitlabResult<String> {
-    let refused = || GitlabError::BadArg("that is not an image GitLab serves".into());
-    let url = Url::parse(&input.url).map_err(|_| refused())?;
-    let chosen = chosen();
-    let mut accounts = config::load(data_dir)?.in_order();
-    accounts.sort_by_key(|account| Some(&account.id) != chosen.as_ref());
-    let accounts = &accounts;
-    let response = images::follow(&client::HTTP, url, move |url, request| async move {
-        let Some(owner) = access(&url, accounts).ok_or_else(refused)? else {
-            return Ok(request);
-        };
-        let session = as_account(Some(owner.id.clone()), Session::current(data_dir)).await?;
-        Ok(request.bearer_auth(&session.token))
-    })
-    .await?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(Gitlab::refused(status, &[], None));
-    }
-    images::read_image(response).await
+    images::fetch_for_host(
+        &client::HTTP,
+        data_dir,
+        &input.url,
+        is_public,
+        move |owner, request| async move {
+            let session = as_account(Some(owner), client::current_session(data_dir)).await?;
+            Ok(request.bearer_auth(&session.token))
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Account;
 
     fn on(host: &str) -> Account {
         Account {
@@ -74,7 +45,7 @@ mod tests {
     }
 
     fn token_for(raw: &str, accounts: &[Account]) -> Option<Option<String>> {
-        access(&Url::parse(raw).expect("parses"), accounts)
+        images::match_host_account(&Url::parse(raw).expect("parses"), accounts, is_public)
             .map(|owner| owner.map(|account| account.id.clone()))
     }
 

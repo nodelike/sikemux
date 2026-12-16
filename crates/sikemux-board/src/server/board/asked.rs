@@ -91,8 +91,35 @@ impl Card {
         self.at
     }
 
+    pub fn updated_at(&self) -> u64 {
+        self.updated_at
+    }
+
     pub fn asked(&self) -> Option<&Asked> {
         self.asked.as_ref()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.status == CardStatus::Done || self.dropped.is_some()
+    }
+
+    /// Whether the card originated from a person request rather than an agent or automated source
+    /// (triggers, CI failures, or drift audits).
+    pub fn is_person_requested(&self, board: &Board) -> bool {
+        self.asked.is_some()
+            || (self.created_by.is_none()
+                && self.trigger.is_none()
+                && self.ci.is_empty()
+                && !board.audits.has_card(self.id))
+    }
+
+    /// The short title shown for this card: the named ask title when present, else `card.title`.
+    pub fn display_title(&self) -> &str {
+        self.asked
+            .as_ref()
+            .and_then(|asked| asked.name.as_deref())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.title)
     }
 
     /// When it was done or dropped, else when it last changed.

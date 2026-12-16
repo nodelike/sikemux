@@ -1,8 +1,3 @@
-//! The core's methods a client calls by name, as types: each method's marker, what it takes
-//! and what it answers. A client in Rust calls them typed without linking the core, which
-//! keeps only what each method runs.
-
-/// Declares methods as `"method" Marker (Params) -> Answer;`.
 macro_rules! calls {
     ($($name:literal $marker:ident ($takes:ty) -> $gives:ty;)*) => {
         $(
@@ -31,6 +26,7 @@ pub mod baton;
 pub mod board;
 pub mod browser_profiles;
 pub mod browser_stream;
+pub mod bug_reports;
 pub mod call;
 pub mod chat;
 pub mod chat_find;
@@ -43,7 +39,6 @@ pub mod desktop;
 pub mod diagnosis;
 pub mod diagrams;
 pub mod drafts;
-pub mod edits;
 pub mod faces;
 pub mod git;
 pub mod harness;
@@ -90,6 +85,7 @@ pub mod spare;
 pub mod ssh;
 pub mod stash;
 pub mod streams;
+pub mod swarm_safety;
 pub mod tasks;
 pub mod themes;
 pub mod triage;
@@ -102,7 +98,6 @@ pub mod wallpaper;
 pub mod workspace;
 pub mod worktree;
 
-/// One method of the core.
 pub trait Call {
     const METHOD: &'static str;
     type Params;

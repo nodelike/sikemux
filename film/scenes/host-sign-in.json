@@ -1,0 +1,70 @@
+[
+  {
+    "when": "signed in to",
+    "steps": [
+      {
+        "say": "Antigravity answers on temple again, so the work there is running.",
+        "perSecond": 60
+      }
+    ]
+  },
+  {
+    "when": "checkout tests on temple",
+    "steps": [
+      {
+        "say": "Antigravity on temple says its sign-in has expired, so the worker cannot start there.",
+        "perSecond": 60
+      },
+      {
+        "tool": "mcp__sikemux-tools__sign_in",
+        "call": "plugins.signin",
+        "input": {
+          "harnesses": ["antigravity"],
+          "host": "temple",
+          "reauth": true,
+          "why": "to run the checkout tests on temple"
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "linter on temple",
+    "steps": [
+      {
+        "say": "temple has no OpenCode yet, so the worker cannot start there.",
+        "perSecond": 60
+      },
+      {
+        "tool": "mcp__sikemux-tools__sign_in",
+        "call": "plugins.signin",
+        "input": {
+          "harnesses": ["opencode"],
+          "host": "temple",
+          "why": "to run the linter on temple"
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "type check on temple",
+    "steps": [
+      {
+        "say": "Antigravity on temple wants a fresh sign-in before the type check can start there.",
+        "perSecond": 60
+      },
+      {
+        "tool": "mcp__sikemux-tools__sign_in",
+        "call": "plugins.signin",
+        "input": {
+          "harnesses": ["antigravity"],
+          "host": "temple",
+          "reauth": true,
+          "why": "to run the type check on temple"
+        },
+        "ms": 400
+      }
+    ]
+  }
+]

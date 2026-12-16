@@ -12,6 +12,7 @@ pub(super) struct World {
     pub(super) work: PathBuf,
     pub(super) home: PathBuf,
     pub(super) scenes: PathBuf,
+    pub(super) fallback_scenes: Option<PathBuf>,
     pub(super) project: Option<(String, PathBuf)>,
     pub(super) chat: Option<String>,
     /// The chats the scene opened, by the name it gave each.
@@ -229,6 +230,7 @@ impl World {
                 .scene
                 .parent()
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+            fallback_scenes: args.scenes_dir.clone(),
             project: None,
             chat: None,
             named: std::collections::HashMap::new(),
@@ -595,11 +597,15 @@ impl World {
         (self.named.get(name).cloned()).ok_or_else(|| anyhow!("no chat named {name}"))
     }
 
+    fn scene_path(&self, rel: &str) -> PathBuf {
+        resolve_scene_path(&self.scenes, self.fallback_scenes.as_deref(), rel)
+    }
+
     pub(super) fn take(&mut self, step: &Step) -> anyhow::Result<bool> {
         match step.verb.as_str() {
             "project" => {
                 let name = step.text(0)?.to_owned();
-                let from = self.scenes.join(step.text(1)?);
+                let from = self.scene_path(step.text(1)?);
                 let remote = step.text(2).ok().or(self.origin.as_deref());
                 let path = self.add_project(&name, Some(&from), remote)?;
                 if self.project.is_none() {
@@ -628,6 +634,7 @@ impl World {
             "saved" => self.save_chat_on(step.text(0)?, step.text(1)?)?,
             "project-on" => self.project_on_host(step.text(0)?, step.text(1)?, step.text(2)?)?,
             "chat-on" => self.chat_on_host(step.text(0)?, step.text(1)?)?,
+            "claude-on" => self.claude_on_host(step.text(0)?)?,
             "asleep" => self.freeze(step.text(0)?)?,
             "orgrole" => self.org_change("role", step.text(0)?, step.text(1)?)?,
             "orgplan" => self.org_change("plan", step.text(0)?, step.text(1)?)?,
@@ -730,13 +737,13 @@ impl World {
                         message_id: None,
                         text: match step.text(0)? {
                             file if file.ends_with(".txt") => {
-                                std::fs::read_to_string(self.scenes.join(file))?
+                                std::fs::read_to_string(self.scene_path(file))?
                             }
                             text => text.to_owned(),
                         },
                         paths: (1..)
                             .map_while(|at| step.text(at).ok())
-                            .map(|path| self.scenes.join(path).to_string_lossy().into_owned())
+                            .map(|path| self.scene_path(path).to_string_lossy().into_owned())
                             .collect(),
                         context: Vec::new(),
                     }),
@@ -781,7 +788,7 @@ impl World {
                 let (_, path) = self.project()?.clone();
                 let applied = sikemux_process::user_environment::command("git")
                     .arg("apply")
-                    .arg(self.scenes.join(step.text(0)?))
+                    .arg(self.scene_path(step.text(0)?))
                     .current_dir(&path)
                     .status()?;
                 if !applied.success() {
@@ -789,10 +796,10 @@ impl World {
                 }
             }
             "page" => {
-                let pages = self.work.join("data").join(sikemux_base::pages::FOLDER);
+                let pages = self.work.join("data").join(sikemux_pages::FOLDER);
                 std::fs::create_dir_all(&pages)?;
                 std::fs::copy(
-                    self.scenes.join(step.text(1)?),
+                    self.scene_path(step.text(1)?),
                     pages.join(format!("{}.html", step.text(0)?)),
                 )?;
             }
@@ -818,12 +825,51 @@ impl World {
                     step.text(0)?
                 );
             }
+            "work-request" => {
+                let name = step.text(0)?;
+                let page = match (step.text(5), step.text(6)) {
+                    (Ok(file), Ok(title)) => vec![sikemux_accounts::peer::ForwardedPageBlob {
+                        id: teammates::request_id(file, title),
+                        title: title.to_owned(),
+                        html: std::fs::read_to_string(self.scene_path(file))?,
+                    }],
+                    _ => Vec::new(),
+                };
+                let listed = |words: &str| -> Vec<String> {
+                    (words.split(',').map(str::trim))
+                        .filter(|word| !word.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                };
+                let asked = teammates::WorkAsked {
+                    title: step.text(2)?.to_owned(),
+                    details: step.text(3)?.to_owned(),
+                    agent: Some(step.text(1)?.to_owned()).filter(|agent| agent != "-"),
+                    files: listed(step.text(4).unwrap_or_default()),
+                    pages: page,
+                };
+                self.teammate_sends(name, |teammates, core| {
+                    self.runtime
+                        .block_on(teammates.request_work(core, name, &asked))
+                })?;
+            }
+            "work-status" => {
+                let name = step.text(0)?;
+                let status = teammates::work_status(step.text(1)?, step.text(2)?.parse().ok())?;
+                let title = step.text(3)?;
+                let note = step.text(4).ok().map(str::to_owned);
+                self.teammate_sends(name, |teammates, core| {
+                    let said =
+                        teammates.report_work(core, name, title, status.clone(), note.clone());
+                    self.runtime.block_on(said)
+                })?;
+            }
             "core" => {
                 let (_, path) = self.project()?.clone();
                 let path = sikemux_process::files::real_path(&path).unwrap_or(path);
                 let params = match step.text(1)? {
                     file if file.ends_with(".json") => {
-                        std::fs::read_to_string(self.scenes.join(file))?
+                        std::fs::read_to_string(self.scene_path(file))?
                     }
                     text => text.to_owned(),
                 };
@@ -860,6 +906,31 @@ pub(super) fn session_id(seed: usize) -> String {
 }
 
 /// Claude's usage answer, with each window's `resetsInMinutes` turned into when it resets.
+impl World {
+    /// Has the teammate `name` send the core something over the peer link. The core holds a
+    /// teammate's first send until the person lets them in, so the film lets them in and they
+    /// send again.
+    fn teammate_sends(
+        &self,
+        name: &str,
+        send: impl Fn(&Teammates, &CoreClient) -> anyhow::Result<Result<(), String>>,
+    ) -> anyhow::Result<()> {
+        let teammates = (self.teammates.as_ref())
+            .context("only a scene on a recorded team has teammates to send work")?;
+        let Err(held) = send(teammates, &self.client)? else {
+            return Ok(());
+        };
+        if !held.starts_with("Waiting for") {
+            bail!("the core refused what {name} sent: {held}");
+        }
+        let (org, member) = teammates.member(name)?;
+        let let_in = json!({ "org": org, "member": member, "allow": true, "name": name });
+        self.call("setTeammateAskTrust", let_in)?;
+        send(teammates, &self.client)?
+            .map_err(|held| anyhow!("the core refused what {name} sent: {held}"))
+    }
+}
+
 /// Copies a recorded team account into the world before its core starts, with its teammates'
 /// boards heard just now. A dev core keeps its host key in a file named for its socket's path,
 /// and trusts the recorded account only beside that key.
@@ -1045,14 +1116,14 @@ fn setting(key: &str, value: &Value) -> Vec<(&'static str, Value)> {
 }
 
 /// The `.claude.json` a Claude login leaves, which the core reads to know an account is signed in.
-fn signed_in(account: &str) -> String {
+pub(super) fn signed_in(account: &str) -> String {
     json!({ "oauthAccount": { "accountUuid": account } }).to_string()
 }
 
 /// A signed-out agent CLI, such as agy, opens its sign-in page with `open`, which would land
 /// in the person's own browser: the world's `open` goes nowhere.
 const SIGNED_OUT: &str = r#"
-if [ "$1 $2" = 'acp --login' ]; then
+if [ "$1" = login ]; then
   printf 'Open this page to sign in to your Google account:\n\n  https://accounts.example.com/o/oauth2/v2/auth?response_type=code&client_id=stand-in&redirect_uri=https%%3A%%2F%%2Fexample.com%%2Fcallback&scope=openid+email+profile\n\nPaste the code it gives you: '
   read -r code
   [ "$code" = 0000 ] && echo 'Login closed.' && exit 0

@@ -1,34 +1,13 @@
 use crate::params::given;
 use serde::{Deserialize, Serialize};
 pub use sikemux_plugin_api::codehost::PullState;
-use sikemux_view::chat::TriggerWhen;
 use sikemux_view::inbox::InboxRecording;
 use sikemux_view::playbook::RoleRoute;
-use sikemux_view::slice::Collect;
 use sikemux_view::slice::Decision;
-use sikemux_view::slice::Gate;
 use sikemux_view::slice::GoalRule;
-use sikemux_view::slice::NamedFile;
-use sikemux_view::slice::ReportEvery;
 use sikemux_view::slice::SliceState;
-use sikemux_view::slice::Spot;
 use sikemux_view::turn::Landed;
 use sikemux_view::workspace::PullChecks;
-use sikemux_wire::protocol::PermissionMode;
-
-/// The chat a goal's button acts on.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatGoalParams {
-    pub agent_id: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GoalReportsParams {
-    pub project: String,
-    pub id: u64,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,26 +43,19 @@ pub enum Tracker {
     Linear,
 }
 
-/// The Jira or Linear ticket the person put a card on the board for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardTicket {
     pub key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// What the ticket is in its tracker, such as Epic, Story or Bug.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     pub provider: Tracker,
-    /// The status last put on the ticket in its tracker, so each change goes
-    /// there once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub synced: Option<CardStatus>,
-    /// Why the last change did not reach the ticket.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_note: Option<String>,
-    /// Its tracker closed it while its slice had not landed, where the person
-    /// lands slices, so the person decides what that means.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub done_unlanded: bool,
 }
@@ -99,7 +71,6 @@ pub struct BoardCard {
     pub owner: Option<String>,
     pub owner_name: Option<String>,
     pub owner_cli: Option<String>,
-    /// The model provider paying for the owner's turns, when not its own account.
     pub paid_by: Option<String>,
     pub team: Option<String>,
     pub team_name: Option<String>,
@@ -110,55 +81,38 @@ pub struct BoardCard {
     pub created_by_name: String,
     pub result: Option<String>,
     pub ticket: Option<CardTicket>,
-    /// The ticket of the nearest card above it that has one, which it is filed under.
     pub ticket_above: Option<String>,
     pub column: BoardColumn,
-    /// The question of its owner's it waits on the person to answer, by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
-    /// Browser recordings.
     pub recordings: Vec<InboxRecording>,
-    /// It sits at the top of the board with an agent working it or a card under it, as a chat
-    /// started from Home does.
     #[serde(default)]
     pub is_goal: bool,
-    /// A short name its summary gave a goal whose title is only its prompt cut short.
     #[serde(default)]
     pub display_title: Option<String>,
-    /// For a goal, how it stands, as its column does.
     #[serde(default)]
     pub goal_state: Option<SliceState>,
-    /// Every slice left in the goal lost its owner, so it isn't moving: the person's inbox says so.
     #[serde(default)]
     pub goal_stalled: bool,
-    /// For a goal, what it decided, oldest first, retired ones too.
     pub decisions: Vec<Decision>,
-    /// For a goal, rules only its own agents follow, oldest first, retired
-    /// ones too.
     pub rules: Vec<GoalRule>,
-    /// Its ticket or trigger arriving again while it was open, oldest first.
     pub arrivals: Vec<Arrival>,
     pub at: u64,
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped: Option<CardDropped>,
-    /// The commits its owner made while on it, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commits: Vec<CardCommit>,
-    /// The pull requests those commits went up in, as the code host last told.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulls: Vec<CardPull>,
 }
 
-/// A task ended without being done. Undo puts it back as it stood.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardDropped {
     pub at: u64,
     pub by: DroppedBy,
-    /// Why, in a few words.
     pub why: String,
-    /// The task that took its place, by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead: Option<u64>,
 }
@@ -167,12 +121,8 @@ pub struct CardDropped {
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum DroppedBy {
     Person,
-    /// The board, for a task nobody touched for a week.
     Board,
-    Agent {
-        id: String,
-        name: String,
-    },
+    Agent { id: String, name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +131,6 @@ pub struct CardCommit {
     pub sha: String,
     pub subject: String,
     pub at: u64,
-    /// Whether it is on the project's branch, not only on a checkout or branch of its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub landed: bool,
 }
@@ -193,14 +142,11 @@ pub struct CardPull {
     pub title: String,
     pub url: String,
     pub state: PullState,
-    /// How the checks on its newest commit stand, while it is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<PullChecks>,
-    /// When it merged or closed, else when the code host was last asked.
     pub at: u64,
 }
 
-/// Where a board shows a card: `needs` holds the cards waiting on the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BoardColumn {
@@ -216,17 +162,13 @@ pub struct ProjectBoard {
     pub project: String,
     pub cards: Vec<BoardCard>,
     pub settings: BoardSettings,
-    /// What could not be done of what the person asked, a line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
-    /// The triggers that add cards to it when their time comes, soonest first.
     pub triggers: Vec<sikemux_view::chat::ChatTrigger>,
-    /// When its drift audits run and what the latest found; none when it never had any.
     #[serde(default)]
     pub audit: Option<sikemux_view::audit::AuditView>,
 }
 
-/// The project a board call is about, by its absolute path.
 #[derive(Serialize, Deserialize)]
 pub struct BoardParams {
     pub project: String,
@@ -241,10 +183,8 @@ pub struct BoardAddParams {
     pub details: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<String>,
-    /// One sentence saying what it changes, which makes it a slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promise: Option<String>,
-    /// The goal's assertions it fulfils, as a slice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asserts: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,56 +193,21 @@ pub struct BoardAddParams {
     pub depends_on: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<BoardTicketParams>,
-    /// The agent in this project that holds it at once, such as the one
-    /// started to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
 }
 
-/// The Jira or Linear ticket a card is put on the board for.
 #[derive(Serialize, Deserialize)]
 pub struct BoardTicketParams {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// What the ticket is in its tracker, such as Epic, Story or Bug.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Jira when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<Tracker>,
 }
 
-/// A ticket the person puts on a project's board, with the tickets under it and the keys
-/// of the tickets it waits on and holds up.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BoardAddTicketParams {
-    pub project: String,
-    pub title: String,
-    #[serde(default)]
-    pub details: String,
-    pub ticket: BoardTicketParams,
-    #[serde(default)]
-    pub subtasks: Vec<BoardTicketCard>,
-    #[serde(default)]
-    pub blocked_by: Vec<String>,
-    #[serde(default)]
-    pub blocks: Vec<String>,
-}
-
-/// A ticket under the one put on the board, made a card under its card.
-#[derive(Serialize, Deserialize)]
-pub struct BoardTicketCard {
-    pub title: String,
-    #[serde(default)]
-    pub details: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket: Option<BoardTicketParams>,
-}
-
-/// Stops teammates' agents asking about a project's tasks, or lets them again: everyone, or the
-/// one person `member` names.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeammateAskingParams {
@@ -323,7 +228,6 @@ pub struct SetTeammateAskTrustParams {
     pub name: Option<String>,
 }
 
-/// What the person changes of a card; what it leaves out stays as it is.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardUpdateParams {
@@ -335,118 +239,67 @@ pub struct BoardUpdateParams {
     pub details: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<String>,
-    /// One sentence saying what it changes, which makes it a slice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promise: Option<String>,
-    /// The goal's assertions it fulfils, as a slice; the person alone takes
-    /// one off a slice that has started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asserts: Option<Vec<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<CardStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
-    /// The cards it waits on, none to wait on nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depends_on: Option<Vec<u64>>,
-    /// The card it goes under, 0 for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<u64>,
-    /// Puts a dropped task back as it stood.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undrop: bool,
-    /// The person opened the finished task.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opened: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct BoardCardParams {
-    pub project: String,
-    pub id: u64,
-}
-
-/// Work that arrived again for a card that already held it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Arrival {
-    /// The ticket's, trigger's or CI failure's title.
     pub title: String,
-    /// What came with it, such as a webhook's request or what CI printed, cut
-    /// to what a card keeps.
     pub details: String,
     pub at: u64,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuditEveryParams {
-    pub project: String,
-    /// An `every` of an hour or more, or `daily`; none stops them.
-    #[serde(default)]
-    pub every: Option<TriggerWhen>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuditNowParams {
-    pub project: String,
-}
-
 pub const DEFAULT_SLOTS: u32 = 2;
 
-/// Who passes a slice's Landed gate in a project, and so whether anything
-/// lands before the person says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Landing {
-    /// Sikemux, once the slice's commits are on the branch; Auto merges its
-    /// pull request itself once its checks pass and its reviewer approves.
     #[default]
     Core,
-    /// The person: nothing counts as landed until they pass it, and Auto
-    /// leaves its pull request open for them to merge.
     Person,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewerChoice {
-    /// The app's launcher it starts with, which must run another CLI than
-    /// the card's builder.
     pub launcher: String,
     pub provider: Option<String>,
     pub model: Option<String>,
 }
 
-/// How a project's board runs on its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BoardSettings {
     pub auto: bool,
-    /// How many of Auto's agents work at once.
     pub slots: u32,
-    /// The app's launcher Auto's agents start with; none for the first that works.
     pub launcher: Option<String>,
-    /// The connected provider its agents run on in place of their own accounts.
     pub provider: Option<String>,
     pub model: Option<String>,
     pub landing: Landing,
-    /// What counts as landed, as the person set it; none reads it from the project's history.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub landed: Option<Landed>,
-    /// Who reviews each change before it merges; none for any signed-in
-    /// agent on another CLI than its builder's.
     pub reviewer: Option<ReviewerChoice>,
-    /// Whole dollars a chat spends in the project between each notice to the person.
     pub spend_ceiling: Option<u32>,
-    /// The linked hosts cards go to past this host's places, by key, the first with room first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
-    /// The org whose members read the board, by its id; none while only its owner does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_with: Option<String>,
-    /// Project overrides for semantic worker role routing (`agent_spawn` `role`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub role_routes: Vec<RoleRoute>,
 }
@@ -470,7 +323,6 @@ impl Default for BoardSettings {
     }
 }
 
-/// Shares a project's board with one org the account is in, in place of any other.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareProjectParams {
@@ -480,7 +332,6 @@ pub struct ShareProjectParams {
     pub children: Option<Vec<String>>,
 }
 
-/// Pauses or resumes sharing on an already-shared project without losing its org or child repos.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetSharePausedParams {
@@ -488,7 +339,6 @@ pub struct SetSharePausedParams {
     pub paused: bool,
 }
 
-/// Persistently dismisses a local share suggestion for one repository in one org.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DismissShareSuggestionParams {
@@ -505,8 +355,6 @@ pub struct RequestOrgRepoApprovalParams {
     pub repo: Option<String>,
 }
 
-/// What the person changes of how a project's board runs on its own; what it leaves out
-/// stays as it is, and a null clears it.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardSettingsParams {
@@ -571,29 +419,10 @@ pub struct BoardReviewerParams {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DecideParams {
-    pub project: String,
-    pub card: u64,
-    /// The decision to correct or retire; none to record a new one.
-    pub decision: Option<u64>,
-    pub text: Option<String>,
-    pub why: Option<String>,
-    #[serde(default)]
-    pub retire: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supersedes: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct OverruleParams {
     pub project: String,
-    /// The goal whose log keeps the decision; none for its project's own log.
     pub goal: Option<u64>,
     pub decision: u64,
-    /// What the person wants instead, when they said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead: Option<String>,
 }
@@ -604,113 +433,4 @@ pub struct UndoOverruleParams {
     pub project: String,
     pub goal: Option<u64>,
     pub decision: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnswerCommandParams {
-    pub project: String,
-    pub card: u64,
-    pub assertion: u64,
-    /// The command the person saw, which an answer holds for only while the assertion names it.
-    pub command: String,
-    /// The changed files the person saw, which it holds for only while these are what wait.
-    #[serde(default)]
-    pub files: Vec<NamedFile>,
-    pub accept: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AssertParams {
-    pub project: String,
-    pub card: u64,
-    /// The assertion to correct or retire; none to write a new one.
-    pub assertion: Option<u64>,
-    pub text: Option<String>,
-    pub evidence: Option<Collect>,
-    #[serde(default)]
-    pub retire: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BoardHandOffParams {
-    pub project: String,
-    /// What the person typed, which the agent is sent and the slice promises.
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<String>,
-    /// The app's launcher the agent starts with; none for the first that works.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launcher: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// The connected provider it runs on in place of its own account.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    /// Whether it asks before it acts; none for what its launcher does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<PermissionMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-}
-
-/// Where the person hands a slice whose owner stalled.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HandOnParams {
-    pub project: String,
-    pub id: u64,
-    /// The agent that takes it; none starts a new one in a checkout of its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<String>,
-    /// The app's launcher a new one starts with; none for the first that works.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launcher: Option<String>,
-}
-
-/// The slice that tracks the work, and the agent doing it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HandedOff {
-    pub card: u64,
-    pub agent: String,
-    pub board: ProjectBoard,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReportEveryParams {
-    pub project: String,
-    pub id: u64,
-    /// None stops its reports.
-    #[serde(default)]
-    pub every: Option<ReportEvery>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct BoardPassParams {
-    pub project: String,
-    pub card: u64,
-    pub gate: Gate,
-    /// The project's environment `gate` stands for; a step that is one passes only by this name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment: Option<String>,
-}
-
-/// A change the person asks for on a slice, on a piece of its evidence when given, at `spot`
-/// on it. With `reopens`, they say that change, ticked off, is not done, and `text` may say why.
-#[derive(Serialize, Deserialize)]
-pub struct BoardNoteParams {
-    pub project: String,
-    pub card: u64,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spot: Option<Spot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reopens: Option<u64>,
 }

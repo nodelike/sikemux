@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+"""
+Cargo wrapper (put scripts/bin first on PATH; Makefile does this automatically):
+- Runs rustup's cargo so rust-toolchain.toml matches CI (Homebrew's Rust ignores it).
+- Shares compiled crates across checkouts via kache or sccache when installed.
+- Paces concurrent builds by free memory (20s admission gap, paused under macOS memory
+  pressure); queued runs start on their own, so never wait with sleep or pgrep.
+- Agent runs execute at utility priority (taskpolicy -c utility) to keep the app smooth.
+- Env: SIKEMUX_CARGO_RUNS overrides concurrency; SIKEMUX_CARGO_PRIORITY=final|normal
+  controls queue priority (clippy/test/nextest default to final, jumping up to 15m ahead).
+"""
 import fcntl
 import os
 import re
@@ -10,6 +20,7 @@ import time
 
 JOBS_PER_RUN = 6
 BYTES_PER_RUN = 3 << 30
+LOW_RAM_BYTES = 8 << 30
 LIMIT_VARIABLE = "SIKEMUX_CARGO_RUNS"
 PRIORITY_VARIABLE = "SIKEMUX_CARGO_PRIORITY"
 FINAL_CHECKS = {"clippy", "nextest", "t", "test"}
@@ -77,6 +88,20 @@ def limit_override():
         return max(1, int(os.environ[LIMIT_VARIABLE]))
     except (KeyError, ValueError):
         return None
+
+
+def total_memory():
+    try:
+        if sys.platform == "darwin":
+            raw = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip()
+            return int(raw) if raw.isdigit() else None
+        with open("/proc/meminfo") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def available_memory():
@@ -229,7 +254,12 @@ def program_started(root):
 
 
 def has_jobs_flag(args):
-    return any(arg in ("-j", "--jobs") or arg.startswith(("-j", "--jobs=")) for arg in args)
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg in ("-j", "--jobs") or arg.startswith(("-j", "--jobs=")):
+            return True
+    return False
 
 
 def run(command, env, slot, runs_programs):
@@ -287,8 +317,12 @@ def main():
     except KeyboardInterrupt:
         return 130
     if "CARGO_BUILD_JOBS" not in env and not has_jobs_flag(args):
-        cores = os.cpu_count() or 1
-        env["CARGO_BUILD_JOBS"] = str(max(1, cores // max(1, active)))
+        total = total_memory()
+        if total is not None and total <= LOW_RAM_BYTES:
+            env["CARGO_BUILD_JOBS"] = "1"
+        else:
+            cores = os.cpu_count() or 1
+            env["CARGO_BUILD_JOBS"] = str(max(1, cores // max(1, active)))
     # Sikemux's own cargo, which this one stands in front of, marks its runs the same way, so
     # the git a build or its tests start is the build's own and not the agent's to guard.
     env["SIKEMUX_BUILD_TURN"] = "1"

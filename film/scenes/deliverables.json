@@ -1,0 +1,12 @@
+[
+  {
+    "when": "Q3 review",
+    "steps": [
+      { "say": "The Q3 review pack is ready: the budget workbook, the deck, the freight terms and the launch notes." },
+      { "tool": "mcp__sikemux-tools__page_show", "call": "page.show", "input": { "paths": ["q3-budget.xlsx", "q3-review.pptx", "vendor-terms.pdf", "launch-notes.docx"], "title": "Q3 review pack" }, "ms": 400 },
+      { "say": "The freight renewal is the one that needs a signature, so here it is on its own." },
+      { "tool": "mcp__sikemux-tools__page_show", "call": "page.show", "input": { "path": "vendor-terms.pdf" }, "ms": 400 },
+      { "say": "Share any of them by its public link, or the whole pack as one." }
+    ]
+  }
+]

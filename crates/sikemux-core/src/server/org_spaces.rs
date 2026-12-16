@@ -12,10 +12,9 @@ use crate::server::workspace_state::WorkspaceParts;
 const WORK: &str = "Work";
 
 pub(crate) fn link(core: &Core) {
-    let orgs: Vec<AccountOrg> =
-        sikemux_corekit::accounts::shown_orgs(core.account().shown().as_ref())
-            .cloned()
-            .collect();
+    let orgs: Vec<AccountOrg> = sikemux_accounts::shown_orgs(core.account().shown().as_ref())
+        .cloned()
+        .collect();
     if orgs.is_empty() {
         return;
     }
@@ -101,7 +100,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let pers = dir.path().join("pers");
-        let child = pers.join("swishx-web");
+        let child = pers.join("acme-web");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&child).unwrap();
 
@@ -115,8 +114,8 @@ mod tests {
             features: None,
             last_fold_id: None,
             orgs: vec![AccountOrg {
-                id: "org-swishx".into(),
-                name: "SwishX".into(),
+                id: "org-acme".into(),
+                name: "Acme".into(),
                 role: OrgRole::User,
                 active: true,
                 preview: false,
@@ -153,7 +152,7 @@ mod tests {
             .await
             .unwrap();
 
-        let identity = "github.com/swishx/swishx-web".to_owned();
+        let identity = "github.com/acme/acme-web".to_owned();
         let key = shares::key(&identity);
         shares::set_identities(
             &core,
@@ -165,13 +164,13 @@ mod tests {
         board::person_share(
             &core,
             child_proj.path.to_string_lossy().into_owned(),
-            Some("org-swishx".into()),
+            Some("org-acme".into()),
         )
         .await
         .unwrap();
         core.peer().set_registry_for_test(ShareRegistry {
             orgs: vec![OrgShareList {
-                org: "org-swishx".into(),
+                org: "org-acme".into(),
                 members: vec![ShareMember {
                     id: "member-me".into(),
                     name: "Me".into(),
@@ -198,7 +197,7 @@ mod tests {
         assert_eq!(personal.org_id, None);
         let org_space = spaces
             .iter()
-            .find(|s| s.org_id.as_deref() == Some("org-swishx"))
+            .find(|s| s.org_id.as_deref() == Some("org-acme"))
             .unwrap()
             .id
             .clone();

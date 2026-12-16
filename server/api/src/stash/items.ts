@@ -19,11 +19,12 @@ export type ItemRow = Selectable<Tables["stash_items"]>;
 export function toItem(
   row: ItemRow,
   attachments: readonly ItemRow[] = [],
+  { previewEnabled = true }: { previewEnabled?: boolean } = {},
 ): StashItem {
   const item: StashItem = {
     id: row.id,
     kind: row.kind,
-    preview: row.preview ?? null,
+    preview: previewEnabled ? (row.preview ?? null) : null,
     target: row.target ?? null,
     createdAt: row.created_at.toISOString(),
     takenAt: row.taken_at?.toISOString() ?? null,
@@ -31,13 +32,18 @@ export function toItem(
   };
   if (row.url !== null) item.url = row.url;
   if (row.text !== null) item.text = row.text;
-  if (row.links !== null) item.links = row.links;
+  if (row.links !== null)
+    item.links = previewEnabled
+      ? row.links
+      : row.links.map((link) => ({ url: link.url, preview: null }));
   if (row.note !== null) item.note = row.note;
   if (row.name !== null) item.name = row.name;
   if (row.mime !== null) item.mime = row.mime;
   if (row.size !== null) item.size = Number(row.size);
   if (row.kind === "prompt")
-    item.attachments = attachments.map((part) => toItem(part));
+    item.attachments = attachments.map((part) =>
+      toItem(part, [], { previewEnabled }),
+    );
   return item;
 }
 
@@ -45,6 +51,7 @@ export function toItem(
 export async function withAttachments(
   db: Kysely<Tables>,
   rows: readonly ItemRow[],
+  options: { previewEnabled?: boolean } = {},
 ): Promise<StashItem[]> {
   const prompts = rows
     .filter((row) => row.kind === "prompt")
@@ -62,6 +69,7 @@ export async function withAttachments(
     toItem(
       row,
       parts.filter((part) => part.prompt_id === row.id),
+      options,
     ),
   );
 }
@@ -70,8 +78,13 @@ export async function withAttachments(
 export async function shownAs(
   db: Kysely<Tables>,
   row: ItemRow,
+  options: { previewEnabled?: boolean } = {},
 ): Promise<StashItem> {
-  const [item = toItem(row)] = await withAttachments(db, [row]);
+  const [item = toItem(row, [], options)] = await withAttachments(
+    db,
+    [row],
+    options,
+  );
   return item;
 }
 

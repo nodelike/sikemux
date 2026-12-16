@@ -38,29 +38,6 @@ public struct ASRConfig: Sendable {
     /// Set to `false` for v3 multilingual long-form batch transcription.
     public let melChunkContext: Bool
 
-    /// Opt-in dual-decode arbitration for the v3 + no-mel batch path.
-    /// When `true`, the first non-trivial chunks of each file are probed
-    /// with three strategies: silence-aligned without warmup, silence-
-    /// aligned with a 7-frame warmup prefix, and regular fixed-stride
-    /// chunking. The file then commits to the winning path and decodes the
-    /// remaining chunks single-path with that choice. Probe ties go to the
-    /// warmup-free path (the content-safer default).
-    ///
-    /// Per-file commitment (rather than per-chunk arbitration) eliminates
-    /// the inter-path stitching artifacts the LCS+midpoint merger produces
-    /// when adjacent chunks are decoded under different warmup conditions
-    /// — observed as mid-word duplicates and dropped clauses on
-    /// heterogeneous-confidence files like long Spanish narration.
-    ///
-    /// Mechanism is language-agnostic (confidence-based; no text inspection,
-    /// no vocabulary/script/token filtering, no language hints).
-    ///
-    /// Default `false`. Off-by-default because the wins are quality-tier
-    /// rather than correctness-tier, and the probe adds a modest constant
-    /// overhead (≈1.1–1.5× depending on file length) over the regular
-    /// `melChunkContext = false` path.
-    public let dualDecodeArbitration: Bool
-
     public static let `default` = ASRConfig()
 
     public init(
@@ -70,8 +47,7 @@ public struct ASRConfig: Sendable {
         parallelChunkConcurrency: Int = 4,
         streamingEnabled: Bool = true,
         streamingThreshold: Int = 480_000,
-        melChunkContext: Bool = true,
-        dualDecodeArbitration: Bool = false
+        melChunkContext: Bool = true
     ) {
         self.sampleRate = sampleRate
         self.tdtConfig = tdtConfig
@@ -80,7 +56,6 @@ public struct ASRConfig: Sendable {
         self.streamingEnabled = streamingEnabled
         self.streamingThreshold = streamingThreshold
         self.melChunkContext = melChunkContext
-        self.dualDecodeArbitration = dualDecodeArbitration
     }
 }
 
@@ -92,50 +67,16 @@ public struct ASRResult: Codable, Sendable {
     public let duration: TimeInterval
     public let processingTime: TimeInterval
     public let tokenTimings: [TokenTiming]?
-    public let performanceMetrics: ASRPerformanceMetrics?
-    public let ctcDetectedTerms: [String]?
-    public let ctcAppliedTerms: [String]?
 
     public init(
         text: String, confidence: Float, duration: TimeInterval, processingTime: TimeInterval,
-        tokenTimings: [TokenTiming]? = nil,
-        performanceMetrics: ASRPerformanceMetrics? = nil,
-        ctcDetectedTerms: [String]? = nil,
-        ctcAppliedTerms: [String]? = nil
+        tokenTimings: [TokenTiming]? = nil
     ) {
         self.text = text
         self.confidence = confidence
         self.duration = duration
         self.processingTime = processingTime
         self.tokenTimings = tokenTimings
-        self.performanceMetrics = performanceMetrics
-        self.ctcDetectedTerms = ctcDetectedTerms
-        self.ctcAppliedTerms = ctcAppliedTerms
-    }
-
-    /// Real-time factor (RTFx) - how many times faster than real-time
-    public var rtfx: Float {
-        Float(duration) / Float(processingTime)
-    }
-
-    /// Create a copy of this result with rescored text and CTC metadata from vocabulary boosting.
-    ///
-    /// - Parameters:
-    ///   - text: The rescored transcript text
-    ///   - detected: Vocabulary terms detected by CTC (candidates considered for replacement)
-    ///   - applied: Vocabulary terms actually applied as replacements
-    /// - Returns: A new ASRResult with updated text and CTC metadata
-    public func withRescoring(text: String, detected: [String]?, applied: [String]?) -> ASRResult {
-        ASRResult(
-            text: text,
-            confidence: confidence,
-            duration: duration,
-            processingTime: processingTime,
-            tokenTimings: tokenTimings,
-            performanceMetrics: performanceMetrics,
-            ctcDetectedTerms: detected,
-            ctcAppliedTerms: applied
-        )
     }
 }
 

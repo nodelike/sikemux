@@ -43,6 +43,9 @@ const SETUP_GATEWAY_LISTED: &str = "setup_check is available through call. Inspe
 const PARENT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// Asking whether to list the simulator tools must not hold up the host's handshake for long.
 const OFFER_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounded IPC budget for `tools/list` when instructions are omitted (e.g. Antigravity),
+/// so MCP preload stays well under the harness's 5s timeout even under heavy core load.
+const FAST_LIST_TIMEOUT: Duration = Duration::from_millis(800);
 /// How long to wait before asking again when Sikemux could not say whether plugins changed.
 const WATCH_RETRY: Duration = Duration::from_secs(15);
 
@@ -55,7 +58,7 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
         }
     };
     watch_parent();
-    let simulator = (!(gateway && omit_instructions)).then(|| simulator_offered(&agent_id));
+    let simulator = (!omit_instructions).then(|| simulator_offered(&agent_id));
     let resources = std::env::current_dir()
         .is_ok_and(|cwd| sikemux_core::tasks::config::names_resources_near(&cwd));
     serve(
@@ -68,11 +71,15 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
 /// The app decides whether this agent gets the simulator tools, for chats it
 /// started and chats a phone started alike, and remembers what it said.
 fn simulator_offered(agent_id: &str) -> bool {
+    simulator_offered_within(agent_id, OFFER_TIMEOUT)
+}
+
+fn simulator_offered_within(agent_id: &str, timeout: Duration) -> bool {
     harness::call_within(
         agent_id,
         SIM_OFFERED_METHOD,
         &json!({}),
-        OFFER_TIMEOUT,
+        timeout,
         Duration::ZERO,
     )
     .is_ok_and(|answer| answer.get("offered") == Some(&Value::Bool(true)))
@@ -349,13 +356,17 @@ type Relay<'a> = dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync + '
 struct Relays {
     patient: Box<Relay<'static>>,
     quick: Box<Relay<'static>>,
+    list_quick: Box<Relay<'static>>,
     simulator: Box<dyn Fn() -> bool + Send + Sync>,
+    simulator_fast: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Relays {
     fn new(agent_id: String) -> Self {
         let quick_id = agent_id.clone();
+        let list_id = agent_id.clone();
         let sim_id = agent_id.clone();
+        let sim_fast_id = agent_id.clone();
         Self {
             patient: Box::new(move |method: &str, params: &Value| {
                 harness::call(&agent_id, method, params)
@@ -369,7 +380,13 @@ impl Relays {
                     Duration::ZERO,
                 )
             }),
+            list_quick: Box::new(move |method: &str, params: &Value| {
+                harness::call_within(&list_id, method, params, FAST_LIST_TIMEOUT, Duration::ZERO)
+            }),
             simulator: Box::new(move || simulator_offered(&sim_id)),
+            simulator_fast: Box::new(move || {
+                simulator_offered_within(&sim_fast_id, FAST_LIST_TIMEOUT)
+            }),
         }
     }
 }
@@ -437,7 +454,13 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
             Route::List { id } => {
                 let (offer, relays) = (Arc::clone(&offer), Arc::clone(&relays));
                 std::thread::spawn(move || {
-                    emit(&reply(id, json!({ "tools": list(&offer, &*relays.quick) })));
+                    let tools = if offer.omit_instructions && !offer.gateway {
+                        offer.resolve_simulator(&*relays.simulator_fast);
+                        list(&offer, &*relays.list_quick)
+                    } else {
+                        list(&offer, &*relays.quick)
+                    };
+                    emit(&reply(id, json!({ "tools": tools })));
                 });
             }
             Route::Call {
@@ -735,7 +758,11 @@ fn list(offer: &Offer, relay: &Relay<'_>) -> Vec<Value> {
         *offer.given.locked() = Some(tools.clone());
         return tools;
     }
-    let manifest = offer.built_in(relay);
+    let manifest = if offer.omit_instructions {
+        offer.manifest()
+    } else {
+        offer.built_in(relay)
+    };
     let plugins = offer.plugin_tools(relay);
     let tools = declarations(&manifest, &plugins, offer.setup.load(Ordering::Relaxed));
     *offer.given.locked() = Some(tools.clone());
@@ -827,6 +854,20 @@ fn call(
         return call_gateway(offer, quick, patient, name, arguments);
     }
     if name == offer.manifest().guide_name() {
+        if let Some(tool_name) = arguments
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let manifest = offer.built_in(quick);
+            let plugins = offer.plugin_tools(quick);
+            let setup = offer.setup.load(Ordering::Relaxed);
+            return match manifest.tool_schema_text(&plugins, setup, tool_name) {
+                Ok(schema) => content(vec![text(&bound::bounded_text(&schema))], false),
+                Err(message) => content(vec![text(&bound::bounded_text(&message))], true),
+            };
+        }
         let topic = arguments.get("topic").and_then(Value::as_str);
         return match offer.manifest().guide_text(topic) {
             Ok(guide) => content(vec![text(&bound::bounded_text(guide))], false),
@@ -971,6 +1012,7 @@ fn call_gateway(
             "'name' must be a non-empty Sikemux tool name. Call {guide_name} with no arguments to list available tools."
         ));
     };
+    let inner_name = manifest::strip_mcp_prefix(inner_name);
     if inner_name == GATEWAY_CALL {
         return content(
             vec![text(&format!(
@@ -979,38 +1021,40 @@ fn call_gateway(
             true,
         );
     }
-    if inner_name == guide_name {
-        return content(
-            vec![text(&format!(
-                "Call {guide_name} directly instead of through {GATEWAY_CALL}."
-            ))],
-            true,
-        );
-    }
-    let Some(inner_args) = parse_gateway_args(object.get("arguments")) else {
+    let Some(mut inner_args) = parse_gateway_args(object.get("arguments")) else {
         return invalid(&format!(
             "'arguments' must be a JSON object. Call {guide_name} with tool: \"{inner_name}\" to see its parameters."
         ));
     };
+    if inner_name == guide_name {
+        return call_gateway(offer, quick, patient, &guide_name, &inner_args);
+    }
     let manifest = offer.built_in(quick);
     let plugins = offer.plugin_tools(quick);
     let setup = offer.setup.load(Ordering::Relaxed);
-    if !manifest.is_offered(&plugins, setup, inner_name) {
-        let message = match manifest.family_hint(&plugins, setup, inner_name) {
-            Some((family, action)) => format!(
-                "Tool '{inner_name}' is not listed; call '{family}' with action: \"{action}\" in arguments, or call {guide_name} with tool: \"{family}\"."
-            ),
-            None => format!(
-                "Tool '{inner_name}' is not available here. Call {guide_name} with no arguments to list available tools, or {guide_name} with tool: \"<name>\" for its parameters."
-            ),
-        };
+    let target_name = if manifest.is_offered(&plugins, setup, inner_name) {
+        if let Some(inferred) = manifest.infer_family_action(&plugins, inner_name, &inner_args) {
+            if let Some(fields) = inner_args.as_object_mut() {
+                fields.entry("action".to_owned()).or_insert(json!(inferred));
+            }
+        }
+        inner_name.to_owned()
+    } else if let Some((family, action)) = manifest.family_hint(&plugins, setup, inner_name) {
+        if let Some(fields) = inner_args.as_object_mut() {
+            fields.entry("action".to_owned()).or_insert(json!(action));
+        }
+        family
+    } else {
+        let message = format!(
+            "Tool '{inner_name}' is not available here. Call {guide_name} with no arguments to list available tools, or {guide_name} with tool: \"<name>\" for its parameters."
+        );
         return content(vec![text(&message)], true);
-    }
+    };
     dispatch_tool(
         &manifest,
         &plugins,
         patient,
-        inner_name,
+        &target_name,
         &inner_args,
         true,
         setup,
@@ -1026,6 +1070,21 @@ fn dispatch_tool(
     inline_schema: bool,
     setup: bool,
 ) -> Value {
+    let name = manifest::strip_mcp_prefix(name);
+    let owned_args: Option<Value>;
+    let (name, arguments) = if manifest.is_offered(plugins, setup, name) {
+        (name.to_owned(), arguments)
+    } else if let Some((family, action)) = manifest.family_hint(plugins, setup, name) {
+        let mut args = arguments.clone();
+        if let Some(fields) = args.as_object_mut() {
+            fields.entry("action".to_owned()).or_insert(json!(action));
+        }
+        owned_args = Some(args);
+        (family, owned_args.as_ref().unwrap_or(arguments))
+    } else {
+        (name.to_owned(), arguments)
+    };
+    let name = name.as_str();
     let (tool, arguments) = match manifest.chosen(plugins, name, arguments) {
         Some(Ok(chosen)) => (chosen.tool, chosen.arguments),
         Some(Err(message)) => {
@@ -1158,16 +1217,20 @@ fn content_for(kind: Option<&str>, value: &Value) -> Vec<Value> {
             .and_then(Value::as_str)
             .unwrap_or("image/png");
         let saved_path = field("path");
-        let loaded = if let Some(data) = value.get("data").and_then(Value::as_str) {
-            Some((shrink::for_model(data, mime_type), true))
-        } else if !saved_path.is_empty() {
-            std::fs::read(saved_path)
-                .ok()
-                .and_then(|bytes| shrink::for_model_file(&bytes, mime_type))
-                .map(|pic| (pic, false))
-        } else {
-            None
-        };
+        let loaded = value
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(|data| shrink::for_model(data, mime_type))
+            .map(|pic| (pic, true))
+            .or_else(|| {
+                if saved_path.is_empty() {
+                    return None;
+                }
+                std::fs::read(saved_path)
+                    .ok()
+                    .and_then(|bytes| shrink::for_model_file(&bytes, mime_type))
+                    .map(|pic| (pic, false))
+            });
         if let Some((picture, show_scale)) = loaded {
             let mut caption = format!("{} {}", field("title"), field("url"))
                 .trim()
@@ -1237,12 +1300,17 @@ fn picture(value: &Value) -> Vec<Value> {
     }
     match mime_type {
         Some(mime_type) if mime_type.starts_with("image/") => {
-            let picture = shrink::for_model(data, mime_type);
-            let mut caption = rest.to_string();
-            if let Some(scale) = picture.scale {
-                caption.push_str(&scaled_note(scale));
+            if let Some(picture) = shrink::for_model(data, mime_type) {
+                let mut caption = rest.to_string();
+                if let Some(scale) = picture.scale {
+                    caption.push_str(&scaled_note(scale));
+                }
+                vec![image_block(&picture), text(&caption)]
+            } else {
+                vec![text(&format!(
+                    "{rest} (invalid {mime_type} base64 payload omitted)"
+                ))]
             }
-            vec![image_block(&picture), text(&caption)]
         }
         _ => vec![text(&format!(
             "{rest} ({} bytes of {} left out)",

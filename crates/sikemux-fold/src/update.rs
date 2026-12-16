@@ -435,7 +435,12 @@ pub fn closed_card_notice(title: &str, closed_card: ClosedCard) -> Value {
 
 /// The card that asks the person to sign in to connectors an agent needs.
 pub fn sign_in_notice(card: SignInCard) -> Value {
-    let mut update = notice("info", "Sign in", None);
+    let title = if card.all_add_account() {
+        "Add account"
+    } else {
+        "Sign in"
+    };
+    let mut update = notice("info", title, None);
     set(&mut update, "signIn", json!(card));
     update
 }

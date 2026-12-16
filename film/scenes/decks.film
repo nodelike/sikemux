@@ -1,0 +1,22 @@
+# A deck of slides opened in the editor: its filmstrip and notes, a slide with a picture, one of shapes with no notes, and presenting.
+stage 1440 900
+window 1440 900
+project storefront decks
+chat Wren
+title "Review the Q3 deck"
+settle 4
+click 970,862
+open review.pptx
+settle 5
+snap deck
+click 402,285
+settle 1
+snap deck-picture
+click 402,444
+settle 1
+snap deck-shapes
+click 992,62
+settle 2
+snap deck-presenting
+key escape
+end 0.5

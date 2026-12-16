@@ -1,5 +1,3 @@
-//! Each request a client sends the core, and what the core answers it with.
-
 use std::path::PathBuf;
 
 use crate::terminal::{FindOptions, FindResult, GridPoint};
@@ -33,21 +31,18 @@ pub struct Kill {
     pub id: SessionId,
 }
 
-/// Starts a stream of the session's cells, answered with a snapshot frame.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attach {
     pub id: SessionId,
 }
 
-/// No frame of the stream arrives after this resolves.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Detach {
     pub stream: StreamId,
 }
 
-/// A key, text, paste, mouse or focus change for the session's program.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalInput {
@@ -55,7 +50,6 @@ pub struct TerminalInput {
     pub input: crate::terminal::TerminalInput,
 }
 
-/// History lines `start..start + count`, answered with a lines frame.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalLines {
@@ -64,7 +58,6 @@ pub struct TerminalLines {
     pub count: u32,
 }
 
-/// The text between two cells, or all the terminal holds without them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalText {
@@ -73,9 +66,6 @@ pub struct TerminalText {
     pub range: Option<(GridPoint, GridPoint)>,
 }
 
-/// Searches the session's history and screen. The current match is the
-/// first after `from`, or before it going `backwards`, or at it when
-/// `inclusive`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalFind {
@@ -91,42 +81,30 @@ pub struct TerminalFind {
     pub inclusive: bool,
 }
 
-/// Moves the cursor's line to the top of the screen and drops the history
-/// above it, without telling the program.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalClear {
     pub id: SessionId,
 }
 
-/// Turns off the input modes a crashed program may have left on, for the
-/// core's screen and every attached client alike.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResetModes {
     pub id: SessionId,
 }
 
-/// `stop_all` kills every session first; without it the core refuses to
-/// exit while any session is running.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shutdown {
     pub stop_all: bool,
 }
 
-/// Starts a chat agent and answers once its session is ready. The client
-/// that asks hears the agent's events from the start.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpStart {
     pub launch: Box<ChatLaunch>,
 }
 
-/// Takes up a chat agent the core already runs: the answer replays what
-/// it said so far, and its events follow. A client that watched the chat
-/// before passes where it got to, and hears only what it missed when the
-/// core still has that.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpAttach {
@@ -134,8 +112,6 @@ pub struct AcpAttach {
     pub since: Option<ChatMark>,
 }
 
-/// The turns before event `before` of the chat's run `feed`, as many as
-/// `turns`, for a phone paging back from its attachment's `older_before`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpHistory {
@@ -145,14 +121,12 @@ pub struct AcpHistory {
     pub turns: u32,
 }
 
-/// Stops the chat's events reaching this client.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpDetach {
     pub agent_id: String,
 }
 
-/// Asks the app to start a chat it put to sleep. Answers once it runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpWake {
@@ -163,7 +137,6 @@ pub struct AcpWake {
 #[serde(rename_all = "camelCase")]
 pub struct AcpPrompt {
     pub agent_id: String,
-    /// Names the message, so it can be edited later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     pub text: String,
@@ -171,8 +144,6 @@ pub struct AcpPrompt {
     pub context: Vec<ChatContext>,
 }
 
-/// Takes the chat back to before the person's message `message_id`, and
-/// sends `text` in its place.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpEdit {
@@ -183,8 +154,6 @@ pub struct AcpEdit {
     pub context: Vec<ChatContext>,
 }
 
-/// Puts a message into the running turn. Answered with `promptRequired`
-/// when the turn ended first and the message should be a prompt instead.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpSteer {
@@ -194,9 +163,6 @@ pub struct AcpSteer {
     pub context: Vec<ChatContext>,
 }
 
-/// A file from a device for a chat's next message, `data` in base64. Kept
-/// on the host beside the pictures pasted into the app's chats, and
-/// answered with its path there for the prompt's `paths`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachFile {
@@ -206,9 +172,6 @@ pub struct AttachFile {
     pub data: String,
 }
 
-/// A request by name, its `params` and answer as JSON. The core alone
-/// knows each method, so a device gains one without its native code
-/// changing. A method is never removed or renamed once released.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Call {
@@ -259,8 +222,6 @@ pub struct AcpSetConfig {
     pub value: String,
 }
 
-/// Starts the chat's agent again on `account`, on the same session. A turn
-/// that just failed because of the old account is sent again.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpSwitchAccount {
@@ -268,9 +229,6 @@ pub struct AcpSwitchAccount {
     pub account: ChatAccount,
 }
 
-/// Lets paired devices reach the core from other machines, or stops it
-/// and disconnects them. Only a signed-in host can turn it on. Kept across
-/// restarts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetRemoteAccess {
@@ -284,16 +242,12 @@ pub struct SetDeviceAccess {
     pub access: DeviceAccess,
 }
 
-/// Forgets a paired device and ends its connections.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevokeDevice {
     pub id: String,
 }
 
-/// A paired phone's key for sealing its notifications from this host,
-/// and what it wants to hear about. Sent again whenever either changes;
-/// a new key replaces the old one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetNotifications {
@@ -302,16 +256,12 @@ pub struct SetNotifications {
     pub prefs: NotifyPrefs,
 }
 
-/// Whether the phone's app is in front, which it is when it connects.
-/// A phone in front showing a chat gets no notifications about it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetForeground {
     pub foreground: bool,
 }
 
-/// Signs the text that registers this core with an account, built by
-/// `accounts::registration_message` from the server's challenge.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignRegistration {
@@ -319,18 +269,12 @@ pub struct SignRegistration {
     pub user_id: String,
 }
 
-/// The account this host is signed in to, or none after signing out.
-/// Signing in turns remote access on. Signing out turns it off and takes
-/// this host off the account, waiting a few seconds for the server to
-/// confirm. Kept across restarts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetOwner {
     pub owner: Option<String>,
 }
 
-/// The person's answer to a phone that came with a ticket from the
-/// account.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerPairing {
@@ -339,18 +283,12 @@ pub struct AnswerPairing {
     pub access: DeviceAccess,
 }
 
-/// Phones on the account the person let in when signing this host in.
-/// One already waiting to join gets in at once; the others get in
-/// without asking when they first connect.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllowDevices {
     pub devices: Vec<AllowedDevice>,
 }
 
-/// The agents the app shows now, replacing the last list, and whether its
-/// window is in front. An agent on screen in a window in front is never
-/// left unread, and one on screen is not put to sleep.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishOnScreen {
@@ -358,15 +296,12 @@ pub struct PublishOnScreen {
     pub focused: bool,
 }
 
-/// Asks the app's window to show this agent. Refused when no window is
-/// open; a window that opens within a minute shows it then.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FocusAgent {
     pub agent_id: String,
 }
 
-/// Starts a chat agent the way the app would, in one of its projects.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartChat {
@@ -377,8 +312,6 @@ pub struct StartChat {
     pub effort: Option<String>,
 }
 
-/// Takes up again one of the recent saved chats in the device view,
-/// named by its [`RecentInfo::id`], and answers like `StartChat`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeChat {
@@ -468,8 +401,6 @@ requests! {
     ResumeChat,
 }
 
-/// A request the core answers with a [`Response`], and what that answer holds.
-/// `Attach` and `TerminalLines` are answered with frames of their own instead.
 pub trait Ask: Into<Request> {
     type Answer;
 

@@ -1,5 +1,3 @@
-//! Agent detection manifest reports that clients deserialize from diagnostics calls.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

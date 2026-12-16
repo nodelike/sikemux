@@ -10,6 +10,9 @@ import type {
   BillingCatalog,
   BillingLink,
   BillingOverview,
+  BugReportChallenge,
+  BugReportRequest,
+  BugReportResponse,
   Challenge,
   ChangePreview,
   Checkout,
@@ -130,13 +133,18 @@ import type {
   VaultEntry,
   VaultEntryId,
   VaultEntryPut,
+  VaultHostModePut,
   VaultKeysAdd,
+  VaultPersonal,
+  VaultPersonalEntry,
+  VaultPersonalEntryPut,
   VaultPqKeyPut,
   VaultRevisionParam,
   VaultRotate,
   VaultState,
   VaultUses,
   VaultUsesAdd,
+  VaultVouches,
   WorkAddressList,
   WorkAddressProven,
   WorkAddressVerifyFinish,
@@ -587,6 +595,9 @@ export function apiClient(send: Send) {
     /** Seal the vault key for hosts on the account: a holder for any of them, a host restoring the vault from its recovery key only for itself. */
     addVaultKeys: (body: VaultKeysAdd) =>
       send<VaultState>("PUT", `/v1/vault/keys`, body),
+    /** Keep what this host signed of the account's other hosts, so each host can check who may hold the vault key. */
+    putVaultVouches: (body: VaultVouches) =>
+      send<void>("PUT", `/v1/vault/vouches`, body),
     /** Replace the vault key, sealing every entry again under the new one. */
     rotateVault: (body: VaultRotate) =>
       send<VaultState>("POST", `/v1/vault/rotate`, body),
@@ -612,6 +623,40 @@ export function apiClient(send: Send) {
     /** Which agents on which hosts used the vault's entries in the last 30 days. */
     listVaultUses: (query: { entry?: VaultEntryId } = {}) =>
       send<VaultUses>("GET", `/v1/vault/uses${search(query)}`),
+    /** The person's own vault: its sealed items, its sealed documents' sizes, how much it uses and may use, and how each host keeps it. */
+    getVaultPersonal: () => send<VaultPersonal>("GET", `/v1/vault/personal`),
+    /** Add an item to the person's own vault, or replace one. */
+    putVaultPersonalEntry: (id: string, body: VaultPersonalEntryPut) =>
+      send<VaultPersonalEntry>(
+        "PUT",
+        `/v1/vault/personal/entries/${encodeURIComponent(id)}`,
+        body,
+      ),
+    /** Take an item out of the person's own vault, with its document. */
+    deleteVaultPersonalEntry: (
+      id: string,
+      query: { revision?: VaultRevisionParam } = {},
+    ) =>
+      send<void>(
+        "DELETE",
+        `/v1/vault/personal/entries/${encodeURIComponent(id)}${search(query)}`,
+      ),
+    /** Take a document out of the person's own vault. */
+    deleteVaultPersonalDoc: (
+      id: string,
+      query: { revision?: VaultRevisionParam } = {},
+    ) =>
+      send<void>(
+        "DELETE",
+        `/v1/vault/personal/docs/${encodeURIComponent(id)}${search(query)}`,
+      ),
+    /** Set how one of the account's hosts keeps the person's own vault. */
+    setVaultHostMode: (key: string, body: VaultHostModePut) =>
+      send<void>(
+        "PUT",
+        `/v1/vault/hosts/${encodeURIComponent(key)}/mode`,
+        body,
+      ),
     /** An org's vault as this member's host sees it: its entries, the org's key sealed for this host, and the members' hosts still waiting for it. */
     getOrgVault: (
       orgId: string,
@@ -836,6 +881,12 @@ export function apiClient(send: Send) {
         `/v1/oauth/broker/${encodeURIComponent(provider)}/revoke`,
         body,
       ),
+    /** Issue a short-lived proof-of-work challenge for signed-out desktop bug reports. */
+    createBugReportChallenge: () =>
+      send<BugReportChallenge>("POST", `/v1/bug-reports/challenge`),
+    /** File a sanitized public bug report on GitHub through sikemux-bot. */
+    createBugReport: (body: BugReportRequest) =>
+      send<BugReportResponse>("POST", `/v1/bug-reports`, body),
   };
 }
 

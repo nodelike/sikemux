@@ -165,6 +165,16 @@ jobs:
       - name: Setup Android
         uses: ./.github/actions/setup-android
 
+      - &setup_sccache
+        name: Setup sccache (R2)
+        id: sccache
+        uses: ./.github/actions/setup-sccache
+        with:
+          bucket: ${{ vars.SCCACHE_R2_BUCKET }}
+          endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+
       - name: Ensure the pinned Android NDK is installed
         run: |
           ndk="$(sed -n 's/^[[:space:]]*ndkVersion = "\(.*\)"$/\1/p' mobile/android/app/build.gradle.kts)"
@@ -189,6 +199,17 @@ jobs:
 
       - name: Build the Rust client and Android codegen
         run: mobile/android/scripts/build-core.sh --profile mobile --abis arm64-v8a,x86_64
+
+      - &sccache_stats
+        name: Show sccache stats
+        if: always() && steps.sccache.outputs.enabled == 'true'
+        run: |
+          {
+            echo "### sccache stats"
+            echo '```'
+            sccache --show-stats
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY" || true
 
       - name: Check and build the unsigned APK and app bundle
         working-directory: mobile/android
@@ -450,6 +471,8 @@ jobs:
         with:
           targets: aarch64-apple-ios
 
+      - *setup_sccache
+
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
@@ -469,6 +492,8 @@ jobs:
 
       - name: Build the Rust client
         run: mobile/ios/scripts/build-core.sh --profile mobile --device-only
+
+      - *sccache_stats
 
       - name: Generate the Xcode project
         working-directory: mobile/ios

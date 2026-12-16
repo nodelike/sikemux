@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -85,6 +86,134 @@ impl BlobPool {
             mime,
             created_at: epoch_ms(),
         })
+    }
+
+    pub(crate) fn has(&self, sha256: &str) -> bool {
+        if !is_sha256(sha256) {
+            return false;
+        }
+        self.local_path(sha256).is_some() || self.memory.locked().contains_key(sha256)
+    }
+
+    pub(crate) fn local_path(&self, sha256: &str) -> Option<PathBuf> {
+        if !is_sha256(sha256) {
+            return None;
+        }
+        let path = self.root.as_ref()?.join(sha256);
+        path.is_file().then_some(path)
+    }
+
+    pub(crate) fn put_verified_file(
+        &self,
+        expected_sha256: &str,
+        source: &Path,
+    ) -> Result<String, String> {
+        if !is_sha256(expected_sha256) {
+            return Err("blob id must be 64 lowercase hex characters".into());
+        }
+        if let Some(path) = self.local_path(expected_sha256) {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        if self.root.is_none() && self.memory.locked().contains_key(expected_sha256) {
+            return Ok(format!("memory://space/blobs/{expected_sha256}"));
+        }
+        let meta = fs::metadata(source)
+            .map_err(|error| format!("could not inspect blob {expected_sha256}: {error}"))?;
+        if meta.len() > MAX_BLOB_BYTES {
+            return Err(format!(
+                "blob is {} bytes (max {MAX_BLOB_BYTES} bytes)",
+                meta.len()
+            ));
+        }
+        let mut reader = File::open(source)
+            .map_err(|error| format!("could not read blob {expected_sha256}: {error}"))?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+
+        match &self.root {
+            Some(root) => {
+                fs::create_dir_all(root)
+                    .map_err(|error| format!("could not create space blob pool: {error}"))?;
+                let target = root.join(expected_sha256);
+                if target.is_file() {
+                    return Ok(target.to_string_lossy().into_owned());
+                }
+                let tmp = root.join(format!(".{expected_sha256}.{}.tmp", uuid::Uuid::new_v4()));
+                let written = (|| -> Result<(), String> {
+                    let mut out = File::create(&tmp)
+                        .map_err(|error| format!("could not store blob: {error}"))?;
+                    loop {
+                        let n = reader
+                            .read(&mut buf)
+                            .map_err(|error| format!("could not read blob: {error}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        total = total.saturating_add(n as u64);
+                        if total > MAX_BLOB_BYTES {
+                            return Err(format!(
+                                "blob is {total} bytes (max {MAX_BLOB_BYTES} bytes)"
+                            ));
+                        }
+                        let chunk = buf.get(..n).unwrap_or_default();
+                        hasher.update(chunk);
+                        out.write_all(chunk)
+                            .map_err(|error| format!("could not store blob: {error}"))?;
+                    }
+                    out.flush()
+                        .map_err(|error| format!("could not store blob: {error}"))?;
+                    let actual = hex::encode(hasher.finalize());
+                    if actual != expected_sha256 {
+                        return Err(format!(
+                            "blob {expected_sha256} hash mismatch (got {actual})"
+                        ));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = written {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(error);
+                }
+                if let Err(error) = fs::rename(&tmp, &target) {
+                    let _ = fs::remove_file(&tmp);
+                    if !target.is_file() {
+                        return Err(format!("could not store blob: {error}"));
+                    }
+                }
+                Ok(target.to_string_lossy().into_owned())
+            }
+            None => {
+                let mut bytes = Vec::with_capacity(meta.len().min(MAX_BLOB_BYTES) as usize);
+                loop {
+                    let n = reader
+                        .read(&mut buf)
+                        .map_err(|error| format!("could not read blob: {error}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                    if total > MAX_BLOB_BYTES {
+                        return Err(format!(
+                            "blob is {total} bytes (max {MAX_BLOB_BYTES} bytes)"
+                        ));
+                    }
+                    let chunk = buf.get(..n).unwrap_or_default();
+                    hasher.update(chunk);
+                    bytes.extend_from_slice(chunk);
+                }
+                let actual = hex::encode(hasher.finalize());
+                if actual != expected_sha256 {
+                    return Err(format!(
+                        "blob {expected_sha256} hash mismatch (got {actual})"
+                    ));
+                }
+                self.memory
+                    .locked()
+                    .insert(expected_sha256.to_owned(), bytes);
+                Ok(format!("memory://space/blobs/{expected_sha256}"))
+            }
+        }
     }
 
     pub(crate) fn get_bytes(

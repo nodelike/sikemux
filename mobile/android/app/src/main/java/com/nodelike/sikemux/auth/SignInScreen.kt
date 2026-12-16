@@ -165,7 +165,7 @@ private fun SignInForm(
                 value = email,
                 onValueChange = onEmail,
                 placeholder = "you@example.com",
-                icon = PhoneIcons.Inbox,
+                icon = PhoneIcons.Mail,
                 keyboard = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
                 onDone = onSubmit,
                 autoFocus = true,

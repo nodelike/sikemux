@@ -1,10 +1,12 @@
-# What's New opened from Settings ▸ About, its sky under the sheet's rounded top-left corner.
+# What's New opened from the command deck, its sky under the sheet's rounded top-left corner.
 stage 1440 900
 window 1440 900
 project storefront shop
 settle 3
-settings About
-settle 2
-click "What’s New"
+key cmd-shift-p
+settle 1
+type "Open What’s New" 60
+settle 1
+key enter
 settle 4
 snap whats-new

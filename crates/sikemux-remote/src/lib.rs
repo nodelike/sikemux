@@ -6,6 +6,7 @@
 
 pub mod server;
 
+use sikemux_accounts as accounts;
 use sikemux_agents::agent_catalog;
 use sikemux_base::http;
-use sikemux_corekit::{accounts, backoff, join, push, text};
+use sikemux_corekit::{backoff, join, push, text};

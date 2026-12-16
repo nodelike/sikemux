@@ -38,7 +38,7 @@ const MAX_RECENT_FIRED: usize = 128;
 #[serde(rename_all = "camelCase")]
 pub(super) struct CiWatch {
     /// The checkout it was set in, whose origin names the repository.
-    dir: String,
+    pub(super) dir: String,
     repo: Shown,
     on: CiOn,
     /// When it was set, in Unix milliseconds.
@@ -73,6 +73,10 @@ impl CiWatch {
     /// When its wait began: when its CI was first seen running, else when it was set.
     pub(super) fn since(&self) -> u64 {
         self.running_since.unwrap_or(self.since)
+    }
+
+    pub(super) fn mark_running(&mut self, now: u64) {
+        self.running_since.get_or_insert(now);
     }
 
     /// How long it goes without looking. Where a webhook tells of every move, it looks only to
@@ -256,28 +260,43 @@ const BLAME: &str =
     "who_wrote with a failed run's address names the commit that broke it, and why.";
 
 /// How the CI it waits on stands.
-pub(super) async fn ended(core: &Arc<Core>, watch: &CiWatch) -> Result<Ci, String> {
+pub(super) async fn ended(core: &Arc<Core>, watch: &CiWatch, fresh: bool) -> Result<Ci, String> {
     let repo = codehost::of_project(core, &watch.dir).await?;
     match &watch.on {
-        CiOn::Run(id) => run_ended(&repo, id).await,
-        CiOn::Commit(sha) => commit_ended(&repo, sha, watch.since).await,
+        CiOn::Run(id) => run_ended(&repo, id, fresh).await,
+        CiOn::Commit(sha) => commit_ended(&repo, sha, watch.since, fresh).await,
     }
 }
 
-async fn run_ended(repo: &codehost::Repo, id: &Value) -> Result<Ci, String> {
-    let detail = codehost::run(repo, id).await?;
-    let run = |key: &str| detail.get("run").and_then(|run| run.get(key)?.as_str());
-    let conclusion = if run("status") == Some("completed") {
-        run("conclusion").unwrap_or("ended")
-    } else if a_job_failed(&detail) {
-        "failure"
+async fn run_ended(repo: &codehost::Repo, id: &Value, fresh: bool) -> Result<Ci, String> {
+    let detail = if fresh {
+        codehost::run_fresh(repo, id).await?
     } else {
-        return Ok(Ci::Going { running: true });
+        codehost::run(repo, id).await?
+    };
+    Ok(evaluate_run(id, &detail))
+}
+
+fn evaluate_run(id: &Value, detail: &Value) -> Ci {
+    let run = |key: &str| {
+        detail
+            .get("run")
+            .and_then(|run| run.get(key)?.as_str())
+            .filter(|text| !text.is_empty())
+    };
+    let conclusion = match run("status") {
+        Some("completed") => match run("conclusion") {
+            Some(conclusion) => conclusion,
+            None => return Ci::Going { running: false },
+        },
+        Some("in_progress") if a_job_failed(detail) => "failure",
+        Some("in_progress") => return Ci::Going { running: true },
+        _ => return Ci::Going { running: false },
     };
     let url = run("url").unwrap_or_default();
     let how = match Conclusion::of(conclusion) {
         Conclusion::Passed => CiEnded::Passed,
-        Conclusion::Failed => match codehost::jobs_conclusion(&detail) {
+        Conclusion::Failed => match codehost::jobs_conclusion(detail) {
             Conclusion::Failed => CiEnded::Failed,
             Conclusion::Stopped | Conclusion::Passed => CiEnded::Stopped,
         },
@@ -306,7 +325,7 @@ async fn run_ended(repo: &codehost::Repo, id: &Value) -> Result<Ci, String> {
         }
         said.push_str(&format!("\n{BLAME}"));
     }
-    Ok(Ci::Ended(said.trim_end().to_owned(), how))
+    Ci::Ended(said.trim_end().to_owned(), how)
 }
 
 fn a_job_failed(detail: &Value) -> bool {
@@ -316,18 +335,41 @@ fn a_job_failed(detail: &Value) -> bool {
         .into_iter()
         .flatten())
     .any(|job| {
-        job.get("conclusion")
+        job.get("status")
             .and_then(Value::as_str)
-            .map(Conclusion::of)
-            == Some(Conclusion::Failed)
+            .is_none_or(|status| status == "completed")
+            && job
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .map(Conclusion::of)
+                == Some(Conclusion::Failed)
     })
 }
 
-async fn commit_ended(repo: &codehost::Repo, sha: &str, since: u64) -> Result<Ci, String> {
+async fn commit_ended(
+    repo: &codehost::Repo,
+    sha: &str,
+    since: u64,
+    fresh: bool,
+) -> Result<Ci, String> {
+    let checks = if fresh {
+        codehost::commit_checks_fresh(repo, None, sha, &[]).await?
+    } else {
+        match codehost::commit_checks(repo, None, sha, &[]).await? {
+            Checks::Passed | Checks::Failed(_) | Checks::Stopped(_) => {
+                codehost::commit_checks_fresh(repo, None, sha, &[]).await?
+            }
+            other => other,
+        }
+    };
+    Ok(evaluate_commit(sha, checks, since, epoch_ms()))
+}
+
+fn evaluate_commit(sha: &str, checks: Checks, since: u64, now: u64) -> Ci {
     let short: String = sha.chars().take(SHORT_SHA).collect();
-    Ok(match codehost::commit_checks(repo, None, sha, &[]).await? {
-        Checks::Running { .. } => Ci::Going { running: true },
-        Checks::None if epoch_ms().saturating_sub(since) < CI_START_WAIT_MS => {
+    match checks {
+        Checks::Running { running, .. } => Ci::Going { running },
+        Checks::None if now.saturating_sub(since) < CI_START_WAIT_MS => {
             Ci::Going { running: false }
         }
         Checks::None => Ci::Ended(
@@ -346,7 +388,7 @@ async fn commit_ended(repo: &codehost::Repo, sha: &str, since: u64) -> Result<Ci
             format!("CI on {short} was stopped:\n{lines}"),
             CiEnded::Stopped,
         ),
-    })
+    }
 }
 
 fn id_text(id: &Value) -> String {
@@ -379,20 +421,20 @@ pub(crate) fn ci_moved(core: &Arc<Core>, repo: &Shown) {
             .collect()
     };
     for id in ids {
-        tokio::spawn(look(core.clone(), id));
+        tokio::spawn(look(core.clone(), id, false));
     }
 }
 
 /// Fires the CI trigger `id` with how its CI ended, once it has. Coalesces concurrent
 /// requests per trigger so at most one poll runs at a time per trigger.
-pub(super) async fn look(core: Arc<Core>, id: u64) {
+pub(super) async fn look(core: Arc<Core>, id: u64, fresh: bool) {
     {
         let mut looking = core.triggers().ci_looking.locked();
-        if let Some(dirty) = looking.get_mut(&id) {
-            *dirty = true;
+        if let Some(pending) = looking.get_mut(&id) {
+            *pending = Some(pending.unwrap_or(false) || fresh);
             return;
         }
-        looking.insert(id, false);
+        looking.insert(id, None);
     }
     struct LookGuard {
         core: Arc<Core>,
@@ -407,24 +449,21 @@ pub(super) async fn look(core: Arc<Core>, id: u64) {
         core: core.clone(),
         id,
     };
+    let mut fresh = fresh;
     loop {
-        look_once(&core, id).await;
-        let rerun = {
+        look_once(&core, id, fresh).await;
+        let next = {
             let mut looking = core.triggers().ci_looking.locked();
-            if looking.get(&id).copied() == Some(true) {
-                looking.insert(id, false);
-                true
-            } else {
-                false
-            }
+            looking.get_mut(&id).and_then(Option::take)
         };
-        if !rerun {
-            break;
+        match next {
+            Some(next_fresh) => fresh = next_fresh,
+            None => break,
         }
     }
 }
 
-async fn look_once(core: &Arc<Core>, id: u64) {
+async fn look_once(core: &Arc<Core>, id: u64, fresh: bool) {
     let watch = {
         let state = core.triggers().state.locked();
         let trigger = state.triggers.iter().find(|trigger| trigger.id == id);
@@ -432,7 +471,7 @@ async fn look_once(core: &Arc<Core>, id: u64) {
     };
     let Some(watch) = watch else { return };
     crate::server::codehost::ci::start(core);
-    let (said, how) = match ended(core, &watch).await {
+    let (said, how) = match ended(core, &watch, fresh).await {
         Ok(Ci::Ended(said, how)) => (said, how),
         Ok(Ci::Going { .. }) if epoch_ms().saturating_sub(watch.since) >= MAX_WAIT_MS => (
             format!(
@@ -608,4 +647,152 @@ fn watches_itself(core: &Core, agent: &str, run: &str) -> bool {
     recent.iter().any(|(who, watched, at)| {
         who == agent && watched == run && now.saturating_sub(*at) < RECENT_FIRED_MS
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn non_terminal_statuses_are_going_not_stopped() {
+        let id = json!("48602402633");
+        let url = "https://github.com/nodelike/sikemux/actions/runs/48602402633";
+
+        for status in [
+            "pending",
+            "waiting",
+            "requested",
+            "queued",
+            "action_required",
+        ] {
+            let detail = json!({
+                "run": {
+                    "id": "48602402633",
+                    "attempt": 8,
+                    "status": status,
+                    "conclusion": null,
+                    "updatedAt": "2026-12-10T19:46:12Z",
+                    "url": url,
+                },
+                "jobs": [
+                    { "name": "stale-prior-job", "status": "completed", "conclusion": "failure" }
+                ],
+            });
+            assert!(
+                matches!(evaluate_run(&id, &detail), Ci::Going { running: false }),
+                "expected Going(running: false) for status `{status}`"
+            );
+        }
+
+        let completed_without_conclusion = json!({
+            "run": { "status": "completed", "conclusion": null, "url": url },
+            "jobs": [],
+        });
+        assert!(matches!(
+            evaluate_run(&id, &completed_without_conclusion),
+            Ci::Going { running: false }
+        ));
+
+        let in_progress = json!({
+            "run": { "status": "in_progress", "conclusion": null, "url": url },
+            "jobs": [{ "name": "build", "status": "in_progress", "conclusion": null }],
+        });
+        assert!(matches!(
+            evaluate_run(&id, &in_progress),
+            Ci::Going { running: true }
+        ));
+
+        let in_progress_with_failed_job = json!({
+            "run": { "status": "in_progress", "conclusion": null, "url": url },
+            "jobs": [
+                { "name": "clippy", "status": "completed", "conclusion": "failure" },
+                { "name": "build", "status": "in_progress", "conclusion": null },
+            ],
+        });
+        assert!(matches!(
+            evaluate_run(&id, &in_progress_with_failed_job),
+            Ci::Ended(ref said, CiEnded::Failed) if said.contains("Failed: clippy")
+        ));
+    }
+
+    #[test]
+    fn completed_conclusions_map_to_passed_failed_or_stopped() {
+        let id = json!("48602402633");
+        let url = "https://github.com/nodelike/sikemux/actions/runs/48602402633";
+
+        let passed = json!({
+            "run": { "status": "completed", "conclusion": "success", "url": url },
+            "jobs": [{ "name": "ci", "status": "completed", "conclusion": "success" }],
+        });
+        assert!(matches!(
+            evaluate_run(&id, &passed),
+            Ci::Ended(ref said, CiEnded::Passed) if said.contains("ended success")
+        ));
+
+        let failed_only_cancelled_jobs = json!({
+            "run": { "status": "completed", "conclusion": "failure", "url": url },
+            "jobs": [{ "name": "verify", "status": "completed", "conclusion": "cancelled" }],
+        });
+        assert!(matches!(
+            evaluate_run(&id, &failed_only_cancelled_jobs),
+            Ci::Ended(ref said, CiEnded::Stopped) if said.contains("ended stopped")
+        ));
+
+        let cancelled = json!({
+            "run": { "status": "completed", "conclusion": "cancelled", "url": url },
+            "jobs": [],
+        });
+        assert!(matches!(
+            evaluate_run(&id, &cancelled),
+            Ci::Ended(ref said, CiEnded::Stopped) if said.contains("ended stopped")
+        ));
+    }
+
+    #[test]
+    fn commit_trigger_stays_going_until_siblings_complete() {
+        let sha = "1d19d1440923079d3f632c480004de0334de0eb7";
+        let since = 1_000;
+
+        assert!(matches!(
+            evaluate_commit(
+                sha,
+                Checks::Running {
+                    workflow: "CI".into(),
+                    url: None,
+                    running: true,
+                },
+                since,
+                since + 5_000,
+            ),
+            Ci::Going { running: true }
+        ));
+        assert!(matches!(
+            evaluate_commit(
+                sha,
+                Checks::Running {
+                    workflow: "Mobile CI".into(),
+                    url: None,
+                    running: false,
+                },
+                since,
+                since + 5_000,
+            ),
+            Ci::Going { running: false }
+        ));
+
+        let final_failure =
+            "Labeler: startup_failure https://github.com/nodelike/sikemux/actions/runs/48748900927";
+        assert!(matches!(
+            evaluate_commit(
+                sha,
+                Checks::Failed(final_failure.into()),
+                since,
+                since + 60_000,
+            ),
+            Ci::Ended(ref said, CiEnded::Failed)
+                if said.contains("CI on 1d19d1440 failed:")
+                    && said.contains(final_failure)
+        ));
+    }
 }

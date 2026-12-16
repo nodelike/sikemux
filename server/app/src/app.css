@@ -1,13 +1,13 @@
 @font-face {
   font-family: "Figtree";
-  src: url("./fonts/Figtree-latin-wght-normal.woff2") format("woff2");
+  src: url("/fonts/Figtree-latin-wght-normal.woff2") format("woff2");
   font-weight: 300 900;
   font-display: swap;
 }
 
 @font-face {
   font-family: "JetBrains Mono";
-  src: url("./fonts/JetBrainsMonoNerdFontMono-Regular-Base.woff2")
+  src: url("/fonts/JetBrainsMonoNerdFontMono-Regular-Base.woff2")
     format("woff2");
   font-weight: 400;
   font-display: swap;

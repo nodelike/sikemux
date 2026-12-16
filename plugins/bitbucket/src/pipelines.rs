@@ -9,14 +9,11 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sikemux_plugin_api::codehost::answers;
 use sikemux_plugin_api::codehost::asks::{
-    Dispatch, ExcerptQuery, JobRef, RepoRef, Rerun, RunQuery, RunRef, WorkflowRef,
+    Dispatch, JobRef, RepoRef, Rerun, RunQuery, RunRef, WorkflowRef,
 };
 use sikemux_plugin_api::codehost::{
-    Job, JobLog, LogExcerpt, LogLine, Outcome, Run, RunDetail, RunPage, RunTiming, Workflow,
-    WorkflowFile,
+    Job, JobLog, LogLine, Outcome, Run, RunDetail, RunPage, RunTiming, Workflow, WorkflowFile,
 };
-
-use sikemux_plugin_api::http::Read;
 
 use crate::client;
 use crate::error::{BitbucketError, BitbucketResult};
@@ -390,13 +387,6 @@ fn lines_of(text: &str, truncated: bool) -> Vec<LogLine> {
         .collect()
 }
 
-/// The end of a step's log for an agent, optionally only the lines that mention something.
-pub async fn excerpt(data_dir: &Path, input: ExcerptQuery) -> BitbucketResult<LogExcerpt> {
-    let whole = log(data_dir, input.job).await?;
-    Ok(answers::log_excerpt(whole, input.pick))
-}
-
-/// A step that has not started yet has no log, which reads as an empty one.
 pub async fn log(data_dir: &Path, input: JobRef) -> BitbucketResult<JobLog> {
     let (run_id, step_id) = split_job(&input.job_id, input.run_id.as_deref())?;
     let run_id = run_uuid(data_dir, &input.repo, run_id).await?;
@@ -405,31 +395,10 @@ pub async fn log(data_dir: &Path, input: JobRef) -> BitbucketResult<JobLog> {
         &run_id,
         &format!("/steps/{}/log", uuid_segment(step_id)?),
     )?;
-    let answer = client::API
-        .send(
-            data_dir,
-            Method::GET,
-            &path,
-            &[],
-            None,
-            Read::Tail(MAX_LOG_BYTES),
-        )
-        .await?;
-    if answer.status.as_u16() == 404 {
-        return Ok(JobLog {
-            lines: Vec::new(),
-            expired: false,
-            truncated: false,
-        });
-    }
-    if !answer.status.is_success() {
-        return Err(answer.refused());
-    }
-    Ok(JobLog {
-        lines: lines_of(&String::from_utf8_lossy(&answer.bytes), answer.cut),
-        expired: false,
-        truncated: answer.cut,
+    answers::fetch_job_log(&client::API, data_dir, &path, MAX_LOG_BYTES, |text| {
+        lines_of(text, false)
     })
+    .await
 }
 
 fn indent_of(line: &str) -> usize {
@@ -599,7 +568,7 @@ mod tests {
 
     fn repo() -> RepoRef {
         RepoRef {
-            owner: "swishx".into(),
+            owner: "acme".into(),
             name: "api".into(),
         }
     }
@@ -693,7 +662,7 @@ mod tests {
         assert_eq!(run.conclusion.as_deref(), Some("success"));
         assert_eq!(
             run.url,
-            "https://bitbucket.org/swishx/api/pipelines/results/42"
+            "https://bitbucket.org/acme/api/pipelines/results/42"
         );
     }
 
@@ -745,7 +714,7 @@ mod tests {
         );
         let query = |value: Value| -> RunQuery {
             let mut value = value;
-            value["owner"] = json!("swishx");
+            value["owner"] = json!("acme");
             value["name"] = json!("api");
             serde_json::from_value(value).expect("a query")
         };
@@ -845,7 +814,7 @@ pipelines:
     #[test]
     fn starting_a_custom_pipeline_passes_its_variables() -> BitbucketResult<()> {
         let input: Dispatch = serde_json::from_value(json!({
-            "owner": "swishx", "name": "api", "workflowId": "custom:deploy-prod",
+            "owner": "acme", "name": "api", "workflowId": "custom:deploy-prod",
             "gitRef": "main", "inputs": { "ENV": "prod" }
         }))?;
         assert_eq!(
@@ -859,7 +828,7 @@ pipelines:
             })
         );
         let default: Dispatch = serde_json::from_value(json!({
-            "owner": "swishx", "name": "api", "workflowId": "default:", "gitRef": "main"
+            "owner": "acme", "name": "api", "workflowId": "default:", "gitRef": "main"
         }))?;
         assert!(dispatch_body(&default)?["target"].get("selector").is_none());
         Ok(())

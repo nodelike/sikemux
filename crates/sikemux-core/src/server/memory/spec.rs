@@ -8,7 +8,6 @@ use sikemux_view::slice::Decision;
 
 use super::{Core, Held};
 use crate::server::access::Peer;
-use crate::server::board::goal;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::parts::Parts;
 
@@ -277,46 +276,6 @@ pub(super) fn sign_rule(
     held.spec.refresh_prefix_hash(&held.rules, &held.decisions);
 }
 
-/// Hydrates legacy board decisions once into the unified project Kernel Spec ledger if the ledger
-/// has no decisions yet.
-pub(super) fn ensure_hydrated(core: &Core, project: &str) {
-    let needs_hydration = {
-        let state = core.memory().state.locked();
-        let key = state.key_of(project);
-        state
-            .held
-            .get(&key)
-            .is_none_or(|held| held.decisions.is_empty())
-    };
-    if !needs_hydration {
-        return;
-    }
-    let board_decisions = goal::all_raw(core, project);
-    if board_decisions.is_empty() {
-        return;
-    }
-    let mut state = core.memory().state.locked();
-    let key = state.key_of(project);
-    let held = state
-        .held
-        .entry(key.clone())
-        .or_insert_with(|| Held::new(&key, Store::Project));
-    if held.decisions.is_empty() {
-        let count = board_decisions.len() as u64;
-        held.decisions = board_decisions;
-        held.spec.append(
-            SpecKind::Decision,
-            count,
-            SpecAction::Synced,
-            SpecSigner::LocalPerson,
-            epoch_ms(),
-            &format!("hydrated:{count}"),
-        );
-        held.spec.refresh_prefix_hash(&held.rules, &held.decisions);
-        core.memory().save(&mut state, &key);
-    }
-}
-
 /// Syncs a board decision mutation into the unified signed Kernel Spec ledger, advancing the
 /// cache-safe delta stream and notifying Playbook clients.
 pub(crate) fn on_board_decisions_changed(
@@ -367,29 +326,72 @@ pub(crate) fn on_board_decisions_changed(
     core.changed(What::Read(Topic::Playbook));
 }
 
-/// All non-superseded decisions in the unified Kernel Spec ledger for `project`, newest first.
+/// All non-superseded decisions across stores applying to `project` (plus `own`), newest first.
 pub(crate) fn all_decisions(core: &Core, project: &str) -> Vec<Decision> {
-    ensure_hydrated(core, project);
     let state = core.memory().state.locked();
-    let key = state.key_of(project);
-    let mut decisions: Vec<Decision> = state
-        .held
-        .get(&key)
-        .map(|held| {
-            held.decisions
-                .iter()
-                .filter(|decision| decision.superseded_by.is_none())
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut decisions = Vec::new();
+    for held in state.applying(project) {
+        for decision in &held.decisions {
+            if decision.superseded_by.is_none() && seen.insert(decision.id) {
+                decisions.push(decision.clone());
+            }
+        }
+    }
+    let own_key = state.key_of(project);
+    if let Some(held) = state.held.get(&own_key) {
+        for decision in &held.decisions {
+            if decision.superseded_by.is_none() && seen.insert(decision.id) {
+                decisions.push(decision.clone());
+            }
+        }
+    }
     decisions.sort_by_key(|decision| std::cmp::Reverse(decision.learned.at));
     decisions
 }
 
-/// Standing decisions in the unified Kernel Spec ledger for `project`, oldest first.
+/// Standing decisions across stores applying to `project` (project, space, org, personal),
+/// plus `own` when not already in `applying`, preserving each entry's owning [`Store`].
+pub(crate) fn standing_decisions_with_scope(core: &Core, project: &str) -> Vec<(Store, Decision)> {
+    let state = core.memory().state.locked();
+    let mut seen = std::collections::HashSet::new();
+    let mut decisions = Vec::new();
+    for held in state.applying(project) {
+        for decision in &held.decisions {
+            if decision.retired.is_none()
+                && decision.superseded_by.is_none()
+                && seen.insert(decision.id)
+            {
+                decisions.push((held.store, decision.clone()));
+            }
+        }
+    }
+    let own_key = state.key_of(project);
+    if let Some(held) = state.held.get(&own_key) {
+        for decision in &held.decisions {
+            if decision.retired.is_none()
+                && decision.superseded_by.is_none()
+                && seen.insert(decision.id)
+            {
+                decisions.push((held.store, decision.clone()));
+            }
+        }
+    }
+    decisions
+}
+
+/// Standing decisions across stores applying to `project` (project, space, org, personal),
+/// oldest first within each store.
 pub(crate) fn standing_decisions(core: &Core, project: &str) -> Vec<Decision> {
-    ensure_hydrated(core, project);
+    standing_decisions_with_scope(core, project)
+        .into_iter()
+        .map(|(_, decision)| decision)
+        .collect()
+}
+
+/// Standing decisions belonging strictly to `project`'s own store (for org-peer sharing without
+/// leaking personal or unrelated space decisions).
+pub(crate) fn own_standing_decisions(core: &Core, project: &str) -> Vec<Decision> {
     let state = core.memory().state.locked();
     let key = state.key_of(project);
     state
@@ -435,7 +437,6 @@ pub(crate) fn for_playbook(
     project: &str,
     peer: &Peer,
 ) -> (Vec<Entry>, Vec<Entry>, Vec<Decision>, Option<String>) {
-    ensure_hydrated(core, project);
     let (rules, notes) = super::for_playbook(core, project, peer);
     let decisions = all_decisions(core, project);
     let digest = {

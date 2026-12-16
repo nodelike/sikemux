@@ -45,11 +45,10 @@ private suspend fun stashOne(
     val bytes = file?.file
     return when {
         file != null && bytes != null -> api.upload(bytes, file.name, file.mime, note, target)
-        item is Outgoing.Link -> api.add(StashAdd(kind = StashKind.LINK, url = item.url, note = note, target = target))
+        item is Outgoing.Link ->
+            api.add(StashAdd.Link(StashAddLink(url = item.url, note = note, target = target)))
         item is Outgoing.Text ->
-            api.add(
-                StashAdd(kind = StashKind.TEXT, text = item.text, note = note, target = target),
-            )
+            api.add(StashAdd.Text(StashAddText(text = item.text, note = note, target = target)))
         else -> error("A file too big to stash was sent")
     }
 }

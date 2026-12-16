@@ -17,10 +17,11 @@ impl Workbench {
             chat.forget_choices();
         }
         self.accounts.forget_takers();
+        let place = self.chat_target(agent).place().clone();
         let account = to
             .profile
             .as_deref()
-            .and_then(|id| self.accounts.profile(id));
+            .and_then(|id| self.accounts.profile_on(&place, id));
         let title = account.map_or(to.provider.as_str(), |account| &account.name);
         let patch = AgentPatch {
             provider: Some(to.provider.clone()),
@@ -164,12 +165,10 @@ impl Workbench {
     /// Starts `agent`, which has not started yet, again as `patch` changes it, titled `title`
     /// unless the person named it.
     pub fn start_as(&self, agent: &str, mut patch: AgentPatch, title: &str) {
-        let renamed = self.shown().is_some_and(|view| {
-            view.workspace
-                .agents
-                .iter()
-                .any(|saved| saved.id == agent && saved.renamed)
-        });
+        let place = self.chat_target(agent).place().clone();
+        let renamed = self
+            .saved_agent_at(&place, agent)
+            .is_some_and(|saved| saved.renamed);
         patch.resume_id = Some(None);
         if !renamed {
             patch.title = Some(title.to_owned());

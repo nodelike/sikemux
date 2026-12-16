@@ -17,8 +17,9 @@ use gpui_kit::{
 };
 use gpui_transcript::{FileKind, FilePress};
 use sikemux_view::chat::{
-    ChatPart, DiffLine, DiffSummary, NamedAgent, OutputPage, OutputSummary, TeammateAskDetail,
-    TeammateAskRow, TeammateAskStatus, ToolAction, ToolCall, ToolDetail, ToolIntent, ToolRow,
+    ChatPart, DiffLine, DiffSummary, NamedAgent, OutputPage, OutputSummary, RememberedDetail,
+    RememberedKind, TeammateAskDetail, TeammateAskRow, TeammateAskStatus, ToolAction, ToolCall,
+    ToolDetail, ToolIntent, ToolRow,
 };
 
 use super::Drawn;
@@ -349,6 +350,7 @@ fn arrivals(
 /// A run of calls: a line counting them and how long they took, and while the
 /// agent is still adding to it, or the reader opened it, each call's row.
 pub fn run(
+    message: &str,
     parts: &[&ChatPart],
     named: &[NamedAgent],
     live: bool,
@@ -462,7 +464,16 @@ pub fn run(
     );
     let body = (shown > 0.).then(|| {
         let rows = calls.iter().enumerate().map(|(ix, call)| {
-            let row = row(call, named, ix + 1 == calls.len(), kind, looks, window, cx);
+            let row = row(
+                message,
+                call,
+                named,
+                ix + 1 == calls.len(),
+                kind,
+                looks,
+                window,
+                cx,
+            );
             let id = &call.tool.tool_call_id;
             if !arriving.contains(id) {
                 return row;
@@ -525,6 +536,7 @@ fn toggle_detail(
 
 /// A call's detail unfolding under its line while the reader has it open.
 fn opened_detail(
+    message: &str,
     call: &Call,
     open: bool,
     looks: &Drawn,
@@ -539,7 +551,7 @@ fn opened_detail(
         cx,
     );
     (shown > 0.).then(|| {
-        let detail = detail(call, looks, cx);
+        let detail = detail(message, call, looks, cx);
         motion::folded(
             ElementId::Name(format!("call-body:{id}").into()),
             shown,
@@ -553,7 +565,9 @@ fn opened_detail(
 
 /// One call: a tick off the run's spine, its icon and word in the colour of what
 /// it did, what it was about, and how long it took, opening onto its detail.
+#[allow(clippy::too_many_arguments)]
 fn row(
+    message: &str,
     call: &Call,
     named: &[NamedAgent],
     last: bool,
@@ -671,7 +685,7 @@ fn row(
         .child(spine(last, looks))
         .child(line)
         .when(opens, |node| node.clicks(toggle));
-    let node = node.children(opened_detail(call, open, looks, window, cx));
+    let node = node.children(opened_detail(message, call, open, looks, window, cx));
     node.into_any_element()
 }
 
@@ -938,18 +952,20 @@ pub(super) fn spine(last: bool, looks: &Drawn) -> Div {
 }
 
 /// What an opened call did: its change, the command and what it printed, or why it failed.
-fn detail(call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
+fn detail(message: &str, call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
     let id = &call.tool.tool_call_id;
     let asked = looks.reading.tools.details.get(id);
     let held = asked.and_then(|asked| asked.detail.as_ref());
     let body = if let Some(ask) = held.and_then(|held| held.teammate_ask.as_deref()) {
         Some(teammate_ask_detail(ask, looks, cx).into_any_element())
+    } else if let Some(rem) = held.and_then(|held| held.remembered.as_deref()) {
+        Some(remembered_detail(id, rem, looks, cx).into_any_element())
     } else if call.diff.is_some() {
         held.and_then(|held| held.diff.as_ref())
             .map(|diff| diff_body(id, &diff.lines, looks).into_any_element())
     } else if call.command().is_some() || call.output.is_some() {
         let picture = asked.and_then(|asked| asked.picture.clone());
-        Some(terminal(call, held, picture, looks, cx).into_any_element())
+        Some(terminal(message, call, held, picture, looks, cx).into_any_element())
     } else {
         call.failure.map(|failure| {
             div()
@@ -1234,6 +1250,188 @@ fn teammate_ask_detail(ask: &TeammateAskDetail, looks: &Drawn, cx: &App) -> Div 
         )
 }
 
+fn remembered_detail(id: &str, rem: &RememberedDetail, looks: &Drawn, cx: &App) -> Div {
+    let t = Tokens::get(cx).clone();
+    let mut meta: Vec<AnyElement> = Vec::new();
+    let dot = |color: Hsla| div().text_color(color).child("·").into_any_element();
+    let push_meta = |meta: &mut Vec<AnyElement>, item: AnyElement| {
+        if !meta.is_empty() {
+            meta.push(dot(t.text_disabled));
+        }
+        meta.push(item);
+    };
+    if let Some(entry_id) = rem.id {
+        push_meta(
+            &mut meta,
+            div()
+                .font_family(theme::mono_font())
+                .text_color(t.text_secondary)
+                .child(format!("#{entry_id}"))
+                .into_any_element(),
+        );
+    }
+    if let Some(kind) = rem.kind {
+        let label = match kind {
+            RememberedKind::Rule => t!("rule"),
+            RememberedKind::Knowledge => t!("knowledge"),
+            RememberedKind::Decision => t!("decision"),
+        };
+        push_meta(&mut meta, div().child(label).into_any_element());
+    }
+    match rem.pinned {
+        Some(true) => push_meta(&mut meta, div().child(t!("pinned")).into_any_element()),
+        Some(false) => push_meta(&mut meta, div().child(t!("unpinned")).into_any_element()),
+        None => {}
+    }
+    if rem.retired {
+        push_meta(&mut meta, div().child(t!("retired")).into_any_element());
+    }
+    if let Some(scope) = rem.scope.as_deref() {
+        let label = match scope {
+            "personal" => t!("personal").to_owned(),
+            "space" => t!("space").to_owned(),
+            other => other.to_owned(),
+        };
+        push_meta(&mut meta, div().child(label).into_any_element());
+    }
+    if let Some(goal) = rem.goal {
+        push_meta(
+            &mut meta,
+            div().child(format!("goal #{goal}")).into_any_element(),
+        );
+    } else if rem.goal_scoped {
+        push_meta(&mut meta, div().child(t!("goal")).into_any_element());
+    }
+    if let Some(old_id) = rem.supersedes {
+        push_meta(
+            &mut meta,
+            div()
+                .child(format!("supersedes #{old_id}"))
+                .into_any_element(),
+        );
+    }
+
+    let copy_text = match (rem.text.as_deref(), rem.why.as_deref()) {
+        (Some(body), Some(why)) => format!("{body}\n\nWhy: {why}"),
+        (Some(body), None) => body.to_owned(),
+        (None, Some(why)) => why.to_owned(),
+        (None, None) => rem
+            .wrong
+            .clone()
+            .or_else(|| rem.note.clone())
+            .unwrap_or_default(),
+    };
+    let labeled_row = |label: &str, text: String, ink: Hsla| {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .child(
+                div()
+                    .w(px(54.))
+                    .flex_none()
+                    .pt(px(2.))
+                    .child(ui::caps(label, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(ink)
+                    .line_height(relative(1.5))
+                    .child(text),
+            )
+    };
+
+    let has_header = !meta.is_empty() || !copy_text.is_empty();
+    let has_footer = !rem.about.is_empty() || rem.note.is_some();
+    div()
+        .rounded(px(8.))
+        .overflow_hidden()
+        .border(theme::border())
+        .border_color(looks.tints.well_border)
+        .bg(looks.tints.sunken)
+        .px(px(14.))
+        .py(px(11.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .font_family(theme::ui_font())
+        .text_size(theme::ui_text(theme::TEXT_SM))
+        .when(has_header, |card| {
+            card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(theme::ui_text(TEXT_2XS))
+                    .text_color(t.text_tertiary)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(meta),
+                    )
+                    .when(!copy_text.is_empty(), |head| {
+                        head.child(copy(
+                            format!("copy-rem:{id}"),
+                            t!("Copy"),
+                            copy_text.clone(),
+                        ))
+                    }),
+            )
+        })
+        .when_some(rem.text.as_ref(), |card, body| {
+            card.child(
+                div()
+                    .min_w_0()
+                    .text_color(t.text_primary)
+                    .line_height(relative(1.5))
+                    .child(body.clone()),
+            )
+        })
+        .when_some(rem.why.as_ref(), |card, why| {
+            card.child(labeled_row(t!("Why"), why.clone(), t.text_secondary))
+        })
+        .when_some(rem.wrong.as_ref(), |card, wrong| {
+            card.child(labeled_row(t!("Wrong"), wrong.clone(), t.text_secondary))
+        })
+        .when(has_footer, |card| {
+            card.child(
+                div()
+                    .mt(px(2.))
+                    .pt(px(8.))
+                    .border_t(theme::border())
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .when(!rem.about.is_empty(), |foot| {
+                        foot.child(
+                            div()
+                                .font_family(theme::mono_font())
+                                .text_size(theme::ui_text(TEXT_2XS))
+                                .text_color(t.text_tertiary)
+                                .child(rem.about.join("  ")),
+                        )
+                    })
+                    .when_some(rem.note.as_ref(), |foot, note| {
+                        foot.child(
+                            div()
+                                .text_size(theme::ui_text(TEXT_XS))
+                                .text_color(t.text_tertiary)
+                                .line_height(relative(1.45))
+                                .child(note.clone()),
+                        )
+                    }),
+            )
+        })
+}
+
 /// A quiet sunken surface for what a call printed or changed, set in the mono face.
 fn well(looks: &Drawn) -> Div {
     div()
@@ -1248,6 +1446,7 @@ fn well(looks: &Drawn) -> Div {
 
 /// What a command printed: its exit code and size, then its last lines, the rest a click away.
 fn terminal(
+    message: &str,
     call: &Call,
     held: Option<&ToolDetail>,
     picture: Option<Picture>,
@@ -1332,7 +1531,8 @@ fn terminal(
         .children(lines.map(|lines| div().text_color(looks.faint).child(lines)))
         .children(more);
     let page = output.and_then(|output| output.page.as_ref());
-    let shot = picture.map(|picture| shot_card(&id, picture, page, looks, cx));
+    let shot =
+        picture.map(|picture| shot_card(message, &id, &call.tool.title, picture, page, looks, cx));
     let printed = output.filter(|_| !shown.is_empty()).map(|_| {
         well(looks)
             .relative()
@@ -1380,12 +1580,45 @@ fn terminal(
 
 /// A screenshot with the page it shows under it, its site's icon, title and address.
 fn shot_card(
+    message: &str,
     id: &str,
+    tool_title: &str,
     picture: Picture,
     page: Option<&OutputPage>,
     looks: &Drawn,
     cx: &mut App,
 ) -> Div {
+    let site_for = |url: &str| {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| host.trim_start_matches("www.").to_owned())
+            })
+            .unwrap_or_else(|| url.to_owned())
+    };
+    let label = match page {
+        Some(page) if !page.title.trim().is_empty() => {
+            format!("Screenshot: {}", page.title.trim())
+        }
+        Some(page) if !page.url.trim().is_empty() => {
+            format!("Screenshot: {}", site_for(page.url.trim()))
+        }
+        _ if !tool_title.trim().is_empty() => format!("Screenshot: {}", tool_title.trim()),
+        _ => "Screenshot".to_owned(),
+    };
+    let mut details: Vec<(&str, &str)> = vec![("Tool", tool_title), ("Call ID", id)];
+    if let Some(page) = page {
+        if !page.title.trim().is_empty() {
+            details.push(("Page", page.title.trim()));
+        }
+        if !page.url.trim().is_empty() {
+            details.push(("URL", page.url.trim()));
+        }
+    }
+    let quote = sikemux_view::chat::media_reply_quote(&label, &details);
+    let reply =
+        super::content::media_reply(message, format!("media:{id}:shot"), quote, looks.looks, cx);
     let thumb = picture::thumb(
         SharedString::from(format!("shot:{id}")),
         picture,
@@ -1393,6 +1626,7 @@ fn shot_card(
         px(440.),
         looks.bench.clone(),
         looks.quiet,
+        Some(reply),
         cx,
     );
     let meta = page.map(|page| {

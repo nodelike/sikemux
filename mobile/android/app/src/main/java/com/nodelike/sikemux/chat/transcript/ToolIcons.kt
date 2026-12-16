@@ -34,7 +34,8 @@ import kotlinx.coroutines.delay
 private val toolIconNames =
     mapOf(
         "activity" to "IconActivity", "agent" to "IconAgent", "agents" to "IconAgents", "aws" to "IconAws",
-        "bitbucket" to "IconBitbucket", "board" to "IconBoard", "bolt" to "IconBolt", "book" to "IconBook",
+        "bell" to "IconBell", "bitbucket" to "IconBitbucket", "board" to "IconBoard", "bolt" to "IconBolt",
+        "book" to "IconBook", "briefcase" to "IconBriefcase",
         "camera" to "IconCamera", "check" to "IconCheck", "click" to "IconClick", "clock" to "IconClock",
         "close" to "IconClose", "code" to "IconCode", "command" to "IconCommand", "commit" to "IconCommit",
         "cube" to "IconCube", "dashboard" to "IconDashboard", "download" to "IconDownload", "eye" to "IconEye",
@@ -46,7 +47,8 @@ private val toolIconNames =
         "link" to "IconLink", "log-lines" to "IconLogLines", "logo" to "Logo", "message" to "IconMessage",
         "mouse" to "IconMouse", "move" to "IconMove", "network" to "IconNetwork", "panel" to "IconPanel",
         "pencil" to "IconPencil", "phone" to "IconPhone", "pinch" to "IconPinch", "plug" to "IconPlug",
-        "pointer" to "IconPointer", "pull-request" to "IconPullRequest", "push" to "IconPush",
+        "pointer" to "IconPointer", "presentation" to "IconPresentation", "pull-request" to "IconPullRequest",
+        "push" to "IconPush", "puzzle" to "IconPuzzle",
         "record" to "IconRecord", "refresh" to "IconRefresh", "resize" to "IconResize", "rocket" to "IconRocket",
         "rotate" to "IconRotate", "run" to "IconRun", "rundeck" to "IconRundeck", "search" to "IconSearch",
         "server" to "IconServer", "share" to "IconShare", "slack" to "IconSlack",

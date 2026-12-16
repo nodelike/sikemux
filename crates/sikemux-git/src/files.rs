@@ -11,9 +11,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sikemux_process::sync::Locked;
+pub use sikemux_view::files::{
+    FileBytes, FileBytesParams, FileCopyIntoParams, FileCreateParams, FileEntry, FileKind,
+    FileKindsParams, FileListParams, FileListing, FilePathParams, FilePiece, FilePreview,
+    FilePreviewParams, FileReadParams, FileReadTextParams, FileRenameParams, FileWriteBytesParams,
+    FileWriteParams, FileWritten,
+};
 use sikemux_wire::protocol::ErrorKind;
 
 #[cfg(unix)]
@@ -84,34 +91,6 @@ fn absolute(path: &str) -> Result<&Path> {
         )
         .into())
     }
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct FileListParams {
-    pub dirs: Vec<String>,
-    /// Where in each folder, sorted as answered, to start.
-    #[serde(default)]
-    pub from: usize,
-}
-
-/// One folder's entries, folders first then files, both by name. `total`
-/// counts them all, so a client knows when `entries` stops short.
-#[derive(Serialize, Deserialize)]
-pub struct FileListing {
-    pub dir: String,
-    pub entries: Vec<FileEntry>,
-    pub total: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct FileEntry {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub dir: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ignored: bool,
 }
 
 pub fn list(params: FileListParams) -> Result<Vec<FileListing>> {
@@ -209,18 +188,6 @@ fn mark_ignored(listings: &mut [FileListing]) {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct FileKindsParams {
-    pub paths: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FileKind {
-    File,
-    Dir,
-}
-
 /// Which paths exist, and which of those are folders.
 pub fn kinds(params: FileKindsParams) -> Result<Vec<Option<FileKind>>> {
     if params.paths.len() > MAX_KINDS {
@@ -238,28 +205,6 @@ pub fn kinds(params: FileKindsParams) -> Result<Vec<Option<FileKind>>> {
             })
         })
         .collect())
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct FileReadParams {
-    pub path: String,
-    /// The byte to start at, where the last piece ended.
-    #[serde(default)]
-    pub at: u64,
-}
-
-/// A piece of a text file. `next` is the byte after it; the piece that
-/// reaches `size` carries the whole file's `version`, which a save names to
-/// say what it replaces. `stamp` changes when the file does, so a client
-/// reading it in pieces starts again when it moves under it.
-#[derive(Serialize, Deserialize)]
-pub struct FilePiece {
-    pub text: String,
-    pub next: u64,
-    pub size: u64,
-    pub stamp: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
 }
 
 pub fn read(params: FileReadParams, piece: u64) -> Result<FilePiece> {
@@ -309,13 +254,6 @@ pub fn read(params: FileReadParams, piece: u64) -> Result<FilePiece> {
     })
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct FileReadTextParams {
-    pub path: String,
-    /// The most bytes the file may have, up to the read limit.
-    pub limit: u64,
-}
-
 /// A whole small text file, as an inline diff shows it.
 pub fn read_text(params: FileReadTextParams) -> Result<String> {
     let path = absolute(&params.path)?;
@@ -332,12 +270,6 @@ pub fn read_text(params: FileReadTextParams) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| not_text(path))
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct FileCopyIntoParams {
-    pub from: String,
-    pub dir: String,
-}
-
 /// Copies `from` into `dir` under its own name, never over anything there.
 pub fn copy_into(params: FileCopyIntoParams) -> Result<String> {
     let from = absolute(&params.from)?;
@@ -349,13 +281,6 @@ pub fn copy_into(params: FileCopyIntoParams) -> Result<String> {
     write_new_in_dir(dir, name, |destination| {
         std::io::copy(&mut source, destination).map(|_| ())
     })
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct FileWriteBytesParams {
-    pub dir: String,
-    pub name: String,
-    pub base64: String,
 }
 
 /// Writes the bytes into `dir` under `name`, never over anything there.
@@ -380,20 +305,6 @@ pub fn write_bytes(params: FileWriteBytesParams) -> Result<String> {
     write_new_in_dir(dir, name, |destination| destination.write_all(&bytes))
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct FilePreviewParams {
-    pub path: String,
-}
-
-/// What a file is, for a preview: its type, size and when it last changed,
-/// in epoch milliseconds.
-#[derive(Serialize, Deserialize)]
-pub struct FilePreview {
-    pub mime: String,
-    pub size: u64,
-    pub modified: u64,
-}
-
 pub fn preview(params: FilePreviewParams) -> Result<FilePreview> {
     let path = absolute(&params.path)?;
     let meta = open_regular(path)?.metadata()?;
@@ -411,22 +322,6 @@ pub fn preview(params: FilePreviewParams) -> Result<FilePreview> {
 
 /// The most of a file one `files.bytes` answers with.
 const MAX_BYTES_PIECE: u64 = 1024 * 1024;
-
-#[derive(Deserialize, Serialize)]
-pub struct FileBytesParams {
-    pub path: String,
-    #[serde(default)]
-    pub at: u64,
-    pub length: u64,
-}
-
-/// A piece of a file as base64, for a client that cannot read this host's
-/// disk to show a picture or play media.
-#[derive(Serialize, Deserialize)]
-pub struct FileBytes {
-    pub base64: String,
-    pub size: u64,
-}
 
 pub fn bytes(params: FileBytesParams) -> Result<FileBytes> {
     use base64::Engine;
@@ -525,33 +420,6 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
         return Err(format!("fs: {} exceeds the read limit", path.display()).into());
     }
     Ok(bytes)
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileWriteParams {
-    pub path: String,
-    pub text: String,
-    /// The version the client read; the save is refused when the file on
-    /// disk is no longer it.
-    pub version: Option<String>,
-    /// Refuse to replace anything already at `path`.
-    #[serde(default)]
-    pub new: bool,
-    /// The save this piece continues.
-    pub upload: Option<String>,
-    /// More pieces follow this one.
-    #[serde(default)]
-    pub more: bool,
-}
-
-/// A finished save's `version`, or the `upload` the next piece names.
-#[derive(Serialize, Deserialize)]
-pub struct FileWritten {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upload: Option<String>,
 }
 
 /// The earlier pieces of a save that arrives in several, kept in the host's
@@ -731,14 +599,6 @@ fn sync_before_replace(file: &fs::File) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct FileCreateParams {
-    pub path: String,
-    /// A folder rather than an empty file.
-    #[serde(default)]
-    pub dir: bool,
-}
-
 /// A new empty file, never over one already there, or a folder, which may
 /// already be there. Missing parents are made.
 pub fn create(params: FileCreateParams) -> Result<()> {
@@ -763,12 +623,6 @@ pub fn create(params: FileCreateParams) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct FileRenameParams {
-    pub from: String,
-    pub to: String,
-}
-
 /// Moves an entry, never over one already at `to`.
 pub fn rename(params: FileRenameParams) -> Result<()> {
     let from = absolute(&params.from)?;
@@ -785,11 +639,6 @@ pub fn rename(params: FileRenameParams) -> Result<()> {
         }
         _ => error.into(),
     })
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct FilePathParams {
-    pub path: String,
 }
 
 /// Moves an entry to the host's trash, where the person can get it back.

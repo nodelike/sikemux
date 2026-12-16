@@ -21,21 +21,26 @@ import {
 import { AgentMark } from "../agents/AgentMark";
 import sikemuxMark from "../../../../../brand/mark/mark-purple.svg";
 import { AnsweredQuestion } from "./AgentQuestions";
-import { rateLabel, sentLabel, sentTitle } from "@shared/chat/messageMeta";
-import { durationLabel } from "@shared/chat/durationLabel";
+import { rateLabel, sentLabel, sentTitle } from "../../shared/chat/messageMeta";
+import { durationLabel } from "../../shared/chat/durationLabel";
 import {
   endedDots,
   endedHow,
   endedName,
   sentence,
-} from "@shared/chat/endedTasks";
-import { HIDE, leftOutCount, leftOutLine, SHOW } from "@shared/chat/leftOut";
-import { localImagePath } from "@shared/lib/imagePaths";
+} from "../../shared/chat/endedTasks";
+import {
+  HIDE,
+  leftOutCount,
+  leftOutLine,
+  SHOW,
+} from "../../shared/chat/leftOut";
+import { localImagePath } from "../../shared/lib/imagePaths";
 import { useImagePreview } from "../files/imagePreview";
 import { ChatFileRef, useFileRef } from "../files/FileRef";
 import { ChatAgentContext, ChatSubagentsContext } from "./chatAgent";
 import { ChatImage } from "../files/ChatImage";
-import { imageTag } from "@shared/chat/composerInput";
+import { imageTag } from "../../shared/chat/composerInput";
 import {
   FoldedMarkdown,
   SentChipsContext,
@@ -54,7 +59,7 @@ import {
   subagentCost,
   subagentTask,
   type SubagentMark,
-} from "@shared/chat/transcript";
+} from "../../shared/chat/transcript";
 import type {
   AccountMove,
   AgentLetter,

@@ -277,11 +277,10 @@ pub fn render(
     let fields = &pages.workspaces;
     let t = Tokens::get(cx).clone();
     let spaces = spaces(bench);
-    let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(
-        bench.this_view().and_then(|view| view.account.as_deref()),
-    )
-    .cloned()
-    .collect();
+    let orgs: Vec<AccountOrg> =
+        sikemux_accounts::shown_orgs(bench.this_view().and_then(|view| view.account.as_deref()))
+            .cloned()
+            .collect();
     let rows: Vec<AnyElement> = spaces
         .iter()
         .enumerate()
@@ -675,7 +674,7 @@ fn open_shared_context(space: &SpaceInfo, this: &Entity<Workbench>) -> AnyElemen
         t!("Open in Playbook"),
         Variant::Outline,
     )
-    .icon(Icon::ExternalLink)
+    .icon(Icon::ArrowRight)
     .on_click(move |_, window, cx| {
         let id = id.clone();
         this.update(cx, |bench, cx| {

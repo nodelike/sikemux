@@ -33,11 +33,11 @@ import type {
   StashLink,
   StashPreview,
   StashTarget,
+  VaultHostMode,
 } from "@sikemux/protocol";
 import pg from "pg";
 
 import type { Logger } from "./log.ts";
-import type { UpdateChannel, UpdatePlatform } from "./updates/update.ts";
 
 type CreatedAt = ColumnType<Date, never, never>;
 
@@ -207,6 +207,11 @@ export interface Tables {
     >;
     /** Its join tickets say it never signs for the person. */
     hands_only: ColumnType<boolean, boolean | undefined, boolean>;
+    installation_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     sign_in_session: ColumnType<
       string | null,
       string | null | undefined,
@@ -266,23 +271,6 @@ export interface Tables {
     updated_at: ColumnType<Date, never, Date>;
     last_ok_at: ColumnType<Date | null, never, Date | null>;
     failures: ColumnType<number, never, number>;
-  };
-  updates: {
-    id: string;
-    platform: UpdatePlatform;
-    runtime_version: string;
-    created_at: Date;
-    manifest: Buffer;
-    signature: string;
-    commit: string;
-    message: string;
-    published_at: CreatedAt;
-  };
-  update_channels: {
-    update_id: string;
-    channel: UpdateChannel;
-    assigned_at: CreatedAt;
-    withdrawn_at: ColumnType<Date | null, never, Date | null>;
   };
   shares: {
     id: string;
@@ -395,6 +383,39 @@ export interface Tables {
     wrapped_by: string;
     created_at: ColumnType<Date, never, Date>;
   };
+  vault_vouches: {
+    user_id: string;
+    host_key: string;
+    by_key: string;
+    at: ColumnType<string, number, number>;
+    signature: string;
+    introduction: string | null;
+  };
+  vault_personal_entries: {
+    user_id: string;
+    id: string;
+    generation: number;
+    sealed: string;
+    revision: number;
+    updated_by: string;
+    updated_at: ColumnType<Date, never, Date>;
+  };
+  vault_personal_docs: {
+    user_id: string;
+    id: string;
+    stored_as: string;
+    size: ColumnType<string, number, number>;
+    revision: number;
+    updated_by: string;
+    updated_at: ColumnType<Date, never, Date>;
+  };
+  vault_host_modes: {
+    user_id: string;
+    host_key: string;
+    mode: VaultHostMode;
+    set_by: string;
+    set_at: ColumnType<Date, never, Date>;
+  };
   org_vault_vouches: {
     org_id: string;
     host_key: string;
@@ -459,6 +480,7 @@ export interface Tables {
     anyone: boolean;
     title: string | null;
     shared_by: string | null;
+    kind: string | null;
     views: ColumnType<number, never, number>;
     expires_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
     ended_at: ColumnType<Date | null, never, Date | null>;
@@ -475,6 +497,7 @@ export interface Tables {
     anyone: boolean;
     title: string | null;
     shared_by: string | null;
+    kind: string | null;
     page_expires_at: ColumnType<Date | null, Date | null | undefined, never>;
     manifest_size: ColumnType<string, number, never>;
     assets: ColumnType<Array<{ id: string; size: number }>, string, never>;
@@ -748,6 +771,18 @@ export interface Tables {
     subject: string | null;
     detail: ColumnType<unknown, string | undefined, never>;
     at: CreatedAt;
+  };
+  bug_reports: {
+    id: Generated<string>;
+    github_issue_number: number;
+    github_issue_url: string;
+    reporter_hash: string;
+    dedupe_key: string;
+    created_at: CreatedAt;
+  };
+  auth_taken_signatures: {
+    signature: string;
+    expires_at: Date;
   };
 }
 

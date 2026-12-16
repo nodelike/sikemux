@@ -11,5 +11,5 @@ mod os;
 mod os;
 pub mod server;
 
+use sikemux_accounts as accounts;
 use sikemux_agents::{acp, agent_accounts, agent_catalog, git_guard, launch, sessions, skills};
-use sikemux_corekit::accounts;

@@ -1,21 +1,10 @@
-use serde_json::Value;
-use sikemux_plugin_api::{http, Service, ServiceError};
+use sikemux_plugin_api::http;
 
-pub struct Signoz;
-
-impl Service for Signoz {
-    const ID: &'static str = "signoz";
-    const NAME: &'static str = "SigNoz";
+sikemux_plugin_api::service!(Signoz(SignozError, SignozResult) {
+    id: "signoz",
+    name: "SigNoz",
     const SIGNED_OUT: &'static str = "not configured";
-
     fn said(body: &[u8]) -> Option<String> {
-        serde_json::from_slice::<Value>(body)
-            .ok()
-            .as_ref()
-            .and_then(crate::client::error_message)
-            .or_else(|| http::quoted(body))
+        http::said_json(body, crate::client::error_message)
     }
-}
-
-pub type SignozError = ServiceError<Signoz>;
-pub type SignozResult<T> = Result<T, SignozError>;
+});

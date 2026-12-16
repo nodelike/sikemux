@@ -30,41 +30,27 @@ use std::path::Path;
 use serde_json::Value;
 use sikemux_plugin_api::account::{as_account, named_in};
 use sikemux_plugin_api::codehost::asks::*;
-use sikemux_plugin_api::codehost::{self, CodeHost};
+use sikemux_plugin_api::codehost::{self, answers, CodeHost};
 use sikemux_plugin_api::codehost::{
     Annotation, Artifact, Attached, ChangedFile, Check, CiMoved, Comment, CommitAuthor, Issue,
-    IssuePage, JobLog, JobSummary, LogExcerpt, Notification, PendingApproval, Pull, PullCommit,
-    PullCounts, Release, RepoListing, Resolved, Review, ReviewFeedback, RunDetail, RunPage,
-    RunTiming, TimelineItem, Workflow, WorkflowFile,
+    IssuePage, JobLog, JobSummary, Notification, PendingApproval, Pull, PullCommit, PullCounts,
+    Release, RepoListing, Resolved, Review, ReviewFeedback, RunDetail, RunPage, RunTiming,
+    TimelineItem, Workflow, WorkflowFile,
 };
 use sikemux_plugin_api::credential::{Acting, Ask, Credential};
 use sikemux_plugin_api::host_work;
-use sikemux_plugin_api::store;
 use sikemux_plugin_api::{
     answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture, StreamSink,
 };
-
-use crate::error::GithubResult;
+use sikemux_plugin_api::{signin, store};
 
 sikemux_plugin_api::plugin!(Github);
 
-/// What a git remote points at, and whether it is the GitHub this is signed in
-/// to. A repository on another host is still described, so the view can say so
-/// rather than showing nothing.
 fn resolve(data_dir: &Path, query: RemoteQuery) -> Resolved {
     let config = config::load(data_dir).unwrap_or_default();
-    let found = repo::from_remote(&query.url);
-    Resolved {
-        same_host: found.as_ref().is_some_and(|repo| config.serves(&repo.host)),
-        slug: found.as_ref().map(repo::slug),
-        repo: found,
-    }
-}
-
-/// Everything the sign-in screen needs about the account that just signed in.
-async fn signed_in(data_dir: &Path, outcome: GithubResult<String>) -> Result<Value, PluginError> {
-    let id = outcome?;
-    reply(as_account(Some(id), auth::status(data_dir)).await)
+    answers::resolve_remote(&query.url, repo::from_remote, |repo| {
+        config.serves(&repo.host)
+    })
 }
 
 impl Plugin for Github {
@@ -152,7 +138,12 @@ impl Github {
                 ))
                 .await
             }
-            "signIn" => signed_in(data_dir, auth::sign_in(data_dir, params(input)?).await).await,
+            "signIn" => {
+                signin::account_signed_in(auth::sign_in(data_dir, params(input)?), || {
+                    auth::status(data_dir)
+                })
+                .await
+            }
             "signOut" => answer(auth::sign_out(data_dir)).await,
             "appStatus" => reply(app_setup::status(data_dir).await),
             "forgetApp" => answer(app_setup::forget(data_dir, params(input)?)).await,
@@ -191,7 +182,6 @@ impl CodeHost for Github {
         delete_run(dir, ask: RunRef) -> () = runs::delete(dir, ask);
         delete_run_logs(dir, ask: RunRef) -> () = runs::delete_logs(dir, ask);
         job_log(dir, ask: JobRef) -> JobLog = logs::job(dir, ask);
-        job_log_excerpt(dir, ask: ExcerptQuery) -> LogExcerpt = logs::excerpt(dir, ask);
         annotations(dir, ask: CheckRunRef) -> Vec<Annotation> = annotations::list(dir, ask);
         job_summary(dir, ask: CheckRunRef) -> Option<JobSummary> = annotations::summary(dir, ask);
         checks(dir, ask: ChecksQuery) -> Vec<Check> = checks::list(dir, ask);

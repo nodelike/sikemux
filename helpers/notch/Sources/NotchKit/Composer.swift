@@ -69,7 +69,7 @@ struct Composer: View {
                     } label: {
                         Text("×").foregroundStyle(Theme.inkFaint)
                     }
-                    .buttonStyle(.plain)
+                    .plainButton()
                 }
                 .font(Theme.ui(11.5))
                 .foregroundStyle(Theme.inkDim)
@@ -103,7 +103,7 @@ struct Composer: View {
                     .frame(width: 30, height: 30)
                     .background(Circle().fill(Theme.ink))
             }
-            .buttonStyle(.plain)
+            .plainButton()
             .opacity(canSend ? 1 : 0.28)
             .disabled(!canSend)
             .padding(.leading, 3)
@@ -183,7 +183,7 @@ struct YoloToggle: View {
             on.toggle()
         } label: {
             HStack(spacing: 5) {
-                IconView(icon: on ? Icons.shieldBolt : Icons.shield, size: 12)
+                IconView(icon: on ? Icons.boltFill : Icons.shield, size: 12)
                     .foregroundStyle(on ? Theme.accent : Theme.inkFaint)
                 label
             }
@@ -236,7 +236,7 @@ struct PickerMenu: View {
             }
         case .project:
             let current = island.project ?? store.defaultProject
-            all = store.view.workspace.projects.map { project in
+            all = store.projects.map { project in
                 Row(id: project.id, label: project.name, selected: project == current) { island.project = project }
             }
         }
@@ -336,7 +336,7 @@ private struct OptionRow: View {
             .background(RoundedRectangle(cornerRadius: 9).fill(hovering ? Theme.hover : .clear))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
     }
 }

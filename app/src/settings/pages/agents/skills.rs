@@ -12,7 +12,6 @@ use gpui_kit::{
     Window,
 };
 use gpui_transcript::{Markdown, Pen};
-use sikemux_agents::skills::Skill;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::skill_library::Located;
@@ -21,6 +20,7 @@ use sikemux_calls::skill_library::NewSkill;
 use sikemux_calls::skill_library::SkillsOverview;
 use sikemux_calls::skill_library::Source;
 use sikemux_calls::Call;
+use sikemux_view::skills::Skill;
 
 use crate::core;
 use crate::icons::Icon;
@@ -178,7 +178,7 @@ fn toggle_reading(bench: &mut Workbench, folder: PathBuf, cx: &mut Context<Workb
                 let folder = folder.clone();
                 async move {
                     (
-                        sikemux_agents::skills::instructions_in(&folder),
+                        sikemux_view::skills::instructions_in(&folder),
                         files_in(&folder),
                     )
                 }
@@ -437,9 +437,7 @@ fn mark(bench: &Workbench, listed: &Listed, cx: &App) -> AnyElement {
         .and_then(|label| (bench.reads.catalog.agents()).find(|entry| entry.label == label));
     match agent {
         Some(agent) => super::tile_of(ui::mark(&agent.kind, 16., cx), false, cx),
-        None if listed.agent.is_none()
-            && sikemux_agents::skills::is_built_in(&listed.skill.name) =>
-        {
+        None if listed.agent.is_none() && sikemux_view::skills::is_built_in(&listed.skill.name) => {
             super::tile(Icon::Logo, false, cx)
         }
         None => super::tile(Icon::Folder, false, cx),

@@ -159,9 +159,13 @@ pub async fn list(data_dir: &Path, input: PullQuery) -> GithubResult<Vec<Pull>> 
             ],
         )
         .await?;
-    let counts = comment_counts(data_dir, &input.repo, &state, per_page, page)
-        .await
-        .unwrap_or_default();
+    let counts = if rows.iter().any(|row| row.comments.is_none()) {
+        comment_counts(data_dir, &input.repo, &state, per_page, page)
+            .await
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
     Ok(rows
         .into_iter()
         .map(Pull::from)

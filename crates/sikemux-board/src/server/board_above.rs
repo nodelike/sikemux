@@ -95,6 +95,8 @@ pub struct BoardAbove {
     pub chief_card_reopened: fn(&Core, &str, u64),
     /// A card the agent held closed, with whether the agent closed it itself.
     pub task_closed: fn(&Core, &str, bool),
+    /// A board card transitioned to Done, with project folder, card id, and optional result note.
+    pub card_done: fn(&Core, &str, u64, Option<&str>),
     /// What a chat says when it starts on its agent's own model because an org's key, named by
     /// the provider or routed model, may not run in the folder.
     pub org_moved: fn(&Core, &Path, Option<&str>, Option<&str>) -> Option<Value>,

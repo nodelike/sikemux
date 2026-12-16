@@ -24,6 +24,9 @@ pub(crate) use sikemux_board::server::board_above;
 pub(crate) use sikemux_board::server::board_state;
 pub mod browser_profiles;
 pub mod browser_stream;
+pub mod bug_reports;
+pub(crate) mod bug_scrub;
+pub(crate) mod pii_scrub;
 pub(crate) use sikemux_workspace::server::caller;
 pub(crate) mod call_desks;
 pub mod calls;
@@ -37,6 +40,8 @@ mod board_tests;
 mod chat_feed_tests;
 #[cfg(test)]
 mod remote_tests;
+#[cfg(test)]
+mod rename_project_tests;
 #[cfg(test)]
 mod repo_tests;
 pub(crate) use sikemux_chat::server::chat_state;
@@ -74,6 +79,7 @@ pub mod harness;
 mod hooks;
 mod org_spaces;
 pub(crate) mod peer_send;
+pub(crate) mod peer_work;
 mod team_presence;
 mod teammate_asks;
 pub use sikemux_remote::server::host;
@@ -100,6 +106,7 @@ pub(crate) use sikemux_chat::server::model_proxy;
 pub use sikemux_workspace::server::model_providers;
 pub mod mods;
 pub mod move_agent;
+pub mod rename_project;
 pub(crate) use sikemux_remote::server::network_watch;
 pub use sikemux_workspace::server::names;
 pub use sikemux_workspace::server::new_project;
@@ -164,6 +171,7 @@ pub mod ssh;
 mod stalls;
 pub mod stash;
 pub mod streams;
+pub mod swarm_safety;
 mod task_list;
 pub mod tasks;
 mod team_told;
@@ -175,7 +183,6 @@ mod trust;
 pub mod turn_state;
 mod update_reports;
 pub mod updates;
-pub(crate) use sikemux_repo::server::trust_ask;
 pub(crate) use sikemux_serve::server::updating;
 mod upgrade;
 pub mod usage;
@@ -593,14 +600,23 @@ impl ServerCore for Core {
                     finishing: finished::Finishing::default(),
                     peer: peer::Peer::new(data_dir),
                     agent_vault: agent_vault::AgentVault::new(data_dir),
+                    bug_reports: bug_reports::BugReports::new(),
                     space: space::SharedSpace::new(data_dir),
                     batons: batons::Batons::new(data_dir),
                     project_cards: project_cards::ProjectCards::new(data_dir),
+                    swarm_safety: swarm_safety::SwarmSafety::default(),
                 }) as sikemux_kernel::Parts,
             ]
         });
         from_app::carry(&core, data_dir);
         board::rekey(&core);
+        let weak_core = Arc::downgrade(&core);
+        core.activity_log()
+            .set_spend_listener(Arc::new(move |agent_id, project, usd| {
+                if let Some(core) = weak_core.upgrade() {
+                    swarm_safety::record_estimated_cost(&core, agent_id, project, usd);
+                }
+            }));
         sikemux_repo::server::credential::provide(&core);
         pictures::tidy(&core, false);
         core.theme_changed();
@@ -935,7 +951,33 @@ pub(crate) async fn run_core(
         core.remote().owner(),
         core.remote().core_id(),
     );
-    if config.plugins.is_some() {
+    if let Some(plugins::Provided(plugins)) = config.plugins {
+        struct CoreHostApiSigner(std::sync::Weak<Core>);
+        impl plugins::HostApiSigner for CoreHostApiSigner {
+            fn api_origin(&self) -> Option<String> {
+                self.0
+                    .upgrade()?
+                    .remote()
+                    .signed_in_api()
+                    .map(|url| url.trim_end_matches('/').to_owned())
+            }
+            fn sign(
+                &self,
+                method: &str,
+                path: &str,
+                body: &[u8],
+            ) -> Result<(String, String), String> {
+                let core = self
+                    .0
+                    .upgrade()
+                    .ok_or_else(|| "Sikemux core is shutting down".to_owned())?;
+                let (_, authorization, body_sha256) =
+                    account::api::sign_host_request(&core, method, path, body)
+                        .map_err(|error| error.to_string())?;
+                Ok((authorization, body_sha256))
+            }
+        }
+        plugins.set_host_api_signer(Arc::new(CoreHostApiSigner(Arc::downgrade(&core))));
         vault::start(&core);
     }
     git::follow_projects(&core);

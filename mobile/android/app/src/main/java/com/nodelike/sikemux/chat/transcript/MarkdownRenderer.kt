@@ -222,6 +222,7 @@ internal fun MdBlockView(
             val set = if (lead) style.copy(sizeSp = style.sizeSp * 1.07f) else style
             ProseWithPictures(block.c, set, crew, whyChips, marks, callbacks)
         }
+        is MdElement.Img -> ProseWithPictures(listOf(MdNode.Element(block)), style, crew, whyChips, marks, callbacks)
         else -> RichProseText(listOf(MdNode.Element(block)), style, crew, whyChips, marks, callbacks)
     }
 }

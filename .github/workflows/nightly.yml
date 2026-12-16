@@ -98,6 +98,16 @@ jobs:
             [[ "$(gh api "repos/$GH_REPO/compare/$2...$1" --jq .status)" == ahead ]]
           }
 
+          newest_green=""
+          newest_green_loaded=0
+          load_newest_green() {
+            if (( ! newest_green_loaded )); then
+              newest_green="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+                --jq '.workflow_runs[0].head_sha // empty')"
+              newest_green_loaded=1
+            fi
+          }
+
           release_runs="$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?per_page=20")"
           stable_building="$(jq -r '[.workflow_runs[] | select(.event == "push" and .status != "completed")][0] // empty | "\(.id) \(.head_sha)"' <<<"$release_runs")"
           if [[ -n "$stable_building" ]]; then
@@ -121,9 +131,18 @@ jobs:
               "\(.event) \(.id) \(.run_attempt) \(.path) \(.head_sha) \(if .event == "push" then .head_sha else ((.display_title | try (capture("(?<sha>[0-9a-f]{40})").sha) catch null) // .head_sha) end)"' <<<"$release_runs")"
             if [[ -n "$failed_row" ]]; then
               read -r failed_event failed_id failed_attempt failed_path failed_wf_sha failed_sha <<<"$failed_row"
-              if (( failed_attempt < MAX_ATTEMPTS )) &&
-                { [[ "$failed_event" == push ]] || is_newer "$failed_sha" "$last"; } &&
-                scripts/is-runner-shortage.sh "$failed_id" "$failed_attempt" "$failed_path" "$failed_wf_sha"; then
+              should_rerun=0
+              if (( failed_attempt < MAX_ATTEMPTS )); then
+                if [[ "$failed_event" == push ]]; then
+                  should_rerun=1
+                elif [[ "$EVENT_NAME" != workflow_dispatch || -z "$INPUT_SHA" ]] && is_newer "$failed_sha" "$last"; then
+                  load_newest_green
+                  if [[ -z "$newest_green" ]] || ! is_newer "$newest_green" "$failed_sha"; then
+                    should_rerun=1
+                  fi
+                fi
+              fi
+              if (( should_rerun )) && scripts/is-runner-shortage.sh "$failed_id" "$failed_attempt" "$failed_path" "$failed_wf_sha"; then
                 gh api -X POST "repos/$GH_REPO/actions/runs/$failed_id/rerun-failed-jobs"
                 echo "Reran failed jobs of Release run $failed_id ($failed_event from $failed_sha, attempt $((failed_attempt + 1))/$MAX_ATTEMPTS) after runner shortage" >>"$GITHUB_STEP_SUMMARY"
                 exit 0
@@ -147,8 +166,8 @@ jobs:
               exit 1
             fi
           else
-            newest="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
-              --jq '.workflow_runs[0].head_sha // empty')"
+            load_newest_green
+            newest="$newest_green"
             if [[ -z "$newest" ]]; then
               echo "No green CI run on main" >>"$GITHUB_STEP_SUMMARY"
               exit 0

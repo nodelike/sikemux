@@ -407,6 +407,20 @@ fn load_record(path: &Path) -> Result<UsageRecord, String> {
     Ok(record)
 }
 
+/// Returns the persistent install ID stored in `usage.json`, creating it if absent, or an
+/// ephemeral UUID when running without a `data_dir`.
+pub(crate) fn install_id(data_dir: Option<&Path>) -> String {
+    if let Some(dir) = data_dir {
+        let path = dir.join("usage.json");
+        if let Ok(record) = load_record(&path) {
+            if !record.install_id.trim().is_empty() {
+                return record.install_id;
+            }
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
+}
+
 fn save_record(path: &Path, record: &UsageRecord) -> Result<(), String> {
     let bytes = serde_json::to_vec(record).map_err(|error| error.to_string())?;
     sikemux_process::files::write_atomic(path, &bytes, false).map_err(|error| error.to_string())

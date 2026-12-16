@@ -5,11 +5,12 @@ on:
     branches: [main]
     paths: &paths
       - "server/**"
-      - "crates/sikemux-corekit/src/accounts/**"
+      - "crates/sikemux-accounts/**"
       - "crates/sikemux-wire/src/accounts/**"
       # A shared chat's page draws with shared/ and its fonts, the core's themes and markdown, and the mark.
       - "shared/**"
       - "scripts/generate-wire-types.mjs"
+      - "scripts/wire/**"
       - "crates/sikemux-wire/src/**"
       - "crates/sikemux-view/src/**"
       - "brand/mark/**"
@@ -64,6 +65,37 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Check committed SQL migrations are immutable
+        working-directory: .
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base="${PR_BASE:-}"
+          if [ -z "$base" ] && [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base="$PUSH_BEFORE"
+          fi
+          if [ -z "$base" ]; then
+            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              base="HEAD~1"
+            else
+              echo "Skipping migration immutability check: shallow checkout without a base commit."
+              exit 0
+            fi
+          fi
+          if ! git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+            git fetch -q --no-tags --depth=1 origin "$base" 2>/dev/null || {
+              echo "Skipping migration immutability check: base commit $base unavailable."
+              exit 0
+            }
+          fi
+          changed="$(git diff --no-renames --name-status --diff-filter=MDT "$base" HEAD -- 'server/api/migrations/*.sql')"
+          if [ -n "$changed" ]; then
+            echo "Existing server/api/migrations/*.sql files are immutable; add a new numbered migration instead:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
@@ -76,6 +108,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: |
             server/pnpm-lock.yaml
+
+      - name: Check /v1 server protocol compatibility
+        run: node protocol/scripts/check-server-compat.mjs
 
       - name: Install server dependencies
         run: pnpm install --frozen-lockfile
@@ -139,8 +174,32 @@ jobs:
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
         run: |
-          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            "sikemux-deploy@$DEPLOY_HOST" "$GITHUB_SHA" < release.tar.gz
+          ssh_opts=(
+            -i ~/.ssh/deploy_key
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o ConnectTimeout=15
+            -o ConnectionAttempts=4
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=3
+          )
+          # Exit 255 is an SSH transport/handshake failure; receive-release is
+          # idempotent, so retry with backoff without masking remote script errors.
+          delays=(5 10 20)
+          for attempt in 1 2 3 4; do
+            status=0
+            ssh "${ssh_opts[@]}" "sikemux-deploy@$DEPLOY_HOST" "$GITHUB_SHA" < release.tar.gz || status=$?
+            if [[ "$status" -eq 0 ]]; then
+              exit 0
+            fi
+            if [[ "$status" -ne 255 || "$attempt" -eq 4 ]]; then
+              exit "$status"
+            fi
+            delay="${delays[$((attempt - 1))]}"
+            echo "SSH transport failed (exit 255) on attempt $attempt/4; retrying in ${delay}s..." >&2
+            sleep "$delay"
+          done
 
       - name: Check it from outside
         run: |

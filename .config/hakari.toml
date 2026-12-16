@@ -29,6 +29,7 @@ workspace-members = [
     "sikemux-gpui",
     "sikemux-linked",
     "sikemux-mobile",
+    "sikemux-tui",
     "sikemux-wire",
     "textmate-highlight",
 ]

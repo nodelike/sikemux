@@ -29,8 +29,65 @@ describe("loadConfig", () => {
     expect(loadConfig(minimal)).toMatchObject({
       host: "127.0.0.1",
       port: 4000,
+      trustedProxyHops: 1,
+      stashPreviewEnabled: true,
+      featureStash: true,
+      featureHooks: true,
+      pagePreviewEnabled: true,
       resend: null,
     });
+  });
+
+  it("parses plaintext-table feature flags", () => {
+    expect(
+      loadConfig({
+        ...minimal,
+        STASH_PREVIEW_ENABLED: "false",
+        FEATURE_STASH: "0",
+        FEATURE_HOOKS: "off",
+        PAGE_PREVIEW_ENABLED: "NO",
+      }),
+    ).toMatchObject({
+      stashPreviewEnabled: false,
+      featureStash: false,
+      featureHooks: false,
+      pagePreviewEnabled: false,
+    });
+    expect(
+      loadConfig({
+        ...minimal,
+        STASH_PREVIEW_ENABLED: "true",
+        FEATURE_STASH: "1",
+        FEATURE_HOOKS: "on",
+        PAGE_PREVIEW_ENABLED: "YES",
+      }),
+    ).toMatchObject({
+      stashPreviewEnabled: true,
+      featureStash: true,
+      featureHooks: true,
+      pagePreviewEnabled: true,
+    });
+    expect(() => loadConfig({ ...minimal, FEATURE_STASH: "maybe" })).toThrow(
+      "FEATURE_STASH is not true or false",
+    );
+  });
+
+  it("validates TRUSTED_PROXY_HOPS", () => {
+    expect(
+      loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "0" }).trustedProxyHops,
+    ).toBe(0);
+    expect(
+      loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "2" }).trustedProxyHops,
+    ).toBe(2);
+    expect(() => loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "-1" })).toThrow(
+      "TRUSTED_PROXY_HOPS is not a non-negative integer",
+    );
+    expect(() => loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "abc" })).toThrow(
+      "TRUSTED_PROXY_HOPS is not a non-negative integer",
+    );
+    expect(() => loadConfig({ ...minimal, TRUSTED_PROXY_HOPS: "99" })).toThrow(
+      "TRUSTED_PROXY_HOPS must be between 0 and 32",
+    );
   });
 
   it("reads optional Resend settings with the default sender", () => {

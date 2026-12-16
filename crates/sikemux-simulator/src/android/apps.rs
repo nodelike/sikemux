@@ -1,0 +1,478 @@
+use sikemux_process::command::Stdio;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sikemux_process::sync::Locked;
+
+use crate::SimResult;
+
+use super::logcat::Logcat;
+use super::parse::{
+    install_args, insufficient_storage_error, is_insufficient_storage, is_transient_adb_error,
+    launch_command, low_storage_warning_for, parse_df_k, parse_package_sizes, quoted, DataSpace,
+};
+use super::{
+    is_phone, Android, AVD_READY_WAIT, LOW_DATA_KB, LOW_WARNING_PACKAGES_TIMEOUT,
+    PACKAGE_SETTLE_STEP, PACKAGE_SETTLE_TRIES, PACKAGE_SIZES_CMD, PACKAGE_SIZES_TIMEOUT,
+    PHONE_READY_WAIT, PIDOF_TIMEOUT, SERIAL_PROBE_TIMEOUT, SERIAL_READY_STEP,
+    STORAGE_CHECK_TIMEOUT,
+};
+
+impl Android {
+    async fn run_install(&self, args: &[&str]) -> SimResult<String> {
+        let output = self.adb(args, Duration::from_secs(180)).await?;
+        if output.contains("Failure") {
+            return Err(output.trim().to_owned());
+        }
+        Ok(output)
+    }
+
+    async fn wait_for_transport_ready(&self, udid: &str) -> SimResult<String> {
+        let wait = if is_phone(udid) {
+            PHONE_READY_WAIT
+        } else {
+            AVD_READY_WAIT
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            let serial = self.serial(udid).await?;
+            match self
+                .adb(&["-s", &serial, "shell", "true"], SERIAL_PROBE_TIMEOUT)
+                .await
+            {
+                Ok(_) => return Ok(serial),
+                Err(error) if is_transient_adb_error(&error) && Instant::now() < deadline => {
+                    crate::pause(SERIAL_READY_STEP).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn run_install_with_retry(
+        &self,
+        udid: &str,
+        serial: &mut String,
+        flags: &[&str],
+        path: &str,
+    ) -> SimResult<String> {
+        let args = install_args(serial, flags, path);
+        match self.run_install(&args).await {
+            Ok(output) => Ok(output),
+            Err(error) if is_transient_adb_error(&error) => {
+                crate::pause(SERIAL_READY_STEP).await?;
+                *serial = self.wait_for_transport_ready(udid).await?;
+                let retry_args = install_args(serial, flags, path);
+                self.run_install(&retry_args).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn package_installed(&self, serial: &str, package: &str) -> bool {
+        self.shell(serial, &format!("pm path {}", quoted(package)))
+            .await
+            .is_ok_and(|out| out.contains("package:"))
+    }
+
+    async fn wait_for_package(&self, serial: &str, package: &str) -> bool {
+        if self.package_installed(serial, package).await {
+            return true;
+        }
+        for _ in 0..PACKAGE_SETTLE_TRIES {
+            tokio::time::sleep(PACKAGE_SETTLE_STEP).await;
+            if self.package_installed(serial, package).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) async fn flush_emulator_disk(&self, serial: &str) {
+        if serial.starts_with("emulator-") {
+            let _ = self
+                .adb(&["-s", serial, "shell", "sync"], Duration::from_secs(5))
+                .await;
+        }
+    }
+
+    pub(super) async fn data_space(&self, serial: &str) -> Option<DataSpace> {
+        let output = self
+            .adb(
+                &["-s", serial, "shell", "df -k /data"],
+                STORAGE_CHECK_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        parse_df_k(&output)
+    }
+
+    async fn third_party_package_sizes(&self, serial: &str) -> Vec<(String, u64)> {
+        self.third_party_package_sizes_within(serial, PACKAGE_SIZES_TIMEOUT)
+            .await
+    }
+
+    async fn third_party_package_sizes_within(
+        &self,
+        serial: &str,
+        timeout: Duration,
+    ) -> Vec<(String, u64)> {
+        let Ok(output) = self
+            .adb(&["-s", serial, "shell", PACKAGE_SIZES_CMD], timeout)
+            .await
+        else {
+            return Vec::new();
+        };
+        parse_package_sizes(&output)
+    }
+
+    pub(crate) async fn low_storage_warning(&self, udid: &str) -> Option<String> {
+        let serial = self.target(udid).serial?;
+        let space = self.data_space(&serial).await?;
+        if space.available_kb >= LOW_DATA_KB {
+            return None;
+        }
+        let packages = self
+            .third_party_package_sizes_within(&serial, LOW_WARNING_PACKAGES_TIMEOUT)
+            .await;
+        low_storage_warning_for(space, &packages, Some(&serial))
+    }
+
+    async fn storage_error(&self, serial: &str, error: &str) -> String {
+        if !is_insufficient_storage(error) {
+            return error.to_owned();
+        }
+        let (space, packages) = tokio::join!(
+            self.data_space(serial),
+            self.third_party_package_sizes(serial)
+        );
+        insufficient_storage_error(error, space, &packages)
+    }
+
+    async fn finish_install(
+        &self,
+        serial: &str,
+        path: &str,
+        answer: String,
+        package: Option<String>,
+        allow_clean_reinstall: bool,
+    ) -> SimResult<Value> {
+        let Some(package) = package else {
+            self.flush_emulator_disk(serial).await;
+            return Ok(json!({ "installed": answer.trim(), "bundleId": Value::Null }));
+        };
+        self.pids
+            .locked()
+            .remove(&(serial.to_owned(), package.clone()));
+        if self.wait_for_package(serial, &package).await {
+            self.flush_emulator_disk(serial).await;
+            return Ok(json!({ "installed": answer.trim(), "bundleId": package }));
+        }
+        if !allow_clean_reinstall {
+            return Err(format!(
+                "adb install reported success, but {package} is still not installed on the device"
+            ));
+        }
+        let _ = self
+            .adb(
+                &["-s", serial, "uninstall", &package],
+                Duration::from_secs(60),
+            )
+            .await;
+        let fresh = self
+            .run_install(&["-s", serial, "install", "--no-streaming", "-t", "-g", path])
+            .await?;
+        if !self.wait_for_package(serial, &package).await {
+            return Err(format!(
+                "adb install reported success, but {package} is still not installed on the device after clean reinstall"
+            ));
+        }
+        self.flush_emulator_disk(serial).await;
+        Ok(json!({
+            "installed": fresh.trim(),
+            "bundleId": package,
+            "reinstalled": true,
+            "note": format!(
+                "Overwrite install reported success, but {package} was missing from PackageManager; uninstalled any leftover state and reinstalled cleanly."
+            ),
+        }))
+    }
+
+    pub(super) async fn install(&self, udid: &str, path: &str) -> SimResult<Value> {
+        if !path.ends_with(".apk") {
+            return Err("give an .apk, such as the one ./gradlew assembleDebug builds into app/build/outputs/apk/debug; an .aab is for the Play Store and cannot be installed directly".into());
+        }
+        let mut serial = self.serial(udid).await?;
+        let overwrite = self
+            .run_install_with_retry(udid, &mut serial, &["-r", "-t", "-g"], path)
+            .await;
+        match overwrite {
+            Ok(answer) => {
+                let package = apk_package(self.sdk().as_deref(), path).await;
+                self.finish_install(&serial, path, answer, package, true)
+                    .await
+            }
+            Err(error) if is_insufficient_storage(&error) => {
+                let _ = self.shell(&serial, "pm trim-caches 1G").await;
+                if let Ok(answer) = self
+                    .run_install_with_retry(udid, &mut serial, &["-r", "-t", "-g"], path)
+                    .await
+                {
+                    let package = apk_package(self.sdk().as_deref(), path).await;
+                    return self
+                        .finish_install(&serial, path, answer, package, true)
+                        .await;
+                }
+                let package = apk_package(self.sdk().as_deref(), path).await;
+                let installed = match package.as_deref() {
+                    Some(package) => self.package_installed(&serial, package).await,
+                    None => false,
+                };
+                if let Some(package) = package.filter(|_| installed) {
+                    self.adb(
+                        &["-s", &serial, "uninstall", &package],
+                        Duration::from_secs(60),
+                    )
+                    .await?;
+                    self.pids
+                        .locked()
+                        .remove(&(serial.clone(), package.clone()));
+                    let answer = match self
+                        .run_install_with_retry(udid, &mut serial, &["-t", "-g"], path)
+                        .await
+                    {
+                        Ok(answer) => answer,
+                        Err(fresh) => return Err(self.storage_error(&serial, &fresh).await),
+                    };
+                    if !self.wait_for_package(&serial, &package).await {
+                        return Err(format!(
+                            "adb install reported success, but {package} is still not installed on the device"
+                        ));
+                    }
+                    self.flush_emulator_disk(&serial).await;
+                    return Ok(json!({
+                        "installed": answer.trim(),
+                        "bundleId": package,
+                        "reinstalled": true,
+                        "note": format!(
+                            "Overwrite install hit INSTALL_FAILED_INSUFFICIENT_STORAGE, so {package} was uninstalled first (clearing its app data) before reinstalling."
+                        ),
+                    }));
+                }
+                Err(self.storage_error(&serial, &error).await)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn resolve_launcher_activity(
+        &self,
+        serial: &str,
+        package: &str,
+    ) -> SimResult<Option<String>> {
+        let resolved = self
+            .shell(
+                serial,
+                &format!(
+                    "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {}",
+                    quoted(package)
+                ),
+            )
+            .await?;
+        Ok(resolved
+            .lines()
+            .last()
+            .map(str::trim)
+            .filter(|line| line.contains('/'))
+            .map(str::to_owned))
+    }
+
+    pub(super) async fn launch(
+        &self,
+        serial: &str,
+        package: &str,
+        arguments: Option<&Value>,
+    ) -> SimResult<Value> {
+        let mut activity = self.resolve_launcher_activity(serial, package).await?;
+        if activity.is_none() {
+            if !self.package_installed(serial, package).await {
+                return Err(format!(
+                    "{package} is not installed; sim install its .apk first"
+                ));
+            }
+            for _ in 0..PACKAGE_SETTLE_TRIES {
+                tokio::time::sleep(PACKAGE_SETTLE_STEP).await;
+                activity = self.resolve_launcher_activity(serial, package).await?;
+                if activity.is_some() {
+                    break;
+                }
+            }
+        }
+        let activity = activity.ok_or_else(|| {
+            format!("{package} is installed, but has no launcher activity to open")
+        })?;
+        let previous = self.pids_of(serial, package).await;
+        self.pids
+            .locked()
+            .remove(&(serial.to_owned(), package.to_owned()));
+        self.shell(serial, &launch_command(&activity, arguments))
+            .await?;
+        let mut pid = None;
+        for _ in 0..20 {
+            let now = self.pids_of(serial, package).await;
+            if let Some(fresh) = now.iter().copied().find(|pid| !previous.contains(pid)) {
+                pid = Some(fresh);
+                break;
+            }
+            pid = now.first().copied();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if let Some(pid) = pid {
+            self.pids
+                .locked()
+                .insert((serial.to_owned(), package.to_owned()), pid);
+        }
+        Ok(json!({ "pid": pid }))
+    }
+
+    async fn pids_of(&self, serial: &str, package: &str) -> Vec<i64> {
+        self.shell(serial, &format!("pidof {}", quoted(package)))
+            .await
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .collect()
+    }
+
+    pub(super) async fn pids_for_logs(&self, serial: &str, package: &str) -> Vec<i64> {
+        let command = format!("pidof {}", quoted(package));
+        match self
+            .adb(&["-s", serial, "shell", &command], PIDOF_TIMEOUT)
+            .await
+        {
+            Ok(output) => {
+                let pids: Vec<i64> = output
+                    .split_whitespace()
+                    .filter_map(|pid| pid.parse().ok())
+                    .collect();
+                if let Some(&pid) = pids.first() {
+                    self.pids
+                        .locked()
+                        .insert((serial.to_owned(), package.to_owned()), pid);
+                }
+                pids
+            }
+            Err(error) if error.contains("in time") => self
+                .pids
+                .locked()
+                .get(&(serial.to_owned(), package.to_owned()))
+                .copied()
+                .into_iter()
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub(super) async fn live_logcat(&self, udid: &str) -> SimResult<(String, Arc<Logcat>)> {
+        if let Some(serial) = self.target(udid).serial {
+            if let Some(tail) = self
+                .logs
+                .locked()
+                .get(&serial)
+                .filter(|tail| tail.is_alive())
+                .cloned()
+            {
+                return Ok((serial, tail));
+            }
+        }
+        let serial = self.serial(udid).await?;
+        let tail = self.logcat(&serial)?;
+        Ok((serial, tail))
+    }
+
+    pub(super) fn logcat(&self, serial: &str) -> SimResult<Arc<Logcat>> {
+        if let Some(tail) = self
+            .logs
+            .locked()
+            .get(serial)
+            .filter(|tail| tail.is_alive())
+            .cloned()
+        {
+            return Ok(tail);
+        }
+        let tail = Logcat::follow(&self.adb_path()?, serial)?;
+        self.logs
+            .locked()
+            .insert(serial.to_owned(), Arc::clone(&tail));
+        Ok(tail)
+    }
+
+    pub(super) fn forget(&self, serial: &str) {
+        if let Some(session) = self.sessions.locked().remove(serial) {
+            session.drain();
+        }
+        self.displays.locked().remove(serial);
+        self.rotations.locked().remove(serial);
+        self.system_server_pids.locked().remove(serial);
+        self.runtime_warnings.locked().remove(serial);
+        self.logs.locked().remove(serial);
+    }
+}
+
+/// The package an .apk installs, read with the SDK's aapt or aapt2 when present.
+pub(super) async fn apk_package(root: Option<&Path>, apk: &str) -> Option<String> {
+    let tools = root?.join("build-tools");
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(tools)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    versions.sort();
+    let binary = |name: &str| {
+        let file = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        };
+        versions
+            .iter()
+            .rev()
+            .map(|folder| folder.join(&file))
+            .find(|path| path.is_file())
+    };
+    if let Some(aapt) = binary("aapt") {
+        let output = sikemux_process::command::Command::into_async(
+            sikemux_process::user_environment::command(aapt),
+        )
+        .args(["dump", "badging", apk])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(name) = text
+            .lines()
+            .find(|line| line.starts_with("package:"))
+            .and_then(|line| line.split("name='").nth(1))
+            .and_then(|rest| rest.split('\'').next())
+            .filter(|name| !name.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+    }
+    let aapt2 = binary("aapt2")?;
+    let output = sikemux_process::command::Command::into_async(
+        sikemux_process::user_environment::command(aapt2),
+    )
+    .args(["dump", "packagename", apk])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .output()
+    .await
+    .ok()?;
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}

@@ -89,7 +89,7 @@ export async function migratedDatabase(): Promise<{
 
 export async function emptyTables(database: Database) {
   await database.pool.query(
-    "truncate users, devices, challenges, audit, events, removed_devices cascade",
+    "truncate users, devices, challenges, audit, events, removed_devices, auth_taken_signatures cascade",
   );
 }
 

@@ -115,9 +115,9 @@ async fn passes(
         return Err("it ran out of time".to_owned());
     };
     let checkout = crate::server::worktree::agent::integration(core, &search.dir, sha).await?;
-    let (owner, search) = (core.clone(), search.clone());
+    let search = search.clone();
     tokio::task::spawn_blocking(move || {
-        refresh(&owner, &search.dir, &checkout)?;
+        refresh(&checkout)?;
         run_check(&checkout, &search.command, search.seed, left)
     })
     .await

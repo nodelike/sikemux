@@ -20,7 +20,7 @@ use super::notify::Signal;
 use super::parts::Parts;
 use super::session::{self, Session};
 use super::spawn::{self, Ending};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sikemux_view::prefs::{Belongs, PreferenceChange};
 use sikemux_view::turn::TurnPhase;
@@ -40,7 +40,9 @@ use super::{
     lifecycle, messages, pins, requests, session_watch, ssh, tasks, themes, triggers, upgrade,
     worktree, Core, CoreResult,
 };
-use super::{finished, followed_releases, hooks, inbox, mods, org_routes, shares, stash};
+use super::{
+    finished, followed_releases, hooks, inbox, mods, org_routes, shares, stash, swarm_safety,
+};
 use serde_json::Value;
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -112,6 +114,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             finished::moved(core);
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
+            swarm_safety::forget_agent(core, agent_id);
             launching::clear_temp(core, agent_id);
         },
         worktrees_closed: worktree::build_output::closed,
@@ -183,6 +186,9 @@ fn preference_changed(core: &Core, change: &PreferenceChange) -> CoreResult<()> 
             core.changed(What::Read(Topic::Plugins));
         }
         PreferenceChange::ShareUsageData(_) => core.usage_wake().notify_one(),
+        PreferenceChange::SwarmMaxWorkers(_)
+        | PreferenceChange::SwarmSpendWarnUsd(_)
+        | PreferenceChange::SwarmSpendLimitUsd(_) => swarm_safety::preference_changed(core, change),
         _ => {}
     }
     if change.belongs() == Belongs::Person
@@ -230,7 +236,7 @@ fn tool_updated(core: &Core, chat: &Chat, update: &Value) {
     }
 }
 
-fn agents_gone(core: &Core, gone: &[&String]) {
+pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
     for agent_id in gone {
         core.chats().close(agent_id);
     }
@@ -283,6 +289,7 @@ pub(super) fn chat_above() -> ChatAbove {
         note_activity: |core, agent_id, activity| core.note_activity(agent_id, activity),
         note_ending: |core, agent_id, ending| core.note_ending(agent_id, ending),
         note_agent_gone: |core, agent_id| core.note_agent_gone(agent_id),
+        spend_reported: swarm_safety::record_reported_cost,
         chat_infos: |core| core.chat_infos(),
         session_infos: |core| core.session_infos(),
         board_wake: |core| core.boards().wake.now(),
@@ -315,6 +322,7 @@ pub(super) fn chat_above() -> ChatAbove {
         },
         locate_saved: saved::locate,
         note_elsewhere: team_told::note_elsewhere,
+        mention_elsewhere,
         find_elsewhere: |core, agent_id| Box::pin(super::hosts::peers::find(core, agent_id)),
         open_work: team_told::open_work,
         handoff_files: inbox::handoff_files,
@@ -343,12 +351,15 @@ pub(super) fn chat_above() -> ChatAbove {
             })
         },
         calm_reports: messages::calm_reports,
+        artifact_context: harness::pages::artifact_context,
+        turn_picture_path: |core, id| core.pictures().file_of(id),
         turn_digest_result: |core, agent, ok| {
             chief::digest_delivered(core, agent, ok);
         },
         agent_accounts_note_live: agent_accounts::note_live,
         board_standing_since: memory::spec::standing_since,
         memory_after_compaction: memory::after_compaction,
+        chief_compaction_continuity: team_told::chief_compaction_continuity,
         memory_for_chat: memory::for_chat,
         memory_revision: memory::revision,
         memory_delta: memory::delta_since,
@@ -417,7 +428,9 @@ pub(super) fn remote_above() -> RemoteAbove {
         account_heard: |core, events| {
             stash::heard(core, events);
             mods::heard(core, events);
+            super::agent_vault::personal::heard(core, events);
         },
+        vault_left: super::agent_vault::personal::left,
         shares_heard: shares::heard,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
@@ -434,6 +447,7 @@ pub(super) fn remote_above() -> RemoteAbove {
         waits_on_answer: |core, agent_id| {
             core.harness().questions.waits_on_answer(agent_id)
                 || core.agent_vault().has_open_for(agent_id)
+                || core.bug_reports().has_open_for(agent_id)
                 || super::sign_in_asks::waiting(core, agent_id).is_some()
         },
         hooks_connect: hooks::connect,
@@ -505,6 +519,7 @@ pub(super) fn repo_above() -> RepoAbove {
         questions_waits_on_answer: |core, agent| {
             core.harness().questions.waits_on_answer(agent)
                 || core.agent_vault().has_open_for(agent)
+                || core.bug_reports().has_open_for(agent)
                 || super::sign_in_asks::waiting(core, agent).is_some()
         },
         mail_waiting: |core, agent| core.harness().mailbox.has_waiting(agent),
@@ -512,9 +527,6 @@ pub(super) fn repo_above() -> RepoAbove {
             board::agent_card(core, agent).and_then(|card| card.result)
         },
         tasks_module_tests: |core, project| Box::pin(tasks::module_tests(core, project)),
-        tasks_config_trusted: |core, project, agent| {
-            Box::pin(tasks::config_trusted(core, project, agent))
-        },
         launching_start_agent: |core, agent| {
             Box::pin(async move {
                 launching::start_agent(core, None, agent, false)
@@ -525,10 +537,6 @@ pub(super) fn repo_above() -> RepoAbove {
         harness_running_in: |core, folder| core.harness().running_in(folder),
         host_note: |core, what| core.host_watch().note(what),
         running_sessions: |core| core.running_sessions(),
-        tasks_config_needs: tasks::config_needs,
-        tasks_ask_person: |core, project, ask, execution_id| {
-            Box::pin(tasks::ask_person(core, project, ask, execution_id))
-        },
         saved_locate: saved::locate,
         triggers_waiting_on_ci: triggers::waiting_on_ci,
         triggers_ci_moved: triggers::ci_moved,
@@ -583,6 +591,11 @@ pub(super) fn repo_above() -> RepoAbove {
         },
         memory_call_answered: super::memory::waiting_answered,
         teammate_trust_call_answered: super::teammate_asks::trust_call_answered,
+        teammate_work_request_answered: |core, call, key, typed| {
+            Box::pin(super::peer_work::work_request_call_answered(
+                core, call, key, typed,
+            ))
+        },
         memory_land_diff: memory::on_land_diff,
         peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
         peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,
@@ -628,6 +641,7 @@ pub(super) fn board_above() -> BoardAbove {
                 })
                 || super::sign_in_asks::waiting(core, agent).is_some()
                 || core.agent_vault().has_open_for(agent)
+                || core.bug_reports().has_open_for(agent)
         },
         questions_blocking: |core, agent| core.harness().questions.blocking(agent),
         questions_boards_changed: |core| core.harness().questions.boards_changed(),
@@ -646,6 +660,7 @@ pub(super) fn board_above() -> BoardAbove {
         chief_card_closed: chief::card_closed,
         chief_card_reopened: chief::card_reopened,
         task_closed: super::now::asks::task_closed,
+        card_done: super::peer_work::on_task_done,
         org_moved: |core, cwd, provider, model| {
             org_routes::refused(core, cwd, provider, model)
                 .map(|why| org_routes::moved_notice(&why))
@@ -935,5 +950,129 @@ fn signal_of(event: &Event) -> Option<Signal> {
             state: state.state,
         }),
         _ => None,
+    }
+}
+
+fn mention_elsewhere(
+    core: &Core,
+    caller: &str,
+    name: &str,
+) -> Option<sikemux_view::chat::NamedAgent> {
+    let projects = core.workspaces().projects();
+    let project_id = |raw: &str| {
+        projects
+            .iter()
+            .find(|project| project.id == raw || project.path == Path::new(raw))
+            .map(|project| project.id.as_str())
+    };
+    let caller_project = core
+        .workspaces()
+        .agent(caller)
+        .map(|agent| agent.project)
+        .or_else(|| {
+            core.hosts()
+                .team
+                .get_any(caller)
+                .and_then(|foreign| project_id(&foreign.project).map(str::to_owned))
+        });
+    let same_project = |foreign: &hosts::team::Foreign| {
+        caller_project.as_deref().is_some_and(|wanted| {
+            project_id(&foreign.project) == Some(wanted) || foreign.project == wanted
+        })
+    };
+    let foreign = core
+        .hosts()
+        .team
+        .all_including_closed()
+        .into_iter()
+        .filter(|foreign| foreign.name == name)
+        .find(|foreign| same_project(foreign))?;
+    let face = foreign
+        .said
+        .as_ref()
+        .and_then(|said| said.shown.face.clone())
+        .or_else(|| core.faces().of_closed(&foreign.agent_id));
+    Some(sikemux_view::chat::NamedAgent {
+        agent_id: foreign.agent_id,
+        name: foreign.name,
+        cli: Some(foreign.cli),
+        face,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::workspace::new_agent;
+    use crate::server::{BuildIdentity, ServerCore};
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    use sikemux_wire::protocol::{AgentStatus, PermissionMode};
+
+    #[tokio::test]
+    async fn mention_elsewhere_resolves_open_and_closed_remote_workers_in_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project_dir = dir.path().join("sikemux");
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        std::fs::create_dir_all(&other_dir).expect("other dir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let project = crate::server::workspace::add_project(
+            &core,
+            crate::server::workspace::AddProjectParams::at(project_dir.clone()),
+        )
+        .await
+        .expect("project");
+        let chief = new_agent(
+            "agent-chief".to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project_dir.clone(),
+            PermissionMode::WorkspaceWrite,
+        );
+        core.workspaces().put_agent(chief).expect("chief");
+
+        let kalluto = hosts::team::Foreign {
+            agent_id: "agent-kalluto".to_owned(),
+            host: "temple".to_owned(),
+            name: "Kalluto".to_owned(),
+            cli: "claude".to_owned(),
+            project: project_dir.to_string_lossy().into_owned(),
+            parent: Some("agent-chief".to_owned()),
+            role: hosts::team::Role::Worker,
+            status: AgentStatus::Working,
+            said: None,
+            active_at: Some(10),
+            last_heard: Some(10),
+            repo: None,
+            landed: None,
+            landed_head: None,
+            branch: None,
+            pending: None,
+        };
+        let stranger = hosts::team::Foreign {
+            agent_id: "agent-stranger".to_owned(),
+            name: "Stranger".to_owned(),
+            project: other_dir.to_string_lossy().into_owned(),
+            ..kalluto.clone()
+        };
+        core.hosts().team.add(kalluto);
+        core.hosts().team.add(stranger);
+
+        let open = mention_elsewhere(&core, "agent-chief", "Kalluto").expect("open remote worker");
+        assert_eq!(open.agent_id, "agent-kalluto");
+        assert_eq!(open.name, "Kalluto");
+        assert_eq!(open.cli.as_deref(), Some("claude"));
+
+        assert!(
+            mention_elsewhere(&core, "agent-chief", "Stranger").is_none(),
+            "workers from other projects must not match"
+        );
+
+        core.hosts().team.close("agent-kalluto");
+        let closed =
+            mention_elsewhere(&core, "agent-chief", "Kalluto").expect("closed remote worker");
+        assert_eq!(closed.agent_id, "agent-kalluto");
+        assert_eq!(closed.name, "Kalluto");
+        assert_eq!(closed.cli.as_deref(), Some("claude"));
     }
 }

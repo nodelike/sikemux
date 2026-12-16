@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sikemux_plugin_api::store::{self, Secrets};
-use sikemux_plugin_api::{accounts, keychain_service};
+use sikemux_plugin_api::keychain_service;
+use sikemux_plugin_api::store::{self, AccountBook, Secrets};
 
 use crate::error::CloudflareResult;
 
@@ -36,14 +36,7 @@ pub struct Account {
     pub sign_in: SignIn,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudflareConfig {
-    #[serde(default)]
-    pub accounts: Vec<Account>,
-    #[serde(default)]
-    pub default: Option<String>,
-}
+pub type CloudflareConfig = AccountBook<Account>;
 
 impl store::Account for Account {
     fn id(&self) -> &str {
@@ -54,8 +47,6 @@ impl store::Account for Account {
         self.id == name || self.name.eq_ignore_ascii_case(name)
     }
 }
-
-accounts!(CloudflareConfig, Account, accounts, default);
 
 pub fn load(data_dir: &Path) -> CloudflareResult<CloudflareConfig> {
     Ok(store::load(data_dir)?)

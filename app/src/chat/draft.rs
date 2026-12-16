@@ -14,7 +14,8 @@ use sikemux_calls::call;
 use sikemux_calls::drafts::SetDraftParams;
 use sikemux_calls::params::AgentParams;
 use sikemux_view::chat::{
-    chat_draft_key, openings, quote_cut, reply_written, DraftExtra, DraftToken, REPLY_URI,
+    chat_draft_key, is_media_reply_uri, page_draft_key, quote_cut, reply_openings, reply_written,
+    DraftExtra, DraftToken, REPLY_URI,
 };
 use sikemux_wire::protocol::ChatContext;
 
@@ -39,7 +40,7 @@ fn kept(composing: &Composing, cx: &App) -> Kept {
 }
 
 impl Kept {
-    pub(super) fn of(held: Sent) -> Self {
+    pub fn of(held: Sent) -> Self {
         let tokens: Vec<DraftToken> = (held.content.tokens().iter())
             .map(|span| {
                 let token = span.token();
@@ -99,9 +100,9 @@ pub(super) fn restored(draft: &Kept) -> Sent {
     }
 }
 
-/// What `drafts` holds for `agent`, shaped as `kept` shapes it.
-fn held(drafts: &Drafts, agent: &str) -> Kept {
-    let draft = drafts.get(&chat_draft_key(agent));
+/// What `drafts` holds under `key`, shaped as `kept` shapes it.
+fn held_key(drafts: &Drafts, key: &str) -> Kept {
+    let draft = drafts.get(key);
     Kept {
         text: draft.map_or_else(String::new, |draft| draft.text.clone()),
         extra: draft
@@ -110,11 +111,17 @@ fn held(drafts: &Drafts, agent: &str) -> Kept {
     }
 }
 
-/// The core's revision of `agent`'s draft in `drafts`.
-fn rev(drafts: &Drafts, agent: &str) -> u64 {
-    drafts
-        .get(&chat_draft_key(agent))
-        .map_or(0, |draft| draft.rev)
+/// The core's revision of the draft under `key` in `drafts`.
+fn rev_key(drafts: &Drafts, key: &str) -> u64 {
+    drafts.get(key).map_or(0, |draft| draft.rev)
+}
+
+pub(crate) fn owner_draft_key(owner: &str) -> Option<String> {
+    match crate::calls::reply::About::of(owner) {
+        None => Some(chat_draft_key(owner)),
+        Some(crate::calls::reply::About::Page { id, .. }) => Some(page_draft_key(id)),
+        Some(crate::calls::reply::About::Call(_)) => None,
+    }
 }
 
 /// Saves of a draft the core has not answered yet. A read of the drafts that crossed one on the
@@ -127,23 +134,30 @@ impl Saving {
         self.0.get() > 0
     }
 
-    pub fn save(&self, target: &Target, params: SetDraftParams, cx: &App) {
+    pub fn save_future(
+        &self,
+        target: &Target,
+        params: SetDraftParams,
+    ) -> impl std::future::Future<Output = ()> + 'static {
         self.0.set(self.0.get() + 1);
         let saved = target.request_typed::<call::SetDraft>(params);
         let saving = self.0.clone();
-        cx.foreground_executor()
-            .spawn(async move {
-                if let Err(error) = saved.await {
-                    eprintln!("sikemux: the core did not keep a draft: {error}");
-                }
-                saving.set(saving.get() - 1);
-            })
-            .detach();
+        async move {
+            if let Err(error) = saved.await {
+                eprintln!("sikemux: the core did not keep a draft: {error}");
+            }
+            saving.set(saving.get() - 1);
+        }
+    }
+
+    pub fn save(&self, target: &Target, params: SetDraftParams, cx: &App) {
+        let fut = self.save_future(target, params);
+        cx.foreground_executor().spawn(fut).detach();
     }
 }
 
-/// Takes the drafts the core keeps into every chat composer on this host or `elsewhere`, that
-/// has not moved on.
+/// Takes the drafts the core keeps into every open chat composer (and artifact composer on this
+/// host) that has not moved on.
 pub fn take(
     chats: &mut super::Chats,
     drafts: &Drafts,
@@ -153,25 +167,34 @@ pub fn take(
     let mut arrived = false;
     let open = (chats.open.iter_mut())
         .filter(|(_, chat)| is_elsewhere(chat) == elsewhere)
-        .filter_map(|(agent, chat)| Some((agent.as_str(), chat.composer.as_mut()?)));
-    for (owner, composing) in open {
-        arrived |= take_one(owner, composing, drafts, cx);
+        .filter_map(|(agent, chat)| Some((chat_draft_key(agent), chat.composer.as_mut()?)));
+    for (key, composing) in open {
+        arrived |= take_one(&key, composing, drafts, cx);
+    }
+    if !elsewhere {
+        for (owner, composing) in chats.replies.iter_mut() {
+            if let Some(crate::calls::reply::About::Page { id, .. }) =
+                crate::calls::reply::About::of(owner)
+            {
+                arrived |= take_one(&page_draft_key(id), composing, drafts, cx);
+            }
+        }
     }
     arrived
 }
 
 fn take_one(
-    owner: &str,
+    key: &str,
     composing: &mut Composing,
     drafts: &Drafts,
     cx: &mut Context<Workbench>,
 ) -> bool {
-    if composing.saving.on_its_way() {
+    if composing.saving.on_its_way() || composing.is_stashing() {
         return false;
     }
-    let draft = held(drafts, owner);
+    let draft = held_key(drafts, key);
     if draft == composing.synced {
-        composing.read_rev = rev(drafts, owner);
+        composing.read_rev = rev_key(drafts, key);
         return false;
     }
     let shown = kept(composing, cx);
@@ -181,7 +204,7 @@ fn take_one(
     };
     let mut arrived = false;
     if untouched {
-        composing.arrived = Some((restored(&draft), shown, rev(drafts, owner)));
+        composing.arrived = Some((restored(&draft), shown, rev_key(drafts, key)));
         gpui_kit::App::notify(cx, composing.view.entity_id());
         arrived = true;
     }
@@ -211,7 +234,17 @@ impl Workbench {
 
     /// Asks a new chat's agent again which models it offers, when the core's list may be out of
     /// date. A host whose core predates this does not know the method, which nobody needs to hear.
-    pub fn read_models(&self, agent: &str) {
+    pub fn read_models(&mut self, agent: &str) {
+        if let Some(chat) = self.chats.open.get_mut(agent) {
+            if chat.move_failed {
+                chat.forget_choices();
+                self.ask_chat(crate::core::ChatAsk::Restart {
+                    agent: agent.to_owned(),
+                    held: true,
+                });
+                return;
+            }
+        }
         drop(
             self.chat_target(agent)
                 .request_typed::<call::ReadModels>(AgentParams {
@@ -220,14 +253,14 @@ impl Workbench {
         );
     }
 
-    /// Puts a token at the caret of `agent`'s draft that quotes the answer `message`, or the
-    /// part of it `part` names, and puts the keys in the draft. Quoting the same words again
-    /// takes their token out.
+    /// Puts a token at the caret of `agent`'s draft that quotes `message`, all of it or the part
+    /// `quoted` names, and puts the keys in the draft. Quoting the same words again takes their
+    /// token out.
     pub fn reply_to(
         &mut self,
         agent: &str,
         message: &str,
-        part: Option<&str>,
+        quoted: Quoted,
         quote: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -235,9 +268,9 @@ impl Workbench {
         let Some(composing) = self.composing_mut(agent) else {
             return;
         };
-        let uri = match part {
-            Some(part) => format!("{REPLY_URI}{message}#{part}"),
-            None => format!("{REPLY_URI}{message}"),
+        let uri = match quoted {
+            Quoted::Part(part) => format!("{REPLY_URI}{message}#{part}"),
+            Quoted::Answer | Quoted::Prompt => format!("{REPLY_URI}{message}"),
         };
         let draft = composing.draft.clone();
         let held = (draft.read(cx).tokens().iter())
@@ -274,19 +307,27 @@ impl Workbench {
                     .map(|span| span.token().text().to_string())
                     .collect();
                 let mut opening = String::new();
-                for longer in openings(&quote) {
+                for longer in reply_openings(&uri, &quote) {
                     opening = longer;
                     if !written.contains(&reply_written(&opening)) {
                         break;
                     }
                 }
+                let title = if is_media_reply_uri(&uri) {
+                    "Inline media"
+                } else {
+                    match quoted {
+                        Quoted::Prompt => "Earlier prompt",
+                        Quoted::Answer | Quoted::Part(_) => "Earlier answer",
+                    }
+                };
                 let token =
                     InlineToken::new(uri.clone(), reply_written(&opening)).with_label(opening);
                 composing.tracked_context.insert(
                     uri.clone(),
                     ChatContext {
                         uri,
-                        title: "Earlier answer".to_owned(),
+                        title: title.to_owned(),
                         text: quote,
                     },
                 );
@@ -324,27 +365,73 @@ impl Workbench {
         });
     }
 
-    /// Keeps `agent`'s draft with the core.
-    pub fn keep_draft(&mut self, agent: &str, cx: &mut Context<Self>) {
-        if crate::calls::reply::About::of(agent).is_some() {
-            return;
+    /// Prepares a `SetDraft` RPC for `owner` when `draft` differs from `synced`, returning a
+    /// future that completes once the core acknowledges the save so a following RPC (`StashPrompt`
+    /// or `AttachStash`) observes the flushed draft without racing `saving`.
+    pub(crate) fn flush_draft_future(
+        &mut self,
+        owner: &str,
+        draft: Kept,
+        _cx: &mut Context<Self>,
+    ) -> Option<impl std::future::Future<Output = ()> + 'static> {
+        let key = owner_draft_key(owner)?;
+        let is_page = matches!(
+            crate::calls::reply::About::of(owner),
+            Some(crate::calls::reply::About::Page { .. })
+        );
+        let composing = self.composing_mut(owner)?;
+        if draft == composing.synced {
+            return None;
         }
-        let Some(composing) = self.composing_mut(agent) else {
+        composing.synced = draft.clone();
+        let params = SetDraftParams {
+            key,
+            text: draft.text,
+            extra: (!draft.extra.is_empty()).then_some(draft.extra),
+            rev: Some(composing.read_rev),
+        };
+        let saving = composing.saving.clone();
+        let target = if is_page {
+            Target::here(&self.asks)
+        } else {
+            self.chat_target(owner)
+        };
+        Some(saving.save_future(&target, params))
+    }
+
+    /// Keeps `owner`'s draft with the core (chat drafts and per-artifact composer drafts).
+    pub fn keep_draft(&mut self, owner: &str, cx: &mut Context<Self>) {
+        let Some(key) = owner_draft_key(owner) else {
             return;
         };
+        let is_page = matches!(
+            crate::calls::reply::About::of(owner),
+            Some(crate::calls::reply::About::Page { .. })
+        );
+        let Some(composing) = self.composing_mut(owner) else {
+            return;
+        };
+        if composing.is_stashing() {
+            return;
+        }
         let draft = kept(composing, cx);
         if draft == composing.synced {
             return;
         }
         composing.synced = draft.clone();
         let params = SetDraftParams {
-            key: chat_draft_key(agent),
+            key,
             text: draft.text,
             extra: (!draft.extra.is_empty()).then_some(draft.extra),
             rev: Some(composing.read_rev),
         };
         let saving = composing.saving.clone();
-        saving.save(&self.chat_target(agent), params, cx);
+        let target = if is_page {
+            Target::here(&self.asks)
+        } else {
+            self.chat_target(owner)
+        };
+        saving.save(&target, params, cx);
     }
 }
 
@@ -362,10 +449,21 @@ impl Composing {
 
     /// Starts from the draft the core keeps for `agent`, when the composer is made.
     pub fn start_from(&mut self, drafts: &Drafts, agent: &str, window: &mut Window, cx: &mut App) {
-        let draft = held(drafts, agent);
+        self.start_from_key(drafts, &chat_draft_key(agent), window, cx);
+    }
+
+    /// Starts from the draft the core keeps under `key`, when the composer is made.
+    pub fn start_from_key(
+        &mut self,
+        drafts: &Drafts,
+        key: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let draft = held_key(drafts, key);
         self.put(restored(&draft), window, cx);
         self.synced = draft;
-        self.read_rev = rev(drafts, agent);
+        self.read_rev = rev_key(drafts, key);
     }
 
     pub(crate) fn put(&mut self, draft: Sent, window: &mut Window, cx: &mut App) {
@@ -374,5 +472,72 @@ impl Composing {
             .update(cx, |input, cx| input.set_value(draft.content, window, cx));
         self.context = draft.context;
         self.tracked_context = draft.tracked_context;
+    }
+}
+
+/// What of a message a reply quotes.
+#[derive(Clone, Copy)]
+pub enum Quoted<'a> {
+    /// All of the person's own prompt.
+    Prompt,
+    /// All of an agent's answer.
+    Answer,
+    /// One part of an agent's answer.
+    Part(&'a str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calls::reply;
+    use sikemux_calls::drafts::Draft;
+
+    #[test]
+    fn owner_draft_key_maps_chats_and_artifacts_separately_per_page_id() {
+        let multi_host = reply::page_owner("2ea6ad2134567890abcdef1234567890", "agent-chief");
+        let dmg = reply::page_owner("787a928f34567890abcdef1234567890", "agent-chief");
+        let call = reply::owner("call-123");
+
+        assert_eq!(
+            owner_draft_key(&multi_host).as_deref(),
+            Some("page:2ea6ad2134567890abcdef1234567890")
+        );
+        assert_eq!(
+            owner_draft_key(&dmg).as_deref(),
+            Some("page:787a928f34567890abcdef1234567890")
+        );
+        assert_eq!(
+            owner_draft_key("agent-chief").as_deref(),
+            Some("chat:agent-chief")
+        );
+        assert_eq!(owner_draft_key(&call), None);
+
+        let mut drafts = Drafts::default();
+        drafts.insert(
+            page_draft_key("2ea6ad2134567890abcdef1234567890"),
+            Draft {
+                text: "keep multi-host draft intact".into(),
+                extra: None,
+                rev: 7,
+            },
+        );
+        drafts.insert(
+            page_draft_key("787a928f34567890abcdef1234567890"),
+            Draft {
+                text: "dmg feedback".into(),
+                extra: None,
+                rev: 9,
+            },
+        );
+
+        let multi_key = owner_draft_key(&multi_host).unwrap();
+        let dmg_key = owner_draft_key(&dmg).unwrap();
+        assert_eq!(
+            held_key(&drafts, &multi_key).text(),
+            "keep multi-host draft intact"
+        );
+        assert_eq!(rev_key(&drafts, &multi_key), 7);
+        assert_eq!(held_key(&drafts, &dmg_key).text(), "dmg feedback");
+        assert_eq!(rev_key(&drafts, &dmg_key), 9);
     }
 }

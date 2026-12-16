@@ -7,9 +7,12 @@ use aws_lc_rs::signature::Ed25519KeyPair;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use sha2::Digest as _;
+use sikemux_accounts::peer::{
+    ForwardedPageBlob, PeerHear, PeerSay, WorkRequestMode, WorkRequestPayload, WorkRequestStatus,
+    WorkStatusPayload, PEER_ALPN,
+};
+use sikemux_accounts::protocol::PeerTicket;
 use sikemux_client::join;
-use sikemux_corekit::accounts::protocol::PeerTicket;
-use sikemux_corekit::peer::{PeerHear, PeerSay, PEER_ALPN};
 use std::io::{BufRead, BufReader, Read as _};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -235,9 +238,91 @@ impl Teammates {
         task: u64,
         question: &str,
     ) -> anyhow::Result<Value> {
-        let (_, org, member) = (self.members.iter())
+        let mut link = self.link(core, name).await?;
+        let project = hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes()));
+        for say in [
+            PeerSay::Read { project },
+            PeerSay::Ask {
+                id: 1,
+                task: Some(task),
+                focus: None,
+                question: question.to_owned(),
+                agent: agent.to_owned(),
+                cli: Some("claude".into()),
+            },
+        ] {
+            join::send(&mut link.writer, &say).await?;
+        }
+        let heard = loop {
+            match join::receive::<PeerHear>(&mut link.reader, Duration::from_secs(120)).await? {
+                PeerHear::Board { .. } | PeerHear::Ack { .. } => {}
+                PeerHear::Answered { said, .. } => break Ok(said),
+                PeerHear::NotAnswered { reason, .. } | PeerHear::Refused { reason } => {
+                    break Err(anyhow!("{name}'s ask was not answered: {reason}"))
+                }
+                PeerHear::Gone => break Err(anyhow!("the project is not shared with {name}")),
+            }
+        };
+        link.endpoint.close().await;
+        heard
+    }
+
+    /// The org and member id of the teammate `name`.
+    pub(super) fn member(&self, name: &str) -> anyhow::Result<(&str, &str)> {
+        (self.members.iter())
             .find(|(known, _, _)| known == name)
-            .with_context(|| format!("the team has no teammate named {name}"))?;
+            .map(|(_, org, member)| (org.as_str(), member.as_str()))
+            .with_context(|| format!("the team has no teammate named {name}"))
+    }
+
+    /// `name` sends the core a work request, and hears whether it took it: `Err` holds why not,
+    /// as when the person has yet to let `name` in.
+    pub(super) async fn request_work(
+        &self,
+        core: &CoreClient,
+        name: &str,
+        asked: &WorkAsked,
+    ) -> anyhow::Result<Result<(), String>> {
+        let link = self.link(core, name).await?;
+        let request = WorkRequestPayload {
+            request_id: request_id(name, &asked.title),
+            sender_host: link.from.clone(),
+            project_key: String::new(),
+            project_name: String::new(),
+            title: asked.title.clone(),
+            details: asked.details.clone(),
+            from_agent: asked.agent.clone(),
+            pages: asked.pages.clone(),
+            files: asked.files.clone(),
+        };
+        let request = Box::new(request);
+        link.taken(PeerSay::WorkRequest { id: 1, request }).await
+    }
+
+    /// `name` tells the core where a work request the person sent them stands.
+    pub(super) async fn report_work(
+        &self,
+        core: &CoreClient,
+        name: &str,
+        title: &str,
+        status: WorkRequestStatus,
+        note: Option<String>,
+    ) -> anyhow::Result<Result<(), String>> {
+        let link = self.link(core, name).await?;
+        let status = Box::new(WorkStatusPayload {
+            request_id: request_id(name, title),
+            sender_host: link.from.clone(),
+            title: title.to_owned(),
+            status,
+            note,
+            project_name: String::new(),
+        });
+        link.taken(PeerSay::WorkStatus { id: 1, status }).await
+    }
+
+    /// Opens the peer link to the core as one of `name`'s hosts, and shows its ticket.
+    async fn link(&self, core: &CoreClient, name: &str) -> anyhow::Result<Link> {
+        let (org, member) = self.member(name)?;
         let status = core.remote_status().await?;
         let host: PublicKey = status.core_id.parse()?;
         let addr = (status.addresses.iter())
@@ -249,15 +334,16 @@ impl Teammates {
             .bind()
             .await?;
         let connection = endpoint.connect(addr, PEER_ALPN).await?;
-        let (mut writer, mut reader) = connection.open_bi().await?;
+        let (mut writer, reader) = connection.open_bi().await?;
         let now = sikemux_process::clock::epoch_secs() as i64;
+        let from = key.public().to_string();
         let mut ticket = PeerTicket {
             v: 1,
             key_id: "dev-1".into(),
-            org: org.clone(),
-            member: member.clone(),
+            org: org.to_owned(),
+            member: member.to_owned(),
             member_name: name.to_owned(),
-            from: key.public().to_string(),
+            from: from.clone(),
             to: status.core_id,
             issued_at: now,
             expires_at: now + 300,
@@ -265,35 +351,71 @@ impl Teammates {
         };
         ticket.signature = hex::encode(
             self.signer
-                .sign(sikemux_corekit::peer::ticket_message(&ticket).as_bytes()),
+                .sign(sikemux_accounts::peer::ticket_message(&ticket).as_bytes()),
         );
-        let project = hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes()));
-        for say in [
-            PeerSay::Ticket { ticket },
-            PeerSay::Read { project },
-            PeerSay::Ask {
-                id: 1,
-                task: Some(task),
-                focus: None,
-                question: question.to_owned(),
-                agent: agent.to_owned(),
-                cli: Some("claude".into()),
-            },
-        ] {
-            join::send(&mut writer, &say).await?;
-        }
+        join::send(&mut writer, &PeerSay::Ticket { ticket }).await?;
+        Ok(Link {
+            endpoint,
+            writer,
+            reader,
+            from,
+        })
+    }
+}
+
+/// What a teammate asks for in a work request.
+pub(super) struct WorkAsked {
+    pub(super) title: String,
+    pub(super) details: String,
+    pub(super) agent: Option<String>,
+    pub(super) files: Vec<String>,
+    pub(super) pages: Vec<ForwardedPageBlob>,
+}
+
+/// Where a scene says a work request stands, with the task it became.
+pub(super) fn work_status(stage: &str, task: Option<u64>) -> anyhow::Result<WorkRequestStatus> {
+    let accepted = |mode| WorkRequestStatus::Accepted {
+        mode,
+        task_id: task,
+    };
+    Ok(match stage {
+        "research" => accepted(WorkRequestMode::Research),
+        "build" => accepted(WorkRequestMode::Build),
+        "declined" => WorkRequestStatus::Declined,
+        "done" => WorkRequestStatus::Done { task_id: task },
+        other => bail!("a work request is research, build, declined or done, not {other}"),
+    })
+}
+
+/// The same id each time a scene runs, for the request `name` and `title` make.
+pub(super) fn request_id(name: &str, title: &str) -> String {
+    let digest = sha2::Sha256::digest(format!("{name}\n{title}").as_bytes());
+    hex::encode(digest.get(..16).unwrap_or_default())
+}
+
+/// One peer link to the core, open as a teammate's host.
+struct Link {
+    endpoint: Endpoint,
+    writer: iroh::endpoint::SendStream,
+    reader: iroh::endpoint::RecvStream,
+    /// The host the link's ticket is from.
+    from: String,
+}
+
+impl Link {
+    /// Sends `say` and closes the link on the core's word of whether it took it.
+    async fn taken(mut self, say: PeerSay) -> anyhow::Result<Result<(), String>> {
+        join::send(&mut self.writer, &say).await?;
         let heard = loop {
-            match join::receive::<PeerHear>(&mut reader, Duration::from_secs(120)).await? {
-                PeerHear::Board { .. } | PeerHear::Ack { .. } => {}
-                PeerHear::Answered { said, .. } => break Ok(said),
-                PeerHear::NotAnswered { reason, .. } | PeerHear::Refused { reason } => {
-                    break Err(anyhow!("{name}'s ask was not answered: {reason}"))
-                }
-                PeerHear::Gone => break Err(anyhow!("the project is not shared with {name}")),
+            match join::receive::<PeerHear>(&mut self.reader, Duration::from_secs(60)).await? {
+                PeerHear::Ack { ok: true, .. } => break Ok(()),
+                PeerHear::Ack { reason, .. } => break Err(reason.unwrap_or_default()),
+                PeerHear::Refused { reason } => break Err(reason),
+                _ => {}
             }
         };
-        endpoint.close().await;
-        heard
+        self.endpoint.close().await;
+        Ok(heard)
     }
 }
 

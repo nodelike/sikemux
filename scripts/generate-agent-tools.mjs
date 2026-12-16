@@ -236,13 +236,20 @@ for (const entry of await readdir(pluginsPath, { withFileTypes: true })) {
 // A manifest's methods are only reached by name, so a typo shows only when
 // someone fills in the form. Each must be a literal in the plugin's sources,
 // or a method of the code host trait for a code host.
+const codeHostSource = await readFile(
+  resolve(root, "crates/sikemux-plugin-api/src/codehost/host.rs"),
+  "utf8",
+);
 const codeHostMethods = [
-  ...(
-    await readFile(
-      resolve(root, "crates/sikemux-plugin-api/src/codehost/host.rs"),
-      "utf8",
-    )
-  ).matchAll(/^\s+[a-z_]+ "(\w+)"(?: read)? \(/gmu),
+  ...codeHostSource.matchAll(/^\s+[a-z_]+ "(\w+)"(?: read)? \(/gmu),
+  ...codeHostSource.matchAll(/^\s+"(\w+)"\s*=>\s*reply\(host\./gmu),
+].map(([, method]) => method);
+const signinSource = await readFile(
+  resolve(root, "crates/sikemux-plugin-api/src/signin.rs"),
+  "utf8",
+);
+const browserStreamMethods = [
+  ...signinSource.matchAll(/^\s+"(\w+)"\s*=>\s*\{/gmu),
 ].map(([, method]) => method);
 for (const entry of await readdir(pluginsPath, { withFileTypes: true })) {
   if (!entry.isDirectory()) continue;
@@ -267,7 +274,9 @@ for (const entry of await readdir(pluginsPath, { withFileTypes: true })) {
   for (const method of named) {
     const known =
       source.includes(`"${method}"`) ||
-      (plugin.codeHost && codeHostMethods.includes(method));
+      (plugin.codeHost && codeHostMethods.includes(method)) ||
+      (source.includes("browser_stream(") &&
+        browserStreamMethods.includes(method));
     if (!known)
       throw new Error(
         `${where}/manifest.json names ${method}, which its sources never answer`,

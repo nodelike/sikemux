@@ -6,13 +6,14 @@ import type { AuthEnv } from "./auth.ts";
 import { ApiFailure, type Env } from "./http.ts";
 
 /**
- * Counts requests per key in one-minute windows, in this process's memory. One API process
- * serves every request, so this is exact; with more processes it becomes a limit per process.
+ * Counts requests per key in fixed windows (one minute by default), in this process's memory.
+ * One API process serves every request, so this is exact; with more processes it becomes a
+ * limit per process.
  */
 export class RateLimiter {
   private readonly windows = new Map<
     string,
-    { started: number; count: number }
+    { until: number; count: number }
   >();
   private readonly now: () => number;
 
@@ -20,31 +21,38 @@ export class RateLimiter {
     this.now = now;
   }
 
-  allow(key: string, perMinute: number): boolean {
+  allow(key: string, max: number, windowMs = 60_000): boolean {
     const now = this.now();
     const window = this.windows.get(key);
-    if (!window || now - window.started >= 60_000) {
+    if (!window || now >= window.until) {
       if (this.windows.size > 50_000) this.sweep(now);
-      this.windows.set(key, { started: now, count: 1 });
-      return true;
+      this.windows.set(key, { until: now + windowMs, count: 1 });
+      return 1 <= max;
     }
     window.count += 1;
-    return window.count <= perMinute;
+    return window.count <= max;
   }
 
   /** Whether `key` is already past its limit, without counting this as another try. */
-  exceeded(key: string, perMinute: number): boolean {
+  exceeded(key: string, max: number): boolean {
     const window = this.windows.get(key);
     return (
-      window !== undefined &&
-      this.now() - window.started < 60_000 &&
-      window.count >= perMinute
+      window !== undefined && this.now() < window.until && window.count >= max
     );
+  }
+
+  /** Remaining seconds until `key`'s active window resets, or `fallbackSeconds` if none. */
+  retryAfterSeconds(key: string, fallbackSeconds = 60): number {
+    const window = this.windows.get(key);
+    if (!window) return fallbackSeconds;
+    const remainingMs = window.until - this.now();
+    if (remainingMs <= 0) return fallbackSeconds;
+    return Math.max(1, Math.ceil(remainingMs / 1000));
   }
 
   private sweep(now: number) {
     for (const [key, window] of this.windows) {
-      if (now - window.started >= 60_000) this.windows.delete(key);
+      if (now >= window.until) this.windows.delete(key);
     }
   }
 }
@@ -102,27 +110,58 @@ function sharedNetwork(address: string): string {
   return `${prefix.join(":")}::/64`;
 }
 
+export const DEFAULT_TRUSTED_PROXY_HOPS = 1;
+
 function forwardedAddress(
   forwardedFor: string | string[] | undefined,
+  trustedProxyHops: number,
 ): string | undefined {
-  const header = Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor;
-  return header?.split(",")[0]?.trim() || undefined;
+  if (trustedProxyHops <= 0) return undefined;
+  const raw = Array.isArray(forwardedFor)
+    ? forwardedFor.join(",")
+    : forwardedFor;
+  if (!raw) return undefined;
+  const addresses = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (addresses.length === 0) return undefined;
+  const index = Math.max(0, addresses.length - trustedProxyHops);
+  return addresses[index];
 }
 
-/** The caller's address as Caddy saw it, so one phone's requests count together. */
+function socketAddressOf(c: Context): string | undefined {
+  const env = c.env as
+    { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  return env?.incoming?.socket?.remoteAddress || undefined;
+}
+
+function hopsOf(c: Context): number {
+  const value = (c as Context<Env>).get("trustedProxyHops");
+  return typeof value === "number" ? value : DEFAULT_TRUSTED_PROXY_HOPS;
+}
+
+/** The caller's address as seen behind `trustedProxyHops` reverse proxies, parsed right-to-left. */
 export function addressOf(
   forwardedFor: string | string[] | undefined,
   socketAddress?: string,
+  trustedProxyHops = DEFAULT_TRUSTED_PROXY_HOPS,
 ): string {
-  const address = forwardedAddress(forwardedFor) ?? socketAddress;
+  const address =
+    forwardedAddress(forwardedFor, trustedProxyHops) ?? socketAddress;
   return address ? sharedNetwork(address) : "local";
 }
 
 export function clientAddress(c: Context): string {
-  return addressOf(c.req.header("x-forwarded-for"));
+  const hops = hopsOf(c);
+  return addressOf(c.req.header("x-forwarded-for"), socketAddressOf(c), hops);
 }
 
-/** The caller's own address, to show the person; null when the request did not come through Caddy. */
+/** The caller's own address, to show the person; null when no trusted address is present. */
 export function callerAddress(c: Context): string | null {
-  return forwardedAddress(c.req.header("x-forwarded-for")) ?? null;
+  const hops = hopsOf(c);
+  return (
+    forwardedAddress(c.req.header("x-forwarded-for"), hops) ??
+    (hops <= 0 ? (socketAddressOf(c) ?? null) : null)
+  );
 }

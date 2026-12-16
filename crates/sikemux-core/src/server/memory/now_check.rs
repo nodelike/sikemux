@@ -66,8 +66,8 @@ fn chief_of(core: &Core, project: &str, by: &Learned, doing: &str) -> Result<Str
         .ok_or_else(|| format!("Only this project's chief {doing}; leave the rule as it is"))
 }
 
-/// The chief heard the person repeat a correction their rule `id` already makes. Counted once a
-/// rule in each of the chief's turns; the rule is unchanged.
+/// The chief heard the person repeat a correction active rule `id` (human- or agent-transcribed)
+/// already makes. Counted once per rule in each of the chief's turns; the rule is unchanged.
 fn said_again(core: &Core, project: &str, id: u64, by: &Learned) -> Result<(), String> {
     let chief = chief_of(core, project, by, "names a rule said again")?;
     let (first, prompt_graduation) = {
@@ -76,16 +76,19 @@ fn said_again(core: &Core, project: &str, id: u64, by: &Learned) -> Result<(), S
             held.rules.iter().find(|rule| rule.id == id).map(|rule| {
                 (
                     held.key.clone(),
-                    rule.learned.agent.is_none(),
+                    rule.superseded_by.is_some(),
                     rule.text.clone(),
                 )
             })
         });
-        let Some((key, true, rule_text)) = found else {
-            return Err(format!(
-                "#{id} is an agent's note, not a rule of the person's, so it is not counted"
-            ));
+        let Some((key, superseded, rule_text)) = found else {
+            return Err(format!("#{id} is not an active rule for this project"));
         };
+        if superseded {
+            return Err(format!(
+                "#{id} is superseded, so it is not counted as said again"
+            ));
+        }
         let (turn, rules) = state.said_again.entry(chief.clone()).or_default();
         if *turn != by.turn {
             *turn = by.turn;
@@ -152,10 +155,11 @@ fn retire(core: &Core, project: &str, id: u64, rest: &str, by: &Learned) -> Resu
                 )
             })?
     };
-    if rule.learned.agent.is_some() || rule.sensitive {
-        return Err(format!(
-            "#{id} was not kept from the person's own words, or is sensitive, so it stays a rule"
-        ));
+    if rule.sensitive {
+        return Err(format!("#{id} is sensitive, so it stays a rule"));
+    }
+    if rule.superseded_by.is_some() {
+        return Err(format!("#{id} is already superseded"));
     }
     if crate::server::chief::kept_by_overrule(core, project, id) {
         return Err(format!(

@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use sikemux_plugin_api::oauth::Tokens;
-use sikemux_plugin_api::store::{self, Accounts};
+use sikemux_plugin_api::signin::require_token;
+use sikemux_plugin_api::store;
 use sikemux_plugin_api::{signin, SignInStatus, SignedInAs, StreamSink};
 
 use crate::client::{self, at, Session};
 use crate::config::{self, LinearConfig, SignIn, Workspace};
-use crate::error::{LinearError, LinearResult};
+use crate::error::{Linear, LinearError, LinearResult};
 use crate::oauth;
 
 const VIEWER: &str =
@@ -94,10 +95,7 @@ pub struct KeySignIn {
 }
 
 pub async fn sign_in(data_dir: &Path, input: KeySignIn) -> LinearResult<String> {
-    let key = input.key.trim().to_string();
-    if key.is_empty() {
-        return Err(LinearError::BadArg("no API key was given".into()));
-    }
+    let key = require_token(&input.key, "no API key was given")?;
     if !key.starts_with("lin_api_") {
         return Err(LinearError::BadArg(
             "that is not a Linear API key; make one in Linear under Settings → Security & access → Personal API keys".into(),
@@ -105,18 +103,18 @@ pub async fn sign_in(data_dir: &Path, input: KeySignIn) -> LinearResult<String> 
     }
     let workspace = workspace_of(&client::query_with(&key, VIEWER, json!({})).await?)?;
     let id = workspace.id.clone();
-    store::update(data_dir, move |config: &mut LinearConfig| {
-        config::KEYCHAIN.write(&workspace.id, &key)?;
-        config.upsert(workspace);
-        Ok(())
-    })
+    store::save_account::<LinearConfig, Linear>(
+        data_dir,
+        config::KEYCHAIN,
+        id.clone(),
+        key,
+        workspace,
+    )
     .await?;
     client::forget(&id);
     Ok(id)
 }
 
-/// Opens Linear's sign-in in the browser, through the URL sent down the stream, and
-/// signs in to the workspace the person picks there. Stopping the stream stops the wait.
 pub async fn sign_in_with_browser(data_dir: &Path, sink: &StreamSink) -> LinearResult<()> {
     let keep = |tokens| keep_browser_sign_in(data_dir, tokens);
     oauth::APP.sign_in(&client::HTTP, sink, keep).await
@@ -130,12 +128,13 @@ async fn keep_browser_sign_in(data_dir: &Path, tokens: Tokens) -> LinearResult<(
         ..workspace_of(&viewer)?
     };
     let id = workspace.id.clone();
-    let refresh_token = tokens.refresh_token.clone();
-    store::update(data_dir, move |config: &mut LinearConfig| {
-        config::KEYCHAIN.write(&workspace.id, &refresh_token)?;
-        config.upsert(workspace);
-        Ok(())
-    })
+    store::save_account::<LinearConfig, Linear>(
+        data_dir,
+        config::KEYCHAIN,
+        id.clone(),
+        tokens.refresh_token.clone(),
+        workspace,
+    )
     .await?;
     oauth::ACCESS.remember(&id, &tokens).await;
     client::forget(&id);
@@ -149,23 +148,15 @@ pub struct WorkspaceRef {
 }
 
 pub async fn sign_out(data_dir: &Path, input: WorkspaceRef) -> LinearResult<()> {
-    let removed = store::sign_out::<LinearConfig, _, _>(data_dir, input.workspace, |workspace| {
-        let refresh_token = match workspace.sign_in {
-            SignIn::Browser => config::KEYCHAIN.read(&workspace.id)?,
-            SignIn::Key => None,
-        };
-        config::KEYCHAIN.delete(&workspace.id)?;
-        Ok(refresh_token)
-    })
-    .await?;
-    if let Some((workspace, refresh_token)) = removed {
-        client::forget(&workspace.id);
-        oauth::ACCESS.forget(Some(&workspace.id)).await;
-        if let Some(refresh_token) = refresh_token {
-            oauth::revoke(&refresh_token).await;
-        }
-    }
-    Ok(())
+    oauth::ACCESS
+        .sign_out_dual::<LinearConfig>(
+            data_dir,
+            input.workspace,
+            |workspace| workspace.sign_in == SignIn::Browser,
+            (oauth::REVOKE_URL, &[]),
+            client::forget,
+        )
+        .await
 }
 
 #[cfg(test)]

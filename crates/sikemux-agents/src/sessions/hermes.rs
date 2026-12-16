@@ -107,8 +107,9 @@ pub(super) async fn rename_hermes_session(
     session_id: &str,
     name: &str,
 ) -> Result<(), String> {
-    let mut command =
-        Command::into_async(sikemux_process::user_environment::agent_command(executable));
+    let mut command = Command::into_async(
+        sikemux_process::user_environment::agent_command_in_own_cgroup(executable),
+    );
     apply_login_environment(&mut command);
     command
         .args(["sessions", "rename", "--", session_id, name])

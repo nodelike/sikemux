@@ -18,6 +18,19 @@ struct Placed {
 pub struct Reaches(Mutex<HashMap<PathBuf, PathBuf>>);
 
 impl Reaches {
+    /// Resolves `path` to its canonical (or lexically normalized) form using the shared cache.
+    pub fn resolve_path(&self, path: &Path) -> PathBuf {
+        let mut cache = self.0.locked();
+        resolve_path(path, &mut cache)
+    }
+
+    /// Resolves a batch of paths under one lock acquisition so view builds stay fast.
+    pub fn with_resolver<R>(&self, f: impl FnOnce(&mut dyn FnMut(&Path) -> PathBuf) -> R) -> R {
+        let mut cache = self.0.locked();
+        let mut resolve = |path: &Path| resolve_path(path, &mut cache);
+        f(&mut resolve)
+    }
+
     /// Resolves effective workspace membership on `projects` in place.
     pub fn follow(&self, projects: &mut [ProjectInfo]) {
         let mut cache = self.0.locked();
@@ -81,17 +94,20 @@ fn prune_cache(cache: &mut HashMap<PathBuf, PathBuf>, projects: &[ProjectInfo]) 
     cache.retain(|raw, _| live.contains(raw.as_path()));
 }
 
+pub fn resolve_path_uncached(path: &Path) -> PathBuf {
+    sikemux_process::files::real_path(path).unwrap_or_else(|_| normalize_lexical(path))
+}
+
 fn resolve_path(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
     if let Some(cached) = cache.get(path) {
         return cached.clone();
     }
-    let resolved =
-        sikemux_process::files::real_path(path).unwrap_or_else(|_| normalize_lexical(path));
+    let resolved = resolve_path_uncached(path);
     cache.insert(path.to_path_buf(), resolved.clone());
     resolved
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

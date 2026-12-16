@@ -96,6 +96,7 @@ fun UnifiedHome(
                     refreshing = refreshing,
                     onRefresh = ::triggerRefresh,
                     onOpenChat = { c, a -> callbacks.onOpenChat(c, a, null) },
+                    onOpenTerminal = callbacks.onOpenTerminal,
                 )
             HomeTab.Asks -> {
                 if (asksTabContent != null) {
@@ -208,6 +209,7 @@ private fun UnifiedAgentsPage(
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onOpenChat: (core: String, agentId: String) -> Unit,
+    onOpenTerminal: (core: String, session: Long, title: String) -> Unit,
 ) {
     val haptics = LocalHaptics.current
     when (reachState) {
@@ -253,6 +255,7 @@ private fun UnifiedAgentsPage(
                 refreshing = refreshing,
                 onRefresh = onRefresh,
                 onOpenChat = onOpenChat,
+                onOpenTerminal = onOpenTerminal,
             )
     }
 }
@@ -275,7 +278,7 @@ private fun DefaultUnifiedAsksTab(
             }.sortedByDescending { it.second.raisedAt }
         }
     if (openAll.isEmpty()) {
-        HomeEmptyState(icon = PhoneIcons.Message, text = "Nothing waits on you.")
+        HomeEmptyState(icon = PhoneIcons.Bell, text = "Nothing waits on you.")
         return
     }
     val bottomClearance = LocalBottomBarClearance.current

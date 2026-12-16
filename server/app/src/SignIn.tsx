@@ -4,7 +4,7 @@ import {
   signInFlow,
   type CodePurpose,
   type SignInStep,
-} from "@shared/account/account";
+} from "./shared/account/account";
 import { IconArrowLeft, IconEye, IconEyeOff } from "@shared/ui/Icons";
 import {
   useEffect,

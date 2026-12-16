@@ -47,6 +47,11 @@ impl Team {
             .map_or(0, |online| online.online)
     }
 
+    /// Org `org`'s people where each stands now, known while the window has that org in front.
+    pub(crate) fn presence_in(&self, org: &str) -> Option<&TeamPresence> {
+        (self.shown.as_ref()).filter(|shown| shown.org == org && !shown.people.is_empty())
+    }
+
     fn opened(&self) -> Option<&TeammatePresence> {
         let member = self.opened.as_deref()?;
         (self.shown.as_ref()?.people.iter()).find(|teammate| teammate.person.member == member)
@@ -235,8 +240,8 @@ fn list(
         .border_color(t.line)
         .rounded(radius_4())
         .shadow(t.shadow_float());
-    let body = match opened {
-        Some(teammate) => work_of(&teammate, team, &t, bench_entity.read(cx), cx),
+    let body = match &opened {
+        Some(teammate) => work_of(teammate, team, &t, bench_entity.read(cx), cx),
         None => {
             let rows: Vec<AnyElement> = (shown.people.iter())
                 .map(|teammate| row(teammate, team, bench, &dismiss, bench_entity.read(cx), cx))
@@ -249,7 +254,126 @@ fn list(
                 .into_any_element()
         }
     };
-    frame.child(body).into_any_element()
+    let to = opened.as_ref().map(|teammate| &teammate.person);
+    frame
+        .child(body)
+        .child(div().mx(px(8.)).my(px(4.)).h(px(1.)).bg(t.line))
+        .child(ask_for_work(to, bench, &dismiss, &t))
+        .into_any_element()
+}
+
+/// A teammate as a chip: their face with where they stand and their first name, muted when they
+/// are away. A click starts a work request to them.
+pub(crate) fn chip(
+    teammate: &TeammatePresence,
+    bench: &WeakEntity<Workbench>,
+    read: &Workbench,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let (hover, edge) = (t.surface_hover, t.border_strong);
+    let away = teammate.state == PresenceState::Away;
+    let name = teammate.person.name.clone();
+    let first = name.split_whitespace().next().unwrap_or(&name).to_owned();
+    let (bench, member) = (bench.clone(), teammate.person.member.clone());
+    BaseButton::new(SharedString::from(format!("team-chip-{member}")))
+        .accessibility_label(t!("Send {name} a work request", name = name))
+        .h(px(26.))
+        .pl(px(3.))
+        .pr(px(10.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(7.))
+        .rounded_full()
+        .border(theme::border())
+        .border_color(t.border)
+        .bg(t.surface_raised)
+        .text_size(theme::ui_text(12.))
+        .text_color(if away {
+            t.text_tertiary
+        } else {
+            t.text_primary
+        })
+        .hover(move |style| style.bg(hover).border_color(edge))
+        .tooltip(ui::tooltip(match away {
+            true => t!("{name} is away. Send them a work request", name = first),
+            false => t!("{name} is online. Send them a work request", name = first),
+        }))
+        .on_click(move |_, window, cx| {
+            open_work_request(Some(member.clone()), &bench, window, cx);
+        })
+        .child(face(
+            teammate,
+            18.,
+            read,
+            t.surface_raised,
+            t.surface_raised,
+            cx,
+        ))
+        .child(first)
+        .into_any_element()
+}
+
+/// Opens a work request to `member`, or to whoever is picked next with none.
+pub(crate) fn open_work_request(
+    member: Option<String>,
+    bench: &WeakEntity<Workbench>,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
+    let _ = bench.update(cx, |bench, cx| {
+        let subject = crate::send_to::SendSubject::work_request(bench);
+        match member {
+            Some(member) => bench.open_send_to_member(subject, member, window, cx),
+            None => bench.open_send_to_teammate(subject, window, cx),
+        }
+    });
+}
+
+/// The list's foot: one click to a work request, for the teammate opened or one picked next.
+fn ask_for_work(
+    to: Option<&Teammate>,
+    bench: &WeakEntity<Workbench>,
+    dismiss: &ui::list_picker::Dismiss,
+    t: &Tokens,
+) -> AnyElement {
+    let (hover, ink) = (t.surface_hover, t.text_primary);
+    let words = match to {
+        Some(person) => t!(
+            "Send {name} a work request",
+            name = person.name.split_whitespace().next().unwrap_or_default()
+        ),
+        None => t!("Send work request").to_owned(),
+    };
+    let (bench, dismiss) = (bench.clone(), dismiss.clone());
+    let member = to.map(|person| person.member.clone());
+    BaseButton::new("team-work-request")
+        .accessibility_label(words.clone())
+        .h(px(32.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(radius_2())
+        .text_size(theme::ui_text(theme::TEXT_SM))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_secondary)
+        .hover(move |style| style.bg(hover).text_color(ink))
+        .on_click(move |_, window, cx| {
+            dismiss(window, cx);
+            open_work_request(member.clone(), &bench, window, cx);
+        })
+        .child(
+            div()
+                .w(px(ROW_FACE))
+                .flex()
+                .flex_none()
+                .justify_center()
+                .child(ui::icon(Icon::Briefcase, 13.).text_color(t.text_tertiary)),
+        )
+        .child(words)
+        .into_any_element()
 }
 
 fn head(shown: &TeamPresence, cx: &App) -> AnyElement {
@@ -298,13 +422,10 @@ fn row(
     let away = teammate.state == PresenceState::Away;
     let opening = team.clone();
     let opened_member = member.clone();
-    let send = front_chat(read).map(|(agent_id, project)| {
-        let bench = bench.clone();
-        let dismiss = dismiss.clone();
-        let member = member.clone();
-        let hover_strong = t.surface_active;
-        BaseButton::new(SharedString::from(format!("team-send-{member}")))
-            .accessibility_label(t!("Send this chat to {name}", name = teammate.person.name))
+    let hover_strong = t.surface_active;
+    let on_hover = |id: String, mark: Icon, words: String| {
+        BaseButton::new(SharedString::from(id))
+            .accessibility_label(words.clone())
             .size(px(24.))
             .flex()
             .flex_none()
@@ -314,25 +435,43 @@ fn row(
             .invisible()
             .group_hover(group.clone(), |style| style.visible())
             .hover(move |style| style.bg(hover_strong))
-            .tooltip(ui::tooltip(t!(
-                "Send this chat to {name}",
-                name = teammate.person.name
-            )))
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                dismiss(window, cx);
-                let subject = crate::send_to::SendSubject::Chat {
-                    agent_id: agent_id.clone(),
-                    project: project.clone(),
-                };
-                let member = member.clone();
-                bench
-                    .update(cx, |bench, cx| {
-                        bench.open_send_to_member(subject, member, window, cx)
-                    })
-                    .ok();
-            })
-            .child(ui::icon(Icon::Share, 12.5).text_color(t.text_secondary))
+            .tooltip(ui::tooltip(words))
+            .child(ui::icon(mark, 12.5).text_color(t.text_secondary))
+    };
+    let ask = {
+        let (bench, dismiss, member) = (bench.clone(), dismiss.clone(), member.clone());
+        on_hover(
+            format!("team-work-{member}"),
+            Icon::Briefcase,
+            t!("Send {name} a work request", name = teammate.person.name),
+        )
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            dismiss(window, cx);
+            open_work_request(Some(member.clone()), &bench, window, cx);
+        })
+    };
+    let send = front_chat(read).map(|(agent_id, project)| {
+        let (bench, dismiss, member) = (bench.clone(), dismiss.clone(), member.clone());
+        on_hover(
+            format!("team-send-{member}"),
+            Icon::Send,
+            t!("Send this chat to {name}", name = teammate.person.name),
+        )
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            dismiss(window, cx);
+            let subject = crate::send_to::SendSubject::Chat {
+                agent_id: agent_id.clone(),
+                project: project.clone(),
+            };
+            let member = member.clone();
+            bench
+                .update(cx, |bench, cx| {
+                    bench.open_send_to_member(subject, member, window, cx)
+                })
+                .ok();
+        })
     });
     div()
         .id(SharedString::from(format!("team-row-{member}")))
@@ -374,6 +513,7 @@ fn row(
                 .text_ellipsis()
                 .text_color(line_color),
         )
+        .child(ask)
         .children(send)
         .child(
             ui::icon(Icon::Chevron, 10.)

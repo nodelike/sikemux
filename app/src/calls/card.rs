@@ -257,8 +257,11 @@ pub(super) fn tab_tile(
         id: format!("{id}-row").into(),
         thumb: thumb_icon(mark, t),
         title: title.into(),
+        wraps: true,
+        mark: None,
         meta: meta.into(),
         status: Some(status_line(&state, t)),
+        actions: None,
         button: waiting.then(|| (t!("Take over").into(), Icon::Hand)),
         below_another: false,
         open,
@@ -303,7 +306,7 @@ pub(super) fn front_row(
                 .filter(|url| !url.is_empty())
                 .unwrap_or_else(|| url.clone());
             if live.is_some_and(sikemux_browser::BrowserTab::is_artifact)
-                || sikemux_base::pages::is_internal_page_url(&url)
+                || sikemux_pages::is_internal_page_url(&url)
             {
                 return None;
             }
@@ -338,8 +341,11 @@ pub(super) fn front_row(
         id: format!("{id}-row").into(),
         thumb: thumb_icon(thumb, t),
         title: title.into(),
+        wraps: true,
+        mark: None,
         meta: meta.into(),
         status: status.map(|state| status_line(&state, t)),
+        actions: None,
         button: open.is_some().then(|| (button.0.into(), button.1)),
         below_another: false,
         open,
@@ -447,16 +453,21 @@ pub(super) fn card(
     let typed = field
         .as_ref()
         .is_some_and(|field| !field.read(cx).value().trim().is_empty());
+    // What a teammate did with a request is read and put away: it takes no option and no words.
+    let notice = call.work.is_some() && !call.is_work_request();
+    let tail = snoozed_pill(call, &t).or_else(|| super::page::work_tag(call, false, &t));
     let who = who(
         call,
         through,
-        snoozed_pill(call, &t).map(|pill| div().ml_auto().child(pill).into_any_element()),
+        tail.map(|pill| div().ml_auto().child(pill).into_any_element()),
         cx,
     );
     let question = prose
-        .question("call", &call.id, SPACE_2, None, window, cx)
+        .question("call", &call.id, SPACE_2, window, cx)
         .mt(SPACE_2)
         .mb(px(3.));
+    let stands = super::page::work_stands(call, &t).map(|line| line.mt(SPACE_1));
+    let files = super::page::work_files(call, &t, cx).map(|chips| chips.mt(SPACE_2));
     let pages = SharedString::from(format!("call-pages-{}", call.id));
     let page = linked_page(pages, call, Some(&dismiss), through, cx)
         .map(|page| div().mt(SPACE_3_PX).child(page));
@@ -482,15 +493,12 @@ pub(super) fn card(
     .map(|row| div().mt(SPACE_2).child(row));
     let context = prose.rendered.context.as_ref().map(|context| {
         prose
-            .selectable(prose::block(
-                prose.pen.markdown(
-                    SharedString::from(format!("call-context-{}", call.id)),
-                    context,
-                    window,
-                    cx,
-                ),
-                None,
-            ))
+            .selectable(prose::block(prose.pen.markdown(
+                SharedString::from(format!("call-context-{}", call.id)),
+                context,
+                window,
+                cx,
+            )))
             .when(prose.rendered.body.is_some(), |box_| box_.mt(SPACE_1))
     });
     let evidence_lines: Vec<gpui_kit::Div> = prose
@@ -500,16 +508,13 @@ pub(super) fn card(
         .enumerate()
         .map(|(ix, evidence)| {
             prose
-                .selectable(prose::block(
-                    prose.pen.markdown_with(
-                        &prose.styles.evidence,
-                        SharedString::from(format!("call-evidence-{ix}-{}", call.id)),
-                        evidence,
-                        window,
-                        cx,
-                    ),
-                    None,
-                ))
+                .selectable(prose::block(prose.pen.markdown_with(
+                    &prose.styles.evidence,
+                    SharedString::from(format!("call-evidence-{ix}-{}", call.id)),
+                    evidence,
+                    window,
+                    cx,
+                )))
                 .mt(SPACE_1)
         })
         .collect();
@@ -565,7 +570,10 @@ pub(super) fn card(
     };
     let rows =
         (call.options.iter()).map(|option| option_row(call, option, &chosen, sending, cards, &t));
-    let hint = note_hint(call, &chosen);
+    let hint = match call.is_work_request() {
+        true => t!("Add a note (optional)…"),
+        false => note_hint(call, &chosen),
+    };
     let note = match &field {
         Some(field) => {
             let focused = field.read(cx).focus_handle(cx).is_focused(window);
@@ -576,7 +584,7 @@ pub(super) fn card(
             .bg(t.surface_sunken)
             .into_any_element(),
     };
-    let block = answers(rows, note, &t);
+    let block = (!notice).then(|| answers(rows, note, &t));
     let against = prose.against_row(
         SharedString::from(format!("call-against-{}", call.id)),
         window,
@@ -587,7 +595,10 @@ pub(super) fn card(
         .action
         .as_ref()
         .map(|action| what_runs(call, action, action_open, cards, &t));
-    let ready = !chosen.is_empty() || typed;
+    let ready = match &call.work {
+        Some(_) => notice || !chosen.is_empty(),
+        None => !chosen.is_empty() || typed,
+    };
     let takeover_state = call.tab.as_ref().and_then(|tab| {
         bench
             .upgrade()
@@ -595,7 +606,10 @@ pub(super) fn card(
     });
     let go = go_button(
         call,
-        t!("Go with this").into(),
+        match notice {
+            true => t!("Got it").into(),
+            false => t!("Go with this").into(),
+        },
         ready,
         sending,
         bench,
@@ -719,10 +733,12 @@ pub(super) fn card(
         .flex_col()
         .child(who)
         .child(question)
+        .children(stands)
         .children(tab_row)
         .children(front_row)
         .children(context)
         .children(page)
+        .children(files)
         .children(evidence_lines)
         .map(|card| match pictures {
             Some(pictures) => card
@@ -730,7 +746,7 @@ pub(super) fn card(
                 .child(div().h(px(14.))),
             None => card.child(div().h(SPACE_3_PX)),
         })
-        .child(block)
+        .children(block)
         .children(against.map(|against| div().mt(SPACE_3_PX).child(against)))
         .children(runs)
         .child(foot)

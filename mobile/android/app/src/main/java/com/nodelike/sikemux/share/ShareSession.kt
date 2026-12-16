@@ -99,7 +99,7 @@ class ShareSession(
     private var failures = 0
     private var retryJob: Job? = null
     private var renewJob: Job? = null
-    private var seq: Int? = null
+    private var seq: Long? = null
     private var feedId: String? = null
     private var chatSeq: Long = 0L
     private var askedId: Long = 0L
@@ -169,7 +169,7 @@ class ShareSession(
                 ) {
                     scope.launch(mainDispatcher) {
                         if (socket !== webSocket) return@launch
-                        val msg = ShareServerMessage.decode(text) ?: return@launch
+                        val msg = decodeShareServerMessage(text) ?: return@launch
                         handleMessage(webSocket, msg)
                     }
                 }
@@ -217,18 +217,19 @@ class ShareSession(
         message: ShareServerMessage,
     ) {
         when (message) {
-            ShareServerMessage.Challenge -> {
+            is ShareServerMessage.Challenge -> {
                 val token = runCatching { tokenProvider(false) }.getOrNull()
                 ws.send(ShareClientEncoder.hello(token, link.id, link.viewerProof, seq))
             }
             is ShareServerMessage.Ready -> {
                 failures = 0
-                val expiresMs = parseIsoMs(message.expiresAt)
-                _state.value = _state.value.copy(hostOnline = message.hostOnline, expiresAtMs = expiresMs)
-                parseIsoMs(message.authExpiresAt)?.let { renewAuth(ws, it) }
+                val ready = message.value
+                val expiresMs = parseIsoMs(ready.expiresAt)
+                _state.value = _state.value.copy(hostOnline = ready.hostOnline == true, expiresAtMs = expiresMs)
+                parseIsoMs(ready.authExpiresAt)?.let { renewAuth(ws, it) }
             }
             is ShareServerMessage.Frames -> {
-                for (frame in message.frames) {
+                for (frame in message.value.frames) {
                     val plain = withContext(defaultDispatcher) { link.open(frame.sealed) }
                     if (plain == null) {
                         finish(ShareStatus.Unreadable)
@@ -239,7 +240,7 @@ class ShareSession(
                 }
             }
             is ShareServerMessage.Answer -> {
-                val plain = withContext(defaultDispatcher) { link.open(message.sealed) }
+                val plain = withContext(defaultDispatcher) { link.open(message.value.sealed) }
                 if (plain == null) {
                     settleAllAnswers()
                     return
@@ -251,13 +252,13 @@ class ShareSession(
                 }
                 pendingAnswers.remove(reply.id)?.complete(if (reply.error == null) reply else null)
             }
-            is ShareServerMessage.Host -> _state.value = _state.value.copy(hostOnline = message.online)
+            is ShareServerMessage.Host -> _state.value = _state.value.copy(hostOnline = message.value.online)
             is ShareServerMessage.Ended -> {
-                _state.value = _state.value.copy(endedBecause = message.reason)
+                _state.value = _state.value.copy(endedBecause = message.value.reason)
                 finish(ShareStatus.Ended)
             }
-            ShareServerMessage.Ping -> ws.send(ShareClientEncoder.PONG)
-            ShareServerMessage.Unknown -> Unit
+            is ShareServerMessage.Ping -> ws.send(ShareClientEncoder.PONG)
+            else -> Unit
         }
     }
 

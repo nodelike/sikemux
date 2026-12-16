@@ -17,8 +17,11 @@ import type { Presence } from "../live/hub.ts";
 import { ApiFailure, badRequest, forbidden, notFound } from "../http.ts";
 import {
   ENTRY_COLUMNS,
+  MEMORY_KINDS,
   memberHosts,
-  PROJECT_KINDS,
+  ORG_MEMORY,
+  ORG_MEMORY_DROPS,
+  ORG_MEMORY_WAITING,
   PROJECT_MEMORY,
   PROJECT_MEMORY_DROPS,
   PROJECT_MEMORY_WAITING,
@@ -28,23 +31,32 @@ import {
 import { letIn, vouchedKeys } from "./vouches.ts";
 
 /**
- * The most entries of each project kind an org's vault holds, so they never crowd out the rest.
- * With every other kind's they add up to the 500 one rotation reseals.
+ * The most entries of each memory kind an org's vault holds, so they never crowd out the rest.
+ * The org's own store counts with the projects' stores of its kind. With every other kind's they
+ * add up to the 500 one rotation reseals.
  */
-const MAX_ENTRIES: Record<string, { most: number; full: string }> = {
-  [PROJECT_MEMORY]: {
+const MAX_ENTRIES: Record<
+  string,
+  { kinds: string[]; most: number; full: string }
+> = {};
+for (const cap of [
+  {
+    kinds: [PROJECT_MEMORY, ORG_MEMORY],
     most: 100,
     full: "An org keeps rules for at most 100 projects.",
   },
-  [PROJECT_MEMORY_WAITING]: {
+  {
+    kinds: [PROJECT_MEMORY_WAITING, ORG_MEMORY_WAITING],
     most: 200,
-    full: "An org keeps rules waiting for an admin in at most 200 projects.",
+    full: "An org keeps rules waiting for an admin in at most 200 lists.",
   },
-  [PROJECT_MEMORY_DROPS]: {
+  {
+    kinds: [PROJECT_MEMORY_DROPS, ORG_MEMORY_DROPS],
     most: 100,
     full: "An org keeps dropped rules for at most 100 projects.",
   },
-};
+])
+  for (const kind of cap.kinds) MAX_ENTRIES[kind] = cap;
 /** The most entries of every other kind together, such as model keys. */
 const MAX_OTHER_ENTRIES = {
   most: 100,
@@ -414,11 +426,11 @@ export async function rotateOrgVault(
   const dropped = new Set(drops.map((entry) => entry.id));
   if (
     current.some(
-      (row) => dropped.has(row.id) && !PROJECT_KINDS.includes(row.kind),
+      (row) => dropped.has(row.id) && !MEMORY_KINDS.includes(row.kind),
     )
   )
     throw forbidden(
-      "Replacing the key removes only a shared project's entries.",
+      "Replacing the key removes only memory entries, which fill again.",
     );
   const next = from + 1;
   await trx
@@ -649,8 +661,7 @@ export async function putOrgEntry(
       .selectFrom("org_vault_entries")
       .select((eb) => eb.fn.countAll<string>().as("count"))
       .where("org_id", "=", orgId)
-      .$if(cap !== undefined, (qb) => qb.where("kind", "=", kind))
-      .$if(cap === undefined, (qb) => qb.where("kind", "not in", PROJECT_KINDS))
+      .where("kind", cap ? "in" : "not in", cap?.kinds ?? MEMORY_KINDS)
       .executeTakeFirstOrThrow();
     const { most, full } = cap ?? MAX_OTHER_ENTRIES;
     if (Number(held.count) >= most) throw forbidden(full);

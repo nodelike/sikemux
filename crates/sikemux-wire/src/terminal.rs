@@ -1,5 +1,3 @@
-//! What a client asks of a terminal: input, and finding text on it.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,8 +26,6 @@ pub enum MouseButton {
     None,
 }
 
-/// What a person does to a terminal. The core turns it into the bytes the
-/// program expects under the modes it turned on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -37,22 +33,17 @@ pub enum MouseButton {
     rename_all_fields = "camelCase"
 )]
 pub enum TerminalInput {
-    /// A key that is not plain text, by its `KeyboardEvent.key` name, or a
-    /// character typed with control, option or command held.
     Key {
         key: String,
         #[serde(default)]
         mods: Mods,
     },
-    /// Text typed, or composed by an input method.
     Text {
         text: String,
     },
     Paste {
         text: String,
     },
-    /// Files dropped on the terminal, pasted as words the person's shell
-    /// reads back as those paths.
     Paths {
         paths: Vec<String>,
     },
@@ -64,7 +55,7 @@ pub enum TerminalInput {
         #[serde(default)]
         mods: Mods,
     },
-    /// The wheel turned by `lines`, negative upward, over a cell.
+    /// Negative `lines` scrolls upward.
     Wheel {
         col: u16,
         row: u16,
@@ -77,7 +68,6 @@ pub enum TerminalInput {
     },
 }
 
-/// A cell by line number, as clients number lines, and column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GridPoint {
     pub line: u64,
@@ -95,16 +85,11 @@ pub struct FindOptions {
     pub whole_word: bool,
 }
 
-/// The matches of a search, first to last, and which one is current.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FindResult {
     pub epoch: u32,
-    /// Index into `matches` of the first match after where the search
-    /// started, or before it when searching backwards.
     pub current: Option<usize>,
-    /// Each match's first and last cell.
     pub matches: Vec<(GridPoint, GridPoint)>,
-    /// There were more matches than `matches` holds.
     pub more: bool,
 }

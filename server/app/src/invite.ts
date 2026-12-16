@@ -1,4 +1,4 @@
-import { connectApi } from "@shared/account/api";
+import { connectApi } from "./shared/account/api";
 import { useEffect, useState } from "react";
 
 import { config } from "./config.ts";

@@ -10,14 +10,14 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    div, px, Anchor, AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use gpui_native_view::native_view;
-use sikemux_base::pages::page_id_of;
 use sikemux_browser::find::Step;
 use sikemux_browser::ProjectedTab;
+use sikemux_pages::page_id_of;
 use sikemux_view::layout::{Pane, PaneKind};
 
 use super::address;
@@ -28,10 +28,13 @@ use super::tabs::{
     frame, pill, pill_with_options, tab_menu, tab_pin_button, tab_row, tab_strip, ArtifactTabMenu,
     DeskTab,
 };
+use super::versions;
 use super::width;
 use super::{DeskItem, DeskKind, DisplayedPage, Page, BLIND_FILL_BADGE_TTL, PAGE_TAB, SIM_TAB};
 use crate::icons::Icon;
-use crate::theme::{radius_2, radius_3, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_XS};
+use crate::theme::{
+    radius_2, radius_3, radius_4, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_SM, TEXT_XS,
+};
 use crate::ui::find_bar::{FindNext, FindPrevious};
 use crate::ui::{self, Clicks, IconButton};
 use crate::workbench::Workbench;
@@ -162,6 +165,7 @@ pub fn pane(
             return elsewhere(bench, host, cx);
         }
     }
+    let local_desk = matches!(drawn.place, crate::hosts::Place::This);
     let kind = bench.desk_kind(agent, cx);
     let head = head(bench, drawn.tab, agent, kind, cx);
     let shown = match kind {
@@ -172,19 +176,72 @@ pub fn pane(
             pages_desk(bench, drawn, agent, window, cx)
         }
     };
-    frame(
-        bench,
-        agent,
-        kind,
-        div()
-            .size_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(head)
-            .child(shown),
-        cx,
+    let content = div()
+        .relative()
+        .size_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .when(local_desk, |pane| takes_file_drops(pane, agent, cx))
+        .child(head)
+        .child(shown)
+        .when(local_desk && cx.has_active_drag(), |pane| {
+            pane.child(gpui_kit::deferred(drop_hint(cx)))
+        });
+    frame(bench, agent, kind, content, cx)
+}
+
+fn takes_file_drops(
+    pane: gpui_kit::Div,
+    agent: &str,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let from_external = agent.to_owned();
+    let from_tree = agent.to_owned();
+    pane.on_drop(cx.listener(move |bench, dropped: &ExternalPaths, _, cx| {
+        bench.open_dropped_files_on_desk(&from_external, dropped.paths().to_vec(), cx);
+    }))
+    .on_drop(
+        cx.listener(move |bench, dropped: &crate::drag::DraggedPath, _, cx| {
+            bench.open_dropped_files_on_desk(&from_tree, vec![dropped.path.clone()], cx);
+        }),
     )
+}
+
+fn drop_hint(cx: &App) -> gpui_kit::Div {
+    let t = Tokens::get(cx);
+    div()
+        .absolute()
+        .inset_0()
+        .pt(px(HEAD))
+        .px(px(10.))
+        .pb(px(10.))
+        .invisible()
+        .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+        .drag_over::<crate::drag::DraggedPath>(|style, _, _, _| style.visible())
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border(crate::theme::border())
+                .border_dashed()
+                .border_color(t.border_selected)
+                .rounded(radius_4())
+                .bg(Hsla {
+                    a: 0.86,
+                    ..t.surface_sunken
+                })
+                .child(
+                    ui::text(
+                        t!("Drop files to open on desk"),
+                        TEXT_SM,
+                        FontWeight::MEDIUM,
+                    )
+                    .text_color(t.text_primary),
+                ),
+        )
 }
 
 /// The desk's head: every tab on it in the order they came, the + that opens more, and the
@@ -703,7 +760,7 @@ fn alone_toggle(
         .find(|view| view.kind == sikemux_view::layout::PaneKind::Desk && view.target == agent)
         .is_some_and(|desk| bench.panes.zoomed.as_deref() == Some(desk.id.as_str()));
     let agent = agent.to_owned();
-    IconButton::new("desk-alone", Icon::Maximize, label)
+    IconButton::new("desk-alone", Icon::Resize, label)
         .glyph(12.)
         .pressed(alone)
         .on_click(cx.listener(move |bench, _, _, cx| {
@@ -911,7 +968,7 @@ fn pages_desk(
                 window,
                 cx,
             ),
-            DeskItem::Terminal { session, .. } => crate::terminal::pane(
+            DeskItem::Terminal { session, .. } => crate::terminal::pane_for_desk(
                 bench,
                 &cx.entity(),
                 &crate::hosts::Place::This,
@@ -952,6 +1009,16 @@ fn pages_desk(
                 Some((id.to_owned(), title, Some(tab.id.clone())))
             })
         });
+    let older_bar = artifact.as_ref().and_then(|(id, _, tab)| {
+        let standing = bench.pages.standing(id).filter(|standing| standing.older)?;
+        let shown = versions::Shown {
+            agent: agent.to_owned(),
+            id: id.clone(),
+            tab: tab.clone()?,
+        };
+        let narrow = desks.bar_narrow(agent);
+        Some(versions::banner(shown, &standing, narrow, cx))
+    });
     let shown = opening
         .as_ref()
         .map(|pending| pending.id.clone())
@@ -1110,6 +1177,7 @@ fn pages_desk(
         .flex_col()
         .when(show_bar, |content| content.child(bar))
         .children(ribbon)
+        .children(older_bar)
         .children(dialog_bar)
         .child(body)
         .into_any_element()
@@ -1695,14 +1763,17 @@ fn on_this_desk(bench: &Workbench, agent: &str, cx: &Context<Workbench>) -> impl
 }
 
 /// The desk's two corner buttons: the calls waiting on the person, with their count, and the
-/// tasks. Pressing the lit one goes back to the desk's tabs.
+/// tasks. Pressing the lit one goes back to the desk's tabs, except that the lit calls button
+/// leaves a single open call for the full list first.
 pub(super) fn kinds(
     bench: &Workbench,
     agent: &str,
     shown: DeskKind,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
-    let calls = crate::calls::waiting_on_desk(bench, agent);
+    let calls = crate::calls::waiting_on_desk(bench, agent, cx);
+    let one_call_open =
+        (bench.desks.read(cx).call_pages.get(agent)).is_some_and(|page| page.read(cx).shows_one());
     let thumb_radius = (radius_3() - px(SWITCH_INSET)).max(px(0.));
     let mut row = div().flex().items_center().gap(px(KIND_GAP));
     for (id, icon, label, kind, count) in [
@@ -1721,7 +1792,12 @@ pub(super) fn kinds(
         };
         let spot = format!("desk-kind-{agent}-{id}");
         let agent = agent.to_owned();
-        let next = if shown == kind { DeskKind::Pages } else { kind };
+        let leaves_one_call = kind == DeskKind::Calls && one_call_open;
+        let next = if shown == kind && !leaves_one_call {
+            DeskKind::Pages
+        } else {
+            kind
+        };
         row = row.child(
             div()
                 .relative()
@@ -1734,8 +1810,9 @@ pub(super) fn kinds(
                         .thumb()
                         .radius(thumb_radius)
                         .pressed(shown == kind)
-                        .on_click(cx.listener(move |bench, _, _, cx| {
-                            bench.show_desk_kind(&agent, next, cx)
+                        .on_click(cx.listener(move |bench, _, _, cx| match next {
+                            DeskKind::Calls => bench.show_calls(&agent, cx),
+                            next => bench.show_desk_kind(&agent, next, cx),
                         })),
                 )
                 .when(kind == DeskKind::Calls && count > 0, |button| {

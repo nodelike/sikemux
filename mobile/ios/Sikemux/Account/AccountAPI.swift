@@ -141,15 +141,23 @@ enum AccountCalls {
         do {
             let nonce = try await challenge()
             let me = try Identity.shared.deviceIdentity()
+            let key = me.id()
+            let replaces = Identity.shared.replacedKeys().filter { $0 != key }
             let registration = DeviceRegistration(
-                key: me.id(),
+                key: key,
                 role: .client,
                 name: String(UIDevice.current.name.prefix(64)),
                 platform: .ios,
+                replaces: replaces.isEmpty ? nil : replaces,
+                installationId: Identity.shared.installationId(),
                 nonce: nonce,
                 signature: try me.signRegistration(nonce: nonce, userId: userId)
             )
-            return try await AccountAPI.send("POST", "/v1/devices", body: registration, as: WireDevice.self)
+            let device = try await AccountAPI.send("POST", "/v1/devices", body: registration, as: WireDevice.self)
+            if !replaces.isEmpty {
+                Identity.shared.clearReplacedKeys(replaces)
+            }
+            return device
         } catch let problem as ApiProblem where problem.status == 401 {
             let account = try? await standing()
             if account?.status == .deleting, let deletesAt = account?.deletesAt {

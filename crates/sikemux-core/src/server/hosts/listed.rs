@@ -11,23 +11,33 @@ pub use sikemux_calls::hosts::{HostRow, Reach};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use serde::Deserialize;
 use sikemux_process::sync::Locked;
 use sikemux_pty::shell_protocol::SshLink;
 use sikemux_view::device::HostKind;
 
+use super::super::access::Peer;
 use super::super::changed::Topic;
-use super::super::{Core, CoreResult};
+use super::super::Core;
 
 /// One row per host: the hosts linked with this one in the order they were linked, each with
 /// the SSH host it is reached at from here, then the SSH hosts a terminal is open to or a set-up
 /// runs on, by alias, one row for each host they reach.
 pub(crate) fn rows(core: &Core) -> Vec<HostRow> {
-    if !core.hosts().listed.swap(true, Ordering::AcqRel) {
+    rows_inner(core, true)
+}
+
+/// Same rows, skipping reach-monitor wakeups, link pruning, and outbound SSH probes for
+/// `Peer::Local` so untrusted local callers stay strictly read-only.
+pub(crate) fn rows_for_peer(core: &Core, peer: &Peer) -> Vec<HostRow> {
+    rows_inner(core, *peer != Peer::Local)
+}
+
+fn rows_inner(core: &Core, trigger_probes: bool) -> Vec<HostRow> {
+    if trigger_probes && !core.hosts().listed.swap(true, Ordering::AcqRel) {
         core.hosts().wake.now();
     }
     let links = core.remote().links();
-    let links_moved = forget_unlinked(core, &links);
+    let links_moved = trigger_probes && forget_unlinked(core, &links);
     let installed = core.hosts().installed.locked().clone();
     let listening = core.remote().endpoint().is_some();
     let mut setups: BTreeMap<String, super::install::SetupRow> =
@@ -120,14 +130,16 @@ pub(crate) fn rows(core: &Core) -> Vec<HostRow> {
         asking.push(alias);
         rows.push(row);
     }
-    if let Some(core) = core.arc() {
-        let why = if links_moved {
-            super::probe::Why::Changed
-        } else {
-            super::probe::Why::Shown
-        };
-        for alias in asking {
-            super::probe::ask(&core, &alias, why);
+    if trigger_probes {
+        if let Some(core) = core.arc() {
+            let why = if links_moved {
+                super::probe::Why::Changed
+            } else {
+                super::probe::Why::Shown
+            };
+            for alias in asking {
+                super::probe::ask(&core, &alias, why);
+            }
         }
     }
     rows
@@ -175,23 +187,6 @@ fn rank(reach: Reach) -> u8 {
         Reach::Connecting => 2,
         Reach::Connected => 3,
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InstalledFrom {
-    key: String,
-    alias: String,
-}
-
-/// Notes that the host with `key` was installed on the SSH host `alias` from
-/// here, so the two show as one row.
-pub(crate) fn installed_from(core: &Core, installed: InstalledFrom) -> CoreResult<()> {
-    if installed.alias.is_empty() || installed.alias.starts_with('-') {
-        return Err("that is not an SSH host".into());
-    }
-    note_installed(core, installed.key, installed.alias);
-    Ok(())
 }
 
 /// Notes that `alias` reaches the host `key`, unless another alias of it still does.

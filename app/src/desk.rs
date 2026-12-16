@@ -12,20 +12,21 @@ mod pins;
 mod render;
 mod snip;
 mod tabs;
+mod versions;
 mod width;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Context, Entity, FocusHandle, Subscription, Window};
 use gpui_native_view::NativeSurface;
-use sikemux_base::pages::page_id_of;
 use sikemux_browser::{
     BrowserDownload, BrowserManager, BrowserShortcut, BrowserSnapshot, ProjectedTab,
 };
+use sikemux_pages::page_id_of;
 use sikemux_process::sync::Locked;
 use sikemux_view::goals::{AgentDesk, DeskTerminal};
 use tokio::sync::mpsc;
@@ -372,7 +373,8 @@ pub(crate) enum Heard {
     Downloaded(BrowserDownload),
     Shortcut(BrowserShortcut),
     Acting(String),
-    Snipped(sikemux_browser::snip::Snip),
+    /// A box snipped on `agent`'s desk, from the tab named second.
+    Snipped(String, String, sikemux_browser::snip::Snip),
     SnipEnded(String),
     /// A click in pin mode on `agent`'s page, with the note written on it.
     Pinned(String, String, serde_json::Value),
@@ -395,6 +397,16 @@ pub(crate) enum Heard {
         owner_agent_id: String,
         tab_id: String,
     },
+    DroppedFiles {
+        agent: String,
+        paths: Vec<PathBuf>,
+    },
+    /// Words picked on the artifact in `tab` on `agent`'s desk, for the composer under it.
+    Quoted {
+        agent: String,
+        tab: String,
+        words: String,
+    },
 }
 
 impl Desks {
@@ -405,7 +417,7 @@ impl Desks {
         let page_files = Arc::new(PageFiles {
             folder: home
                 .as_ref()
-                .map(|home| home.join(sikemux_base::pages::FOLDER).join("tabs")),
+                .map(|home| home.join(sikemux_pages::FOLDER).join("tabs")),
             ground: Mutex::new(
                 cx.try_global::<Tokens>()
                     .map(crate::theme::page_ground_rgb)
@@ -423,11 +435,20 @@ impl Desks {
         });
         if let Some(engine) = &engine {
             let _ = page_files.engine.set(Arc::downgrade(engine));
+            engine.set_dark_pages(cx.try_global::<Tokens>().is_some_and(|t| t.dark));
         }
         let theming = cx.observe_global::<Tokens>({
             let page_files = page_files.clone();
+            let engine = engine.as_ref().map(Arc::downgrade);
+            let mut dark = None;
             move |_, cx| {
-                *page_files.ground.locked() = crate::theme::page_ground_rgb(Tokens::get(cx));
+                let tokens = Tokens::get(cx);
+                *page_files.ground.locked() = crate::theme::page_ground_rgb(tokens);
+                if dark.replace(tokens.dark) != Some(tokens.dark) {
+                    if let Some(engine) = engine.as_ref().and_then(Weak::upgrade) {
+                        engine.set_dark_pages(tokens.dark);
+                    }
+                }
             }
         });
         let hearing = engine.is_some().then_some(hearing);
@@ -515,6 +536,10 @@ impl Desks {
         for page in self.call_pages.values() {
             page.update(cx, |_, cx| cx.notify());
         }
+        self.redraw_page_feet(cx);
+    }
+
+    pub(crate) fn redraw_page_feet(&self, cx: &mut Context<Self>) {
         for foot in self.page_feet.values() {
             foot.update(cx, |_, cx| cx.notify());
         }
@@ -823,6 +848,7 @@ impl Desks {
     /// Shows `item` in front of the agent's pages, remembered as its kind's last.
     fn bring_front(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
         self.close_find_for(agent);
+        self.opening_artifacts.remove(agent);
         self.last_front
             .insert((agent.to_owned(), item.kind()), item.clone());
         self.front.insert(agent.to_owned(), item);
@@ -978,7 +1004,7 @@ fn front_browser_tab(strip: &BrowserSnapshot) -> Option<String> {
             tab.active
                 && !idle_blank(tab)
                 && !tab.is_artifact()
-                && !sikemux_base::pages::is_internal_page_url(&tab.url)
+                && !sikemux_pages::is_internal_page_url(&tab.url)
         })
         .map(|tab| tab.id.clone())
 }

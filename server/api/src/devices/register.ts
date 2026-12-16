@@ -13,6 +13,7 @@ import { appendEvent } from "../events/log.ts";
 import { ApiFailure, badRequest, forbidden, unauthorized } from "../http.ts";
 import { vaultChanged } from "../orgvault/change.ts";
 import { proveKey } from "./challenge.ts";
+import { removeDevice } from "./removal.ts";
 import { registrationMessage } from "./signature.ts";
 
 export function toDevice(row: Selectable<Tables["devices"]>): Device {
@@ -64,6 +65,12 @@ export async function registerDevice(
     throw badRequest("A browser joins hosts only as a client.");
   if (registration.handsOnly && registration.role !== "client")
     throw badRequest("Only a client is registered as hands only.");
+  if (
+    (registration.replaces?.length || registration.installationId) &&
+    registration.role !== "client"
+  ) {
+    throw badRequest("Only a client can replace an earlier device.");
+  }
   if ((registration.role === "host") !== (registration.channel !== undefined)) {
     throw badRequest("Hosts say which channel they run; clients do not.");
   }
@@ -101,6 +108,19 @@ export async function registerDevice(
       issuedAt,
       macSignedInAt,
     });
+    const installationId =
+      registration.role === "client"
+        ? (registration.installationId ?? null)
+        : null;
+    if (installationId) {
+      await sql`select pg_advisory_xact_lock(hashtext('devices:install'), hashtext(${`${userId}:${registration.platform}:${installationId}`}))`.execute(
+        trx,
+      );
+    }
+    // FOR UPDATE locks nothing before the row exists, so serialize concurrent inserts for one key.
+    await sql`select pg_advisory_xact_lock(hashtext('devices'), hashtext(${registration.key}))`.execute(
+      trx,
+    );
     const existing = await trx
       .selectFrom("devices")
       .selectAll()
@@ -145,12 +165,57 @@ export async function registerDevice(
           "This host was removed from your account, so it cannot add itself back. Run `sikemux login` on it and enter the code it shows at app.sikemux.com/host or in Sikemux on your phone.",
         );
     }
+    const replaces =
+      registration.role === "client"
+        ? [...new Set(registration.replaces ?? [])].filter(
+            (priorKey) => priorKey !== registration.key,
+          )
+        : [];
+    const nextInstallationId =
+      registration.role === "client"
+        ? (installationId ?? existing?.installation_id ?? null)
+        : null;
+    if (
+      registration.role === "client" &&
+      via === "session" &&
+      (replaces.length > 0 || nextInstallationId !== null)
+    ) {
+      const stale = await trx
+        .selectFrom("devices")
+        .select("key")
+        .where("user_id", "=", userId)
+        .where("role", "=", "client")
+        .where("platform", "=", registration.platform)
+        .where("registered_by", "is", null)
+        .where("key", "<>", registration.key)
+        .where((eb) => {
+          const matches = [];
+          if (replaces.length > 0) matches.push(eb("key", "in", replaces));
+          if (nextInstallationId !== null)
+            matches.push(eb("installation_id", "=", nextInstallationId));
+          return eb.or(matches);
+        })
+        .orderBy("key")
+        .forUpdate()
+        .execute();
+      for (const prior of stale) {
+        await removeDevice(trx, {
+          userId,
+          key: prior.key,
+          reason: "signed_out",
+          actor: `user:${userId}`,
+          detail: { via, replacedBy: registration.key },
+          endsSession: false,
+        });
+      }
+    }
     const fields = {
       // Signing in again keeps the name the account has, which the person may have chosen.
       name: existing?.name ?? name,
       platform: registration.platform,
       channel: registration.channel ?? null,
       hands_only: Boolean(existing?.hands_only || registration.handsOnly),
+      installation_id: nextInstallationId,
       clerk_session_id:
         registration.role === "client" ? (sessionId ?? null) : null,
       ...(existing

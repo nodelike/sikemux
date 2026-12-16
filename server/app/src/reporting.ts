@@ -7,6 +7,16 @@ import type { RootOptions } from "react-dom/client";
 import { isPagePath, isSharePath } from "./navigation.ts";
 
 const dsn: string | undefined = import.meta.env.VITE_SENTRY_DSN;
+const telemetryDisabledFlag = String(
+  import.meta.env.VITE_TELEMETRY_DISABLED ?? "",
+)
+  .trim()
+  .toLowerCase();
+const telemetryDisabled =
+  telemetryDisabledFlag === "1" ||
+  telemetryDisabledFlag === "true" ||
+  telemetryDisabledFlag === "yes" ||
+  telemetryDisabledFlag === "on";
 const anonymousShare =
   isPagePath(location.pathname) || isSharePath(location.pathname);
 
@@ -16,7 +26,8 @@ function privacyOptOut(): boolean {
 }
 
 /** Only the release CI deploys has a DSN, so dev servers and other builds have none and send nothing. */
-export const reporting = dsn !== undefined && dsn !== "" && !anonymousShare;
+export const reporting =
+  !telemetryDisabled && dsn !== undefined && dsn !== "" && !anonymousShare;
 
 const DECLINED_KEY = "sikemux.crashReports";
 const shared = externalValue(

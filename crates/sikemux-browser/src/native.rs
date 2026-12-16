@@ -182,6 +182,12 @@ pub async fn answer_auth(
     .await
 }
 
+/// Runs `body` in the tab's page without waiting for its answer.
+pub(crate) fn run_unanswered(view: &Tab, body: &str) {
+    let body = body.to_owned();
+    view.run(move |webview| call_async(webview, &body, World::Page, Box::new(|_| {})));
+}
+
 /// An empty error means the script ran out of time.
 pub async fn run_script(view: &Tab, body: &str, limit: Duration) -> Result<String, String> {
     run_in(view, body, World::Page, limit)

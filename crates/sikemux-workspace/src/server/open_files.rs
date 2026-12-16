@@ -75,6 +75,28 @@ pub fn show(core: &Arc<Core>, client: ClientId, shown: ShowFiles) -> CoreResult<
     rewatch(core, &mut state)
 }
 
+pub fn unwatch_prefix(core: &Arc<Core>, old_root: &Path, old_worktrees: &Path) {
+    let real_root = sikemux_process::files::real_path(old_root).ok();
+    let real_wt = sikemux_process::files::real_path(old_worktrees).ok();
+    let matches = |path: &Path| {
+        path.starts_with(old_root)
+            || path.starts_with(old_worktrees)
+            || real_root.as_deref().is_some_and(|r| path.starts_with(r))
+            || real_wt.as_deref().is_some_and(|r| path.starts_with(r))
+    };
+    let mut state = core.open_files().state.locked();
+    let mut changed = false;
+    for files in state.by_client.values_mut() {
+        let before = files.len();
+        files.retain(|disk, named| !matches(disk) && !matches(Path::new(named)));
+        changed |= files.len() != before;
+    }
+    state.by_client.retain(|_, files| !files.is_empty());
+    if changed {
+        let _ = rewatch(core, &mut state);
+    }
+}
+
 fn rewatch(core: &Arc<Core>, state: &mut State) -> CoreResult<()> {
     let wanted: HashSet<PathBuf> = state
         .by_client

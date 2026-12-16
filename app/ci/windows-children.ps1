@@ -28,12 +28,14 @@ $children = Join-Path $env:TEMP 'children'
 New-Item -ItemType Directory -Force -Path $children | Out-Null
 $reporter = Join-Path $children 'probe.exe'
 Copy-Item $Probe $reporter
+$origin = Join-Path $children 'origin.git'
+& git init --bare -q $origin
 $repo = Join-Path $children 'repo'
 & git init -q -b main $repo
+& git -C $repo remote add origin $origin
 & git -C $repo -c user.name=proof -c user.email=proof@localhost commit -q --allow-empty -m first
-& git -C $repo branch other
 $hook = "#!/bin/sh`nexec '$($reporter -replace '\\', '/')' git`n"
-[IO.File]::WriteAllText((Join-Path $repo '.git\hooks\post-checkout'), $hook)
+[IO.File]::WriteAllText((Join-Path $repo '.git\hooks\pre-push'), $hook)
 & icacls $children /setowner $env:USERNAME /T /Q | Out-Null
 
 $ErrorActionPreference = 'Continue'

@@ -1,0 +1,13 @@
+{
+  "app/src/chat/math.rs": 3,
+  "app/src/command_popup.rs": 1,
+  "app/src/connector_sign_in.rs": 1,
+  "app/src/diagram/mod.rs": 2,
+  "app/src/editor/deck/pptx.rs": 13,
+  "app/src/hosts/page/model.rs": 1,
+  "app/src/tabs.rs": 3,
+  "app/src/team_presence.rs": 2,
+  "app/src/terminal.rs": 9,
+  "app/src/ui/mod.rs": 5,
+  "app/src/vault_ui.rs": 14
+}

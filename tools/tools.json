@@ -10,7 +10,7 @@
   "families": [
     {
       "name": "browser",
-      "description": "Signed-in WebKit desk tabs; browser_drive for parallel JS, browser_handoff for tab transfer."
+      "description": "Signed-in WebKit desk tabs (browser_drive JS, handoff)."
     },
     {
       "name": "sim",
@@ -22,11 +22,11 @@
     },
     {
       "name": "agent",
-      "description": "Teammate chats, role/host spawn, read-only queries (agent_read), and session resume."
+      "description": "Agents, role/host spawn, agent_read, teammates, resume."
     },
     {
       "name": "page",
-      "description": "Show .md/HTML artifacts (plans, specs, reports, mockups; preview .html first); inline images/diagrams."
+      "description": "Show .md/.html artifacts (preview .html first); keep standalone images/diagrams inline."
     },
     {
       "name": "task",
@@ -42,7 +42,11 @@
     },
     {
       "name": "vault",
-      "description": "Encrypted secrets, TOTP, details, payments, docs (vault_list + blind vault_fill/upload)."
+      "description": "Encrypted secrets, TOTP, details, payments, docs (blind fill/upload)."
+    },
+    {
+      "name": "bug",
+      "description": "Sikemux diagnostics; report only when asked."
     },
     {
       "name": "mod",
@@ -1592,7 +1596,7 @@
     },
     {
       "name": "mod_read",
-      "row": {"verb": "read", "kind": "read", "icon": "dashboard", "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"]},
+      "row": {"verb": "read", "kind": "read", "icon": "puzzle", "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"]},
       "method": "mod.read",
       "description": "Read mod collections or documents.",
       "properties": {
@@ -1615,7 +1619,7 @@
     },
     {
       "name": "mod_write",
-      "row": {"verb": "change", "kind": "edit", "icon": "dashboard", "target": ["{mod}"]},
+      "row": {"verb": "change", "kind": "edit", "icon": "puzzle", "target": ["{mod}"]},
       "method": "mod.write",
       "description": "Write a mod's data, all or none.",
       "properties": {
@@ -1660,7 +1664,7 @@
       "row": {"verb": "preview", "kind": "read", "icon": "eye", "target": ["{path}"]},
       "method": "browser.page",
       "answer": "image",
-      "description": "Check a .html/.md artifact off-screen (desktop + 390px mobile in one call). Pass picture: false while iterating; omit for final check.",
+      "description": "Check .html/.md off-screen (desktop + 390px mobile); picture: false while iterating.",
       "properties": {
         "path": {
           "description": "Absolute HTML or .md path",
@@ -1697,15 +1701,26 @@
     },
     {
       "name": "page_show",
-      "row": {"verb": "show", "kind": "read", "icon": "image", "target": ["{title}"]},
+      "row": {"verb": "show", "kind": "read", "icon": "presentation", "target": ["{title}", "{path}"]},
       "method": "page.show",
-      "description": "Show a .md/HTML artifact (plan, spec, report, mockup; not images).",
+      "description": "Show a .md/HTML artifact or deliverable file(s).",
       "properties": {
         "path": {
-          "description": "Absolute HTML/.md path; with title",
+          "description": "Absolute .md/HTML or file path",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "paths": {
+          "description": "Absolute paths for a file set",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
         },
         "title": {
           "type": "string",
@@ -1713,7 +1728,7 @@
           "maxLength": 120
         },
         "id": {
-          "description": "page_list id, not path+title",
+          "description": "page_list id to reopen or overwrite with path",
           "type": "string",
           "minLength": 32,
           "maxLength": 32
@@ -1723,10 +1738,16 @@
     },
     {
       "name": "page_list",
-      "row": {"verb": "list", "kind": "read", "icon": "image", "target": ["pages with {words}", "pages"]},
+      "row": {"verb": "list", "kind": "read", "icon": "presentation", "target": ["page {id}", "pages with {words}", "pages"]},
       "method": "page.list",
-      "description": "Search previously shown artifacts.",
+      "description": "List shown artifacts or inspect one by id.",
       "properties": {
+        "id": {
+          "description": "32-char page id to inspect",
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        },
         "words": {
           "description": "Words the title holds",
           "type": "string",
@@ -1741,21 +1762,52 @@
     },
     {
       "name": "page_share",
-      "row": {"verb": "share", "kind": "edit", "icon": "share", "target": ["page {id}"]},
+      "row": {"verb": "share", "kind": "edit", "icon": "share", "target": ["{title}", "{path}", "page {id}"]},
       "method": "page.share",
-      "description": "Share or unshare a sealed /p/<id>#<key> artifact link.",
+      "description": "Share/unshare a /p/<id>#<key> link for an artifact, file, or set.",
       "properties": {
         "id": {
           "type": "string",
           "maxLength": 32
         },
+        "ids": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 32,
+            "maxLength": 32
+          }
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "paths": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "shareId": {
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 22
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
         "stop": {
           "type": "boolean"
         }
       },
-      "required": [
-        "id"
-      ]
+      "required": []
     },
     {
       "name": "events_wait",
@@ -1806,7 +1858,7 @@
       "name": "agent_list",
       "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{models} models", "agents"]},
       "method": "agent.list",
-      "description": "List agents, hosts, and teammates.",
+      "description": "List agents, hosts, teammates.",
       "properties": {
         "allProjects": {
           "type": "boolean"
@@ -1826,7 +1878,7 @@
       "name": "agent_send",
       "row": {"verb": "message", "kind": "edit", "icon": "message", "target": ["{to}"], "detail": ["{text}"]},
       "method": "agent.send",
-      "description": "Message a Sikemux agent.",
+      "description": "Message an agent.",
       "properties": {
         "task": {
           "description": "Task number this hands on",
@@ -1875,7 +1927,7 @@
       "name": "agent_spawn",
       "row": {"verb": "start", "kind": "execute", "icon": "square-plus", "target": ["session {resume}", "{cli} agent", "a helper"], "detail": ["{title}"]},
       "method": "agent.spawn",
-      "description": "Start a Sikemux agent.",
+      "description": "Start an agent.",
       "properties": {
         "task": {
           "description": "Task number this hands on",
@@ -1975,7 +2027,7 @@
           "maxLength": 200
         },
         "uncommitted": {
-          "description": "With host: carry uncommitted work",
+          "description": "With checkout: own or host: carry uncommitted work",
           "type": "boolean"
         }
       },
@@ -2189,9 +2241,9 @@
     },
     {
       "name": "agent_hire",
-      "row": {"verb": "hire", "kind": "edit", "icon": "user", "target": ["{agent}", "as @{name}"], "detail": ["{role}"]},
+      "row": {"verb": "hire", "kind": "edit", "icon": "briefcase", "target": ["{agent}", "as @{name}"], "detail": ["{role}"]},
       "method": "agent.hire",
-      "description": "@Chief only: hire for a standing role.",
+      "description": "@Chief: hire standing role.",
       "properties": {
         "agent": {
           "description": "Name or id",
@@ -2219,10 +2271,52 @@
       ]
     },
     {
+      "name": "agent_teammate",
+      "row": {"verb": "send", "kind": "edit", "icon": "share", "target": ["to {to}"], "detail": ["{kind}", "{title}"]},
+      "method": "agent.teammate",
+      "description": "Send work request, artifact, status to teammate.",
+      "properties": {
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["work_request", "artifact", "status"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 12288
+        },
+        "page": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "pages": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {"type": "string", "minLength": 32, "maxLength": 32}
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32
+        }
+      },
+      "required": ["to"]
+    },
+    {
       "name": "sign_in",
       "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
       "method": "plugins.signin",
-      "description": "Sign-in card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses.",
+      "description": "Sign-in/install card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses.",
       "properties": {
         "connectors": {
           "type": "array",
@@ -2241,6 +2335,13 @@
           "minLength": 1,
           "maxLength": 120
         },
+        "reauth": {
+          "type": "boolean"
+        },
+        "addAccount": {
+          "type": "boolean",
+          "description": "Ask to add another account for the requested multi-account harness(es)"
+        },
         "why": {
           "type": "string",
           "minLength": 1,
@@ -2251,11 +2352,12 @@
     },
     {
       "name": "ask",
-      "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["{question}"]},
+      "row": {"verb": "ask", "kind": "think", "icon": "bell", "target": ["{question}"]},
       "method": "agent.ask",
-      "description": "Ask lead/person; no prose.",
+      "description": "Ask lead/person/teammate.",
       "properties": {
         "question": {"description": "Short card (<=80 visible words / 520 chars; 3 lines, detail in page)", "type": "string", "minLength": 1, "maxLength": 8192},
+        "to": {"description": "Trusted org teammate", "type": "string", "minLength": 1, "maxLength": 120},
         "choices": {
           "type": "array",
           "maxItems": 9,
@@ -2447,6 +2549,10 @@
         "supersedes": {
           "type": "integer",
           "minimum": 1
+        },
+        "goal": {
+          "description": "Scope this decision to your active goal card",
+          "type": "boolean"
         }
       },
       "required": []
@@ -2520,11 +2626,13 @@
           ]
         },
         "scope": {
+          "description": "org: a note every member's agents read, never secrets or personal details",
           "type": "string",
           "enum": [
             "project",
             "space",
-            "personal"
+            "personal",
+            "org"
           ]
         },
         "pinned": {
@@ -2630,6 +2738,10 @@
       "method": "memory.list",
       "description": "List what is kept.",
       "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
         "kind": {
           "type": "string",
           "enum": ["rules", "knowledge", "decisions", "goal"]
@@ -3115,6 +3227,49 @@
         }
       },
       "required": ["ref"]
+    },
+    {
+      "name": "bug_diagnose",
+      "row": {"verb": "diagnose", "kind": "read", "icon": "search", "target": ["Sikemux"]},
+      "method": "bug.diagnose",
+      "description": "Scrubbed Sikemux diagnostics.",
+      "properties": {
+        "previous": {
+          "type": "boolean"
+        }
+      },
+      "required": []
+    },
+    {
+      "name": "bug_report",
+      "row": {"verb": "report", "kind": "think", "icon": "message", "target": ["{title}", "bug"]},
+      "method": "bug.report",
+      "description": "Call only when the person asks (approval-gated).",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "area": {
+          "type": "string",
+          "enum": ["chat", "terminal", "browser", "mobile", "updates", "sync", "plugins", "other"]
+        },
+        "includeDiagnostics": {
+          "type": "boolean"
+        },
+        "waitMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 55000
+        }
+      },
+      "required": ["title", "body"]
     },
     {
       "name": "desktop_drive",

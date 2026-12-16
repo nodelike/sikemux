@@ -17,14 +17,11 @@ pub struct OrgLogoParams {
     pub logo: String,
 }
 
-/// Where the browser goes to sign in.
 #[derive(Serialize, Deserialize)]
 pub struct SignInPage {
     pub url: String,
 }
 
-/// What a host with no browser shows its person: the code they enter on a device
-/// already signed in, and where.
 #[derive(Serialize, Deserialize)]
 pub struct SignInCode {
     pub url: String,

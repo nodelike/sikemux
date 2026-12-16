@@ -5,49 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
-use sikemux_plugin_api::codehost::answers;
-use sikemux_plugin_api::codehost::asks::{numeric, ExcerptQuery, JobRef};
-use sikemux_plugin_api::codehost::{JobLog, LogExcerpt, LogLine};
+use sikemux_plugin_api::codehost::answers::{split_iso_stamp, tail_text};
+use sikemux_plugin_api::codehost::asks::{numeric, JobRef};
+use sikemux_plugin_api::codehost::{JobLog, LogLine};
 use sikemux_plugin_api::http::{Read, MAX_ANSWER};
 
 use crate::client;
 use crate::error::{self, GithubError, GithubResult};
 use crate::{feed, runs};
-
-/// Every log line carries the time the runner wrote it, ahead of a space.
-/// Fractional seconds are usually there but not always, so only the part
-/// every stamp has is counted on.
-const SHORTEST_STAMP: usize = "2026-01-01T00:00:00Z".len();
-
-/// Runner logs start every line with a timestamp. Splitting it off lets the
-/// view show the text on its own and the time beside it.
-fn split_stamp(line: &str) -> (Option<String>, &str) {
-    let Some((head, rest)) = line.split_once(' ') else {
-        return (None, line);
-    };
-    let looks_like_a_stamp = head.len() >= SHORTEST_STAMP
-        && head.ends_with('Z')
-        && head.get(4..5) == Some("-")
-        && head.get(10..11) == Some("T");
-    if looks_like_a_stamp {
-        (Some(head.to_string()), rest)
-    } else {
-        (None, line)
-    }
-}
-
-/// A log cut to its end starts part-way through a line, which is dropped.
-fn text_of(bytes: &[u8], truncated: bool) -> String {
-    let start = if truncated {
-        bytes
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(bytes.len(), |at| at + 1)
-    } else {
-        0
-    };
-    String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
-}
 
 fn parse(text: &str) -> Vec<LogLine> {
     // Storage hands logs over with a byte order mark, which would hide the first line's time.
@@ -55,7 +20,7 @@ fn parse(text: &str) -> Vec<LogLine> {
         .lines()
         .enumerate()
         .map(|(index, line)| {
-            let (timestamp, text) = split_stamp(line.trim_end_matches('\r'));
+            let (timestamp, text) = split_iso_stamp(line.trim_end_matches('\r'));
             LogLine {
                 number: index as u64 + 1,
                 timestamp,
@@ -95,7 +60,7 @@ pub async fn job(data_dir: &Path, input: JobRef) -> GithubResult<JobLog> {
     .await;
     match read {
         Ok((bytes, truncated)) => {
-            let text = text_of(&bytes, truncated);
+            let text = tail_text(&bytes, truncated);
             if let (Some(at), false) = (kept, truncated) {
                 if ended(data_dir, &input).await {
                     keep(&at, &text);
@@ -156,12 +121,6 @@ fn keep(at: &Path, text: &str) {
     }
 }
 
-/// The end of a job's log, optionally only the lines that mention something.
-pub async fn excerpt(data_dir: &Path, input: ExcerptQuery) -> GithubResult<LogExcerpt> {
-    let whole = job(data_dir, input.job).await?;
-    Ok(answers::log_excerpt(whole, input.pick))
-}
-
 /// GitHub answers "not found" for a log that aged out, for one a job has not
 /// written yet, and for a repository the token cannot see. Asking about the
 /// job itself tells them apart.
@@ -197,14 +156,14 @@ mod tests {
 
     #[test]
     fn a_log_cut_to_its_end_drops_the_half_line_it_starts_in() {
-        assert_eq!(text_of(b"tail of one\nsecond\n", true), "second\n");
-        assert_eq!(text_of(b"no break at all", true), "");
-        assert_eq!(text_of(b"whole\nlog\n", false), "whole\nlog\n");
+        assert_eq!(tail_text(b"tail of one\nsecond\n", true), "second\n");
+        assert_eq!(tail_text(b"no break at all", true), "");
+        assert_eq!(tail_text(b"whole\nlog\n", false), "whole\nlog\n");
     }
 
     #[test]
     fn a_stamp_without_fractional_seconds_is_still_a_stamp() {
-        let (stamp, text) = split_stamp("2026-01-01T00:00:00Z building");
+        let (stamp, text) = split_iso_stamp("2026-01-01T00:00:00Z building");
         assert_eq!(stamp.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(text, "building");
     }
@@ -212,7 +171,7 @@ mod tests {
     #[test]
     fn a_line_without_one_keeps_all_its_text() {
         for line in ["plain output", "", "not-a-stamp rest", "##[group]Setup"] {
-            let (stamp, text) = split_stamp(line);
+            let (stamp, text) = split_iso_stamp(line);
             assert_eq!(stamp, None, "{line}");
             assert_eq!(text, line, "{line}");
         }

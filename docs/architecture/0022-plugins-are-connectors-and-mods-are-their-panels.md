@@ -5,7 +5,7 @@
 
 ## Context
 
-[ADR 0002](./0002-plugins-are-compiled-in.md) made every integration a crate compiled into
+[ADR 0002](./superseded/0002-plugins-are-compiled-in.md) made every integration a crate compiled into
 the core, with a pane the app drew for it. Nobody used the panes: people reach these
 services through agents. The panes, the code host's views of pull requests, issues, CI runs
 and the inbox, and the top bar's CI chip came to about 35,000 lines, polled in the
@@ -17,7 +17,7 @@ background, and each had to be ported to GPUI.
   Connectors, the methods its manifest declares, and the agent tools it offers. The local
   Git pane stays, because it reads the repository rather than a code host.
 - **A panel for a service is a mod.** A mod is a web page in the person's mods folder. It
-  reads connector methods through the core's bridge (`sikemux-core/src/server/mods/bridge.rs`),
+  reads connector methods through the core's bridge (`crates/sikemux-core/src/server/mods/bridge.rs`),
   and only those its `mod.json` declares. Writes are declared too and need the person's
   approval. Credentials stay in the core, so a page only ever sees answers. The page is
   closed to the network by a Content-Security-Policy the core adds, but for the origins its

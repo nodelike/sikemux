@@ -116,7 +116,7 @@ struct ShareView: View {
                         if sending != nil {
                             ProgressView().tint(palette.overlay).controlSize(.small)
                         } else {
-                            IconView(icon: Icons.stack, size: 17)
+                            IconView(icon: Icons.stash, size: 17)
                         }
                         Text(sending == nil ? "Stash" : "Stashing").font(Theme.ui(16, .semibold))
                     }

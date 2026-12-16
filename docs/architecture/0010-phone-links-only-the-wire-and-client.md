@@ -1,19 +1,19 @@
 # ADR 0010: The phone links only the wire format and the client, and the core owns what the data means
 
 - Status: Accepted
-- Decision date: 2026-10-10, revised 2026-10-21 and 2026-11-06 (twice)
+- Decision date: 2026-10-10, revised 2026-10-21, 2026-11-06 (twice) and 2026-12-12
 
 ## Context
 
-An over-the-air update reaches only phone builds with the same native code, and the
-phone's runtime version is a fingerprint of that code, Rust included
-([ADR 0008](./0008-mobile-app-expo-and-rust-client.md)). `sikemux-mobile` depended on the
-whole of `sikemux-core`, which pulled in `sikemux-pty` and `workspace-hack`. Every change
-to the core's server, every terminal change and every desktop dependency change gave the
-phone a new fingerprint, so almost every desktop commit cut installed phones off from
-updates until a store build went out. In the 60 days before this decision, 112 commits
-touched `sikemux-core`; about two thirds of the files they changed were server code a
-phone never runs.
+When the phone app first shipped on Expo ([ADR 0008](./superseded/0008-mobile-app-expo-and-rust-client.md)),
+over-the-air updates reached only builds with the same native code fingerprint, Rust included.
+`sikemux-mobile` depended on the whole of `sikemux-core`, which pulled in `sikemux-pty` and
+`workspace-hack`. Every change to the core's server, every terminal change and every desktop
+dependency change forced a native rebuild. In the 60 days before this decision, 112 commits
+touched `sikemux-core`; about two thirds of the files they changed were server code a phone
+never runs. Both phone apps are now native (SwiftUI in `mobile/ios` and Kotlin + Jetpack Compose
+in `mobile/android`), with no over-the-air updates, and the same crate boundary keeps phone
+builds small, fast to compile and insulated from desktop changes.
 
 ## Decision
 
@@ -25,7 +25,7 @@ phone never runs.
   workspace and the agent catalog, does not. `sikemux-client` is how a client talks to a
   core: the connection and its requests, reaching a paired core over iroh, the phone's side
   of joining a host, and what a device signs for the accounts server.
-- **What the phone only passes to TypeScript lives in a crate it does not link.**
+- **What the phone only passes through as JSON lives in a crate it does not link.**
   `sikemux-view` holds what clients read as JSON and draw: a chat's rows, the device view,
   goals, the inbox, preferences. A contract type goes in `sikemux-wire` if the phone's Rust
   acts on it, and in `sikemux-view` if it does not. Such a type names `sikemux-wire`, never
@@ -40,11 +40,11 @@ phone never runs.
   dependencies never reach the phone's lockfile entries.
 - **A request the phone makes is a method of the core, called by name.** The wire format
   has one `Call { method, params }` request answered with JSON. The methods live in the
-  core's server (`sikemux-core/src/server/calls.rs`) and the phone's TypeScript calls them
-  through the bridge's `call` and `call_to_file`, so a new request reaches phones over the
-  air. A method a released app calls is never removed or renamed, as the accounts API's
-  `/v1` only grows. `call_to_file` writes a file in the answer to disk from Rust, so large
-  answers never cross into JavaScript.
+  core's server (`crates/sikemux-core/src/server/calls.rs`) and the phone apps call them
+  through the bridge's `call` and `call_to_file`, so a new request needs no wire or UniFFI
+  bridge change. A method a released app calls is never removed or renamed, as the accounts
+  API's `/v1` only grows. `call_to_file` writes a file in the answer to disk from Rust, so
+  large answers never cross the UniFFI boundary in memory.
 - **The phone's Rust is transport.** Neither crate does anything with the data it carries.
 - **The core owns what the data means; clients own only how it is shown.** The core reads
   every agent's own messages and sends what a client draws: a chat folded into rows with
@@ -61,31 +61,26 @@ phone never runs.
 ## Consequences
 
 - Changes to the core's server, its chat drivers, the harness, the terminal engine and the
-  desktop's dependencies no longer change the phone's native code. Only a change to the
-  wire format, the client, `sikemux-mobile` or a dependency they share needs a store build.
-- Changing what a client draws no longer does either. Before `sikemux-view` was split out,
-  54 of the 276 commits to these crates in five weeks touched only types the phone's Rust
-  never reads, and each cut installed phones off from over-the-air updates. The release
-  that carries the split goes out as a store build.
+  desktop's dependencies no longer change the phone's Rust library. Only a change to the
+  wire format, the client, `sikemux-mobile` or a dependency they share rebuilds it.
+- Changing what a client draws does not rebuild `sikemux-mobile` either. Before `sikemux-view`
+  was split out, 54 of the 276 commits to these crates in five weeks touched only types the
+  phone's Rust never reads.
 - The device view is the one large message the core writes from a typed value and clients
   read as text. `encode_device_view` and `device_view_json` agree on its frame, so neither
   side builds a JSON tree for it: the bytes are what `Event::DeviceView` declares.
 - What the phone shows of a host crosses the bridge as the core's own JSON: a chat's view
-  and its changes, the device view and the host's info, drawn by TypeScript in
-  `mobile/app/src`. A field the core adds there reaches the phone with an over-the-air
-  update, and so does a change to what the data means, since the core works it out. Only
-  what the native side acts on itself, such as a chat's place in its feed, stays a typed
-  UniFFI record, and a field on one of those still needs a store build.
+  and its changes, the device view and the host's info, decoded by Swift in `mobile/ios`
+  and Kotlin in `mobile/android` from generated wire types (`scripts/generate-wire-types.mjs`).
+  Only what the Rust client acts on itself, such as a chat's place in its feed, stays a typed
+  UniFFI record.
 - A feature that changes what a chat or an agent means changes the core, once, and every
   client follows. One that changes how it looks changes each client that shows it.
-- A new request type in `sikemux-wire`, or a new bridge method, still needs a store build,
-  so neither is added for a feature: it becomes a method of `Call`. What still needs one is
-  something new the core pushes outside the chat events and the device view, a transport
-  change, or a native module the app adds.
-- The moves themselves changed the fingerprint once, so the release that carries them
-  goes out as a store build.
-- `mobile/app/test/fingerprint.test.ts` pins the crates the phone counts, so a new
-  dependency from either crate on the core shows up as a failing test.
+- A new request becomes a method of `Call` rather than a new request type in `sikemux-wire`
+  or a new bridge method.
+- `scripts/check-phone-deps.mjs` (`pnpm phone-deps:check`) pins the crate boundary, so a new
+  dependency from `sikemux-wire`, `sikemux-client` or `sikemux-mobile` on `sikemux-core`,
+  `sikemux-pty` or `workspace-hack` fails CI.
 
 ## Alternatives considered
 

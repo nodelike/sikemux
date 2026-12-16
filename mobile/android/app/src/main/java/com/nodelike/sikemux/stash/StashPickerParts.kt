@@ -44,7 +44,7 @@ internal fun StashItemDialogs(
         SikemuxSheet(onDismissRequest = onDismissInspect) {
             SheetLabel(item.title)
             Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
-                if (item.kind == StashKind.LINK && !item.url.isNullOrBlank() && onOpenUrl != null) {
+                if (item.kind == StashKind.Link && !item.url.isNullOrBlank() && onOpenUrl != null) {
                     SheetMenuItem(label = "Open link", onClick = {
                         onDismissInspect()
                         onOpenUrl(item.url)

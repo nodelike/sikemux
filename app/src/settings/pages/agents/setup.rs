@@ -10,12 +10,12 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use sikemux_agents::agent_accounts::status::AgentStatus;
-use sikemux_agents::custom_agents::CustomAgentConfig;
 use sikemux_calls::agent_updates::Updating;
 use sikemux_calls::call;
 use sikemux_calls::custom_agents::RemoveParams;
+use sikemux_view::agent_accounts::CliStatus as AgentStatus;
 use sikemux_view::catalog::CatalogAgent;
+use sikemux_view::custom_agents::CustomAgentConfig;
 use std::collections::BTreeMap;
 
 use crate::agents::setup::{

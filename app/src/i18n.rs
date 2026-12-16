@@ -1,5 +1,5 @@
 //! The words the app says, in the language the person picked, else the system's when the app
-//! speaks it, else English. They come from `app/locales/Localizable.xcstrings`, which the build
+//! speaks it, else English. They come from `app/locales/*.json`, which the build
 //! turns into one sorted list of the English strings and, per language, its words run together
 //! with where each one ends. English is the key, so English looks nothing up.
 

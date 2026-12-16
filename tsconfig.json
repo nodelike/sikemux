@@ -16,6 +16,5 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["shared"],
-  "exclude": ["shared/**/*.test.ts", "shared/**/*.test.tsx"]
+  "include": ["shared"]
 }

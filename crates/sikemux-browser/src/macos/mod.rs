@@ -6,10 +6,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -18,9 +20,10 @@ use objc2::{
     define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventPhase, NSEventType, NSImage, NSImageCompressionFactor,
-    NSModalResponseOK, NSOpenPanel, NSView, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSDragOperation,
+    NSDraggingInfo, NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSImage,
+    NSImageCompressionFactor, NSModalResponseOK, NSOpenPanel, NSPasteboardTypeFileURL, NSView,
+    NSWindowOcclusionState, NSWindowOrderingMode,
 };
 use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{
@@ -40,6 +43,7 @@ use objc2_web_kit::{
     WKUIDelegate, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
     WKWindowFeatures,
 };
+use sikemux_process::files::real_path;
 use sikemux_process::sync::Locked;
 
 mod activation;
@@ -83,13 +87,94 @@ struct NativeTab {
     watches_responsiveness: bool,
 }
 
+/// How long a recorded OS file drop stays matchable against a follow-up `file://` navigation.
+const DROP_MATCH_WINDOW: Duration = Duration::from_secs(2);
+
+type RecordedFileDrop = (Instant, Vec<PathBuf>);
+
+#[derive(Clone, Default)]
+pub(super) struct PendingFileDrop(Rc<RefCell<Option<RecordedFileDrop>>>);
+
+impl PendingFileDrop {
+    fn record(&self, paths: Vec<PathBuf>) {
+        *self.0.borrow_mut() = Some((Instant::now(), paths));
+    }
+
+    fn take_all(&self) -> Option<Vec<PathBuf>> {
+        let (at, paths) = self.0.borrow_mut().take()?;
+        (at.elapsed() <= DROP_MATCH_WINDOW).then_some(paths)
+    }
+
+    pub(super) fn take_matching(&self, target: &Path) -> Option<Vec<PathBuf>> {
+        let mut slot = self.0.borrow_mut();
+        let (at, paths) = slot.as_ref()?;
+        if at.elapsed() > DROP_MATCH_WINDOW {
+            *slot = None;
+            return None;
+        }
+        let canonical = real_path(target).ok();
+        let matches = paths.iter().any(|path| {
+            path == target
+                || canonical
+                    .as_deref()
+                    .is_some_and(|wanted| real_path(path).ok().as_deref() == Some(wanted))
+        });
+        matches
+            .then(|| slot.take().map(|(_, paths)| paths))
+            .flatten()
+    }
+}
+
+pub(super) fn file_path_of(url: &NSURL) -> Option<PathBuf> {
+    if !url.isFileURL() {
+        return None;
+    }
+    let resolved = url.filePathURL();
+    let path = resolved.as_deref().unwrap_or(url).path()?;
+    let path = PathBuf::from(path.to_string());
+    (!path.as_os_str().is_empty()).then_some(path)
+}
+
+fn has_dragged_files(sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    let pasteboard = sender.draggingPasteboard();
+    let Some(items) = pasteboard.pasteboardItems() else {
+        return false;
+    };
+    // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit string constant.
+    let file_url_type = unsafe { NSPasteboardTypeFileURL };
+    items
+        .iter()
+        .any(|item| item.stringForType(file_url_type).is_some())
+}
+
+fn dragged_file_paths(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> {
+    let pasteboard = sender.draggingPasteboard();
+    let Some(items) = pasteboard.pasteboardItems() else {
+        return Vec::new();
+    };
+    // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit string constant.
+    let file_url_type = unsafe { NSPasteboardTypeFileURL };
+    items
+        .iter()
+        .filter_map(|item| item.stringForType(file_url_type))
+        .filter_map(|raw| NSURL::URLWithString(&raw))
+        .filter_map(|url| file_path_of(&url))
+        .collect()
+}
+
+struct TabWebViewIvars {
+    events: Arc<dyn TabEvents>,
+    pending_drop: PendingFileDrop,
+}
+
 define_class!(
     /// A tab's page as a child of the app's window. App chords go on to the
     /// window's menu rather than stopping in the page, and the first click on
     /// a page in a window that is not key reaches the page.
-    // SAFETY: WKWebView subclassed with no ivars and no dealloc, used on the main thread.
+    // SAFETY: WKWebView subclassed with plain ivars and no dealloc, used on the main thread.
     #[unsafe(super(WKWebView))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = TabWebViewIvars]
     struct TabWebView;
 
     impl TabWebView {
@@ -129,6 +214,65 @@ define_class!(
             if print::can_print(self, false) {
                 print::print_webview(self);
             }
+        }
+
+        // SAFETY: matches NSDraggingDestination's `draggingEntered:`: dragging info in, operation out.
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            // SAFETY: hands the drag to WKWebView's own handler on the main thread.
+            let op: NSDragOperation = unsafe { msg_send![super(self), draggingEntered: sender] };
+            if op == NSDragOperation::None && has_dragged_files(sender) {
+                NSDragOperation::Copy
+            } else {
+                op
+            }
+        }
+
+        // SAFETY: matches NSDraggingDestination's `draggingUpdated:`: dragging info in, operation out.
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            // SAFETY: hands the drag to WKWebView's own handler on the main thread.
+            let op: NSDragOperation = unsafe { msg_send![super(self), draggingUpdated: sender] };
+            if op == NSDragOperation::None && has_dragged_files(sender) {
+                NSDragOperation::Copy
+            } else {
+                op
+            }
+        }
+
+        // SAFETY: matches NSDraggingDestination's `prepareForDragOperation:`: dragging info in, BOOL out.
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare_for_drag_operation(
+            &self,
+            sender: &ProtocolObject<dyn NSDraggingInfo>,
+        ) -> Bool {
+            // SAFETY: hands the drag to WKWebView's own handler on the main thread.
+            let ready: Bool = unsafe { msg_send![super(self), prepareForDragOperation: sender] };
+            if !ready.as_bool() && has_dragged_files(sender) {
+                Bool::YES
+            } else {
+                ready
+            }
+        }
+
+        // SAFETY: matches NSDraggingDestination's `performDragOperation:`: dragging info in, BOOL out.
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Bool {
+            let paths = dragged_file_paths(sender);
+            if paths.is_empty() {
+                // SAFETY: hands the non-file drag to WKWebView's own handler on the main thread.
+                return unsafe { msg_send![super(self), performDragOperation: sender] };
+            }
+            self.ivars().pending_drop.record(paths);
+            // SAFETY: gives the page first chance to consume the file drop before opening on desk.
+            let handled: Bool = unsafe { msg_send![super(self), performDragOperation: sender] };
+            if !handled.as_bool() {
+                if let Some(paths) = self.ivars().pending_drop.take_all() {
+                    self.ivars().events.dropped_files(paths);
+                    return Bool::YES;
+                }
+            }
+            handled
         }
     }
 );
@@ -302,10 +446,18 @@ pub fn open(
         NSPoint::new(crate::PARKED_ORIGIN, crate::PARKED_ORIGIN),
         NSSize::new(size.0, size.1),
     );
+    let pending_drop = PendingFileDrop::default();
     let webview: Retained<WKWebView> = without_activating(|| {
         // SAFETY: a fresh TabWebView, initialised as WKWebView documents, on the main thread.
         let view: Retained<TabWebView> = unsafe {
-            msg_send![super(TabWebView::alloc(mtm).set_ivars(())), initWithFrame: frame, configuration: &*configuration]
+            msg_send![
+                super(TabWebView::alloc(mtm).set_ivars(TabWebViewIvars {
+                    events: events.clone(),
+                    pending_drop: pending_drop.clone(),
+                })),
+                initWithFrame: frame,
+                configuration: &*configuration
+            ]
         };
         Retained::into_super(view)
     });
@@ -321,7 +473,8 @@ pub fn open(
     }
     let delegate = TabUiDelegate::new(mtm, tab_id.clone(), events.clone());
     let download = TabDownloadDelegate::new(mtm, events.clone());
-    let navigation = TabNavigationDelegate::new(mtm, tab_id.clone(), events.clone(), download);
+    let navigation =
+        TabNavigationDelegate::new(mtm, tab_id.clone(), events.clone(), download, pending_drop);
     let address_observer = AddressObserver::new(mtm, events.clone());
     let watches_responsiveness = webview.respondsToSelector(sel!(_webProcessIsResponsive));
     // SAFETY: main thread. WebKit holds delegates and observers weakly, so the tab keeps
@@ -388,7 +541,7 @@ fn tab_configuration(
             WKUserScript::alloc(mtm),
             &NSString::from_str(crate::RECORDER_SCRIPT),
             WKUserScriptInjectionTime::AtDocumentStart,
-            false,
+            true,
         );
         configuration.userContentController().addUserScript(&script);
         scripts::listen(&configuration, mtm);

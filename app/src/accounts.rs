@@ -14,11 +14,6 @@ use gpui_kit::{
     div, img, px, AppContext, Context, Entity, Image, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use sikemux_agents::agent_accounts::by_hand;
-use sikemux_agents::agent_accounts::status::AccountStatus;
-use sikemux_agents::agent_accounts::Book;
-use sikemux_agents::agent_accounts::Profile;
-use sikemux_agents::agent_catalog::AgentKind;
 use sikemux_calls::agent_accounts::Account as AgentAccount;
 use sikemux_calls::agent_accounts::AccountUsage;
 use sikemux_calls::agent_accounts::Adding;
@@ -42,13 +37,18 @@ use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::plugins::SyncSignInHarnessParams;
 use sikemux_calls::Call;
+use sikemux_view::agent_accounts::by_hand;
+use sikemux_view::agent_accounts::AccountStatus;
+use sikemux_view::agent_accounts::Book;
+use sikemux_view::agent_accounts::Profile;
+use sikemux_view::agent_catalog::AgentKind;
 
 use crate::core::{typed_call, Ask, Target};
 use crate::hosts::Place;
 use crate::theme;
 use crate::theme::{SPACE_2, TEXT_3XS_H};
 use crate::workbench::Workbench;
-use sikemux_agents::agent_accounts::BUILT_IN;
+use sikemux_view::agent_accounts::BUILT_IN;
 
 const RELAY_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_RELAY_REQUEST_BYTES: usize = 16 * 1024;
@@ -83,6 +83,8 @@ pub struct Dialog {
     pub account: Option<String>,
     /// The account this dialog made, taken away again if it closes before signing in.
     pub made: Option<String>,
+    /// Open in-transcript sign-in card waiting on an account added from this dialog.
+    pub card_agent: Option<String>,
     pub busy: bool,
     /// Why the account could not be added.
     pub failed: Option<String>,
@@ -117,6 +119,8 @@ pub struct Accounts {
     relay_stops: HashMap<String, tokio::sync::oneshot::Sender<()>>,
     /// Open in-transcript sign-in cards waiting on `(place, profile_id) -> card_agent_id`.
     card_sync: HashMap<(Place, String), String>,
+    /// What one click on a sign-in card still has to carry through, by the host and the harness.
+    chains: HashMap<(Place, String), Chain>,
     pub dialog: Option<Dialog>,
     /// What the core says each chat may move to, by the chat, its agent, its account and its model.
     takers: HashMap<TakersKey, ChatAccounts>,
@@ -126,6 +130,26 @@ pub struct Accounts {
     pub limits: crate::agents::limits::Reveal,
     /// When coming back to the app last had the core check every agent's sign-in.
     checked_on_return: Option<Instant>,
+}
+
+/// One click on a sign-in card: the harness is installed when it is missing, signed in, and
+/// then the chat that waited on it is picked up, with nothing more to press in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chain {
+    /// The chat the card stands in.
+    pub agent: String,
+    pub then: Then,
+}
+
+/// What the chain ends on once the harness is signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// The core's own card folds and tells its agent.
+    CoreTells,
+    /// The chat's turn failed signed out: it is sent again.
+    Retry,
+    /// The chat's session dropped signed out: it is started again.
+    Reconnect,
 }
 
 /// Synthetic profile id used when signing in a harness's default account (including single-account
@@ -1022,16 +1046,36 @@ fn start_sign_in_on(
     if !remote && card_agent_id.is_none() && signs_in_itself(&profile) {
         return crate::agents::setup::sign_in(bench, &profile.provider, None, cx);
     }
-    if !remote && card_agent_id.is_none() && by_hand(&profile.provider) {
+    if !remote && by_hand(&profile.provider) {
         let shown = (bench.accounts.dialog.as_ref())
             .filter(|open| open.place == *place && open.account() == Some(id));
-        let Some(code) = shown.map(|open| open.code.clone()) else {
-            return open_sign_in_on(bench, place, &profile.provider, Some(id), window, cx);
-        };
-        if by_code {
-            code.update(cx, |code, cx| code.focus(window, cx));
+        match shown.map(|open| open.code.clone()) {
+            Some(code) => {
+                if by_code {
+                    code.update(cx, |code, cx| code.focus(window, cx));
+                }
+            }
+            None if card_agent_id.is_none() => {
+                return open_sign_in_on(bench, place, &profile.provider, Some(id), window, cx);
+            }
+            None => {}
         }
     }
+    begin_sign_in(bench, place, profile, by_code, card_agent_id, cx);
+}
+
+/// Asks the core at `place` to sign `profile` in and follows it to its end, with no window of
+/// its own: a card or a dialog draws how it goes.
+fn begin_sign_in(
+    bench: &mut Workbench,
+    place: &Place,
+    profile: Profile,
+    by_code: bool,
+    card_agent_id: Option<String>,
+    cx: &mut Context<Workbench>,
+) {
+    let id = profile.id.as_str();
+    let remote = *place != Place::This;
     if matches!(
         bench.accounts.signing_on(place, id),
         Some(SignIn::Waiting { by_code: now, .. }) if *now || !by_code
@@ -1091,8 +1135,13 @@ fn start_sign_in_on(
                 Place::This => None,
                 Place::Account(host) => Some(host.clone()),
             };
+            let added_account = profile.config_path.is_some();
             match &answer {
                 Err(message) if message != "Sign-in stopped" => {
+                    bench
+                        .accounts
+                        .chains
+                        .remove(&(place_owned.clone(), profile.provider.clone()));
                     bench
                         .accounts
                         .signing_map_mut(&place_owned)
@@ -1105,11 +1154,16 @@ fn start_sign_in_on(
                                 host_id,
                                 missing: false,
                                 signed_in: false,
+                                added_account,
                                 failed: Some(message.clone()),
                             });
                     }
                 }
                 Err(_) => {
+                    bench
+                        .accounts
+                        .chains
+                        .remove(&(place_owned.clone(), profile.provider.clone()));
                     bench
                         .accounts
                         .signing_map_mut(&place_owned)
@@ -1120,18 +1174,20 @@ fn start_sign_in_on(
                         .accounts
                         .signing_map_mut(&place_owned)
                         .remove(&profile.id);
+                    carry_on(bench, &place_owned, &profile.provider);
                     let sync = SyncSignInHarnessParams {
                         kind: profile.provider.clone(),
                         host_id: host_id.clone(),
                         missing: false,
                         signed_in: true,
+                        added_account,
                         failed: None,
                     };
                     if let Some(card_agent_id) = card_agent {
                         bench
                             .chat_target(&card_agent_id)
                             .call_typed::<call::SyncSignInHarness>(sync);
-                    } else if host_id.is_some() {
+                    } else if host_id.is_some() || added_account {
                         Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(sync);
                     }
                     let label = bench.agent_name(&profile.provider).to_owned();
@@ -1273,41 +1329,37 @@ fn start_loopback_relay(
     {
         let _ = prev.send(());
     }
-    let asks = bench.asks.clone();
+    let relay = spawn_loopback_relay(LoopbackRelay {
+        port,
+        ttl: RELAY_TTL,
+        stop_rx,
+        asks: bench.asks.clone(),
+        place: place.clone(),
+        sign_in_id: sign_in_id.clone(),
+        expected_path: callback_path,
+    });
     cx.spawn(async move |bench, cx| {
-        let bound = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
-        let listener = match bound {
-            Ok(listener) => listener,
-            Err(_) => {
-                let _ = bench.update(cx, |bench, cx| {
-                    bench.accounts.relay_stops.remove(&sign_in_id);
-                    if let Some(SignIn::Waiting {
-                        relay_active,
-                        relay_fallback,
-                        ..
-                    }) = bench.accounts.signing_map_mut(&place).get_mut(&profile_id)
-                    {
-                        *relay_active = false;
-                        *relay_fallback = true;
-                    }
-                    cx.open_url(&auth_url);
-                    redraw(bench, cx);
-                });
-                return;
-            }
-        };
+        if !matches!(relay.bound.await, Ok(Ok(_))) {
+            let _ = bench.update(cx, |bench, cx| {
+                bench.accounts.relay_stops.remove(&sign_in_id);
+                if let Some(SignIn::Waiting {
+                    relay_active,
+                    relay_fallback,
+                    ..
+                }) = bench.accounts.signing_map_mut(&place).get_mut(&profile_id)
+                {
+                    *relay_active = false;
+                    *relay_fallback = true;
+                }
+                cx.open_url(&auth_url);
+                redraw(bench, cx);
+            });
+            return;
+        }
         let _ = bench.update(cx, |_, cx| {
             cx.open_url(&auth_url);
         });
-        let _ = run_single_use_relay(
-            listener,
-            stop_rx,
-            asks,
-            place.clone(),
-            sign_in_id.clone(),
-            callback_path,
-        )
-        .await;
+        let _ = relay.done.await;
         let _ = bench.update(cx, |bench, cx| {
             bench.accounts.relay_stops.remove(&sign_in_id);
             if let Some(SignIn::Waiting { relay_active, .. }) =
@@ -1321,8 +1373,58 @@ fn start_loopback_relay(
     .detach();
 }
 
+struct LoopbackRelay {
+    port: u16,
+    ttl: Duration,
+    stop_rx: tokio::sync::oneshot::Receiver<()>,
+    asks: tokio::sync::mpsc::UnboundedSender<Ask>,
+    place: Place,
+    sign_in_id: String,
+    expected_path: String,
+}
+
+struct LoopbackRelayHandle {
+    bound: tokio::sync::oneshot::Receiver<Result<u16, String>>,
+    done: tokio::sync::oneshot::Receiver<Result<(), String>>,
+}
+
+// GPUI's foreground executor has no Tokio reactor, so bind and run the relay on the Tokio runtime.
+fn spawn_loopback_relay(relay: LoopbackRelay) -> LoopbackRelayHandle {
+    let (bound_tx, bound) = tokio::sync::oneshot::channel();
+    let (done_tx, done) = tokio::sync::oneshot::channel();
+    crate::desk::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", relay.port)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                let reason = error.to_string();
+                let _ = bound_tx.send(Err(reason.clone()));
+                let _ = done_tx.send(Err(reason));
+                return;
+            }
+        };
+        let bound_port = listener
+            .local_addr()
+            .map(|addr| addr.port())
+            .unwrap_or(relay.port);
+        let _ = bound_tx.send(Ok(bound_port));
+        let outcome = run_single_use_relay(
+            listener,
+            relay.ttl,
+            relay.stop_rx,
+            relay.asks,
+            relay.place,
+            relay.sign_in_id,
+            relay.expected_path,
+        )
+        .await;
+        let _ = done_tx.send(outcome);
+    });
+    LoopbackRelayHandle { bound, done }
+}
+
 async fn run_single_use_relay(
     listener: tokio::net::TcpListener,
+    ttl: Duration,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     asks: tokio::sync::mpsc::UnboundedSender<Ask>,
     place: Place,
@@ -1331,9 +1433,10 @@ async fn run_single_use_relay(
 ) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let deadline = tokio::time::Instant::now() + RELAY_TTL;
+    let deadline = tokio::time::Instant::now() + ttl;
     loop {
         let accepted = tokio::select! {
+            biased;
             _ = &mut stop_rx => return Ok(()),
             _ = tokio::time::sleep_until(deadline) => return Err("Callback relay expired".into()),
             res = listener.accept() => res.map_err(|e| e.to_string())?,
@@ -1415,8 +1518,96 @@ pub fn cancel_sign_in_on(bench: &mut Workbench, place: &Place, id: &str) {
     let Some(profile) = bench.accounts.profile_or_synthetic(place, id) else {
         return;
     };
+    bench
+        .accounts
+        .chains
+        .remove(&(place.clone(), profile.provider.clone()));
     if let Ok(account) = signing_in(&profile) {
         Target::new(&bench.asks, place.clone()).call_typed::<call::CancelAgentSignIn>(account);
+    }
+}
+
+/// Starts a card's one click on the harness `kind` at `place`: its install when it is `missing`,
+/// which carries on to the sign-in by itself, else the sign-in at once.
+pub fn start_chain(
+    bench: &mut Workbench,
+    place: Place,
+    kind: String,
+    missing: bool,
+    chain: Chain,
+    cx: &mut Context<Workbench>,
+) {
+    let agent = chain.agent.clone();
+    bench
+        .accounts
+        .chains
+        .insert((place.clone(), kind.clone()), chain);
+    if missing {
+        return crate::agents::setup::install_for_card(bench, place, kind, Some(agent), cx);
+    }
+    sign_in_for_chain(bench, &place, &kind, agent, cx);
+}
+
+fn sign_in_for_chain(
+    bench: &mut Workbench,
+    place: &Place,
+    kind: &str,
+    agent: String,
+    cx: &mut Context<Workbench>,
+) {
+    read_on(bench, place, cx);
+    let id = (bench.accounts.current_on(place, kind))
+        .map_or_else(|| harness_signing_id(kind), |profile| profile.id.clone());
+    dismiss_failure_on(bench, place, &id);
+    match bench.accounts.profile_or_synthetic(place, &id) {
+        Some(profile) => begin_sign_in(bench, place, profile, false, Some(agent), cx),
+        None => {
+            bench
+                .accounts
+                .chains
+                .remove(&(place.clone(), kind.to_owned()));
+        }
+    }
+}
+
+/// The install a chain waited on is over: it carries on to the sign-in, straight to the chat
+/// when the harness came up signed in, and ends where the install failed.
+pub fn chain_installed(
+    bench: &mut Workbench,
+    place: &Place,
+    kind: &str,
+    installed: bool,
+    signed_in: bool,
+    cx: &mut Context<Workbench>,
+) {
+    let key = (place.clone(), kind.to_owned());
+    let Some(agent) = (bench.accounts.chains.get(&key)).map(|chain| chain.agent.clone()) else {
+        return;
+    };
+    if !installed {
+        bench.accounts.chains.remove(&key);
+    } else if signed_in {
+        carry_on(bench, place, kind);
+    } else {
+        sign_in_for_chain(bench, place, kind, agent, cx);
+    }
+}
+
+/// The harness `kind` at `place` is signed in: picks up the chat its chain waited for.
+fn carry_on(bench: &mut Workbench, place: &Place, kind: &str) {
+    let key = (place.clone(), kind.to_owned());
+    let Some(chain) = bench.accounts.chains.remove(&key) else {
+        return;
+    };
+    if chain.then == Then::CoreTells {
+        return;
+    }
+    if let Some(chat) = bench.chats.open.get_mut(&chain.agent) {
+        chat.resuming = true;
+    }
+    match chain.then {
+        Then::Reconnect => bench.reconnect(&chain.agent),
+        _ => bench.retry_failed(&chain.agent),
     }
 }
 
@@ -1590,10 +1781,27 @@ pub fn open_dialog_on(
         sent: None,
         account: None,
         made: None,
+        card_agent: None,
         busy: false,
         failed: None,
     });
     redraw(bench, cx);
+}
+
+/// Opens the Add Account dialog on `place` for `provider`, linking completion back to the open
+/// `addAccount` card in `card_agent`'s chat.
+pub fn open_dialog_for_card_on(
+    bench: &mut Workbench,
+    place: &Place,
+    provider: &str,
+    card_agent: String,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    open_dialog_on(bench, place, provider, window, cx);
+    if let Some(dialog) = bench.accounts.dialog.as_mut() {
+        dialog.card_agent = Some(card_agent);
+    }
 }
 
 pub fn open_sign_in_on(
@@ -1649,8 +1857,13 @@ fn again_on(
         let code = dialog.code.clone();
         code.update(cx, |code, cx| code.set_value("", window, cx));
     }
+    let card_agent = bench
+        .accounts
+        .dialog
+        .as_ref()
+        .and_then(|dialog| dialog.card_agent.clone());
     dismiss_failure_on(bench, place, id);
-    start_sign_in_on(bench, place, id, by_code, None, window, cx);
+    start_sign_in_on(bench, place, id, by_code, card_agent, window, cx);
 }
 
 /// Makes the account named in the dialog: a folder of its own sharing the default one's
@@ -1713,11 +1926,14 @@ pub fn add(bench: &mut Workbench, brand: String, window: &mut Window, cx: &mut C
             };
             adopt_on(bench, &place, book, cx);
             let dialog = (bench.accounts.dialog.as_mut()).filter(|open| open.name == field);
-            if let Some(dialog) = dialog {
+            let card_agent = if let Some(dialog) = dialog {
                 dialog.made = Some(id.clone());
                 dialog.account = Some(id.clone());
-            }
-            sign_in_on(bench, &place, &id, window, cx);
+                dialog.card_agent.clone()
+            } else {
+                None
+            };
+            start_sign_in_on(bench, &place, &id, false, card_agent, window, cx);
         });
     })
     .detach();
@@ -1744,4 +1960,148 @@ pub fn close_dialog(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         }
     }
     redraw(bench, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+    use std::time::Duration;
+
+    use sikemux_calls::agent_sign_in::{RelayCallback, RelayedCallback};
+    use sikemux_calls::call;
+
+    use super::{spawn_loopback_relay, LoopbackRelay};
+    use crate::core::Ask;
+    use crate::hosts::Place;
+
+    struct ThreadWaker(Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn poll_outside_tokio<F: Future>(future: F) -> F::Output {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must run outside any Tokio runtime context"
+        );
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn loopback_relay_runs_from_non_tokio_thread_and_relays_callback() {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (asks_tx, mut asks_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let relay = spawn_loopback_relay(LoopbackRelay {
+            port: 0,
+            ttl: Duration::from_secs(5),
+            stop_rx,
+            asks: asks_tx,
+            place: Place::Account("temple".to_owned()),
+            sign_in_id: "sign-in-123".to_owned(),
+            expected_path: "/oauth/callback".to_owned(),
+        });
+
+        let port = poll_outside_tokio(relay.bound)
+            .expect("relay task must report bind status")
+            .expect("loopback listener must bind on Tokio runtime");
+        assert!(port > 0);
+
+        let browser = thread::spawn(move || {
+            let mut stream =
+                TcpStream::connect(("127.0.0.1", port)).expect("connect to loopback relay");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            stream
+                .write_all(
+                    b"GET /oauth/callback?code=ok-code&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .expect("write callback request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("read callback response");
+            response
+        });
+
+        let ask = poll_outside_tokio(asks_rx.recv()).expect("relay must emit Ask");
+        let (host, inner) = match ask {
+            Ask::On(host, inner) => (host, *inner),
+            _ => panic!("expected Ask::On for remote host"),
+        };
+        assert_eq!(host, "temple");
+        let (method, reply) = match inner {
+            Ask::Request(method, reply) => (method, reply),
+            _ => panic!("expected Ask::Request for RelaySignInCallback"),
+        };
+        let params: RelayCallback = method
+            .params_of::<call::RelaySignInCallback>()
+            .expect("RelaySignInCallback params");
+        assert_eq!(params.sign_in_id, "sign-in-123");
+        assert_eq!(params.path, "/oauth/callback");
+        assert_eq!(params.query, "code=ok-code&state=s1");
+
+        let response_payload = serde_json::to_value(RelayedCallback {
+            status: 200,
+            content_type: "text/html; charset=utf-8".to_owned(),
+            body: "<h1>Signed in on temple</h1>".to_owned(),
+        })
+        .expect("serialize RelayedCallback");
+        reply.send(Ok(response_payload)).expect("send relay reply");
+
+        let outcome = poll_outside_tokio(relay.done).expect("relay task must finish");
+        assert_eq!(outcome, Ok(()));
+
+        let http_response = browser.join().expect("browser thread must finish");
+        assert!(http_response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(http_response.contains("<h1>Signed in on temple</h1>"));
+        drop(stop_tx);
+    }
+
+    #[test]
+    fn loopback_relay_cancels_cleanly_from_non_tokio_thread() {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (asks_tx, _asks_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let relay = spawn_loopback_relay(LoopbackRelay {
+            port: 0,
+            ttl: Duration::from_secs(5),
+            stop_rx,
+            asks: asks_tx,
+            place: Place::Account("temple".to_owned()),
+            sign_in_id: "sign-in-cancel".to_owned(),
+            expected_path: "/oauth/callback".to_owned(),
+        });
+
+        let port = poll_outside_tokio(relay.bound)
+            .expect("relay task must report bind status")
+            .expect("loopback listener must bind on Tokio runtime");
+        assert!(port > 0);
+
+        stop_tx.send(()).expect("send cancel");
+        let outcome = poll_outside_tokio(relay.done).expect("relay task must exit on cancel");
+        assert_eq!(outcome, Ok(()));
+    }
 }

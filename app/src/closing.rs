@@ -82,6 +82,10 @@ impl Workbench {
             agents.extend(
                 crate::panes::views(&tab.pane)
                     .filter(|view| view.kind == PaneKind::Agent)
+                    .filter(|view| {
+                        self.agent_by_id(view.target)
+                            .is_none_or(|row| row.place == place)
+                    })
                     .map(|view| view.target.clone()),
             );
             files.extend(crate::editor::files_of(&place, &tab.pane));

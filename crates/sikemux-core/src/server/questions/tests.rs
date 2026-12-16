@@ -1497,3 +1497,705 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hand_browser_tab_wakes_agent_for_takeover_ask_idle_working_and_transfer() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::browser_profiles;
+    use crate::server::goals::set_desks;
+    use crate::server::parts::Parts;
+    use crate::server::person_calls;
+    use crate::server::repo_state::RepoParts;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_calls::browser_profiles::BrowserProfileUpsertParams;
+    use sikemux_calls::questions::HandBrowserTabParams;
+    use sikemux_chat::server::chat::{ChatCommand, Delivery, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_view::calls::CallState;
+    use sikemux_view::goals::{AgentDesk, DeskPage, DesksParams};
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::{Arc, Mutex};
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+
+    let created_profile = browser_profiles::upsert(
+        &core,
+        BrowserProfileUpsertParams {
+            id: None,
+            name: "Acme".into(),
+            slug: Some("profile-2".into()),
+            description: None,
+            access: None,
+            link_space_id: None,
+        },
+    )
+    .expect("profile created");
+    let profile_id = created_profile.profile.id.clone();
+    let profile_slug = created_profile.profile.slug.clone();
+
+    let spawn_mock_chat = |core: &Arc<Core>,
+                           agent_id: &str,
+                           name: &str,
+                           mode: Arc<Mutex<Delivery>>|
+     -> Arc<Mutex<Vec<(String, bool)>>> {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent_id,
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": project.path,
+                "title": name,
+                "permissionMode": "auto",
+                "asleep": false,
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+        let adopted = crate::server::names::Adopted {
+            agent_id,
+            name,
+            project: path.clone(),
+            parent: None,
+            provider: "antigravity",
+            reports: false,
+            task: None,
+        };
+        core.names()
+            .adopt(adopted, [agent_id.to_owned()].into_iter().collect());
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "antigravity".into(),
+            cwd: project.path.clone(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let mut inserted = core
+            .chats()
+            .insert(core, launch, ChatOrigin::default(), None)
+            .expect("chat inserted");
+        inserted.chat.mark_ready(ChatStart {
+            session_id: format!("ses-{agent_id}"),
+            capabilities: serde_json::Value::Null,
+            setup: serde_json::Value::Null,
+        });
+        let received: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = received.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = inserted.queue.recv().await {
+                if let ChatCommand::Letter {
+                    text,
+                    person,
+                    reply,
+                    ..
+                } = cmd
+                {
+                    let outcome = *mode.lock().unwrap();
+                    if outcome != Delivery::Refused {
+                        seen.lock().unwrap().push((text, person));
+                    }
+                    let _ = reply.send(outcome);
+                }
+            }
+        });
+        received
+    };
+
+    let awasaka_mode = Arc::new(Mutex::new(Delivery::NewTurn));
+    let awasaka_letters = spawn_mock_chat(&core, "awasaka", "Awasaka", awasaka_mode.clone());
+    let chief_mode = Arc::new(Mutex::new(Delivery::NewTurn));
+    let chief_letters = spawn_mock_chat(&core, "chief", "Chief", chief_mode);
+
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [(
+                "awasaka".to_owned(),
+                AgentDesk {
+                    pages: vec![
+                        DeskPage {
+                            id: "tab-login".into(),
+                            title: "Sign in".into(),
+                            url: "https://app.example.com/login".into(),
+                            artifact: false,
+                        },
+                        DeskPage {
+                            id: "tab-other".into(),
+                            title: "Billing".into(),
+                            url: "https://billing.example.com".into(),
+                            artifact: false,
+                        },
+                    ],
+                    front: Some("tab-login".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+
+    let ask_login = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-login".into(),
+            project: path.clone(),
+            agent_id: Some("awasaka".into()),
+            method: "ask".into(),
+            params: serde_json::json!({
+                "title": "Sign in",
+                "question": "Please sign into the account.",
+                "tabId": "tab-login",
+            }),
+        },
+    )
+    .await
+    .expect("login ask");
+    let login_ask_id = ask_login["questionId"].as_str().unwrap().to_owned();
+
+    let ask_other = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-other".into(),
+            project: path.clone(),
+            agent_id: Some("awasaka".into()),
+            method: "ask".into(),
+            params: serde_json::json!({
+                "title": "Confirm billing",
+                "question": "Confirm billing tab.",
+                "tabId": "tab-other",
+            }),
+        },
+    )
+    .await
+    .expect("other ask");
+    let other_ask_id = ask_other["questionId"].as_str().unwrap().to_owned();
+    super::settle(&core);
+
+    assert!(core.person_calls().of_agent("awasaka").is_some());
+
+    // (a) Handing tab-login back resolves only the matching takeover ask + PersonCall and wakes
+    // @Awasaka once with the live URL, title, and profile.
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "awasaka".into(),
+            tab_id: "tab-login".into(),
+            url: "https://app.example.com/dashboard".into(),
+            title: "Dashboard".into(),
+            profile_id: Some(profile_id.clone()),
+            from_agent_id: None,
+        },
+    )
+    .await
+    .expect("hand back login tab");
+
+    {
+        let state = core.harness().questions.state.locked();
+        assert!(!state.open.iter().any(|q| q.id == login_ask_id));
+        assert!(
+            state.open.iter().any(|q| q.id == other_ask_id),
+            "unrelated takeover ask on another tab must remain open"
+        );
+    }
+    let login_call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == login_ask_id)
+        .expect("login call recorded");
+    assert_eq!(login_call.state, CallState::Answered);
+    {
+        let letters = awasaka_letters.lock().unwrap();
+        assert_eq!(letters.len(), 1, "must wake @Awasaka exactly once");
+        let (text, is_person) = &letters[0];
+        assert!(is_person);
+        assert!(text.contains("tab-login"), "missing tabId: {text}");
+        assert!(
+            text.contains("https://app.example.com/dashboard"),
+            "missing live URL: {text}"
+        );
+        assert!(text.contains("Dashboard"), "missing title: {text}");
+        assert!(
+            text.contains(&format!("{profile_slug} (Acme)")),
+            "missing profile label: {text}"
+        );
+    }
+
+    // (b) Handing a tab with no matching open ask wakes idle @Awasaka directly without closing
+    // the unrelated open ask on tab-other.
+    awasaka_letters.lock().unwrap().clear();
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "awasaka".into(),
+            tab_id: "tab-fresh".into(),
+            url: "https://portal.example.org/home".into(),
+            title: "Portal Home".into(),
+            profile_id: Some("default".into()),
+            from_agent_id: None,
+        },
+    )
+    .await
+    .expect("hand fresh tab to idle agent");
+
+    assert!(
+        core.harness()
+            .questions
+            .state
+            .locked()
+            .open
+            .iter()
+            .any(|q| q.id == other_ask_id),
+        "unrelated open ask must stay open"
+    );
+    {
+        let letters = awasaka_letters.lock().unwrap();
+        assert_eq!(letters.len(), 1);
+        let (text, is_person) = &letters[0];
+        assert!(!is_person);
+        assert!(text.contains("tab-fresh"), "missing tabId: {text}");
+        assert!(
+            text.contains("https://portal.example.org/home"),
+            "missing URL: {text}"
+        );
+        assert!(text.contains("Portal Home"), "missing title: {text}");
+        assert!(text.contains("profile: default"), "missing profile: {text}");
+    }
+
+    // (c1) Working agent that accepts steering receives the handoff mid-turn.
+    awasaka_letters.lock().unwrap().clear();
+    *awasaka_mode.lock().unwrap() = Delivery::Steered;
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "awasaka".into(),
+            tab_id: "tab-steered".into(),
+            url: "https://docs.example.org/guide".into(),
+            title: "Guide".into(),
+            profile_id: None,
+            from_agent_id: None,
+        },
+    )
+    .await
+    .expect("steer working agent");
+    {
+        let letters = awasaka_letters.lock().unwrap();
+        assert_eq!(letters.len(), 1);
+        assert!(letters[0].0.contains("tab-steered"));
+        assert!(letters[0].0.contains("https://docs.example.org/guide"));
+    }
+
+    // (c2) Working agent that refuses mid-turn steering queues the handoff in the mailbox
+    // without losing the tabId or URL.
+    awasaka_letters.lock().unwrap().clear();
+    *awasaka_mode.lock().unwrap() = Delivery::Refused;
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "awasaka".into(),
+            tab_id: "tab-queued".into(),
+            url: "https://console.example.org/keys".into(),
+            title: "API Keys".into(),
+            profile_id: None,
+            from_agent_id: None,
+        },
+    )
+    .await
+    .expect("queue handoff for busy agent");
+    assert!(
+        core.harness().mailbox.has_waiting("awasaka"),
+        "handoff must wait in mailbox when mid-turn steer is refused"
+    );
+    let queued = crate::server::messages::waiting_texts(&core, "awasaka");
+    assert!(
+        queued
+            .iter()
+            .any(|text| text.contains("tab-queued")
+                && text.contains("https://console.example.org/keys")),
+        "queued handoff lost tabId/URL: {queued:?}"
+    );
+
+    // (d) Cross-desk transfer wakes the target agent and names the source agent.
+    super::hand_browser_tab(
+        &core,
+        &Peer::App,
+        HandBrowserTabParams {
+            agent_id: "chief".into(),
+            tab_id: "tab-transfer".into(),
+            url: "https://billing.example.com/invoices".into(),
+            title: "Invoices".into(),
+            profile_id: Some(profile_id),
+            from_agent_id: Some("awasaka".into()),
+        },
+    )
+    .await
+    .expect("transfer tab to chief");
+    {
+        let letters = chief_letters.lock().unwrap();
+        assert_eq!(letters.len(), 1);
+        let text = &letters[0].0;
+        assert!(text.contains("@Awasaka"), "missing source agent: {text}");
+        assert!(text.contains("tab-transfer"), "missing tabId: {text}");
+        assert!(
+            text.contains("https://billing.example.com/invoices"),
+            "missing URL: {text}"
+        );
+        assert!(text.contains("Invoices"), "missing title: {text}");
+        assert!(
+            text.contains("without reloading"),
+            "missing transfer phrasing: {text}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_can_attach_worker_page_show_artifact_on_ask() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::names::Adopted;
+    use crate::server::parts::Parts;
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+
+    let data = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = core.workspaces().project_of(project_dir.path());
+
+    core.names().adopt(
+        Adopted {
+            agent_id: "chief",
+            name: "Chief",
+            project: project.clone(),
+            parent: None,
+            provider: "antigravity",
+            reports: false,
+            task: None,
+        },
+        ["chief".to_owned(), "okkotsu".to_owned()].into(),
+    );
+    core.names().adopt(
+        Adopted {
+            agent_id: "okkotsu",
+            name: "Okkotsu",
+            project: project.clone(),
+            parent: Some("chief"),
+            provider: "antigravity",
+            reports: true,
+            task: None,
+        },
+        ["chief".to_owned(), "okkotsu".to_owned()].into(),
+    );
+
+    let html_path = project_dir.path().join("proposal.html");
+    std::fs::write(
+        &html_path,
+        "<!doctype html><html><body><h1>Proposal</h1></body></html>",
+    )
+    .unwrap();
+
+    let shown = crate::server::harness::pages::show_page(
+        &core,
+        HarnessRequest {
+            id: "w1".into(),
+            project: project.clone(),
+            agent_id: Some("okkotsu".into()),
+            method: "page.show".into(),
+            params: serde_json::json!({
+                "path": html_path.to_string_lossy(),
+                "title": "Worker Proposal",
+            }),
+        },
+    )
+    .await
+    .expect("worker page_show");
+    let page_id = shown["page"]["id"].as_str().expect("page id").to_owned();
+
+    let asked = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "c1".into(),
+            project: project.clone(),
+            agent_id: Some("chief".into()),
+            method: "agent.ask".into(),
+            params: serde_json::json!({
+                "question": "Approve @Okkotsu's proposal?",
+                "page": page_id,
+            }),
+        },
+    )
+    .await
+    .expect("chief ask attaching worker page");
+    let note = asked["note"].as_str().unwrap_or_default();
+    assert!(
+        !note.contains("leaves off"),
+        "lead ask left off worker page: {note}"
+    );
+    let call_id = asked["questionId"].as_str().expect("questionId");
+    let question = core
+        .harness()
+        .questions
+        .state
+        .locked()
+        .open
+        .iter()
+        .find(|open| open.id == call_id)
+        .cloned()
+        .expect("open question");
+    assert_eq!(
+        question.page.as_ref().map(|p| p.id.as_str()),
+        Some(page_id.as_str())
+    );
+    assert_eq!(
+        question.page.as_ref().map(|p| p.title.as_str()),
+        Some("Worker Proposal")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chief_deliverable_artifact_and_casual_prose_offer_bounces_once() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::names::Adopted;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_chat::server::chat::{ChatCommand, Delivery, Origin as ChatOrigin, Whose};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_fold::ChatEventKind;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    // Reply-level detection: casual offers without '?' trigger; polite closings & status updates do not.
+    assert!(super::asks_in(
+        "Here is the deep dive. Say the word if you want me to kick off Layer 0 + Layer 1."
+    ));
+    assert!(super::asks_in(
+        "Plan is ready. Let me know if you want me to proceed with Option A."
+    ));
+    assert!(!super::asks_in(
+        "Shipped PR #412 and verified CI green. Let me know if you need anything else."
+    ));
+    assert!(!super::asks_in(
+        "Updated the config and ran clippy cleanly."
+    ));
+
+    let data = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        AddProjectParams::at(project_dir.path().to_owned()),
+    )
+    .await
+    .expect("project");
+    let project_path = core.workspaces().project_of(project_dir.path());
+
+    let spawn_mock_chat = |core: &Arc<Core>,
+                           agent_id: &str,
+                           name: &str,
+                           parent: Option<&str>|
+     -> (Arc<crate::server::chat::Chat>, Arc<StdMutex<Vec<String>>>) {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent_id,
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": project.path,
+                "title": name,
+                "permissionMode": "auto",
+                "asleep": false,
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+        core.names().adopt(
+            Adopted {
+                agent_id,
+                name,
+                project: project_path.clone(),
+                parent,
+                provider: "antigravity",
+                reports: parent.is_some(),
+                task: None,
+            },
+            ["chief".to_owned(), "lillie".to_owned()].into(),
+        );
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "antigravity".into(),
+            cwd: project.path.clone(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let mut inserted = core
+            .chats()
+            .insert(core, launch, ChatOrigin::default(), None)
+            .expect("chat inserted");
+        inserted.chat.mark_ready(ChatStart {
+            session_id: format!("ses-{agent_id}"),
+            capabilities: serde_json::Value::Null,
+            setup: serde_json::Value::Null,
+        });
+        let received: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen = received.clone();
+        let chat = inserted.chat.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = inserted.queue.recv().await {
+                if let ChatCommand::Letter { text, reply, .. } = cmd {
+                    seen.lock().unwrap().push(text);
+                    let _ = reply.send(Delivery::NewTurn);
+                }
+            }
+        });
+        (chat, received)
+    };
+
+    let (chief_chat, chief_letters) = spawn_mock_chat(&core, "chief", "Chief", None);
+    let (lillie_chat, _lillie_letters) = spawn_mock_chat(&core, "lillie", "Lillie", Some("chief"));
+    core.workspaces()
+        .set_chief(&project.id, "chief", 1)
+        .expect("set chief");
+
+    let record_reply = |chat: &Arc<crate::server::chat::Chat>, text: &str| {
+        chat.feed
+            .prompted(None, "update", &[], &[], Whose::PERSON, None);
+        chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            serde_json::json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": text },
+                },
+            }),
+        );
+        chat.feed
+            .emit(ChatEventKind::TurnCompleted, serde_json::json!({}));
+    };
+
+    // Worker creates a deliverable artifact (page_show).
+    let md_path = project_dir.path().join("deep-dive.md");
+    std::fs::write(&md_path, "# Deep Dive\n\nFindings.\n").unwrap();
+    let shown = crate::server::harness::pages::show_page(
+        &core,
+        HarnessRequest {
+            id: "w1".into(),
+            project: project_path.clone(),
+            agent_id: Some("lillie".into()),
+            method: "page.show".into(),
+            params: serde_json::json!({
+                "path": md_path.to_string_lossy(),
+                "title": "Tool Reliability Deep Dive",
+            }),
+        },
+    )
+    .await
+    .expect("page_show");
+    let page_id = shown["page"]["id"].as_str().expect("page id").to_owned();
+
+    // 1. Worker scratch/deliverable reply with casual offer MUST NOT trigger Chief prose-ask bounce.
+    record_reply(
+        &lillie_chat,
+        &format!(
+            "Draft ready: [Tool Reliability Deep Dive](sikemux://artifact/{page_id}). Say the word if you want me to dig deeper."
+        ),
+    );
+    assert_eq!(
+        super::escalation::prose_ask_candidate(&core, "lillie"),
+        None
+    );
+
+    // 2. Chief plain status update referencing artifact with no offer MUST NOT trigger.
+    record_reply(
+        &chief_chat,
+        &format!(
+            "Archived the notes in [Tool Reliability Deep Dive](sikemux://artifact/{page_id})."
+        ),
+    );
+    assert_eq!(super::escalation::prose_ask_candidate(&core, "chief"), None);
+
+    // 3. Chief referencing unlinked deliverable artifact with casual offer triggers DeliverableArtifact bounce ONCE.
+    record_reply(
+        &chief_chat,
+        &format!(
+            "@Lillie finished [Tool Reliability Deep Dive](sikemux://artifact/{page_id}). Say the word if you want me to kick off Layer 0 + Layer 1."
+        ),
+    );
+    assert!(matches!(
+        super::escalation::prose_ask_candidate(&core, "chief"),
+        Some(super::escalation::ProseAskBounce::DeliverableArtifact { page_id: ref id, .. }) if id == &page_id
+    ));
+    super::reply_read(&core, "chief");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        chief_letters.lock().unwrap().len(),
+        1,
+        "first turn end must bounce @Chief once"
+    );
+    assert!(chief_letters.lock().unwrap()[0].contains(&page_id));
+
+    // Second consecutive turn end without calling ask must NOT loop.
+    super::reply_read(&core, "chief");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        chief_letters.lock().unwrap().len(),
+        1,
+        "bounded 1-shot guard must not bounce a second time"
+    );
+
+    // Clean turn resets the 1-shot guard.
+    record_reply(&chief_chat, "All checks passed.");
+    super::reply_read(&core, "chief");
+
+    // 4. Once linked to an open ask, the guardrail does NOT fire.
+    super::ask(
+        &core,
+        &HarnessRequest {
+            id: "c1".into(),
+            project: project_path,
+            agent_id: Some("chief".into()),
+            method: "agent.ask".into(),
+            params: serde_json::json!({
+                "question": "Kick off Layer 0 + Layer 1?",
+                "page": page_id,
+                "choices": [{ "label": "Ship it" }],
+            }),
+        },
+    )
+    .await
+    .expect("chief ask");
+    record_reply(
+        &chief_chat,
+        &format!(
+            "Raised the ask for [Tool Reliability Deep Dive](sikemux://artifact/{page_id}). Say the word if you want changes."
+        ),
+    );
+    assert_eq!(super::escalation::prose_ask_candidate(&core, "chief"), None);
+}

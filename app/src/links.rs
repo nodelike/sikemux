@@ -6,6 +6,8 @@
 //! `sikemux://hosts/<host>` opens the Hosts page on that host, as the notch's alerts do.
 //! `sikemux://artifact/<page>` opens an artifact, as its row in Artifacts does, and with
 //! `?ask=<ask>` the one that ask links, as its card does.
+//! `sikemux://take-over/<ask>` takes over the live browser tab that ask hands over, as its
+//! card's Take over does, for the notch.
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
 //! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
@@ -79,7 +81,7 @@ fn hosts_link(link: &str) -> Option<String> {
 }
 
 /// The artifact a `sikemux://artifact/<page>` link names, and the ask it says links it.
-fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
     let url = Url::parse(link).ok()?;
     if url.scheme() != "sikemux" || url.host_str() != Some("artifact") {
         return None;
@@ -87,6 +89,20 @@ fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
     let page = url.path_segments()?.find(|part| !part.is_empty())?;
     let ask = url.query_pairs().find(|(key, _)| key == "ask");
     Some((page.to_owned(), ask.map(|(_, ask)| ask.into_owned())))
+}
+
+/// The ask a `sikemux://take-over/<ask>` link names.
+fn take_over_link(link: &str) -> Option<String> {
+    let url = Url::parse(link).ok()?;
+    if url.scheme() != "sikemux" || url.host_str() != Some("take-over") {
+        return None;
+    }
+    let ask = url.path_segments()?.find(|part| !part.is_empty())?;
+    Some(
+        percent_encoding::percent_decode_str(ask)
+            .decode_utf8_lossy()
+            .into_owned(),
+    )
 }
 
 /// The invite token a `sikemux://join#<token>` (or `?token=`) link carries.
@@ -151,13 +167,16 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
         return bench.open_task(id, cx);
     }
     if let Some(host) = hosts_link(link) {
-        return bench.open_hosts(Some(host).filter(|host| !host.is_empty()));
+        return bench.open_hosts(Some(host).filter(|host| !host.is_empty()), cx);
     }
     if let Some((page, ask)) = artifact_link(link) {
         return match ask.filter(|ask| bench.call_at(ask).is_some()) {
             Some(ask) => bench.open_call_page_on_its_desk(&ask, &page, cx),
             None => bench.open_page(&page, None, bench.target(), cx),
         };
+    }
+    if let Some(ask) = take_over_link(link) {
+        return bench.take_over_call_tab(&ask, cx);
     }
     if let Some(token) = join_link(link) {
         return bench.join_org_by_token(token, cx);

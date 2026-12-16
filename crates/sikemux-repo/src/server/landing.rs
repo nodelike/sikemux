@@ -3,7 +3,6 @@
 //! its branch, once an hour at most.
 
 use crate::server::repo_state::RepoParts;
-pub use sikemux_calls::landing::LandedMeansParams;
 pub use sikemux_calls::landing::SetLandedMeansParams;
 use std::collections::HashMap;
 use std::path::Path;
@@ -45,8 +44,7 @@ pub fn means_now(core: &Core, project: &str) -> LandedMeans {
     }
 }
 
-/// What counts as landed in `project`, for the Playbook.
-pub async fn landed_means(core: &Arc<Core>, project: String) -> CoreResult<LandedMeans> {
+async fn landed_means(core: &Arc<Core>, project: String) -> CoreResult<LandedMeans> {
     let core = core.clone();
     blocking(move || {
         let project = (core.repo_above().board_project_at)(&core, &project)?;

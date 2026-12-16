@@ -44,6 +44,11 @@ class ProviderSignInTest {
     private class StubSigner : DeviceSigner {
         override val key: String = "pub-key"
         override val name: String = "Pixel"
+        override val installationId: String? = null
+
+        override suspend fun replacedKeys(): List<String> = emptyList()
+
+        override suspend fun clearReplacedKeys(keys: List<String>) = Unit
 
         override suspend fun signRegistration(
             nonce: String,

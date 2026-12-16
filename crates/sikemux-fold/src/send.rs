@@ -2,10 +2,11 @@
 //! window of the latest rows for a client opening the chat, what a client
 //! coming back missed, and pages of earlier rows.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 use sikemux_markdown::{Doc, MarkdownOptions, MdChange, MdOp, Patch};
+use sikemux_wire::protocol::PermissionMode;
 
 use sikemux_view::chat::{
     ChatActivity, ChatChange, ChatConnection, ChatHead, ChatMessage, ChatPage, ChatPart, ChatRole,
@@ -36,7 +37,7 @@ const TYPED: MarkdownOptions = MarkdownOptions {
     ..ANSWER
 };
 
-fn reading(role: ChatRole) -> MarkdownOptions {
+pub(crate) fn reading(role: ChatRole) -> MarkdownOptions {
     match role {
         ChatRole::Assistant => ANSWER,
         ChatRole::User => TYPED,
@@ -755,6 +756,16 @@ impl Fold {
         (taken, all)
     }
 
+    /// Snapshot of the minimal fold metadata needed to fold history pages for `chatFind`
+    /// without holding the live chat mutex.
+    pub fn find_context(&self) -> FindContext {
+        FindContext {
+            permission_mode: self.head.permission_mode,
+            session_id: self.head.session_id.clone(),
+            reached_agents: self.reached_agents.clone(),
+        }
+    }
+
     /// The index of the event the fold's first row came from.
     pub fn floor(&self) -> Option<u64> {
         self.main.rows.first().map(|row| row.index)
@@ -1123,6 +1134,48 @@ impl Fold {
         }
         self.head.active_tool = self.active_tool();
     }
+}
+
+/// Minimal metadata snapshotted from a live [`Fold`] so full-session find can fold history
+/// slices outside the chat lock without building markdown ASTs, subagent rows, or JSON sizes.
+#[derive(Clone)]
+pub struct FindContext {
+    permission_mode: PermissionMode,
+    session_id: Option<String>,
+    reached_agents: HashSet<String>,
+}
+
+/// Folds `events` into the main-chat rows matching `wanted` for full-session find, nearest to
+/// the requested boundary first, without building markdown trees or running JSON serialization.
+pub fn rows_for_find(
+    events: &[(u64, ChatEvent)],
+    wanted: PageOf,
+    ask: Option<u64>,
+    ctx: &FindContext,
+) -> Vec<ChatMessage> {
+    let mut fold = Fold::new(ctx.permission_mode);
+    fold.head.session_id = ctx.session_id.clone();
+    fold.reached_agents = ctx.reached_agents.clone();
+    fold.answering(ask);
+    for (index, event) in events {
+        let at = event
+            .payload
+            .get("at")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        fold.apply(*index, event.kind, &event.payload, at);
+    }
+    let mut rows: Vec<ChatMessage> = fold
+        .main
+        .rows
+        .into_iter()
+        .filter(|row| wanted.keeps(row.index))
+        .map(|row| row.msg)
+        .collect();
+    if matches!(wanted, PageOf::Before(_)) {
+        rows.reverse();
+    }
+    rows
 }
 
 /// Where a turn starts: a prompt, or a message the agent began a turn with

@@ -108,6 +108,24 @@ describe("registering a device", () => {
     ).toBe(1);
   });
 
+  it("handles concurrent registrations of the same new device key", async () => {
+    const token = await sessionToken("user_a");
+    const phone = newDevice();
+    const [first, second] = await Promise.all([
+      registration(phone, "user_a", token),
+      registration(phone, "user_a", token),
+    ]);
+    const responses = await Promise.all([
+      call("/v1/devices", token, { method: "POST", json: first }),
+      call("/v1/devices", token, { method: "POST", json: second }),
+    ]);
+    expect(responses.map((r) => r.status).sort()).toEqual([200, 201]);
+    expect(
+      (await database.pool.query("select count(*)::int as n from devices"))
+        .rows[0].n,
+    ).toBe(1);
+  });
+
   it("refuses a key another account registered", async () => {
     const mac = newDevice();
     const first = await sessionToken("user_a");
@@ -317,6 +335,151 @@ describe("removing a device", () => {
       "DeviceList",
     );
     expect(list.devices).toHaveLength(1);
+  });
+});
+
+describe("replacing duplicate client devices", () => {
+  const installA = "a".repeat(64);
+  const installB = "b".repeat(64);
+
+  it("removes retired keys passed in replaces without touching other phones", async () => {
+    const token = await sessionToken("user_a");
+    const oldXiaomi = newDevice();
+    const otherPhone = newDevice();
+    await call("/v1/devices", token, {
+      method: "POST",
+      json: await registration(oldXiaomi, "user_a", token, {
+        platform: "android",
+        name: "Xiaomi 25098PN5AC",
+      }),
+    });
+    await call("/v1/devices", token, {
+      method: "POST",
+      json: await registration(otherPhone, "user_a", token, {
+        platform: "android",
+        name: "Pixel 9 Pro",
+      }),
+    });
+
+    const rotatedXiaomi = newDevice();
+    const res = await call("/v1/devices", token, {
+      method: "POST",
+      json: await registration(rotatedXiaomi, "user_a", token, {
+        platform: "android",
+        name: "Xiaomi 17 Pro",
+        replaces: [oldXiaomi.key],
+      }),
+    });
+    expect(res.status).toBe(201);
+
+    const list = await body(await call("/v1/devices", token), "DeviceList");
+    expect(list.devices.map((d) => d.key).sort()).toEqual(
+      [otherPhone.key, rotatedXiaomi.key].sort(),
+    );
+
+    const events = await database.pool.query<{
+      type: string;
+      subject: string;
+      reason: string | null;
+    }>("select type, subject, reason from events order by id");
+    expect(events.rows).toContainEqual({
+      type: "device.revoked",
+      subject: oldXiaomi.key,
+      reason: "signed_out",
+    });
+
+    const removed = await database.pool.query<{
+      reason: string;
+      clerk_retry_at: Date | null;
+    }>("select reason, clerk_retry_at from removed_devices where key = $1", [
+      oldXiaomi.key,
+    ]);
+    expect(removed.rows).toEqual([
+      { reason: "signed_out", clerk_retry_at: null },
+    ]);
+  });
+
+  it("replaces a prior entry with the same installationId after reinstall", async () => {
+    const token = await sessionToken("user_a");
+    const first = newDevice();
+    const secondPhone = newDevice();
+    await call("/v1/devices", token, {
+      method: "POST",
+      json: await registration(first, "user_a", token, {
+        platform: "android",
+        name: "Xiaomi 17 Pro",
+        installationId: installA,
+      }),
+    });
+    await call("/v1/devices", token, {
+      method: "POST",
+      json: await registration(secondPhone, "user_a", token, {
+        platform: "android",
+        name: "Pixel 9 Pro",
+        installationId: installB,
+      }),
+    });
+
+    const reinstalled = newDevice();
+    const res = await call("/v1/devices", token, {
+      method: "POST",
+      json: await registration(reinstalled, "user_a", token, {
+        platform: "android",
+        name: "Xiaomi 17 Pro",
+        installationId: installA,
+      }),
+    });
+    expect(res.status).toBe(201);
+
+    const list = await body(await call("/v1/devices", token), "DeviceList");
+    expect(list.devices.map((d) => d.key).sort()).toEqual(
+      [secondPhone.key, reinstalled.key].sort(),
+    );
+  });
+
+  it("never removes another user's device, another platform, or a host", async () => {
+    const tokenA = await sessionToken("user_a");
+    const tokenB = await sessionToken("user_b");
+    const userBPhone = newDevice();
+    const userAIphone = newDevice();
+    const userAMac = newDevice();
+
+    await call("/v1/devices", tokenB, {
+      method: "POST",
+      json: await registration(userBPhone, "user_b", tokenB, {
+        platform: "android",
+        name: "Other User Phone",
+        installationId: installA,
+      }),
+    });
+    await call("/v1/devices", tokenA, {
+      method: "POST",
+      json: await registration(userAIphone, "user_a", tokenA, {
+        platform: "ios",
+        name: "iPhone",
+        installationId: installA,
+      }),
+    });
+    await harness.signInMac(app, "user_a", { device: userAMac });
+
+    const userAAndroid = newDevice();
+    const res = await call("/v1/devices", tokenA, {
+      method: "POST",
+      json: await registration(userAAndroid, "user_a", tokenA, {
+        platform: "android",
+        name: "Xiaomi 17 Pro",
+        replaces: [userBPhone.key, userAIphone.key, userAMac.key],
+        installationId: installA,
+      }),
+    });
+    expect(res.status).toBe(201);
+
+    const listA = await body(await call("/v1/devices", tokenA), "DeviceList");
+    expect(listA.devices.map((d) => d.key).sort()).toEqual(
+      [userAIphone.key, userAMac.key, userAAndroid.key].sort(),
+    );
+    const listB = await body(await call("/v1/devices", tokenB), "DeviceList");
+    expect(listB.devices.map((d) => d.key)).toEqual([userBPhone.key]);
   });
 });
 

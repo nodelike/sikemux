@@ -219,38 +219,6 @@ fn bump(repo_key: &str, paths: Option<&[String]>) {
     bump_locked(&mut generations, repo_key, paths);
 }
 
-/// A change the core made itself, counted now so the next read sees it
-/// rather than waiting for the watcher to report it.
-pub fn note_own_change(repo_key: &str, paths: Option<&[String]>) {
-    let mut generations = generations();
-    let target = Path::new(repo_key);
-    let affected: Vec<(String, Option<Vec<String>>)> = generations
-        .repos
-        .keys()
-        .filter_map(|watched| {
-            let rel = target.strip_prefix(Path::new(watched)).ok()?;
-            let mapped = if rel.as_os_str().is_empty() {
-                paths.map(|p| p.to_vec())
-            } else {
-                let mut parts = Vec::new();
-                for component in rel.components() {
-                    let name = component.as_os_str().to_str()?;
-                    if should_skip_dir(name) {
-                        return None;
-                    }
-                    parts.push(name);
-                }
-                let prefix = parts.join("/");
-                paths.map(|p| p.iter().map(|item| format!("{prefix}/{item}")).collect())
-            };
-            Some((watched.clone(), mapped))
-        })
-        .collect();
-    for (key, mapped) in affected {
-        bump_locked(&mut generations, &key, mapped.as_deref());
-    }
-}
-
 /// Tells the projects at one watched folder, by the names they were followed
 /// under, what moved inside it: the paths, `.git` among them for its git
 /// state, or none for anything.
@@ -315,6 +283,34 @@ impl Watches {
                 }
                 Err(error) => eprintln!("sikemux core: {key} goes unwatched: {error}"),
             }
+        }
+    }
+
+    /// Drops any active watcher covering `prefix` or a folder under it.
+    pub fn unwatch_prefix(&self, prefix: &Path) {
+        let mut watched = self.0.locked();
+        let canonical = sikemux_process::files::real_path(prefix).ok();
+        let matches = |candidate: &Path| {
+            candidate.starts_with(prefix)
+                || canonical
+                    .as_deref()
+                    .is_some_and(|real| candidate.starts_with(real))
+        };
+        let keys: Vec<String> = watched
+            .iter()
+            .filter(|(key, repo)| {
+                matches(Path::new(key))
+                    || repo
+                        .projects
+                        .locked()
+                        .iter()
+                        .any(|project| matches(Path::new(project)))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            watched.remove(&key);
+            generations().repos.remove(&key);
         }
     }
 }

@@ -6,7 +6,6 @@ pub enum CliInstallState {
     Unavailable,
     NotInstalled,
     Installed,
-    /// Only on Windows, where the command is a copy that a newer build replaces.
     Outdated,
     Conflict,
 }

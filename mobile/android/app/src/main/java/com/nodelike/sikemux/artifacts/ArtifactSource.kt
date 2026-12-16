@@ -8,6 +8,8 @@ import com.nodelike.sikemux.core.PageAssetParams
 import com.nodelike.sikemux.core.PageHtml
 import com.nodelike.sikemux.core.PageParams
 import com.nodelike.sikemux.core.PageShare
+import com.nodelike.sikemux.core.PageVersions
+import com.nodelike.sikemux.core.PageVersionsParams
 import com.nodelike.sikemux.core.PagesParams
 import com.nodelike.sikemux.core.PhoneCall
 import com.nodelike.sikemux.core.PinPageParams
@@ -35,6 +37,11 @@ interface ArtifactSource {
         length: Long,
         timeoutMs: Long,
     ): PageAsset = throw UnsupportedOperationException("pageAsset is not implemented by this source")
+
+    suspend fun versions(
+        core: String,
+        id: String,
+    ): PageVersions = throw UnsupportedOperationException("pageVersions is not implemented by this source")
 
     suspend fun pin(
         core: String,
@@ -94,6 +101,11 @@ class HubArtifactSource(
             PageAssetParams(id = id, asset = asset, offset = offset, length = length),
             timeoutMs,
         )
+
+    override suspend fun versions(
+        core: String,
+        id: String,
+    ): PageVersions = connection(core).call(PhoneCall.PageVersions, PageVersionsParams(id = id))
 
     override suspend fun pin(
         core: String,

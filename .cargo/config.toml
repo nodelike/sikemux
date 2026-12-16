@@ -3,3 +3,8 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# ARM64 Machine Outliner at -Oz replaces repeated instruction sequences with unique
+# PC-relative `bl` stubs, shrinking raw text but inflating the LZMA ULMO DMG by ~1.3 MB.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "llvm-args=-enable-machine-outliner=never"]

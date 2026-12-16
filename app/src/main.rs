@@ -1,17 +1,21 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use gpui_kit::{
-    px, size, AppContext, Bounds, Styled, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions,
-};
+use gpui_kit::{px, size, AppContext, Styled, TitlebarOptions, WindowDecorations, WindowOptions};
 use sikemux_gpui::{
-    console, core, icons, memory, theme, window_buttons_at, workbench, WINDOW_SIZE,
+    console, core, icons, memory, theme, window_bounds, window_buttons_at, workbench,
 };
 use sikemux_hostkit::crash_reports::{self, Process};
 
 fn main() {
     #[cfg(target_os = "linux")]
     hand_cli_to_core();
+    #[cfg(target_os = "linux")]
+    forget_stale_appimage_runtime();
+    #[cfg(unix)]
+    {
+        sikemux_process::files::forget_stale_tmpdir();
+        sikemux_process::files::raise_open_file_limit();
+    }
     #[cfg(windows)]
     start_core_at_sign_in();
     let began = std::time::SystemTime::now();
@@ -47,10 +51,14 @@ fn main() {
         let behind = std::env::var_os(sikemux_process::vars::LAUNCH_BEHIND).is_some();
         #[cfg(feature = "drive")]
         let behind = behind || sikemux_gpui::drive::stays_behind();
-        let bounds = initial_window_bounds(cx);
+        let initial = window_bounds::initial_window(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(860.), px(540.))),
+            window_bounds: Some(initial.bounds),
+            display_id: initial.display_id,
+            window_min_size: Some(size(
+                px(window_bounds::MIN_WINDOW_SIZE.0),
+                px(window_bounds::MIN_WINDOW_SIZE.1),
+            )),
             titlebar: Some(TitlebarOptions {
                 title: Some("Sikemux".into()),
                 appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
@@ -67,6 +75,7 @@ fn main() {
             cx.new(|cx| workbench::Workbench::new(link, window, cx))
         })
         .expect("window opens");
+        window_bounds::follow(window, &bench, initial.saved, cx);
         // GPUI Kit's root fills the window with its theme's background, over the ground
         // that the panes' grain and picture paint on. The shell sets that ground itself.
         if let Some(root) = window.downcast::<gpui_kit::base::Root>() {
@@ -106,30 +115,6 @@ fn x11_session() -> gpui_kit::GraphicalEnvironment {
     session
 }
 
-fn initial_window_bounds(cx: &gpui_kit::App) -> Bounds<gpui_kit::Pixels> {
-    let desired = size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1));
-    let desired = if cfg!(target_os = "macos") {
-        desired
-    } else {
-        cx.primary_display().map_or(desired, |display| {
-            // Reserve room for window borders (and Linux server-side titlebars) so GPUI's
-            // client-to-window expansion does not push the top above y = 0 on small or 150% DPI displays.
-            let frame = if cfg!(target_os = "windows") {
-                size(px(24.), px(16.))
-            } else {
-                size(px(24.), px(48.))
-            };
-            let visible = display.visible_bounds().size;
-            let max_client = size(
-                (visible.width - frame.width).max(px(1.)),
-                (visible.height - frame.height).max(px(1.)),
-            );
-            desired.min(&max_client)
-        })
-    };
-    Bounds::centered(None, desired, cx)
-}
-
 /// Windows' Run entry starts the app, not the core, so a console window does not open at
 /// sign-in; started that way, the app starts what keeps the core up and exits without a window.
 #[cfg(windows)]
@@ -163,4 +148,40 @@ fn hand_cli_to_core() {
     let error = std::process::Command::new(core).args(args).exec();
     eprintln!("sikemux: could not run the core: {error}");
     std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
+fn forget_stale_appimage_runtime() {
+    let Ok(appdir) = std::env::var("APPDIR") else {
+        return;
+    };
+    if appdir.is_empty() {
+        return;
+    }
+    let appdir_path = std::path::Path::new(&appdir);
+    let inside_appdir = std::env::current_exe().ok().is_some_and(|exe| {
+        let exe_str = exe.to_string_lossy();
+        let clean = std::path::Path::new(exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str));
+        clean.starts_with(appdir_path)
+            || sikemux_process::files::real_path(appdir_path)
+                .ok()
+                .is_some_and(|canon| clean.starts_with(canon))
+    });
+    if inside_appdir {
+        return;
+    }
+    let added = format!("{appdir}/usr/share:/usr/share:");
+    if let Some(theirs) = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .and_then(|dirs| dirs.strip_prefix(&added).map(str::to_owned))
+    {
+        if theirs.is_empty() {
+            std::env::remove_var("XDG_DATA_DIRS");
+        } else {
+            std::env::set_var("XDG_DATA_DIRS", theirs);
+        }
+    }
+    for name in sikemux_process::vars::APPIMAGE_RUNTIME {
+        std::env::remove_var(name);
+    }
 }

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +41,14 @@ pub struct Gated {
     pub method: String,
     pub check: String,
     pub bypass_in_yolo: bool,
+}
+
+/// Signs requests to the Sikemux accounts API as the signed-in host.
+pub trait HostApiSigner: Send + Sync {
+    /// Base origin of the accounts API this host is signed in to, if any.
+    fn api_origin(&self) -> Option<String>;
+    /// Signs `(method, path_and_query, body)` and returns `(authorization_header, body_sha256_hex)`.
+    fn sign(&self, method: &str, path: &str, body: &[u8]) -> Result<(String, String), String>;
 }
 
 pub trait Plugins: Send + Sync {
@@ -111,6 +120,8 @@ pub trait Plugins: Send + Sync {
     fn is_remote_mcp(&self, _plugin: &str) -> bool {
         false
     }
+    /// Provides the signed-in host signer for authenticated calls to the Sikemux API.
+    fn set_host_api_signer(&self, _signer: Arc<dyn HostApiSigner>) {}
 }
 
 /// The plugins the binary that runs the core provides. They live as long as

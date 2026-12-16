@@ -71,29 +71,32 @@ struct StoryDeckView: View {
                     }
 
                 if !watchOnly {
-                    VStack(spacing: 8) {
-                        if hasPrimary && !composerExpanded {
-                            StoryPrimaryActionButton(
-                                label: primaryLabel,
-                                enabled: canAnswer && !draft.sending,
-                                onCommit: { commitPrimary(core: core, call: call, draft: draft) }
-                            )
-                            .padding(.horizontal, 12)
+                    if WorkCallRules.isWorkCall(call) {
+                        WorkCallDock(
+                            core: core, call: call, draft: draft, canAnswer: canAnswer,
+                            onCommitOption: { WorkCallRules.commit(core: core, call: call, draft: draft, option: $0) }
+                        )
+                    } else {
+                        VStack(spacing: 8) {
+                            if hasPrimary && !composerExpanded {
+                                StoryPrimaryActionButton(
+                                    label: primaryLabel,
+                                    enabled: canAnswer && !draft.sending,
+                                    onCommit: { commitPrimary(core: core, call: call, draft: draft) }
+                                )
+                                .padding(.horizontal, 12)
+                            }
+                            if CallWords.hasAskerAgent(call) {
+                                StoryDeckComposerBar(
+                                    core: core, call: call, draft: draft, canAnswer: canAnswer,
+                                    problem: draft.sending ? nil : refused, report: { refused = $0 },
+                                    onExpandedChange: { composerExpanded = $0 }
+                                )
+                            }
                         }
-                        if CallWords.hasAskerAgent(call) {
-                            StoryDeckComposerBar(
-                                core: core,
-                                call: call,
-                                draft: draft,
-                                canAnswer: canAnswer,
-                                problem: draft.sending ? nil : refused,
-                                report: { refused = $0 },
-                                onExpandedChange: { composerExpanded = $0 }
-                            )
-                        }
+                        .padding(.top, 6)
+                        .padding(.bottom, CallWords.hasAskerAgent(call) ? 0 : 8)
                     }
-                    .padding(.top, 6)
-                    .padding(.bottom, CallWords.hasAskerAgent(call) ? 0 : 8)
                 }
             } else {
                 if onBack != nil || availablePlaybookCore != nil {
@@ -237,35 +240,32 @@ struct StoryDeckView: View {
         return GeometryReader { geo in
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
-                    StoryDeckMetaRow(
-                        core: core,
-                        call: call,
-                        canSnooze: canAnswer && !call.snoozed,
-                        onOpenChat: {
-                            Haptics.tap()
-                            AgentChat.open(core: core, agent: CallWords.desk(call)) { failure = $0 }
-                        },
-                        onSnooze: { snoozeOpen = true }
-                    )
-                    StoryDeckHero(
-                        core: core,
-                        call: call,
-                        explicitChoice: draft.explicitChosen,
-                        canAnswer: canAnswer,
-                        onTakeOverTab: { takeoverOpen = true },
-                        onOpenFrontTab: { tab in frontTab = tab },
-                        onSelectOption: { optionId in
-                            Haptics.select()
-                            draft.chooseExplicit(optionId, in: call)
-                        }
-                    )
-                    let hasTiles = !call.options.isEmpty
-                    questionSection(parsed: parsed, callCrew: callCrew, headlineOnly: hasTiles)
-                    if hasTiles {
-                        optionsGroup(call: call, draft: draft, canAnswer: canAnswer)
-                    }
-                    if StoryDeckRules.hasWhyContent(call, parsed: parsed) {
-                        whyRow(call: call, parsed: parsed)
+                    if WorkCallRules.isWorkCall(call) {
+                        WorkCallCardBody(
+                            core: core, call: call, canSnooze: canAnswer && !call.snoozed,
+                            onSnooze: { snoozeOpen = true }
+                        )
+                    } else {
+                        StoryDeckMetaRow(
+                            core: core, call: call, canSnooze: canAnswer && !call.snoozed,
+                            onOpenChat: {
+                                Haptics.tap()
+                                AgentChat.open(core: core, agent: CallWords.desk(call)) { failure = $0 }
+                            },
+                            onSnooze: { snoozeOpen = true }
+                        )
+                        StoryDeckHero(
+                            core: core, call: call, explicitChoice: draft.explicitChosen, canAnswer: canAnswer,
+                            onTakeOverTab: { takeoverOpen = true }, onOpenFrontTab: { tab in frontTab = tab },
+                            onSelectOption: { optionId in
+                                Haptics.select()
+                                draft.chooseExplicit(optionId, in: call)
+                            }
+                        )
+                        let hasTiles = !call.options.isEmpty
+                        questionSection(parsed: parsed, callCrew: callCrew, headlineOnly: hasTiles)
+                        if hasTiles { optionsGroup(call: call, draft: draft, canAnswer: canAnswer) }
+                        if StoryDeckRules.hasWhyContent(call, parsed: parsed) { whyRow(call: call, parsed: parsed) }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -409,11 +409,7 @@ struct StoryDeckView: View {
     }
 
     private func commitPrimary(
-        core: String,
-        call: PersonCall,
-        draft: CallDraft,
-        optionOverride: String? = nil,
-        useUndo: Bool? = nil
+        core: String, call: PersonCall, draft: CallDraft, optionOverride: String? = nil, useUndo: Bool? = nil
     ) {
         let option =
             optionOverride.flatMap { id in call.options.first { $0.id == id } }
@@ -422,14 +418,9 @@ struct StoryDeckView: View {
         let note = draft.typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let params = AnswerCallParams(id: call.id, option: option.id, note: note.isEmpty ? nil : note)
         let summary = "Picked: \(StoryDeckRules.shortLabel(option))"
-        let shouldUndo = useUndo ?? StoryDeckRules.answersWithUndo(call)
-        if shouldUndo {
+        if useUndo ?? StoryDeckRules.answersWithUndo(call) {
             StoryDeckSession.shared.commitWithUndo(
-                core: core,
-                call: call,
-                params: params,
-                summary: summary,
-                attachments: draft.attachments
+                core: core, call: call, params: params, summary: summary, attachments: draft.attachments
             )
         } else {
             StoryDeckSession.shared.recordImmediate(core: core, call: call, summary: summary)

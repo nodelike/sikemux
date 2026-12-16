@@ -275,6 +275,9 @@ impl Looks {
                     })
                 },
             )),
+            link_title: Some(Rc::new(|title, window, cx| {
+                crate::ui::tooltip(title)(window, cx)
+            })),
             link_icon: Some(Rc::new(|href: &str, size, cx: &mut App| {
                 let mark = link::service_mark(href)?;
                 Some(crate::ui::picture(
@@ -292,8 +295,8 @@ impl Looks {
             image: Some(Rc::new({
                 let (bench, dark, files, asks) =
                     (bench.clone(), t.dark, files.clone(), asks.clone());
-                move |pic: &gpui_transcript::Picture, _: &mut Window, cx: &mut App| {
-                    content::image(pic.themed(dark), &files, &bench, &asks, cx)
+                move |pic: &gpui_transcript::Picture, _: &str, _: &mut Window, cx: &mut App| {
+                    content::image(pic.themed(dark), &files, &bench, &asks, None, cx)
                 }
             })),
             picture_size: Some(Rc::new({

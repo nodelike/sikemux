@@ -79,49 +79,64 @@ internal fun StoryDeckCardBody(
                     }.verticalScroll(rememberScrollState())
                     .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
         ) {
-            StoryDeckMetaRow(
-                call = call,
-                crew = crew,
-                nowMs = nowMs,
-                canSnooze = canAnswer && !call.snoozed,
-                onOpenChat = onOpenChat,
-                onSnooze = onOpenSnooze,
-            )
-            StoryDeckHero(
-                hub = hub,
-                core = core,
-                call = call,
-                crew = crew,
-                explicitChoice = draft.explicitChosen,
-                canAnswer = canAnswer,
-                hostFiles = hostFiles,
-                onOpenArtifact = onOpenArtifact,
-                onTakeOverTab = onTakeOverTab,
-                onOpenFrontTab = onOpenFrontTab,
-                onOpenLink = onOpenLink,
-                onSelectOption = onSelectOption,
-            )
-            val hasTiles = StoryDeckRules.hasOptionTiles(call)
-            StoryDeckQuestionSection(
-                parsed = parsed,
-                headlineOnly = hasTiles,
-                crew = crew,
-                onOpenLink = onOpenLink,
-                onOpenAgent = onOpenAgent,
-            )
-            if (hasTiles) {
-                StoryDeckOptionsGroup(
+            if (WorkCallRules.isWorkCall(call)) {
+                WorkCallCardBody(
+                    core = core,
                     call = call,
-                    draft = draft,
+                    crew = crew,
+                    nowMs = nowMs,
+                    canSnooze = canAnswer && !call.snoozed,
+                    hostFiles = hostFiles,
+                    onSnooze = onOpenSnooze,
+                    onOpenArtifact = onOpenArtifact,
+                    onOpenLink = onOpenLink,
+                    onOpenAgent = onOpenAgent,
+                )
+            } else {
+                StoryDeckMetaRow(
+                    call = call,
+                    crew = crew,
+                    nowMs = nowMs,
+                    canSnooze = canAnswer && !call.snoozed,
+                    onOpenChat = onOpenChat,
+                    onSnooze = onOpenSnooze,
+                )
+                StoryDeckHero(
+                    hub = hub,
+                    core = core,
+                    call = call,
+                    crew = crew,
+                    explicitChoice = draft.explicitChosen,
+                    canAnswer = canAnswer,
+                    hostFiles = hostFiles,
+                    onOpenArtifact = onOpenArtifact,
+                    onTakeOverTab = onTakeOverTab,
+                    onOpenFrontTab = onOpenFrontTab,
+                    onOpenLink = onOpenLink,
                     onSelectOption = onSelectOption,
                 )
-            }
-            if (StoryDeckRules.hasWhyContent(call, parsed)) {
-                StoryDeckWhyRow(
-                    call = call,
+                val hasTiles = StoryDeckRules.hasOptionTiles(call)
+                StoryDeckQuestionSection(
                     parsed = parsed,
-                    onOpenWhy = onOpenWhy,
+                    headlineOnly = hasTiles,
+                    crew = crew,
+                    onOpenLink = onOpenLink,
+                    onOpenAgent = onOpenAgent,
                 )
+                if (hasTiles) {
+                    StoryDeckOptionsGroup(
+                        call = call,
+                        draft = draft,
+                        onSelectOption = onSelectOption,
+                    )
+                }
+                if (StoryDeckRules.hasWhyContent(call, parsed)) {
+                    StoryDeckWhyRow(
+                        call = call,
+                        parsed = parsed,
+                        onOpenWhy = onOpenWhy,
+                    )
+                }
             }
         }
     }

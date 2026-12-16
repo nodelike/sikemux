@@ -111,7 +111,11 @@ commands! {
     };
     FocusFiles = "window.files" opens |bench, _, cx| bench.focus_files(cx);
     FocusAgents = "window.agents" opens Workbench::focus_agents;
-    FocusHosts = "window.hosts" opens |bench, _, _| bench.open_hosts(None);
+    FocusHosts = "window.hosts" opens |bench, _, cx| bench.open_hosts(None, cx);
+    /// Every agent on every host, as a wall or a map.
+    FocusSwarm = "window.swarm" opens |bench, _, cx| bench.open_swarm(cx);
+    /// Stops every agent on every host, or lets them work again.
+    ToggleFreeze = "swarm.freeze" acts |bench, _, cx| bench.toggle_freeze(cx);
     FocusPlaybook = "window.playbook" opens |bench, _, _| bench.open_playbook();
     /// The pages agents showed in the project in front, on the tab rail.
     FocusPages = "window.pages" opens |bench, _, cx| bench.open_rail_on(sikemux_view::prefs::TabRailPage::Pages, cx);
@@ -140,7 +144,6 @@ commands! {
     OpenPlace = "session.open" acts |bench, window, cx| {
         bench.toggle_picker(crate::pickers::picker::Picking::Both, window, cx)
     };
-    NewTab = "palette.newTab" acts |bench, window, cx| bench.toggle_new_tab(window, cx);
     OpenMod = "palette.mods" acts |bench, window, cx| bench.toggle_mods_palette(window, cx);
     SwitchTheme = "theme.switch" acts |bench, window, cx| bench.toggle_theme_palette(window, cx);
     OpenFile = "palette.files" (OverModals) acts |bench, window, cx| {
@@ -249,6 +252,10 @@ commands! {
     QuitAndStopEverything = "app.quitAndStopEverything" acts |bench, _, _| {
         let _ = bench.asks.send(Ask::Shutdown);
     };
+    /// The sheet a bug report is written in, before it is filed on the public tracker.
+    ReportBug = "support.reportBug" opens |bench, window, cx| {
+        crate::screens::bug_report::open(bench, Default::default(), window, cx)
+    };
 }
 
 /// What the window runs that takes more than its name, or needs only the window.
@@ -288,6 +295,9 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::pairing::install(cx);
     crate::editor::install(cx);
     crate::settings::install(cx);
+    crate::hosts::page::install(cx);
+    crate::pages::library::install(cx);
+    crate::swarm::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);
     crate::chat::model_picker::install(cx);

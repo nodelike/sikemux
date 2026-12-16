@@ -30,18 +30,20 @@ use crate::workbench::actions::{TextSizeDecrease, TextSizeIncrease, TextSizeRese
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::call;
 use sikemux_calls::open_files::ShowFiles;
-use sikemux_git::files::FileReadParams;
-use sikemux_git::files::FileWriteParams;
+use sikemux_view::files::FileReadParams;
+use sikemux_view::files::FileWriteParams;
 use sikemux_wire::protocol::ErrorKind;
 
 mod blame;
 mod copies;
+pub(crate) mod deck;
 mod gutter;
 mod insights;
 mod lsp;
 
 pub(crate) use lsp::{allow as allow_language_servers, allowed as language_servers_allowed};
 pub(crate) mod preview;
+mod sheet;
 mod viewer;
 
 /// Opens a file in the editor with the cursor at a line, counted from 0, and
@@ -80,6 +82,8 @@ const MAX_PEEKED: usize = 300;
 
 pub fn install(cx: &mut App) {
     preview::install(cx);
+    sheet::install(cx);
+    deck::install(cx);
     crate::ui::find_bar::install(cx);
     let save = if cfg!(target_os = "macos") {
         "cmd-s"
@@ -156,6 +160,10 @@ pub struct Editors {
     viewers: HashMap<FileKey, viewer::Viewer>,
     /// What language servers failed with that the person was told, so each is said once.
     lsp_said: HashSet<String>,
+    /// Languages the core knows how to serve, read once per connection.
+    lsp_languages: Option<HashSet<String>>,
+    /// Languages whose server binary is not installed on this host.
+    lsp_missing: HashSet<String>,
     /// Languages whose server the core is installing.
     lsp_installing: HashSet<String>,
     copies: copies::Copies,
@@ -181,7 +189,7 @@ struct Document {
     peek: Option<Peek>,
     /// The selection ⌘D started from, and where the match it last added ends.
     next_match: Option<(std::ops::Range<usize>, usize)>,
-    /// Whether it shows its text or, for markdown, DBML and HTML, how it reads, and that
+    /// Whether it shows its text or, for markdown, DBML, HTML and tables, how it reads, and that
     /// rendering.
     mode: preview::Mode,
     rendered: Option<Rendered>,
@@ -202,6 +210,10 @@ enum Rendered {
     Diagram(Entity<diagram::Diagram>),
     /// None once WebKit would not make the page's view.
     Page(Option<crate::page_view::View>),
+    Table {
+        table: Entity<gpui_kit::component::table::TableState<sheet::Sheet>>,
+        _events: Subscription,
+    },
 }
 
 impl Document {
@@ -211,6 +223,14 @@ impl Document {
             _ => None,
         }
     }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.dirty
+            || matches!(
+                &self.rendered,
+                Some(Rendered::Table { table, .. }) if sheet::has_unsaved_edit(table.read(cx), cx)
+            )
+    }
 }
 
 #[derive(Clone)]
@@ -218,8 +238,6 @@ enum Notice {
     Failed(String),
     /// The disk moved on under unsaved edits; reloading drops them.
     Conflict(String),
-    /// Whether the language servers of the project, by its folder, may run.
-    Trust(String),
 }
 
 impl Editors {
@@ -229,7 +247,7 @@ impl Editors {
         (self.open.iter())
             .map(|(key, document)| {
                 let line = document.state.read(cx).cursor_position().line + 1;
-                (key.path.clone(), line, document.dirty)
+                (key.path.clone(), line, document.is_dirty(cx))
             })
             .collect()
     }
@@ -239,12 +257,17 @@ impl Editors {
         (self.open.iter()).any(|(key, document)| {
             key.path == path
                 && (document.state.read(cx).focus_handle(cx).is_focused(window)
-                    || document.preview_focus.contains_focused(window, cx))
-        })
+                    || document.preview_focus.contains_focused(window, cx)
+                    || matches!(&document.rendered, Some(Rendered::Table { table, .. })
+                        if table.focus_handle(cx).contains_focused(window, cx)))
+        }) || (self.viewers.iter())
+            .any(|(key, viewer)| key.path == path && viewer.has_keys(window, cx))
     }
 
-    pub fn is_dirty(&self, key: &FileKey) -> bool {
-        self.open.get(key).is_some_and(|document| document.dirty)
+    pub fn is_dirty(&self, key: &FileKey, cx: &App) -> bool {
+        self.open
+            .get(key)
+            .is_some_and(|document| document.is_dirty(cx))
     }
 
     /// The files under `root` on `place` with changes not saved.
@@ -252,10 +275,11 @@ impl Editors {
         &'a self,
         place: &'a Place,
         root: &'a Path,
+        cx: &'a App,
     ) -> impl Iterator<Item = &'a Path> + 'a {
         (self.open.iter())
             .filter(move |(key, document)| {
-                document.dirty && key.place == *place && key.path.starts_with(root)
+                document.is_dirty(cx) && key.place == *place && key.path.starts_with(root)
             })
             .map(|(key, _)| key.path.as_path())
     }
@@ -267,6 +291,43 @@ impl Editors {
             .filter(|key| key.place == *place)
             .map(|key| key.path.to_string_lossy().into_owned())
             .collect()
+    }
+
+    pub(crate) fn deck_share_of(
+        &self,
+        key: &FileKey,
+    ) -> Option<&sikemux_view::chat::DeliverableShare> {
+        self.viewers.get(key)?.share_of()
+    }
+
+    pub(crate) fn set_deck_share(
+        &mut self,
+        key: &FileKey,
+        share: Option<sikemux_view::chat::DeliverableShare>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewer) = self.viewers.get_mut(key) {
+            viewer.set_share(share);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn deck_share_busy(&self, key: &FileKey) -> bool {
+        self.viewers
+            .get(key)
+            .is_some_and(viewer::Viewer::share_busy)
+    }
+
+    pub(crate) fn set_deck_share_busy(
+        &mut self,
+        key: &FileKey,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewer) = self.viewers.get_mut(key) {
+            viewer.set_share_busy(busy);
+            cx.notify();
+        }
     }
 }
 
@@ -312,8 +373,13 @@ pub fn pane(
                 return;
             };
             let look = preview::look(&focused.path);
-            match document.mode {
-                preview::Mode::Preview
+            let table = match &document.rendered {
+                Some(Rendered::Table { table, .. }) => Some(table.clone()),
+                _ => None,
+            };
+            match (document.mode, table) {
+                (preview::Mode::Preview, Some(table)) => table.focus_handle(cx).focus(window, cx),
+                (preview::Mode::Preview, None)
                     if matches!(look, Some(preview::Look::Markdown | preview::Look::Page)) =>
                 {
                     document.preview_focus.clone().focus(window, cx)
@@ -491,6 +557,9 @@ pub fn pane(
                 .flex_1()
                 .min_h_0(),
             ),
+            (preview::Mode::Preview, Some(Rendered::Table { table, .. })) => {
+                pane.child(sheet::view(table))
+            }
             (preview::Mode::Preview, Some(Rendered::Diagram(diagram))) => pane.child(
                 div().flex_1().min_h_0().child(
                     gpui_kit::AnyView::from(diagram.clone())
@@ -957,17 +1026,6 @@ fn notice_bar(
             error = error
         )
         .into(),
-        Notice::Trust(project) => {
-            let folder = Path::new(project).file_name().map_or_else(
-                || project.clone(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            t!(
-                "Start language servers for {folder}? They can run code from this project, such as its build scripts and installed tools. Only allow this for projects you trust.",
-                folder = folder
-            )
-            .into()
-        }
     };
     let button = |id: &'static str, label: &'static str, variant, run: Rc<Run>| {
         let this = this.clone();
@@ -986,48 +1044,10 @@ fn notice_bar(
         )
     };
     let answers = match &notice {
-        Notice::Trust(project) => {
-            let answer = |allowed: bool| {
-                let (key, project) = (key.clone(), project.clone());
-                Rc::new(
-                    move |bench: &mut Workbench,
-                          window: &mut Window,
-                          cx: &mut Context<Workbench>| {
-                        lsp::trust(
-                            bench,
-                            key.path.clone(),
-                            project.clone(),
-                            allowed,
-                            window,
-                            cx,
-                        )
-                    },
-                )
-                    as Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>
-            };
-            vec![
-                button(
-                    "editor-trust",
-                    t!("Allow"),
-                    ui::Variant::Primary,
-                    answer(true),
-                ),
-                button(
-                    "editor-distrust",
-                    t!("Don't allow"),
-                    ui::Variant::Outline,
-                    answer(false),
-                ),
-            ]
-        }
         Notice::Conflict(_) => vec![reload],
         Notice::Failed(_) => Vec::new(),
     };
-    let tone = match notice {
-        Notice::Trust(_) => t.text_primary,
-        _ => t.warn,
-    };
-    ui::notice_bar(text, tone, answers, cx)
+    ui::notice_bar(text, t.warn, answers, cx)
 }
 
 /// Makes the editor for the file `key` and reads the file into it.
@@ -1364,10 +1384,16 @@ fn reload(bench: &mut Workbench, key: FileKey, window: &mut Window, cx: &mut Con
 /// Saves the editor's text over the file, refused by the core when the file
 /// moved on since it was read. A save of an unchanged file reloads it.
 fn save(bench: &mut Workbench, key: &FileKey, window: &mut Window, cx: &mut Context<Workbench>) {
+    let table =
+        (bench.editors.read(cx).open.get(key)).and_then(|document| match &document.rendered {
+            Some(Rendered::Table { table, .. }) => Some(table.clone()),
+            _ => None,
+        });
+    let committed = table.is_some_and(|table| sheet::commit(&table, window, cx));
     let Some(document) = bench.editors.read(cx).open.get(key) else {
         return;
     };
-    if !document.dirty {
+    if !document.dirty && !committed {
         return reload(bench, key.clone(), window, cx);
     }
     let text = document.state.read(cx).value().to_string();
@@ -1509,7 +1535,8 @@ pub fn close_unsaved(
     }
     let mut lost: Vec<FileKey> = Vec::new();
     for key in closing {
-        if bench.editors.read(cx).is_dirty(&key) && !left.contains(&key) && !lost.contains(&key) {
+        if bench.editors.read(cx).is_dirty(&key, cx) && !left.contains(&key) && !lost.contains(&key)
+        {
             lost.push(key);
         }
     }
@@ -1636,6 +1663,10 @@ pub fn diagnostics_changed(bench: &mut Workbench, paths: &[String], cx: &mut Con
     insights::diagnostics_changed(bench, paths, cx);
 }
 
+pub fn pages_moved(bench: &Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    viewer::pages_moved(bench, place, cx);
+}
+
 /// Files that changed on disk: clean editors take the new text, and one with
 /// unsaved edits says the disk moved on when its version did.
 pub fn changed(
@@ -1705,6 +1736,9 @@ fn show_mode(
 ) {
     let (asks, this) = (bench.asks.clone(), cx.weak_entity());
     change(&bench.editors, key, cx, |document, cx| {
+        if document.mode == mode {
+            return;
+        }
         document.mode = mode;
         match mode {
             preview::Mode::Preview => {
@@ -1712,11 +1746,12 @@ fn show_mode(
                 show_rendered(document, key, &text, &asks, this, window, cx);
                 document.goto = None;
                 preview::refind(document, cx);
-                if matches!(
-                    document.rendered,
-                    Some(Rendered::Markdown(_) | Rendered::Page(Some(_)))
-                ) {
-                    document.preview_focus.focus(window, cx);
+                match &document.rendered {
+                    Some(Rendered::Markdown(_) | Rendered::Page(Some(_))) => {
+                        document.preview_focus.focus(window, cx)
+                    }
+                    Some(Rendered::Table { table, .. }) => table.focus_handle(cx).focus(window, cx),
+                    _ => {}
                 }
             }
             preview::Mode::Source => document
@@ -1727,7 +1762,8 @@ fn show_mode(
 }
 
 /// Renders `text` as the file reads: markdown as a page, DBML as a diagram that keeps
-/// where its tables were moved to, and HTML in WebKit, which opens its web links in the browser.
+/// where its tables were moved to, HTML in WebKit, which opens its web links in the browser,
+/// and comma- or tab-separated values as a table.
 fn show_rendered(
     document: &mut Document,
     key: &FileKey,
@@ -1761,6 +1797,66 @@ fn show_rendered(
             })
             .detach();
             document.rendered = Some(Rendered::Page(page));
+        }
+        Some(preview::Look::Table) => {
+            if let Some(Rendered::Table { table, .. }) = &document.rendered {
+                sheet::show_text(table, &key.path, text.to_owned(), cx);
+                return;
+            }
+            let table = sheet::table(window, cx);
+            let written = document.state.downgrade();
+            let writes: sheet::Writes = Rc::new(move |edit, window, cx| {
+                written.upgrade()?.update(cx, |state, cx| {
+                    let text = state.text();
+                    let unchanged = text.len() == edit.len
+                        && (text.try_slice(edit.range.clone()))
+                            .is_ok_and(|was| was == *edit.was.as_str());
+                    if !unchanged {
+                        return None;
+                    }
+                    state.set_selected_range(edit.range.clone(), cx);
+                    state.replace(edit.with.clone(), window, cx);
+                    Some(state.text().to_string())
+                })
+            });
+            sheet::set_writes(&table, writes, cx);
+            let events = window.subscribe(&table, cx, move |table, event, window, cx| {
+                let gpui_kit::component::table::TableEvent::DoubleClickedCell(row, column) = event
+                else {
+                    return;
+                };
+                if table.update(cx, |table, cx| {
+                    sheet::edit(table, *row, *column, window, cx)
+                }) {
+                    return;
+                }
+                let Some((line, column)) = sheet::place(table.read(cx), *row, *column) else {
+                    return;
+                };
+                let _ = bench.update(cx, |bench, cx| {
+                    let opened = bench.editors.update(cx, |editors, _| {
+                        let (key, document) = (editors.open.iter_mut()).find(|(_, document)| {
+                            matches!(&document.rendered, Some(Rendered::Table { table: shown, .. }) if shown == &table)
+                        })?;
+                        document.mode = preview::Mode::Source;
+                        Some(key.clone())
+                    });
+                    let Some(opened) = opened else {
+                        return;
+                    };
+                    let at = OpenAt {
+                        path: opened.path.clone(),
+                        line,
+                        column,
+                    };
+                    place_cursor(bench, &opened, &at, window, cx)
+                });
+            });
+            sheet::show_text(&table, &key.path, text.to_owned(), cx);
+            document.rendered = Some(Rendered::Table {
+                table,
+                _events: events,
+            });
         }
         Some(preview::Look::Diagram) => {
             if let Some(Rendered::Diagram(diagram)) = &document.rendered {

@@ -722,7 +722,20 @@ fn fits(text: &str, most: usize) -> bool {
 }
 
 pub(super) fn arguments(input: Option<&Value>) -> Map<String, Value> {
-    arguments_in(input).cloned().unwrap_or_default()
+    let Some(obj) = input.and_then(Value::as_object) else {
+        return Map::new();
+    };
+    if let Some(args) = obj.get("arguments") {
+        if let Some(map) = args.as_object() {
+            return map.clone();
+        }
+        if let Some(raw) = args.as_str() {
+            if let Ok(map) = serde_json::from_str::<Map<String, Value>>(raw) {
+                return map;
+            }
+        }
+    }
+    obj.clone()
 }
 
 /// Some agents hand over the server and tool beside the arguments rather than the arguments alone.

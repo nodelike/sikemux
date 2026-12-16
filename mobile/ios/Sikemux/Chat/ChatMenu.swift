@@ -49,7 +49,7 @@ struct ChatMenu: View {
                     }
                 }
                 if let onRecent {
-                    MenuItem(icon: Icons.clock, label: "Recent prompts") {
+                    MenuItem(icon: Icons.history, label: "Recent prompts") {
                         close()
                         onRecent()
                     }
@@ -60,7 +60,7 @@ struct ChatMenu: View {
                         onAway()
                     }
                 }
-                MenuItem(icon: Icons.copy, label: "Copy link") {
+                MenuItem(icon: Icons.link, label: "Copy link") {
                     let core = core.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? core
                     let agent = agentId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? agentId
                     UIPasteboard.general.string = "\(Config.urlScheme)://device/\(core)/chat/\(agent)"

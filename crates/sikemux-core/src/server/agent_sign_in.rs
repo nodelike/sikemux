@@ -4,6 +4,7 @@
 
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
+use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::agent_sign_in::Page;
 pub use sikemux_calls::agent_sign_in::{Account, Code, RelayCallback, RelayedCallback, SigningIn};
@@ -79,7 +80,7 @@ impl AccountExt for Account {
     }
 
     fn added_antigravity(&self) -> CoreResult<Option<antigravity::Added>> {
-        match self.agent {
+        match AgentKind::from(self.agent) {
             AgentKind::Antigravity => Ok(antigravity::added(self.config_path.as_deref())?),
             _ => Ok(None),
         }
@@ -304,7 +305,7 @@ async fn read_options(core: Arc<Core>, profile: crate::agent_accounts::Profile) 
 /// [`sign_in`] does.
 pub(super) async fn sign_in_launcher(core: &Arc<Core>, params: LauncherParams) -> CoreResult<()> {
     let launcher = super::workspace::LauncherId::parse(&params.launcher);
-    let agent = AgentKind::from_name(launcher.kind)
+    let agent = sikemux_view::agent_catalog::AgentKind::from_name(launcher.kind)
         .ok_or_else(|| CoreError::from("that agent is not one Sikemux knows"))?;
     let profile =
         (launcher.account).and_then(|id| core.workspaces().accounts()?.profile(id).cloned());
@@ -380,22 +381,20 @@ async fn run(
     };
     let args = match &server {
         Some(server) => [vec!["acp".to_owned()], server.args()].concat(),
-        None => account
-            .agent
+        None => AgentKind::from(account.agent)
             .ops()
             .account_sign_in(account.config_path.as_deref(), remote)
             .ok_or(crate::agent_accounts::NO_ACCOUNTS)?,
     };
     let mut command = account.command().await?;
     command.args(args);
-    let headless_linux = antigravity::is_headless_linux();
-    if remote || headless_linux {
-        command.env("BROWSER", "true");
+    let desktop = desktop().await;
+    if let Some(display) = &desktop {
+        command.envs(display.iter().cloned());
     }
-    if account.agent == AgentKind::Antigravity
-        && (headless_linux || (remote && cfg!(target_os = "linux")))
-    {
-        command.env(sikemux_process::vars::ANTIGRAVITY_FILE_STORE, "1");
+    // Its page then goes to the person's own browser, which hands the callback back here.
+    if remote || desktop.is_none() {
+        command.env("BROWSER", "true");
     }
     command
         .stdin(sikemux_process::command::Stdio::piped())
@@ -545,20 +544,35 @@ async fn run(
                 added
                     .keep_private()
                     .map_err(|_| "Could not keep this account's sign-in private")?;
-            } else if account.agent == AgentKind::Antigravity {
+            } else if AgentKind::from(account.agent) == AgentKind::Antigravity {
                 antigravity::keep_default_private();
             }
             crate::agent_accounts::status::forget(
                 Some(account.agent.as_str()),
                 account.config_path.as_deref(),
             );
+            core.hosts().machines.note_auth_verified(
+                super::hosts::machine::LOCAL_KEY,
+                account.agent.as_str(),
+                sikemux_process::clock::epoch_ms(),
+            );
             signed_in(core, account);
+            let added_account = account.config_path.is_some();
             super::sign_in_asks::harness_moved(
                 core,
                 account.agent.as_str(),
                 None,
                 false,
                 sikemux_view::chat::SignInState::SignedIn,
+                added_account,
+            );
+            super::hosts::machine::broadcast_harness_state(
+                core,
+                account.agent.as_str(),
+                false,
+                true,
+                added_account,
+                None,
             );
             core.changed(What::Read(Topic::AgentStatus));
             Ok(())
@@ -573,6 +587,34 @@ async fn run(
         Ok(None) => Err("Sign-in stopped".into()),
         Err(_) => Err("Sign-in timed out".into()),
     }
+}
+
+/// The display a sign-in opens its page on, so the CLI takes the sign-in that calls back to this
+/// host rather than asking for a pasted code; none when the host shows no desktop. A Linux core
+/// starts at boot, before the desktop, so it reads the display the session gave systemd.
+async fn desktop() -> Option<Vec<(String, String)>> {
+    const DISPLAYS: [&str; 2] = ["DISPLAY", "WAYLAND_DISPLAY"];
+    let own = DISPLAYS
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if own || !cfg!(target_os = "linux") {
+        return Some(Vec::new());
+    }
+    let mut systemctl = sikemux_process::user_environment::command("systemctl").into_async();
+    systemctl
+        .args(["--user", "show-environment"])
+        .stdin(sikemux_process::command::Stdio::null())
+        .stdout(sikemux_process::command::Stdio::piped())
+        .stderr(sikemux_process::command::Stdio::null())
+        .kill_on_drop(true);
+    let shown = tokio::time::timeout(Duration::from_secs(2), systemctl.output()).await;
+    let shown = shown.ok()?.ok().filter(|shown| shown.status.success())?;
+    let display: Vec<(String, String)> = (String::from_utf8_lossy(&shown.stdout).lines())
+        .filter_map(|line| line.split_once('='))
+        .filter(|(name, value)| DISPLAYS.contains(name) && !value.is_empty())
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    (!display.is_empty()).then_some(display)
 }
 
 /// Signs in through agy's agent server, which opens the page itself and answers once the page
@@ -850,8 +892,7 @@ pub(super) async fn sign_out(account: Account) -> CoreResult<()> {
             .forget_sign_in()
             .map_err(|_| "Could not remove this account's sign-in")?);
     }
-    let args = account
-        .agent
+    let args = AgentKind::from(account.agent)
         .ops()
         .account_sign_out()
         .ok_or(crate::agent_accounts::NO_ACCOUNTS)?;
@@ -873,175 +914,5 @@ pub(super) async fn sign_out(account: Account) -> CoreResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    #[test]
-    fn the_sign_in_page_is_read_from_the_cli_output() {
-        assert_eq!(
-            first_url("If your browser didn't open automatically, copy this URL manually: https://claude.ai/oauth/authorize?code=true&x=1."),
-            Some("https://claude.ai/oauth/authorize?code=true&x=1")
-        );
-        assert_eq!(first_url("Starting local login server"), None);
-    }
-
-    #[test]
-    fn loopback_callback_accepts_only_loopback_http_with_port() {
-        assert_eq!(
-            loopback_callback("https://accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2Foauth2callback&state=abc"),
-            Some((51234, "/oauth2callback".to_owned()))
-        );
-        assert_eq!(
-            loopback_callback("https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A44112%2Fcallback"),
-            Some((44112, "/callback".to_owned()))
-        );
-        assert_eq!(
-            loopback_callback("https://claude.ai/oauth/authorize?redirect_uri=https%3A%2F%2Fevil.example%2Fcallback"),
-            None
-        );
-        assert_eq!(
-            loopback_callback("https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F169.254.169.254%3A80%2Flatest"),
-            None
-        );
-        assert_eq!(
-            loopback_callback("https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Fuser%40localhost%3A8080%2Fcb"),
-            None
-        );
-        assert_eq!(
-            loopback_callback(
-                "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%2Fcb"
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn device_user_code_extracts_codex_and_grok_codes() {
-        assert_eq!(
-            device_user_code("Enter this one-time code: \u{1b}[1mABCD-12345\u{1b}[0m"),
-            Some("ABCD-12345".to_owned())
-        );
-        assert_eq!(
-            device_user_code("Code: WXYZ-9876"),
-            Some("WXYZ-9876".to_owned())
-        );
-        assert_eq!(
-            device_user_code("Open https://auth.openai.com/codex/device"),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn relay_callback_enforces_single_use_expiry_path_and_loopback() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let n = socket.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 10\r\n\r\nSigned in!";
-            socket.write_all(resp.as_bytes()).await.unwrap();
-            req
-        });
-
-        let id = uuid::Uuid::new_v4();
-        let expired_id = uuid::Uuid::new_v4();
-        let (_, ended_a) = watch::channel(None);
-        let (_, ended_b) = watch::channel(None);
-        let key_a = format!("test-relay-{id}");
-        let key_b = format!("test-relay-expired-{expired_id}");
-        {
-            let mut map = sign_ins();
-            map.insert(
-                key_a.clone(),
-                SignIn {
-                    id,
-                    input: None,
-                    stop: None,
-                    page: None,
-                    callback: Some(CallbackTarget {
-                        port,
-                        path: "/callback".to_owned(),
-                        expires_at: Instant::now() + Duration::from_secs(60),
-                        used: false,
-                    }),
-                    by_code: false,
-                    ended: ended_a,
-                },
-            );
-            map.insert(
-                key_b.clone(),
-                SignIn {
-                    id: expired_id,
-                    input: None,
-                    stop: None,
-                    page: None,
-                    callback: Some(CallbackTarget {
-                        port,
-                        path: "/callback".to_owned(),
-                        expires_at: Instant::now() - Duration::from_secs(1),
-                        used: false,
-                    }),
-                    by_code: false,
-                    ended: ended_b,
-                },
-            );
-        }
-
-        // Wrong path rejected
-        let wrong_path = relay_callback(RelayCallback {
-            sign_in_id: id.to_string(),
-            path: "/other".to_owned(),
-            query: "code=123".to_owned(),
-        })
-        .await;
-        assert!(wrong_path.is_err());
-
-        // Traversal path rejected
-        let traversal = relay_callback(RelayCallback {
-            sign_in_id: id.to_string(),
-            path: "/../callback".to_owned(),
-            query: "code=123".to_owned(),
-        })
-        .await;
-        assert!(traversal.is_err());
-
-        // Expired relay rejected
-        let expired = relay_callback(RelayCallback {
-            sign_in_id: expired_id.to_string(),
-            path: "/callback".to_owned(),
-            query: "code=123".to_owned(),
-        })
-        .await;
-        assert!(expired.is_err());
-
-        // Valid single-use relay succeeds
-        let ok = relay_callback(RelayCallback {
-            sign_in_id: id.to_string(),
-            path: "/callback".to_owned(),
-            query: "code=abc&state=xyz".to_owned(),
-        })
-        .await
-        .unwrap();
-        assert_eq!(ok.status, 200);
-        assert_eq!(ok.body, "Signed in!");
-        let received = server.await.unwrap();
-        assert!(received.starts_with("GET /callback?code=abc&state=xyz HTTP/1.1"));
-
-        // Replay rejected (single-use)
-        let replay = relay_callback(RelayCallback {
-            sign_in_id: id.to_string(),
-            path: "/callback".to_owned(),
-            query: "code=abc&state=xyz".to_owned(),
-        })
-        .await;
-        assert!(replay.is_err());
-
-        let mut map = sign_ins();
-        map.remove(&key_a);
-        map.remove(&key_b);
-    }
-}
+#[path = "agent_sign_in_tests.rs"]
+mod tests;

@@ -642,7 +642,7 @@ impl Backend for Claude {
             untitled: launch.resume_id.is_none().then(String::new),
             ..Shared::default()
         }));
-        let session_id = launch
+        let mut session_id = launch
             .resume_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -663,7 +663,8 @@ impl Backend for Claude {
             .model
             .clone()
             .filter(|model| !(routed && model == config::DEFAULT));
-        let (running, initialized) = Self::spawn(
+        let mut lost = false;
+        let (running, initialized) = match Self::spawn(
             launch,
             &sink,
             &shared,
@@ -672,9 +673,31 @@ impl Backend for Claude {
             wanted.as_deref(),
             brief,
         )
-        .await?;
+        .await
+        {
+            Ok(started) => started,
+            Err(error) if launch.resume_id.is_some() && failure::session_gone(&error) => {
+                lost = true;
+                session_id = Uuid::new_v4().to_string();
+                Self::spawn(
+                    launch,
+                    &sink,
+                    &shared,
+                    &session_id,
+                    Start::New(&session_id),
+                    wanted.as_deref(),
+                    brief,
+                )
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(replaying) = replaying {
-            replaying.await.map_err(|error| error.to_string())??;
+            if lost {
+                let _ = replaying.await;
+            } else {
+                replaying.await.map_err(|error| error.to_string())??;
+            }
         }
         let mut models: Vec<Value> = initialized
             .get("models")
@@ -713,7 +736,7 @@ impl Backend for Claude {
                 model
             })
         });
-        let resumed = match (&chosen, &launch.resume_id) {
+        let resumed = match (&chosen, launch.resume_id.as_ref().filter(|_| !lost)) {
             (None, Some(id)) => {
                 let (launch, id) = (launch.clone(), id.clone());
                 tokio::task::spawn_blocking(move || saved_model(&launch, &id))
@@ -801,6 +824,16 @@ impl Backend for Claude {
             if apply_effort || fast {
                 applied?;
             }
+        }
+        if lost {
+            sink.loaded();
+            sink.update(
+                &session_id,
+                super::super::restart_notice(
+                    "Claude no longer had this conversation",
+                    "It started a new one. The chat above stays, but Claude does not remember it.",
+                ),
+            );
         }
         if let Some(commands) = initialized.get("commands") {
             sink.update(&session_id, reader::available_commands(commands));
@@ -1302,5 +1335,175 @@ mod tests {
             effective_autocompact_model(Some("claude-opus-5-5"), Some(dir.path())).as_deref(),
             Some("claude-opus-5-5")
         );
+    }
+
+    #[test]
+    fn missing_session_error_is_detected_without_false_positives() {
+        assert!(failure::session_gone(
+            "Claude did not start: The agent exited with status 1: No conversation found with session ID: 11111111-2222-3333-4444-555555555555"
+        ));
+        assert!(!failure::session_gone(
+            "Claude did not start: Failed to authenticate: this login reached its time limit"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_falls_back_to_fresh_session_when_session_id_is_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude.sh");
+        let log = dir.path().join("args.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "{}"
+for arg in "$@"; do
+  case "$arg" in
+    --resume=*)
+      id="${{arg#--resume=}}"
+      echo "No conversation found with session ID: $id" >&2
+      exit 1
+      ;;
+  esac
+done
+while IFS= read -r line; do
+  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  subtype=$(printf '%s\n' "$line" | sed -n 's/.*"subtype":"\([^"]*\)".*/\1/p')
+  if [ -n "$req_id" ]; then
+    if [ "$subtype" = "initialize" ]; then
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"models":[]}}}}}}\n' "$req_id"
+    else
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$req_id"
+    fi
+  fi
+done
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let dead_id = "11111111-2222-3333-4444-555555555555";
+        let launch = ChatLaunch {
+            agent_id: "worker-hinawa".into(),
+            provider: "claude".into(),
+            program: script.clone(),
+            args: Vec::new(),
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: Some(dead_id.into()),
+            permission_mode: crate::launch::PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+
+        struct RecordingSink(Arc<Mutex<Vec<(String, Value)>>>);
+        impl super::super::session::Told for RecordingSink {
+            fn update(&self, session_id: &str, update: Value) {
+                self.0.locked().push((session_id.to_owned(), update));
+            }
+            fn keep_app(&self, _: &str, _: &crate::server::mcp_apps::Record) -> Result<(), String> {
+                Ok(())
+            }
+            fn reloading(&self) -> bool {
+                false
+            }
+            fn hush(&self) {}
+            fn loaded(&self) {}
+            fn reach(&self, _: &str) -> Option<Reach> {
+                None
+            }
+            fn leave_room(&self) {}
+            fn tell_earlier(&self, _: crate::server::chat::feed::Earlier) {}
+            fn reached(&self, _: &str, _: Reach) {}
+            fn rotates(&self) -> bool {
+                false
+            }
+            fn compaction_over(&self) {}
+            fn keep_list(&self) -> String {
+                String::new()
+            }
+            fn after_compaction(&self) -> Option<String> {
+                None
+            }
+            fn called(&self, _: u64) {}
+            fn compacted(&self, _: u64) {}
+            fn session_used(
+                &self,
+                _: Vec<crate::server::activity_log::ModelCall>,
+                _: Vec<crate::server::activity_log::Compaction>,
+            ) {
+            }
+        }
+        impl super::super::session::SinkPort for RecordingSink {
+            fn has_answered(&self) -> bool {
+                true
+            }
+            fn account_moved(&self) -> bool {
+                false
+            }
+            fn running(&self) -> bool {
+                false
+            }
+            fn cli_version(&self, _: &str) {}
+            fn plan_limits(&self, _: Vec<crate::agent_accounts::usage::UsageWindow>) {}
+            fn work_started(&self) {}
+            fn work_ended(&self, _: sikemux_view::chat::StopReason) {}
+            fn end_turn(&self, _: u64, _: super::super::session::TurnEnd) {}
+            fn letter_unread(&self, _: String) {}
+            fn question(&self, _: &Value) -> String {
+                String::new()
+            }
+            fn ask_dialog(
+                &self,
+                _: String,
+                _: &str,
+                _: &str,
+                _: Vec<sikemux_view::questions::QuestionChoice>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn withdraw_dialogs(&self, _: Option<&str>) {}
+            fn withdraw_permission(&self, _: &str) {}
+            fn prompted(&self, _: &str, _: &[String], _: bool) {}
+            fn error_text(&self, _: String) {}
+            fn needs_sign_in(&self) {}
+            fn broke(&self, _: String) {}
+            fn approves(&self) -> bool {
+                false
+            }
+            fn hold(&self, _: Value, _: Value, _: Respond) {}
+            fn telling(&self) -> &Telling {
+                self
+            }
+        }
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink::new(Arc::new(RecordingSink(updates.clone())));
+        let (claude, opened) = Claude::start(&launch, None, sink)
+            .await
+            .expect("missing resume session falls back cleanly to a fresh session");
+
+        assert_ne!(opened.session_id, dead_id);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains(&format!("--resume={dead_id}")));
+        assert!(logged.contains(&format!("--session-id={}", opened.session_id)));
+        assert!(updates.locked().iter().any(|(sid, update)| {
+            sid == &opened.session_id
+                && update
+                    .to_string()
+                    .contains("Claude no longer had this conversation")
+        }));
+        drop(claude);
     }
 }

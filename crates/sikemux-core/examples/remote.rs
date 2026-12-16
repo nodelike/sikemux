@@ -120,7 +120,7 @@ async fn spawn(socket: &Path) -> Result<(), Failure> {
 }
 
 /// A shell running `probe`, a terminal that is `probe`, a terminal whose shell starts it, git
-/// running `repo`'s post-checkout hook, and an agent whose program it is. Each is reported and
+/// running `repo`'s pre-push hook, and an agent whose program it is. Each is reported and
 /// none stops the rest.
 async fn children(socket: &Path, probe: &str, repo: &str) -> Result<(), Failure> {
     let (client, _events) = CoreClient::connect(socket).await?;
@@ -137,13 +137,10 @@ async fn children(socket: &Path, probe: &str, repo: &str) -> Result<(), Failure>
     });
     let shell = client.spawn(launch(), terminal).await;
     println!("terminal: {shell:?}");
-    let checkout = client
-        .call(
-            "git.checkout",
-            serde_json::json!({ "repo": repo, "branch": "other" }),
-        )
+    let push = client
+        .call("git.push", serde_json::json!({ "repo": repo }))
         .await;
-    println!("git: {checkout:?}");
+    println!("git: {push:?}");
     let accounts = serde_json::json!({
         "profiles": [{
             "id": "probe",

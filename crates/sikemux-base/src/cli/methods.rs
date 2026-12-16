@@ -74,6 +74,7 @@ pub const HARNESS_METHODS: &[&str] = &[
     "agent.stop",
     "agent.account",
     "agent.hire",
+    "agent.teammate",
     "plugins.signin",
     "agent.ask",
     "task.add",
@@ -96,5 +97,7 @@ pub const HARNESS_METHODS: &[&str] = &[
     "vault.list",
     "vault.request",
     "vault.fill",
+    "bug.diagnose",
+    "bug.report",
     "sikemux.drive",
 ];

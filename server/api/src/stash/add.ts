@@ -90,6 +90,7 @@ export async function addItem(
   log: Logger,
   identity: Identity,
   request: StashAdd,
+  { previewEnabled = true }: { previewEnabled?: boolean } = {},
 ): Promise<ItemRow> {
   const { userId } = identity;
   const url = request.kind === "link" ? request.url : null;
@@ -101,6 +102,12 @@ export async function addItem(
   const text = request.kind === "link" ? null : request.text;
   const missing =
     request.kind === "prompt" ? (request.attachmentCount ?? 0) : 0;
+  if (
+    request.kind === "prompt" &&
+    request.text.trim().length === 0 &&
+    missing === 0
+  )
+    throw badRequest("A stashed prompt needs text or at least one file.");
   const links = linksIn(text ?? "");
   if (request.target) await checkTarget(db, userId, request.target);
   const id = newId();
@@ -131,29 +138,31 @@ export async function addItem(
     if (missing === 0) await announce(trx, userId, "stash.added", id);
     return row;
   });
-  if (row.url) {
-    const url = URL.parse(row.url);
-    if (url && isFetchable(url))
+  if (previewEnabled) {
+    if (row.url) {
+      const url = URL.parse(row.url);
+      if (url && isFetchable(url))
+        saveRead(
+          db,
+          log,
+          row,
+          readPages([row.url]).then((found) =>
+            found?.[0] ? { preview: JSON.stringify(found[0]) } : undefined,
+          ),
+        );
+    }
+    if (links.length)
       saveRead(
         db,
         log,
         row,
-        readPages([row.url]).then((found) =>
-          found?.[0] ? { preview: JSON.stringify(found[0]) } : undefined,
+        readLinks(links).then((read) =>
+          read?.some((link) => link.preview)
+            ? { links: JSON.stringify(read) }
+            : undefined,
         ),
       );
   }
-  if (links.length)
-    saveRead(
-      db,
-      log,
-      row,
-      readLinks(links).then((read) =>
-        read?.some((link) => link.preview)
-          ? { links: JSON.stringify(read) }
-          : undefined,
-      ),
-    );
   return row;
 }
 

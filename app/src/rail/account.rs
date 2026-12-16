@@ -34,9 +34,7 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
     if account.is_none() && bench.signing_in {
         return foot(&t).child(signing_in(cx)).into_any_element();
     }
-    let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(account)
-        .cloned()
-        .collect();
+    let orgs: Vec<AccountOrg> = sikemux_accounts::shown_orgs(account).cloned().collect();
     let workspaces = workspaces(bench, &orgs, bench.team.read(cx));
     let shown = bench.shown_space();
     let front = workspaces.iter().find(|workspace| workspace.id == shown);
@@ -75,18 +73,15 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
             n!("Manage account"),
             Icon::User,
             Some(Trailing::Icon(Icon::ExternalLink)),
-            act(|_, _, cx| cx.open_url(&sikemux_corekit::accounts::app_base())),
+            act(|_, _, cx| cx.open_url(&sikemux_accounts::app_base())),
         ),
         (
             n!("Devices"),
             Icon::Laptop,
             None,
-            act(|bench, window, cx| {
-                if bench.settings.read(cx).is_open() {
-                    crate::settings::close(bench, window, cx);
-                }
+            act(|bench, _, cx| {
                 keymap::count(actions::FocusHosts::ID.name(), cx);
-                bench.open_hosts(None);
+                bench.open_hosts(None, cx);
             }),
         ),
         (

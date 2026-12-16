@@ -9,10 +9,8 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::memory::{
-    KeepSeededParams, MemoryEntryParams, MemoryParams, MemoryUpdateParams,
-};
 pub use sikemux_calls::memory::{MemoryAddParams, NewMemory};
+pub use sikemux_calls::memory::{MemoryParams, MemoryUpdateParams};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +35,7 @@ mod anchor;
 mod brief;
 mod check;
 mod db;
+mod hygiene;
 pub(crate) mod index;
 pub(crate) mod moving;
 mod now_check;
@@ -46,9 +45,9 @@ mod personal_sync;
 mod promote;
 mod record;
 mod removed;
-mod seed;
 pub(crate) mod spec;
 mod waiting;
+mod wide;
 
 mod mutate;
 mod person;
@@ -60,7 +59,7 @@ pub(crate) use brief::{
 pub(crate) use check::settle;
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
-pub(crate) use promote::{promote, promote_all};
+pub(crate) use promote::promote_all;
 pub(crate) use record::{
     free_elsewhere, free_here, is_copy, kept_here, merge_in, mirror, moving_to,
     personal as writes_personal, record, record_at, written_at_home,
@@ -69,10 +68,9 @@ pub(crate) use record::{
 pub(crate) use removed::{
     chat_ready, feed_moved, show_on as rules_missing, take_note as take_removed_note,
 };
-pub(crate) use seed::{again as seed_again, keep as keep_seeded};
 pub(crate) use waiting::{answered as waiting_answered, pending_org_approvals};
 
-use mutate::{add, holding, holding_or_personal};
+use mutate::{holding, holding_or_personal};
 use person::run;
 pub(crate) use person::{
     keep_persons_rule, line_entry, person_add, person_update, person_view, retire_persons_rule,
@@ -89,11 +87,10 @@ use {
     tools::{params, words_match_person_turn, ToolAdd},
 };
 const FOLDER: &str = "memory";
-const SEEDING_FOLDER: &str = "memory-seeding";
 const MAX_STORES: usize = 256;
 const PERSONAL: &str = "personal";
 const SPACE_PREFIX: &str = "space:";
-const MAX_ENTRIES: usize = 200;
+const MAX_ENTRIES: usize = 10_000;
 const MAX_TEXT_CHARS: usize = 1000;
 const MAX_ABOUT: usize = 12;
 const MAX_ABOUT_CHARS: usize = 200;
@@ -199,6 +196,10 @@ struct Held {
     said_again_log: BTreeMap<u64, Vec<u64>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     graduation_prompted: BTreeSet<u64>,
+    /// For the org's own store, this member's notes waiting for its owners and admins, by the
+    /// hash of their words.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    queued: BTreeMap<String, waiting::Waiting>,
 }
 
 impl Held {
@@ -232,11 +233,26 @@ impl Held {
             spec: spec::SpecLedger::default(),
             said_again_log: BTreeMap::new(),
             graduation_prompted: BTreeSet::new(),
+            queued: BTreeMap::new(),
         }
     }
 
     fn len(&self) -> usize {
         self.rules.len() + self.knowledge.len()
+    }
+
+    fn active_len(&self) -> usize {
+        let active_rules = self
+            .rules
+            .iter()
+            .filter(|rule| rule.superseded_by.is_none())
+            .count();
+        let active_knowledge = self
+            .knowledge
+            .iter()
+            .filter(|known| known.superseded_by.is_none())
+            .count();
+        active_rules + active_knowledge
     }
 
     fn words(&self, id: u64) -> Option<&str> {
@@ -332,7 +348,11 @@ struct State {
     /// The projects open here shared with an org whose vault this host cannot open yet, by their
     /// own store's key, with the org's name.
     shut: HashMap<String, String>,
+    /// The org's own store of each org this account is in and holds the vault key of, by org.
+    wide: HashMap<String, org::Shared>,
     jit_delivered: HashMap<String, HashSet<u64>>,
+    /// Timestamp of the last automatic hygiene compaction sweep.
+    last_hygiene_at: u64,
 }
 
 impl State {
@@ -390,9 +410,25 @@ impl State {
     }
 
     fn org_shared_for_key(&self, project: &str, key: &str) -> Option<&org::Shared> {
-        self.org_shared(project)
-            .iter()
+        (self.org_shared(project).iter())
+            .chain(self.wide_shared(project))
             .find(|shared| shared.key() == key)
+    }
+
+    /// The org's own stores reaching `project`: its Space's org's and each org it is shared with.
+    fn wide_shared(&self, project: &str) -> Vec<&org::Shared> {
+        let space_org = (self.space_id_of(project))
+            .and_then(|space| self.space_orgs.get(space))
+            .and_then(Option::as_deref);
+        let mut orgs: Vec<&str> = space_org.into_iter().collect();
+        for shared in self.org_shared(project) {
+            if !orgs.contains(&shared.org.as_str()) {
+                orgs.push(&shared.org);
+            }
+        }
+        orgs.into_iter()
+            .filter_map(|org| self.wide.get(org))
+            .collect()
     }
 
     fn org_keys(&self, project: &str) -> Vec<String> {
@@ -448,8 +484,8 @@ impl State {
     }
 
     /// The stores whose entries apply to `project`: its own (unless it is a Space home), its
-    /// Space entourage store, its org's (one per shared child repo on polyrepo folders), then
-    /// the person's.
+    /// Space entourage store, its org's (one per shared child repo on polyrepo folders), the
+    /// org's own, then the person's.
     fn applying<'a>(&'a self, project: &str) -> impl Iterator<Item = &'a Held> + 'a {
         let own = (!self.is_space_home(project))
             .then(|| self.held.get(&self.key_of(project)))
@@ -465,8 +501,13 @@ impl State {
                 .filter_map(|shared| self.held.get(&shared.key()))
                 .collect()
         };
+        let wide: Vec<&'a Held> = (self.wide_shared(project).into_iter())
+            .filter_map(|shared| self.held.get(&shared.key()))
+            .collect();
         let personal = self.held.get(PERSONAL);
-        own.into_iter().chain(space).chain(orgs).chain(personal)
+        (own.into_iter().chain(space).chain(orgs))
+            .chain(wide)
+            .chain(personal)
     }
 
     /// The project's own store.
@@ -546,6 +587,7 @@ impl State {
                 .shared
                 .values()
                 .any(|entries| entries.iter().any(|shared| shared.key() == held.key))
+            || self.wide.values().any(|shared| shared.key() == held.key)
     }
 
     /// An id no entry has ever had.
@@ -564,8 +606,6 @@ impl State {
 pub(crate) struct Memory {
     state: Mutex<State>,
     db: Mutex<db::Db>,
-    /// Where the model is asked for a project's rules.
-    seeding: Option<PathBuf>,
     /// Held while a rule is promoted, one at a time, so two never write
     /// AGENTS.md over each other.
     promotes: Mutex<()>,
@@ -593,7 +633,10 @@ impl Memory {
         let held = held
             .into_iter()
             .map(|mut held| {
-                held.seeding = seed::settled(held.seeding.take());
+                held.seeding = match held.seeding.take() {
+                    Some(Seeding::Reading { .. }) => None,
+                    seeding => seeding,
+                };
                 (held.key.clone(), held)
             })
             .collect();
@@ -603,7 +646,6 @@ impl Memory {
                 ..State::default()
             }),
             db: Mutex::new(db),
-            seeding: data_dir.map(|dir| dir.join(SEEDING_FOLDER)),
             promotes: Mutex::new(()),
             wake: Wake::default(),
             said_elsewhere: Mutex::default(),
@@ -851,9 +893,16 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
     if since_rev == 0 || since_rev >= now {
         return (now, None);
     }
-    let (key, space_key_val) = {
+    let (key, space_key_val, org_keys) = {
         let state = core.memory().state.locked();
-        (state.key_of(project), state.space_key_of(project))
+        let mut orgs: Vec<String> = state.org_keys(project);
+        for shared in state.wide_shared(project) {
+            let k = shared.key();
+            if !orgs.contains(&k) {
+                orgs.push(k);
+            }
+        }
+        (state.key_of(project), state.space_key_of(project), orgs)
     };
     let lines: Vec<String> = {
         let changes = core.memory().changes.locked();
@@ -862,7 +911,10 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
             .filter(|change| {
                 change.rev > since_rev
                     && change.project.as_deref().is_none_or(|owner| {
-                        owner == key || owner == project || space_key_val.as_deref() == Some(owner)
+                        owner == key
+                            || owner == project
+                            || space_key_val.as_deref() == Some(owner)
+                            || org_keys.iter().any(|org_key| org_key == owner)
                     })
             })
             .map(|change| format!("- {}", change.line))
@@ -895,7 +947,7 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
 }
 
 /// Runs a ranked SQLite FTS5 / BM25 search over active rules, fresh knowledge, and standing
-/// decisions for `project`.
+/// decisions strictly within the stores applying to `project`.
 pub(crate) fn search_index(
     core: &Core,
     project: &str,
@@ -903,21 +955,17 @@ pub(crate) fn search_index(
     query: &str,
     limit: usize,
 ) -> Vec<index::SearchHit> {
-    if kind.is_none_or(|kind| kind == index::EntryKind::Decision) {
-        spec::ensure_hydrated(core, project);
-    }
-    let (own, applying) = {
+    let applying: Vec<String> = {
         let state = core.memory().state.locked();
-        let applying: Vec<String> = state
+        state
             .applying(project)
             .map(|held| held.key.clone())
-            .collect();
-        (state.key_of(project), applying)
+            .collect()
     };
     core.memory()
         .db
         .locked()
-        .search(&own, &applying, kind, query, limit)
+        .search(&applying, kind, query, limit)
 }
 
 pub(crate) fn related_for_spawn(
@@ -1281,7 +1329,7 @@ pub(crate) struct CardMemorySignals {
     pub(crate) space_texts: Vec<String>,
 }
 
-fn is_vault_card_text(text: &str) -> bool {
+pub(super) fn is_vault_card_text(text: &str) -> bool {
     text.contains("vault:vlt_") || text.to_ascii_lowercase().contains("stored in vault as")
 }
 
@@ -1398,260 +1446,4 @@ pub(crate) fn personal_rule_mentions_agent(core: &Core, agent_id: &str) -> bool 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_kind_memory_add_offers_is_one_it_reads() {
-        let tools: Value = serde_json::from_str(crate::cli::manifest::TOOLS).unwrap();
-        let add = tools["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "memory_add")
-            .unwrap();
-        let kinds = add["properties"]["kind"]["enum"].as_array().unwrap();
-        assert!(!kinds.is_empty());
-        for kind in kinds {
-            params::<ToolAdd>(json!({ "kind": kind, "text": "kept" })).unwrap();
-            params::<ToolAdd>(json!({
-                "kind": kind,
-                "text": "kept",
-                "scope": "personal",
-                "person": true
-            }))
-            .unwrap();
-        }
-    }
-
-    #[test]
-    fn pii_helper_flags_emails_phones_and_addresses_without_code_false_positives() {
-        use crate::sessions::asked::may_hold_pii;
-        assert!(may_hold_pii("Work email is dev@sikemux.com"));
-        assert!(may_hold_pii("Call +91 98765 43210 for urgent alerts"));
-        assert!(may_hold_pii(
-            "Registered address: 28 Flat No. 301 HSR Layout"
-        ));
-        assert!(!may_hold_pii("Ask @Chief before deploying to production"));
-        assert!(!may_hold_pii(
-            "Company docs in Vault as vault:vlt_c140a7b424f24f63995db7390174297d"
-        ));
-        assert!(!may_hold_pii(
-            "Release 2026-11-29 lives in crates/sikemux-core/src/"
-        ));
-    }
-
-    #[test]
-    fn terse_person_correction_passes_provenance_while_unrelated_rules_fail() {
-        assert!(words_match_person_turn(
-            &["Bruv neon bruv, not fable".to_owned()],
-            "Always use Gemini 4 Neon via Antigravity for design consults, never Fable.",
-        ));
-        assert!(words_match_person_turn(
-            &[
-                "No bruv, should not be via antigravity bruv. claude via claude code harness bruv."
-                    .to_owned()
-            ],
-            "Design drawing is done by Claude Opus 5.5 via the Claude Code harness, never Claude via Antigravity.",
-        ));
-        assert!(words_match_person_turn(
-            &["use mcp".to_owned()],
-            "Always connect through the MCP server instead of raw CLI.",
-        ));
-        assert!(!words_match_person_turn(
-            &[],
-            "Use Gemini 4 Neon for consults.",
-        ));
-        assert!(!words_match_person_turn(
-            &["ok sounds good".to_owned()],
-            "Always add emojis to commit messages.",
-        ));
-        assert!(!words_match_person_turn(
-            &["tool memory.add kind rule person true text In pi, commit messages say what changed in the present tense".to_owned()],
-            "In pi, commit messages say what changed in the present tense (e.g. document RemoteWatcher, allow scripts to declare tools/console).",
-        ));
-    }
-
-    #[test]
-    fn memory_delta_tracks_project_and_personal_changes_without_duplication() {
-        let mem = Memory::new(None);
-        let r0 = mem.revision();
-        assert_eq!(r0, 1);
-
-        let r1 = mem.record_change(
-            Some("proj-a".to_owned()),
-            "Rule #1 [pinned]: Use Gemini 4 Neon for consults.".to_owned(),
-        );
-        let r2 = mem.record_change(
-            Some("proj-b".to_owned()),
-            "Rule #2: Other project rule.".to_owned(),
-        );
-        let r3 = mem.record_change(None, "Rule #3: Personal cross-project rule.".to_owned());
-        assert_eq!(r1, 2);
-        assert_eq!(r2, 3);
-        assert_eq!(r3, 4);
-
-        let changes = mem.changes.locked();
-        let for_a: Vec<&str> = changes
-            .iter()
-            .filter(|c| c.rev > r0 && c.project.as_deref().is_none_or(|owner| owner == "proj-a"))
-            .map(|c| c.line.as_str())
-            .collect();
-        assert_eq!(
-            for_a,
-            vec![
-                "Rule #1 [pinned]: Use Gemini 4 Neon for consults.",
-                "Rule #3: Personal cross-project rule."
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn org_project_memory_list_excludes_sensitive_personal_by_default_and_filters_set_aside()
-    {
-        use crate::server::ServerCore;
-
-        let core = Core::new(Default::default(), None).unwrap();
-        let project = "/tmp/org-memory-list-regression".to_owned();
-        let agent = "agent-org-worker";
-        let mk_learned = || Learned {
-            agent: None,
-            name: None,
-            feed: None,
-            turn: None,
-            at: 1,
-            with: None,
-            person: None,
-        };
-        let mk_rule = |id: u64, text: &str, sensitive: bool| MemoryRule {
-            id,
-            text: text.to_owned(),
-            learned: mk_learned(),
-            was: None,
-            moved: None,
-            pinned: false,
-            sensitive,
-            supersedes: None,
-            superseded_by: None,
-            sync_id: None,
-            updated_at: None,
-            anchored_paths: Vec::new(),
-            anchored_sha: None,
-            stale: None,
-        };
-
-        {
-            let mut state = core.memory().state.locked();
-            state.keys.insert(project.clone(), project.clone());
-            state
-                .spaces
-                .insert(project.clone(), "work-space".to_owned());
-            state
-                .space_orgs
-                .insert("work-space".to_owned(), Some("org-acme".to_owned()));
-            let personal = holding(&mut state, PERSONAL, Store::Personal).unwrap();
-            personal
-                .rules
-                .push(mk_rule(10, "Personal sensitive passport note", true));
-            personal.rules.push(mk_rule(
-                11,
-                "Personal non-sensitive style preference",
-                false,
-            ));
-            personal.set_aside.push(now_check::SetAside {
-                rule: mk_rule(12, "Set aside sensitive personal rule", true),
-                commit: None,
-                at: 1,
-                by: "agent-other".to_owned(),
-            });
-        }
-
-        // Default scope="all" in an org-bound space must omit sensitive personal entries and not taint read_private.
-        let default_list = tool_list(
-            &core,
-            &HarnessRequest {
-                id: "list-default".into(),
-                method: "memory.list".into(),
-                params: json!({}),
-                project: project.clone(),
-                agent_id: Some(agent.into()),
-            },
-        )
-        .await
-        .expect("default list succeeds");
-        let rules = default_list["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules.first().unwrap()["id"], 11);
-        assert!(default_list.get("setAside").is_none());
-        assert!(!core.space().taint().state(agent).read_private);
-
-        // scope="project" must never include personal set_aside or mark memory:personal/sensitive.
-        let project_list = tool_list(
-            &core,
-            &HarnessRequest {
-                id: "list-project".into(),
-                method: "memory.list".into(),
-                params: json!({ "scope": "project" }),
-                project: project.clone(),
-                agent_id: Some(agent.into()),
-            },
-        )
-        .await
-        .expect("project list succeeds");
-        assert!(project_list.get("setAside").is_none());
-        assert!(!core.space().taint().state(agent).read_private);
-
-        // Explicit scope="personal" returns sensitive personal entries and marks read_private.
-        let personal_list = tool_list(
-            &core,
-            &HarnessRequest {
-                id: "list-personal".into(),
-                method: "memory.list".into(),
-                params: json!({ "scope": "personal" }),
-                project,
-                agent_id: Some(agent.into()),
-            },
-        )
-        .await
-        .expect("personal list succeeds");
-        assert_eq!(personal_list["rules"].as_array().unwrap().len(), 2);
-        assert_eq!(personal_list["setAside"].as_array().unwrap().len(), 1);
-        assert!(core.space().taint().state(agent).read_private);
-    }
-
-    #[test]
-    fn polyrepo_memory_add_validates_against_all_shared_orgs() {
-        let taint = crate::server::space::taint::TaintRegistry::default();
-        let orgs = vec!["org-alpha".to_owned(), "org-beta".to_owned()];
-
-        // Session holding org-alpha context must be blocked from writing to a polyrepo also shared with org-beta.
-        taint.mark_org("agent-alpha", "org-alpha");
-        let err =
-            check_add_org_boundaries(&taint, "agent-alpha", None, None, &orgs, Store::Project)
-                .unwrap_err();
-        assert!(err.contains("org-beta"), "unexpected error: {err}");
-
-        // Session holding org-beta context must also be blocked (not bypassed by checking only .first()).
-        taint.mark_org("agent-beta", "org-beta");
-        let err = check_add_org_boundaries(&taint, "agent-beta", None, None, &orgs, Store::Project)
-            .unwrap_err();
-        assert!(err.contains("org-alpha"), "unexpected error: {err}");
-
-        // Writing to personal scope from a multi-org polyrepo is blocked.
-        assert!(check_add_org_boundaries(
-            &taint,
-            "agent-clean",
-            None,
-            None,
-            &orgs,
-            Store::Personal
-        )
-        .is_err());
-
-        // Clean session with no cross-org taint succeeds on Store::Project.
-        assert!(
-            check_add_org_boundaries(&taint, "agent-clean", None, None, &orgs, Store::Project)
-                .is_ok()
-        );
-    }
-}
+mod tests;

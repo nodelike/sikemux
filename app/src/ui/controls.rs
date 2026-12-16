@@ -43,8 +43,11 @@ pub struct IconButton {
     turned: f32,
     tint: Option<Hsla>,
     thumb: bool,
+    bare: bool,
     radius: Option<Pixels>,
     label: SharedString,
+    tip_beside: bool,
+    focusable: bool,
     on_click: Option<OnClick>,
 }
 
@@ -64,10 +67,25 @@ impl IconButton {
             turned: 0.,
             tint: None,
             thumb: false,
+            bare: false,
             radius: None,
             label: label.into(),
+            tip_beside: false,
+            focusable: true,
             on_click: None,
         }
+    }
+
+    pub fn focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
+    /// Its tooltip opens to the pointer's left rather than under it, as for one of a column of
+    /// buttons at a pane's right edge.
+    pub fn tip_beside(mut self) -> Self {
+        self.tip_beside = true;
+        self
     }
 
     /// Drawn in `tint` on a wash of it, as the mic while it listens.
@@ -103,6 +121,12 @@ impl IconButton {
     /// Drawn in the text's tertiary ink rather than the quieter icon ink, to match words beside it.
     pub fn quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    /// A glyph alone that brightens under the pointer, with no wash behind it.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 
@@ -188,6 +212,7 @@ impl RenderOnce for IconButton {
         let on_click = self.on_click.filter(|_| !self.disabled);
         let (over, keep_over) = motion::hovered(&self.id, window, cx);
         let wash = match (over, self.pressed) {
+            _ if self.bare => hover.opacity(0.),
             (true, _) => hover,
             (false, true) => chosen,
             (false, false) => hover.opacity(0.),
@@ -197,8 +222,9 @@ impl RenderOnce for IconButton {
         let ink = motion::fade(&self.id, "ink", ink, motion::CONTROL_TINT, window, cx);
         let glyph = icon(self.icon, self.glyph).text_color(ink);
         BaseButton::new(self.id.clone())
+            .focusable(self.focusable)
             .group(GROUP)
-            .tooltip(super::tooltip(self.label.clone()))
+            .tooltip(super::tooltip_placed(self.label.clone(), self.tip_beside))
             .accessibility_label(self.label)
             .size(px(self.size))
             .when_some(self.width, |button, width| button.w(px(width)))
@@ -995,6 +1021,7 @@ pub struct Toggle {
     /// How many its choice holds, in its tint, after the label.
     count: Option<(usize, Hsla)>,
     small: bool,
+    focusable: bool,
 }
 
 impl Toggle {
@@ -1006,7 +1033,13 @@ impl Toggle {
             on_click: None,
             count: None,
             small: false,
+            focusable: true,
         }
+    }
+
+    pub fn focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
     }
 
     /// The 18px chip beside a group's header, as the hosts' All, with no border.
@@ -1034,6 +1067,7 @@ impl RenderOnce for Toggle {
         let t = Tokens::get(cx).clone();
         let on_click = self.on_click;
         BaseButton::new(self.id)
+            .focusable(self.focusable)
             .selected(self.pressed)
             .accessibility_label(self.label.clone())
             .h(px(if self.small { 18. } else { 22. }))

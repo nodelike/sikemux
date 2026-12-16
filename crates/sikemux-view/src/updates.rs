@@ -1,5 +1,3 @@
-//! How a core keeps itself current, as clients read and show it.
-
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -13,12 +11,10 @@ pub enum UpdateState {
     Idle,
     Downloading,
     Installing,
-    /// In place; the windows start again into it.
     Ready,
     Failed,
 }
 
-/// The newest release on the person's channel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateRelease {
@@ -28,11 +24,9 @@ pub struct UpdateRelease {
     pub credits: Option<ReleaseCredits>,
 }
 
-/// The last check, kept because a failed one has nowhere else to show.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheck {
-    /// Unix milliseconds.
     pub at: u64,
     pub channel: UpdateChannel,
     pub error: Option<String>,
@@ -41,14 +35,10 @@ pub struct UpdateCheck {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
-    /// This build updates itself: a release running inside its app.
     pub updates: bool,
     pub current: String,
-    /// The commit the running core was built from.
     #[serde(default)]
     pub commit: String,
-    /// When the running core's build started here, by starting or by taking over from an
-    /// earlier core, in milliseconds since the epoch.
     #[serde(default)]
     pub running_since: u64,
     pub checked: Option<UpdateCheck>,
@@ -57,38 +47,24 @@ pub struct UpdateStatus {
     pub error: Option<String>,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
-    /// The update goes in without giving busy chats the core's patience, as when the account
-    /// no longer works with this build; the window that starts again tells the next core.
     pub forced: bool,
-    /// What to run in a terminal to install `available`, for an app that its
-    /// installer updates rather than itself.
     pub install_command: Option<String>,
-    /// Whether this app or host puts updates in place by itself; none on a build that
-    /// does not update itself.
     pub automatic: Option<bool>,
-    /// The update under way began by itself, so the app restarts into it only once the
-    /// person is idle.
     #[serde(default)]
     pub by_itself: bool,
-    /// The update under way, which `outcome` names once it has one.
     pub id: Option<String>,
-    /// How this host's last update ended, kept on disk by the one that put it in place.
     pub outcome: Option<UpdateOutcome>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UpdateOutcomeState {
-    /// In place, waiting for the new core to say it started well.
     Pending,
     Done,
-    /// The new core did not start well, so the one before it is back.
     RolledBack,
     Failed,
 }
 
-/// The written result of one update, so a failure that happens while nobody
-/// listens is still there to show.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateOutcome {
@@ -96,34 +72,26 @@ pub struct UpdateOutcome {
     pub state: UpdateOutcomeState,
     pub from: String,
     pub to: Option<String>,
-    /// Unix milliseconds.
     pub at: u64,
     pub reason: Option<String>,
-    /// The last lines of what went wrong, for the page to show.
     pub evidence: Option<String>,
 }
 
-/// A chat that cannot hand its agent over to a new core yet, which replacing the core now
-/// would stop and start again on its session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateBlocker {
     pub agent_id: String,
     pub provider: String,
     pub title: Option<String>,
-    /// `starting` while the agent is still starting, `busy` while the
-    /// chat is in the middle of a request.
     pub reason: String,
 }
 
-/// Credits a release carries in its update manifest, so they show without asking GitHub.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseCredits {
     pub commits: u32,
     pub compare: String,
     pub contributors: Vec<Contributor>,
-    /// `data:` URLs keyed by each contributor's avatar address.
     pub avatars: HashMap<String, String>,
 }
 

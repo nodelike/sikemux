@@ -42,6 +42,10 @@ pub fn source_hint(resolved: &ResolvedBrowserProfile) -> SharedString {
         },
         ProfileSource::TabOverride => t!("tab override").into(),
         ProfileSource::Playbook => t!("Playbook").into(),
+        ProfileSource::ParentProject => match resolved.source_label.as_deref() {
+            Some(parent) if !parent.is_empty() => format!("inherited from {parent}").into(),
+            _ => t!("inherited from parent project").into(),
+        },
         ProfileSource::Space => match resolved.source_label.as_deref() {
             Some(space) if !space.is_empty() => format!("from Space: {space}").into(),
             _ => t!("from Space").into(),
@@ -988,6 +992,7 @@ pub enum PickerMode {
         project_name: String,
         pinned_profile_id: Option<String>,
         inherited_name: String,
+        inherited_parent: Option<String>,
     },
     Space {
         space_id: String,
@@ -1019,8 +1024,17 @@ pub fn profile_picker_menu(
             project_name,
             pinned_profile_id,
             inherited_name,
+            inherited_parent,
         } => {
             let chosen = pinned_profile_id.is_none();
+            let follow_lead = if inherited_parent.is_some() {
+                t!("Follow parent")
+            } else {
+                t!("Follow workspace")
+            };
+            let toast_override = inherited_parent
+                .as_deref()
+                .map(|parent| format!("{project_name} inherits from {parent}"));
             let (bench_follow, folder, project_name, inherited_name) = (
                 bench.clone(),
                 folder.clone(),
@@ -1029,22 +1043,18 @@ pub fn profile_picker_menu(
             );
             menu = menu
                 .item(
-                    flat_follow_item(
-                        "bp-pick-follow-space",
-                        t!("Follow workspace"),
-                        inherited_name,
-                        chosen,
-                    )
-                    .on_click(move |_, _, cx| {
-                        let _ = bench_follow.update(cx, |bench, cx| {
-                            bench.set_project_browser_profile(
-                                folder.clone(),
-                                project_name.clone(),
-                                None,
-                                cx,
-                            );
-                        });
-                    }),
+                    flat_follow_item("bp-pick-follow-space", follow_lead, inherited_name, chosen)
+                        .on_click(move |_, _, cx| {
+                            let _ = bench_follow.update(cx, |bench, cx| {
+                                bench.set_project_browser_profile_with_toast(
+                                    folder.clone(),
+                                    project_name.clone(),
+                                    None,
+                                    toast_override.clone(),
+                                    cx,
+                                );
+                            });
+                        }),
                 )
                 .separator();
         }
@@ -1423,6 +1433,7 @@ fn trigger_labels(bench: &Workbench, mode: &PickerMode) -> (SharedString, Option
         PickerMode::Playbook {
             pinned_profile_id,
             inherited_name,
+            inherited_parent,
             ..
         } => {
             if let Some(profile) = pinned_profile_id
@@ -1431,10 +1442,12 @@ fn trigger_labels(bench: &Workbench, mode: &PickerMode) -> (SharedString, Option
             {
                 (profile.name.into(), None)
             } else {
-                (
-                    t!("Follow workspace").into(),
-                    Some(format!("· {inherited_name}").into()),
-                )
+                let lead = if inherited_parent.is_some() {
+                    t!("Follow parent")
+                } else {
+                    t!("Follow workspace")
+                };
+                (lead.into(), Some(format!("· {inherited_name}").into()))
             }
         }
         PickerMode::Space {

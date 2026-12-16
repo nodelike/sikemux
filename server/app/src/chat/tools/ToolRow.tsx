@@ -4,7 +4,9 @@ import {
   IconActivity,
   IconAgents,
   IconAws,
+  IconBell,
   IconBoard,
+  IconBriefcase,
   IconBolt,
   IconCheck,
   IconCommit,
@@ -51,7 +53,9 @@ import {
   IconPinch,
   IconPlug,
   IconPointer,
+  IconPresentation,
   IconPullRequest,
+  IconPuzzle,
   IconRecord,
   IconRefresh,
   IconResize,
@@ -96,15 +100,15 @@ import { DiffBody } from "./DiffView";
 import { LiveSeconds } from "../transcript/LiveSeconds";
 import { Shimmer } from "../ui/Shimmer";
 import { useCutOff } from "../transcript/useCutOff";
-import { toolKind, toolRunning, toolUrl } from "@shared/chat/toolLabels";
-import { useToolDetail } from "@shared/chat/useToolDetail";
+import { toolKind, toolRunning, toolUrl } from "../../shared/chat/toolLabels";
+import { useToolDetail } from "../../shared/chat/useToolDetail";
 import {
   OUTPUT_FOLD_LINES,
   toolElapsed,
   toolIconName,
   type ToolIconName,
-} from "@shared/chat/toolView";
-import { attachmentName } from "@shared/chat/transcript";
+} from "../../shared/chat/toolView";
+import { attachmentName } from "../../shared/chat/transcript";
 import type { ChatPart, ToolCall, ToolOutput } from "@shared/wire.generated";
 
 /** A service's own mark, in its own colours, from the Mac's icons. */
@@ -117,7 +121,9 @@ function brandMark(src: string): ComponentType<{ size?: number }> {
 const TOOL_ICONS: Record<ToolIconName, ComponentType<{ size?: number }>> = {
   agents: IconAgents,
   aws: IconAws,
+  bell: IconBell,
   board: IconBoard,
+  briefcase: IconBriefcase,
   bolt: IconBolt,
   check: IconCheck,
   commit: IconCommit,
@@ -175,7 +181,9 @@ const TOOL_ICONS: Record<ToolIconName, ComponentType<{ size?: number }>> = {
   pinch: IconPinch,
   plug: IconPlug,
   pointer: IconPointer,
+  presentation: IconPresentation,
   "pull-request": IconPullRequest,
+  puzzle: IconPuzzle,
   record: IconRecord,
   refresh: IconRefresh,
   resize: IconResize,

@@ -4,11 +4,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
 use sikemux_core::server::plugins::{
-    AgentTool, Answer, Gated, Listing, Manifest, Plugins, Provided, Sink, ToolFamily,
+    AgentTool, Answer, Gated, HostApiSigner, Listing, Manifest, Plugins, Provided, Sink, ToolFamily,
 };
 use sikemux_plugin_api::codehost::asks::Merge;
 use sikemux_plugin_api::credential::{Acting, Ask, Credential};
@@ -125,6 +125,10 @@ impl Plugins for PluginHost {
 
     fn is_remote_mcp(&self, plugin: &str) -> bool {
         PluginHost::is_remote_mcp(self, plugin)
+    }
+
+    fn set_host_api_signer(&self, signer: Arc<dyn HostApiSigner>) {
+        PluginHost::set_host_api_signer(self, signer);
     }
 }
 

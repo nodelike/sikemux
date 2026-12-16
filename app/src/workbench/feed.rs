@@ -25,7 +25,15 @@ use crate::workbench::{Strip, Workbench};
 use sikemux_calls::layout::HostParams;
 
 fn shown_agent<'a>(view: &'a DeviceView, id: &str) -> Option<&'a sikemux_view::inbox::AgentShown> {
-    crate::agents::rows::rows_of(view).find(|row| row.agent_id == id)
+    crate::agents::rows::rows_of(view)
+        .find(|row| row.agent_id == id)
+        .or_else(|| {
+            view.inbox
+                .remote_agents
+                .iter()
+                .find(|remote| remote.shown.agent_id == id)
+                .map(|remote| &remote.shown)
+        })
 }
 
 /// What the watches that follow the front were last made for.
@@ -87,7 +95,7 @@ impl Workbench {
                 }
                 self.terminals.reattach(&self.asks);
                 self.files.relist_shown(&self.target());
-                self.pages_moved(&Place::This, cx);
+                self.pages_moved(&Place::This, None, cx);
                 crate::editor::reconnected(self, cx);
                 if self.agent_setup.found.is_none() && self.agent_setup.load_error.is_some() {
                     crate::agents::setup::read(self, cx);
@@ -101,9 +109,22 @@ impl Workbench {
                     feed.reached = true;
                     feed.away_since = None;
                     let place = Place::Account(host.clone());
-                    self.pages_moved(&place, cx);
+                    for (agent, chat) in self
+                        .chats
+                        .open
+                        .iter()
+                        .filter(|(_, chat)| !chat.resting && chat.target.place() == &place)
+                    {
+                        chat.target.ask(crate::core::Ask::Chat(ChatAsk::Attach {
+                            agent: agent.clone(),
+                            since: chat.resume_mark(),
+                        }));
+                    }
+                    self.pages_moved(&place, None, cx);
+                    self.pages_moved(&Place::This, None, cx);
                     crate::editor::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
+                    self.terminals.clear_missing(&place);
                     if self.agent_setup.found.is_some() {
                         crate::agents::setup::read_host(self, host, cx);
                     }
@@ -114,6 +135,7 @@ impl Workbench {
                     }
                     feed.reached = false;
                 }
+                self.view_rev = self.view_rev.wrapping_add(1);
                 self.watch_hosts_page();
                 self.parts
                     .redraw_set(PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE, cx);
@@ -227,12 +249,6 @@ impl Workbench {
         }
     }
 
-    fn hosts_in_front(&self) -> bool {
-        self.tab().is_some_and(|tab| {
-            crate::panes::views(&tab.pane).any(|view| view.kind == PaneKind::Hosts)
-        })
-    }
-
     fn strip_agents_changed(&self, prev: &DeviceView, next: &DeviceView) -> bool {
         let Some(strip) = self.strip() else {
             return false;
@@ -245,16 +261,15 @@ impl Workbench {
     }
 
     fn stage_reads_inbox(&self, prev: &DeviceView, next: &DeviceView, cx: &gpui_kit::App) -> bool {
-        if self.settings.read(cx).is_open() {
+        if self.stage_covered(cx) {
             return true;
         }
         let Some(tab) = self.tab() else {
             return false;
         };
-        crate::panes::views(&tab.pane).any(|view| match view.kind {
-            PaneKind::Hosts => true,
-            PaneKind::Agent => shown_agent(prev, view.target) != shown_agent(next, view.target),
-            _ => false,
+        crate::panes::views(&tab.pane).any(|view| {
+            view.kind == PaneKind::Agent
+                && shown_agent(prev, view.target) != shown_agent(next, view.target)
         })
     }
 
@@ -356,7 +371,7 @@ impl Workbench {
         }
         if prev.alerts != next.alerts {
             dirty |= PartSet::SIDE;
-            if self.hosts_in_front() {
+            if self.hosts_page_in_front() {
                 dirty |= PartSet::STAGE;
             }
         }
@@ -394,6 +409,9 @@ impl Workbench {
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
         }
+        let moved = self.view_at(&place).map_or_else(Vec::new, |shown| {
+            crate::rename_folder::moved_folders(&shown.workspace, &view.workspace)
+        });
         match &place {
             Place::This => {
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
@@ -410,6 +428,9 @@ impl Workbench {
             Place::Account(host) => {
                 self.feeds.host_mut(host).view = Some(view);
             }
+        }
+        if !moved.is_empty() {
+            self.follow_folders(&place, &moved, cx);
         }
         let agents: Vec<_> = (self.shown().into_iter())
             .flat_map(|view| &view.inbox.agents)
@@ -456,11 +477,13 @@ impl Workbench {
             }
             self.files.reveal(self.front_file(), &self.target());
             crate::settings::front_moved(self, cx);
+            self.screen_front_moved(cx);
         }
         self.sync_chat_views(cx);
         self.note_visit();
         self.note_front_copy();
         self.watch_hosts_page();
+        self.watch_swarm();
         self.publish_on_screen();
         if !dirty.is_empty() {
             self.redraw(dirty, cx);
@@ -509,7 +532,10 @@ impl Workbench {
             crate::editor::git_changed(self, &place, project.as_deref(), paths.as_deref(), cx);
         }
         if topic == Topic::Pages {
-            self.pages_moved(&place, cx);
+            self.pages_moved(&place, paths.as_deref(), cx);
+            if place != Place::This {
+                self.pages_moved(&Place::This, paths.as_deref(), cx);
+            }
         }
         if topic == Topic::AgentSignIn {
             crate::accounts::pages_moved_on(self, &place, cx);
@@ -519,13 +545,16 @@ impl Workbench {
         }
         if topic == Topic::AgentStatus {
             crate::accounts::statuses_moved_on(self, &place, cx);
-            if self.agent_setup.found.is_some() {
-                match &place {
-                    Place::This => crate::agents::setup::read(self, cx),
-                    Place::Account(host) => {
-                        crate::agents::setup::read_host(self, host.clone(), cx);
-                    }
+            match &place {
+                Place::This if self.agent_setup.found.is_some() => {
+                    crate::agents::setup::read(self, cx);
                 }
+                Place::Account(host)
+                    if self.agent_setup.found.is_some() || self.agent_setup.knows(&place) =>
+                {
+                    crate::agents::setup::read_host(self, host.clone(), cx);
+                }
+                _ => {}
             }
         }
         if place != Place::This {
@@ -727,6 +756,7 @@ impl Workbench {
                 target.watch_plain(Read::Questions);
                 target.watch_plain(Read::VaultRequests);
                 target.watch_plain(Read::VaultApprovals);
+                target.watch_plain(Read::BugReports);
                 target.watch_plain(Read::Skills);
             }
             Place::This => self.feeds.set_front(None),
@@ -737,13 +767,26 @@ impl Workbench {
     /// front, and every open chat's.
     pub(crate) fn watch_drafts(&self) {
         let keys = |elsewhere: bool| -> Vec<String> {
-            (self.chats.open.iter())
+            let mut watched: Vec<String> = (self.chats.open.iter())
                 .filter(|(_, chat)| {
                     chat.composer.is_some() && crate::chat::draft::is_elsewhere(chat) == elsewhere
                 })
                 .map(|(agent, _)| agent.as_str())
                 .map(sikemux_view::chat::chat_draft_key)
-                .collect()
+                .collect();
+            if !elsewhere {
+                for owner in self.chats.replies.keys() {
+                    if let Some(crate::calls::reply::About::Page { id, .. }) =
+                        crate::calls::reply::About::of(owner)
+                    {
+                        let key = sikemux_view::chat::page_draft_key(id);
+                        if !watched.contains(&key) {
+                            watched.push(key);
+                        }
+                    }
+                }
+            }
+            watched
         };
         let of_keys = |keys: Vec<String>| Some(DraftsParams { keys: Some(keys) });
         Target::here(&self.asks).watch::<call::Drafts>(Read::Drafts, of_keys(keys(false)));

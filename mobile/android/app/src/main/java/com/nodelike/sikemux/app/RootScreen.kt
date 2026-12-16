@@ -39,7 +39,8 @@ import com.nodelike.sikemux.settings.AccountSheet
 import com.nodelike.sikemux.settings.PlaybookSheet
 import com.nodelike.sikemux.share.ShareChatScreen
 import com.nodelike.sikemux.stash.StashAdd
-import com.nodelike.sikemux.stash.StashKind
+import com.nodelike.sikemux.stash.StashAddLink
+import com.nodelike.sikemux.stash.StashAddText
 import com.nodelike.sikemux.stash.StashPicker
 import com.nodelike.sikemux.updates.UpdateState
 import kotlinx.coroutines.launch
@@ -255,7 +256,8 @@ private fun AppOverlays(
             onOpenUrl = { url -> openExternalUrl(context, url) },
             onAddQuickText = { entry ->
                 val link = entry.startsWith("http://", true) || entry.startsWith("https://", true)
-                val add = if (link) StashAdd(StashKind.LINK, url = entry) else StashAdd(StashKind.TEXT, text = entry)
+                val add =
+                    if (link) StashAdd.Link(StashAddLink(entry)) else StashAdd.Text(StashAddText(entry))
                 container.stashApi.add(add)
                 container.stashStore.refresh()
             },
@@ -313,6 +315,9 @@ private fun HomeRoute(
         remember(container, activity) {
             HomeCallbacks(
                 onOpenChat = { core, agentId, find -> container.router.push(Route.Chat(core, agentId, find)) },
+                onOpenTerminal = { core, session, title ->
+                    container.router.push(Route.Terminal(core, session, title))
+                },
                 onOpenNewChat = { core, projectId -> container.router.push(Route.NewChat(core, projectId)) },
                 onOpenAsk = { core, callId -> container.router.push(Route.Call(core, callId)) },
                 onOpenArtifact = { core, pageId -> container.router.push(Route.Artifact(core, pageId)) },

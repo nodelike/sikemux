@@ -1,12 +1,13 @@
 //! An agent as the rails and tabs show it, and which agents each place lists.
 
+use std::collections::HashSet;
+
 use gpui_kit::{AnyElement, App};
 use sikemux_calls::call;
 use sikemux_calls::workspace::PinnedParams;
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::{AgentShown, RemoteAgent};
 use sikemux_view::layout::PaneKind;
-use sikemux_view::turn::TurnPhase;
 use sikemux_view::workspace::{AgentFace, PinnedChat, ProjectInfo};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
@@ -53,8 +54,6 @@ pub struct AgentRow {
     pub place: Place,
     /// That host answers now. One that does not leaves the row as it last said.
     pub reachable: bool,
-    /// When this host last heard from it or its host, in Unix milliseconds.
-    pub last_heard: Option<u64>,
     /// Elevated or severe host pressure summary with heaviest agent culprit.
     pub pressure_hint: Option<String>,
     /// It is out of the main list until then, in Unix milliseconds.
@@ -67,6 +66,8 @@ pub struct AgentRow {
     pub chief: bool,
     /// The person's labels for it, lower case.
     pub tags: Vec<String>,
+    pub urgency: u8,
+    pub activity: u64,
 }
 
 impl AgentRow {
@@ -121,34 +122,67 @@ impl Workbench {
         self.agent_at(&self.place(), project, id)
     }
 
-    pub fn agent_at(&self, place: &Place, project: &str, id: &str) -> Option<AgentRow> {
-        let feed = self.feeds.at(place)?;
-        let mut row = rows_of(feed.view.as_ref()?)
-            .find(|row| row.agent_id == id && row.project.as_deref() == Some(project))
-            .and_then(|row| agent_row(row, place))?;
-        if !self.feeds.reaches(place) {
-            row.reachable = false;
-            row.last_heard = feed.away_since;
+    fn remote_worker_row(&self, remote: &RemoteAgent) -> Option<AgentRow> {
+        let own = self
+            .remote
+            .as_ref()
+            .is_some_and(|local| local.core_id == remote.host_id);
+        let mut row = worker(remote)?;
+        if own {
+            row.place = Place::This;
+            row.reachable = true;
+        } else if self.feeds.host(&remote.host_id).is_some() {
+            row.reachable = self.feeds.reaches(&row.place);
         }
         Some(row)
     }
 
+    pub fn agent_at(&self, place: &Place, project: &str, id: &str) -> Option<AgentRow> {
+        let feed = self.feeds.at(place)?;
+        let view = feed.view.as_ref()?;
+        if let Some(mut row) = rows_of(view)
+            .find(|row| row.agent_id == id && row.project.as_deref() == Some(project))
+            .and_then(|row| agent_row(row, place))
+        {
+            row.reachable = self.feeds.reaches(place);
+            return Some(row);
+        }
+        view.inbox
+            .remote_agents
+            .iter()
+            .find(|remote| {
+                remote.shown.agent_id == id && remote.shown.project.as_deref() == Some(project)
+            })
+            .and_then(|remote| self.remote_worker_row(remote))
+    }
+
     /// The agent `id` as the rail shows it, on the host in front or any other this window holds.
     pub fn agent_by_id(&self, id: &str) -> Option<AgentRow> {
-        let mut places = std::iter::once(self.place())
-            .chain(std::iter::once(Place::This))
-            .chain((self.feeds.hosts()).map(|(host, _)| Place::Account(host.clone())));
-        places.find_map(|place| {
-            let feed = self.feeds.at(&place)?;
-            let mut row = rows_of(feed.view.as_ref()?)
-                .find(|row| row.agent_id == id)
-                .and_then(|row| agent_row(row, &place))?;
-            if !self.feeds.reaches(&place) {
-                row.reachable = false;
-                row.last_heard = feed.away_since;
-            }
-            Some(row)
-        })
+        let places = || {
+            std::iter::once(self.place())
+                .chain(std::iter::once(Place::This))
+                .chain((self.feeds.hosts()).map(|(host, _)| Place::Account(host.clone())))
+        };
+        places()
+            .find_map(|place| {
+                let feed = self.feeds.at(&place)?;
+                let mut row = rows_of(feed.view.as_ref()?)
+                    .find(|row| row.agent_id == id)
+                    .and_then(|row| agent_row(row, &place))?;
+                row.reachable = self.feeds.reaches(&place);
+                Some(row)
+            })
+            .or_else(|| {
+                places().find_map(|place| {
+                    let view = self.view_at(&place)?;
+                    let remote = view
+                        .inbox
+                        .remote_agents
+                        .iter()
+                        .find(|remote| remote.shown.agent_id == id)?;
+                    self.remote_worker_row(remote)
+                })
+            })
     }
 
     /// The core-assigned handle of agent `id` without `@` (e.g. `"Chief"` or `"Wren"`), across
@@ -182,15 +216,11 @@ impl Workbench {
             return Vec::new();
         };
         let reachable = self.feeds.reaches(place);
-        let away_since = (!reachable).then_some(feed.away_since).flatten();
         rows_of(view)
             .filter(|row| row.project.as_deref() == Some(project))
             .filter_map(|row| {
                 let mut row = agent_row(row, place)?;
-                if !reachable {
-                    row.reachable = false;
-                    row.last_heard = away_since;
-                }
+                row.reachable = reachable;
                 Some(row)
             })
             .collect()
@@ -210,17 +240,40 @@ impl Workbench {
     pub fn nameable_by(&self, agent: &str) -> Vec<(String, AgentRow)> {
         let own = self.agent_by_id(agent).map(|row| (row.place, row.project));
         let holds_own = |folded: &Folded| {
-            (folded.copies.iter())
-                .any(|copy| own.as_ref() == Some(&(copy.place.clone(), copy.project.clone())))
+            (folded.copies.iter()).any(|copy| {
+                own.as_ref() == Some(&(copy.place.clone(), copy.project.clone()))
+                    || self.view_at(&copy.place).is_some_and(|view| {
+                        view.inbox.remote_agents.iter().any(|remote| {
+                            remote.shown.agent_id == agent
+                                && remote.shown.project.as_deref() == Some(copy.project.as_str())
+                        })
+                    })
+            })
         };
         let mut folded = self.folded();
         folded.sort_by_key(|folded| !holds_own(folded));
-        (folded.into_iter())
-            .flat_map(|folded| {
-                (self.agents_of_folded(&folded).into_iter())
-                    .map(move |row| (folded.name.clone(), row))
-            })
-            .collect()
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for folded in folded {
+            for row in self.agents_of_folded(&folded) {
+                if seen.insert(row.id.clone()) {
+                    rows.push((folded.name.clone(), row));
+                }
+            }
+            for copy in &folded.copies {
+                let Some(view) = self.view_at(&copy.place) else {
+                    continue;
+                };
+                for row in remote_workers_in_project(view, &copy.project, |remote| {
+                    self.remote_worker_row(remote)
+                }) {
+                    if seen.insert(row.id.clone()) {
+                        rows.push((folded.name.clone(), row));
+                    }
+                }
+            }
+        }
+        rows
     }
 
     /// The rows the agent rail lists: this project's, or every project's.
@@ -463,8 +516,8 @@ fn merged(lists: Vec<Vec<AgentRow>>) -> Vec<AgentRow> {
         let next = (teams.iter().enumerate())
             .filter_map(|(at, list)| {
                 let team = list.front()?;
-                let urgency = team.iter().map(AgentRow::urgency_rank).min().unwrap_or(3);
-                let activity = team.iter().map(AgentRow::activity_at).max().unwrap_or(0);
+                let urgency = team.iter().map(|row| row.urgency).min().unwrap_or(3);
+                let activity = team.iter().map(|row| row.activity).max().unwrap_or(0);
                 Some((at, urgency, activity))
             })
             .min_by_key(|&(at, urgency, activity)| (std::cmp::Reverse(activity), urgency, at))
@@ -511,13 +564,14 @@ fn agent_row(row: &AgentShown, place: &Place) -> Option<AgentRow> {
         lead: row.lead.clone(),
         place: place.clone(),
         reachable: true,
-        last_heard: None,
         pressure_hint: None,
         snoozed_until: row.snoozed_until,
         settled_at: row.settled_at,
         turn: row.turn.clone(),
         chief: row.chief,
         tags: row.tags.clone(),
+        urgency: row.urgency_rank(),
+        activity: row.activity_at(),
     })
 }
 
@@ -542,48 +596,24 @@ pub fn asked_place(
 pub fn worker(worker: &RemoteAgent) -> Option<AgentRow> {
     let mut row = agent_row(&worker.shown, &Place::Account(worker.host_id.clone()))?;
     row.reachable = worker.reachable;
-    row.last_heard = worker.last_heard;
     row.pressure_hint = worker.pressure_hint.clone();
     Some(row)
 }
 
+fn remote_workers_in_project(
+    view: &DeviceView,
+    project: &str,
+    to_row: impl FnMut(&RemoteAgent) -> Option<AgentRow>,
+) -> Vec<AgentRow> {
+    view.inbox
+        .remote_agents
+        .iter()
+        .filter(|remote| remote.shown.project.as_deref() == Some(project))
+        .filter_map(to_row)
+        .collect()
+}
+
 impl AgentRow {
-    pub(crate) fn urgency_rank(&self) -> u8 {
-        if self.group == AgentGroup::Blocked
-            || matches!(
-                self.turn.as_ref().map(|turn| turn.state),
-                Some(TurnPhase::NeedsYou)
-            )
-        {
-            0
-        } else if self.group == AgentGroup::Working
-            || matches!(
-                self.turn.as_ref().map(|turn| turn.state),
-                Some(TurnPhase::Working | TurnPhase::Waiting)
-            )
-        {
-            1
-        } else if self.group == AgentGroup::Done
-            || matches!(
-                self.turn.as_ref(),
-                Some(turn)
-                    if (turn.state == TurnPhase::Done && !turn.seen)
-                        || turn.state == TurnPhase::Failed
-            )
-        {
-            2
-        } else {
-            3
-        }
-    }
-
-    pub(crate) fn activity_at(&self) -> u64 {
-        let turn_since = self.turn.as_ref().map_or(0, |turn| turn.since);
-        self.active_at
-            .max(turn_since)
-            .max(self.started_at.unwrap_or(0))
-    }
-
     /// The name drawn beside the title, which an untitled row already shows as its title.
     pub fn handle(&self) -> Option<&str> {
         self.name.as_deref().filter(|_| self.titled)
@@ -662,6 +692,7 @@ mod tests {
             chief_targets: Vec::new(),
             host_kind: Default::default(),
             attention: None,
+            swarm_safety: None,
         }
     }
 
@@ -762,6 +793,7 @@ mod tests {
                 lane: Default::default(),
                 deck_release_at: None,
                 outbound_hold: false,
+                work: None,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -808,6 +840,7 @@ mod tests {
                 lane: Default::default(),
                 deck_release_at: None,
                 outbound_hold: false,
+                work: None,
             },
         ];
 
@@ -832,5 +865,73 @@ mod tests {
             agent_handle_in_view(&view, "agent-unknown-999999999999"),
             None
         );
+    }
+
+    #[test]
+    fn remote_workers_in_project_exposes_remote_worker_handles_for_chips() {
+        let mut view = empty_view();
+        let mut kalluto = shown_agent("agent-kalluto-1", Some("Kalluto"), false);
+        kalluto.project = Some("throne-sikemux".into());
+        let mut other = shown_agent("agent-other-2", Some("Other"), false);
+        other.project = Some("throne-other".into());
+        view.inbox.remote_agents = vec![
+            RemoteAgent {
+                host: "temple".into(),
+                host_id: "host-temple".into(),
+                reachable: true,
+                last_heard: None,
+                pressure_hint: None,
+                shown: kalluto,
+            },
+            RemoteAgent {
+                host: "temple".into(),
+                host_id: "host-temple".into(),
+                reachable: true,
+                last_heard: None,
+                pressure_hint: None,
+                shown: other,
+            },
+        ];
+
+        let rows = remote_workers_in_project(&view, "throne-sikemux", worker);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "agent-kalluto-1");
+        assert_eq!(rows[0].name.as_deref(), Some("Kalluto"));
+        assert_eq!(rows[0].place, Place::Account("host-temple".into()));
+    }
+
+    #[test]
+    fn remote_worker_row_preserves_session_title_and_buddy_face() {
+        let mut view = empty_view();
+        let face = AgentFace {
+            pack: "glow".into(),
+            shape: "mochi".into(),
+            color: 2,
+            view_box: "0 0 24 24".into(),
+        };
+        let mut lillie = shown_agent("agent-lillie-1", Some("Lillie"), false);
+        lillie.cli = "claude".into();
+        lillie.title = "Markdown Artifact Selection Hug And Add To Chat Tooltip".into();
+        lillie.titled = true;
+        lillie.project = Some("throne-sikemux".into());
+        lillie.face = Some(face.clone());
+        view.inbox.remote_agents = vec![RemoteAgent {
+            host: "temple".into(),
+            host_id: "host-temple".into(),
+            reachable: true,
+            last_heard: None,
+            pressure_hint: None,
+            shown: lillie,
+        }];
+
+        let rows = remote_workers_in_project(&view, "throne-sikemux", worker);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].title,
+            "Markdown Artifact Selection Hug And Add To Chat Tooltip"
+        );
+        assert!(rows[0].titled);
+        assert_eq!(rows[0].handle(), Some("Lillie"));
+        assert_eq!(rows[0].face, Some(face));
     }
 }

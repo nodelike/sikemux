@@ -334,6 +334,18 @@ impl Chats {
             .collect()
     }
 
+    pub fn update_resting_cwd(&self, agent_id: &str, new_cwd: PathBuf) {
+        if let Some(feed) = self
+            .resting
+            .locked()
+            .iter()
+            .find(|resting| resting.agent_id == agent_id)
+            .map(|resting| resting.feed.clone())
+        {
+            feed.work_in(new_cwd);
+        }
+    }
+
     /// Whether the agent's sleeping chat last ran `provider`.
     pub fn rests_as(&self, agent_id: &str, provider: &str) -> bool {
         (self.resting.locked().iter())
@@ -693,9 +705,10 @@ impl Chats {
         if let Some(meter) = rested_meter {
             chat.meter.take_up(meter);
         }
-        if let Some(kept) = capped
-            .then(|| self.sessions.kept(&chat.launch.agent_id))
-            .flatten()
+        if let Some(kept) = self
+            .sessions
+            .kept(&chat.launch.agent_id)
+            .filter(|kept| capped || kept.relocated)
         {
             super::rotation::take_up(&chat, kept);
         }
@@ -796,14 +809,16 @@ impl sikemux_fold::AgentBook for Book {
 
     fn mention(&self, name: &str) -> Option<sikemux_view::chat::NamedAgent> {
         let core = self.core.upgrade()?;
-        let (agent_id, name, cli) = core.names().named_in_project(name, &self.caller)?;
-        let face = core.faces().of_closed(&agent_id);
-        Some(sikemux_view::chat::NamedAgent {
-            agent_id,
-            name,
-            cli,
-            face,
-        })
+        if let Some((agent_id, name, cli)) = core.names().named_in_project(name, &self.caller) {
+            let face = core.faces().of_closed(&agent_id);
+            return Some(sikemux_view::chat::NamedAgent {
+                agent_id,
+                name,
+                cli,
+                face,
+            });
+        }
+        (core.chat_above().mention_elsewhere)(&core, &self.caller, name)
     }
 }
 

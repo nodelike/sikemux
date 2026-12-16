@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui_kit::{App, ClipboardItem, Context, Task, Window};
-use sikemux_base::pages::page_id_of;
 use sikemux_browser::{BrowserManager, BrowserSnapshot};
 use sikemux_calls::call;
+use sikemux_pages::page_id_of;
 use sikemux_view::calls::CallFront;
 use sikemux_view::layout::PaneKind;
 
@@ -48,6 +48,14 @@ pub(crate) async fn show_once(
             .map_err(|error| error.to_string())?;
     }
     Ok(tab)
+}
+
+/// Which tab on a desk an artifact loads into.
+struct ArtifactTab {
+    pin: bool,
+    reuse_preview: bool,
+    preserve_tab: Option<String>,
+    into_tab: Option<String>,
 }
 
 impl Workbench {
@@ -207,7 +215,7 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return;
         };
-        let folder = default_export_folder();
+        let folder = crate::ui::path::export_folder();
         let suggested = format!("{}.png", safe_export_stem(title));
         let picked = cx.prompt_for_new_path(&folder, Some(&suggested));
         let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
@@ -278,7 +286,7 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return;
         };
-        let folder = default_export_folder();
+        let folder = crate::ui::path::export_folder();
         let suggested = format!("{}.pdf", safe_export_stem(title));
         let picked = cx.prompt_for_new_path(&folder, Some(&suggested));
         let (owner, tab_id) = (owner.to_owned(), tab_id.to_owned());
@@ -437,13 +445,16 @@ impl Workbench {
     /// Steps the front desk's page back or forward through its history.
     pub fn step_front_page(&self, by: i32, cx: &App) {
         if let Some(agent) = self.front_pages(cx) {
-            let target = self
-                .desks
-                .read(cx)
-                .displayed_page(&agent)
-                .map(|page| (page.owner(&agent).to_owned(), page.tab().id.clone()));
+            let target = self.desks.read(cx).displayed_page(&agent).map(|page| {
+                (
+                    page.owner(&agent).to_owned(),
+                    page.tab().id.clone(),
+                    page.tab().is_artifact(),
+                )
+            });
             match target {
-                Some((owner, tab_id)) => {
+                Some((_, _, true)) => {}
+                Some((owner, tab_id, false)) => {
                     self.with_engine(cx, |engine| engine.history_tab(&owner, &tab_id, by))
                 }
                 None => self.with_engine(cx, |engine| engine.history(&agent, by)),
@@ -524,12 +535,57 @@ impl Workbench {
     where
         Url: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
-        let Some(engine) = self.desks.read(cx).engine.clone() else {
-            return Task::ready(Err("this window has no browser".to_owned()));
-        };
+        let preserve_tab = self.protected_preview_artifact_tab(agent, cx);
         self.bring_pages_forward(agent, cx);
         self.ensure_desk_open(agent, cx);
         cx.notify();
+        let into = ArtifactTab {
+            pin,
+            reuse_preview: preserve_tab.is_none(),
+            preserve_tab,
+            into_tab: None,
+        };
+        self.open_artifact_tab(agent, title, group, into, cx, url)
+    }
+
+    /// Loads the artifact at `url` into tab `tab` on `agent`'s desk in place of the version of
+    /// it there, leaving the desk and the keyboard focus as they are.
+    pub(crate) fn swap_artifact_version<Url>(
+        &mut self,
+        agent: &str,
+        tab: &str,
+        title: String,
+        group: Option<(String, String)>,
+        cx: &mut Context<Self>,
+        url: impl FnOnce(&BrowserManager) -> Url,
+    ) -> Task<Result<(), String>>
+    where
+        Url: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let into = ArtifactTab {
+            pin: false,
+            reuse_preview: false,
+            preserve_tab: None,
+            into_tab: Some(tab.to_owned()),
+        };
+        self.open_artifact_tab(agent, title, group, into, cx, url)
+    }
+
+    fn open_artifact_tab<Url>(
+        &self,
+        agent: &str,
+        title: String,
+        group: Option<(String, String)>,
+        into: ArtifactTab,
+        cx: &App,
+        url: impl FnOnce(&BrowserManager) -> Url,
+    ) -> Task<Result<(), String>>
+    where
+        Url: std::future::Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return Task::ready(Err("this window has no browser".to_owned()));
+        };
         let (agent, url) = (agent.to_owned(), url(&engine));
         let shown = runtime().spawn(async move {
             let url = url.await?;
@@ -541,8 +597,11 @@ impl Workbench {
                         title: &title,
                         group,
                         front: true,
-                        pin,
+                        pin: into.pin,
                         update_existing_only: false,
+                        reuse_preview: into.reuse_preview,
+                        preserve_tab_id: into.preserve_tab.as_deref(),
+                        into_tab: into.into_tab.as_deref(),
                     },
                 )
                 .await
@@ -566,7 +625,7 @@ impl Workbench {
             let page_id = desks
                 .live_tab(agent, tab)
                 .and_then(|t| t.local_file.as_deref())
-                .and_then(sikemux_base::pages::page_id_of)
+                .and_then(sikemux_pages::page_id_of)
                 .map(str::to_owned);
             (desks.engine.clone(), page_id)
         };
@@ -769,6 +828,92 @@ impl Workbench {
         page_id_of(file).map(str::to_owned)
     }
 
+    /// The composer floating over the artifact in tab `tab_id` of `agent`'s desk, when that
+    /// artifact is the one shown and draws one (a chat received from a teammate does not).
+    pub(crate) fn artifact_composer(&self, agent: &str, tab_id: &str, cx: &App) -> Option<String> {
+        let tab = self.desks.read(cx).live_tab(agent, tab_id)?;
+        let page = page_id_of(tab.local_file.as_deref()?)?;
+        if self.page_on_desk(agent, cx).as_deref() != Some(page) {
+            return None;
+        }
+        let received_chat = (self.pages.page(page))
+            .and_then(|kept| kept.from_teammate.as_ref())
+            .is_some_and(|sender| sender.kind == sikemux_calls::harness::ReceivedKind::Chat);
+        (!received_chat).then(|| crate::calls::reply::page_owner(page, agent))
+    }
+
+    /// Hands words picked on the artifact in `tab_id` to the composer under it as a quote, with
+    /// the keys in its draft for a note on them.
+    pub(crate) fn quote_on_page(
+        &mut self,
+        agent: &str,
+        tab_id: &str,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.artifact_composer(agent, tab_id, cx) else {
+            return;
+        };
+        let Some(crate::calls::reply::About::Page { id, .. }) =
+            crate::calls::reply::About::of(&owner)
+        else {
+            return;
+        };
+        let title = self.page_title(agent, id, cx).unwrap_or_default();
+        let quote = quote_context(&title, id, words);
+        self.attach_context(&owner, quote, window, cx);
+    }
+
+    pub(crate) fn page_has_draft(&self, page_id: &str, agent: &str, cx: &App) -> bool {
+        let owner = crate::calls::reply::page_owner(page_id, agent);
+        if self
+            .composing(&owner)
+            .is_some_and(|composing| !composing.is_empty(cx))
+        {
+            return true;
+        }
+        let key = sikemux_view::chat::page_draft_key(page_id);
+        self.feeds
+            .this
+            .drafts
+            .as_ref()
+            .and_then(|drafts| drafts.get(&key))
+            .is_some_and(|draft| {
+                !draft.text.is_empty() || draft.extra.as_ref().is_some_and(|e| !e.is_empty())
+            })
+    }
+
+    pub(crate) fn artifact_composer_busy(&self, agent: &str, incoming_id: &str, cx: &App) -> bool {
+        let focused_other = self.chats.replies.iter().any(|(owner, composing)| {
+            composing.focused
+                && matches!(
+                    crate::calls::reply::About::of(owner),
+                    Some(crate::calls::reply::About::Page { id, agent: a })
+                        if a == agent && id != incoming_id
+                )
+        });
+        if focused_other {
+            return true;
+        }
+        self.page_on_desk(agent, cx).is_some_and(|shown_id| {
+            shown_id != incoming_id && self.page_has_draft(&shown_id, agent, cx)
+        })
+    }
+
+    fn protected_preview_artifact_tab(&self, agent: &str, cx: &App) -> Option<String> {
+        let strip = self.desks.read(cx).strips.get(agent)?;
+        strip.tabs.iter().find_map(|tab| {
+            if !tab.preview || tab.pinned {
+                return None;
+            }
+            let page_id = tab.local_file.as_deref().and_then(page_id_of)?;
+            let owner = crate::calls::reply::page_owner(page_id, agent);
+            let focused = self.composing(&owner).is_some_and(|c| c.focused);
+            (focused || self.page_has_draft(page_id, agent, cx)).then(|| tab.id.clone())
+        })
+    }
+
     pub(super) fn front_url<'a>(&self, agent: &str, cx: &'a App) -> Option<&'a str> {
         self.front_page(agent, cx).map(|tab| tab.url.as_str())
     }
@@ -952,11 +1097,16 @@ impl Workbench {
             };
             self.notify(toast::success(msg), cx);
         } else {
+            let tab = self
+                .desks
+                .read(cx)
+                .live_tab(owner_agent_id, tab_id)
+                .cloned();
             let msg = match who {
                 Some(who) => t!("Returned to @{who}", who = who),
                 None => t!("Returned to the agent").to_owned(),
             };
-            self.notify(toast::info(msg), cx);
+            self.notify_tab_handed(owner_agent_id, tab_id, tab.as_ref(), None, msg, cx);
         }
     }
 
@@ -989,7 +1139,7 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
-    /// Releases the person lock on a live tab so its desk's agent can drive it immediately.
+    /// Releases the person lock on a live tab and notifies its desk's agent to drive it.
     pub(crate) fn hand_tab_to_agent(
         &mut self,
         agent_id: &str,
@@ -997,15 +1147,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(engine) = self.desks.read(cx).engine.clone() {
-            engine.release_person_lock(tab_id);
+            let _ = engine.release_takeover(tab_id);
         }
         self.read_strips(cx);
         self.parts.redraw_stage(cx);
+        let tab = self.desks.read(cx).live_tab(agent_id, tab_id).cloned();
         let msg = match self.agent_handle(agent_id) {
             Some(who) => t!("Handed to @{who} · ready to drive", who = who),
             None => t!("Handed to agent · ready to drive").to_owned(),
         };
-        self.notify(toast::success(msg), cx);
+        self.notify_tab_handed(agent_id, tab_id, tab.as_ref(), None, msg, cx);
     }
 
     /// Transfers a live tab to another agent's desk without reloading or stealing focus.
@@ -1025,20 +1176,63 @@ impl Workbench {
             note: Some("Handed over by you".to_owned()),
             at_ms: sikemux_process::clock::epoch_ms(),
         };
-        if let Some(engine) = self.desks.read(cx).engine.clone() {
-            engine.release_person_lock(tab_id);
-            if let Err(error) = engine.transfer_tab(tab_id, to_agent_id, false, Some(handoff)) {
-                self.notify(toast::error(error.to_string()), cx);
-                return;
+        let transferred = if let Some(engine) = self.desks.read(cx).engine.clone() {
+            let _ = engine.release_takeover(tab_id);
+            match engine.transfer_tab(tab_id, to_agent_id, false, Some(handoff)) {
+                Ok(tab) => Some(tab),
+                Err(error) => {
+                    self.notify(toast::error(error.to_string()), cx);
+                    return;
+                }
             }
-        }
+        } else {
+            None
+        };
         self.read_strips(cx);
         self.parts.redraw_stage(cx);
+        let tab =
+            transferred.or_else(|| self.desks.read(cx).live_tab(to_agent_id, tab_id).cloned());
         let msg = match self.agent_handle(to_agent_id) {
             Some(who) => t!("Handed tab to @{who}", who = who),
             None => t!("Handed tab to agent").to_owned(),
         };
-        self.notify(toast::success(msg), cx);
+        self.notify_tab_handed(
+            to_agent_id,
+            tab_id,
+            tab.as_ref(),
+            Some(from_agent_id),
+            msg,
+            cx,
+        );
+    }
+
+    fn notify_tab_handed(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        tab: Option<&sikemux_browser::BrowserTab>,
+        from_agent_id: Option<&str>,
+        success_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let params = sikemux_calls::questions::HandBrowserTabParams {
+            agent_id: agent_id.to_owned(),
+            tab_id: tab_id.to_owned(),
+            url: tab.map(|tab| tab.url.clone()).unwrap_or_default(),
+            title: tab.map(|tab| tab.title.clone()).unwrap_or_default(),
+            profile_id: tab.and_then(|tab| tab.profile_id.clone()),
+            from_agent_id: from_agent_id.map(str::to_owned),
+        };
+        let told =
+            crate::core::Target::here(&self.asks).request_typed::<call::HandBrowserTab>(params);
+        cx.spawn(async move |bench, cx| {
+            let result = told.await;
+            let _ = bench.update(cx, |bench, cx| match result {
+                Ok(()) => bench.notify(toast::success(success_msg), cx),
+                Err(error) => bench.notify(toast::error(error), cx),
+            });
+        })
+        .detach();
     }
 
     /// Opens what was typed in a new page, for a desk whose pages are all closed.
@@ -1076,6 +1270,26 @@ impl Workbench {
     }
 }
 
+/// The quote of `words` from artifact `id`: a short chip for the person, every word for the agent.
+fn quote_context(title: &str, id: &str, words: &str) -> sikemux_wire::protocol::ChatContext {
+    const CHIP: usize = 60;
+    let flat = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chip = match flat.char_indices().nth(CHIP) {
+        Some((cut, _)) => format!("“{}…”", flat.get(..cut).unwrap_or(&flat).trim_end()),
+        None => format!("“{flat}”"),
+    };
+    let quoted: String = words.lines().map(|line| format!("> {line}\n")).collect();
+    sikemux_wire::protocol::ChatContext {
+        uri: format!(
+            "{}{id}/{}",
+            sikemux_view::chat::QUOTE_URI,
+            uuid::Uuid::new_v4().simple()
+        ),
+        title: chip,
+        text: format!("Quoted from the artifact \"{title}\" (page id {id}):\n{quoted}"),
+    }
+}
+
 pub(super) fn redacted_url(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {
@@ -1091,17 +1305,6 @@ pub(super) fn redacted_url(raw: &str) -> String {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host = authority.rsplit('@').next().unwrap_or_default();
     format!("{scheme}://{host}")
-}
-
-fn default_export_folder() -> PathBuf {
-    if let Some(home) = crate::ui::path::this_home() {
-        let desktop = PathBuf::from(&home).join("Desktop");
-        if desktop.is_dir() {
-            return desktop;
-        }
-        return PathBuf::from(home);
-    }
-    PathBuf::from(".")
 }
 
 fn safe_export_stem(title: &str) -> String {

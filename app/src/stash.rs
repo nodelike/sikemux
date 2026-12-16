@@ -9,6 +9,7 @@ use crate::updates::bytes;
 use sikemux_view::layout::OpenTab;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -17,6 +18,9 @@ use gpui_kit::{
     Styled, StyledImage, WeakEntity, Window,
 };
 use serde_json::json;
+use sikemux_accounts::protocol::StashItem;
+use sikemux_accounts::protocol::StashKind;
+use sikemux_accounts::protocol::StashPreview;
 use sikemux_calls::call;
 use sikemux_calls::stash::AttachStashParams;
 use sikemux_calls::stash::SeeParams;
@@ -24,9 +28,6 @@ use sikemux_calls::stash::ShownStashItem;
 use sikemux_calls::stash::ShownStashLink;
 use sikemux_calls::stash::StashItemParams;
 use sikemux_calls::stash::StashPromptParams;
-use sikemux_corekit::accounts::protocol::StashItem;
-use sikemux_corekit::accounts::protocol::StashKind;
-use sikemux_corekit::accounts::protocol::StashPreview;
 
 use crate::core::Target;
 use crate::icons::Icon;
@@ -39,6 +40,19 @@ use crate::ui::{self, IconButton};
 use crate::workbench::Workbench;
 use sikemux_view::chat::SentContext;
 use sikemux_view::layout::PaneKind;
+use sikemux_wire::protocol::ChatContext;
+
+pub(crate) const PENDING_ID_PREFIX: &str = "pending:";
+
+pub(crate) fn is_pending_id(id: &str) -> bool {
+    id.starts_with(PENDING_ID_PREFIX)
+}
+
+fn next_pending_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{PENDING_ID_PREFIX}{n}")
+}
 
 /// How long a stashed prompt can be put back from its composer.
 const UNDO_FOR: std::time::Duration = std::time::Duration::from_secs(10);
@@ -180,7 +194,7 @@ pub fn glyph(item: &StashItem, size: f32, cx: &App) -> AnyElement {
         StashKind::Text => Icon::Text,
         StashKind::Prompt => Icon::Message,
         StashKind::Image => Icon::Image,
-        StashKind::Video => Icon::Camera,
+        StashKind::Video => Icon::Video,
         _ => Icon::File,
     };
     ui::icon(icon, size).text_color(ink).into_any_element()
@@ -188,6 +202,9 @@ pub fn glyph(item: &StashItem, size: f32, cx: &App) -> AnyElement {
 
 /// The item's picture, or its page's, when it has one, which the core fetches.
 fn picture(bench: &Workbench, item: &StashItem) -> Option<Picture> {
+    if is_pending_id(&item.id) {
+        return None;
+    }
     let asks = bench.asks.clone();
     match item.kind {
         StashKind::Image => Some(Picture::Remote(Remote::stashed(item.id.clone(), asks))),
@@ -236,65 +253,318 @@ pub fn mark(bench: &Workbench, item: &StashItem, size: f32, cx: &App) -> AnyElem
     }
 }
 
-impl Workbench {
-    /// Puts the stash items `ids` in the draft of `agent`'s chat, through the chat's core. What
-    /// is typed is kept first, so the core adds them after it.
-    pub fn add_from_stash(&mut self, agent: &str, ids: Vec<String>, cx: &mut Context<Self>) {
-        self.keep_draft(agent, cx);
-        let target = self.chat_target(agent);
-        for id in ids {
-            let asked = target.request_typed::<call::AttachStash>(AttachStashParams {
-                id,
-                agent_id: agent.to_owned(),
-                draft: None,
-            });
-            cx.spawn(async move |bench, cx| {
-                if let Err(error) = asked.await {
-                    bench
-                        .update(cx, |bench, cx| {
-                            let words = format!("Couldn't add that from your Stash: {error}");
-                            bench.notify(crate::toast::error(words), cx)
-                        })
-                        .ok();
+fn delivery_words(item: &StashItem) -> String {
+    let said = match item.kind {
+        StashKind::Prompt => item.text.as_deref(),
+        _ => None,
+    };
+    [said, item.note.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|words| !words.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn delivery_context(item: &StashItem) -> Option<ChatContext> {
+    match item.kind {
+        StashKind::Link => {
+            let url = item.url.as_deref()?;
+            let preview = item.preview.as_ref();
+            let title = preview
+                .map(|preview| preview.title.trim())
+                .filter(|title| !title.is_empty())
+                .unwrap_or(url);
+            let about = preview
+                .map(|preview| preview.description.trim())
+                .unwrap_or_default();
+            let text = [title, url, about]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Some(ChatContext {
+                uri: url.to_owned(),
+                title: title.to_owned(),
+                text,
+            })
+        }
+        StashKind::Text => {
+            let text = item.text.as_deref()?.trim();
+            let title = text.lines().next().unwrap_or(text);
+            Some(ChatContext {
+                uri: format!("{}{}", sikemux_view::chat::STASH_URI, item.id),
+                title: title.chars().take(80).collect(),
+                text: text.to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn optimistic_prompt_item(temp_id: String, held: &crate::chat::Sent) -> ShownStashItem {
+    let now = chrono::Utc::now().to_rfc3339();
+    let links = held
+        .context
+        .iter()
+        .map(|item| item.uri.as_str())
+        .filter(|uri| uri.starts_with("https://") || uri.starts_with("http://"));
+    let text = [held.content.text().trim()]
+        .into_iter()
+        .chain(links)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let attachments = (!held.attachments.is_empty()).then(|| {
+        held.attachments
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let is_img = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        crate::ui::path::IMAGE_EXTENSIONS
+                            .contains(&ext.to_ascii_lowercase().as_str())
+                    });
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+                StashItem {
+                    id: format!("{temp_id}:att:{index}"),
+                    kind: if is_img {
+                        StashKind::Image
+                    } else {
+                        StashKind::File
+                    },
+                    url: None,
+                    text: None,
+                    note: None,
+                    name,
+                    mime: None,
+                    size: None,
+                    preview: None,
+                    links: None,
+                    attachments: None,
+                    target: None,
+                    from_device: None,
+                    created_at: now.clone(),
+                    taken_at: None,
                 }
             })
-            .detach();
+            .collect()
+    });
+    let item = StashItem {
+        id: temp_id,
+        kind: StashKind::Prompt,
+        url: None,
+        text: Some(text.clone()),
+        note: None,
+        name: None,
+        mime: None,
+        size: None,
+        preview: None,
+        links: None,
+        attachments,
+        target: None,
+        from_device: None,
+        created_at: now,
+        taken_at: None,
+    };
+    let item_title = title(&item);
+    ShownStashItem {
+        item,
+        title: item_title,
+        fresh: false,
+        links: None,
+        words: Some(text),
+    }
+}
+
+impl Workbench {
+    /// Puts the stash items `ids` in the draft of `agent`'s chat immediately (optimistically
+    /// removing them from live stash state and inserting text/context into the composer on the
+    /// click frame), then completes attachment delivery and server sync through the chat's core.
+    pub fn add_from_stash(
+        &mut self,
+        agent: &str,
+        ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !is_pending_id(id) && !self.reads.is_stash_removing(id))
+            .collect();
+        if ids.is_empty() {
+            return;
         }
+        let mut taken_items: Vec<(String, Option<ShownStashItem>)> = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let removed = self.reads.optimistic_remove_stash(id);
+            taken_items.push((id.clone(), removed));
+        }
+        self.refresh_stash_trays(cx);
+
+        let before = self.composing(agent).map(|composing| composing.held(cx));
+        let mut applied_any = false;
+        if let Some(composing) = self.composing_mut(agent) {
+            let draft = composing.draft.clone();
+            for (_, shown) in &taken_items {
+                let Some(shown) = shown else { continue };
+                let words = delivery_words(&shown.item);
+                if !words.is_empty() && !draft.read(cx).value().contains(&words) {
+                    crate::chat::append(&draft, &words, window, cx);
+                    applied_any = true;
+                }
+                if let Some(ctx) = delivery_context(&shown.item) {
+                    if !composing.context.iter().any(|held| held.uri == ctx.uri) {
+                        composing.context.push(ctx);
+                        applied_any = true;
+                    }
+                }
+            }
+        }
+        let after_kept = self
+            .composing(agent)
+            .map(|composing| crate::chat::draft::Kept::of(composing.held(cx)));
+        let flush = after_kept
+            .clone()
+            .and_then(|kept| self.flush_draft_future(agent, kept, cx));
+        if applied_any {
+            self.redraw_composer(agent, cx);
+        }
+
+        let target = self.chat_target(agent);
+        let agent = agent.to_owned();
+        let single_rollback = (ids.len() == 1 && applied_any)
+            .then(|| before.zip(after_kept))
+            .flatten();
+        cx.spawn(async move |bench, cx| {
+            if let Some(flush) = flush {
+                flush.await;
+            }
+            for id in ids {
+                let asked = target.request_typed::<call::AttachStash>(AttachStashParams {
+                    id: id.clone(),
+                    agent_id: agent.clone(),
+                    draft: None,
+                });
+                let answer = asked.await;
+                let rollback = single_rollback.clone();
+                let agent_for_update = agent.clone();
+                bench
+                    .update(cx, |bench, cx| match answer {
+                        Ok(attached) => {
+                            bench.reads.finish_remove_stash(&id);
+                            let mut added_file = false;
+                            if let Some(composing) = bench.composing_mut(&agent_for_update) {
+                                for path in &attached.paths {
+                                    added_file |= composing.attach_path(path);
+                                }
+                            }
+                            if added_file {
+                                bench.redraw_composer(&agent_for_update, cx);
+                            }
+                        }
+                        Err(error) => {
+                            bench.reads.rollback_remove_stash(&id);
+                            bench.refresh_stash_trays(cx);
+                            if let Some((before_sent, expected_kept)) = rollback {
+                                if let Some(composing) = bench.composing_mut(&agent_for_update) {
+                                    let rev = composing.read_rev;
+                                    composing.arrived = Some((before_sent, expected_kept, rev));
+                                    bench.redraw_composer(&agent_for_update, cx);
+                                }
+                            }
+                            let words = format!("Couldn't add that from your Stash: {error}");
+                            bench.notify(crate::toast::error(words), cx);
+                        }
+                    })
+                    .ok();
+            }
+        })
+        .detach();
     }
 
     /// Keeps what is written in `agent`'s draft, and its files, as one prompt in the Stash, and
-    /// empties the draft; the composer offers to put it back for a while.
-    pub fn stash_prompt(&mut self, agent: &str, cx: &mut Context<Self>) {
+    /// empties the draft immediately with an in-flight guard so rapid double-triggers never
+    /// create duplicate entries.
+    pub fn stash_prompt(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
         if crate::calls::reply::About::of(agent).is_some() {
             return;
         }
-        self.keep_draft(agent, cx);
-        let asked =
-            (self.chat_target(agent)).request_typed::<call::StashPrompt>(StashPromptParams {
-                agent_id: agent.to_owned(),
-            });
+        let Some(composing) = self.composing(agent) else {
+            return;
+        };
+        if composing.is_stashing() || !composing.has_stashable(cx) {
+            return;
+        }
+        let snapshot = composing.held(cx);
+        let snapshot_kept = crate::chat::draft::Kept::of(snapshot.clone());
+        let flush = self.flush_draft_future(agent, snapshot_kept, cx);
+
+        if let Some(composing) = self.composing_mut(agent) {
+            composing.stash = crate::chat::StashState::Stashing;
+            composing.attachments.clear();
+            composing.context.clear();
+            composing.tracked_context.clear();
+            composing.menu = None;
+            composing.synced = crate::chat::draft::Kept::default();
+            let draft = composing.draft.clone();
+            draft.update(cx, |draft, cx| draft.set_value("", window, cx));
+        }
+
+        let temp_id = next_pending_id();
+        let optimistic = optimistic_prompt_item(temp_id.clone(), &snapshot);
+        self.reads.optimistic_add_stash(temp_id.clone(), optimistic);
+        self.refresh_stash_trays(cx);
+        self.redraw_composer(agent, cx);
+
+        let target = self.chat_target(agent);
         let agent = agent.to_owned();
         cx.spawn(async move |bench, cx| {
-            let answer = asked.await;
+            if let Some(flush) = flush {
+                flush.await;
+            }
+            let answer = target
+                .request_typed::<call::StashPrompt>(StashPromptParams {
+                    agent_id: agent.clone(),
+                })
+                .await;
             bench
                 .update(cx, |bench, cx| match answer {
                     Ok(kept) => {
-                        let id = Some(kept.id);
+                        let id = kept.id;
+                        bench.reads.reconcile_add_stash(&temp_id, id.clone());
+                        bench.refresh_stash_trays(cx);
                         if let Some(composing) = bench.composing_mut(&agent) {
-                            composing.stashed = id.clone();
+                            composing.stash = crate::chat::StashState::Stashed {
+                                id: id.clone(),
+                                snapshot,
+                            };
                         }
+                        // Persist anything the person typed while the upload was in flight.
+                        bench.keep_draft(&agent, cx);
                         bench.redraw_composer(&agent, cx);
                         bench.parts.redraw(&bench.parts.stage, cx);
                         let agent = agent.clone();
+                        let undo_id = id;
                         cx.spawn(async move |bench, cx| {
                             cx.background_executor().timer(UNDO_FOR).await;
                             bench
                                 .update(cx, |bench, cx| {
-                                    if let Some(composing) = bench
-                                        .composing_mut(&agent)
-                                        .filter(|composing| composing.stashed == id)
+                                    if let Some(composing) =
+                                        bench.composing_mut(&agent).filter(|composing| {
+                                            matches!(
+                                                &composing.stash,
+                                                crate::chat::StashState::Stashed { id, .. }
+                                                    if *id == undo_id
+                                            )
+                                        })
                                     {
-                                        composing.stashed = None;
+                                        composing.stash = crate::chat::StashState::Idle;
                                         bench.redraw_composer(&agent, cx);
                                         bench.parts.redraw(&bench.parts.stage, cx);
                                     }
@@ -304,6 +574,16 @@ impl Workbench {
                         .detach();
                     }
                     Err(error) => {
+                        bench.reads.rollback_add_stash(&temp_id);
+                        bench.refresh_stash_trays(cx);
+                        if let Some(composing) = bench.composing_mut(&agent) {
+                            composing.stash = crate::chat::StashState::Idle;
+                            if composing.is_empty(cx) && composing.context.is_empty() {
+                                composing.stage = crate::chat::ComposeStage::Returned(snapshot);
+                            }
+                        }
+                        bench.redraw_composer(&agent, cx);
+                        bench.parts.redraw(&bench.parts.stage, cx);
                         let words = format!("Couldn't stash this prompt: {error}");
                         bench.notify(crate::toast::error(words), cx)
                     }
@@ -313,24 +593,69 @@ impl Workbench {
         .detach();
     }
 
-    /// Puts the prompt just stashed from `agent`'s draft back, and takes it off the Stash.
-    pub fn unstash_prompt(&mut self, agent: &str, id: &str, cx: &mut Context<Self>) {
-        if let Some(composing) = self.composing_mut(agent) {
-            composing.stashed = None;
-        }
-        let target = self.chat_target(agent);
-        let back = target.request_typed::<call::AttachStash>(AttachStashParams {
-            id: id.to_owned(),
-            agent_id: agent.to_owned(),
-            draft: None,
+    /// Puts the prompt just stashed from `agent`'s draft back immediately, and takes it off the
+    /// Stash in the background.
+    pub fn unstash_prompt(
+        &mut self,
+        agent: &str,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.composing_mut(agent).and_then(|composing| {
+            match std::mem::take(&mut composing.stash) {
+                crate::chat::StashState::Stashed {
+                    id: stashed_id,
+                    snapshot,
+                } if stashed_id == id => Some(snapshot),
+                _ => None,
+            }
         });
-        let removed = StashItemParams { id: id.to_owned() };
+        let can_restore_direct = snapshot.is_some()
+            && self
+                .composing(agent)
+                .is_some_and(|composing| composing.is_empty(cx) && composing.context.is_empty());
+        if let (true, Some(snapshot)) = (can_restore_direct, snapshot) {
+            self.reads.optimistic_remove_stash(id);
+            self.refresh_stash_trays(cx);
+            if let Some(composing) = self.composing_mut(agent) {
+                composing.put(snapshot, window, cx);
+            }
+            self.keep_draft(agent, cx);
+            let removed_id = id.to_owned();
+            let asked =
+                self.chat_target(agent)
+                    .request_typed::<call::RemoveStash>(StashItemParams {
+                        id: removed_id.clone(),
+                    });
+            cx.spawn(async move |bench, cx| {
+                let answer = asked.await;
+                bench
+                    .update(cx, |bench, cx| match answer {
+                        Ok(()) => bench.reads.finish_remove_stash(&removed_id),
+                        Err(error) => {
+                            bench.reads.rollback_remove_stash(&removed_id);
+                            bench.refresh_stash_trays(cx);
+                            let words = format!("Couldn't put the prompt back: {error}");
+                            bench.notify(crate::toast::error(words), cx);
+                        }
+                    })
+                    .ok();
+            })
+            .detach();
+            self.redraw_composer(agent, cx);
+            self.parts.redraw(&self.parts.stage, cx);
+            return;
+        }
+        self.add_from_stash(agent, vec![id.to_owned()], window, cx);
+        let removed_id = id.to_owned();
+        let asked = self
+            .chat_target(agent)
+            .request_typed::<call::RemoveStash>(StashItemParams {
+                id: removed_id.clone(),
+            });
         cx.spawn(async move |bench, cx| {
-            let answer = match back.await {
-                Ok(_) => target.request_typed::<call::RemoveStash>(removed).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = answer {
+            if let Err(error) = asked.await {
                 bench
                     .update(cx, |bench, cx| {
                         let words = format!("Couldn't put the prompt back: {error}");
@@ -344,19 +669,30 @@ impl Workbench {
         self.parts.redraw(&self.parts.stage, cx);
     }
 
-    /// Takes stash item `id` off the account, on every device.
-    pub fn remove_from_stash(&self, id: &str, cx: &mut Context<Self>) {
-        let asked = Target::here(&self.asks)
-            .request_typed::<call::RemoveStash>(StashItemParams { id: id.to_owned() });
+    /// Takes stash item `id` off the account, on every device, updating open popovers at once.
+    pub fn remove_from_stash(&mut self, id: &str, cx: &mut Context<Self>) {
+        if is_pending_id(id) || self.reads.is_stash_removing(id) {
+            return;
+        }
+        self.reads.optimistic_remove_stash(id);
+        self.refresh_stash_trays(cx);
+        let removed_id = id.to_owned();
+        let asked = Target::here(&self.asks).request_typed::<call::RemoveStash>(StashItemParams {
+            id: removed_id.clone(),
+        });
         cx.spawn(async move |bench, cx| {
-            if let Err(error) = asked.await {
-                bench
-                    .update(cx, |bench, cx| {
+            let answer = asked.await;
+            bench
+                .update(cx, |bench, cx| match answer {
+                    Ok(()) => bench.reads.finish_remove_stash(&removed_id),
+                    Err(error) => {
+                        bench.reads.rollback_remove_stash(&removed_id);
+                        bench.refresh_stash_trays(cx);
                         let words = format!("Couldn't remove that from your Stash: {error}");
-                        bench.notify(crate::toast::error(words), cx)
-                    })
-                    .ok();
-            }
+                        bench.notify(crate::toast::error(words), cx);
+                    }
+                })
+                .ok();
         })
         .detach();
     }
@@ -460,8 +796,8 @@ pub fn tray(
             "stash-tray-add-new",
             t!("Add {count} new", count = ids.len()),
         )
-        .clicks(cx.listener(move |bench, _, _, cx| {
-            bench.add_from_stash(&agent, ids.clone(), cx);
+        .clicks(cx.listener(move |bench, _, window, cx| {
+            bench.add_from_stash(&agent, ids.clone(), window, cx);
             bench.dismiss_menu(&agent, cx);
         }))
     });
@@ -480,15 +816,15 @@ pub fn tray(
         .flex()
         .items_center()
         .gap(SPACE_2)
-        .child(ui::icon(Icon::Stack, 13.).text_color(t.text_tertiary))
+        .child(ui::icon(Icon::Stash, 13.).text_color(t.text_tertiary))
         .child(
             ui::text(t!("STASH"), TEXT_3XS_H, FontWeight::SEMIBOLD)
                 .letter_spacing(0.1)
                 .text_color(t.text_tertiary),
         )
-        .when(!tray.items.is_empty(), |head| {
+        .when(tray.total > 0, |head| {
             head.child(
-                ui::text(tray.items.len().to_string(), TEXT_3XS_H, FontWeight::NORMAL)
+                ui::text(tray.total.to_string(), TEXT_3XS_H, FontWeight::NORMAL)
                     .text_color(t.text_tertiary),
             )
         })
@@ -538,6 +874,18 @@ pub fn tray(
     };
     let stash_prompt = {
         let agent = agent.to_owned();
+        let stashing = bench
+            .composing(&agent)
+            .is_some_and(crate::chat::Composing::is_stashing);
+        let stashable = !stashing
+            && bench
+                .composing(&agent)
+                .is_some_and(|composing| composing.has_stashable(cx));
+        let label = if stashing {
+            t!("Stashing…")
+        } else {
+            t!("Stash this prompt")
+        };
         div()
             .id("stash-tray-prompt")
             .mt(SPACE_2)
@@ -549,14 +897,20 @@ pub fn tray(
             .items_center()
             .gap(SPACE_2)
             .text_size(theme::ui_text(TEXT_XS))
-            .text_color(t.text_secondary)
-            .hover(move |row| row.text_color(t.text_primary))
-            .clicks(cx.listener(move |bench, _, _, cx| {
-                bench.dismiss_menu(&agent, cx);
-                bench.stash_prompt(&agent, cx);
-            }))
-            .child(ui::icon(Icon::Download, 13.).text_color(t.text_tertiary))
-            .child(t!("Stash this prompt"))
+            .text_color(if stashable {
+                t.text_secondary
+            } else {
+                t.text_disabled
+            })
+            .when(stashable, |row| {
+                row.hover(move |row| row.text_color(t.text_primary))
+                    .clicks(cx.listener(move |bench, _, window, cx| {
+                        bench.dismiss_menu(&agent, cx);
+                        bench.stash_prompt(&agent, window, cx);
+                    }))
+            })
+            .child(ui::icon(Icon::Stash, 13.).text_color(t.text_tertiary))
+            .child(label)
             .child(div().flex_1())
             .child(ui::kbd("⌘S", cx))
     };
@@ -699,8 +1053,20 @@ pub(crate) fn pieces(text: &str, named: &[crate::chat::Mention], pages: &[Page])
             label: mention.label.clone(),
             state: state_of(&mention.carried),
         };
-        let found = text.match_indices(mention.written.as_str());
-        marks.extend(found.map(|(at, written)| (at, at + written.len(), Some(pill()))));
+        let self_delimited = mention.id.starts_with("image:")
+            || mention.written.starts_with('[')
+            || mention.written.starts_with('“');
+        if self_delimited {
+            let found = text.match_indices(mention.written.as_str());
+            marks.extend(found.map(|(at, written)| (at, at + written.len(), Some(pill()))));
+        } else {
+            let found = crate::chat::find_mention_ranges(text, mention.written.as_str());
+            marks.extend(
+                found
+                    .into_iter()
+                    .map(|range| (range.start, range.end, Some(pill()))),
+            );
+        }
     }
     for page in pages {
         let carried = named.iter().any(|mention| mention.carried == page.url);
@@ -805,7 +1171,12 @@ fn tray_row(
             .children(files)
             .children(pages)
     });
-    let ago = Some(crate::ui::time::ago_written(&item.created_at));
+    let pending = is_pending_id(&item.id);
+    let ago = if pending {
+        Some(t!("Saving…").to_owned())
+    } else {
+        Some(crate::ui::time::ago_written(&item.created_at))
+    };
     let agent = agent.to_owned();
     div()
         .id(("stash-tray-row", index))
@@ -814,11 +1185,14 @@ fn tray_row(
         .gap(SPACE_3)
         .p(SPACE_2)
         .rounded(theme::radius_2())
-        .when(selected, |row| row.bg(t.surface_chosen))
-        .hover(move |row| row.bg(t.surface_chosen))
-        .clicks(cx.listener(move |bench, _, window, cx| {
-            bench.take_choice(&agent, Some(index), window, cx)
-        }))
+        .when(pending, |row| row.opacity(0.65))
+        .when(!pending && selected, |row| row.bg(t.surface_chosen))
+        .when(!pending, |row| {
+            row.hover(move |row| row.bg(t.surface_chosen))
+                .clicks(cx.listener(move |bench, _, window, cx| {
+                    bench.take_choice(&agent, Some(index), window, cx)
+                }))
+        })
         .child(square(bench, item, &said, &t, cx))
         .child(
             div()
@@ -1027,6 +1401,7 @@ fn state_mark(id: &str, state: &str, t: &Tokens) -> Option<AnyElement> {
 fn square(bench: &Workbench, item: &StashItem, said: &Said, t: &Tokens, cx: &App) -> AnyElement {
     let asks = bench.asks.clone();
     let shown = (said.photos.first())
+        .filter(|photo| !is_pending_id(&photo.id))
         .map(|photo| Picture::Remote(Remote::stashed(photo.id.clone(), asks.clone())))
         .or_else(|| picture(bench, item))
         .or_else(|| {
@@ -1232,7 +1607,7 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(SPACE_2)
-                .child(ui::icon(Icon::Stack, 15.).text_color(t.text_secondary))
+                .child(ui::icon(Icon::Stash, 15.).text_color(t.text_secondary))
                 .child(ui::text(t!("Stash"), 15., FontWeight::SEMIBOLD).text_color(t.text_primary))
                 .when(stash.signed_in && count > 0, |head| {
                     head.child(
@@ -1376,7 +1751,7 @@ fn empty(signed_in: bool, t: &Tokens) -> Div {
                 .bg(t.surface_raised)
                 .border(crate::theme::border())
                 .border_color(t.line)
-                .child(ui::icon(Icon::Stack, 18.).text_color(t.text_tertiary)),
+                .child(ui::icon(Icon::Stash, 18.).text_color(t.text_tertiary)),
         )
         .child(ui::text(head, TEXT_MD, FontWeight::MEDIUM).text_color(t.text_primary))
         .child(
@@ -1620,9 +1995,9 @@ fn actions(
                 let (agent, id, this) = (agent.clone(), id.clone(), this.clone());
                 menu = menu.item(
                     gpui_kit::component::menu::PopupMenuItem::new(name.clone()).on_click(
-                        move |_, _, cx| {
+                        move |_, window, cx| {
                             this.update(cx, |bench, cx| {
-                                bench.add_from_stash(&agent, vec![id.clone()], cx)
+                                bench.add_from_stash(&agent, vec![id.clone()], window, cx)
                             })
                             .ok();
                         },
@@ -1663,8 +2038,8 @@ fn actions(
                     .items_center()
                     .gap(SPACE_0)
                     .child(button().tooltip(t!("Add to {name}", name = name)).on_click(
-                        cx.listener(move |bench, _, _, cx| {
-                            bench.add_from_stash(&agent, vec![id.clone()], cx)
+                        cx.listener(move |bench, _, window, cx| {
+                            bench.add_from_stash(&agent, vec![id.clone()], window, cx)
                         }),
                     ))
                     .children(picker)
@@ -1719,10 +2094,64 @@ fn actions(
 /// Takes stash items dropped on `agent`'s chat into its draft.
 pub fn takes_drops(pane: Div, agent: &str, this: WeakEntity<Workbench>) -> Div {
     let agent = agent.to_owned();
-    pane.on_drop(move |dropped: &DraggedStash, _: &mut Window, cx| {
+    pane.on_drop(move |dropped: &DraggedStash, window: &mut Window, cx| {
         this.update(cx, |bench, cx| {
-            bench.add_from_stash(&agent, vec![dropped.id.clone()], cx)
+            bench.add_from_stash(&agent, vec![dropped.id.clone()], window, cx)
         })
         .ok();
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt_item(id: &str, text: Option<&str>, note: Option<&str>) -> StashItem {
+        StashItem {
+            id: id.to_owned(),
+            kind: StashKind::Prompt,
+            url: None,
+            text: text.map(str::to_owned),
+            note: note.map(str::to_owned),
+            name: None,
+            mime: None,
+            size: None,
+            preview: None,
+            links: None,
+            attachments: None,
+            target: None,
+            from_device: None,
+            created_at: "2026-12-16T02:00:00Z".to_owned(),
+            taken_at: None,
+        }
+    }
+
+    #[test]
+    fn optimistic_delivery_matches_core_words_and_context() {
+        let prompt = prompt_item("p1", Some("  fix carousel  "), Some("with note"));
+        assert_eq!(delivery_words(&prompt), "fix carousel\n\nwith note");
+        assert!(delivery_context(&prompt).is_none());
+
+        let link = StashItem {
+            kind: StashKind::Link,
+            url: Some("https://example.com/pr/1".to_owned()),
+            note: Some("check this".to_owned()),
+            preview: Some(StashPreview {
+                title: "PR 1".to_owned(),
+                description: "Details".to_owned(),
+                image_url: None,
+                icon_url: None,
+                site: "example.com".to_owned(),
+            }),
+            ..prompt_item("l1", None, None)
+        };
+        assert_eq!(delivery_words(&link), "check this");
+        let ctx = delivery_context(&link).expect("link context");
+        assert_eq!(ctx.uri, "https://example.com/pr/1");
+        assert_eq!(ctx.title, "PR 1");
+        assert_eq!(ctx.text, "PR 1\n\nhttps://example.com/pr/1\n\nDetails");
+
+        assert!(is_pending_id(&next_pending_id()));
+        assert!(!is_pending_id("real-server-id"));
+    }
 }

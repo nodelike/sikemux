@@ -1,7 +1,10 @@
 //! A project's Pages: every page its agents showed, listed on the tab rail in sections by how
 //! long Sikemux keeps them. Each opens as a tab on an agent's desk.
 
+mod cards;
+pub(crate) mod library;
 pub(crate) mod list;
+mod versions;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -9,7 +12,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
 use sikemux_calls::harness::{
-    ListedPage, PageLife, PageParams, PageShare, PagesParams, PinPageParams, ReceivedKind,
+    ListedPage, PageLife, PageParams, PageShare, PageVersion, PagesParams, PinPageParams,
+    ReceivedKind,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -21,6 +25,8 @@ use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
 
+pub(crate) use versions::Standing;
+
 /// The pages of each project held, by host and folder, plus per-agent session lists (agent + workers).
 pub(crate) struct Pages {
     listed: HashMap<(Place, String), Option<Vec<ListedPage>>>,
@@ -29,6 +35,11 @@ pub(crate) struct Pages {
     session_gen: HashMap<String, u64>,
     next_gen: u64,
     missing_refresh: HashSet<(Place, String, String)>,
+    /// Snapshots a desk shows that a newer version replaced, by id: the lists hold only an
+    /// artifact's newest.
+    older: HashMap<String, ListedPage>,
+    /// An artifact's snapshots, newest first, by its newest one's id; none while they are read.
+    versions: HashMap<String, Option<Vec<PageVersion>>>,
     search: Search,
     /// Each artifact in a desk's tab: its agent, its id and whether its tab is in front.
     on_desks: BTreeSet<(String, String, bool)>,
@@ -66,6 +77,8 @@ impl Pages {
             session_gen: HashMap::new(),
             next_gen: 0,
             missing_refresh: HashSet::new(),
+            older: HashMap::new(),
+            versions: HashMap::new(),
             search: Search::new(t!("Find an artifact"), window, cx),
             on_desks: BTreeSet::new(),
             pointed: false,
@@ -98,8 +111,15 @@ impl Pages {
 
     /// Upserts a freshly read page into cached project and session lists, keeping newest-first
     /// order and deduplicating versions of the same `(agent_id, title)`. Answers whether the
-    /// project list and session list already knew this exact page id.
+    /// project list and session list already knew this exact page id. A snapshot a newer
+    /// version replaced is kept beside the lists, which answer for that newest one instead.
     fn upsert_page(&mut self, place: &Place, agent: &str, page: ListedPage) -> (bool, bool) {
+        if versions::superseded(&page) {
+            let listed = self.page(&page.latest_id).is_some();
+            self.older.insert(page.id.clone(), page);
+            return (listed, listed);
+        }
+        self.older.remove(&page.id);
         let had_project = if !page.project.is_empty() {
             let key = (place.clone(), page.project.clone());
             if let Some(Some(pages)) = self.listed.get_mut(&key) {
@@ -126,7 +146,8 @@ impl Pages {
         self.session_listed.contains_key(agent)
     }
 
-    /// Page `id`, as its project's or session's list last said.
+    /// Page `id`, as its project's or session's list last said, or as it was read when a
+    /// newer version has taken its place there.
     pub(crate) fn page(&self, id: &str) -> Option<&ListedPage> {
         self.listed
             .values()
@@ -134,6 +155,18 @@ impl Pages {
             .flatten()
             .flatten()
             .find(|page| page.id == id)
+            .or_else(|| self.older.get(id))
+    }
+
+    /// The host holding page `id`, as last listed, if known.
+    pub(crate) fn place_of(&self, id: &str) -> Option<Place> {
+        self.listed.iter().find_map(|((place, _), pages)| {
+            pages
+                .as_ref()?
+                .iter()
+                .any(|page| page.id == id || page.latest_id == id)
+                .then(|| place.clone())
+        })
     }
 
     /// The link page `id` is shared through, as its project's list last said.
@@ -144,6 +177,19 @@ impl Pages {
     /// Page `id` is shared through `share` now, or no longer, as the core answered, until its
     /// list is read again.
     pub(crate) fn shared_now(&mut self, id: &str, share: Option<PageShare>) {
+        let group = self
+            .page(id)
+            .map(|p| (p.agent_id.clone(), p.agent.clone(), p.title.clone()));
+        let matches = |page: &ListedPage| -> bool {
+            page.id == id
+                || group.as_ref().is_some_and(|(agent_id, agent, title)| {
+                    if !agent_id.is_empty() && !page.agent_id.is_empty() {
+                        page.agent_id == *agent_id && page.title == *title
+                    } else {
+                        !agent.is_empty() && page.agent == *agent && page.title == *title
+                    }
+                })
+        };
         for page in self
             .listed
             .values_mut()
@@ -151,16 +197,28 @@ impl Pages {
             .flatten()
             .flatten()
         {
-            if page.id == id {
+            if matches(page) {
+                page.shared = share.clone();
+            }
+        }
+        for page in self.older.values_mut() {
+            if matches(page) {
                 page.shared = share.clone();
             }
         }
     }
 
+    pub(crate) fn invalidate_versions(&mut self, ids: &[String]) {
+        self.versions.retain(|latest_id, entries| {
+            !ids.iter().any(|id| id == latest_id)
+                && !entries.as_ref().is_some_and(|versions| {
+                    versions.iter().any(|v| ids.iter().any(|id| id == &v.id))
+                })
+        });
+    }
+
     pub(crate) fn pinned_now(&mut self, id: &str, pinned: bool) {
-        let group = self
-            .page(id)
-            .map(|p| (p.agent_id.clone(), p.agent.clone(), p.title.clone()));
+        let target = self.page(id).cloned();
         for list in self
             .listed
             .values_mut()
@@ -170,13 +228,9 @@ impl Pages {
             let mut changed = false;
             for page in list.iter_mut() {
                 let matches = page.id == id
-                    || group.as_ref().is_some_and(|(agent_id, agent, title)| {
-                        if !agent_id.is_empty() && !page.agent_id.is_empty() {
-                            page.agent_id == *agent_id && page.title == *title
-                        } else {
-                            !agent.is_empty() && page.agent == *agent && page.title == *title
-                        }
-                    });
+                    || target
+                        .as_ref()
+                        .is_some_and(|known| same_page_group(page, known));
                 if matches && page.pinned != pinned {
                     page.pinned = pinned;
                     changed = true;
@@ -284,11 +338,7 @@ impl Workbench {
                             .map(|listed| listed.title.clone())
                             .or_else(|| title.clone())
                             .unwrap_or_default();
-                        let group = page
-                            .page
-                            .as_ref()
-                            .filter(|listed| !listed.title.is_empty())
-                            .map(|listed| (listed.agent_id.clone(), listed.title.clone()));
+                        let group = page.page.as_ref().and_then(artifact_group_key);
                         let session_target = bench.chat_target(&agent);
                         if let Some(listed) = page.page.clone() {
                             let project = listed.project.clone();
@@ -370,6 +420,7 @@ impl Workbench {
         let mut open: HashMap<String, String> = HashMap::new();
         for agent in agents {
             for (page, _) in desks.artifacts_on(&agent.id) {
+                let page = self.pages.listed_as(page);
                 if front.as_ref() == Some(&agent.id) || !open.contains_key(page) {
                     open.insert(page.to_owned(), agent.id.clone());
                 }
@@ -394,8 +445,13 @@ impl Workbench {
     }
 
     /// Reads every project's and session's pages held on `place` again, as after that core says
-    /// one moved or reconnected.
-    pub(crate) fn pages_moved(&mut self, place: &Place, cx: &mut Context<Self>) {
+    /// one moved or reconnected, and reloads any open desk tab whose artifact was overwritten.
+    pub(crate) fn pages_moved(
+        &mut self,
+        place: &Place,
+        updated_ids: Option<&[String]>,
+        cx: &mut Context<Self>,
+    ) {
         self.pages
             .missing_refresh
             .retain(|(stored_place, _, _)| stored_place != place);
@@ -422,6 +478,73 @@ impl Workbench {
         for (agent, target) in agents {
             self.reload_session_pages(&agent, target, cx);
         }
+        self.reread_older_versions(place, cx);
+        crate::chat::deliverable::moved(place, cx);
+        crate::editor::pages_moved(self, place, cx);
+        if let Some(ids) = updated_ids.filter(|ids| !ids.is_empty()) {
+            self.pages.invalidate_versions(ids);
+            self.reload_open_pages(place, ids, cx);
+        }
+    }
+
+    fn reload_open_pages(&self, place: &Place, updated_ids: &[String], cx: &App) {
+        let local = matches!(place, Place::This);
+        let (engine, files, open_tabs): (_, _, Vec<(String, String, String)>) = {
+            let desks = self.desks.read(cx);
+            let files = desks.page_files.clone();
+            let tabs = desks
+                .strips
+                .iter()
+                .flat_map(|(agent, strip)| {
+                    let files = &files;
+                    strip.tabs.iter().filter_map(move |tab| {
+                        let file = tab.local_file.as_deref()?;
+                        if !local && !files.is_staged(file) {
+                            return None;
+                        }
+                        let page_id = sikemux_pages::page_id_of(file)?;
+                        updated_ids
+                            .iter()
+                            .any(|id| id == page_id)
+                            .then(|| (agent.clone(), tab.id.clone(), page_id.to_owned()))
+                    })
+                })
+                .collect();
+            (desks.engine.clone(), files, tabs)
+        };
+        let Some(engine) = engine else {
+            return;
+        };
+        if open_tabs.is_empty() {
+            return;
+        }
+        if local {
+            for (agent, tab_id, _) in open_tabs {
+                engine.reload_tab(&agent, &tab_id);
+            }
+            return;
+        }
+        let target = Target::new(&self.asks, place.clone());
+        let mut by_page: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (agent, tab_id, page_id) in open_tabs {
+            by_page.entry(page_id).or_default().push((agent, tab_id));
+        }
+        for (page_id, tabs) in by_page {
+            let asked =
+                target.request_typed::<call::ReadPage>(PageParams::new(&page_id).without_picture());
+            let files = files.clone();
+            let engine = engine.clone();
+            crate::desk::spawn(async move {
+                let Ok(page) = asked.await else {
+                    return;
+                };
+                if files.kept_url(&page_id, &page, false).is_ok() {
+                    for (agent, tab_id) in tabs {
+                        engine.reload_tab(&agent, &tab_id);
+                    }
+                }
+            });
+        }
     }
 
     /// Reads the pages of the project in `folder` once, to keep them from then on.
@@ -434,17 +557,20 @@ impl Workbench {
         self.reload_pages(folder, target, cx);
     }
 
-    /// Refreshes the project's pages when an open artifact `id` is missing from a stale cache.
+    /// Refreshes the project's pages when an open artifact `id` is missing from a stale cache,
+    /// and reads the artifact itself for `agent`'s desk: the lists leave out a version a newer
+    /// one replaced.
     pub(crate) fn refresh_pages_if_missing(
         &mut self,
         folder: &str,
         id: &str,
-        target: Target,
+        agent: &str,
         cx: &mut Context<Self>,
     ) {
         if self.pages.page(id).is_some() {
             return;
         }
+        let target = self.chat_target(agent);
         let place = target.place().clone();
         if !self
             .pages
@@ -458,6 +584,7 @@ impl Workbench {
             .entry((place, folder.to_owned()))
             .or_insert(None);
         self.reload_pages(folder, target, cx);
+        self.read_page_standing(agent, id, cx);
     }
 
     /// Refreshes the front project's pages without clearing cached rows.
@@ -496,16 +623,17 @@ impl Workbench {
             let Some(strip) = strip else {
                 return (false, false, false);
             };
+            let canonical_group = artifact_group_key(page);
             let matched = strip.tabs.iter().find(|tab| {
                 let id_match = tab
                     .local_file
                     .as_deref()
-                    .and_then(sikemux_base::pages::page_id_of)
+                    .and_then(sikemux_pages::page_id_of)
                     == Some(page.id.as_str());
-                let group_match = tab
-                    .artifact_group
-                    .as_ref()
-                    .is_some_and(|(owner, title)| *owner == page.agent_id && *title == page.title);
+                let group_match = tab.artifact_group.as_ref().is_some_and(|group| {
+                    canonical_group.as_ref() == Some(group)
+                        || (group.0 == page.agent_id && group.1 == page.title)
+                });
                 id_match || group_match
             });
             matched.map_or((false, false, false), |tab| (true, tab.pinned, tab.active))
@@ -548,17 +676,15 @@ impl Workbench {
             .iter()
             .rev()
             .filter_map(|tab| {
-                let id = sikemux_base::pages::page_id_of(tab.local_file.as_deref()?)?.to_owned();
+                let id = sikemux_pages::page_id_of(tab.local_file.as_deref()?)?.to_owned();
                 let listed = self.pages.page(&id);
                 let title = listed
                     .map(|p| p.title.clone())
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| tab.title.clone());
-                let agent_id = tab
-                    .artifact_group
-                    .as_ref()
-                    .map(|(owner, _)| owner.clone())
-                    .or_else(|| listed.map(|p| p.agent_id.clone()))
+                let agent_id = listed
+                    .map(|p| p.agent_id.clone())
+                    .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| agent.to_owned());
                 let agent_name = listed.map(|p| p.agent.clone()).unwrap_or_default();
                 Some(SessionArtifact {
@@ -569,7 +695,7 @@ impl Workbench {
                     agent_name,
                     shown_at: listed.map_or(0, |p| p.shown_at),
                     versions: listed.map_or(1, |p| p.versions),
-                    life: listed.map_or(PageLife::WithCall, |p| p.life),
+                    life: listed.map_or(PageLife::Kept, |p| p.life),
                     shared: listed.and_then(|p| p.shared.clone()),
                     is_open: true,
                     is_pinned: tab.pinned || listed.is_some_and(|p| p.pinned),
@@ -732,7 +858,7 @@ impl Workbench {
         .detach();
     }
 
-    /// Pins page `id` to the top of artifact lists, or unpins it, syncing any open desk tab.
+    /// Stars page `id` so it stays at the top of artifact lists, or unstars it, syncing any open desk tab.
     pub(crate) fn pin_page(&mut self, id: &str, pinned: bool, cx: &mut Context<Self>) {
         let tabs: Vec<(String, String)> = {
             let desks = self.desks.read(cx);
@@ -741,7 +867,7 @@ impl Workbench {
                 .iter()
                 .flat_map(|(agent, strip)| {
                     strip.tabs.iter().filter_map(move |tab| {
-                        let page_id = sikemux_base::pages::page_id_of(tab.local_file.as_deref()?)?;
+                        let page_id = sikemux_pages::page_id_of(tab.local_file.as_deref()?)?;
                         (page_id == id).then(|| (agent.clone(), tab.id.clone()))
                     })
                 })
@@ -769,12 +895,12 @@ impl Workbench {
             pinned,
         });
         let what = match pinned {
-            true => t!("The artifact was not pinned"),
-            false => t!("The artifact was not unpinned"),
+            true => t!("The artifact was not starred"),
+            false => t!("The artifact was not unstarred"),
         };
         let done = match pinned {
-            true => t!("Pinned to top"),
-            false => t!("Unpinned"),
+            true => t!("Starred"),
+            false => t!("Unstarred"),
         };
         self.report(
             pinning,
@@ -799,15 +925,32 @@ fn folder_of(project: &ProjectInfo) -> String {
     project.path.to_string_lossy().into_owned()
 }
 
+/// Canonical version-group key shared by artifact lists, desk tabs, and review pins:
+/// project-scoped artifacts group by `(project, title)` across all workers; received items stay
+/// distinct by id; legacy unscoped items fall back to their agent.
+pub(crate) fn artifact_group_key(page: &ListedPage) -> Option<(String, String)> {
+    if page.title.is_empty() {
+        return None;
+    }
+    let scope = if page.from_teammate.is_some() {
+        format!("received:{}", page.id)
+    } else if !page.project.is_empty() {
+        format!("project:{}", page.project)
+    } else if !page.agent_id.is_empty() {
+        format!("agent:{}", page.agent_id)
+    } else if !page.agent.is_empty() {
+        format!("agent:{}", page.agent)
+    } else {
+        return None;
+    };
+    Some((scope, page.title.clone()))
+}
+
 fn same_page_group(a: &ListedPage, b: &ListedPage) -> bool {
     if a.id == b.id {
         return true;
     }
-    if !a.agent_id.is_empty() && !b.agent_id.is_empty() {
-        a.agent_id == b.agent_id && a.title == b.title
-    } else {
-        !a.agent.is_empty() && a.agent == b.agent && a.title == b.title
-    }
+    artifact_group_key(a).is_some_and(|key| Some(key) == artifact_group_key(b))
 }
 
 fn sort_listed_vec(pages: &mut [ListedPage]) {
@@ -826,13 +969,9 @@ fn upsert_listed_vec(pages: &mut Vec<ListedPage>, page: ListedPage) -> bool {
     had_exact
 }
 
-/// How long Sikemux keeps a page, in a list's tight column: the time left, or when it was shown.
-pub(crate) fn life_words(life: PageLife, shown_at: u64) -> String {
-    match life {
-        PageLife::Kept => ui::time::age(shown_at),
-        PageLife::WithCall => t!("with its ask").into(),
-        PageLife::Goes { at } => t!("{left} left", left = ui::time::left_short(at)),
-    }
+/// How old a page is, in a list's tight column.
+pub(crate) fn life_words(_life: PageLife, shown_at: u64) -> String {
+    ui::time::age(shown_at)
 }
 
 #[cfg(test)]
@@ -854,11 +993,14 @@ mod tests {
             agent: "@Hayasaka".to_owned(),
             agent_id: agent_id.to_owned(),
             shown_at,
+            version: 1,
             versions: 1,
+            latest_id: id.to_owned(),
             pinned,
             life,
             shared: None,
             from_teammate: None,
+            kind: String::new(),
         }
     }
 
@@ -900,5 +1042,70 @@ mod tests {
         let had_again = upsert_listed_vec(&mut pages, fresh.clone());
         assert!(had_again);
         assert_eq!(pages.len(), 2);
+    }
+
+    #[test]
+    fn upsert_listed_merges_versions_from_different_workers_in_same_project() {
+        let entoma_v1 = page(
+            "66f5b65c0bc64d388d8774c3f9660569",
+            "agent-entoma",
+            "The Agentic Delivery Loop",
+            100,
+            true,
+            PageLife::Goes { at: 999 },
+        );
+        let mut aomine_v2 = page(
+            "c9d2457fa6b94acc930388e5d5095e2b",
+            "agent-aomine",
+            "The Agentic Delivery Loop",
+            200,
+            true,
+            PageLife::Goes { at: 999 },
+        );
+        aomine_v2.version = 2;
+        aomine_v2.versions = 2;
+
+        let mut other_project = page(
+            "aaaaaaaabbbbbbbbccccccccdddddddd",
+            "agent-aomine",
+            "The Agentic Delivery Loop",
+            150,
+            false,
+            PageLife::Goes { at: 999 },
+        );
+        other_project.project = "/proj/other".to_owned();
+
+        assert_eq!(
+            artifact_group_key(&entoma_v1),
+            artifact_group_key(&aomine_v2)
+        );
+        assert_ne!(
+            artifact_group_key(&entoma_v1),
+            artifact_group_key(&other_project)
+        );
+
+        let mut pages = vec![entoma_v1, other_project];
+        upsert_listed_vec(&mut pages, aomine_v2.clone());
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].id, aomine_v2.id);
+        assert_eq!(pages[1].project, "/proj/other");
+    }
+
+    #[test]
+    fn life_words_always_shows_relative_age_never_expiry_countdown() {
+        let two_hours_ago = ui::time::now_ms().saturating_sub(2 * 60 * 60 * 1000);
+        let expected = ui::time::age(two_hours_ago);
+        for life in [
+            PageLife::Kept,
+            PageLife::WithCall,
+            PageLife::Goes {
+                at: ui::time::now_ms().saturating_add(3 * 24 * 60 * 60 * 1000),
+            },
+        ] {
+            let label = life_words(life, two_hours_ago);
+            assert_eq!(label, expected);
+            assert!(!label.contains("left"));
+            assert!(!label.contains("ask"));
+        }
     }
 }

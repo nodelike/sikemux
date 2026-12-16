@@ -2,12 +2,13 @@
 //! keeps only the newest part of a long chat; a phone that scrolls back past
 //! it reads the rest from here, a page of whole turns at a time.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -205,7 +206,10 @@ pub struct History {
 
 enum ReaderSource {
     Plain(File),
-    Compressed(File),
+    Compressed {
+        file: File,
+        cached: OnceLock<Vec<u8>>,
+    },
 }
 
 /// What a page needs of a history file, taken under the chat's lock so the reading itself can
@@ -1167,7 +1171,10 @@ impl History {
         let source = match &self.backing {
             Backing::None => return Ok(None),
             Backing::Plain(_) => ReaderSource::Plain(File::open(&self.path)?),
-            Backing::Compressed { path, .. } => ReaderSource::Compressed(File::open(path)?),
+            Backing::Compressed { path, .. } => ReaderSource::Compressed {
+                file: File::open(path)?,
+                cached: OnceLock::new(),
+            },
         };
         Ok(Some(Reader {
             source,
@@ -1206,6 +1213,24 @@ impl Reader {
             .map(|point| (point.index, point.offset, point.starts_turn))
     }
 
+    /// Decompresses a compressed history file once in memory so repeated range reads during
+    /// full-session search run in O(N) instead of decompressing from byte 0 on every batch.
+    pub fn preload(&self) -> io::Result<()> {
+        let ReaderSource::Compressed { file, cached } = &self.source else {
+            return Ok(());
+        };
+        if cached.get().is_some() {
+            return Ok(());
+        }
+        let mut clone = file.try_clone()?;
+        clone.seek(SeekFrom::Start(0))?;
+        let mut decoder = zstd::stream::read::Decoder::new(clone)?;
+        let mut plain = Vec::with_capacity(self.bytes as usize);
+        decoder.read_to_end(&mut plain)?;
+        let _ = cached.set(plain);
+        Ok(())
+    }
+
     /// The events from `lo` up to `hi`, each with its index, read from the page point at or
     /// before `lo`. Permission requests are left out: they were answered long ago.
     pub fn range(&self, lo: u64, hi: u64) -> io::Result<Vec<(u64, ChatEvent)>> {
@@ -1231,26 +1256,31 @@ impl Reader {
             .map_or(0, |point| point.offset);
         let to = self
             .points
-            .iter()
-            .find(|point| point.index >= hi)
+            .get(self.points.partition_point(|point| point.index < hi))
             .map_or(self.bytes, |point| point.offset);
         let len = to.saturating_sub(from);
-        let text = match &self.source {
+        let text: Cow<'_, [u8]> = match &self.source {
             ReaderSource::Plain(file) => {
                 let mut text = vec![0; len as usize];
                 crate::os::read_exact_at(file, &mut text, from)?;
-                text
+                Cow::Owned(text)
             }
-            ReaderSource::Compressed(file) => {
-                let mut clone = file.try_clone()?;
-                clone.seek(SeekFrom::Start(0))?;
-                let mut decoder = zstd::stream::read::Decoder::new(clone)?;
-                if from > 0 {
-                    io::copy(&mut decoder.by_ref().take(from), &mut io::sink())?;
+            ReaderSource::Compressed { file, cached } => {
+                if let Some(plain) = cached.get() {
+                    let start = (from as usize).min(plain.len());
+                    let end = (to as usize).min(plain.len()).max(start);
+                    Cow::Borrowed(plain.get(start..end).unwrap_or_default())
+                } else {
+                    let mut clone = file.try_clone()?;
+                    clone.seek(SeekFrom::Start(0))?;
+                    let mut decoder = zstd::stream::read::Decoder::new(clone)?;
+                    if from > 0 {
+                        io::copy(&mut decoder.by_ref().take(from), &mut io::sink())?;
+                    }
+                    let mut text = Vec::with_capacity(len as usize);
+                    decoder.take(len).read_to_end(&mut text)?;
+                    Cow::Owned(text)
                 }
-                let mut text = Vec::with_capacity(len as usize);
-                decoder.take(len).read_to_end(&mut text)?;
-                text
             }
         };
         Ok(text
@@ -1290,175 +1320,5 @@ impl Drop for History {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    fn event(kind: ChatEventKind, n: u64) -> ChatEvent {
-        ChatEvent {
-            kind,
-            payload: json!({ "n": n }),
-        }
-    }
-
-    fn read(history: &History, lo: u64, hi: u64) -> Vec<u64> {
-        history
-            .reader()
-            .unwrap()
-            .map(|reader| reader.range(lo, hi).unwrap())
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, event)| event.payload["n"].as_u64().unwrap_or(u64::MAX))
-            .collect()
-    }
-
-    /// Three events a turn: the turn starting, a reply, and the turn ending.
-    fn turns(history: &mut History, count: u64) {
-        for turn in 0..count {
-            let base = turn * 3;
-            history.append(
-                base,
-                base,
-                &event(ChatEventKind::TurnStarted, base),
-                true,
-                true,
-            );
-            history.append(
-                base + 1,
-                base + 1,
-                &event(ChatEventKind::Error, base + 1),
-                false,
-                false,
-            );
-            history.append(
-                base + 2,
-                base + 2,
-                &event(ChatEventKind::TurnCompleted, base + 2),
-                false,
-                false,
-            );
-        }
-    }
-
-    #[test]
-    fn reads_any_stretch_of_the_chat_by_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = History::open(dir.path(), "chat", MAX_HISTORY_BYTES);
-        turns(&mut history, 5);
-        assert_eq!(read(&history, 3, 9), [3, 4, 5, 6, 7, 8]);
-        assert_eq!(read(&history, 4, 7), [4, 5, 6]);
-        assert_eq!(read(&history, 12, 100), [12, 13, 14]);
-        assert!(read(&history, 9, 9).is_empty());
-    }
-
-    #[test]
-    fn a_rewind_forgets_from_its_turn_and_keeps_writing_after() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = History::open(dir.path(), "chat", MAX_HISTORY_BYTES);
-        turns(&mut history, 4);
-        history.truncate(6);
-        assert_eq!(read(&history, 0, 100), [0, 1, 2, 3, 4, 5]);
-        history.append(20, 20, &event(ChatEventKind::TurnStarted, 20), true, true);
-        assert_eq!(read(&history, 0, 100), [0, 1, 2, 3, 4, 5, 20]);
-    }
-
-    #[test]
-    fn a_rewind_to_an_event_that_starts_no_page_forgets_everything() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = History::open(dir.path(), "chat", MAX_HISTORY_BYTES);
-        turns(&mut history, 3);
-        history.truncate(4);
-        assert!(read(&history, 0, 100).is_empty());
-    }
-
-    #[test]
-    fn answered_permission_requests_are_left_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = History::open(dir.path(), "chat", MAX_HISTORY_BYTES);
-        history.append(0, 0, &event(ChatEventKind::TurnStarted, 0), true, true);
-        history.append(
-            1,
-            1,
-            &event(ChatEventKind::PermissionRequest, 1),
-            false,
-            false,
-        );
-        history.append(2, 2, &event(ChatEventKind::TurnCompleted, 2), false, false);
-        assert_eq!(read(&history, 0, 3), [0, 2]);
-    }
-
-    #[test]
-    fn past_its_size_the_oldest_half_goes() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = History::open(dir.path(), "chat", MAX_HISTORY_BYTES);
-        turns(&mut history, 10);
-        let size = history.bytes;
-        let mut history = History::open(dir.path(), "capped", size - 1);
-        turns(&mut history, 10);
-        assert!(history.bytes < size);
-        let first = history.first().unwrap();
-        assert!(first > 0 && first.is_multiple_of(3));
-        assert_eq!(read(&history, 0, 30), (first..30).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn the_file_goes_with_the_chat_unless_the_chat_can_be_opened_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = History::open(dir.path(), "chat", MAX_HISTORY_BYTES);
-        turns(&mut history, 1);
-        let path = history.path.clone();
-        assert!(path.exists());
-        drop(history);
-        assert!(!path.exists());
-
-        let mut history = History::open(dir.path(), "closed", MAX_HISTORY_BYTES);
-        turns(&mut history, 1);
-        history.outlive_chat(true);
-        let path = history.path.clone();
-        drop(history);
-        assert!(path.exists());
-    }
-
-    #[test]
-    fn release_restores_unlinked_plain_file_for_handover() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = History::open(dir.path(), "unlinked", MAX_HISTORY_BYTES);
-        turns(&mut history, 2);
-        let path = history.path.clone();
-        fs::remove_file(&path).unwrap();
-        assert!(!path.exists());
-
-        history.append(6, 6, &event(ChatEventKind::TurnStarted, 6), true, true);
-        history.append(7, 7, &event(ChatEventKind::TurnCompleted, 7), false, false);
-        let state = history.release();
-        assert!(path.is_file());
-
-        let reopened = History::reopen(state);
-        assert_eq!(read(&reopened, 0, 10), [0, 1, 2, 3, 4, 5, 6, 7]);
-    }
-
-    #[test]
-    fn reopen_recovers_writable_file_when_plain_missing_after_handover() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = History::open(dir.path(), "missing", MAX_HISTORY_BYTES);
-        turns(&mut history, 2);
-        let path = history.path.clone();
-        let state = history.release();
-        fs::remove_file(&path).unwrap();
-
-        let mut reopened = History::reopen(state);
-        assert!(reopened.first().is_some());
-        assert_eq!(reopened.next(), 0);
-        reopened.append(6, 6, &event(ChatEventKind::TurnStarted, 6), true, true);
-        reopened.append(7, 7, &event(ChatEventKind::TurnCompleted, 7), false, false);
-        reopened.outlive_chat(true);
-        drop(reopened);
-
-        let mut recovered = Vec::new();
-        let _ = History::recover(dir.path(), "missing", MAX_HISTORY_BYTES, |item| {
-            recovered.push(item.event.payload["n"].as_u64().unwrap());
-        });
-        assert_eq!(recovered, [6, 7]);
-    }
-}
+#[path = "history_tests.rs"]
+mod tests;

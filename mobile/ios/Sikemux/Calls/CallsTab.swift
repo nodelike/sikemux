@@ -35,6 +35,7 @@ struct AskListRow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                if call.work != nil { WorkCallTag(call: call, brief: true) }
                 Text(Format.age(Format.date(millis: call.raisedAt), now: now))
                     .font(Theme.ui(12.5))
                     .monospacedDigit()

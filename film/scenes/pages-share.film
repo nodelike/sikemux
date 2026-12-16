@@ -22,8 +22,8 @@ click 1007,98
 move 900,60
 settle 1
 snap pages-share-dialog
-move 562,379
-click 562,379
+move "Copy public link"
+click "Copy public link"
 hold 3
 settle 1
 snap pages-share-link

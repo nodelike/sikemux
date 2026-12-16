@@ -16,6 +16,7 @@ counts = []
 [dependencies]
 gpui-clicks = { path = "../gpui-clicks" }
 gpui = { package = "gpui-pre", version = "=0.3.10" }
+memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

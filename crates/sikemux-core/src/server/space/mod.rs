@@ -9,12 +9,14 @@ use std::sync::Arc;
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
 
 use crate::cli::protocol::HarnessRequest;
 use crate::server::connection::blocking;
 use crate::server::mods::data::{self, Change, Write};
 use crate::server::names::at_name_now;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::shares;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
@@ -516,6 +518,22 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let check_payload = !matches!(scope, Scope::Personal);
             let target_org_shared = scope.is_shared() || is_org_shared(core, request, &scope);
             let scope_label = scope.label();
+            let serialized_for_check = check_payload
+                .then(|| serde_json::to_string(&fields).unwrap_or_default());
+            if let Some(serialized) = serialized_for_check.as_deref() {
+                let caller_tainted = target_org_shared
+                    && caller_id
+                        .as_deref()
+                        .is_some_and(|agent| core.space().taint().state(agent).read_private);
+                if !caller_tainted {
+                    resolve_linked_pages(
+                        core,
+                        serialized,
+                        Some((ns.clone(), collection.clone(), id.clone())),
+                    )
+                    .await;
+                }
+            }
             let caller_clone = caller_id.clone();
             let worker = core.clone();
             let ns_clone = ns.clone();
@@ -523,8 +541,12 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let collection_for_write = collection.clone();
             let id_for_write = id.clone();
             let result = blocking(move || {
-                if check_payload {
-                    let serialized = serde_json::to_string(&fields).unwrap_or_default();
+                if let Some(serialized) = serialized_for_check {
+                    let existing_serialized = worker
+                        .mods()
+                        .data()
+                        .one(&ns_clone, &collection_for_write, &id_for_write, &|_| None)?
+                        .and_then(|entry| serde_json::to_string(&entry.doc).ok());
                     let taint_agent = caller_clone.as_deref().filter(|_| target_org_shared);
                     worker
                         .space()
@@ -533,6 +555,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                             taint_agent,
                             &serialized,
                             &serialized,
+                            existing_serialized.as_deref(),
                             scope_label,
                             |candidate| known_local_page(&worker, candidate),
                         )
@@ -617,40 +640,49 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 .unwrap_or("artifact.txt")
                 .to_owned();
             let base_dir = Path::new(&request.project).to_path_buf();
-            let worker = core.clone();
-            let caller_clone = caller_id.clone();
+            let (bytes, final_name) = match (path_param, content_param) {
+                (Some(raw_path), None) => blocking(move || {
+                    let candidate = Path::new(&raw_path);
+                    let resolved = if candidate.is_absolute() {
+                        candidate.to_path_buf()
+                    } else {
+                        base_dir.join(candidate)
+                    };
+                    let bytes = std::fs::read(&resolved).map_err(|error| {
+                        crate::server::CoreError::from(format!(
+                            "could not read {}: {error}",
+                            resolved.display()
+                        ))
+                    })?;
+                    let fname = resolved
+                        .file_name()
+                        .and_then(|part| part.to_str())
+                        .unwrap_or(&name)
+                        .to_owned();
+                    Ok((bytes, fname))
+                })
+                .await
+                .map_err(|error| error.to_string())?,
+                (None, Some(content)) => (content.into_bytes(), name),
+                _ => return Err("pass either path or content for blob_put".into()),
+            };
             let check_payload = !matches!(scope, Scope::Personal);
             let target_org_shared = scope.is_shared() || is_org_shared(core, request, &scope);
             let scope_label = scope.label();
+            if check_payload {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let caller_tainted = target_org_shared
+                        && caller_id
+                            .as_deref()
+                            .is_some_and(|agent| core.space().taint().state(agent).read_private);
+                    if !caller_tainted {
+                        resolve_linked_pages(core, text, None).await;
+                    }
+                }
+            }
+            let worker = core.clone();
+            let caller_clone = caller_id.clone();
             let meta = blocking(move || {
-                let (bytes, final_name) = match (path_param, content_param) {
-                    (Some(raw_path), None) => {
-                        let candidate = Path::new(&raw_path);
-                        let resolved = if candidate.is_absolute() {
-                            candidate.to_path_buf()
-                        } else {
-                            base_dir.join(candidate)
-                        };
-                        let bytes = std::fs::read(&resolved).map_err(|error| {
-                            crate::server::CoreError::from(format!(
-                                "could not read {}: {error}",
-                                resolved.display()
-                            ))
-                        })?;
-                        let fname = resolved
-                            .file_name()
-                            .and_then(|part| part.to_str())
-                            .unwrap_or(&name)
-                            .to_owned();
-                        (bytes, fname)
-                    }
-                    (None, Some(content)) => (content.into_bytes(), name),
-                    _ => {
-                        return Err(crate::server::CoreError::from(
-                            "pass either path or content for blob_put",
-                        ))
-                    }
-                };
                 if check_payload {
                     if let Ok(text) = std::str::from_utf8(&bytes) {
                         let taint_agent = caller_clone.as_deref().filter(|_| target_org_shared);
@@ -661,6 +693,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                                 taint_agent,
                                 text,
                                 text,
+                                None,
                                 scope_label,
                                 |candidate| known_local_page(&worker, candidate),
                             )
@@ -675,42 +708,76 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             })
             .await
             .map_err(|error| error.to_string())?;
+            let sync_project = crate::server::caller::project_of(core, request);
+            crate::server::hosts::space_blobs::sync_put(
+                core,
+                caller_id.as_deref(),
+                &sync_project,
+                &meta.id,
+            )
+            .await;
             Ok(serde_json::to_value(meta).unwrap_or_else(|_| json!({})))
         }
         "blob_get" => {
             let id = str_param(&request.params, "id")?.to_owned();
+            if !blobs::is_sha256(&id) {
+                return Err("blob id must be 64 lowercase hex characters".into());
+            }
             let inline = request
                 .params
                 .get("inline")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let worker = core.clone();
-            let bytes = blocking(move || {
-                worker
-                    .space()
-                    .blobs()
-                    .get_bytes(&id, None)
-                    .map_err(crate::server::CoreError::from)
+            let id_check = id.clone();
+            let has_local = blocking(move || Ok(worker.space().blobs().has(&id_check)))
+                .await
+                .unwrap_or(false);
+            if !has_local {
+                let _ =
+                    crate::server::hosts::space_blobs::fetch_from_linked_hosts(core, &id).await;
+            }
+            let worker = core.clone();
+            let id_read = id.clone();
+            blocking(move || {
+                let pool = worker.space().blobs();
+                if let Some(path) = pool.local_path(&id_read) {
+                    let total = std::fs::metadata(&path)
+                        .map_err(|error| {
+                            crate::server::CoreError::from(format!(
+                                "could not read blob {id_read}: {error}"
+                            ))
+                        })?
+                        .len();
+                    let path_str = path.to_string_lossy().into_owned();
+                    if !inline || total > MAX_INLINE_BYTES as u64 {
+                        return Ok(json!({
+                            "bytes": total,
+                            "truncated": true,
+                            "path": path_str,
+                        }));
+                    }
+                    let bytes = std::fs::read(&path).map_err(|error| {
+                        crate::server::CoreError::from(format!(
+                            "could not read blob {id_read}: {error}"
+                        ))
+                    })?;
+                    return Ok(blob_inline_json(bytes, Some(path_str)));
+                }
+                let bytes = pool
+                    .get_bytes(&id_read, None)
+                    .map_err(crate::server::CoreError::from)?;
+                let total = bytes.len();
+                if !inline || total > MAX_INLINE_BYTES {
+                    return Ok(json!({
+                        "bytes": total,
+                        "truncated": true,
+                    }));
+                }
+                Ok(blob_inline_json(bytes, None))
             })
             .await
-            .map_err(|error| error.to_string())?;
-            let total = bytes.len();
-            if !inline || total > MAX_INLINE_BYTES {
-                return Ok(json!({
-                    "bytes": total,
-                    "truncated": true,
-                }));
-            }
-            match String::from_utf8(bytes) {
-                Ok(text) => Ok(json!({
-                    "bytes": total,
-                    "text": text,
-                })),
-                Err(error) => Ok(json!({
-                    "bytes": total,
-                    "base64": base64::engine::general_purpose::STANDARD.encode(error.into_bytes()),
-                })),
-            }
+            .map_err(|error| error.to_string())
         }
         "lease_acquire" => {
             let scope = parse_scope(core, request, true)?;
@@ -760,6 +827,85 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     }
 }
 
+fn blob_inline_json(bytes: Vec<u8>, path: Option<String>) -> Value {
+    let total = bytes.len();
+    let mut out = Map::new();
+    out.insert("bytes".into(), json!(total));
+    if let Some(path) = path {
+        out.insert("path".into(), json!(path));
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => {
+            out.insert("text".into(), json!(text));
+        }
+        Err(error) => {
+            out.insert(
+                "base64".into(),
+                json!(base64::engine::general_purpose::STANDARD.encode(error.into_bytes())),
+            );
+        }
+    }
+    Value::Object(out)
+}
+
+const MAX_REMOTE_PAGE_CHECKS: usize = 8;
+
+fn has_reachable_linked_hosts(core: &Core) -> bool {
+    core.config().data_dir.is_some()
+        && core
+            .remote()
+            .links()
+            .iter()
+            .any(|link| core.hosts().reachable(&link.id))
+}
+
+async fn resolve_linked_pages(
+    core: &Arc<Core>,
+    payload: &str,
+    existing_lookup: Option<(String, String, String)>,
+) {
+    if !has_reachable_linked_hosts(core) {
+        return;
+    }
+    if taint::unknown_page_id_candidates(payload, None).is_empty() {
+        return;
+    }
+    let worker = core.clone();
+    let payload_owned = payload.to_owned();
+    let missing: Vec<String> = blocking(move || {
+        let existing_serialized = match existing_lookup {
+            Some((ns, collection, id)) => worker
+                .mods()
+                .data()
+                .one(&ns, &collection, &id, &|_| None)
+                .ok()
+                .flatten()
+                .and_then(|entry| serde_json::to_string(&entry.doc).ok()),
+            None => None,
+        };
+        let candidates: Vec<String> =
+            taint::unknown_page_id_candidates(&payload_owned, existing_serialized.as_deref())
+                .into_iter()
+                .filter(|candidate| !known_local_page(&worker, candidate))
+                .take(MAX_REMOTE_PAGE_CHECKS)
+                .collect();
+        Ok(candidates)
+    })
+    .await
+    .unwrap_or_default();
+    if missing.is_empty() {
+        return;
+    }
+    let mut fetches = JoinSet::new();
+    for id in missing {
+        let core = core.clone();
+        fetches.spawn(async move {
+            crate::server::hosts::pages::fetch_from_linked_hosts(&core, &id).await;
+        });
+    }
+    while fetches.join_next().await.is_some() {}
+}
+
 fn known_local_page(core: &Core, id: &str) -> bool {
     if !crate::pages::is_page_id(id) {
         return false;
@@ -767,10 +913,10 @@ fn known_local_page(core: &Core, id: &str) -> bool {
     if core.harness().page_index.has_page(id) {
         return true;
     }
-    core.config()
-        .data_dir
-        .as_deref()
-        .is_some_and(|dir| crate::pages::page_file(&dir.join(crate::pages::FOLDER), id).is_some())
+    core.config().data_dir.as_deref().is_some_and(|dir| {
+        let pages = dir.join(crate::pages::FOLDER);
+        crate::pages::page_file(&pages, id).is_some() || pages.join(format!("{id}.html")).is_file()
+    })
 }
 
 #[cfg(test)]
@@ -868,5 +1014,242 @@ mod tests {
         )
         .await;
         assert!(org_write.is_err());
+    }
+
+    #[tokio::test]
+    async fn space_write_update_exempts_preexisting_pruned_page_id_and_blocks_new_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("research-repo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        {
+            use sikemux_process::sync::Locked;
+            core.remote().inner.locked().secret = Some(iroh::SecretKey::generate());
+        }
+        let scope = Scope::Project {
+            repo_key: repo_key_for_project(&core, &proj_str),
+        };
+        let ns = scope.namespace();
+        let pruned_page_id = "7ac43cdc1234567890abcdef12345678";
+        let host = data::host_key(&core).unwrap();
+
+        // Seed an existing synced Shared Space doc referencing a pruned/non-local page ID.
+        let mut initial = Map::new();
+        initial.insert(
+            "tracks".into(),
+            json!([
+                {
+                    "id": 30,
+                    "title": "Existing Track 30",
+                    "artifactId": pruned_page_id
+                }
+            ]),
+        );
+        core.mods()
+            .data()
+            .write(
+                &ns,
+                vec![Write {
+                    collection: "research".into(),
+                    id: "active-map".into(),
+                    change: Change::Set(initial),
+                }],
+                &BTreeMap::new(),
+                (&host, "peer-host"),
+            )
+            .unwrap();
+
+        // Read-modify-write keeping Track 30 unchanged and adding Track 31 succeeds.
+        let update_ok = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-rmw-ok".into(),
+                project: proj_str.clone(),
+                agent_id: Some("agent-guiyuan".into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "write",
+                    "scope": "project",
+                    "collection": "research",
+                    "id": "active-map",
+                    "value": {
+                        "tracks": [
+                            {
+                                "id": 30,
+                                "title": "Existing Track 30",
+                                "artifactId": pruned_page_id
+                            },
+                            {
+                                "id": 31,
+                                "title": "New Track 31",
+                                "summary": "Updated cleanly"
+                            }
+                        ]
+                    }
+                }),
+            },
+        )
+        .await;
+        assert!(
+            update_ok.is_ok(),
+            "read-modify-write with pre-existing pruned page ID should succeed: {update_ok:?}"
+        );
+
+        // Patching the document while keeping the pre-existing pruned page ID also succeeds.
+        let patch_ok = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-patch-ok".into(),
+                project: proj_str.clone(),
+                agent_id: Some("agent-guiyuan".into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "write",
+                    "scope": "project",
+                    "collection": "research",
+                    "id": "active-map",
+                    "patch": true,
+                    "value": {
+                        "lastRef": pruned_page_id,
+                        "updatedBy": "@Guiyuan"
+                    }
+                }),
+            },
+        )
+        .await;
+        assert!(
+            patch_ok.is_ok(),
+            "patch referencing pre-existing pruned page ID should succeed: {patch_ok:?}"
+        );
+
+        // Introducing a brand-new unknown 32-char hex token in the update is still rejected.
+        let new_hex_blocked = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-new-hex".into(),
+                project: proj_str.clone(),
+                agent_id: Some("agent-guiyuan".into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "write",
+                    "scope": "project",
+                    "collection": "research",
+                    "id": "active-map",
+                    "value": {
+                        "tracks": [
+                            {
+                                "id": 30,
+                                "artifactId": pruned_page_id
+                            },
+                            {
+                                "id": 32,
+                                "leakedToken": "9f4c12ab83de7650123456789abcdef0"
+                            }
+                        ]
+                    }
+                }),
+            },
+        )
+        .await;
+        assert!(
+            new_hex_blocked
+                .as_ref()
+                .is_err_and(|err| err.contains("Write-Promotion Gate")),
+            "new unknown high-entropy hex token must be blocked: {new_hex_blocked:?}"
+        );
+
+        // Introducing a real API key in the update is still strictly rejected.
+        let new_api_key_blocked = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-new-secret".into(),
+                project: proj_str.clone(),
+                agent_id: Some("agent-guiyuan".into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "write",
+                    "scope": "project",
+                    "collection": "research",
+                    "id": "active-map",
+                    "value": {
+                        "tracks": [
+                            {
+                                "id": 30,
+                                "artifactId": pruned_page_id
+                            }
+                        ],
+                        "apiKey": "sk-live-1234567890abcdef123456"
+                    }
+                }),
+            },
+        )
+        .await;
+        assert!(
+            new_api_key_blocked
+                .as_ref()
+                .is_err_and(|err| err.contains("Write-Promotion Gate")),
+            "new real secret must be blocked: {new_api_key_blocked:?}"
+        );
+
+        // Newly referencing an archived (older) page version recorded in page_index succeeds.
+        let archived_v1 = "11112222333344445555666677778888";
+        let latest_v2 = "aaaa2222333344445555666677779999";
+        core.harness()
+            .page_index
+            .add(&crate::server::harness::page_index::Shown {
+                id: archived_v1.into(),
+                title: "Architecture RFC".into(),
+                project: proj_str.clone(),
+                agent: "agent-guiyuan".into(),
+                name: "@Guiyuan".into(),
+                ask: None,
+            })
+            .unwrap();
+        core.harness()
+            .page_index
+            .add(&crate::server::harness::page_index::Shown {
+                id: latest_v2.into(),
+                title: "Architecture RFC".into(),
+                project: proj_str.clone(),
+                agent: "agent-guiyuan".into(),
+                name: "@Guiyuan".into(),
+                ask: None,
+            })
+            .unwrap();
+
+        let archived_ref_ok = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-archived-page".into(),
+                project: proj_str,
+                agent_id: Some("agent-guiyuan".into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "write",
+                    "scope": "project",
+                    "collection": "research",
+                    "id": "active-map",
+                    "value": {
+                        "tracks": [
+                            {
+                                "id": 30,
+                                "artifactId": pruned_page_id
+                            },
+                            {
+                                "id": 33,
+                                "archivedRef": archived_v1,
+                                "latestRef": latest_v2
+                            }
+                        ]
+                    }
+                }),
+            },
+        )
+        .await;
+        assert!(
+            archived_ref_ok.is_ok(),
+            "referencing archived + latest page_index versions should succeed: {archived_ref_ok:?}"
+        );
     }
 }

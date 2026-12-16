@@ -8,22 +8,13 @@ mod error;
 mod issues;
 mod oauth;
 
-use std::path::Path;
-
 use serde_json::Value;
-use sikemux_plugin_api::store;
 use sikemux_plugin_api::{
     answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture, StreamSink,
 };
-
-use crate::error::JiraResult;
+use sikemux_plugin_api::{signin, store};
 
 sikemux_plugin_api::plugin!(Jira);
-
-async fn signed_in(data_dir: &Path, outcome: JiraResult<()>) -> Result<Value, PluginError> {
-    outcome?;
-    reply(auth::status(data_dir).await)
-}
 
 /// An answer as an agent reads it: without its empty fields.
 fn for_agent(value: Value) -> Value {
@@ -56,7 +47,8 @@ impl Plugin for Jira {
             match method {
                 "status" => reply(auth::status(data_dir).await),
                 "signIn" => {
-                    signed_in(data_dir, auth::sign_in(data_dir, params(input)?).await).await
+                    auth::sign_in(data_dir, params(input)?).await?;
+                    reply(auth::status(data_dir).await)
                 }
                 "signOut" => answer(auth::sign_out(data_dir, params(input)?)).await,
                 "agentSearch" => answer(issues::search(data_dir, params(input)?))
@@ -85,13 +77,13 @@ impl Plugin for Jira {
     ) -> PluginFuture<'a, ()> {
         Box::pin(async move {
             let data_dir = ctx.data_dir();
-            match method {
-                "signInWithBrowser" => {
-                    auth::sign_in_with_browser(data_dir, &sink).await?;
-                    sink.send(reply(auth::status(data_dir).await)?)
-                }
-                _ => Err(PluginError::unknown_method(method)),
-            }
+            signin::browser_stream(
+                method,
+                &sink,
+                auth::sign_in_with_browser(data_dir, &sink),
+                || auth::status(data_dir),
+            )
+            .await
         })
     }
 

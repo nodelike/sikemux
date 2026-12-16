@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sikemux_agents::skills::Skill;
+use sikemux_view::skills::Skill;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,12 +16,9 @@ pub struct SkillsOverview {
     pub library: PathBuf,
     pub skills: Vec<Skill>,
     pub own: Vec<OwnSkills>,
-    /// Names in the library that one of the person's own skills also uses.
     pub clashes: Vec<String>,
 }
 
-/// A skill that appeared in an agent's own global folder while the core ran,
-/// most likely written there by that agent's own skill maker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalSkillAdded {

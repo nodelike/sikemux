@@ -223,6 +223,72 @@ export const billingProductKindValues: readonly BillingProductKind[] = [
 export type BillingUnit = "seat" | "box";
 export const billingUnitValues: readonly BillingUnit[] = ["seat", "box"];
 
+/** Product area a bug report applies to, mapped to server-allowlisted GitHub labels. */
+export type BugReportArea =
+  | "chat"
+  | "terminal"
+  | "browser"
+  | "mobile"
+  | "updates"
+  | "sync"
+  | "plugins"
+  | "other";
+export const bugReportAreaValues: readonly BugReportArea[] = [
+  "chat",
+  "terminal",
+  "browser",
+  "mobile",
+  "updates",
+  "sync",
+  "plugins",
+  "other",
+];
+
+/** Short-lived proof-of-work challenge for signed-out desktop bug reports. */
+export interface BugReportChallenge {
+  /** HMAC-signed opaque challenge token. */
+  challenge: string;
+  /** Required number of leading zero bits in SHA-256(challenge:installId:nonce). */
+  difficulty: number;
+  /** When the challenge stops being accepted. */
+  expiresAt: string;
+}
+
+/** Solved proof-of-work challenge proving CPU work for a signed-out desktop bug report. */
+export interface BugReportPow {
+  challenge: string;
+  nonce: string;
+}
+
+/** User-reviewed public bug report submitted to file a GitHub issue via sikemux-bot. */
+export interface BugReportRequest {
+  title: string;
+  body: string;
+  area?: BugReportArea;
+  /** Optional pre-scrubbed diagnostics text or JSON block attached in a collapsible details section. */
+  diagnostics?: string;
+  /** Optional GitHub handle to credit as reporter. */
+  creditGithubHandle?: string;
+  channel?: Channel;
+  os?: string;
+  arch?: string;
+  appVersion?: string;
+  harness?: string;
+  sentryEventId?: string;
+  dedupeKey?: string;
+  installId?: string;
+  pow?: BugReportPow;
+  turnstileToken?: string;
+}
+
+/** GitHub issue created or reused via dedupe for a submitted bug report. */
+export interface BugReportResponse {
+  issueNumber: number;
+  issueUrl: string;
+  /** True when an existing issue from the last 15 minutes matched dedupeKey. */
+  deduplicated?: boolean;
+}
+
 /** A one-time value a device signs to prove it holds its key. */
 export interface Challenge {
   nonce: string;
@@ -293,6 +359,10 @@ export interface DeviceRegistration {
   channel?: Channel;
   /** A client whose join tickets say it never signs for the person. Once set it stays set. */
   handsOnly?: boolean;
+  /** Device keys this client retired locally without reaching the server, so registering on the same account takes them off it. */
+  replaces?: DeviceKey[];
+  /** A hash identifying this app installation on this physical device, so reinstalling or rotating keys replaces the prior entry on the same account. */
+  installationId?: string;
   nonce: string;
   signature: string;
 }
@@ -1528,7 +1598,7 @@ export interface OrgRepoRuleList {
   rules: OrgRepoRule[];
 }
 
-/** A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin. */
+/** A Git org prefix (such as github.com/acme) or single repository URL or slug entered by an admin. */
 export type OrgRepoRuleTarget = string;
 
 /** What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner. */
@@ -1862,6 +1932,7 @@ export interface PageUploadStartRequest {
   expiresAt?: number;
   title?: string;
   sharedBy?: string;
+  kind?: string;
   /** Byte length of the sealed manifest text to upload directly to R2. */
   manifestSize: number;
   assets?: PageUploadAssetInput[];
@@ -2421,6 +2492,7 @@ export interface StashAddLink {
 /** A composer's whole prompt to stash: its text, with its files uploaded after it. */
 export interface StashAddPrompt {
   kind: "prompt";
+  /** The prompt's text; may be empty when attachmentCount is at least 1. */
   text: string;
   /** How many files will follow, each uploaded with X-Stash-Prompt set to the prompt's id. Until the last arrives the prompt is in no list and announced to no device; one left unfinished for a day is deleted. */
   attachmentCount?: number;
@@ -2604,6 +2676,10 @@ export interface Vault {
   ended?: VaultEnded[];
   /** The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping. */
   hostPqKeys?: VaultHostPqKey[];
+  /** What the account's hosts signed of each other. Absent means none. */
+  vouches?: VaultVouch[];
+  /** How the asking host keeps the person's own vault. Absent means on_demand. */
+  mode?: VaultHostMode;
 }
 
 /** A host makes the account's vault, holding its key at generation 1. */
@@ -2655,6 +2731,24 @@ export interface VaultEntryReseal {
 /** Which vault key is current. It starts at 1 and goes up by one each time a host replaces the key. */
 export type VaultGeneration = number;
 
+/** How a host keeps the person's own vault: full keeps a sealed copy on disk to work offline, on_demand holds the key and items in memory only and keeps nothing on disk. */
+export type VaultHostMode = "full" | "on_demand";
+export const vaultHostModeValues: readonly VaultHostMode[] = [
+  "full",
+  "on_demand",
+];
+
+/** A host that holds the vault key sets how one of the account's hosts keeps the person's own vault. */
+export interface VaultHostModePut {
+  mode: VaultHostMode;
+}
+
+/** How one of the account's hosts keeps the person's own vault. A host with no row is on_demand. */
+export interface VaultHostModeRow {
+  hostKey: DeviceKey;
+  mode: VaultHostMode;
+}
+
 /** One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature. */
 export interface VaultHostPqKey {
   hostKey: DeviceKey;
@@ -2662,11 +2756,69 @@ export interface VaultHostPqKey {
   signature: VaultPqKeySignature;
 }
 
+/** The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64. */
+export type VaultIntroduction = string;
+
 /** A host holding the key at the current generation seals it for other hosts on the account. A host without it, restoring the vault from the recovery key, may seal it only for itself. */
 export interface VaultKeysAdd {
   generation: VaultGeneration;
   keys: WrappedKey[];
 }
+
+/** The person's own vault, as hosts holding the key sync it. */
+export interface VaultPersonal {
+  entries: VaultPersonalEntry[];
+  docs: VaultPersonalDoc[];
+  /** Bytes stored, items and documents together. */
+  used: number;
+  /** Bytes the account may store: 1 GiB on Pro, 100 MiB on Free. */
+  quota: number;
+  /** How each host keeps it, for hosts that chose; the rest keep it on demand. */
+  modes: VaultHostModeRow[];
+}
+
+/** A document of the person's own vault: a padded blob sealed under its own key, which only its item holds. */
+export interface VaultPersonalDoc {
+  id: VaultPersonalId;
+  /** The sealed blob's padded size in bytes. */
+  size: number;
+  revision: VaultRevision;
+  updatedBy: DeviceKey;
+  updatedAt: string;
+}
+
+/** One item of the person's own vault, padded and sealed under the vault key of its generation. Its title, fields, values and document names are all inside the seal. */
+export interface VaultPersonalEntry {
+  id: VaultPersonalId;
+  generation: VaultGeneration;
+  sealed: VaultSealed;
+  revision: VaultRevision;
+  updatedBy: DeviceKey;
+  updatedAt: string;
+}
+
+/** A host adds or replaces an item of the person's own vault. */
+export interface VaultPersonalEntryPut {
+  /** The generation of the key it is sealed under, which must be current. */
+  generation: VaultGeneration;
+  sealed: VaultSealed;
+  /** The item's revision as the writer last saw it, or 0 to add it. */
+  revision: number;
+}
+
+/** A personal vault item's id: an HMAC-SHA256, in lowercase hex, of the host's own id for it under a key only hosts holding the vault key can make, so the server cannot link it to anything. */
+export type VaultPersonalId = string;
+
+/** An item of the person's own vault sealed again under the new key. */
+export interface VaultPersonalReseal {
+  id: VaultPersonalId;
+  sealed: VaultSealed;
+  /** The item's current revision. */
+  revision: VaultRevision;
+}
+
+/** A personal vault item's revision, as the writer last saw it, or 0 to add it, in a query string. */
+export type VaultPersonalRevisionParam = string;
 
 /** A host's ML-KEM-768 encapsulation key (1184 bytes), in unpadded base64url. */
 export type VaultPqKey = string;
@@ -2695,6 +2847,8 @@ export interface VaultRotate {
   keys: WrappedKey[];
   /** Every entry in the vault, each once. */
   entries: VaultEntryReseal[];
+  /** Every item of the person's own vault, each once, sealed under the new key. Required while it has any. Documents keep their own keys, so they stay as they are. */
+  personal?: VaultPersonalReseal[];
 }
 
 /** What a host encrypted, in unpadded base64url. Only hosts holding the vault key can read it; the server cannot. */
@@ -2705,31 +2859,36 @@ export interface VaultState {
   vault: Vault | null;
 }
 
-/** How often one agent on the signing host used one entry. */
+/** When the signing host last used one entry. Older hosts also send actor, count and firstAt, which the server ignores. */
 export interface VaultUse {
   entryId: VaultEntryId;
   plugin: PluginId;
-  /** Who used it: an agent's name such as @Otter, or Sikemux for the host itself. */
-  actor: string;
-  count: number;
-  firstAt: string;
+  /** Deprecated: ignored by the server; kept so older hosts can still post. */
+  actor?: string;
+  /** Deprecated: ignored by the server; kept so older hosts can still post. */
+  count?: number;
+  /** Deprecated: ignored by the server; kept so older hosts can still post. */
+  firstAt?: string;
   lastAt: string;
 }
 
-/** Uses one host reported of one entry by one agent. */
+/** When one host last used one live entry. */
 export interface VaultUseRow {
   entryId: VaultEntryId;
   plugin: PluginId;
   hostKey: DeviceKey;
   /** The host's name, or null once it has left the account. */
   hostName: string | null;
+  /** Deprecated: always empty string. */
   actor: string;
+  /** Deprecated: always 1. */
   count: number;
+  /** Deprecated: matches lastAt. */
   firstAt: string;
   lastAt: string;
 }
 
-/** Uses of the vault's entries in the last 30 days, newest first, at most 500. */
+/** Uses of the vault's live entries in the last 30 days, one per entry and host, newest first. */
 export interface VaultUses {
   uses: VaultUseRow[];
 }
@@ -2738,6 +2897,36 @@ export interface VaultUses {
 export interface VaultUsesAdd {
   uses: VaultUse[];
 }
+
+/** What one of the account's hosts signed of another: that it may hold the vault key. Hosts seal the key only for hosts they let in themselves, by a code or the person's approval, or reach through these, and check each signature: the server only passes them on. */
+export interface VaultVouch {
+  hostKey: DeviceKey;
+  by: DeviceKey;
+  at: VaultVouchAt;
+  signature: VaultVouchSignature;
+  /** The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed. */
+  introduction?: VaultIntroduction;
+}
+
+/** When it was signed, in milliseconds since 1970 by the signing host's clock. */
+export type VaultVouchAt = number;
+
+/** A holder adds what it signed of the account's other hosts. Each replaces what it signed of that host before; an introduction stays until another comes. */
+export interface VaultVouches {
+  vouches: VaultVouchPut[];
+}
+
+/** A host that holds the vault key says it trusts another of the account's hosts with it. */
+export interface VaultVouchPut {
+  hostKey: DeviceKey;
+  at: VaultVouchAt;
+  signature: VaultVouchSignature;
+  /** The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed. */
+  introduction?: VaultIntroduction;
+}
+
+/** The signing host's Ed25519 signature, in URL-safe base64, over the account, both hosts and the time. */
+export type VaultVouchSignature = string;
 
 /** A work address the person proved they hold, kept as a keyed hash: the address itself is never stored, so only its domain is shown. */
 export interface WorkAddress {
@@ -2808,6 +2997,11 @@ export interface Definitions {
   BillingProductId: BillingProductId;
   BillingProductKind: BillingProductKind;
   BillingUnit: BillingUnit;
+  BugReportArea: BugReportArea;
+  BugReportChallenge: BugReportChallenge;
+  BugReportPow: BugReportPow;
+  BugReportRequest: BugReportRequest;
+  BugReportResponse: BugReportResponse;
   Challenge: Challenge;
   ChangePreview: ChangePreview;
   ChangeWhen: ChangeWhen;
@@ -3121,8 +3315,19 @@ export interface Definitions {
   VaultEntryPut: VaultEntryPut;
   VaultEntryReseal: VaultEntryReseal;
   VaultGeneration: VaultGeneration;
+  VaultHostMode: VaultHostMode;
+  VaultHostModePut: VaultHostModePut;
+  VaultHostModeRow: VaultHostModeRow;
   VaultHostPqKey: VaultHostPqKey;
+  VaultIntroduction: VaultIntroduction;
   VaultKeysAdd: VaultKeysAdd;
+  VaultPersonal: VaultPersonal;
+  VaultPersonalDoc: VaultPersonalDoc;
+  VaultPersonalEntry: VaultPersonalEntry;
+  VaultPersonalEntryPut: VaultPersonalEntryPut;
+  VaultPersonalId: VaultPersonalId;
+  VaultPersonalReseal: VaultPersonalReseal;
+  VaultPersonalRevisionParam: VaultPersonalRevisionParam;
   VaultPqKey: VaultPqKey;
   VaultPqKeyPut: VaultPqKeyPut;
   VaultPqKeySignature: VaultPqKeySignature;
@@ -3135,6 +3340,11 @@ export interface Definitions {
   VaultUseRow: VaultUseRow;
   VaultUses: VaultUses;
   VaultUsesAdd: VaultUsesAdd;
+  VaultVouch: VaultVouch;
+  VaultVouchAt: VaultVouchAt;
+  VaultVouches: VaultVouches;
+  VaultVouchPut: VaultVouchPut;
+  VaultVouchSignature: VaultVouchSignature;
   WorkAddress: WorkAddress;
   WorkAddressList: WorkAddressList;
   WorkAddressProven: WorkAddressProven;

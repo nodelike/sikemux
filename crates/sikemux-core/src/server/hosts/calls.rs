@@ -15,7 +15,8 @@ use super::link::{Answer, Kind, Received, Refusal};
 use super::receipts::Stands;
 use super::{
     admitted, answered, browser_mesh, chat_move, chief_copy, code, copies, introduction, machine,
-    not_linked, open, peers, record, rehome, reopen, route, search, spawn, transfer,
+    not_linked, open, pages, peers, record, rehome, reopen, route, search, space_blobs, spawn,
+    transfer, workspace_sync,
 };
 
 /// One ask between hosts: what it is called and what it carries, shared by the host asking
@@ -57,6 +58,8 @@ host_asks! {
     Commits "commits" code::ArrivingCommits;
     CommitsReady "commitsReady" code::ArrivingCommits;
     PullCommits "pullCommits" code::ArrivingCommits;
+    LandWorkspace "landWorkspace" workspace_sync::ArrivingWorkspace;
+    PullWorkspace "pullWorkspace" workspace_sync::PullWorkspaceParams;
     Stop "stop" route::AboutAgent;
     PassOn "passOn" route::PassOnParams;
     QuestionClosed "questionClosed" route::ClosedParams;
@@ -64,8 +67,8 @@ host_asks! {
     TakeChat "takeChat" chat_move::TakeChat;
     Receipt "receipt" ReceiptParams;
     Workers "workers" route::WorkersParams;
-    Machine "machine" machine::MachineParams;
     Status "status" machine::StatusParams;
+    HarnessState "harnessState" machine::HarnessStateParams;
     LeadMoved "leadMoved" rehome::LeadMovedParams;
     HandOffChief "handOffChief" rehome::HandOffParams;
     ChiefCopy "chiefCopy" chief_copy::ChiefCopy;
@@ -80,6 +83,15 @@ host_asks! {
     BrowserTunnel "browserTunnel" browser_mesh::BrowserTunnelParams;
     PortForward "portForward" browser_mesh::PortForwardParams;
     TakeBaton "takeBaton" super::super::batons::TakeBatonParams;
+    KeepPage "keepPage" pages::KeepPageParams;
+    ListPages "listPages" pages::ListPagesParams;
+    PullPage "pullPage" pages::PullPageParams;
+    KeepSpaceBlob "keepSpaceBlob" space_blobs::KeepSpaceBlobParams;
+    PullSpaceBlob "pullSpaceBlob" space_blobs::PullSpaceBlobParams;
+    SyncPageShare "syncPageShare" pages::SyncPageShareParams;
+    FindPageShare "findPageShare" pages::FindPageShareParams;
+    FreezeSwarm "freezeSwarm" super::super::swarm_safety::HostFreezeParams;
+    UnfreezeSwarm "unfreezeSwarm" super::super::swarm_safety::HostUnfreezeParams;
 }
 
 /// Asks what became of the call `call`.
@@ -96,18 +108,40 @@ fn read<A: HostAsk>(params: Value) -> Result<A::Params, String> {
     serde_json::from_value(params).map_err(|error| format!("unreadable {}: {error}", A::METHOD))
 }
 
-/// The file a linked host fetches for a post this host sent it.
-pub(super) fn pulled(
-    core: &Core,
+pub(super) enum PulledFile {
+    Path(std::path::PathBuf),
+    Temp(tempfile::NamedTempFile),
+}
+
+impl PulledFile {
+    pub(super) fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Path(path) => path,
+            Self::Temp(file) => file.path(),
+        }
+    }
+}
+
+/// The file a linked host fetches for a post this host sent it or a page it asked for.
+pub(super) async fn pulled(
+    core: &Arc<Core>,
     host: &str,
     method: &str,
     params: Value,
-) -> Result<std::path::PathBuf, Refusal> {
+) -> Result<PulledFile, Refusal> {
     if core.remote().link(host).is_none() {
         return Err(Refusal::not_linked(not_linked(core, host).to_string()));
     }
     match method {
-        PullCommits::METHOD => spawn::commits_for(core, host, read::<PullCommits>(params)?),
+        PullCommits::METHOD => {
+            spawn::commits_for(core, host, read::<PullCommits>(params)?).map(PulledFile::Path)
+        }
+        PullWorkspace::METHOD => {
+            workspace_sync::delta_for(core, host, read::<PullWorkspace>(params)?)
+                .map(PulledFile::Path)
+        }
+        PullPage::METHOD => pages::pull_here(core, read::<PullPage>(params)?).await,
+        PullSpaceBlob::METHOD => space_blobs::pull_here(core, read::<PullSpaceBlob>(params)?).await,
         _ => Err(format!("this host does not know {method}").into()),
     }
 }
@@ -153,6 +187,9 @@ async fn work(
 ) -> Result<Value, Refusal> {
     if method == Commits::METHOD || method == CommitsReady::METHOD {
         return code::land(core, host, read::<Commits>(params)?, body).await;
+    }
+    if method == LandWorkspace::METHOD {
+        return workspace_sync::land_here(core, host, read::<LandWorkspace>(params)?, body).await;
     }
     if method == LeadMoved::METHOD {
         return rehome::lead_moved_here(core, host, read::<LeadMoved>(params)?);
@@ -200,13 +237,12 @@ async fn dispatch(
         Permit::METHOD => answered(route::permit_here(core, host, read::<Permit>(params)?)),
         Act::METHOD => answered(route::act_here(core, read::<Act>(params)?).await),
         Workers::METHOD => route::workers_here(core, host, read::<Workers>(params)?),
-        Machine::METHOD => {
-            read::<Machine>(params)?;
-            serde_json::to_value(machine::machine_here()).map_err(|error| error.to_string())
-        }
         Status::METHOD => {
             read::<Status>(params)?;
             machine::status_answer(core).await
+        }
+        HarnessState::METHOD => {
+            machine::harness_state_here(core, host, read::<HarnessState>(params)?)
         }
         Happened::METHOD => answered(route::happened_here(core, host, read::<Happened>(params)?)),
         Team::METHOD => answered(route::team_here(core, host, read::<Team>(params)?)),
@@ -237,6 +273,20 @@ async fn dispatch(
         HandOffChief::METHOD => rehome::hand_off_here(core, read::<HandOffChief>(params)?),
         TakeBaton::METHOD => {
             super::super::batons::take_baton_here(core, read::<TakeBaton>(params)?).await
+        }
+        KeepPage::METHOD => pages::keep_here(core, host, read::<KeepPage>(params)?, body).await,
+        ListPages::METHOD => pages::list_here(core, read::<ListPages>(params)?).await,
+        KeepSpaceBlob::METHOD => {
+            space_blobs::keep_here(core, host, read::<KeepSpaceBlob>(params)?, body).await
+        }
+        SyncPageShare::METHOD => pages::sync_share_here(core, read::<SyncPageShare>(params)?).await,
+        FindPageShare::METHOD => pages::find_share_here(core, read::<FindPageShare>(params)?).await,
+        FreezeSwarm::METHOD => {
+            super::super::swarm_safety::host_freeze_here(core, read::<FreezeSwarm>(params)?)
+        }
+        UnfreezeSwarm::METHOD => {
+            super::super::swarm_safety::host_unfreeze_here(core, read::<UnfreezeSwarm>(params)?)
+                .await
         }
         _ => Err(format!("this host does not know {method}")),
     }

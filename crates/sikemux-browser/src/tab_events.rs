@@ -67,6 +67,16 @@ impl TabListener {
         }
     }
 
+    fn hand_quote(&self, words: String) {
+        let Some(manager) = self.manager.upgrade().filter(|_| !words.is_empty()) else {
+            return;
+        };
+        let desk = manager
+            .display_desk(&self.tab_id)
+            .unwrap_or_else(|| self.current_owner(&manager));
+        manager.host.quoted(&desk, &self.tab_id, words);
+    }
+
     /// Closes the tab `after` this long, if its page is then still one `at` accepts.
     fn close_if(&self, at: fn(&str) -> bool, after: Duration) {
         let (manager, fallback_agent) = (self.manager.clone(), self.agent_id.clone());
@@ -91,6 +101,10 @@ impl TabEvents for TabListener {
     fn may_load(&self, url: &str) -> bool {
         if url.trim_end_matches('/') == "sikemux:" {
             self.close_if(is_sign_in_page, Duration::ZERO);
+            return false;
+        }
+        if let Some(words) = crate::quote::quoted(url) {
+            self.hand_quote(words);
             return false;
         }
         Url::parse(url).is_ok_and(|url| tab_may_load(&url))
@@ -286,5 +300,18 @@ impl TabEvents for TabListener {
                 .and_then(|manager| manager.display_desk(&self.tab_id))
                 .unwrap_or_else(|| self.agent_id.clone()),
         )
+    }
+
+    fn dropped_files(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        let desk = manager
+            .display_desk(&self.tab_id)
+            .unwrap_or_else(|| self.current_owner(&manager));
+        manager.host.dropped_files(&desk, paths);
     }
 }

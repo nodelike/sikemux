@@ -107,6 +107,8 @@ public enum ANEMemoryUtils {
             return 8
         case .int32:
             return MemoryLayout<Int32>.stride
+        case .int8:
+            return MemoryLayout<Int8>.stride
         @unknown default:
             return MemoryLayout<Float>.stride
         }

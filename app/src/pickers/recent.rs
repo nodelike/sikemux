@@ -11,15 +11,15 @@ use gpui_kit::{
     div, App, Context, Div, Entity, FontWeight, HighlightStyle, ParentElement, Styled, StyledText,
     Subscription, Task,
 };
-use sikemux_agents::sessions::said::FoundLine;
 use sikemux_view::device::{FoundBy, FoundChat, RecentInfo};
+use sikemux_view::sessions::FoundLine;
 use std::collections::HashMap;
 
 use crate::core::Target;
 use crate::workbench::Workbench;
-use sikemux_agents::sessions::recent::RecentCursor;
 use sikemux_calls::call;
 use sikemux_calls::workspace::RecentChatsParams;
+use sikemux_view::sessions::RecentCursor;
 
 /// The rail's filter of recent chats: its field, and what is typed there in lower case.
 pub struct Filter {

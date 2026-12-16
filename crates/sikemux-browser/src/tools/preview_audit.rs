@@ -11,8 +11,225 @@ pub(super) const PAGE_PREVIEW_HEIGHT: u64 = 800;
 pub(super) const MOBILE_PREVIEW_WIDTH: u64 = 390;
 pub(super) const MOBILE_PREVIEW_HEIGHT: u64 = 844;
 pub(super) const MOBILE_CHECK_TIMEOUT: Duration = Duration::from_millis(800);
+pub(super) const PREVIEW_READY_TIMEOUT: Duration = Duration::from_millis(4500);
 pub(super) const PAGE_VIEWPORT_HEIGHT: u64 = 600;
 pub(super) const PAGE_SCRIPT_LIMIT: Duration = Duration::from_secs(20);
+pub(super) const PREVIEW_READY_SCRIPT: &str = r##"
+    const nextFrame = (fallbackMs) => new Promise((resolve) => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        setTimeout(finish, fallbackMs);
+        if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(finish);
+        }
+    });
+    const fontsReady = (document.fonts && document.fonts.ready)
+        ? Promise.race([
+            document.fonts.ready.catch(() => {}),
+            new Promise((r) => setTimeout(r, 300)),
+        ])
+        : Promise.resolve();
+
+    const imageIssues = new WeakMap();
+    const cssImageIssues = [];
+    const pinnedImages = [];
+    window.__sikemuxPreviewImages = pinnedImages;
+    window.__sikemuxPreviewImageIssues = imageIssues;
+    window.__sikemuxPreviewCssImageIssues = cssImageIssues;
+
+    const isJpegSrc = (src) =>
+        /^data:image\/jpe?g[;,]/i.test(src) || /\.jpe?g(?:[?#]|$)/i.test(src);
+    const isSvgSrc = (src) =>
+        /^data:image\/svg\+xml[;,]/i.test(src) || /\.svg(?:[?#]|$)/i.test(src);
+
+    const imgTasks = [];
+    const checkItems = [];
+    const domImgs = document.querySelectorAll ? Array.from(document.querySelectorAll("img")).slice(0, 256) : [];
+    for (const img of domImgs) {
+        try {
+            if (img.loading === "lazy" || (typeof img.getAttribute === "function" && String(img.getAttribute("loading") || "").toLowerCase() === "lazy")) {
+                img.loading = "eager";
+            }
+            img.decoding = "sync";
+        } catch {}
+        const rawSrc = img.currentSrc
+            || (typeof img.getAttribute === "function" && (img.getAttribute("src") || img.getAttribute("srcset")))
+            || img.src
+            || "";
+        if (!String(rawSrc).trim()) continue;
+        checkItems.push({ img, isDom: true, src: String(rawSrc) });
+        imgTasks.push(new Promise((res) => {
+            const afterLoad = () => {
+                if (img.complete && img.naturalWidth > 0 && typeof img.decode === "function") {
+                    img.decode().then(res, () => {
+                        imageIssues.set(img, "decode failed");
+                        res();
+                    });
+                } else {
+                    res();
+                }
+            };
+            if (img.complete) {
+                afterLoad();
+            } else {
+                const onDone = () => {
+                    img.removeEventListener("load", onDone);
+                    img.removeEventListener("error", onDone);
+                    afterLoad();
+                };
+                img.addEventListener("load", onDone, { once: true });
+                img.addEventListener("error", onDone, { once: true });
+            }
+        }));
+    }
+
+    const cssImageUrls = new Set();
+    const maxCssImages = 128;
+    const collectImageUrls = (val) => {
+        if (!val || val === "none" || val.indexOf("url(") === -1 || cssImageUrls.size >= maxCssImages) {
+            return;
+        }
+        const re = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/g;
+        let m;
+        while ((m = re.exec(val)) !== null) {
+            const u = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+            if (u && !u.startsWith("#")) {
+                cssImageUrls.add(u);
+                if (cssImageUrls.size >= maxCssImages) break;
+            }
+        }
+    };
+    const collectStyleImages = (cs) => {
+        if (!cs) return;
+        collectImageUrls(cs.backgroundImage);
+        collectImageUrls(cs.maskImage);
+        collectImageUrls(cs.webkitMaskImage);
+        collectImageUrls(cs.borderImageSource);
+        collectImageUrls(cs.listStyleImage);
+    };
+    if (document.documentElement && typeof document.documentElement.getElementsByTagName === "function") {
+        const all = document.documentElement.getElementsByTagName("*");
+        const inspectPseudos = all.length <= 2000;
+        for (let i = 0; i < all.length && cssImageUrls.size < maxCssImages; i++) {
+            const el = all[i];
+            if (!(el instanceof HTMLElement)) continue;
+            collectStyleImages(getComputedStyle(el));
+            if (inspectPseudos && cssImageUrls.size < maxCssImages) {
+                for (const pseudo of ["::before", "::after"]) {
+                    const pcs = getComputedStyle(el, pseudo);
+                    if (pcs.content && pcs.content !== "none" && pcs.content !== "normal") {
+                        collectStyleImages(pcs);
+                    }
+                }
+            }
+        }
+    }
+    for (const url of cssImageUrls) {
+        const img = new Image();
+        img.decoding = "sync";
+        pinnedImages.push(img);
+        checkItems.push({ img, isDom: false, src: url });
+        imgTasks.push(new Promise((res) => {
+            const afterLoad = () => {
+                if (typeof img.decode === "function") {
+                    img.decode().then(res, () => {
+                        if (!isSvgSrc(url)) {
+                            cssImageIssues.push({ src: url, reason: "decode failed" });
+                        }
+                        res();
+                    });
+                } else {
+                    res();
+                }
+            };
+            img.onload = afterLoad;
+            img.onerror = () => {
+                cssImageIssues.push({ src: url, reason: "failed to load" });
+                res();
+            };
+            img.src = url;
+            if (img.complete) {
+                img.onload = null;
+                img.onerror = null;
+                if (img.naturalWidth > 0) afterLoad();
+                else {
+                    if (!isSvgSrc(url)) {
+                        cssImageIssues.push({ src: url, reason: "failed to load" });
+                    }
+                    res();
+                }
+            }
+        }));
+    }
+
+    const imagesReady = imgTasks.length > 0
+        ? Promise.race([
+            Promise.all(imgTasks),
+            new Promise((r) => setTimeout(r, 2500)),
+        ])
+        : Promise.resolve();
+
+    await Promise.all([fontsReady, imagesReady]);
+
+    // WebKit can resolve img.decode() before an async BitmapImage frame finishes committing
+    // pixels to the compositor. Probe loaded JPEGs and large raster images on an 8x8 canvas
+    // until non-empty pixels draw, then settle two frames so snapshots never paint blank boxes.
+    const pending = checkItems
+        .filter((item) => {
+            const img = item.img;
+            if (!img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) return false;
+            return isJpegSrc(item.src) || img.naturalWidth * img.naturalHeight >= 16384;
+        })
+        .slice(0, 64);
+
+    if (pending.length > 0 && typeof document.createElement === "function") {
+        const makeCtx = () => {
+            const canvas = document.createElement("canvas");
+            canvas.width = 8;
+            canvas.height = 8;
+            return canvas.getContext("2d", { willReadFrequently: true });
+        };
+        let ctx = makeCtx();
+        if (ctx) {
+            const isDecoded = (img) => {
+                if (!ctx) return true;
+                try {
+                    ctx.clearRect(0, 0, 8, 8);
+                    ctx.drawImage(img, 0, 0, 8, 8);
+                    const data = ctx.getImageData(0, 0, 8, 8).data;
+                    for (let i = 3; i < data.length; i += 4) {
+                        if (data[i] !== 0) return true;
+                    }
+                    return false;
+                } catch {
+                    ctx = makeCtx();
+                    return true;
+                }
+            };
+            let remaining = pending.filter((item) => !isDecoded(item.img));
+            const deadline = performance.now() + 600;
+            while (remaining.length > 0 && performance.now() < deadline) {
+                await nextFrame(32);
+                remaining = remaining.filter((item) => !isDecoded(item.img));
+            }
+            for (const item of remaining) {
+                if (isJpegSrc(item.src)) {
+                    if (item.isDom) {
+                        imageIssues.set(item.img, "frame did not decode before capture");
+                    } else {
+                        cssImageIssues.push({ src: item.src, reason: "frame did not decode before capture" });
+                    }
+                }
+            }
+        }
+    }
+
+    if (imgTasks.length > 0) {
+        await nextFrame(50);
+        await nextFrame(50);
+    }
+    return "ok";
+"##;
 pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
     const warnings = [];
     const viewportMeta = document.querySelector('meta[name="viewport" i]');
@@ -108,9 +325,6 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
     let visibleChars = 0;
     let proseChars = 0;
     const MAX_AUDIT_CHARS = 200000;
-    const hasMockupAttr = (el) =>
-        Boolean(el && typeof el.hasAttribute === "function" && el.hasAttribute("data-sikemux-mockup"));
-    const isMockup = hasMockupAttr(document.body) || hasMockupAttr(document.documentElement);
     if (document.body) {
         const skip = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -179,6 +393,83 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
             warnings.push({ kind: "unstyledControls", count: unstyled.length, tags: Array.from(new Set(unstyled)) });
         }
     }
+    const unloadedImages = [];
+    const formatImageRef = (rawSrc, el) => {
+        const cleaned = String(rawSrc || "")
+            .trim()
+            .replace(/^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/[0-9a-f]{32}\//i, "");
+        if (!cleaned) {
+            if (el && el.id) return `img#${el.id}`;
+            return "<img> (empty src)";
+        }
+        if (cleaned.startsWith("data:")) {
+            const comma = cleaned.indexOf(",");
+            const header = comma === -1 ? cleaned.slice(0, 40) : cleaned.slice(0, comma);
+            const mime = header.split(";")[0] || "data:image";
+            const payloadLen = comma === -1 ? 0 : Math.max(0, cleaned.length - comma - 1);
+            const approxKb = Math.max(1, Math.round((payloadLen * 3) / 4 / 1024));
+            const sizeTag = `${mime} (~${approxKb} KB)`;
+            const alt = el && typeof el.getAttribute === "function" ? String(el.getAttribute("alt") || "").trim() : "";
+            if (el && el.id) return `img#${el.id} (${sizeTag})`;
+            if (alt) return `img[alt="${alt.slice(0, 32)}"] (${sizeTag})`;
+            return sizeTag;
+        }
+        return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+    };
+    const previewIssues = window.__sikemuxPreviewImageIssues;
+    if (document.body && typeof document.body.querySelectorAll === "function") {
+        const imgs = document.body.querySelectorAll("img");
+        const limit = Math.min(imgs.length, 512);
+        for (let i = 0; i < limit; i++) {
+            const img = imgs[i];
+            if (isHidden(img)) continue;
+            const srcAttr = typeof img.getAttribute === "function" ? img.getAttribute("src") : (img.src ?? null);
+            const srcsetAttr = typeof img.getAttribute === "function" ? img.getAttribute("srcset") : null;
+            const currentSrc = img.currentSrc || "";
+            if (srcAttr === null && srcsetAttr === null && !currentSrc) continue;
+            const decodeIssue = previewIssues && typeof previewIssues.get === "function" ? previewIssues.get(img) : null;
+            const notLoaded = !img.complete || !(img.naturalWidth > 0) || !(img.naturalHeight > 0);
+            if (!notLoaded && !decodeIssue) continue;
+            const reason = !img.complete
+                ? "still loading"
+                : (!(img.naturalWidth > 0) || !(img.naturalHeight > 0))
+                    ? "failed to load"
+                    : String(decodeIssue);
+            const rawSrc = currentSrc || srcAttr || srcsetAttr || "";
+            const isData = rawSrc.startsWith("data:");
+            unloadedImages.push({
+                label: formatImageRef(rawSrc, img),
+                reason,
+                dataPrefix: isData ? rawSrc.slice(0, 64) : null,
+                dataLen: isData ? rawSrc.length : 0
+            });
+        }
+    }
+    const cssIssues = Array.isArray(window.__sikemuxPreviewCssImageIssues) ? window.__sikemuxPreviewCssImageIssues : [];
+    const seenCss = new Set();
+    for (const item of cssIssues) {
+        if (!item || !item.src || seenCss.has(item.src)) continue;
+        seenCss.add(item.src);
+        const rawSrc = String(item.src);
+        const isData = rawSrc.startsWith("data:");
+        unloadedImages.push({
+            label: formatImageRef(rawSrc, null),
+            reason: String(item.reason || "failed to load"),
+            dataPrefix: isData ? rawSrc.slice(0, 64) : null,
+            dataLen: isData ? rawSrc.length : 0
+        });
+    }
+    if (unloadedImages.length > 0) {
+        const listed = unloadedImages.slice(0, 12);
+        const shownNames = listed.slice(0, 5).map((item) => item.label);
+        const suffix = unloadedImages.length > 5 ? ` (+${unloadedImages.length - 5} more)` : "";
+        warnings.push({
+            kind: "unloadedImages",
+            count: unloadedImages.length,
+            images: listed.map((item) => `${item.label} (${item.reason})`),
+            message: `${unloadedImages.length} image(s) did not load or decode before capture (${shownNames.join(", ")}${suffix}) and may appear blank.`
+        });
+    }
     if (document.fonts) {
         const loadedFamilies = new Set();
         const declared = [];
@@ -213,9 +504,9 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
     }
     return JSON.stringify({
         unfoldedWords,
-        isMockup,
         visibleText: visibleChunks.join("\n"),
         proseText: proseChunks.join("\n"),
+        unloadedImages: unloadedImages.slice(0, 12),
         warnings
     });
 "#;
@@ -471,7 +762,6 @@ pub(super) fn preview_mobile_check_script(wait_for_resize: bool) -> String {
     }
 }
 
-const MAX_WRITEUP_UNFOLDED_WORDS: u64 = 500;
 const SAFE_EMAIL_DOMAINS: &[&str] = &[
     "example.com",
     "example.org",
@@ -487,9 +777,7 @@ const SAFE_EMAIL_DOMAINS: &[&str] = &[
 pub(super) fn audit_preview_text(
     visible_text: &str,
     prose_text: &str,
-    unfolded_words: u64,
     roster_names: &[String],
-    is_mockup: bool,
 ) -> Vec<Value> {
     let mut warnings = Vec::new();
 
@@ -573,15 +861,6 @@ pub(super) fn audit_preview_text(
             "count": email_count,
             "samples": email_samples,
             "message": "Remove real email addresses and PII from user-facing pages.",
-        }));
-    }
-
-    if !is_mockup && unfolded_words > MAX_WRITEUP_UNFOLDED_WORDS {
-        warnings.push(json!({
-            "kind": "unfoldedTooLong",
-            "unfoldedWords": unfolded_words,
-            "limit": MAX_WRITEUP_UNFOLDED_WORDS,
-            "message": "Write-ups should have at most 500 unfolded words; fold supporting detail inside <details>.",
         }));
     }
 
@@ -701,4 +980,76 @@ pub(super) fn merge_mobile_check(
             json!({ "width": MOBILE_PREVIEW_WIDTH, "ok": false, "issues": mobile_issues }),
         );
     }
+}
+
+/// Replaces generic `data:` URI labels in `unloadedImages` warnings with the original local file
+/// paths that `sikemux_pages::build_report` inlined.
+pub(super) fn resolve_unloaded_image_warnings(
+    warnings: &mut [Value],
+    entries: &[Value],
+    inlined_assets: &[sikemux_pages::InlinedAsset],
+) {
+    if entries.is_empty() || inlined_assets.is_empty() {
+        return;
+    }
+    let Some(warning) = warnings
+        .iter_mut()
+        .find(|w| w.get("kind").and_then(Value::as_str) == Some("unloadedImages"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let mut labels = Vec::with_capacity(entries.len());
+    let mut formatted = Vec::with_capacity(entries.len());
+    let mut changed = false;
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let fallback_label = obj.get("label").and_then(Value::as_str).unwrap_or("image");
+        let reason = obj
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("failed to load");
+        let resolved = obj
+            .get("dataPrefix")
+            .and_then(Value::as_str)
+            .zip(obj.get("dataLen").and_then(Value::as_u64))
+            .and_then(|(prefix, len)| {
+                inlined_assets
+                    .iter()
+                    .find(|asset| asset.data_len as u64 == len && asset.data_prefix == prefix)
+                    .map(|asset| asset.reference.as_str())
+            });
+        let label = match resolved {
+            Some(reference) => {
+                changed = true;
+                reference
+            }
+            None => fallback_label,
+        };
+        labels.push(label.to_owned());
+        formatted.push(format!("{label} ({reason})"));
+    }
+    if !changed {
+        return;
+    }
+    let count = warning
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(formatted.len() as u64);
+    let shown: Vec<&str> = labels.iter().take(5).map(String::as_str).collect();
+    let suffix = if count > 5 {
+        format!(" (+{} more)", count - 5)
+    } else {
+        String::new()
+    };
+    warning.insert("images".into(), json!(formatted));
+    warning.insert(
+        "message".into(),
+        json!(format!(
+            "{count} image(s) did not load or decode before capture ({}{suffix}) and may appear blank.",
+            shown.join(", ")
+        )),
+    );
 }

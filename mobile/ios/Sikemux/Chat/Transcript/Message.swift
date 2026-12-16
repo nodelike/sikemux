@@ -429,10 +429,9 @@ struct Parts: View {
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                 let last = live && index == groups.count - 1
                 switch group {
-                case .tools(let first, let tools):
-                    ToolGroup(id: "\(id)/\(first)", parts: tools, live: last)
-                case .pages(_, let pages):
-                    PageCard(pages: pages)
+                case .tools(let first, let tools): ToolGroup(id: "\(id)/\(first)", parts: tools, live: last)
+                case .pages(_, let pages): PageCard(pages: pages)
+                case .deliverables(let partId, let set): DeliverableCard(partId: partId, set: set)
                 case .part(let part):
                     PartView(part: part, last: last, restored: restored)
                         .padding(.top, index > 0 && part.isText ? 10 : 0)

@@ -4,13 +4,11 @@ use serde::{Deserialize, Serialize};
 pub struct NewTerminal {
     #[serde(default)]
     pub project: String,
-    /// Opens it among the terminals of no project, in the home folder.
     #[serde(default)]
     pub terminals: bool,
 }
 
 impl NewTerminal {
-    /// One among the terminals of no project.
     pub fn loose() -> Self {
         Self {
             project: String::new(),

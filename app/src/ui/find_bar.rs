@@ -1,6 +1,6 @@
 //! A find bar over the top right corner of what it searches: what to find, how many
 //! places it was found, whether case and whole words count, and the way between them.
-//! Enter, ⇧Enter and Esc are actions in its key context.
+//! Enter, ⇧Enter, ↑, ↓ and Esc are actions in its key context.
 
 use std::rc::Rc;
 
@@ -16,19 +16,22 @@ use crate::theme::{self, Tokens, TEXT_3XS};
 
 actions!(find_bar, [FindNext, FindPrevious, CloseFind]);
 
-const CONTEXT: &str = "FindBar";
+pub(super) const CONTEXT: &str = "FindBar";
 
 pub fn install(cx: &mut App) {
-    let input = Some("FindBar > Input");
-    cx.bind_keys([
-        KeyBinding::new("enter", FindNext, input),
-        KeyBinding::new("shift-enter", FindPrevious, input),
-        KeyBinding::new("escape", CloseFind, input),
-    ]);
+    for context in [Some("FindBar > Input"), Some(CONTEXT)] {
+        cx.bind_keys([
+            KeyBinding::new("enter", FindNext, context),
+            KeyBinding::new("shift-enter", FindPrevious, context),
+            KeyBinding::new("up", FindPrevious, context),
+            KeyBinding::new("down", FindNext, context),
+            KeyBinding::new("escape", CloseFind, context),
+        ]);
+    }
 }
 
-type Act = Rc<dyn Fn(&mut Window, &mut App)>;
-type Step = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub(super) type Act = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(super) type Step = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 pub struct FindBar {
@@ -130,28 +133,35 @@ impl RenderOnce for FindBar {
             )
             .child(
                 Toggle::new("find-case", "Aa", self.match_case)
+                    .focusable(false)
                     .on_click(move |_, window, cx| case(window, cx)),
             )
             .child(
                 Toggle::new("find-word", "W", self.whole_word)
+                    .focusable(false)
                     .on_click(move |_, window, cx| word(window, cx)),
             )
             .children(self.regex.map(|(on, flip)| {
-                Toggle::new("find-regex", ".*", on).on_click(move |_, window, cx| flip(window, cx))
+                Toggle::new("find-regex", ".*", on)
+                    .focusable(false)
+                    .on_click(move |_, window, cx| flip(window, cx))
             }))
             .child(
                 IconButton::new("find-previous", Icon::ArrowUp, t!("Previous match"))
                     .small()
+                    .focusable(false)
                     .on_click(stepping(false)),
             )
             .child(
                 IconButton::new("find-next", Icon::ArrowDown, t!("Next match"))
                     .small()
+                    .focusable(false)
                     .on_click(stepping(true)),
             )
             .child(
                 IconButton::new("find-close", Icon::Close, t!("Close"))
                     .small()
+                    .focusable(false)
                     .on_click(move |_, window, cx| close(window, cx)),
             )
     }

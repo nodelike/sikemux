@@ -812,6 +812,22 @@ impl AgentKind {
     }
 }
 
+impl From<sikemux_view::agent_catalog::AgentKind> for AgentKind {
+    fn from(kind: sikemux_view::agent_catalog::AgentKind) -> Self {
+        match kind {
+            sikemux_view::agent_catalog::AgentKind::Claude => Self::Claude,
+            sikemux_view::agent_catalog::AgentKind::Codex => Self::Codex,
+            sikemux_view::agent_catalog::AgentKind::Hermes => Self::Hermes,
+            sikemux_view::agent_catalog::AgentKind::Pi => Self::Pi,
+            sikemux_view::agent_catalog::AgentKind::Opencode => Self::Opencode,
+            sikemux_view::agent_catalog::AgentKind::Omp => Self::Omp,
+            sikemux_view::agent_catalog::AgentKind::Grok => Self::Grok,
+            sikemux_view::agent_catalog::AgentKind::Antigravity => Self::Antigravity,
+            sikemux_view::agent_catalog::AgentKind::Muse => Self::Muse,
+        }
+    }
+}
+
 pub fn agent(name: &str) -> Option<&'static AgentEntry> {
     AGENTS
         .iter()

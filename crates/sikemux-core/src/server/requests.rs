@@ -99,6 +99,69 @@ fn session_or_missing(core: &Core, id: SessionId) -> CoreResult<Arc<session::Ses
         .ok_or_else(|| CoreError::from("invalid argument: pty not found"))
 }
 
+async fn send_terminal_bytes(
+    core: &Arc<Core>,
+    target: &session::Session,
+    typist: session::Typist,
+    bytes: Vec<u8>,
+) -> CoreResult<()> {
+    if !target.may_type(typist) {
+        return Err(session::SETUP_LOCKED.into());
+    }
+    agent::note_input(core, target, &bytes);
+    if let Some(agent) = target
+        .agent
+        .as_ref()
+        .filter(|_| agent::submits_line(&bytes))
+    {
+        core.harness().questions.typed(agent.agent_id());
+        core.seen().person_wrote(agent.agent_id());
+        messages::worked(core, agent.agent_id());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    session::queue_input(
+        target,
+        bytes,
+        typist,
+        Box::new(move |result| {
+            let _ = tx.send(result);
+        }),
+    );
+    rx.await
+        .map_err(|_| CoreError::from("session closed"))?
+        .map_err(CoreError::from)
+}
+
+pub(super) async fn type_in_terminal(
+    core: &Arc<Core>,
+    client: &ClientConn,
+    params: session::TypeInTerminalParams,
+) -> CoreResult<()> {
+    let target = core
+        .session(params.session)
+        .ok_or_else(|| CoreError::from(session::NOT_HERE))?;
+    let typist = session::typist(client);
+    if !target.may_type(typist) {
+        return Err(session::SETUP_LOCKED.into());
+    }
+    let bytes = if params.text.is_empty() {
+        Vec::new()
+    } else {
+        session::pasted(&target, &params.text)
+    };
+    let had_text = !bytes.is_empty();
+    if had_text {
+        send_terminal_bytes(core, &target, typist, bytes).await?;
+    }
+    if params.enter {
+        if had_text {
+            tokio::time::sleep(messages::ENTER_AFTER_PASTE).await;
+        }
+        send_terminal_bytes(core, &target, typist, b"\r".to_vec()).await?;
+    }
+    Ok(())
+}
+
 /// Requests from one client run in order, except the slow ones (spawn, kill,
 /// task output, shutdown), which run alongside so they hold nothing up.
 pub(super) async fn run(

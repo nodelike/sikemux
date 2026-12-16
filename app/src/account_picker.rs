@@ -11,9 +11,9 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, Context, Image, IntoElement, ParentElement, SharedString,
     Styled,
 };
-use sikemux_agents::agent_accounts::status::AccountStatus;
-use sikemux_agents::agent_accounts::Profile;
 use sikemux_calls::agent_accounts::ChatAccounts;
+use sikemux_view::agent_accounts::AccountStatus;
+use sikemux_view::agent_accounts::Profile;
 use std::rc::Rc;
 
 use crate::accounts;

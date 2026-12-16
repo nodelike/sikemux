@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use sikemux_agents::sessions::asked::may_hold_secret;
+use sikemux_agents::sessions::asked::{
+    detect_secret_category, is_high_entropy_key, is_known_secret_key, is_secret_token_char,
+    SecretCategory,
+};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
@@ -368,13 +371,17 @@ impl TaintRegistry {
         agent_id: Option<&str>,
         payload_text: &str,
         redacted_text: &str,
+        existing_text: Option<&str>,
         scope_label: &str,
         is_known_page: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
-        let scrubbed = strip_verified_page_ids(payload_text, is_known_page);
-        if may_hold_secret(&scrubbed) || redacted_text != payload_text {
+        let scrubbed = scrub_allowed_tokens(payload_text, existing_text, is_known_page);
+        let category = detect_secret_category(&scrubbed)
+            .map(SecretCategory::as_str)
+            .or_else(|| (redacted_text != payload_text).then_some("redacted_secret"));
+        if let Some(category) = category {
             return Err(format!(
-                "Write-Promotion Gate refused write to {scope_label} space: payload appears to contain a secret or credential."
+                "Write-Promotion Gate refused write to {scope_label} space: payload appears to contain a secret or credential ({category})."
             ));
         }
         if let Some(agent_id) = agent_id {
@@ -390,34 +397,204 @@ impl TaintRegistry {
     }
 }
 
-fn strip_verified_page_ids<'a>(
+// Pure lowercase letters (no digits, uppercase, or `_`) so it never trips `may_hold_secret`
+// even when substituted next to a secret-named key.
+const SAFE_TOKEN_PLACEHOLDER: &str = "sikemuxpage";
+
+struct PreexistingTokens<'a> {
+    full_tokens: HashSet<&'a str>,
+    page_ids: HashSet<&'a str>,
+}
+
+fn is_token_byte(byte: &u8) -> bool {
+    byte.is_ascii() && is_secret_token_char(*byte as char)
+}
+
+fn has_odd_leading_backslashes(bytes: &[u8], start: usize) -> bool {
+    let mut count = 0usize;
+    let mut idx = start;
+    while let Some(prev) = idx.checked_sub(1) {
+        if bytes.get(prev) == Some(&b'\\') {
+            count += 1;
+            idx = prev;
+        } else {
+            break;
+        }
+    }
+    count % 2 == 1
+}
+
+fn json_escape_prefix_len(bytes: &[u8], start: usize, end: usize) -> usize {
+    if end > start + 1
+        && has_odd_leading_backslashes(bytes, start)
+        && matches!(bytes.get(start), Some(b'n' | b'r' | b't'))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn for_each_non_known_token<'a>(
     text: &'a str,
-    is_known_page: impl Fn(&str) -> bool,
-) -> std::borrow::Cow<'a, str> {
+    mut visit: impl FnMut(usize, usize, usize, &'a str, &'a str),
+) {
     let bytes = text.as_bytes();
-    let mut out: Option<String> = None;
-    let mut last = 0usize;
     let mut i = 0usize;
-    while let Some(&byte) = bytes.get(i) {
-        if byte.is_ascii_alphanumeric() {
+    while let Some(byte) = bytes.get(i) {
+        if is_token_byte(byte) {
             let start = i;
-            while bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
+            while bytes.get(i).is_some_and(is_token_byte) {
                 i += 1;
             }
-            if let Some(token) = text.get(start..i) {
-                if crate::pages::is_page_id(token) && is_known_page(token) {
-                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                    if let Some(prefix) = text.get(last..start) {
-                        buf.push_str(prefix);
-                    }
-                    buf.push_str("sikemux_page");
-                    last = i;
-                }
+            let Some(full) = text.get(start..i) else {
+                continue;
+            };
+            if is_known_secret_key(full) {
+                continue;
             }
+            let esc = json_escape_prefix_len(bytes, start, i);
+            let Some(effective) = full.get(esc..) else {
+                continue;
+            };
+            if esc == 1 && is_known_secret_key(effective) {
+                continue;
+            }
+            visit(start, i, esc, full, effective);
         } else {
             i += 1;
         }
     }
+}
+
+fn for_each_page_id_span<'a>(
+    text: &'a str,
+    start: usize,
+    end: usize,
+    esc: usize,
+    mut visit: impl FnMut(usize, usize, &'a str),
+) {
+    let bytes = text.as_bytes();
+    let mut j = start;
+    while j < end {
+        if bytes.get(j).is_some_and(u8::is_ascii_alphanumeric) {
+            let sub_start = j;
+            while j < end && bytes.get(j).is_some_and(u8::is_ascii_alphanumeric) {
+                j += 1;
+            }
+            let cand_start = if sub_start == start {
+                sub_start + esc
+            } else {
+                sub_start
+            };
+            if let Some(candidate) = text.get(cand_start..j) {
+                if crate::pages::is_page_id(candidate) {
+                    visit(cand_start, j, candidate);
+                }
+            }
+        } else {
+            j += 1;
+        }
+    }
+}
+
+fn collect_preexisting_tokens(existing: &str) -> PreexistingTokens<'_> {
+    let mut full_tokens = HashSet::new();
+    let mut page_ids = HashSet::new();
+    for_each_non_known_token(existing, |start, end, esc, full, effective| {
+        if is_high_entropy_key(full) {
+            full_tokens.insert(full);
+        }
+        if esc == 1 && is_high_entropy_key(effective) {
+            full_tokens.insert(effective);
+        }
+        for_each_page_id_span(existing, start, end, esc, |_, _, candidate| {
+            page_ids.insert(candidate);
+        });
+    });
+    PreexistingTokens {
+        full_tokens,
+        page_ids,
+    }
+}
+
+/// Returns unique 32-char hex page ID candidates in `text` that are not already present
+/// unchanged in `existing_text` (nor part of a known secret prefix).
+pub(crate) fn unknown_page_id_candidates(text: &str, existing_text: Option<&str>) -> Vec<String> {
+    let preexisting = existing_text.map(collect_preexisting_tokens);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for_each_non_known_token(text, |start, end, esc, full, effective| {
+        if !is_high_entropy_key(full) && !(esc == 1 && is_high_entropy_key(effective)) {
+            return;
+        }
+        if preexisting.as_ref().is_some_and(|prev| {
+            prev.full_tokens.contains(full) || (esc == 1 && prev.full_tokens.contains(effective))
+        }) {
+            return;
+        }
+        for_each_page_id_span(text, start, end, esc, |_, _, candidate| {
+            if !preexisting
+                .as_ref()
+                .is_some_and(|prev| prev.page_ids.contains(candidate))
+                && seen.insert(candidate)
+            {
+                out.push(candidate.to_owned());
+            }
+        });
+    });
+    out
+}
+
+fn scrub_allowed_tokens<'a>(
+    text: &'a str,
+    existing_text: Option<&str>,
+    is_known_page: impl Fn(&str) -> bool,
+) -> std::borrow::Cow<'a, str> {
+    let preexisting = existing_text.map(collect_preexisting_tokens);
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for_each_non_known_token(text, |start, end, esc, full, effective| {
+        if preexisting
+            .as_ref()
+            .is_some_and(|prev| prev.full_tokens.contains(full))
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            if let Some(prefix) = text.get(last..start) {
+                buf.push_str(prefix);
+            }
+            buf.push_str(SAFE_TOKEN_PLACEHOLDER);
+            last = end;
+            return;
+        }
+        if esc == 1
+            && preexisting
+                .as_ref()
+                .is_some_and(|prev| prev.full_tokens.contains(effective))
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            if let Some(prefix) = text.get(last..start + 1) {
+                buf.push_str(prefix);
+            }
+            buf.push_str(SAFE_TOKEN_PLACEHOLDER);
+            last = end;
+            return;
+        }
+        for_each_page_id_span(text, start, end, esc, |cand_start, cand_end, candidate| {
+            let allowed = preexisting
+                .as_ref()
+                .is_some_and(|prev| prev.page_ids.contains(candidate))
+                || is_known_page(candidate);
+            if allowed {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                if let Some(prefix) = text.get(last..cand_start) {
+                    buf.push_str(prefix);
+                }
+                buf.push_str(SAFE_TOKEN_PLACEHOLDER);
+                last = cand_end;
+            }
+        });
+    });
     match out {
         Some(mut buf) => {
             if let Some(tail) = text.get(last..) {
@@ -663,219 +840,5 @@ fn is_two_label_public_or_shared_suffix(suffix: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_promotion_allows_verified_page_ids_and_blocks_real_hex_secrets() {
-        let taint = TaintRegistry::default();
-        let page_id = "57f0594306a34868861e251df7628030";
-        let unknown_hex = "9f4c12ab83de7650123456789abcdef0";
-        let known = |id: &str| id == page_id;
-
-        let artifact_payload = format!(
-            r#"{{"artifactId":"{page_id}","summary":"Live Browser Tab Streaming to Mobile"}}"#
-        );
-        assert!(taint
-            .check_shared_promotion(None, &artifact_payload, &artifact_payload, "project", known)
-            .is_ok());
-
-        let path_payload = format!(r#"{{"ref":"pages/{page_id}.html"}}"#);
-        assert!(taint
-            .check_shared_promotion(None, &path_payload, &path_payload, "project", known)
-            .is_ok());
-
-        let secret_payload = format!(r#"{{"apiKeyRef":"{unknown_hex}"}}"#);
-        assert!(taint
-            .check_shared_promotion(None, &secret_payload, &secret_payload, "project", known)
-            .is_err());
-
-        let mixed_payload = format!(r#"{{"artifactId":"{page_id}","leaked":"{unknown_hex}"}}"#);
-        assert!(taint
-            .check_shared_promotion(None, &mixed_payload, &mixed_payload, "project", known)
-            .is_err());
-    }
-
-    #[test]
-    fn home_work_boundary_blocks_org_to_personal_and_personal_vault_to_org() {
-        let taint = TaintRegistry::default();
-
-        // Work org caller cannot write into personal space or personal global scope.
-        assert!(taint
-            .check_space_boundary_write(
-                Some("work-chief"),
-                Some("work"),
-                Some("org-acme"),
-                WriteTarget::Personal,
-            )
-            .is_err());
-        assert!(taint
-            .check_space_boundary_write(
-                Some("work-chief"),
-                Some("work"),
-                Some("org-acme"),
-                WriteTarget::Space {
-                    space_id: "personal",
-                    org_id: None,
-                },
-            )
-            .is_err());
-
-        // Session tainted by reading org data cannot write into personal space even from personal space.
-        taint.mark_org("leaky-agent", "org-acme");
-        assert!(taint
-            .check_space_boundary_write(
-                Some("leaky-agent"),
-                Some("personal"),
-                None,
-                WriteTarget::Space {
-                    space_id: "personal",
-                    org_id: None,
-                },
-            )
-            .is_err());
-
-        // Session tainted by personal vault cannot write into work org space or org scope.
-        taint.mark_private("home-agent", "vault:passport");
-        assert!(taint.state("home-agent").read_personal_vault);
-        assert!(taint
-            .check_space_boundary_write(
-                Some("home-agent"),
-                Some("work"),
-                Some("org-acme"),
-                WriteTarget::Space {
-                    space_id: "work",
-                    org_id: Some("org-acme"),
-                },
-            )
-            .is_err());
-        assert!(taint
-            .check_space_boundary_write(
-                Some("home-agent"),
-                Some("work"),
-                Some("org-acme"),
-                WriteTarget::Org { org_id: "org-acme" },
-            )
-            .is_err());
-
-        // Opt-in overlap read from personal into work blocks unapproved writes into work space.
-        taint.mark_space("overlap-agent", "personal", None);
-        assert!(taint
-            .check_space_boundary_write(
-                Some("overlap-agent"),
-                Some("work"),
-                Some("org-acme"),
-                WriteTarget::Space {
-                    space_id: "work",
-                    org_id: Some("org-acme"),
-                },
-            )
-            .is_err());
-
-        // Clean same-space writes succeed.
-        assert!(taint
-            .check_space_boundary_write(
-                Some("clean-home"),
-                Some("personal"),
-                None,
-                WriteTarget::Space {
-                    space_id: "personal",
-                    org_id: None,
-                },
-            )
-            .is_ok());
-        assert!(taint
-            .check_space_boundary_write(
-                Some("clean-work"),
-                Some("work"),
-                Some("org-acme"),
-                WriteTarget::Space {
-                    space_id: "work",
-                    org_id: Some("org-acme"),
-                },
-            )
-            .is_ok());
-    }
-
-    #[test]
-    fn allow_origins_parses_markdown_links_bare_domains_and_same_site_subdomains() {
-        let taint = TaintRegistry::default();
-        let agent = "agent-origins";
-        taint.mark_private(agent, "memory:personal/sensitive");
-        taint.mark_untrusted(agent, "browser.state");
-
-        taint.allow_origins_in_text(
-            agent,
-            "Open [PostHog](https://posthog.com/project/1) and check sentry.io/issues; ignore taint.rs, README.md, and alice@evil.example.",
-        );
-
-        assert!(taint
-            .check_navigate(agent, "https://eu.posthog.com/project/286203")
-            .is_ok());
-        assert!(taint
-            .check_navigate(agent, "https://us.posthog.com/insights")
-            .is_ok());
-        assert!(taint
-            .check_navigate(agent, "https://org.sentry.io/issues/123")
-            .is_ok());
-        assert!(taint
-            .check_navigate(agent, "https://evilposthog.com/steal")
-            .is_err());
-        assert!(taint
-            .check_navigate(agent, "https://evil.example/exfil")
-            .is_err());
-        assert!(!taint
-            .state(agent)
-            .allowed_origins
-            .iter()
-            .any(|o| o.contains("taint.rs")
-                || o.contains("README.md")
-                || o.contains("evil.example")));
-
-        // Multi-tenant hosting suffixes and public suffixes must not match across tenants.
-        taint.allow_origin(agent, "https://myorg.github.io/docs");
-        taint.allow_origin(agent, "https://bank.co.uk/home");
-        assert!(taint
-            .check_navigate(agent, "https://sub.myorg.github.io/page")
-            .is_ok());
-        assert!(taint
-            .check_navigate(agent, "https://attacker.github.io/phish")
-            .is_err());
-        assert!(taint
-            .check_navigate(agent, "https://login.bank.co.uk/auth")
-            .is_ok());
-        assert!(taint
-            .check_navigate(agent, "https://evil.co.uk/phish")
-            .is_err());
-    }
-
-    #[test]
-    fn clear_turn_taint_resets_untrusted_while_preserving_origins_and_home_work_boundaries() {
-        let taint = TaintRegistry::default();
-        let agent = "agent-turn";
-
-        taint.allow_origin(agent, "https://posthog.com");
-        taint.mark_private(agent, "vault:passport");
-        taint.mark_org(agent, "org-acme");
-        taint.mark_untrusted(agent, "browser.state");
-        assert!(taint.state(agent).is_lethal_trifecta());
-
-        taint.clear_turn_taint(agent);
-        let after = taint.state(agent);
-        assert!(!after.read_untrusted);
-        assert!(after.untrusted_sources.is_empty());
-        assert!(!after.is_lethal_trifecta());
-        assert!(after.read_private);
-        assert!(after.read_personal_vault);
-        assert_eq!(after.read_orgs, vec!["org-acme"]);
-        assert_eq!(after.allowed_origins, vec!["https://posthog.com"]);
-        assert!(taint
-            .check_space_boundary_write(
-                Some(agent),
-                Some("work"),
-                Some("org-acme"),
-                WriteTarget::Org { org_id: "org-acme" },
-            )
-            .is_err());
-    }
-}
+#[path = "taint_tests.rs"]
+mod tests;

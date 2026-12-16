@@ -107,10 +107,7 @@ public struct SimulatorOrientationCommands {
     case .legacyService:
       return try await SimulatorOrientationProtocol.read(on: simulator)
     case .guestMotionState:
-      // A fresh guest client reads the motion provider's current state, including rotations made
-      // outside this process.
-      let output = try await simulator.runSimulatorFrameworkBridge(withService: "orientation", action: "get")
-      return try Self.decodeMotionState(output)
+      throw SimulatorCoreDeviceError.unavailable("SimulatorFrameworkBridge is not bundled")
     }
   }
 

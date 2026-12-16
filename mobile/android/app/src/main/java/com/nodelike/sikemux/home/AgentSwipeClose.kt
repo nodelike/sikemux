@@ -226,7 +226,7 @@ private fun SwipeCloseActionPill(
                     .clickable(role = Role.Button, onClick = onClick),
         ) {
             BrandMark(
-                vector = PhoneIcons.Trash,
+                vector = PhoneIcons.Close,
                 size = 18.dp,
                 tint = Color.White,
                 modifier = Modifier.alpha(iconAlpha).scale(iconScale),
@@ -360,7 +360,7 @@ internal fun CloseAgentConfirmSheet(
             ActionButton(
                 title = "Close",
                 kind = ButtonKind.Danger,
-                leadingIcon = { BrandMark(vector = PhoneIcons.Trash, size = 16.dp, tint = palette.danger) },
+                leadingIcon = { BrandMark(vector = PhoneIcons.Close, size = 16.dp, tint = palette.danger) },
                 onClick = onConfirm,
             )
             ActionButton(title = "Cancel", kind = ButtonKind.Neutral, onClick = onDismiss)

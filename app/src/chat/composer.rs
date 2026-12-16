@@ -99,6 +99,18 @@ pub struct Strip {
     pub picked: Option<SharedString>,
     /// Nothing is sent yet, so the line sits on a new chat's glow and is drawn in full ink.
     pub fresh: bool,
+    /// The project is on its way to another host, where the chat goes next: the host says so.
+    pub sync: Option<HostSync>,
+}
+
+/// A new chat's project going to another host, as its host chip says it until the chat is there.
+pub struct HostSync {
+    pub host: SharedString,
+    pub host_kind: sikemux_view::device::HostKind,
+    /// The copy is there, and the chat is moving onto it.
+    pub ready: bool,
+    /// Leaves the chat where it is.
+    pub cancel: Act,
 }
 
 /// A chat's composer: its draft, and the bar of what the chat lets the person change, as the
@@ -151,13 +163,18 @@ pub struct Composer {
     send_label: Option<SharedString>,
     /// Allows sending even while the draft text and attachments are empty (e.g. a bound pick chip).
     can_send_empty: bool,
+    /// Send waits on something outside the draft, such as a title its owner asks for.
+    send_held: bool,
     /// The chat's text size, as a share of its designed size.
     text_scale: f32,
     /// What the agent predicts the person sends next, which the empty draft says with Tab
     /// beside it.
     suggestion: Option<SharedString>,
-    /// Stands one line tall until more is written, where it sits under a page.
+    /// Stands one line tall until more is written and lets nothing behind it show through, as
+    /// under a page or in a modal.
     slim: bool,
+    /// Fills its container instead of capping at the chat column width.
+    full_width: bool,
     /// Send takes a click of the mouse alone, never a key, as a step to production must.
     send_by_mouse: bool,
     on_send: Act,
@@ -200,9 +217,11 @@ impl Composer {
             header: None,
             send_label: None,
             can_send_empty: false,
+            send_held: false,
             text_scale: 1.,
             suggestion: None,
             slim: false,
+            full_width: false,
             send_by_mouse: false,
             on_send,
             on_stop,
@@ -211,6 +230,11 @@ impl Composer {
 
     pub fn slim(mut self) -> Self {
         self.slim = true;
+        self
+    }
+
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
         self
     }
 
@@ -236,6 +260,11 @@ impl Composer {
 
     pub fn can_send_empty(mut self, allow: bool) -> Self {
         self.can_send_empty = allow;
+        self
+    }
+
+    pub fn hold_send(mut self, held: bool) -> Self {
+        self.send_held = held;
         self
     }
 
@@ -381,9 +410,10 @@ impl RenderOnce for Composer {
             }
             None => (None, None, None, None),
         };
-        let drafted = self.can_send_empty
-            || tiles.is_some()
-            || !self.draft.read(cx).value().trim().is_empty();
+        let drafted = !self.send_held
+            && (self.can_send_empty
+                || tiles.is_some()
+                || !self.draft.read(cx).value().trim().is_empty());
         let text_size = px(14.5 * self.text_scale);
         let suggestion = (self.suggestion)
             .filter(|_| self.draft.read(cx).value().is_empty())
@@ -428,12 +458,12 @@ impl RenderOnce for Composer {
         .count() as f32;
         let crowd = (f32::from(u8::from(self.snapshot.is_some())) - missing) * CONTROL;
         let (room, labelled) = shape(width.get(), aside_room, crowd);
-        let attach = IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
-            .glyph(17.)
-            .width(31.)
-            .when_some(on_add, |button, on_add| {
-                button.on_click(move |_, window, cx| on_add(window, cx))
-            });
+        let attach = on_add.map(|on_add| {
+            IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
+                .glyph(17.)
+                .width(31.)
+                .on_click(move |_, window, cx| on_add(window, cx))
+        });
         let mut bar = div()
             .min_h(px(34.))
             .pt(SPACE_2)
@@ -442,7 +472,7 @@ impl RenderOnce for Composer {
             .flex()
             .items_center()
             .gap(px(5.))
-            .child(attach)
+            .children(attach)
             .children(
                 self.stash
                     .map(|(fresh, open, toggle)| stash_button(fresh, open, toggle, room, cx)),
@@ -522,18 +552,11 @@ impl RenderOnce for Composer {
             .child(match self.send_label {
                 Some(label) => {
                     let on_send = self.on_send;
-                    ui::Button::new(
-                        "composer-labelled-send",
-                        label,
-                        if drafted {
-                            ui::Variant::Primary
-                        } else {
-                            ui::Variant::Outline
-                        },
-                    )
-                    .disabled(!drafted)
-                    .on_click(move |_, window, cx| on_send(window, cx))
-                    .into_any_element()
+                    ui::Button::new("composer-labelled-send", label, ui::Variant::Primary)
+                        .icon(Icon::Send)
+                        .disabled(!drafted)
+                        .on_click(move |_, window, cx| on_send(window, cx))
+                        .into_any_element()
                 }
                 None => send(
                     stopping,
@@ -546,8 +569,9 @@ impl RenderOnce for Composer {
                 )
                 .into_any_element(),
             });
+        let full_width = self.full_width;
         let has_strip = self.strip.is_some();
-        let context = self.strip.map(|strip| context_line(strip, cx));
+        let context = self.strip.map(|strip| context_line(strip, full_width, cx));
         div()
             .w_full()
             .px(SPACE_4)
@@ -567,12 +591,15 @@ impl RenderOnce for Composer {
                     strip: if has_strip { drawn.strip } else { 0. },
                 });
             })
-            .children(self.notice.map(|notice| notice_line(notice, cx)))
+            .children(
+                self.notice
+                    .map(|notice| notice_line_row(notice, full_width, cx)),
+            )
             .child({
                 let card = div()
                     .relative()
                     .w_full()
-                    .max_w(super::column::composer(cx))
+                    .when(!full_width, |card| card.max_w(super::column::composer(cx)))
                     .rounded(theme::radius_3());
                 #[cfg(test)]
                 let card = card.debug_selector(|| "composer-card".into());
@@ -683,10 +710,14 @@ const YOLO_EDGE: f32 = 0.5;
 /// A one-line notice just above the box: a send refused, something waited on, or something
 /// just done with how to take it back.
 pub fn notice_line(notice: Notice, cx: &App) -> gpui_kit::Div {
+    notice_line_row(notice, false, cx)
+}
+
+fn notice_line_row(notice: Notice, full_width: bool, cx: &App) -> gpui_kit::Div {
     let t = Tokens::get(cx).clone();
     let line = div()
         .w_full()
-        .max_w(super::column::composer(cx))
+        .when(!full_width, |line| line.max_w(super::column::composer(cx)))
         .pb(SPACE_1H)
         .px(SPACE_2H)
         .flex()
@@ -719,11 +750,19 @@ pub fn notice_line(notice: Notice, cx: &App) -> gpui_kit::Div {
 
 /// Where the chat runs, quietly under the box: its host, project and branch on the left,
 /// active triggers and its account at the right.
-fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
+fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
     let mut t = Tokens::get(cx).clone();
     if strip.fresh {
         t.text_secondary = t.text_primary;
         t.text_tertiary = t.text_primary;
+    }
+    let sync = strip.sync.map(|sync| host_sync(sync, &t, cx));
+    if sync.is_some() {
+        // Where the chat is leaves the eye to where it is going.
+        const DIMMED: f32 = 0.4;
+        t.text_secondary = t.text_secondary.opacity(DIMMED);
+        t.text_tertiary = t.text_tertiary.opacity(DIMMED);
+        t.live = t.live.opacity(DIMMED);
     }
     let name = |chevron: bool| {
         div()
@@ -811,8 +850,9 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
                 )
             })
     };
-    let host = match strip.hosts {
-        Some(menu) => menu(
+    let host = match (sync, strip.hosts) {
+        (Some(sync), _) => sync,
+        (None, Some(menu)) => menu(
             BaseButton::new("composer-host")
                 .accessibility_label(t!("Host"))
                 .min_w_0()
@@ -821,14 +861,14 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
                 .child(host_name(true)),
         )
         .into_any_element(),
-        None => host_name(false).into_any_element(),
+        (None, None) => host_name(false).into_any_element(),
     };
     let has_asked_by = strip.asked_by.is_some();
     let has_listening = strip.listening.is_some();
     let has_account = strip.account.is_some();
     let line = div()
         .w_full()
-        .max_w(super::column::composer(cx))
+        .when(!full_width, |line| line.max_w(super::column::composer(cx)))
         .min_w_0()
         .pt(SPACE_1H)
         .px(SPACE_2)
@@ -908,6 +948,49 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
     })
 }
 
+/// The host chip while the chat's project goes to another host: that host, a bar that slides
+/// for as long as the copy takes, and a way to stay; then that the host is ready.
+fn host_sync(sync: HostSync, t: &Tokens, cx: &App) -> AnyElement {
+    let chip = div()
+        .h(px(24.))
+        .min_w_0()
+        .px(SPACE_1H)
+        .flex()
+        .items_center()
+        .gap(SPACE_1H);
+    let words = |said: String, ink: Hsla| {
+        ui::text(said, TEXT_XS, FontWeight::NORMAL)
+            .min_w_0()
+            .truncate()
+            .text_color(ink)
+    };
+    if sync.ready {
+        return chip
+            .child(ui::icon(Icon::Check, 12.).flex_none().text_color(t.live))
+            .child(words(
+                t!("Ready on {host}", host = sync.host),
+                t.text_secondary,
+            ))
+            .into_any_element();
+    }
+    let cancel = sync.cancel;
+    chip.child(
+        ui::icon(crate::hosts::host_icon(sync.host_kind), 12.)
+            .flex_none()
+            .text_color(t.host),
+    )
+    .child(words(sync.host.to_string(), t.text_secondary).max_w(px(140.)))
+    .child(ui::sign_in::sliding_bar("composer-host-sync", 44., cx))
+    .child(words(t!("Syncing workspace…").to_owned(), t.text_tertiary))
+    .child(
+        ui::sign_in::link("composer-host-sync-cancel", t!("Cancel"), cx)
+            .flex_none()
+            .ml(SPACE_1)
+            .clicks(move |_, window, cx| cancel(window, cx)),
+    )
+    .into_any_element()
+}
+
 /// The thin slash between the host, project and branch in the line under the box.
 fn slash(t: &Tokens) -> impl IntoElement {
     ui::text("/", TEXT_SM, FontWeight::NORMAL)
@@ -958,7 +1041,7 @@ fn stash_button(fresh: usize, open: bool, toggle: Act, room: Room, cx: &App) -> 
         .hover(move |button| button.bg(t.surface_hover).text_color(t.text_primary))
         .tooltip(ui::tooltip(format!("{} · &", t!("Stash"))))
         .on_click(move |_, window, cx| toggle(window, cx))
-        .child(ui::icon(Icon::Stack, 14.).text_color(if open {
+        .child(ui::icon(Icon::Stash, 14.).text_color(if open {
             t.text_primary
         } else {
             t.text_secondary
@@ -1189,7 +1272,7 @@ fn mode_icon(mode: PermissionMode) -> Icon {
     match mode {
         PermissionMode::Bypass => Icon::BoltFill,
         PermissionMode::Auto => Icon::ShieldBolt,
-        PermissionMode::WorkspaceWrite => Icon::Lock,
+        PermissionMode::WorkspaceWrite => Icon::Shield,
     }
 }
 
@@ -1788,206 +1871,5 @@ pub(crate) fn send(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::{px, size, AppContext, Context, Render, StyleRefinement, TestAppContext};
-    use std::cell::Cell;
-
-    struct IsolatedComposer {
-        draft: Entity<TextareaState>,
-    }
-
-    impl Render for IsolatedComposer {
-        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let noop: Act = Rc::new(|_, _| {});
-            let composer = Composer::new(
-                &self.draft,
-                "antigravity",
-                "Antigravity",
-                noop.clone(),
-                noop,
-            );
-            div().child(div().child(composer))
-        }
-    }
-
-    struct SplitStage {
-        composer: Entity<IsolatedComposer>,
-        split: Option<(f32, f32)>,
-        on_right: bool,
-        renders: Rc<Cell<usize>>,
-    }
-
-    impl Render for SplitStage {
-        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            self.renders.set(self.renders.get() + 1);
-            let pane = div()
-                .size_full()
-                .border(px(1.))
-                .p(px(6.))
-                .flex()
-                .flex_col()
-                .child(div().flex_1().min_h_0())
-                .child(self.composer.clone().into_element().isolated());
-            match self.split {
-                Some((left, right)) => {
-                    let mut left_cell =
-                        div().flex().min_w_0().min_h_0().flex_basis(px(0.)).h_full();
-                    left_cell.style().flex_grow = Some(left);
-                    let mut right_cell =
-                        div().flex().min_w_0().min_h_0().flex_basis(px(0.)).h_full();
-                    right_cell.style().flex_grow = Some(right);
-                    let (left_cell, right_cell) = if self.on_right {
-                        (left_cell.child(div().size_full()), right_cell.child(pane))
-                    } else {
-                        (left_cell.child(pane), right_cell.child(div().size_full()))
-                    };
-                    div()
-                        .flex()
-                        .size_full()
-                        .child(left_cell)
-                        .child(div().flex_none().w(px(10.)).h_full())
-                        .child(right_cell)
-                }
-                None => div().flex().size_full().child(pane),
-            }
-        }
-    }
-
-    struct SplitHost {
-        stage: Entity<SplitStage>,
-        rail_width: f32,
-        stage_width: f32,
-    }
-
-    impl Render for SplitHost {
-        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .w(px(self.rail_width + self.stage_width))
-                .h(px(600.))
-                .flex()
-                .child(div().flex_none().w(px(self.rail_width)).h_full())
-                .child(
-                    div().flex_1().min_w_0().h_full().child(
-                        self.stage
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    ),
-                )
-        }
-    }
-
-    #[gpui::test]
-    fn composer_keeps_horizontal_bounds_while_typing_on_external_displays(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::install(cx);
-        });
-
-        struct LayoutCase {
-            stage_width: f32,
-            split: Option<(f32, f32)>,
-            on_right: bool,
-        }
-
-        let layouts = [
-            LayoutCase {
-                stage_width: 1001.,
-                split: None,
-                on_right: false,
-            },
-            LayoutCase {
-                stage_width: 1801.,
-                split: Some((500., 500.)),
-                on_right: false,
-            },
-            LayoutCase {
-                stage_width: 1813.,
-                split: Some((500., 500.)),
-                on_right: false,
-            },
-            LayoutCase {
-                stage_width: 1813.,
-                split: Some((500., 500.)),
-                on_right: true,
-            },
-            LayoutCase {
-                stage_width: 1505.,
-                split: Some((623., 377.)),
-                on_right: false,
-            },
-            LayoutCase {
-                stage_width: 1806.,
-                split: Some((500., 500.)),
-                on_right: false,
-            },
-            LayoutCase {
-                stage_width: 1815.,
-                split: Some((500., 500.)),
-                on_right: true,
-            },
-        ];
-
-        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
-            for &LayoutCase {
-                stage_width,
-                split,
-                on_right,
-            } in &layouts
-            {
-                let renders = Rc::new(Cell::new(0));
-                let rail_width = 270.0_f32;
-                let (host, wcx) = cx.add_window_view(|window, cx| {
-                    window.set_scale_factor(scale);
-                    window.resize(size(px(rail_width + stage_width), px(600.)));
-                    let draft = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 12));
-                    let composer = cx.new(|_| IsolatedComposer { draft });
-                    let stage = cx.new(|_| SplitStage {
-                        composer,
-                        split,
-                        on_right,
-                        renders: renders.clone(),
-                    });
-                    SplitHost {
-                        stage,
-                        rail_width,
-                        stage_width,
-                    }
-                });
-                wcx.run_until_parked();
-                let full_bounds = wcx.debug_bounds("composer-card");
-                assert!(full_bounds.is_some());
-                let stage_renders = renders.get();
-
-                let draft = host.read_with(wcx, |host, cx| {
-                    host.stage.read(cx).composer.read(cx).draft.clone()
-                });
-                for ch in "Done bruv.".chars() {
-                    draft.update_in(wcx, |state, window, cx| {
-                        state.insert(ch.to_string(), window, cx);
-                    });
-                    wcx.run_until_parked();
-                    assert_eq!(
-                        renders.get(),
-                        stage_renders,
-                        "typing should repaint only the isolated composer (scale={scale}, stage_width={stage_width})"
-                    );
-                    assert_eq!(
-                        wcx.debug_bounds("composer-card"),
-                        full_bounds,
-                        "composer card shifted during typing (scale={scale}, stage_width={stage_width}, ch={ch:?})"
-                    );
-                }
-
-                let stage = host.read_with(wcx, |host, _| host.stage.clone());
-                stage.update(wcx, |_, cx| cx.notify());
-                wcx.run_until_parked();
-                assert_eq!(
-                    wcx.debug_bounds("composer-card"),
-                    full_bounds,
-                    "composer card shifted on full stage redraw (scale={scale}, stage_width={stage_width})"
-                );
-            }
-        }
-    }
-}
+#[path = "composer_tests.rs"]
+mod tests;

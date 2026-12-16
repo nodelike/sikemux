@@ -420,8 +420,7 @@ impl Opencode {
                         .await;
                     return Ok(session);
                 }
-                Err(error)
-                    if error.status == Some(404) && sink.reloading() && !sink.has_answered() => {}
+                Err(error) if error.status == Some(404) => {}
                 Err(error) => return Err(error.message),
             }
         }
@@ -607,6 +606,20 @@ impl Backend for Opencode {
                 .is_some_and(|title| !title.is_empty());
         }
         sink.loaded();
+        if launch
+            .resume_id
+            .as_deref()
+            .is_some_and(|old| old != session_id)
+            && !(sink.reloading() && !sink.has_answered())
+        {
+            sink.update(
+                &session_id,
+                super::super::restart_notice(
+                    "OpenCode no longer had this conversation",
+                    "It started a new one. The chat above stays, but OpenCode does not remember it.",
+                ),
+            );
+        }
         sink.update(&session_id, offered_commands(&commands));
         let (reading, _) = Reading::start(Quiet, lines);
         let mode = opened

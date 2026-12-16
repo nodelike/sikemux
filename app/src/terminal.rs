@@ -16,14 +16,14 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, canvas, div, px, AnyElement, AnyView, App, AppContext, Bounds, ClickEvent,
-    ClipboardEntry, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Hsla,
-    Image, InputHandler, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Keystroke,
-    Modifiers, MouseButton as Button, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, Rgba, ScrollEvent, SharedString, StyleRefinement, Styled, Subscription,
-    Task, UTF16Selection, WeakEntity, Window,
+    ClipboardEntry, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, ExternalPaths,
+    FocusHandle, Hsla, Image, InputHandler, InteractiveElement, IntoElement, KeyBinding,
+    KeyDownEvent, Keystroke, Modifiers, MouseButton as Button, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba, ScrollEvent, SharedString,
+    StyleRefinement, Styled, Subscription, Task, UTF16Selection, WeakEntity, Window,
 };
 use gpui_terminal_grid::{
-    Cursor, CursorShape, Grid, Highlight, Layout, Look, Marked, Metrics, Span, Underline,
+    cell_at, Cursor, CursorShape, Grid, Highlight, Layout, Look, Marked, Metrics, Span, Underline,
 };
 use sikemux_calls::attachments::KeepPastedParams;
 use sikemux_calls::call;
@@ -87,6 +87,12 @@ const BLINK: Duration = Duration::from_millis(600);
 /// Wakes just past each flip, so a timer that lands a hair early does not redraw twice.
 const BLINK_MARGIN: Duration = Duration::from_millis(5);
 /// Characters that end a word picked by a double click.
+/// How often a selection dragged past the top or bottom scrolls on.
+const EDGE_TICK: Duration = Duration::from_millis(16);
+/// The most lines a dragged selection scrolls each tick, however far past the edge.
+const MOST_EDGE_LINES: f32 = 3.;
+/// How many rows a line wrapped across is followed each way to find a word or web address.
+const MOST_WRAPPED_ROWS: u64 = 64;
 const WORD_SEPARATORS: &str = " ()[]{}<>'\"`,;│|";
 
 /// A terminal by the host it runs on and its session there, since sessions on different
@@ -122,12 +128,15 @@ pub struct Terminals {
     views: RefCell<HashMap<TermKey, Entity<TerminalView>>>,
     /// Text handed to a terminal before its first screen came, typed once it does.
     held: HashMap<TermKey, String>,
+    /// Sessions whose PTY is gone on their host, so redraws stop trying to re-attach them.
+    missing: HashSet<TermKey>,
 }
 
 /// One terminal as a view of its own, which the stage keeps as last drawn until it changes.
 pub struct TerminalView {
     bench: WeakEntity<Workbench>,
     id: TermKey,
+    take_drops: bool,
 }
 
 impl Render for TerminalView {
@@ -136,7 +145,7 @@ impl Render for TerminalView {
             return div().into_any_element();
         };
         let cx: &App = cx;
-        draw(bench.read(cx), &bench, self.id, window, cx)
+        draw(bench.read(cx), &bench, self.id, self.take_drops, window, cx)
     }
 }
 
@@ -153,6 +162,11 @@ struct Terminal {
     anchor: Option<GridPoint>,
     /// The mouse moved since the button went down, so letting go opens no link.
     dragged: bool,
+    /// Where the pointer dragging a selection is, anywhere in the window.
+    pointer: Option<Point<Pixels>>,
+    /// Lines short of a whole one that a selection dragged past an edge has yet to scroll.
+    edge: f32,
+    edge_scrolling: bool,
     last_hover_cell: Option<GridPoint>,
     link: Option<Link>,
     /// What an input method is composing.
@@ -166,14 +180,17 @@ struct Terminal {
     focus: FocusHandle,
     acked: u32,
     asked_size: (u16, u16),
-    origin: Point<Pixels>,
+    /// Where the grid was last drawn, and the size of its cells.
+    bounds: Bounds<Pixels>,
+    cell: gpui_kit::Size<Pixels>,
     wheel: f32,
 }
 
 #[derive(Clone, PartialEq)]
 struct Link {
-    line: u64,
-    columns: Range<u16>,
+    /// Its first and last cells; an address the terminal wrapped spans rows.
+    start: GridPoint,
+    end: GridPoint,
     uri: String,
 }
 
@@ -190,6 +207,35 @@ impl Link {
 }
 
 impl Terminal {
+    fn new(focus: FocusHandle, focus_changes: [Subscription; 2]) -> Self {
+        Self {
+            screen: Screen::default(),
+            history: BTreeMap::new(),
+            pages_asked: HashSet::new(),
+            pages_retry_after: HashMap::new(),
+            top: None,
+            selection: None,
+            anchor: None,
+            dragged: false,
+            pointer: None,
+            edge: 0.,
+            edge_scrolling: false,
+            last_hover_cell: None,
+            link: None,
+            marked: None,
+            find: None,
+            shell: None,
+            blink_from: Instant::now(),
+            _focus_changes: focus_changes,
+            focus,
+            acked: 0,
+            asked_size: (0, 0),
+            bounds: Bounds::default(),
+            cell: gpui_kit::Size::default(),
+            wheel: 0.,
+        }
+    }
+
     fn first_line(&self) -> u64 {
         self.screen
             .header
@@ -242,18 +288,41 @@ impl Terminal {
         Some(cells)
     }
 
+    /// The cells of the line through `line`, followed across the rows the terminal wrapped it
+    /// over, each with where it is.
+    fn wrapped_cells(&self, line: u64) -> Vec<(GridPoint, &str)> {
+        let wraps = |line: u64| self.row(line).is_some_and(|row| row.wrapped);
+        let mut first = line;
+        while first > line.saturating_sub(MOST_WRAPPED_ROWS) && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut last = line;
+        while last < line + MOST_WRAPPED_ROWS && wraps(last) && self.row(last + 1).is_some() {
+            last += 1;
+        }
+        (first..=last)
+            .filter_map(|line| Some((line, self.cells(line)?)))
+            .flat_map(|(line, cells)| {
+                cells.into_iter().enumerate().map(move |(col, cell)| {
+                    let col = col as u16;
+                    (GridPoint { line, col }, cell)
+                })
+            })
+            .collect()
+    }
+
     fn select_word(&mut self, point: GridPoint) {
-        let Some(cells) = self.cells(point.line) else {
+        let cells = self.wrapped_cells(point.line);
+        let Some(at) = cells.iter().position(|(cell, _)| *cell == point) else {
             return;
         };
-        let word = |col: usize| {
+        let word = |at: usize| {
             cells
-                .get(col)
-                .is_some_and(|cell| !cell.is_empty() && !WORD_SEPARATORS.contains(*cell))
+                .get(at)
+                .is_some_and(|(_, cell)| !cell.is_empty() && !WORD_SEPARATORS.contains(*cell))
         };
-        let empty = |col: usize| cells.get(col).is_some_and(|cell| cell.is_empty());
-        let mut from = usize::from(point.col);
-        let mut to = from;
+        let empty = |at: usize| cells.get(at).is_some_and(|(_, cell)| cell.is_empty());
+        let (mut from, mut to) = (at, at);
         if word(from) {
             while from > 0 && (word(from - 1) || empty(from - 1)) {
                 from -= 1;
@@ -262,16 +331,9 @@ impl Terminal {
                 to += 1;
             }
         }
-        self.selection = Some((
-            GridPoint {
-                line: point.line,
-                col: from as u16,
-            },
-            GridPoint {
-                line: point.line,
-                col: to as u16,
-            },
-        ));
+        if let Some(((start, _), (end, _))) = cells.get(from).zip(cells.get(to)) {
+            self.selection = Some((*start, *end));
+        }
     }
 
     fn select_line(&mut self, point: GridPoint) {
@@ -318,18 +380,23 @@ impl Terminal {
                 }
             }
             return Some(Link {
-                line: point.line,
-                columns,
+                start: GridPoint {
+                    line: point.line,
+                    col: columns.start,
+                },
+                end: GridPoint {
+                    line: point.line,
+                    col: columns.end - 1,
+                },
                 uri: uri.to_string(),
             });
         }
-        let cells = self.cells(point.line)?;
-        let text: String = cells.concat();
-        let columns_at: Vec<u16> = cells
-            .iter()
-            .enumerate()
-            .flat_map(|(col, cell)| std::iter::repeat_n(col as u16, cell.len()))
-            .collect();
+        let mut text = String::new();
+        let mut points = Vec::new();
+        for (at, cell) in self.wrapped_cells(point.line) {
+            text.push_str(cell);
+            points.extend(std::iter::repeat_n(at, cell.len()));
+        }
         let mut from = 0;
         while let Some(found) = ["https://", "http://"]
             .iter()
@@ -343,19 +410,85 @@ impl Terminal {
                 .unwrap_or(tail.len());
             let uri = (tail.get(..length).unwrap_or_default())
                 .trim_end_matches(|c: char| ".,;:!?)]}".contains(c));
-            let columns = (columns_at.get(start))
-                .zip(columns_at.get(start + uri.len() - 1))
-                .map(|(first, last)| *first..*last + 1);
-            if let Some(columns) = columns.filter(|columns| columns.contains(&point.col)) {
+            let ends = (points.get(start)).zip(points.get(start + uri.len() - 1));
+            if let Some((&first, &last)) =
+                ends.filter(|(first, last)| (**first..=**last).contains(&point))
+            {
                 return Some(Link {
-                    line: point.line,
-                    columns,
+                    start: first,
+                    end: last,
                     uri: uri.to_owned(),
                 });
             }
             from = start + length.max(1);
         }
         None
+    }
+
+    /// The cell under a window position, as a line number and column, and its row on screen.
+    fn point_at(&self, position: Point<Pixels>) -> (GridPoint, u16) {
+        let header = &self.screen.header;
+        let at = position - self.bounds.origin;
+        let (col, row) = cell_at(self.cell, at, (header.cols, header.rows));
+        let line = self.top_line() + u64::from(row);
+        (GridPoint { line, col }, row)
+    }
+
+    /// Moves the free end of the selection being dragged to the cell under the pointer, the
+    /// nearest edge cell when it is past one. Answers whether the selection changed.
+    fn drag_to(&mut self, position: Point<Pixels>) -> bool {
+        let Some(anchor) = self.anchor else {
+            return false;
+        };
+        self.pointer = Some(position);
+        let (point, _) = self.point_at(position);
+        if point == anchor && !self.dragged {
+            return false;
+        }
+        self.dragged = true;
+        let selection = Some(if point < anchor {
+            (point, anchor)
+        } else {
+            (anchor, point)
+        });
+        let changed = selection != self.selection;
+        self.selection = selection;
+        changed
+    }
+
+    /// Lines to scroll each tick toward a pointer dragging a selection past the top or
+    /// bottom: negative upward, faster the farther past.
+    fn edge_speed(&self) -> f32 {
+        let Some(pointer) = self.pointer.filter(|_| self.anchor.is_some()) else {
+            return 0.;
+        };
+        let past = if pointer.y < self.bounds.top() {
+            pointer.y - self.bounds.top()
+        } else if pointer.y > self.bounds.bottom() {
+            pointer.y - self.bounds.bottom()
+        } else {
+            return 0.;
+        };
+        let cells = past / self.cell.height.max(px(1.));
+        ((cells.signum() + cells) * 0.15).clamp(-MOST_EDGE_LINES, MOST_EDGE_LINES)
+    }
+
+    /// Scrolls one tick toward a pointer held past an edge, and moves the selection along.
+    /// Answers whether the selection or view changed, or none once the pointer is back in.
+    fn edge_tick(&mut self) -> Option<bool> {
+        let speed = self.edge_speed();
+        if speed == 0. {
+            self.edge = 0.;
+            self.edge_scrolling = false;
+            return None;
+        }
+        self.edge += speed;
+        let lines = self.edge.trunc();
+        self.edge -= lines;
+        let top = self.top;
+        scroll(self, lines as i64);
+        let moved = self.pointer.is_some_and(|pointer| self.drag_to(pointer));
+        Some(moved || self.top != top)
     }
 
     fn select_all(&mut self) {
@@ -438,11 +571,16 @@ impl Terminals {
     }
 
     pub fn apply(&mut self, session: TermKey, screenful: Screenful, cx: &mut App) {
+        if matches!(screenful, Screenful::Missing) {
+            self.mark_missing(session);
+            return;
+        }
         let Some(terminal) = self.open.get_mut(&session) else {
             return;
         };
         match screenful {
             Screenful::Frame(frame) => {
+                self.missing.remove(&session);
                 if frame.header.epoch != terminal.screen.header.epoch {
                     terminal.history.clear();
                     terminal.pages_asked.clear();
@@ -526,6 +664,7 @@ impl Terminals {
                     find.found = found;
                 }
             }
+            Screenful::Missing => {}
         }
     }
 
@@ -560,10 +699,20 @@ impl Terminals {
 
     /// Attaches again after the connection came back, from a blank screen.
     pub fn reattach(&mut self, asks: &mpsc::UnboundedSender<Ask>) {
+        self.missing.clear();
         for (session, terminal) in &mut self.open {
             terminal.reset();
             let _ = asks.send(routed(&self.places, *session, TerminalAsk::Attach));
         }
+    }
+
+    pub fn clear_missing(&mut self, place: &Place) {
+        let places = self.places.get_mut().clone();
+        self.missing.retain(|key| {
+            places
+                .get(usize::from(key.place))
+                .is_none_or(|known| known != place)
+        });
     }
 
     /// Lets go of terminals whose sessions are gone from their host.
@@ -579,16 +728,28 @@ impl Terminals {
                 .cloned()
                 .unwrap_or_default()
         };
+        self.missing.retain(|key| !live(&place(key), key.session));
         self.views
             .get_mut()
             .retain(|key, _| live(&place(key), key.session));
         self.open.retain(|session, _| {
             let keep = live(&place(session), session.session);
-            if !keep {
+            if !keep && !self.missing.contains(session) {
                 let _ = asks.send(routed(&self.places, *session, TerminalAsk::Detach));
             }
             keep
         });
+    }
+
+    pub(crate) fn mark_missing(&mut self, session: TermKey) {
+        self.missing.insert(session);
+        self.open.remove(&session);
+        self.held.remove(&session);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_missing(&self, session: TermKey) -> bool {
+        self.missing.contains(&session)
     }
 }
 
@@ -600,10 +761,38 @@ pub fn pane(
     session: &str,
     cx: &mut App,
 ) -> AnyElement {
+    pane_with_drops(bench, this, place, session, true, cx)
+}
+
+/// A terminal shown inside a desk tab, leaving file drops to the desk so they open as file tabs.
+pub fn pane_for_desk(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    place: &Place,
+    session: &str,
+    cx: &mut App,
+) -> AnyElement {
+    pane_with_drops(bench, this, place, session, false, cx)
+}
+
+fn pane_with_drops(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    place: &Place,
+    session: &str,
+    take_drops: bool,
+    cx: &mut App,
+) -> AnyElement {
     let Ok(session) = session.parse::<SessionId>() else {
         return div().into_any_element();
     };
     let id = bench.terminals.key(place, session);
+    if bench.terminals.missing.contains(&id) {
+        return div()
+            .id(("terminal", id.session))
+            .size_full()
+            .into_any_element();
+    }
     let view = bench
         .terminals
         .views
@@ -613,9 +802,16 @@ pub fn pane(
             cx.new(|_| TerminalView {
                 bench: this.downgrade(),
                 id,
+                take_drops,
             })
         })
         .clone();
+    if view.read(cx).take_drops != take_drops {
+        view.update(cx, |view, cx| {
+            view.take_drops = take_drops;
+            cx.notify();
+        });
+    }
     AnyView::from(view)
         .cached(StyleRefinement::default().size_full())
         .into_any_element()
@@ -625,9 +821,16 @@ fn draw(
     bench: &Workbench,
     this: &Entity<Workbench>,
     id: TermKey,
+    take_drops: bool,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
+    if bench.terminals.missing.contains(&id) {
+        return div()
+            .id(("terminal", id.session))
+            .size_full()
+            .into_any_element();
+    }
     let this = this.clone();
     let mut pane = div()
         .id(("terminal", id.session))
@@ -725,9 +928,8 @@ fn draw(
         )
         .on_mouse_up(
             Button::Left,
-            window.listener_for(&this, move |bench, event: &MouseUpEvent, _, cx| {
-                mouse_up(bench, id, event, cx);
-                bench.terminals.redraw(id, cx);
+            window.listener_for(&this, move |bench, event: &MouseUpEvent, _, _| {
+                mouse_up(bench, id, event)
             }),
         )
         .on_scroll(
@@ -737,18 +939,21 @@ fn draw(
                 }
             }),
         )
-        .on_drop(window.listener_for(
-            &this,
-            move |bench, dropped: &crate::drag::DraggedPath, _, _| {
-                let paths = vec![dropped.path.to_string_lossy().into_owned()];
-                send(bench, id, TerminalInput::Paths { paths });
-            },
-        ))
-        .on_drop(
-            window.listener_for(&this, move |bench, dropped: &ExternalPaths, _, _| {
-                take_dropped(bench, id, dropped.paths())
-            }),
-        );
+        .when(take_drops, |pane| {
+            pane.on_drop(window.listener_for(
+                &this,
+                move |bench, dropped: &crate::drag::DraggedPath, _, _| {
+                    let paths = vec![dropped.path.to_string_lossy().into_owned()];
+                    send(bench, id, TerminalInput::Paths { paths });
+                },
+            ))
+            .on_drop(window.listener_for(
+                &this,
+                move |bench, dropped: &ExternalPaths, _, _| {
+                    take_dropped(bench, id, dropped.paths())
+                },
+            ))
+        });
     if let Some(terminal) = bench.terminals.open.get(&id) {
         pane = pane.track_focus(&terminal.focus);
         if terminal.link.is_some() {
@@ -775,6 +980,7 @@ fn draw(
                         }
                     },
                     move |_, (layout, focus), window, cx| {
+                        follow_drag(&this, id, window);
                         let cursor = layout.cursor_bounds();
                         window.handle_input(
                             &focus,
@@ -914,37 +1120,18 @@ fn layout(
     let terminal = bench.terminals.open.entry(id).or_insert_with(|| {
         let _ = asks.send(routed(&bench.terminals.places, id, TerminalAsk::Attach));
         let focus = cx.focus_handle();
-        Terminal {
-            screen: Screen::default(),
-            history: BTreeMap::new(),
-            pages_asked: HashSet::new(),
-            pages_retry_after: HashMap::new(),
-            top: None,
-            selection: None,
-            anchor: None,
-            dragged: false,
-            last_hover_cell: None,
-            link: None,
-            marked: None,
-            find: None,
-            shell: None,
-            blink_from: Instant::now(),
-            _focus_changes: [
-                cx.on_focus_in(&focus, window, move |bench, _, cx| {
-                    focus_changed(bench, id, true, cx)
-                }),
-                cx.on_focus_out(&focus, window, move |bench, _, _, cx| {
-                    focus_changed(bench, id, false, cx)
-                }),
-            ],
-            focus,
-            acked: 0,
-            asked_size: (0, 0),
-            origin: Point::default(),
-            wheel: 0.,
-        }
+        let focus_changes = [
+            cx.on_focus_in(&focus, window, move |bench, _, cx| {
+                focus_changed(bench, id, true, cx)
+            }),
+            cx.on_focus_out(&focus, window, move |bench, _, _, cx| {
+                focus_changed(bench, id, false, cx)
+            }),
+        ];
+        Terminal::new(focus, focus_changes)
     });
-    terminal.origin = bounds.origin;
+    terminal.bounds = bounds;
+    terminal.cell = metrics.cell;
     if terminal.screen.header.rows > 0 && bench.terminals.held.contains_key(&id) {
         cx.defer_in(window, move |bench, _, cx| {
             if let Some(text) = bench.terminals.held.remove(&id) {
@@ -1024,11 +1211,12 @@ struct View<'a> {
 }
 
 impl View<'_> {
-    /// Tints the cells from one point to another, inclusive, where they are in view.
+    /// Tints or underlines the cells from one point to another, inclusive, where they are in view.
     fn tint(
         &self,
         (start, end): (GridPoint, GridPoint),
         color: Hsla,
+        underline: bool,
         each: &mut dyn FnMut(Highlight),
     ) {
         let header = &self.terminal.screen.header;
@@ -1047,7 +1235,7 @@ impl View<'_> {
                 row: (line - self.top) as u16,
                 columns: from..to,
                 color,
-                underline: false,
+                underline,
             });
         }
     }
@@ -1171,19 +1359,8 @@ impl Grid for View<'_> {
 
     fn highlights(&self, each: &mut dyn FnMut(Highlight)) {
         if let Some(link) = &self.terminal.link {
-            if let Some(row) = link
-                .line
-                .checked_sub(self.top)
-                .and_then(|row| u16::try_from(row).ok())
-            {
-                let color = self.rgb(Color::Named(sikemux_grid::NAMED_FOREGROUND));
-                each(Highlight {
-                    row,
-                    columns: link.columns.clone(),
-                    color,
-                    underline: true,
-                });
-            }
+            let color = self.rgb(Color::Named(sikemux_grid::NAMED_FOREGROUND));
+            self.tint((link.start, link.end), color, true, each);
         }
         if let Some(find) = &self.terminal.find {
             for (index, &range) in find.found.matches.iter().enumerate() {
@@ -1192,11 +1369,11 @@ impl Grid for View<'_> {
                 } else {
                     self.tokens.terminal_match
                 };
-                self.tint(range, color, each);
+                self.tint(range, color, false, each);
             }
         }
         if let Some(range) = self.terminal.selection {
-            self.tint(range, self.tokens.terminal_selection, each);
+            self.tint(range, self.tokens.terminal_selection, false, each);
         }
     }
 
@@ -1484,19 +1661,6 @@ fn scroll(terminal: &mut Terminal, lines: i64) {
     terminal.top = (top < end).then_some(top);
 }
 
-/// The cell under a window position, as a line number and column.
-fn point_at(terminal: &Terminal, metrics: &Metrics, position: Point<Pixels>) -> (GridPoint, u16) {
-    let header = &terminal.screen.header;
-    let (col, row) = metrics.cell_at(position - terminal.origin, (header.cols, header.rows));
-    (
-        GridPoint {
-            line: terminal.top_line() + u64::from(row),
-            col,
-        },
-        row,
-    )
-}
-
 fn reports_mouse(terminal: &Terminal, modifiers: &Modifiers) -> bool {
     terminal.screen.header.modes & sikemux_grid::MODE_MOUSE_ANY != 0
         && !modifiers.shift
@@ -1510,14 +1674,11 @@ fn mouse_down(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(metrics) = bench.terminals.metrics.clone() else {
-        return;
-    };
     let Some(terminal) = bench.terminals.open.get_mut(&id) else {
         return;
     };
     window.focus(&terminal.focus, cx);
-    let (point, row) = point_at(terminal, &metrics, event.position);
+    let (point, row) = terminal.point_at(event.position);
     if reports_mouse(terminal, &event.modifiers) {
         let input = TerminalInput::Mouse {
             action: MouseAction::Press,
@@ -1534,6 +1695,7 @@ fn mouse_down(
         return;
     }
     terminal.dragged = false;
+    terminal.pointer = None;
     terminal.anchor = Some(point);
     match event.click_count {
         2 => terminal.select_word(point),
@@ -1543,13 +1705,10 @@ fn mouse_down(
 }
 
 fn mouse_move(bench: &mut Workbench, id: TermKey, event: &MouseMoveEvent) -> bool {
-    let Some(metrics) = bench.terminals.metrics.clone() else {
-        return false;
-    };
     let Some(terminal) = bench.terminals.open.get_mut(&id) else {
         return false;
     };
-    let (point, row) = point_at(terminal, &metrics, event.position);
+    let (point, row) = terminal.point_at(event.position);
     let modes = terminal.screen.header.modes;
     if reports_mouse(terminal, &event.modifiers) {
         let pressed = event.pressed_button == Some(Button::Left);
@@ -1576,40 +1735,79 @@ fn mouse_move(bench: &mut Workbench, id: TermKey, event: &MouseMoveEvent) -> boo
         }
         return false;
     }
-    let Some(anchor) = terminal
-        .anchor
-        .filter(|_| event.pressed_button == Some(Button::Left))
-    else {
-        if terminal.last_hover_cell == Some(point) {
-            return false;
-        }
-        terminal.last_hover_cell = Some(point);
-        let link = terminal.link_at(point);
-        let changed = link != terminal.link;
-        terminal.link = link;
-        return changed;
-    };
-    terminal.last_hover_cell = None;
-    if point == anchor && !terminal.dragged {
+    if terminal.anchor.is_some() || terminal.last_hover_cell == Some(point) {
         return false;
     }
-    terminal.dragged = true;
-    terminal.selection = Some(if point < anchor {
-        (point, anchor)
-    } else {
-        (anchor, point)
-    });
-    true
+    terminal.last_hover_cell = Some(point);
+    let link = terminal.link_at(point);
+    let changed = link != terminal.link;
+    terminal.link = link;
+    changed
 }
 
-fn mouse_up(bench: &mut Workbench, id: TermKey, event: &MouseUpEvent, cx: &mut App) {
-    let Some(metrics) = bench.terminals.metrics.clone() else {
-        return;
+/// Follows a selection being dragged anywhere in the window, not only over the terminal, and
+/// lets it go wherever the button comes up.
+fn follow_drag(this: &Entity<Workbench>, id: TermKey, window: &mut Window) {
+    let dragging = move |bench: &Workbench| {
+        (bench.terminals.open.get(&id)).is_some_and(|terminal| terminal.anchor.is_some())
     };
+    let moved = this.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture && dragging(moved.read(cx)) {
+            moved.update(cx, |bench, cx| drag(bench, id, event, cx));
+        }
+    });
+    let released = this.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture
+            && event.button == Button::Left
+            && dragging(released.read(cx))
+        {
+            released.update(cx, |bench, cx| let_go(bench, id, event, cx));
+        }
+    });
+}
+
+fn drag(bench: &mut Workbench, id: TermKey, event: &MouseMoveEvent, cx: &mut Context<Workbench>) {
     let Some(terminal) = bench.terminals.open.get_mut(&id) else {
         return;
     };
-    let clicked = terminal.anchor.take().is_some() && !terminal.dragged && event.click_count == 1;
+    if event.pressed_button != Some(Button::Left) {
+        terminal.anchor = None;
+        terminal.pointer = None;
+        return;
+    }
+    terminal.last_hover_cell = None;
+    let changed = terminal.drag_to(event.position);
+    if terminal.edge_speed() != 0. && !terminal.edge_scrolling {
+        terminal.edge_scrolling = true;
+        cx.spawn(async move |this, cx| loop {
+            let Ok(Some(changed)) = this.update(cx, |bench, _| {
+                (bench.terminals.open.get_mut(&id)).and_then(Terminal::edge_tick)
+            }) else {
+                return;
+            };
+            if changed {
+                let _ = this.update(cx, |bench, cx| bench.terminals.redraw(id, cx));
+            }
+            cx.background_executor().timer(EDGE_TICK).await;
+        })
+        .detach();
+    }
+    if changed {
+        bench.terminals.redraw(id, cx);
+    }
+}
+
+/// Ends a selection drag; a click that never moved opens the web address under it.
+fn let_go(bench: &mut Workbench, id: TermKey, event: &MouseUpEvent, cx: &mut Context<Workbench>) {
+    let Some(terminal) = bench.terminals.open.get_mut(&id) else {
+        return;
+    };
+    terminal.anchor = None;
+    terminal.pointer = None;
+    let clicked =
+        !terminal.dragged && event.click_count == 1 && terminal.bounds.contains(&event.position);
     if let Some(address) = terminal
         .link
         .as_ref()
@@ -1618,8 +1816,16 @@ fn mouse_up(bench: &mut Workbench, id: TermKey, event: &MouseUpEvent, cx: &mut A
     {
         cx.open_url(address);
     }
+    bench.terminals.redraw(id, cx);
+}
+
+/// Tells a program that follows the mouse that the button came up.
+fn mouse_up(bench: &mut Workbench, id: TermKey, event: &MouseUpEvent) {
+    let Some(terminal) = bench.terminals.open.get(&id) else {
+        return;
+    };
     if reports_mouse(terminal, &event.modifiers) {
-        let (point, row) = point_at(terminal, &metrics, event.position);
+        let (point, row) = terminal.point_at(event.position);
         let input = TerminalInput::Mouse {
             action: MouseAction::Release,
             button: MouseButton::Left,
@@ -1636,16 +1842,14 @@ fn mouse_up(bench: &mut Workbench, id: TermKey, event: &MouseUpEvent, cx: &mut A
 }
 
 fn wheel(bench: &mut Workbench, id: TermKey, event: &ScrollEvent) -> bool {
-    let Some(metrics) = bench.terminals.metrics.clone() else {
-        return false;
-    };
     let Some(terminal) = bench.terminals.open.get_mut(&id) else {
         return false;
     };
+    let height = terminal.cell.height;
     if event.touch_phase == gpui::TouchPhase::Started {
         terminal.wheel = 0.;
     }
-    terminal.wheel += event.delta.pixel_delta(metrics.cell.height).y / metrics.cell.height;
+    terminal.wheel += event.delta.pixel_delta(height).y / height;
     let lines = terminal.wheel.trunc();
     terminal.wheel -= lines;
     if lines == 0. {
@@ -1655,7 +1859,7 @@ fn wheel(bench: &mut Workbench, id: TermKey, event: &ScrollEvent) -> bool {
     let alternate = modes & sikemux_grid::MODE_ALT_SCREEN != 0
         && modes & sikemux_grid::MODE_ALTERNATE_SCROLL != 0;
     if reports_mouse(terminal, &event.modifiers) || alternate {
-        let (point, row) = point_at(terminal, &metrics, event.position);
+        let (point, row) = terminal.point_at(event.position);
         let input = TerminalInput::Wheel {
             col: point.col,
             row,
@@ -2017,12 +2221,12 @@ fn terminal_menu(
             )
             .item(
                 PopupMenuItem::new(t!("Paste"))
-                    .icon(Icon::Text)
+                    .icon(Icon::ClipboardPaste)
                     .action(Box::new(Paste)),
             )
             .item(
                 PopupMenuItem::new(t!("Select All"))
-                    .icon(Icon::Text)
+                    .icon(Icon::TextSelect)
                     .action(Box::new(SelectAll)),
             );
         if selected && in_project {
@@ -2056,7 +2260,7 @@ fn terminal_menu(
             .separator()
             .item(
                 PopupMenuItem::new(t!("Clear Terminal"))
-                    .icon(Icon::Discard)
+                    .icon(Icon::Eraser)
                     .on_click(ask(|| TerminalAsk::Clear)),
             )
     }
@@ -2222,3 +2426,7 @@ impl Workbench {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "terminal_tests.rs"]
+mod tests;

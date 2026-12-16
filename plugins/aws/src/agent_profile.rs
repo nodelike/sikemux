@@ -180,5 +180,5 @@ fn read(data_dir: &Path) -> Picks {
 
 /// Projects are keyed by their real folder, as the core names them.
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_path_buf())
 }

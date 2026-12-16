@@ -144,11 +144,9 @@ impl Workbench {
             .map(|space| space.name.clone())
             .unwrap_or_default();
         let org_name = org_id.as_deref().and_then(|wanted| {
-            sikemux_corekit::accounts::shown_orgs(
-                self.this_view().and_then(|view| view.account.as_deref()),
-            )
-            .find(|org| org.id == wanted)
-            .map(|org| org.name.clone())
+            sikemux_accounts::shown_orgs(self.this_view().and_then(|view| view.account.as_deref()))
+                .find(|org| org.id == wanted)
+                .map(|org| org.name.clone())
         });
         self.edit_spaces(|spaces| {
             if let Some(space) = spaces.iter_mut().find(|space| space.id == id) {

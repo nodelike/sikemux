@@ -1,4 +1,4 @@
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import {
   IconCircleAlert,
   IconClock,

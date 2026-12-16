@@ -8,7 +8,6 @@ use super::limits::check_open_document_slot;
 use super::protocol::path_to_uri;
 use super::server::{OpenDoc, ServerHandle};
 use super::transport::notify;
-use super::types::LspTextChange;
 use super::{LspError, LspResult};
 
 fn content_hash(content: &str) -> u64 {
@@ -135,51 +134,6 @@ pub fn change_document(
         json!({
             "textDocument": { "uri": path_to_uri(path), "version": version },
             "contentChanges": [{ "text": Value::String(content) }]
-        }),
-    );
-    if result.is_err() {
-        documents.insert(path.to_owned(), previous);
-        restore_last_change(&mut last_change, path, previous_hash);
-    }
-    result
-}
-
-pub fn change_document_incremental(
-    server: &ServerHandle,
-    path: &str,
-    changes: Vec<LspTextChange>,
-    requested_version: u32,
-) -> LspResult<()> {
-    if server.shutdown.load(Ordering::Acquire) {
-        return Err(LspError::new("server shut down".into()));
-    }
-    let mut documents = server.open_docs.locked();
-    let previous = *documents
-        .get(path)
-        .ok_or_else(|| LspError::new("document not open".into()))?;
-    let mut last_change = server.last_change.locked();
-    let previous_hash = last_change.remove(path);
-    let version = requested_version.max(previous.version.saturating_add(1));
-    if let Some(document) = documents.get_mut(path) {
-        document.version = version;
-    }
-    let changes = changes
-        .into_iter()
-        .map(|change| {
-            json!({
-                "range": change.range,
-                "rangeLength": change.range_length,
-                // Moved, not copied: a paste arrives here as one edit.
-                "text": Value::String(change.text),
-            })
-        })
-        .collect::<Vec<_>>();
-    let result = notify(
-        server,
-        "textDocument/didChange",
-        json!({
-            "textDocument": { "uri": path_to_uri(path), "version": version },
-            "contentChanges": changes
         }),
     );
     if result.is_err() {

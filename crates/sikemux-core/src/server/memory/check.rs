@@ -32,7 +32,7 @@ struct Due {
 /// again when the next one is.
 pub(crate) fn settle(core: &Arc<Core>) {
     let now = epoch_ms();
-    let mut next: Option<u64> = None;
+    let mut next: Option<u64> = super::hygiene::sweep(core, now);
     let mut due = Vec::new();
     let tested_at_home = crate::server::hosts::record::elsewhere_identities(core);
     {

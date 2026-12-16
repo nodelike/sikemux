@@ -12,7 +12,7 @@
 //!
 //! A scene is a step a line, `#` starting a comment; a step ending in `&` plays on while the
 //! next ones start. A place is in window points: `x,y`, a box `x,y,w,h`, or the quoted label of
-//! a control the window reports. Times are in seconds.
+//! a control the window reports. Times are in seconds. In quoted text `\n` breaks the line.
 //!   stage W H / window W H      the frame and the window in its middle, in points
 //!   replies FILE                the stand-in agents' scripted replies (see sikemux-fake-claude)
 //!   team FOLDER ORIGIN          wakes the core on the account FOLDER, beside the scene, recorded:
@@ -36,6 +36,7 @@
 //!   asleep HOST                 stops HOST answering, as a computer gone to sleep
 //!   project-on HOST NAME REMOTE gives HOST a project NAME of its own, with REMOTE as its origin
 //!   chat-on HOST "TITLE"        starts a chat titled TITLE on HOST, in its last project
+//!   claude-on HOST              signs HOST's Claude in, so a worker asked for here starts there
 //!   orgrole ROLE "ORG"          has the owner of ORG, an org the person is a member of, give
 //!                               them ROLE there: admin or user
 //!   orgplan active|lapsed "ORG" sets ORG's plan; hosts see it at the next orgrole
@@ -73,6 +74,13 @@
 //!   settings PAGE [SECTION]     opens settings at the page of that name, at its SECTION
 //!   ask NAME AGENT TASK "TEXT"  the teammate NAME's agent AGENT asks the core about task TASK
 //!                               of the shared project over the peer link, on a recorded team
+//!   work-request NAME AGENT "TITLE" "DETAILS" ["FILES" [PAGE "PAGE TITLE"]]
+//!                               the teammate NAME sends a work request over the peer link, from
+//!                               their agent AGENT or `-` for none, naming the comma-separated
+//!                               FILES and carrying the page PAGE, beside the scene
+//!   work-status NAME STAGE TASK "TITLE" ["NOTE"]
+//!                               NAME reports the request TITLE the person sent them as research,
+//!                               build, declined or done, as their task TASK or `-` for none
 //!   wait S / mark KIND / still NAME / end [HOLD]
 //!   snap NAME                   saves the window alone as drawn, without the stage or cursor
 //!   opens NAME KEY S            presses KEY to open a chat and watches its composer for S real
@@ -124,6 +132,7 @@ const SEEDED_MODEL: &str = "claude-opus-4-5";
 
 struct Args {
     scene: PathBuf,
+    scenes_dir: Option<PathBuf>,
     core: PathBuf,
     claude: PathBuf,
     work: PathBuf,
@@ -158,6 +167,10 @@ fn args() -> anyhow::Result<Args> {
             .first()
             .map(PathBuf::from)
             .ok_or_else(|| anyhow!("which scene?"))?,
+        scenes_dir: option("--scenes-dir").map(PathBuf::from).or_else(|| {
+            let default = PathBuf::from("film/scenes");
+            default.is_dir().then_some(default)
+        }),
         core: path("--core")?,
         claude: path("--claude")?,
         work: path("--work")?,
@@ -197,13 +210,20 @@ fn main() -> anyhow::Result<()> {
     };
     let stage = pair("stage", (1760., 990.));
     let window_size = pair("window", (1520., 900.));
+    let scene_dir = args
+        .scene
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let replies = header("replies")
-        .map(|step| step.text(0).map(|file| args.scene.with_file_name(file)))
+        .map(|step| {
+            step.text(0)
+                .map(|file| resolve_scene_path(&scene_dir, args.scenes_dir.as_deref(), file))
+        })
         .transpose()?;
     let team = header("team")
         .map(|step| -> anyhow::Result<_> {
             Ok((
-                args.scene.with_file_name(step.text(0)?),
+                resolve_scene_path(&scene_dir, args.scenes_dir.as_deref(), step.text(0)?),
                 step.text(1)?.to_owned(),
             ))
         })
@@ -216,7 +236,8 @@ fn main() -> anyhow::Result<()> {
     }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;
-    let asks = steps.iter().any(|step| step.verb == "ask");
+    let asks = (steps.iter())
+        .any(|step| matches!(step.verb.as_str(), "ask" | "work-request" | "work-status"));
     let account = (steps.iter())
         .any(|step| matches!(step.verb.as_str(), "signed-in" | "host"))
         .then(|| {
@@ -478,4 +499,63 @@ fn main() -> anyhow::Result<()> {
         )?;
     }
     played
+}
+
+fn resolve_scene_path(scene_dir: &Path, fallback_dir: Option<&Path>, rel: &str) -> PathBuf {
+    let rel = Path::new(rel);
+    if rel.is_absolute() {
+        return rel.to_path_buf();
+    }
+    let local = scene_dir.join(rel);
+    if local.exists() {
+        return local;
+    }
+    if let Some(fallback) = fallback_dir {
+        let shared = fallback.join(rel);
+        if shared.exists() {
+            return shared;
+        }
+    }
+    local
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_scene_path;
+
+    #[test]
+    fn resolve_scene_path_prefers_local_and_falls_back_to_scenes_dir() {
+        let root =
+            std::env::temp_dir().join(format!("sikemux-film-resolve-{}", std::process::id()));
+        let scratch = root.join("scratch");
+        let shared = root.join("film-scenes");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(scratch.join("local-only")).unwrap();
+        std::fs::create_dir_all(scratch.join("both")).unwrap();
+        std::fs::create_dir_all(shared.join("both")).unwrap();
+        std::fs::create_dir_all(shared.join("line-shop")).unwrap();
+
+        assert_eq!(
+            resolve_scene_path(&scratch, Some(&shared), "local-only"),
+            scratch.join("local-only")
+        );
+        assert_eq!(
+            resolve_scene_path(&scratch, Some(&shared), "both"),
+            scratch.join("both")
+        );
+        assert_eq!(
+            resolve_scene_path(&scratch, Some(&shared), "line-shop"),
+            shared.join("line-shop")
+        );
+        assert_eq!(
+            resolve_scene_path(&scratch, Some(&shared), "missing"),
+            scratch.join("missing")
+        );
+        assert_eq!(
+            resolve_scene_path(&scratch, Some(&shared), "/abs/fixture"),
+            std::path::PathBuf::from("/abs/fixture")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

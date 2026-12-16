@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use sikemux_view::chat::{ChatMessage, ChatPart, ChatRole};
 
+use super::draft::Quoted;
 use super::{ChatRow, Drawn};
 use crate::icons::Icon;
 use crate::theme::{Tokens, SPACE_1, SPACE_2, TEXT_2XS, TEXT_3XS_H};
@@ -111,7 +112,7 @@ pub fn line(
         .width(24.)
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
     });
-    let reply = (!user).then(|| copied(rows, ix)).flatten().map(|quote| {
+    let reply = copied(rows, ix).map(|quote| {
         let (bench, agent, row) = (looks.bench.clone(), looks.agent.clone(), message.id.clone());
         IconButton::new(
             SharedString::from(format!("reply:{}", message.id)),
@@ -123,7 +124,11 @@ pub fn line(
         .on_click(move |_, window, cx| {
             bench
                 .update(cx, |bench, cx| {
-                    bench.reply_to(&agent, &row, None, &quote, window, cx)
+                    let quoted = match user {
+                        true => Quoted::Prompt,
+                        false => Quoted::Answer,
+                    };
+                    bench.reply_to(&agent, &row, quoted, &quote, window, cx)
                 })
                 .ok();
         })
@@ -166,7 +171,8 @@ pub fn line(
             .invisible()
             .group_hover(group.clone(), |actions| actions.visible())
             .children(edit)
-            .children(copy);
+            .children(copy)
+            .children(reply);
         return Some(
             div()
                 .h(px(24.))

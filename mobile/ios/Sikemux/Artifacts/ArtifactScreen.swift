@@ -7,6 +7,7 @@ struct ArtifactScreen: View {
 
     var body: some View {
         ArtifactViewer(core: core, id: id, initialTitle: initialTitle)
+            .id(id)
             .watching(core)
     }
 }
@@ -17,6 +18,7 @@ private struct ArtifactViewer: View {
     let id: String
     let initialTitle: String?
 
+    @State private var activeId: String
     @State private var html: String?
     @State private var lazyAssets = false
     @State private var item: ArtifactItem?
@@ -25,25 +27,51 @@ private struct ArtifactViewer: View {
     @State private var webFinished = false
     @State private var loadProblem: String?
     @State private var sharing = false
+    @State private var pickingVersions = false
+    @State private var versionHistory: PageVersions?
+    @State private var loadingVersions = false
+    @State private var versionsProblem: String?
     @State private var toast = Offer<String>()
     @State private var failure: Failure?
+
+    init(core: String, id: String, initialTitle: String?) {
+        self.core = core
+        self.id = id
+        self.initialTitle = initialTitle
+        _activeId = State(initialValue: id)
+    }
 
     private var store: HostArtifacts { HostArtifacts.of(core) }
     private var live: HostLive { Hub.shared.live(core) }
     private var canAct: Bool { Hub.shared.device(core)?.access != .watch && live.isOpen }
-    private var currentItem: ArtifactItem? { item ?? store.item(id) }
+    private var currentItem: ArtifactItem? { item ?? store.item(activeId) }
     private var title: String { currentItem?.title ?? initialTitle ?? String(localized: "Artifact") }
     private var pinned: Bool { currentItem?.pinned == true }
     private var isShared: Bool { currentItem?.shared != nil }
     private var isLoading: Bool { fetching || (html != nil && !webFinished) }
+    private var standing: ArtifactVersionStanding {
+        ArtifactVersionStanding.resolve(activeId: activeId, item: currentItem, history: versionHistory)
+    }
 
     var body: some View {
         Screen {
             Nav(
-                title: { NavTitle(text: title) },
+                title: {
+                    HStack(spacing: 6) {
+                        NavTitle(text: title)
+                        if standing.showChip {
+                            ArtifactVersionChip(standing: standing, onTap: openVersionPicker)
+                        }
+                    }
+                },
                 end: { headerActions }
             )
             Hairline(color: palette.border)
+            if standing.older {
+                ArtifactOlderVersionBar(standing: standing) {
+                    switchVersion(standing.latestId)
+                }
+            }
 
             ZStack {
                 palette.ground
@@ -51,7 +79,7 @@ private struct ArtifactViewer: View {
                 if let html {
                     ArtifactWebView(
                         core: core,
-                        pageId: id,
+                        pageId: activeId,
                         html: html,
                         lazyAssets: lazyAssets,
                         onFinish: { webFinished = true },
@@ -76,7 +104,9 @@ private struct ArtifactViewer: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                ArtifactComposerBar(core: core, id: id, title: title, item: currentItem, desk: desk)
+                ArtifactComposerBar(
+                    core: core, id: activeId, title: title, item: currentItem, desk: desk,
+                    olderVersion: standing.older ? standing.version : nil)
             }
             .overlay(alignment: .top) {
                 if let note = toast.current {
@@ -95,7 +125,7 @@ private struct ArtifactViewer: View {
         }
         .sheet(shown: $sharing) {
             ArtifactShareSheet(
-                core: core, id: id, title: title, canAct: canAct, share: currentItem?.shared,
+                core: core, id: activeId, title: title, canAct: canAct, share: currentItem?.shared,
                 onShared: { updated in
                     if var meta = currentItem {
                         meta.shared = updated
@@ -107,21 +137,37 @@ private struct ArtifactViewer: View {
                 },
                 onClose: { sharing = false })
         }
+        .sheet(shown: $pickingVersions) {
+            ArtifactVersionsSheet(
+                title: title,
+                activeId: activeId,
+                history: versionHistory,
+                loading: loadingVersions,
+                problem: versionsProblem,
+                onRetry: { Task { await fetchVersions(force: true) } },
+                onPick: { picked in
+                    pickingVersions = false
+                    switchVersion(picked.id)
+                }
+            )
+        }
         .failureAlert($failure)
         .task(id: html != nil && !webFinished) {
             guard html != nil, !webFinished else { return }
             try? await Task.sleep(for: .milliseconds(2500))
             if !Task.isCancelled { webFinished = true }
         }
-        .task(id: "\(id)|\(live.isOpen)") {
-            if item == nil { item = store.item(id) }
+        .task(id: "\(activeId)|\(live.isOpen)") {
+            let targetId = activeId
+            if item?.id != targetId { item = store.item(targetId) }
             if html == nil {
                 let cached: CachedArtifactHtml?
-                if let memory = store.cachedHtml(id) {
+                if let memory = store.cachedHtml(targetId) {
                     cached = memory
                 } else {
-                    cached = await store.hydrateHtml(id)
+                    cached = await store.hydrateHtml(targetId)
                 }
+                guard !Task.isCancelled, activeId == targetId else { return }
                 if let cached {
                     html = cached.html
                     lazyAssets = cached.lazyAssets == true
@@ -178,6 +224,7 @@ private struct ArtifactViewer: View {
     }
 
     private func fetch(silent: Bool = false) async {
+        let targetId = activeId
         guard let connection = live.connection else {
             if case .closed(let reason, _) = live.status {
                 fetching = false
@@ -192,12 +239,12 @@ private struct ArtifactViewer: View {
         do {
             let outcome: Result<ArtifactDocument, Error>? = await raceTimeout(for: .seconds(25)) {
                 do {
-                    return .success(try await ArtifactAPI.read(connection, id: id))
+                    return .success(try await ArtifactAPI.read(connection, id: targetId))
                 } catch {
                     return .failure(error)
                 }
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, activeId == targetId else { return }
             guard let outcome else {
                 fetching = false
                 if html == nil { loadProblem = String(localized: "Timed out loading artifact.") }
@@ -211,7 +258,7 @@ private struct ArtifactViewer: View {
             }
             let isLazy = document.lazyAssets == true
             store.storeHtml(
-                id: id,
+                id: targetId,
                 doc: CachedArtifactHtml(
                     html: document.html,
                     versions: document.page?.versions ?? currentItem?.versions,
@@ -228,14 +275,48 @@ private struct ArtifactViewer: View {
             }
             fetching = false
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, activeId == targetId else { return }
             fetching = false
             if html == nil { loadProblem = problem(error) }
         }
     }
 
+    private func openVersionPicker() {
+        pickingVersions = true
+        Task { await fetchVersions(force: true) }
+    }
+
+    private func fetchVersions(force: Bool) async {
+        if !force, versionHistory != nil { return }
+        let targetId = activeId
+        loadingVersions = true
+        versionsProblem = nil
+        do {
+            let fetched = try await store.versions(targetId)
+            guard !Task.isCancelled else { return }
+            versionHistory = fetched
+            loadingVersions = false
+        } catch {
+            guard !Task.isCancelled else { return }
+            loadingVersions = false
+            versionsProblem = problem(error)
+        }
+    }
+
+    private func switchVersion(_ targetId: String) {
+        guard !targetId.isEmpty, targetId != activeId else { return }
+        html = nil
+        lazyAssets = false
+        webFinished = false
+        loadProblem = nil
+        desk = nil
+        item = store.item(targetId)
+        activeId = targetId
+    }
+
     private func togglePin() {
         guard canAct else { return }
+        let targetId = activeId
         let targetPin = !pinned
         let previous = currentItem
         Haptics.select()
@@ -246,10 +327,10 @@ private struct ArtifactViewer: View {
         toast.offer(targetPin ? String(localized: "Pinned to top") : String(localized: "Unpinned"))
         Task {
             do {
-                try await store.pin(id, pinned: targetPin)
-                if let refreshed = store.item(id) { item = refreshed }
+                try await store.pin(targetId, pinned: targetPin)
+                if activeId == targetId, let refreshed = store.item(targetId) { item = refreshed }
             } catch {
-                item = previous
+                if activeId == targetId { item = previous }
                 Haptics.failure()
                 failure = Failure(
                     targetPin ? String(localized: "Could not pin artifact") : String(localized: "Could not unpin"),

@@ -6,12 +6,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use sikemux_plugin_api::store::{self, Accounts};
-use sikemux_plugin_api::{signin, SignInStatus, SignedInAs};
+use sikemux_plugin_api::signin::{self, require_token};
+use sikemux_plugin_api::store;
+use sikemux_plugin_api::{SignInStatus, SignedInAs};
 
 use crate::client::{self, Session};
 use crate::config::{self, SlackConfig, Workspace};
-use crate::error::{SlackError, SlackResult};
+use crate::error::{Slack, SlackError, SlackResult};
 
 /// The workspaces signed in, as the plugin's `status` says.
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -98,10 +99,7 @@ pub fn token_kind_ok(token: &str) -> bool {
 }
 
 pub async fn sign_in(data_dir: &Path, input: TokenSignIn) -> SlackResult<String> {
-    let token = input.token.trim().to_string();
-    if token.is_empty() {
-        return Err(SlackError::BadArg("no token was given".into()));
-    }
+    let token = require_token(&input.token, "no token was given")?;
     if !token_kind_ok(&token) {
         return Err(SlackError::BadArg(
             "that is not a Slack token; use the User OAuth Token (xoxp-…) from the app's OAuth & Permissions page".into(),
@@ -109,11 +107,13 @@ pub async fn sign_in(data_dir: &Path, input: TokenSignIn) -> SlackResult<String>
     }
     let workspace = workspace_of(&client::get_with(&token, "auth.test", &[]).await?)?;
     let id = workspace.id.clone();
-    store::update(data_dir, move |config: &mut SlackConfig| {
-        config::KEYCHAIN.write(&workspace.id, &token)?;
-        config.upsert(workspace);
-        Ok(())
-    })
+    store::save_account::<SlackConfig, Slack>(
+        data_dir,
+        config::KEYCHAIN,
+        id.clone(),
+        token,
+        workspace,
+    )
     .await?;
     client::forget(&id);
     Ok(id)
@@ -126,11 +126,14 @@ pub struct WorkspaceRef {
 }
 
 pub async fn sign_out(data_dir: &Path, input: WorkspaceRef) -> SlackResult<()> {
-    let removed = store::sign_out::<SlackConfig, _, _>(data_dir, input.workspace, |workspace| {
-        Ok(config::KEYCHAIN.delete(&workspace.id)?)
-    })
+    let removed = store::sign_out_secret::<SlackConfig, Slack>(
+        data_dir,
+        input.workspace,
+        config::KEYCHAIN,
+        |workspace| workspace.id.clone(),
+    )
     .await?;
-    if let Some((workspace, ())) = removed {
+    if let Some(workspace) = removed {
         client::forget(&workspace.id);
     }
     Ok(())

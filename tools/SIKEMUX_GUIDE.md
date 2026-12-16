@@ -45,6 +45,7 @@ For one area in depth, call `guide` with one of these as `topic`:
 - `browser-evidence` — `browser_screenshot`, `browser_annotate`, `browser_record`
 - `browser-debugging` — network, console, `app_console`, `browser_evaluate`
 - `vault` — `vault_list`, `vault_request` (prefilled `filePath` and fields), `vault_fill`
+- `bug`: `bug_diagnose` and approval-gated `bug_report` for reporting Sikemux bugs
 - `simulator` — driving an iOS simulator with `sim`
 - `desktop` — driving native desktop apps with `desktop_drive`
 - `databases` — the `db` tool, SQL, and adding a database
@@ -340,7 +341,10 @@ page a folder of its own). Remote `https` scripts load in desk tabs, not on
 
 Never hand the person an artifact as a file path, yours or a teammate's:
 `page_show` it. Say "artifact" to the person, never "page" (the tools keep
-`page_*`).
+`page_*`). To name an artifact in prose, link its title:
+`[Auth plan](sikemux://artifact/<id>)` draws as a chip that opens it. Never
+write a bare 32-character id to the person; ids belong in tool calls (`page`,
+`id`) and messages to other agents.
 
 ### Write-ups (`.md` preferred)
 
@@ -349,9 +353,14 @@ comparisons, write `.md` unless the job needs interactive JS. Optional YAML
 frontmatter sets `title:`, `subtitle:`, `eyebrow:`, `date:`, `author:`, and
 `theme: light | dark` (defaults to crisp light paper). Supports GFM tables,
 callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`,
-`> [!CAUTION]`), code blocks, `<details>` folds, and inline `<svg>`. Open with
-the point and what to do in plain words (~2 minutes / <=500 unfolded words);
-fold evidence, paths, and counts under `<details>`.
+`> [!CAUTION]`), code blocks, `<details>` folds, and inline `<svg>`. Write
+reports, research, audits, proposals, and design docs to read straight through
+like a cohesive, well-written report: flow naturally from problem to reasoning
+to conclusion so everything comes full circle, with clear headings, short
+paragraphs, and inline visuals or tables. Never hide core sections,
+architecture, reasoning, or trade-offs behind collapsed `<details>` accordions;
+reserve `<details>` only rarely for raw appendices (long file-path dumps, raw
+logs, or verbatim transcripts).
 
 ### Visual craft (`.html` artifacts)
 
@@ -373,7 +382,8 @@ the domain calls for it or user memory asks for it).
   left-border stripes on cards, no nested bordered boxes inside cards, no
   pill/badge soup, and no raw unstyled OS `<select>` or `<input>` widgets.
 - Prefer clean editorial sheets, strong typographic hierarchy, and scannable
-  hairline tables with expandable `<details>` rows for dense data.
+  hairline tables that read straight through (do not hide main sections or
+  findings in collapsed `<details>` drawers).
 - Sikemux injects a palette-neutral `@layer sikemux` base reset (zero hardcoded
   colors) that polishes tables, `<details>`, form controls, and scrollbars; any
   unlayered CSS you write overrides it cleanly. Add `data-sikemux-raw` on
@@ -381,9 +391,11 @@ the domain calls for it or user memory asks for it).
 
 ### Lifecycle & sharing
 
-Artifacts expire after a week (or a day after their `ask` settles). Showing the
-same title again creates a new version. `page_list` finds artifacts by title
-words (including any live `shared` link), and `page_show` with `id` reopens one.
+Promoted artifacts stay permanently until explicitly deleted, and superseded
+snapshots remain immutable. Showing the same title again creates a new version.
+`page_list` finds artifacts by title words (including any live `shared` link),
+or pass `id` to inspect one snapshot's metadata, version info, and text excerpt;
+`page_show` with `id` reopens one.
 
 `page_share` creates or updates a public sealed `/p/<id>#<key>` link (key stays
 after `#`; title and sharer's name go unsealed, never email). Anyone with the
@@ -538,6 +550,16 @@ and hands it back with zero wait once they finish. Leads can also pass a
 teammate's `tabId` directly to `ask`. Without `tabId`, the ask still shows the
 person what you, or the agent it is `about`, have in front (a browser tab or
 the simulator) as a row they can click to open, without handing it over.
+
+Before handing off a form with `ask(tabId:)`, fill every non-CAPTCHA field and
+required consent/checkbox you already know (from the person's profile or Vault)
+so they only complete the human-only click or challenge, never a blank form. Do
+research before opening a page-load reCAPTCHA v3 form, or reload the tab right
+before pre-filling and handing it off: reCAPTCHA v3 tokens expire in about two
+minutes, and clicking "Reject All" on cookie banners can break site
+verification. Once the person submits, if the next step sends a verification
+email and their inbox is signed in on the desk or via a mail connector, check
+for the verification link yourself instead of asking them to copy-paste it.
 
 Use `browser_handoff` to transfer a live signed-in tab to another agent (`to: "@Worker"`)
 or claim a teammate's live tab (`from: "@Worker"`) without reloading or stealing focus
@@ -806,10 +828,16 @@ For anything else, run the `aws` CLI yourself, read-only.
 
 ## connectors: Pull requests, CI logs and SigNoz logs
 
-- A connector refuses because its sign-in failed: call `sign_in` with every
-  connector you need, by id or name, and `why` in a few words. A card in your
-  chat, and your lead's, signs the person in. End your turn; you are messaged
-  once all of them are back.
+- A connector refuses because its sign-in failed, or an agent CLI harness is
+  missing, signed out, or has expired OAuth (locally or on one of your own
+  linked hosts): call `sign_in` with `connectors` and/or `harnesses`, optional
+  `host` (an own linked host name or key; installs missing CLIs and runs remote
+  sign-in directly from the card), optional `reauth: true` when a CLI's OAuth
+  token expired even if its status check still looks signed in, optional
+  `addAccount: true` to ask the person to add another account for a
+  multi-account harness, and `why` in a
+  few words. A card in your chat, and your lead's, handles it. End your turn;
+  you are messaged once all of them are ready.
 - Whenever you need the person signed in, call `sign_in` yourself, even if
   another agent already asked. Never send them to Settings or to another chat's
   card.
@@ -912,11 +940,17 @@ a few sentences from what it said, and the agent is never told. The `answer` is
 that model's claim, not the agent's; weigh it. The same question within 2 minutes
 gets the first answer.
 
-For teammates on a shared Team project, `agent_list` (and `task_list`) returns
-the project's shared `org` and `teammates` (status, shared repos, active agents,
-touched paths, and tasks). Ask a teammate's agents read-only with `agent_read`
-and `question` using their name (`"Vikas"`, `"Vikas#chief"`, or `"Vikas#42"`):
+For teammates on a shared Team project or org space, `agent_list` (and `task_list`)
+returns the `org` and `teammates` (status, shared repos, active agents, touched
+paths, and tasks). Ask a teammate's agents read-only with `agent_read` and
+`question` using their name (`"Vikas"`, `"Vikas#chief"`, or `"Vikas#42"`):
 nothing wakes or messages them.
+
+To send a deliverable artifact, work request (triaged in their Story Deck as
+`Research / Build / Discard`), or status update to a trusted org teammate, call
+`agent_teammate` (`agent` action `teammate`) with `to`, `kind` (`"work_request"`,
+`"artifact"`, or `"status"`), and `title`/`text`/`page`/`pages`/`requestId`. All
+teammate sends are E2EE, trust-gated, secret-scrubbed, and rate-limited.
 
 `agent_wait` waits up to 30 seconds on up to eight agents until one is `idle`,
 `done`, `needs_you` or does `any` thing; pass back its `cursor`. For longer,
@@ -1037,9 +1071,9 @@ naming the `commit` that did it, or none when it needed no change.
 
 ### Starting an agent on another host
 
-`agent_list` includes a `hosts` summary whenever linked hosts exist, showing OS/arch, free memory, pressure, active work, cached build tools and signed-in CLIs. `agent_spawn` with `host` accepts a linked host's name or key, `"auto"` for burst-safe automatic placement, or an OS/arch/capability/tool selector such as `"linux"`, `"linux/x86_64"`, `"linux/arm64"`, `"macos"`, `"gpu"`, or `"docker"`. Auto-placement filters out peers with incompatible protocol versions, missing CLI room, severe memory/disk pressure, or under 10 GB free disk, keeps interactive browser/simulator tasks on hosts with `desk`/`sim`, reserves in-flight dispatches so parallel spawns fan out cleanly across peers, and returns `placedBecause`.
+`agent_list` includes a `hosts` summary whenever linked hosts exist, showing OS/arch, free memory, pressure, active work, cached build tools and signed-in CLIs. `agent_spawn` with `host` accepts a linked host's name or key, `"auto"` for burst-safe automatic placement, or an OS/arch/capability/tool selector such as `"linux"`, `"linux/x86_64"`, `"linux/arm64"`, `"macos"`, `"gpu"`, or `"docker"`. Even when `host` is omitted, Sikemux keeps a solitary spawn on an idle local host, then automatically bursts parallel workers, local builds, elevated pressure, or OS-targeted tasks onto healthy linked peers (walking a role's fallback CLI chain on peers unless `cli` is explicitly pinned). Auto-placement filters out peers with incompatible protocol versions, missing CLI room, severe memory/disk pressure, or under 10 GB free disk, keeps heavy Rust/native builds off 8 GB or smaller peers when larger hosts are eligible, keeps interactive browser/simulator tasks on hosts with `desk`/`sim`, reserves in-flight dispatches so parallel spawns fan out cleanly across peers, and returns `placedBecause`.
 
-Remote workers start on the chosen host's own sign-in for `cli` in a worktree cut from your commit: your unpushed commits go with it, and uncommitted work stays behind unless you pass `uncommitted: true` in a checkout only you work in. Its name comes with the host's, such as `@Otter on studio`. A remote worker lands back onto your branch with `git_commit` `land: true` (and optional `push: true`): Sikemux bundles its commits back to your host's land queue, where checks and push run using your host's credentials — remote hosts need no GitHub keys. Unlanded commits also come back at turn end on a branch named like `sikemux/studio/otter`. `agent_send` with `runOn` works on remote workers too. If a linked host drops mid-turn, the worker is marked `unreachable` with its `lastHeard` time; Sikemux never silently replays ambiguous in-flight turns. A host with 8 GB or less can't build the Rust core, so send it light work. `agent_spawn` with `resume` set to a closed worker's name reopens it there.
+Remote workers start on the chosen host's own sign-in for `cli` in a worktree cut from your commit: your unpushed commits go with it, and uncommitted work stays behind unless you pass `uncommitted: true` in a checkout only you work in. If a target host is missing that CLI, signed out, or has expired OAuth, `agent_spawn` automatically emits an inline install/sign-in card targeting that own linked host (`needsSignIn: true`) and wakes you once the person finishes from the card. Its name comes with the host's, such as `@Otter on studio`. A remote worker lands back onto your branch with `git_commit` `land: true` (and optional `push: true`): Sikemux bundles its commits back to your host's land queue, where checks and push run using your host's credentials (remote hosts need no GitHub keys). Unlanded commits also come back at turn end on a branch named like `sikemux/studio/otter`. `agent_send` with `runOn` works on remote workers too. If a linked host drops mid-turn, the worker is marked `unreachable` with its `lastHeard` time; Sikemux never silently replays ambiguous in-flight turns. A host with 8 GB or less can't build the Rust core, so send it light work. `agent_spawn` with `resume` set to a closed worker's name reopens it there.
 
 ### Finding and resuming an earlier session
 
@@ -1156,7 +1190,14 @@ only in `ask`; do not write it out in your reply too.
   login with no Vault entry). Passing `tabId` pins that browser tab for live
   human takeover and goes straight to the person while copying your lead. End
   your turn; once the person finishes, the tab returns to you ready to resume
-  immediately. Never use `ask` to tell the person to manually run a local
+  immediately. Before raising `ask(tabId:)` on a form, fill every non-CAPTCHA
+  field and required consent/checkbox you already know (from profile or Vault)
+  so the person only completes the human-only click or challenge; do research
+  first or reload right before filling and handing off page-load reCAPTCHA v3
+  forms (~2 min token TTL), avoid clicking cookie "Reject All" when it breaks
+  verification, and check a signed-in desk inbox or mail connector yourself for
+  post-submit verification links instead of asking the person to copy-paste
+  them. Never use `ask` to tell the person to manually run a local
   machine action you can execute yourself (quitting apps, freeing RAM/disk,
   running commands, changing local settings): if an action would interrupt
   them, offer choices so they can tap to let you run it.
@@ -1179,7 +1220,9 @@ yours true:
 
 An agent another agent started asks its lead, which decides, as Who decides
 says; an agent with no lead asks the person, in its chat, the rail,
-the notch and on their phone. The answer says `askedOf`. Do not ask the same
+the notch and on their phone. Pass `to` with a trusted org teammate's name to
+route a question directly to their Story Deck (no `tabId` or local secrets;
+their answer wakes you when answered). The answer says `askedOf`. Do not ask the same
 question again, or ask it in your reply as well. Your CLI's own question
 tool, such as Claude's AskUserQuestion or Codex's and Muse's
 request_user_input, goes the same way.
@@ -1229,12 +1272,12 @@ can add a Jira or Linear ticket as a task; you cannot attach one.
 
 ### Reading tasks
 
-`task_list` lists every task: yours first, then your team's (your lead, the
-agents it started and theirs), then the rest, work in progress before open
-tasks and done ones last. Long details and results are cut short; pass `task`
-for one task in full, with the tasks under it. `waitsOn` lists the tasks it
-waits on that are not done, and `waitingOnThePerson` marks a task whose
-owner waits on the person's answer.
+`task_list` lists tasks newest first: active person-requested tasks first, then
+other active tasks, with recent completed or dropped tasks at the end (pass
+`done: true` for older completed or dropped tasks). Long details and results are
+cut short; pass `task` for one task in full, with the tasks under it. `waitsOn`
+lists the tasks it waits on that are not done, and `waitingOnThePerson` marks a
+task whose owner waits on the person's answer.
 
 ### Adding tasks
 
@@ -1452,3 +1495,13 @@ sikemux tool process.read '{"processId":"dev","tail":50}'
 `sikemux` is on PATH in everything Sikemux launches; elsewhere
 `workspace_inspect` gives its path as `cli`. Run it inside the open project's
 Git root or set `SIKEMUX_PROJECT`.
+
+## bug: Reporting Sikemux bugs
+
+Use the `bug` tool family (`action: "diagnose"` and `action: "report"`) when the person asks to report a Sikemux bug or when you gather evidence for a Sikemux issue.
+
+- Never call `bug_report` unsolicited or proactively nudge the person to file a bug: deterministic UI `Report this` chips handle error surfacing, so call `bug` with `action: "report"` only when the person asks.
+- `bug` with `action: "diagnose"` (optional `previous: true` for the prior run's log) returns a pre-scrubbed JSON snapshot containing app version, build channel, OS, arch, active harness/model family, up to 50 recent app error/warn log lines, latest panic/crash/hang summary (zero local paths), and runtime counts (open panes, active agents, recent failed tool methods and error categories).
+- `bug` with `action: "report"` (`title`, `body`, optional `area`, `includeDiagnostics`, `waitMs`) runs the 3-layer local PII and secret scrubber (dynamic host/workspace/repo/branch literals, Vault values, and pattern/entropy secret checks) and opens an approval card for the person.
+- The approval gate is never bypassed in YOLO mode and makes zero network requests until the person explicitly approves and sends the report. When the person taps Send, the core re-scrubs the final text before posting and returns `{ status: "submitted", issueNumber, issueUrl, deduplicated }`.
+

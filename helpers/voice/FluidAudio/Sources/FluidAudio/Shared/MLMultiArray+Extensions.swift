@@ -1,7 +1,6 @@
 import CoreML
 
 extension MLMultiArray {
-    /// Reset all elements in the array to the given value.
     func reset(to value: NSNumber) {
         let count = self.count
         if self.dataType == .float32 {
@@ -10,6 +9,13 @@ extension MLMultiArray {
         } else if self.dataType == .int32 {
             let intPtr = self.dataPointer.bindMemory(to: Int32.self, capacity: count)
             intPtr.update(repeating: value.int32Value, count: count)
+        }
+    }
+
+    public func prefetchToNeuralEngine() {
+        if count > 0 {
+            _ = self[0]
+            _ = self[count - 1]
         }
     }
 }

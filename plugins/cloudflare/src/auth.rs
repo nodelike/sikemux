@@ -4,12 +4,13 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_plugin_api::oauth::Tokens;
-use sikemux_plugin_api::store::{self, Accounts};
+use sikemux_plugin_api::signin::require_token;
+use sikemux_plugin_api::store;
 use sikemux_plugin_api::{SignInStatus, SignedInAs, StreamSink};
 
 use crate::client::{self, accounts_of, text, Session};
 use crate::config::{self, Account, CloudflareAccount, CloudflareConfig, SignIn};
-use crate::error::{CloudflareError, CloudflareResult};
+use crate::error::{Cloudflare, CloudflareError, CloudflareResult};
 use crate::oauth;
 
 #[derive(Serialize, Default)]
@@ -111,10 +112,7 @@ pub struct TokenSignIn {
 }
 
 pub async fn sign_in(data_dir: &Path, input: TokenSignIn) -> CloudflareResult<String> {
-    let entered = input.token.trim().to_string();
-    if entered.is_empty() {
-        return Err(CloudflareError::BadArg("no API token was given".into()));
-    }
+    let entered = require_token(&input.token, "no API token was given")?;
     if entered.chars().any(char::is_whitespace) {
         return Err(CloudflareError::BadArg(
             "that is not a Cloudflare API token; create one at dash.cloudflare.com/profile/api-tokens".into(),
@@ -123,11 +121,13 @@ pub async fn sign_in(data_dir: &Path, input: TokenSignIn) -> CloudflareResult<St
     let resolved = store::entered_secret(entered.clone()).await?;
     let account = identify(&resolved, SignIn::Token).await?;
     let id = account.id.clone();
-    store::update(data_dir, move |config: &mut CloudflareConfig| {
-        config::KEYCHAIN.write(&account.id, &entered)?;
-        config.upsert(account);
-        Ok(())
-    })
+    store::save_account::<CloudflareConfig, Cloudflare>(
+        data_dir,
+        config::KEYCHAIN,
+        id.clone(),
+        entered,
+        account,
+    )
     .await?;
     client::forget(Some(&id));
     Ok(id)
@@ -141,12 +141,13 @@ pub async fn sign_in_with_browser(data_dir: &Path, sink: &StreamSink) -> Cloudfl
 async fn keep_browser_sign_in(data_dir: &Path, tokens: Tokens) -> CloudflareResult<()> {
     let account = identify(&tokens.access_token, SignIn::Browser).await?;
     let id = account.id.clone();
-    let refresh_token = tokens.refresh_token.clone();
-    store::update(data_dir, move |config: &mut CloudflareConfig| {
-        config::KEYCHAIN.write(&account.id, &refresh_token)?;
-        config.upsert(account);
-        Ok(())
-    })
+    store::save_account::<CloudflareConfig, Cloudflare>(
+        data_dir,
+        config::KEYCHAIN,
+        id.clone(),
+        tokens.refresh_token.clone(),
+        account,
+    )
     .await?;
     oauth::ACCESS.remember(&id, &tokens).await;
     client::forget(Some(&id));
@@ -260,21 +261,18 @@ pub struct AccountRef {
 }
 
 pub async fn sign_out(data_dir: &Path, input: AccountRef) -> CloudflareResult<()> {
-    let removed = store::sign_out::<CloudflareConfig, _, _>(data_dir, input.account, |account| {
-        let refresh_token = match account.sign_in {
-            SignIn::Browser => config::KEYCHAIN.read(&account.id)?,
-            SignIn::Token => None,
-        };
-        config::KEYCHAIN.delete(&account.id)?;
-        Ok(refresh_token)
-    })
-    .await?;
-    if let Some((account, refresh_token)) = removed {
-        client::forget(Some(&account.id));
-        oauth::ACCESS.forget(Some(&account.id)).await;
-        if let Some(refresh_token) = refresh_token {
-            oauth::revoke(&refresh_token).await;
-        }
-    }
-    Ok(())
+    let extra = if oauth::APP.client_id.is_empty() {
+        &[][..]
+    } else {
+        &[("client_id", oauth::APP.client_id)][..]
+    };
+    oauth::ACCESS
+        .sign_out_dual::<CloudflareConfig>(
+            data_dir,
+            input.account,
+            |account| account.sign_in == SignIn::Browser,
+            (oauth::REVOKE_URL, extra),
+            |id| client::forget(Some(id)),
+        )
+        .await
 }

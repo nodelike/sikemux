@@ -19,7 +19,7 @@ use sikemux_process::sync::Locked;
 use tokio::sync::Notify;
 
 use super::connection::{ClientConn, ClientId};
-use super::{access, display, goals, host_stats, inbox, layout, updates, workspace, Core};
+use super::{access, display, host_stats, inbox, layout, updates, workspace, Core};
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::device::{ChiefTarget, DeviceView};
 use sikemux_view::turn::{TurnPhase, TurnState};
@@ -265,6 +265,7 @@ impl DeviceViewCore for Core {
         active_question
             || super::sign_in_asks::waiting(self, agent_id).is_some()
             || self.agent_vault().has_open_for(agent_id)
+            || self.bug_reports().has_open_for(agent_id)
             || self
                 .chats()
                 .heard(agent_id)
@@ -362,18 +363,14 @@ impl DeviceViewCore for Core {
             project.cloning = self.clones().of(&project.id);
         }
         (self.workspaces().reaches).follow(&mut workspace.projects);
-        for project in &mut workspace.projects {
-            let folder = project.path.to_string_lossy();
-            project.browser_profile = Some(super::browser_profiles::resolve_for_project(
-                &preferences.browser_profiles,
-                preferences.default_browser_profile.as_deref(),
-                &preferences.project_browser_profiles,
-                &workspace.spaces,
-                Some(&folder),
-                Some(&project.name),
-                project.space.as_deref(),
-            ));
-        }
+        super::browser_profiles::apply_to_projects(
+            &preferences.browser_profiles,
+            preferences.default_browser_profile.as_deref(),
+            &preferences.project_browser_profiles,
+            &workspace.spaces,
+            &mut workspace.projects,
+            &self.workspaces().reaches,
+        );
         workspace::sort_projects(
             &mut workspace.projects,
             preferences.project_sort,
@@ -417,7 +414,6 @@ impl DeviceViewCore for Core {
                     .set_shown(self.pictures().turns_of(&agent.agent_id));
             }
         }
-        goals::view_moved(self, &inbox);
         let mut calls = super::person_calls::shown(self);
         super::call_desks::place(self, &mut calls);
         super::person_calls::classify(self, &mut calls);
@@ -458,6 +454,7 @@ impl DeviceViewCore for Core {
             chief_targets,
             host_kind: super::host::kind(),
             attention,
+            swarm_safety: Some(super::swarm_safety::summary(self)),
         };
         (view, moving)
     }

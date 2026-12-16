@@ -98,6 +98,12 @@ impl GithubConfig {
         }
         self.accounts.iter().any(|account| account.host == host)
     }
+
+    /// The login-less id an ambient environment or `gh` CLI token runs under
+    /// before any account is signed in to Sikemux.
+    pub fn ambient_account_id(&self) -> Option<String> {
+        (self.accounts.is_empty() && !self.signed_out).then(|| account_id(&self.host_hint(), ""))
+    }
 }
 
 /// The host signed in to wins. `GH_HOST` only chooses one when nothing has
@@ -209,6 +215,27 @@ fn read_token(account: &Account) -> GithubResult<Option<String>> {
     })
 }
 
+fn resolve_ambient(
+    config: &GithubConfig,
+    chosen: Option<&str>,
+    offer: impl FnOnce(&str) -> Option<(String, TokenSource)>,
+) -> Option<(Account, String)> {
+    let ambient_id = config.ambient_account_id()?;
+    if chosen.is_some_and(|id| id != ambient_id) {
+        return None;
+    }
+    let host = config.host_hint();
+    let (token, source) = offer(&host)?;
+    let account = Account {
+        id: ambient_id,
+        host,
+        login: String::new(),
+        source,
+        owns_token: false,
+    };
+    Some((account, token))
+}
+
 /// The account a call runs as, and its token. With nobody signed in yet, a
 /// token the shell or `gh` holds stands in, under an account with no login.
 /// Starts a process or waits on the Keychain, so it belongs inside `blocking`.
@@ -218,21 +245,37 @@ pub fn resolve(
 ) -> GithubResult<Option<(Account, String)>> {
     let account = match config.account(chosen) {
         Some(account) => account.clone(),
-        None if config.accounts.is_empty() && !config.signed_out && chosen.is_none() => {
-            let host = config.host_hint();
-            let Some((token, source)) = offered_token(&host) else {
+        None => {
+            let Some(ambient_id) = config.ambient_account_id() else {
                 return Ok(None);
             };
-            let account = Account {
-                id: account_id(&host, ""),
-                host,
-                login: String::new(),
-                source,
-                owns_token: false,
+            if chosen.is_some_and(|id| id != ambient_id) {
+                return Ok(None);
+            }
+            let host = config.host_hint();
+            if let Some(token) = TOKENS.get(&ambient_id) {
+                let source = if env_token(&host).is_some() {
+                    TokenSource::Environment
+                } else {
+                    TokenSource::GhCli
+                };
+                return Ok(Some((
+                    Account {
+                        id: ambient_id,
+                        host,
+                        login: String::new(),
+                        source,
+                        owns_token: false,
+                    },
+                    token,
+                )));
+            }
+            let Some((account, token)) = resolve_ambient(config, chosen, offered_token) else {
+                return Ok(None);
             };
+            TOKENS.put(&account.id, token.clone());
             return Ok(Some((account, token)));
         }
-        None => return Ok(None),
     };
     if let Some(token) = TOKENS.get(&account.id) {
         return Ok(Some((account, token)));
@@ -343,6 +386,37 @@ mod tests {
             resolve(&config, Some("github.com:other")),
             Ok(None)
         ));
+    }
+
+    #[test]
+    fn ambient_token_resolves_for_none_and_ambient_id_only_when_unsigned() {
+        let mut config = GithubConfig::default();
+        let ambient_id = config.ambient_account_id().unwrap();
+        assert_eq!(ambient_id, "github.com:");
+
+        let offer = |_: &str| Some(("gho_test".to_string(), TokenSource::GhCli));
+        let (acc_none, tok_none) = resolve_ambient(&config, None, offer).unwrap();
+        assert_eq!(acc_none.id, ambient_id);
+        assert_eq!(acc_none.source, TokenSource::GhCli);
+        assert_eq!(tok_none, "gho_test");
+
+        let (acc_named, tok_named) = resolve_ambient(&config, Some(&ambient_id), offer).unwrap();
+        assert_eq!(acc_named.id, ambient_id);
+        assert_eq!(tok_named, "gho_test");
+
+        assert!(resolve_ambient(&config, Some("github.com:someone"), offer).is_none());
+
+        // Signed-in account takes priority and disables ambient fallback.
+        config.sign_in(account("github.com", "work"));
+        assert_eq!(config.ambient_account_id(), None);
+        assert!(resolve_ambient(&config, None, offer).is_none());
+        assert!(resolve_ambient(&config, Some(&ambient_id), offer).is_none());
+
+        // Signing the last account out keeps ambient fallback disabled.
+        config.sign_out("github.com:work");
+        assert_eq!(config.ambient_account_id(), None);
+        assert!(resolve_ambient(&config, None, offer).is_none());
+        assert!(resolve_ambient(&config, Some(&ambient_id), offer).is_none());
     }
 
     #[test]

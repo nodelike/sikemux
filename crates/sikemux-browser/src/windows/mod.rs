@@ -514,6 +514,19 @@ impl Tab {
             .with(move |page| page.place((x + left, y, width - left - right, height), frame));
     }
 
+    pub(crate) fn set_history_swipe(&self, enabled: bool) {
+        self.run(move |page| {
+            // SAFETY: on the window's thread, with the page's live webview.
+            unsafe {
+                if let Ok(settings) = page.webview.Settings() {
+                    if let Ok(settings6) = settings.cast::<ICoreWebView2Settings6>() {
+                        let _ = settings6.SetIsSwipeNavigationEnabled(enabled);
+                    }
+                }
+            }
+        });
+    }
+
     /// Runs `script` in the page and hands back its value as JSON.
     pub async fn eval(&self, script: &str) -> Result<String, String> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -626,6 +639,9 @@ fn set_up(
         let settings = page.webview.Settings().map_err(|error| error.message())?;
         let _ = settings.SetIsStatusBarEnabled(false);
         let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
+        if let Ok(settings6) = settings.cast::<ICoreWebView2Settings6>() {
+            let _ = settings6.SetIsSwipeNavigationEnabled(false);
+        }
         page::introduce_as(&page, &opening.user_agent);
         let _ = page.webview.AddScriptToExecuteOnDocumentCreated(
             &HSTRING::from(crate::RECORDER_SCRIPT),

@@ -32,7 +32,7 @@ struct SignInScreen: View {
     private var form: some View {
         VStack(spacing: 12) {
             if step == .email {
-                Field(placeholder: "you@example.com", text: $email, icon: Icons.inbox, autoFocus: true)
+                Field(placeholder: "you@example.com", text: $email, icon: Icons.mail, autoFocus: true)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()

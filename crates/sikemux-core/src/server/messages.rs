@@ -9,7 +9,7 @@ use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
-pub use sikemux_calls::messages::{AgentMessageRows, AgentMessagesParams, MessageKind};
+pub use sikemux_calls::messages::{AgentMessagesParams, MessageKind};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,11 +159,6 @@ pub(crate) async fn hand_task(
 pub(crate) fn logged(core: &Core, project: &str, limit: Option<usize>) -> Vec<MessageEntry> {
     let limit = limit.unwrap_or(log::MAX_READ).min(log::MAX_READ);
     core.harness().mailbox.log.read(project, limit)
-}
-
-/// The project's messages between agents, one row each, newest first.
-pub(crate) fn logged_rows(core: &Core, project: &str) -> Vec<log::MessageRow> {
-    log::rows(&logged(core, project, None), |id| core.names().name(id))
 }
 
 /// Notes in the log of the project of agent `to` what became of messages
@@ -774,6 +769,25 @@ async fn carry(
             }
         }
     }
+    if Sender::of(&letter.from_id).is_none()
+        && letter.from_id != target.agent_id
+        && !matches!(
+            outcome,
+            MessageOutcome::Refused | MessageOutcome::Repeat | MessageOutcome::Dropped
+        )
+    {
+        super::swarm_safety::record_message_edge(
+            core,
+            letter.from_id.clone(),
+            (!letter.from_name.is_empty()).then(|| letter.from_name.clone()),
+            target.agent_id.clone(),
+            target.name.clone(),
+            letter.kind,
+            &letter.text,
+            letter.at,
+            true,
+        );
+    }
     log(core, &target.agent_id, [&queued], outcome);
     sent
 }
@@ -1126,6 +1140,38 @@ pub(crate) async fn step_from_person(
     deliver(core, &target, letter).await
 }
 
+pub(crate) async fn browser_handoff_from_person(
+    core: &Arc<Core>,
+    to: String,
+    text: String,
+) -> Result<Value, String> {
+    let target = {
+        let core = core.clone();
+        blocking(move || {
+            listed(&core)
+                .into_iter()
+                .find(|agent| agent.agent_id == to)
+                .ok_or_else(|| "that agent is gone".into())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    person_wrote(core, &target.agent_id);
+    core.workspaces().woke(&target.agent_id);
+    let mut letter = Letter::from_sender(
+        Sender::Sikemux,
+        MessageKind::Message,
+        text,
+        Some(
+            "Sent by Sikemux because the person handed this live browser tab to you from the desk."
+                .to_owned(),
+        ),
+    );
+    letter.awaited = true;
+    letter.waits = true;
+    deliver(core, &target, letter).await
+}
+
 /// Sends an agent back to work its turn ended on, saying `why`. It starts a turn when the agent is
 /// at rest, where a notice would be dropped. Fails when the agent has stopped or is gone.
 pub(crate) async fn send_back(
@@ -1258,18 +1304,6 @@ pub(crate) async fn agent_messages(
     in_project(core, &params.project, move |core, project| {
         let entries = logged(core, &project, limit);
         json!({ "project": project, "entries": entries })
-    })
-    .await
-}
-
-/// The project's messages between agents folded into one row each, newest first.
-pub(crate) async fn agent_message_rows(
-    core: &Arc<Core>,
-    params: AgentMessagesParams,
-) -> CoreResult<AgentMessageRows> {
-    in_project(core, &params.project, |core, project| {
-        let rows = logged_rows(core, &project);
-        AgentMessageRows { project, rows }
     })
     .await
 }

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sikemux_accounts::peer::{SharedBaton, SharedBatonVerification};
 use sikemux_board::server::board::verifier;
 use sikemux_calls::baton::{
     BatonGitRef, BatonPacket, BatonReason, BatonResumed, BatonVerification, CreateBatonParams,
@@ -16,7 +17,6 @@ use sikemux_calls::baton::{
 };
 use sikemux_calls::chat::PromptChatParams;
 use sikemux_chat::server::chat::handoff;
-use sikemux_corekit::peer::{SharedBaton, SharedBatonVerification};
 use sikemux_git::baton as git_baton;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
@@ -102,6 +102,58 @@ impl Batons {
 
     fn all(&self) -> Vec<BatonPacket> {
         self.kept.locked().batons.clone()
+    }
+
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let old_name = old_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let new_name = new_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let save = {
+            let mut kept = self.kept.locked();
+            let mut changed = false;
+            for baton in &mut kept.batons {
+                if let Some(next) = rebase(&baton.project) {
+                    baton.project = next;
+                    if let (Some(old_n), Some(new_n)) = (old_name.as_deref(), new_name.as_deref()) {
+                        if baton.project_name == old_n {
+                            baton.project_name = new_n.to_owned();
+                        }
+                    }
+                    changed = true;
+                }
+                if let Some(git) = baton.git.as_mut() {
+                    if let Some(root) = git.repo_root.as_mut() {
+                        if let Some(next) = rebase(root) {
+                            *root = next;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            changed.then(|| self.file.prepare(&*kept)).flatten()
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
     }
 
     fn mark_resumed(&self, id: &str, agent_id: &str, at: u64) {

@@ -1,0 +1,30 @@
+[package]
+name = "sikemux-trust-service"
+version.workspace = true
+edition = "2021"
+publish = false
+description = "Windows service and signed update launcher for a High core"
+
+[target.'cfg(windows)'.dependencies]
+minisign-verify = "0.2"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sikemux-release = { path = "../sikemux-release" }
+sikemux-trust = { path = "../sikemux-trust" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[lints]
+workspace = true

@@ -354,6 +354,120 @@ export const schema = {
       type: "string",
       enum: ["seat", "box"],
     },
+    BugReportArea: {
+      description:
+        "Product area a bug report applies to, mapped to server-allowlisted GitHub labels.",
+      type: "string",
+      enum: [
+        "chat",
+        "terminal",
+        "browser",
+        "mobile",
+        "updates",
+        "sync",
+        "plugins",
+        "other",
+      ],
+    },
+    BugReportChallenge: {
+      description:
+        "Short-lived proof-of-work challenge for signed-out desktop bug reports.",
+      type: "object",
+      properties: {
+        challenge: {
+          description: "HMAC-signed opaque challenge token.",
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        difficulty: {
+          description:
+            "Required number of leading zero bits in SHA-256(challenge:installId:nonce).",
+          type: "integer",
+          minimum: 1,
+          maximum: 32,
+        },
+        expiresAt: {
+          description: "When the challenge stops being accepted.",
+          type: "string",
+          format: "date-time",
+        },
+      },
+      required: ["challenge", "difficulty", "expiresAt"],
+      additionalProperties: false,
+    },
+    BugReportPow: {
+      description:
+        "Solved proof-of-work challenge proving CPU work for a signed-out desktop bug report.",
+      type: "object",
+      properties: {
+        challenge: { type: "string", minLength: 1, maxLength: 256 },
+        nonce: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      required: ["challenge", "nonce"],
+      additionalProperties: false,
+    },
+    BugReportRequest: {
+      description:
+        "User-reviewed public bug report submitted to file a GitHub issue via sikemux-bot.",
+      type: "object",
+      properties: {
+        title: { type: "string", minLength: 1, maxLength: 120 },
+        body: { type: "string", minLength: 1, maxLength: 4000 },
+        area: { $ref: "#/$defs/BugReportArea" },
+        diagnostics: {
+          description:
+            "Optional pre-scrubbed diagnostics text or JSON block attached in a collapsible details section.",
+          type: "string",
+          maxLength: 8000,
+        },
+        creditGithubHandle: {
+          description: "Optional GitHub handle to credit as reporter.",
+          type: "string",
+          minLength: 1,
+          maxLength: 40,
+          pattern: "^@?[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$",
+        },
+        channel: { $ref: "#/$defs/Channel" },
+        os: { type: "string", minLength: 1, maxLength: 64 },
+        arch: { type: "string", minLength: 1, maxLength: 32 },
+        appVersion: { type: "string", minLength: 1, maxLength: 64 },
+        harness: { type: "string", minLength: 1, maxLength: 64 },
+        sentryEventId: { type: "string", pattern: "^[0-9a-fA-F]{32}$" },
+        dedupeKey: {
+          type: "string",
+          minLength: 8,
+          maxLength: 128,
+          pattern: "^[A-Za-z0-9._:-]+$",
+        },
+        installId: {
+          type: "string",
+          minLength: 8,
+          maxLength: 128,
+          pattern: "^[A-Za-z0-9._:-]+$",
+        },
+        pow: { $ref: "#/$defs/BugReportPow" },
+        turnstileToken: { type: "string", minLength: 1, maxLength: 4096 },
+      },
+      required: ["title", "body"],
+      additionalProperties: false,
+    },
+    BugReportResponse: {
+      description:
+        "GitHub issue created or reused via dedupe for a submitted bug report.",
+      type: "object",
+      properties: {
+        issueNumber: { type: "integer", minimum: 1 },
+        issueUrl: { type: "string", format: "uri" },
+        deduplicated: {
+          description:
+            "True when an existing issue from the last 15 minutes matched dedupeKey.",
+          type: "boolean",
+        },
+      },
+      required: ["issueNumber", "issueUrl"],
+      additionalProperties: false,
+    },
     Challenge: {
       description: "A one-time value a device signs to prove it holds its key.",
       type: "object",
@@ -473,6 +587,19 @@ export const schema = {
           description:
             "A client whose join tickets say it never signs for the person. Once set it stays set.",
           type: "boolean",
+        },
+        replaces: {
+          description:
+            "Device keys this client retired locally without reaching the server, so registering on the same account takes them off it.",
+          type: "array",
+          items: { $ref: "#/$defs/DeviceKey" },
+          maxItems: 8,
+        },
+        installationId: {
+          description:
+            "A hash identifying this app installation on this physical device, so reinstalling or rotating keys replaces the prior entry on the same account.",
+          type: "string",
+          pattern: "^[0-9a-f]{64}$",
         },
         nonce: { type: "string", pattern: "^[0-9a-f]{64}$" },
         signature: { type: "string", pattern: "^[0-9a-f]{128}$" },
@@ -2755,7 +2882,7 @@ export const schema = {
     },
     OrgRepoRuleTarget: {
       description:
-        "A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.",
+        "A Git org prefix (such as github.com/acme) or single repository URL or slug entered by an admin.",
       type: "string",
       minLength: 1,
       maxLength: 512,
@@ -3479,6 +3606,7 @@ export const schema = {
         },
         title: { type: "string" },
         sharedBy: { type: "string" },
+        kind: { type: "string" },
         manifestSize: {
           description:
             "Byte length of the sealed manifest text to upload directly to R2.",
@@ -4426,7 +4554,12 @@ export const schema = {
       type: "object",
       properties: {
         kind: { const: "prompt" },
-        text: { type: "string", minLength: 1, maxLength: 16000 },
+        text: {
+          description:
+            "The prompt's text; may be empty when attachmentCount is at least 1.",
+          type: "string",
+          maxLength: 16000,
+        },
         attachmentCount: {
           description:
             "How many files will follow, each uploaded with X-Stash-Prompt set to the prompt's id. Until the last arrives the prompt is in no list and announced to no device; one left unfinished for a day is deleted.",
@@ -4771,6 +4904,17 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/VaultHostPqKey" },
         },
+        vouches: {
+          description:
+            "What the account's hosts signed of each other. Absent means none.",
+          type: "array",
+          items: { $ref: "#/$defs/VaultVouch" },
+        },
+        mode: {
+          description:
+            "How the asking host keeps the person's own vault. Absent means on_demand.",
+          $ref: "#/$defs/VaultHostMode",
+        },
       },
       required: [
         "generation",
@@ -4883,6 +5027,31 @@ export const schema = {
       minimum: 1,
       maximum: 999999999,
     },
+    VaultHostMode: {
+      description:
+        "How a host keeps the person's own vault: full keeps a sealed copy on disk to work offline, on_demand holds the key and items in memory only and keeps nothing on disk.",
+      type: "string",
+      enum: ["full", "on_demand"],
+    },
+    VaultHostModePut: {
+      description:
+        "A host that holds the vault key sets how one of the account's hosts keeps the person's own vault.",
+      type: "object",
+      properties: { mode: { $ref: "#/$defs/VaultHostMode" } },
+      required: ["mode"],
+      additionalProperties: false,
+    },
+    VaultHostModeRow: {
+      description:
+        "How one of the account's hosts keeps the person's own vault. A host with no row is on_demand.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        mode: { $ref: "#/$defs/VaultHostMode" },
+      },
+      required: ["hostKey", "mode"],
+      additionalProperties: false,
+    },
     VaultHostPqKey: {
       description:
         "One host's published ML-KEM-768 encapsulation key and its Ed25519 binding signature.",
@@ -4894,6 +5063,14 @@ export const schema = {
       },
       required: ["hostKey", "pqKey", "signature"],
       additionalProperties: false,
+    },
+    VaultIntroduction: {
+      description:
+        "The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64.",
+      type: "string",
+      minLength: 1,
+      maxLength: 180000,
+      pattern: "^[A-Za-z0-9_-]+$",
     },
     VaultKeysAdd: {
       description:
@@ -4910,6 +5087,130 @@ export const schema = {
       },
       required: ["generation", "keys"],
       additionalProperties: false,
+    },
+    VaultPersonal: {
+      description: "The person's own vault, as hosts holding the key sync it.",
+      type: "object",
+      properties: {
+        entries: {
+          type: "array",
+          items: { $ref: "#/$defs/VaultPersonalEntry" },
+          maxItems: 5000,
+        },
+        docs: {
+          type: "array",
+          items: { $ref: "#/$defs/VaultPersonalDoc" },
+          maxItems: 5000,
+        },
+        used: {
+          description: "Bytes stored, items and documents together.",
+          type: "integer",
+          minimum: 0,
+        },
+        quota: {
+          description:
+            "Bytes the account may store: 1 GiB on Pro, 100 MiB on Free.",
+          type: "integer",
+          minimum: 0,
+        },
+        modes: {
+          description:
+            "How each host keeps it, for hosts that chose; the rest keep it on demand.",
+          type: "array",
+          items: { $ref: "#/$defs/VaultHostModeRow" },
+        },
+      },
+      required: ["entries", "docs", "used", "quota", "modes"],
+      additionalProperties: false,
+    },
+    VaultPersonalDoc: {
+      description:
+        "A document of the person's own vault: a padded blob sealed under its own key, which only its item holds.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/VaultPersonalId" },
+        size: {
+          description: "The sealed blob's padded size in bytes.",
+          type: "integer",
+          minimum: 1,
+          maximum: 33554432,
+        },
+        revision: { $ref: "#/$defs/VaultRevision" },
+        updatedBy: { $ref: "#/$defs/DeviceKey" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: ["id", "size", "revision", "updatedBy", "updatedAt"],
+      additionalProperties: false,
+    },
+    VaultPersonalEntry: {
+      description:
+        "One item of the person's own vault, padded and sealed under the vault key of its generation. Its title, fields, values and document names are all inside the seal.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/VaultPersonalId" },
+        generation: { $ref: "#/$defs/VaultGeneration" },
+        sealed: { $ref: "#/$defs/VaultSealed" },
+        revision: { $ref: "#/$defs/VaultRevision" },
+        updatedBy: { $ref: "#/$defs/DeviceKey" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: [
+        "id",
+        "generation",
+        "sealed",
+        "revision",
+        "updatedBy",
+        "updatedAt",
+      ],
+      additionalProperties: false,
+    },
+    VaultPersonalEntryPut: {
+      description: "A host adds or replaces an item of the person's own vault.",
+      type: "object",
+      properties: {
+        generation: {
+          description:
+            "The generation of the key it is sealed under, which must be current.",
+          $ref: "#/$defs/VaultGeneration",
+        },
+        sealed: { $ref: "#/$defs/VaultSealed" },
+        revision: {
+          description:
+            "The item's revision as the writer last saw it, or 0 to add it.",
+          type: "integer",
+          minimum: 0,
+          maximum: 999999999,
+        },
+      },
+      required: ["generation", "sealed", "revision"],
+      additionalProperties: false,
+    },
+    VaultPersonalId: {
+      description:
+        "A personal vault item's id: an HMAC-SHA256, in lowercase hex, of the host's own id for it under a key only hosts holding the vault key can make, so the server cannot link it to anything.",
+      type: "string",
+      pattern: "^[0-9a-f]{64}$",
+    },
+    VaultPersonalReseal: {
+      description:
+        "An item of the person's own vault sealed again under the new key.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/VaultPersonalId" },
+        sealed: { $ref: "#/$defs/VaultSealed" },
+        revision: {
+          description: "The item's current revision.",
+          $ref: "#/$defs/VaultRevision",
+        },
+      },
+      required: ["id", "sealed", "revision"],
+      additionalProperties: false,
+    },
+    VaultPersonalRevisionParam: {
+      description:
+        "A personal vault item's revision, as the writer last saw it, or 0 to add it, in a query string.",
+      type: "string",
+      pattern: "^(0|[1-9][0-9]{0,8})$",
     },
     VaultPqKey: {
       description:
@@ -4971,6 +5272,13 @@ export const schema = {
           items: { $ref: "#/$defs/VaultEntryReseal" },
           maxItems: 500,
         },
+        personal: {
+          description:
+            "Every item of the person's own vault, each once, sealed under the new key. Required while it has any. Documents keep their own keys, so they stay as they are.",
+          type: "array",
+          items: { $ref: "#/$defs/VaultPersonalReseal" },
+          maxItems: 5000,
+        },
       },
       required: ["from", "recoveryWrap", "keys", "entries"],
       additionalProperties: false,
@@ -4995,28 +5303,40 @@ export const schema = {
       additionalProperties: false,
     },
     VaultUse: {
-      description: "How often one agent on the signing host used one entry.",
+      description:
+        "When the signing host last used one entry. Older hosts also send actor, count and firstAt, which the server ignores.",
       type: "object",
       properties: {
         entryId: { $ref: "#/$defs/VaultEntryId" },
         plugin: { $ref: "#/$defs/PluginId" },
         actor: {
           description:
-            "Who used it: an agent's name such as @Otter, or Sikemux for the host itself.",
+            "Deprecated: ignored by the server; kept so older hosts can still post.",
           type: "string",
           minLength: 1,
           maxLength: 80,
           pattern: "^[^\\u0000-\\u001f\\u007f]+$",
         },
-        count: { type: "integer", minimum: 1, maximum: 1000000 },
-        firstAt: { type: "string", format: "date-time" },
+        count: {
+          description:
+            "Deprecated: ignored by the server; kept so older hosts can still post.",
+          type: "integer",
+          minimum: 1,
+          maximum: 1000000,
+        },
+        firstAt: {
+          description:
+            "Deprecated: ignored by the server; kept so older hosts can still post.",
+          type: "string",
+          format: "date-time",
+        },
         lastAt: { type: "string", format: "date-time" },
       },
-      required: ["entryId", "plugin", "actor", "count", "firstAt", "lastAt"],
+      required: ["entryId", "plugin", "lastAt"],
       additionalProperties: false,
     },
     VaultUseRow: {
-      description: "Uses one host reported of one entry by one agent.",
+      description: "When one host last used one live entry.",
       type: "object",
       properties: {
         entryId: { $ref: "#/$defs/VaultEntryId" },
@@ -5026,9 +5346,20 @@ export const schema = {
           description: "The host's name, or null once it has left the account.",
           type: ["string", "null"],
         },
-        actor: { type: "string" },
-        count: { type: "integer", minimum: 1 },
-        firstAt: { type: "string", format: "date-time" },
+        actor: {
+          description: "Deprecated: always empty string.",
+          type: "string",
+        },
+        count: {
+          description: "Deprecated: always 1.",
+          type: "integer",
+          minimum: 1,
+        },
+        firstAt: {
+          description: "Deprecated: matches lastAt.",
+          type: "string",
+          format: "date-time",
+        },
         lastAt: { type: "string", format: "date-time" },
       },
       required: [
@@ -5045,7 +5376,7 @@ export const schema = {
     },
     VaultUses: {
       description:
-        "Uses of the vault's entries in the last 30 days, newest first, at most 500.",
+        "Uses of the vault's live entries in the last 30 days, one per entry and host, newest first.",
       type: "object",
       properties: {
         uses: { type: "array", items: { $ref: "#/$defs/VaultUseRow" } },
@@ -5067,6 +5398,69 @@ export const schema = {
       },
       required: ["uses"],
       additionalProperties: false,
+    },
+    VaultVouch: {
+      description:
+        "What one of the account's hosts signed of another: that it may hold the vault key. Hosts seal the key only for hosts they let in themselves, by a code or the person's approval, or reach through these, and check each signature: the server only passes them on.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        by: { $ref: "#/$defs/DeviceKey" },
+        at: { $ref: "#/$defs/VaultVouchAt" },
+        signature: { $ref: "#/$defs/VaultVouchSignature" },
+        introduction: {
+          description:
+            "The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed.",
+          $ref: "#/$defs/VaultIntroduction",
+        },
+      },
+      required: ["hostKey", "by", "at", "signature"],
+      additionalProperties: false,
+    },
+    VaultVouchAt: {
+      description:
+        "When it was signed, in milliseconds since 1970 by the signing host's clock.",
+      type: "integer",
+      minimum: 1,
+      maximum: 9007199254740991,
+    },
+    VaultVouches: {
+      description:
+        "A holder adds what it signed of the account's other hosts. Each replaces what it signed of that host before; an introduction stays until another comes.",
+      type: "object",
+      properties: {
+        vouches: {
+          type: "array",
+          items: { $ref: "#/$defs/VaultVouchPut" },
+          minItems: 1,
+          maxItems: 16,
+        },
+      },
+      required: ["vouches"],
+      additionalProperties: false,
+    },
+    VaultVouchPut: {
+      description:
+        "A host that holds the vault key says it trusts another of the account's hosts with it.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        at: { $ref: "#/$defs/VaultVouchAt" },
+        signature: { $ref: "#/$defs/VaultVouchSignature" },
+        introduction: {
+          description:
+            "The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed.",
+          $ref: "#/$defs/VaultIntroduction",
+        },
+      },
+      required: ["hostKey", "at", "signature"],
+      additionalProperties: false,
+    },
+    VaultVouchSignature: {
+      description:
+        "The signing host's Ed25519 signature, in URL-safe base64, over the account, both hosts and the time.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{86}$",
     },
     WorkAddress: {
       description:

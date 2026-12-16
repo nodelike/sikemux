@@ -45,6 +45,33 @@ pub fn open(data_dir: &Path) {
     let _ = PLACE.set(data_dir.join(DATABASE));
 }
 
+pub fn invalidate_cwd_prefix(old_root: &Path, old_worktrees: &Path) {
+    let matches = |cwd: &str| {
+        let path = Path::new(cwd);
+        path.starts_with(old_root) || path.starts_with(old_worktrees)
+    };
+    let removed: Vec<Key> = {
+        let mut rows = index().rows.locked();
+        let keys: Vec<Key> = rows
+            .iter()
+            .filter(|(_, row)| row.read.cwd.as_deref().is_some_and(matches))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            rows.remove(key);
+        }
+        keys
+    };
+    if !removed.is_empty() {
+        if let Some(path) = PLACE.get() {
+            if let Ok(mut connection) = connect(path) {
+                let _ = forget(&mut connection, &removed);
+            }
+        }
+    }
+    super::dir_cache::invalidate_all();
+}
+
 /// What `read` finds in the file at `path`, read again only when the file was written since.
 pub(super) fn indexed(
     agent: AgentKind,

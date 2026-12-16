@@ -804,7 +804,7 @@ mod tests {
     fn sample_zone() -> ResolvedZone {
         ResolvedZone {
             id: "Z0123456789ABCDEF".into(),
-            name: "swishx.com".into(),
+            name: "example.com".into(),
             private: false,
         }
     }
@@ -823,7 +823,7 @@ mod tests {
 
         assert!(looks_like_zone_id("/hostedzone/Z0123456789ABC"));
         assert!(looks_like_zone_id("Z0123456789ABCDEF"));
-        assert!(!looks_like_zone_id("swishx.com"));
+        assert!(!looks_like_zone_id("example.com"));
         assert!(!looks_like_zone_id("z0123456789abcdef"));
         assert!(!looks_like_zone_id("Z123"));
     }
@@ -831,34 +831,40 @@ mod tests {
     #[test]
     fn expands_apex_relative_fqdn_and_rejects_foreign_fqdn() {
         assert_eq!(
-            expand_record_name("@", "swishx.com.").unwrap(),
-            "swishx.com."
-        );
-        assert_eq!(expand_record_name("", "swishx.com").unwrap(), "swishx.com.");
-        assert_eq!(
-            expand_record_name("_dmarc", "swishx.com").unwrap(),
-            "_dmarc.swishx.com."
+            expand_record_name("@", "example.com.").unwrap(),
+            "example.com."
         );
         assert_eq!(
-            expand_record_name("api.swishx.com", "swishx.com").unwrap(),
-            "api.swishx.com."
+            expand_record_name("", "example.com").unwrap(),
+            "example.com."
         );
         assert_eq!(
-            expand_record_name("API.SWISHX.COM.", "swishx.com").unwrap(),
-            "api.swishx.com."
+            expand_record_name("_dmarc", "example.com").unwrap(),
+            "_dmarc.example.com."
         );
         assert_eq!(
-            expand_record_name("*", "swishx.com").unwrap(),
-            "*.swishx.com."
+            expand_record_name("api.example.com", "example.com").unwrap(),
+            "api.example.com."
         );
-        assert!(expand_record_name("other.org.", "swishx.com").is_err());
-        assert!(expand_record_name("--flag", "swishx.com").is_err());
+        assert_eq!(
+            expand_record_name("API.EXAMPLE.COM.", "example.com").unwrap(),
+            "api.example.com."
+        );
+        assert_eq!(
+            expand_record_name("*", "example.com").unwrap(),
+            "*.example.com."
+        );
+        assert!(expand_record_name("other.org.", "example.com").is_err());
+        assert!(expand_record_name("--flag", "example.com").is_err());
     }
 
     #[test]
     fn unescapes_route53_octal_wildcards() {
-        assert_eq!(unescape_route53_name(r"\052.swishx.com."), "*.swishx.com.");
-        assert_eq!(unescape_route53_name("swishx.com."), "swishx.com.");
+        assert_eq!(
+            unescape_route53_name(r"\052.example.com."),
+            "*.example.com."
+        );
+        assert_eq!(unescape_route53_name("example.com."), "example.com.");
     }
 
     #[test]
@@ -910,7 +916,7 @@ mod tests {
         assert_eq!(batch["Changes"][0]["Action"], "UPSERT");
         assert_eq!(
             batch["Changes"][0]["ResourceRecordSet"]["Name"],
-            "swishx.com."
+            "example.com."
         );
         assert_eq!(batch["Changes"][0]["ResourceRecordSet"]["Type"], "TXT");
         assert_eq!(batch["Changes"][0]["ResourceRecordSet"]["TTL"], 300);
@@ -959,7 +965,7 @@ mod tests {
             "HostedZones": [
                 {
                     "Id": "/hostedzone/Z2222222222",
-                    "Name": "swishx.com.",
+                    "Name": "shop.example.com.",
                     "Config": { "Comment": "Production", "PrivateZone": false },
                     "ResourceRecordSetCount": 14
                 },
@@ -978,13 +984,13 @@ mod tests {
         assert!(all.zones[0].private);
         assert_eq!(all.zones[0].comment, None);
         assert_eq!(all.zones[1].id, "Z2222222222");
-        assert_eq!(all.zones[1].name, "swishx.com");
+        assert_eq!(all.zones[1].name, "shop.example.com");
         assert_eq!(all.zones[1].comment.as_deref(), Some("Production"));
 
         let records_json = json!({
             "ResourceRecordSets": [
                 {
-                    "Name": "swishx.com.",
+                    "Name": "example.com.",
                     "Type": "TXT",
                     "TTL": 300,
                     "ResourceRecords": [
@@ -992,7 +998,7 @@ mod tests {
                     ]
                 },
                 {
-                    "Name": "\\052.swishx.com.",
+                    "Name": "\\052.example.com.",
                     "Type": "A",
                     "AliasTarget": {
                         "DNSName": "d111111.cloudfront.net.",
@@ -1005,11 +1011,11 @@ mod tests {
         let parsed_records: ListRecordSetsResp = serde_json::from_value(records_json).unwrap();
         let filtered = filter_record_sets(
             parsed_records.resource_record_sets,
-            Some("*.swishx.com."),
+            Some("*.example.com."),
             Some("A"),
         );
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].name, "*.swishx.com");
+        assert_eq!(filtered[0].name, "*.example.com");
         assert_eq!(filtered[0].kind, "A");
         assert_eq!(
             filtered[0].alias.as_ref().map(|a| a.dns_name.as_str()),
@@ -1022,7 +1028,7 @@ mod tests {
         let target = Target::named("prod");
         let zone = sample_zone();
         let prepared = PreparedUpsert {
-            fqdn: "swishx.com.".into(),
+            fqdn: "example.com.".into(),
             record_type: "TXT".into(),
             ttl: 300,
             values: vec![
@@ -1032,7 +1038,7 @@ mod tests {
             comment: None,
         };
         let existing = RecordSetSummary {
-            name: "swishx.com".into(),
+            name: "example.com".into(),
             kind: "TXT".into(),
             ttl: Some(300),
             values: vec!["\"v=spf1 ~all\"".into()],
@@ -1045,8 +1051,8 @@ mod tests {
         assert_eq!(proposal["header"], "Route 53 DNS change");
         let text = proposal["text"].as_str().unwrap();
         assert!(text.contains("Profile: prod"));
-        assert!(text.contains("Zone: swishx.com (Z0123456789ABCDEF, public)"));
-        assert!(text.contains("UPSERT TXT swishx.com. (TTL 300s)"));
+        assert!(text.contains("Zone: example.com (Z0123456789ABCDEF, public)"));
+        assert!(text.contains("UPSERT TXT example.com. (TTL 300s)"));
         assert!(text.contains("Replaces existing TXT record set (TTL 300s, 1 value):"));
         assert_eq!(proposal["choices"][0]["does"], "approve");
         assert_eq!(proposal["choices"][1]["does"], "decline");

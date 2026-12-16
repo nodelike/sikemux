@@ -104,7 +104,14 @@ impl Workspaces {
             if provider_changed && agent.profile_id.is_none() {
                 if let Some(id) = remembered.get(&agent.provider) {
                     let book = saved.accounts.clone().unwrap_or_default();
-                    if by_hand(&agent.provider) || book.can_keep(&agent.provider, id, &agent.cwd) {
+                    if by_hand(&agent.provider)
+                        || sikemux_agents::agent_accounts::can_keep(
+                            &book,
+                            &agent.provider,
+                            id,
+                            &agent.cwd,
+                        )
+                    {
                         agent.profile_id = Some(id.clone());
                     }
                 }
@@ -304,6 +311,23 @@ impl Workspaces {
             .collect()
     }
 
+    /// Each worker's lead, including recently closed workers kept in the workspace record.
+    pub fn agent_leads_including_closed(&self) -> HashMap<String, String> {
+        let published = self.published.locked();
+        let mut leads: HashMap<String, String> = published
+            .saved
+            .closed
+            .iter()
+            .filter_map(|agent| Some((agent.id.clone(), agent.lead.clone()?)))
+            .collect();
+        for kept in &published.saved.agents {
+            if let Some(lead) = &kept.agent.lead {
+                leads.insert(kept.agent.id.clone(), lead.clone());
+            }
+        }
+        leads
+    }
+
     /// The agent each one is listed under, by its id: a worker's lead, a side chat's main chat.
     pub fn agent_parents(&self) -> HashMap<String, String> {
         let published = self.published.locked();
@@ -355,13 +379,21 @@ impl Workspaces {
         let lead = started_by.and_then(|lead| self.agent(lead));
         let project = match &lead {
             Some(lead) => lead.project.clone(),
-            None => match self.project_for(&launch.cwd) {
-                Ok(project) => project,
-                Err(error) => {
-                    eprintln!("sikemux core: a chat that started was not kept: {error}");
+            None => {
+                let resolved = self.project_of(&launch.cwd);
+                if is_managed_host_mirror(&launch.cwd)
+                    || is_managed_host_mirror(Path::new(&resolved))
+                {
                     return;
                 }
-            },
+                match self.project_for(&launch.cwd) {
+                    Ok(project) => project,
+                    Err(error) => {
+                        eprintln!("sikemux core: a chat that started was not kept: {error}");
+                        return;
+                    }
+                }
+            }
         };
         let profile_id = launcher
             .map(LauncherId::parse)
@@ -776,6 +808,19 @@ pub fn retitle(core: &Core, agent_id: &str, title: Option<String>, stand_in: boo
     if let Some(title) = title {
         if core.workspaces().note_title(agent_id, &title, stand_in) {
             (core.workspace_above().title_moved)(core);
+        } else if !stand_in
+            && core.workspaces().agent(agent_id).is_none()
+            && core.names().get(agent_id).is_some()
+        {
+            let trimmed = title.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('/')
+                && !sikemux_fold::is_envelope_title(trimmed)
+            {
+                core.names()
+                    .note_look(agent_id, None, Some(trimmed.to_owned()));
+                (core.workspace_above().title_moved)(core);
+            }
         }
         if let Some(own) = core.workspaces().own_title(agent_id).filter(|_| !stand_in) {
             (core.workspace_above().chat_titled)(core, agent_id, &own);

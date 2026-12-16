@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use sikemux_corekit::accounts::protocol::StashLink;
-use sikemux_corekit::accounts::protocol::StashTaken;
-use sikemux_corekit::accounts::protocol::{StashItem, StashKind};
+use sikemux_accounts::protocol::StashLink;
+use sikemux_accounts::protocol::StashTaken;
+use sikemux_accounts::protocol::{StashItem, StashKind};
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
@@ -24,8 +24,6 @@ pub struct StashKept {
 pub struct AttachStashParams {
     pub id: String,
     pub agent_id: String,
-    /// False when the app keeps its own draft: the item's file is only kept here, and the app
-    /// adds it to its message and marks the item used once it is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
 }
@@ -34,10 +32,8 @@ pub struct AttachStashParams {
 #[serde(rename_all = "camelCase")]
 pub struct AttachedStash {
     pub agent_id: String,
-    /// Where the item's file was kept on this host, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
-    /// Where each of the item's files was kept: its own, or a prompt's.
     pub paths: Vec<PathBuf>,
 }
 
@@ -71,7 +67,6 @@ pub struct ListParams {
     pub cursor: Option<String>,
 }
 
-/// The stash as the apps draw it: none while this host is signed out.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShownStash {
@@ -82,17 +77,12 @@ pub struct ShownStash {
     pub seen_at: Option<String>,
 }
 
-/// An item as the server keeps it, with what apps draw a text or prompt by: its `words`, its
-/// text with the links to pages taken out, and the state of each pull request or issue it
-/// links to.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShownStashItem {
     #[serde(flatten)]
     pub item: StashItem,
-    /// What it is called: its page's title, its text's first line, or its file's name.
     pub title: String,
-    /// It was stashed since the person last looked, on any device.
     pub fresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<ShownStashLink>>,
@@ -108,7 +98,6 @@ pub struct ShownStashLink {
     pub state: Option<String>,
 }
 
-/// What an item is called: its page's title, its text's first line, or its file's name.
 pub fn title(item: &StashItem) -> String {
     fn text(said: &Option<String>) -> Option<&str> {
         said.as_deref()
@@ -125,10 +114,64 @@ pub fn title(item: &StashItem) -> String {
                 })
                 .to_owned()
         }),
-        StashKind::Text | StashKind::Prompt => {
+        StashKind::Text => {
             text(&item.text).map(|text| text.lines().next().unwrap_or(text).to_owned())
         }
+        StashKind::Prompt => text(&item.text)
+            .map(|text| text.lines().next().unwrap_or(text).to_owned())
+            .or_else(|| {
+                let files = item.attachments.as_deref()?;
+                files
+                    .iter()
+                    .find_map(|file| text(&file.name).map(str::to_owned))
+                    .or_else(|| match files.len() {
+                        0 => None,
+                        1 => Some("1 file".to_owned()),
+                        n => Some(format!("{n} files")),
+                    })
+            }),
         _ => text(&item.name).map(str::to_owned),
     }
     .unwrap_or_else(|| "Untitled".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_item(kind: StashKind) -> StashItem {
+        StashItem {
+            id: "item_1".into(),
+            kind,
+            url: None,
+            text: None,
+            links: None,
+            note: None,
+            name: None,
+            mime: None,
+            size: None,
+            preview: None,
+            target: None,
+            attachments: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            taken_at: None,
+            from_device: None,
+        }
+    }
+
+    #[test]
+    fn prompt_title_falls_back_to_attachment_name_when_text_is_empty() {
+        let mut audio = empty_item(StashKind::File);
+        audio.name = Some("Dushyant recording.mp3".into());
+        audio.mime = Some("audio/mpeg".into());
+
+        let mut prompt = empty_item(StashKind::Prompt);
+        prompt.text = Some(String::new());
+        prompt.attachments = Some(vec![audio]);
+
+        assert_eq!(title(&prompt), "Dushyant recording.mp3");
+
+        prompt.text = Some("Transcribe this\nsecond line".into());
+        assert_eq!(title(&prompt), "Transcribe this");
+    }
 }

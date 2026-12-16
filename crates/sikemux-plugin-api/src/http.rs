@@ -316,14 +316,31 @@ impl<S: Service> Http<S> {
         request: RequestBuilder,
         read: Read,
     ) -> Result<Answer, ServiceError<S>> {
+        self.exchange_in(account, "", request, read).await
+    }
+
+    /// Like `exchange`, scoped to one named rate-limit bucket (such as GitHub's `core` or `search`).
+    pub async fn exchange_in(
+        &self,
+        account: &str,
+        bucket: &str,
+        request: RequestBuilder,
+        read: Read,
+    ) -> Result<Answer, ServiceError<S>> {
         let mut request = request;
         let mut waited = false;
         loop {
-            self.check(account)?;
+            self.check_in(account, bucket)?;
             let again = request.try_clone().filter(|_| !waited);
             let mut answer = self.ask(request, read).await?;
             let pause = self.limits.as_ref().and_then(|limits| {
-                limits.short_wait(account, answer.status, &answer.headers, &answer.bytes)
+                limits.short_wait(
+                    account,
+                    bucket,
+                    answer.status,
+                    &answer.headers,
+                    &answer.bytes,
+                )
             });
             match (pause, again) {
                 (Some(pause), Some(retry)) => {
@@ -332,8 +349,13 @@ impl<S: Service> Http<S> {
                     request = retry;
                 }
                 _ => {
-                    answer.spent =
-                        self.observe(account, answer.status, &answer.headers, &answer.bytes);
+                    answer.spent = self.observe_in(
+                        account,
+                        bucket,
+                        answer.status,
+                        &answer.headers,
+                        &answer.bytes,
+                    );
                     return Ok(answer);
                 }
             }
@@ -342,9 +364,14 @@ impl<S: Service> Http<S> {
 
     /// Refuses a request while `account`'s limit is spent.
     pub fn check(&self, account: &str) -> Result<(), ServiceError<S>> {
+        self.check_in(account, "")
+    }
+
+    /// Refuses a request while `account`'s limit in `bucket` is spent.
+    pub fn check_in(&self, account: &str, bucket: &str) -> Result<(), ServiceError<S>> {
         self.limits
             .as_ref()
-            .map_or(Ok(()), |limits| limits.check(account))
+            .map_or(Ok(()), |limits| limits.check(account, bucket))
     }
 
     /// Keeps what an answer says of the limit, and says how long to hold off if it is spent.
@@ -355,17 +382,39 @@ impl<S: Service> Http<S> {
         headers: &HeaderMap,
         body: &[u8],
     ) -> Option<u64> {
+        self.observe_in(account, "", status, headers, body)
+    }
+
+    /// Keeps what an answer says of `bucket`'s limit, and says how long to hold off if it is spent.
+    pub fn observe_in(
+        &self,
+        account: &str,
+        bucket: &str,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Option<u64> {
         self.limits
             .as_ref()
-            .and_then(|limits| limits.observe(account, status, headers, body))
+            .and_then(|limits| limits.observe(account, bucket, status, headers, body))
     }
 
     /// What a refused answer that was not read yet means, such as a file's.
     pub async fn refusal(&self, account: &str, response: Response) -> ServiceError<S> {
+        self.refusal_in(account, "", response).await
+    }
+
+    /// Like `refusal`, recording any rate limit under `bucket`.
+    pub async fn refusal_in(
+        &self,
+        account: &str,
+        bucket: &str,
+        response: Response,
+    ) -> ServiceError<S> {
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = read_body(response, MAX_ANSWER).await.unwrap_or_default();
-        let spent = self.observe(account, status, &headers, &bytes);
+        let spent = self.observe_in(account, bucket, status, &headers, &bytes);
         S::refused(status, &bytes, spent)
     }
 }
@@ -439,6 +488,14 @@ pub fn quoted(body: &[u8]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+pub fn said_json(body: &[u8], extract: impl FnOnce(&Value) -> Option<String>) -> Option<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(extract)
+        .or_else(|| quoted(body))
+}
+
 /// A service whose calls name only a folder and a path: a session comes from
 /// the folder, and from that its address and its credential.
 pub trait Api: Service {
@@ -453,6 +510,12 @@ pub trait Api: Service {
 
     /// Each account has a rate limit of its own.
     fn account(session: &Self::Session) -> &str;
+
+    /// Which separate rate-limit bucket a request to `path` spends from, when
+    /// the service keeps more than one.
+    fn limit_bucket(_path: &str) -> &'static str {
+        ""
+    }
 
     /// A request to `path` with the session's address and credential.
     fn request(
@@ -505,7 +568,9 @@ impl<A: Api> Calls<A> {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let answer = http.exchange(A::account(session), request, read).await?;
+        let answer = http
+            .exchange_in(A::account(session), A::limit_bucket(path), request, read)
+            .await?;
         if answer.status == StatusCode::UNAUTHORIZED {
             A::turned_down(session).await;
         }
@@ -612,13 +677,189 @@ impl<A: Api> Calls<A> {
             .header(reqwest::header::CONTENT_TYPE, kind)
             .body(bytes);
         let answer = http
-            .exchange(A::account(&session), request, Read::ALL)
+            .exchange_in(
+                A::account(&session),
+                A::limit_bucket(path),
+                request,
+                Read::ALL,
+            )
             .await?;
         if answer.status == StatusCode::UNAUTHORIZED {
             A::turned_down(&session).await;
         }
         answer.succeeded()?.parsed()
     }
+
+    pub async fn get_page<T: DeserializeOwned>(
+        &self,
+        data_dir: &Path,
+        path: &str,
+        query: &[(&str, String)],
+        page: u32,
+        per_page: u32,
+        paging: Paging,
+    ) -> Result<Page<T>, ServiceError<A>> {
+        let page = page.max(1);
+        let mut query = query.to_vec();
+        query.push(("page", page.to_string()));
+        match paging {
+            Paging::Limit {
+                max,
+                param,
+                total_header,
+            } => {
+                let per_page = per_page.clamp(1, max);
+                query.push((param, per_page.to_string()));
+                let answer = self
+                    .fetch(data_dir, Method::GET, path, &query, None)
+                    .await?;
+                let items: Vec<T> = answer.parsed()?;
+                let total = header_u64(&answer.headers, total_header);
+                Ok(Page {
+                    next: next_page(page, per_page, items.len(), total),
+                    items,
+                    total,
+                })
+            }
+            Paging::Headers { max } => {
+                query.push(("per_page", per_page.clamp(1, max).to_string()));
+                let answer = self
+                    .fetch(data_dir, Method::GET, path, &query, None)
+                    .await?;
+                Ok(Page {
+                    items: answer.parsed()?,
+                    next: header_u64(&answer.headers, "x-next-page").map(|next| next as u32),
+                    total: header_u64(&answer.headers, "x-total"),
+                })
+            }
+        }
+    }
+
+    pub async fn get_all<T: DeserializeOwned>(
+        &self,
+        data_dir: &Path,
+        path: &str,
+        query: &[(&str, String)],
+        max_pages: u32,
+        paging: Paging,
+    ) -> Result<Vec<T>, ServiceError<A>> {
+        let per_page = match paging {
+            Paging::Limit { max, .. } | Paging::Headers { max } => max,
+        };
+        collect_pages(1, max_pages, |page| async move {
+            let found: Page<T> = self
+                .get_page(data_dir, path, query, page, per_page, paging)
+                .await?;
+            let next = match paging {
+                Paging::Limit { .. } => found.next,
+                Paging::Headers { .. } => found.next.filter(|next| *next > page),
+            };
+            Ok((found.items, next))
+        })
+        .await
+    }
+
+    pub async fn get_all_numbered<P: DeserializeOwned, T>(
+        &self,
+        data_dir: &Path,
+        path: &str,
+        query: &[(&str, String)],
+        per_page: usize,
+        max_pages: u32,
+        items: impl Fn(P) -> Vec<T>,
+    ) -> Result<Vec<T>, ServiceError<A>> {
+        let items = &items;
+        collect_pages(1, max_pages, |page: u32| {
+            let mut paged = query.to_vec();
+            paged.push(("per_page", per_page.to_string()));
+            paged.push(("page", page.to_string()));
+            async move {
+                let batch = items(self.get::<P>(data_dir, path, &paged).await?);
+                let next = (batch.len() >= per_page).then_some(page + 1);
+                Ok((batch, next))
+            }
+        })
+        .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Paging {
+    Limit {
+        max: u32,
+        param: &'static str,
+        total_header: &'static str,
+    },
+    Headers {
+        max: u32,
+    },
+}
+
+#[derive(Clone)]
+pub struct TokenSession<A> {
+    pub account: A,
+    pub token: String,
+}
+
+impl<A: crate::store::Account> TokenSession<A> {
+    pub async fn load<C, S>(
+        data_dir: &Path,
+        name: Option<&str>,
+        tokens: &crate::store::Held<String>,
+        keychain: crate::store::Secrets,
+        entry: impl FnOnce(&A) -> String,
+    ) -> Result<Self, ServiceError<S>>
+    where
+        C: crate::store::Accounts<Account = A> + DeserializeOwned + Default,
+        S: 'static,
+    {
+        let account = crate::store::load::<C>(data_dir)?
+            .account(name)
+            .cloned()
+            .ok_or(ServiceError::Unconfigured)?;
+        let token = tokens
+            .secret(keychain, account.id(), entry(&account))
+            .await?;
+        Ok(Self { account, token })
+    }
+
+    pub async fn current<C, S>(
+        data_dir: &Path,
+        tokens: &crate::store::Held<String>,
+        keychain: crate::store::Secrets,
+        entry: impl FnOnce(&A) -> String,
+    ) -> Result<Self, ServiceError<S>>
+    where
+        C: crate::store::Accounts<Account = A> + DeserializeOwned + Default,
+        S: 'static,
+    {
+        Self::load::<C, S>(
+            data_dir,
+            crate::account::chosen().as_deref(),
+            tokens,
+            keychain,
+            entry,
+        )
+        .await
+    }
+}
+
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next: Option<u32>,
+    pub total: Option<u64>,
+}
+
+pub fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+pub fn next_page(page: u32, per_page: u32, got: usize, total: Option<u64>) -> Option<u32> {
+    let more = match total {
+        Some(total) => u64::from(page) * u64::from(per_page) < total,
+        None => got >= per_page as usize,
+    };
+    (more && got > 0).then_some(page + 1)
 }
 
 #[derive(Debug)]

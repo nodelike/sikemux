@@ -245,8 +245,8 @@ fn resolve(data_dir: &Path, input: &ThreadRef) -> SlackResult<(Option<String>, S
             ts,
             thread_ts,
         } = text::parse_link(link)?;
-        let workspace = config::load(data_dir)?
-            .by_domain(&domain)
+        let config = config::load(data_dir)?;
+        let workspace = config::by_domain(&config, &domain)
             .map(|workspace| workspace.id.clone())
             .ok_or_else(|| {
                 SlackError::NotFound(format!(

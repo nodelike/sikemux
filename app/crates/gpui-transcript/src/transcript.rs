@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use crate::draw::{LayoutBudget, Pen, Style};
-use crate::find::{ranges_in, FoundChanged, Hit, Query};
+use crate::find::{FoundChanged, Hit, PreparedQuery, Query};
 use crate::markdown::{Markdown, Passage};
 use crate::select::{
     edge_step, picked, spot_at, word_at, Key, Mark, Place, RowHit, Selecting, Shown, Span, Spot,
@@ -130,6 +130,10 @@ pub struct Transcript<R: Row> {
     query: Option<Query>,
     hits: Vec<Hit>,
     current: usize,
+    /// Stable identity of the active match so prepending/streaming rows never shifts selection.
+    anchor: Option<FindAnchor>,
+    /// Whether the current query has already landed on its initial match or been navigated.
+    landed: bool,
     stale: Stale,
     /// The place found the reader stepped to, while it is brought into view.
     chasing: Option<Chase>,
@@ -155,6 +159,20 @@ const RISE: Duration = Duration::from_millis(200);
 const RISE_FROM: Pixels = px(10.);
 /// More rows than this arriving at once are a transcript filling in, which just shows.
 const MOST_RISING: usize = 2;
+
+/// Stable identity of a match in the transcript, independent of volatile row/hit indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FindAnchor {
+    row: SharedString,
+    doc: DocKey,
+    nth: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DocKey {
+    Named(SharedString),
+    Index(usize),
+}
 
 /// Bringing a place found into view, over the frames it takes its row to be laid out and
 /// its block drawn.
@@ -248,6 +266,8 @@ impl<R: Row> Transcript<R> {
             query: None,
             hits: Vec::new(),
             current: 0,
+            anchor: None,
+            landed: false,
             stale: Stale::None,
             chasing: None,
             layout_budget: Rc::default(),
@@ -267,6 +287,12 @@ impl<R: Row> Transcript<R> {
             return;
         }
         self.hits.clear();
+        self.anchor = None;
+        self.pending = None;
+        self.landed = false;
+        if self.lit.is_none() {
+            self.chasing = None;
+        }
         (self.query, self.current, self.stale) = (query, 0, Stale::All);
         cx.notify();
     }
@@ -282,6 +308,8 @@ impl<R: Row> Transcript<R> {
         } else {
             (self.current + total - 1) % total
         };
+        self.anchor = self.anchor_for(self.current);
+        self.landed = true;
         self.reveal();
         cx.emit(FoundChanged);
         cx.notify();
@@ -319,15 +347,66 @@ impl<R: Row> Transcript<R> {
     /// found in that doc.
     pub fn found_at(&self) -> Option<(&str, &str, usize)> {
         let hit = self.hits.get(self.current)?;
-        let (row, doc) = (hit.at.0, hit.at.1);
+        let (row_ix, doc) = (hit.at.0, hit.at.1);
+        let first = self.hits.partition_point(|h| h.at.0 < row_ix);
         let nth = self
             .hits
+            .get(first..self.current)
+            .unwrap_or_default()
             .iter()
-            .take(self.current)
-            .filter(|before| before.at.0 == row && before.at.1 == doc)
+            .filter(|before| before.at.0 == row_ix && before.at.1 == doc)
             .count();
-        let row = self.rows.get(row)?;
+        let row = self.rows.get(row_ix)?;
         Some((row.id(), row.doc_name(doc)?, nth))
+    }
+
+    fn anchor_for(&self, at: usize) -> Option<FindAnchor> {
+        let hit = self.hits.get(at)?;
+        let (row_ix, doc_ix) = (hit.at.0, hit.at.1);
+        let first = self.hits.partition_point(|h| h.at.0 < row_ix);
+        let nth = self
+            .hits
+            .get(first..at)
+            .unwrap_or_default()
+            .iter()
+            .filter(|before| before.at.0 == row_ix && before.at.1 == doc_ix)
+            .count();
+        let row = self.rows.get(row_ix)?;
+        let doc = match row.doc_name(doc_ix) {
+            Some(name) => DocKey::Named(name.to_owned().into()),
+            None => DocKey::Index(doc_ix),
+        };
+        Some(FindAnchor {
+            row: row.id().to_owned().into(),
+            doc,
+            nth,
+        })
+    }
+
+    fn index_of(&self, anchor: &FindAnchor) -> Option<usize> {
+        let ix = self.position(&anchor.row)?;
+        let row = self.rows.get(ix)?;
+        let doc = match &anchor.doc {
+            DocKey::Named(name) => row.doc_named(name)?,
+            DocKey::Index(doc_ix) => *doc_ix,
+        };
+        let from = self.hits.partition_point(|hit| hit.at.0 < ix);
+        let mut seen = 0;
+        let mut last_in_doc = None;
+        for (offset, hit) in self.hits.get(from..).unwrap_or_default().iter().enumerate() {
+            if hit.at.0 != ix {
+                break;
+            }
+            if hit.at.1 == doc {
+                let at = from + offset;
+                if seen == anchor.nth {
+                    return Some(at);
+                }
+                seen += 1;
+                last_in_doc = Some(at);
+            }
+        }
+        last_in_doc
     }
 
     /// Whether the rows hold `row` now.
@@ -344,6 +423,12 @@ impl<R: Row> Transcript<R> {
         nth: usize,
         cx: &mut Context<Self>,
     ) {
+        self.anchor = Some(FindAnchor {
+            row: row.clone(),
+            doc: DocKey::Named(doc.clone()),
+            nth,
+        });
+        self.landed = true;
         self.pending = Some((row, doc, nth));
         cx.notify();
     }
@@ -360,15 +445,26 @@ impl<R: Row> Transcript<R> {
         let Some(doc) = doc else {
             return;
         };
-        let in_doc: Vec<usize> = self
-            .hits
-            .iter()
-            .enumerate()
-            .filter(|(_, hit)| hit.at.0 == ix && hit.at.1 == doc)
-            .map(|(at, _)| at)
-            .collect();
-        if let Some(&hit) = in_doc.get(nth).or(in_doc.last()) {
+        let from = self.hits.partition_point(|hit| hit.at.0 < ix);
+        let mut seen = 0;
+        let mut target = None;
+        for (offset, hit) in self.hits.get(from..).unwrap_or_default().iter().enumerate() {
+            if hit.at.0 != ix {
+                break;
+            }
+            if hit.at.1 == doc {
+                let at = from + offset;
+                target = Some(at);
+                if seen == nth {
+                    break;
+                }
+                seen += 1;
+            }
+        }
+        if let Some(hit) = target {
             self.current = hit;
+            self.anchor = self.anchor_for(hit);
+            self.landed = true;
             self.reveal();
             cx.emit(FoundChanged);
         }
@@ -389,6 +485,21 @@ impl<R: Row> Transcript<R> {
     pub fn settled(&mut self, cx: &mut Context<Self>) -> &[R] {
         self.apply(cx);
         &self.rows
+    }
+
+    /// Brings row `row` into view, when held.
+    pub fn show_row(&mut self, row: &str, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self.position(row) else {
+            return false;
+        };
+        self.chasing = None;
+        self.lit = None;
+        self.list.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+        true
     }
 
     /// Brings `passages` of doc `doc` of row `row` into view and marks them for a moment.
@@ -554,7 +665,9 @@ impl<R: Row> Transcript<R> {
         let Some(query) = &self.query else {
             return;
         };
+        let prepared = PreparedQuery::new(query);
         let was = self.hits.len();
+        let prev_current = self.current;
         let whole = matches!(stale, Stale::All);
         match stale {
             Stale::None => return,
@@ -563,7 +676,7 @@ impl<R: Row> Transcript<R> {
                     .rows
                     .iter()
                     .enumerate()
-                    .flat_map(|(ix, row)| hits_in(row, ix, query))
+                    .flat_map(|(ix, row)| hits_in(row, ix, &prepared))
                     .collect();
             }
             Stale::Rows(rows) => {
@@ -573,16 +686,31 @@ impl<R: Row> Transcript<R> {
                     };
                     let from = self.hits.partition_point(|hit| hit.at.0 < ix);
                     let to = self.hits.partition_point(|hit| hit.at.0 <= ix);
-                    let found = hits_in(row, ix, query);
+                    let found = hits_in(row, ix, &prepared);
                     self.hits.splice(from..to, found);
                 }
             }
         }
-        self.current = self.current.min(self.hits.len().saturating_sub(1));
-        if was == 0 && !self.hits.is_empty() {
+        if self.hits.is_empty() {
+            self.current = 0;
+        } else if self.pending.is_some() {
+            self.current = self.current.min(self.hits.len() - 1);
+        } else if let Some(anchored) = self.anchor.as_ref().and_then(|a| self.index_of(a)) {
+            self.current = anchored;
+            if self.lit.is_none() {
+                if let (Some(chase), Some(hit)) = (self.chasing.as_mut(), self.hits.get(anchored)) {
+                    chase.hit = hit.clone();
+                }
+            }
+        } else if !self.landed {
+            self.current = self.hits.len() - 1;
+            self.anchor = self.anchor_for(self.current);
+            self.landed = true;
             self.reveal();
+        } else {
+            self.current = self.current.min(self.hits.len() - 1);
         }
-        if whole || was != self.hits.len() {
+        if whole || was != self.hits.len() || prev_current != self.current {
             cx.emit(FoundChanged);
         }
     }
@@ -1152,24 +1280,28 @@ impl<R: Row> Render for Transcript<R> {
                         .collect(),
                     span,
                     shown: this.shown.clone(),
-                    hits: this
-                        .hits
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, hit)| hit.at.0 == ix)
-                        .map(|(at, hit)| {
-                            let (_, doc, block, n) = hit.at;
-                            RowHit {
-                                text: (doc, block, n),
-                                range: hit.range.clone(),
-                                mark: match at == this.current {
-                                    true => Mark::Current,
-                                    false => Mark::Found,
-                                },
-                            }
-                        })
-                        .chain(this.lit_in(row.id()))
-                        .collect(),
+                    hits: {
+                        let from = this.hits.partition_point(|hit| hit.at.0 < ix);
+                        this.hits
+                            .get(from..)
+                            .unwrap_or_default()
+                            .iter()
+                            .take_while(|hit| hit.at.0 == ix)
+                            .enumerate()
+                            .map(|(offset, hit)| {
+                                let (_, doc, block, n) = hit.at;
+                                RowHit {
+                                    text: (doc, block, n),
+                                    range: hit.range.clone(),
+                                    mark: match from + offset == this.current {
+                                        true => Mark::Current,
+                                        false => Mark::Found,
+                                    },
+                                }
+                            })
+                            .chain(this.lit_in(row.id()))
+                            .collect()
+                    },
                     budget: this.layout_budget.clone(),
                 });
                 let pen = Pen::selecting(this.style.clone(), selecting).within(width);
@@ -1261,7 +1393,7 @@ impl<R: Row> Render for Transcript<R> {
 }
 
 /// Every place `query` is found in row `ix`, in reading order.
-fn hits_in<R: Row>(row: &R, ix: usize, query: &Query) -> Vec<Hit> {
+fn hits_in<R: Row>(row: &R, ix: usize, query: &PreparedQuery) -> Vec<Hit> {
     let mut hits = Vec::new();
     for (doc, markdown) in row.docs().into_iter().enumerate() {
         if !row.findable(doc) {
@@ -1269,7 +1401,7 @@ fn hits_in<R: Row>(row: &R, ix: usize, query: &Query) -> Vec<Hit> {
         }
         for block in 0..markdown.blocks().len() {
             for (n, text) in (1..).zip(markdown.texts(block)) {
-                hits.extend(ranges_in(&text, query).into_iter().map(|range| Hit {
+                hits.extend(query.ranges_in(&text).into_iter().map(|range| Hit {
                     at: (ix, doc, block, n),
                     range,
                 }));

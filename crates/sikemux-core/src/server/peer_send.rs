@@ -2,7 +2,7 @@
 //! forwarded asks, standalone artifacts, secret-scrubbed chat snapshots, and screenshots, with
 //! an automatic persistent outbox for asleep teammate hosts.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -11,16 +11,17 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sikemux_accounts::peer::{
+    ForwardedAskAction, ForwardedAskPayload, ForwardedAskReplyPayload, ForwardedPageBlob,
+    ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerHear, PeerSay, WorkRequestMode,
+    WorkRequestPayload, WorkStatusPayload, PEER_ALPN,
+};
 use sikemux_calls::baton::{BatonResumed, ResumeBatonParams};
 use sikemux_calls::harness::{PageSender, ReceivedKind};
 use sikemux_calls::send_teammate::{
     CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
-    SendArtifactParams, SendBackAskParams, SendChatParams, SendDeliveryResult,
+    SendArtifactParams, SendBackAskParams, SendChatParams, SendDeliveryResult, SendHtmlParams,
     SendScreenshotParams, SendTargetsParams, SendTeammateTarget,
-};
-use sikemux_corekit::peer::{
-    ForwardedAskAction, ForwardedAskPayload, ForwardedAskReplyPayload, ForwardedPageBlob,
-    ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerHear, PeerSay, PEER_ALPN,
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
@@ -55,26 +56,86 @@ const MAX_ARTIFACT_BYTES: usize = 12 * 1024 * 1024;
 const MAX_SCREENSHOT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_ASK_PICTURE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ASK_PAGES: usize = 4;
+const MAX_PENDING_WORK: usize = 128;
+const MAX_TRACKED_WORK: usize = 256;
+const MAX_OUTBOUND_WORK: usize = 128;
+const AGENT_PEER_WINDOW_MS: u64 = 10 * 60 * 1000;
+const MAX_AGENT_PEER_PER_AGENT: usize = 8;
+const MAX_AGENT_PEER_GLOBAL: usize = 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
-enum QueuedKind {
+pub(crate) enum QueuedKind {
     ForwardAsk { ask: Box<ForwardedAskPayload> },
     CancelForwardedAsk { forward_id: String },
     GiveItem { item: Box<GiveItemPayload> },
     CancelGivenItem { item_id: String },
+    WorkRequest { request: Box<WorkRequestPayload> },
+    WorkStatus { status: Box<WorkStatusPayload> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct OutboxEntry {
-    id: String,
-    org: String,
-    member: String,
+pub(crate) struct OutboxEntry {
+    pub(crate) id: String,
+    pub(crate) org: String,
+    pub(crate) member: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    hosts: Vec<String>,
-    created_at: u64,
-    payload: QueuedKind,
+    pub(crate) hosts: Vec<String>,
+    pub(crate) created_at: u64,
+    pub(crate) payload: QueuedKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingWorkRequest {
+    pub(crate) request_id: String,
+    pub(crate) org: String,
+    pub(crate) member: String,
+    pub(crate) member_name: String,
+    pub(crate) sender_host: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) details: String,
+    pub(crate) target_project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) from_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) page_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files: Vec<String>,
+    pub(crate) created_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TrackedWorkTask {
+    pub(crate) project: String,
+    pub(crate) task_id: u64,
+    pub(crate) request_id: String,
+    pub(crate) org: String,
+    pub(crate) member: String,
+    pub(crate) member_name: String,
+    pub(crate) sender_host: String,
+    pub(crate) title: String,
+    pub(crate) mode: WorkRequestMode,
+    #[serde(default)]
+    pub(crate) done_sent: bool,
+    pub(crate) created_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OutboundWorkRequest {
+    pub(crate) request_id: String,
+    pub(crate) org: String,
+    pub(crate) member: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) from_agent: Option<String>,
+    pub(crate) created_at: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -85,6 +146,43 @@ struct StoredOutbox {
     /// Tracks recently delivered given items (`item_id -> (org, member, hosts)`) for 3s Undo.
     #[serde(default)]
     recent_given: Vec<RecentGiven>,
+    /// Incoming teammate work requests awaiting Story Deck triage.
+    #[serde(default)]
+    pending_work: Vec<PendingWorkRequest>,
+    /// Accepted work requests linked to local board tasks so Done sends a status ping back.
+    #[serde(default)]
+    tracked_work: Vec<TrackedWorkTask>,
+    /// Outbound work requests sent by this host (tracks originating agent for status callbacks).
+    #[serde(default)]
+    outbound_work: Vec<OutboundWorkRequest>,
+}
+
+#[derive(Default)]
+struct AgentPeerRateLimiter {
+    per_agent: HashMap<String, Vec<u64>>,
+    global: Vec<u64>,
+}
+
+impl AgentPeerRateLimiter {
+    fn check_and_record(&mut self, agent_id: &str, now: u64) -> Result<(), String> {
+        let cutoff = now.saturating_sub(AGENT_PEER_WINDOW_MS);
+        self.global.retain(|&ts| ts >= cutoff);
+        if self.global.len() >= MAX_AGENT_PEER_GLOBAL {
+            return Err(format!(
+                "Teammate send rate limit reached ({MAX_AGENT_PEER_GLOBAL} per 10 min across agents). Try again shortly."
+            ));
+        }
+        let entries = self.per_agent.entry(agent_id.to_owned()).or_default();
+        entries.retain(|&ts| ts >= cutoff);
+        if entries.len() >= MAX_AGENT_PEER_PER_AGENT {
+            return Err(format!(
+                "Teammate send rate limit reached ({MAX_AGENT_PEER_PER_AGENT} per 10 min for this agent). Batch updates or try again shortly."
+            ));
+        }
+        entries.push(now);
+        self.global.push(now);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,6 +198,7 @@ struct RecentGiven {
 pub(crate) struct Outbox {
     file: Kept,
     stored: Mutex<StoredOutbox>,
+    agent_rate: Mutex<AgentPeerRateLimiter>,
 }
 
 impl Outbox {
@@ -108,6 +207,7 @@ impl Outbox {
         Self {
             stored: Mutex::new(file.load()),
             file,
+            agent_rate: Mutex::default(),
         }
     }
 
@@ -115,7 +215,7 @@ impl Outbox {
         self.file.flush();
     }
 
-    fn enqueue(&self, entry: OutboxEntry) {
+    pub(crate) fn enqueue(&self, entry: OutboxEntry) {
         let mut stored = self.stored.locked();
         stored.entries.retain(|existing| existing.id != entry.id);
         stored.entries.push(entry);
@@ -126,7 +226,7 @@ impl Outbox {
         self.file.save_soon(&*stored);
     }
 
-    fn remove_by_id(&self, id: &str) -> bool {
+    pub(crate) fn remove_by_id(&self, id: &str) -> bool {
         let mut stored = self.stored.locked();
         let before = stored.entries.len();
         stored.entries.retain(|entry| entry.id != id);
@@ -135,6 +235,87 @@ impl Outbox {
             self.file.save_soon(&*stored);
         }
         removed
+    }
+
+    pub(crate) fn note_pending_work(&self, req: PendingWorkRequest) {
+        let mut stored = self.stored.locked();
+        stored
+            .pending_work
+            .retain(|existing| existing.request_id != req.request_id);
+        stored.pending_work.push(req);
+        if stored.pending_work.len() > MAX_PENDING_WORK {
+            let extra = stored.pending_work.len() - MAX_PENDING_WORK;
+            stored.pending_work.drain(..extra);
+        }
+        self.file.save_soon(&*stored);
+    }
+
+    pub(crate) fn take_pending_work(&self, request_id: &str) -> Option<PendingWorkRequest> {
+        let mut stored = self.stored.locked();
+        let pos = stored
+            .pending_work
+            .iter()
+            .position(|req| req.request_id == request_id)?;
+        let req = stored.pending_work.remove(pos);
+        self.file.save_soon(&*stored);
+        Some(req)
+    }
+
+    pub(crate) fn note_tracked_work(&self, task: TrackedWorkTask) {
+        let mut stored = self.stored.locked();
+        stored
+            .tracked_work
+            .retain(|t| !(t.project == task.project && t.task_id == task.task_id));
+        stored.tracked_work.push(task);
+        if stored.tracked_work.len() > MAX_TRACKED_WORK {
+            let extra = stored.tracked_work.len() - MAX_TRACKED_WORK;
+            stored.tracked_work.drain(..extra);
+        }
+        self.file.save_soon(&*stored);
+    }
+
+    pub(crate) fn mark_tracked_work_done(
+        &self,
+        project: &str,
+        task_id: u64,
+    ) -> Option<TrackedWorkTask> {
+        let mut stored = self.stored.locked();
+        let found = stored
+            .tracked_work
+            .iter_mut()
+            .find(|t| t.project == project && t.task_id == task_id && !t.done_sent)?;
+        found.done_sent = true;
+        let snapshot = found.clone();
+        self.file.save_soon(&*stored);
+        Some(snapshot)
+    }
+
+    pub(crate) fn note_outbound_work(&self, req: OutboundWorkRequest) {
+        let mut stored = self.stored.locked();
+        stored
+            .outbound_work
+            .retain(|existing| existing.request_id != req.request_id);
+        stored.outbound_work.push(req);
+        if stored.outbound_work.len() > MAX_OUTBOUND_WORK {
+            let extra = stored.outbound_work.len() - MAX_OUTBOUND_WORK;
+            stored.outbound_work.drain(..extra);
+        }
+        self.file.save_soon(&*stored);
+    }
+
+    pub(crate) fn find_outbound_work(&self, request_id: &str) -> Option<OutboundWorkRequest> {
+        self.stored
+            .locked()
+            .outbound_work
+            .iter()
+            .find(|req| req.request_id == request_id)
+            .cloned()
+    }
+
+    pub(crate) fn check_agent_rate_limit(&self, agent_id: &str) -> Result<(), String> {
+        self.agent_rate
+            .locked()
+            .check_and_record(agent_id, epoch_ms())
     }
 
     fn note_recent_given(&self, item_id: String, org: String, member: String, hosts: Vec<String>) {
@@ -174,7 +355,9 @@ impl Outbox {
                     && entry.member == member
                     && matches!(
                         entry.payload,
-                        QueuedKind::ForwardAsk { .. } | QueuedKind::GiveItem { .. }
+                        QueuedKind::ForwardAsk { .. }
+                            | QueuedKind::GiveItem { .. }
+                            | QueuedKind::WorkRequest { .. }
                     )
             })
             .count()
@@ -193,17 +376,22 @@ impl Outbox {
     }
 }
 
-fn is_pending_trust(reason: &str) -> bool {
+pub(crate) fn is_pending_trust(reason: &str) -> bool {
     reason.starts_with("Waiting for ")
 }
 
-enum SendOutcome {
+pub(crate) enum SendOutcome {
     Delivered,
     Refused(String),
     Unreachable,
 }
 
-async fn send_frame_to_host(core: &Core, org: &str, host: &str, frame: &PeerSay) -> SendOutcome {
+pub(crate) async fn send_frame_to_host(
+    core: &Core,
+    org: &str,
+    host: &str,
+    frame: &PeerSay,
+) -> SendOutcome {
     let Some(endpoint) = core.remote().endpoint() else {
         return SendOutcome::Unreachable;
     };
@@ -250,7 +438,7 @@ async fn send_frame_to_host(core: &Core, org: &str, host: &str, frame: &PeerSay)
     }
 }
 
-async fn try_deliver_to_member(
+pub(crate) async fn try_deliver_to_member(
     core: &Core,
     org: &str,
     member: &str,
@@ -304,6 +492,19 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                 id: seq,
                 item_id: item_id.clone(),
             },
+            QueuedKind::WorkRequest { request } => PeerSay::WorkRequest {
+                id: seq,
+                request: request.clone(),
+            },
+            QueuedKind::WorkStatus { status } => {
+                let mut status = status.clone();
+                if status.sender_host.is_empty() {
+                    if let Some(host_id) = core.remote().core_id() {
+                        status.sender_host = host_id;
+                    }
+                }
+                PeerSay::WorkStatus { id: seq, status }
+            }
         };
         match try_deliver_to_member(core, &entry.org, &entry.member, &entry.hosts, &frame).await {
             SendOutcome::Delivered => {
@@ -346,7 +547,7 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
     }
 }
 
-fn clean_note(note: Option<String>) -> Option<String> {
+pub(crate) fn clean_note(note: Option<String>) -> Option<String> {
     let trimmed = note?.trim().to_owned();
     if trimmed.is_empty() || may_hold_secret(&trimmed) {
         return None;
@@ -355,7 +556,7 @@ fn clean_note(note: Option<String>) -> Option<String> {
     Some(clipped)
 }
 
-fn project_key_and_name(core: &Core, folder: &str) -> (String, String) {
+pub(crate) fn project_key_and_name(core: &Core, folder: &str) -> (String, String) {
     let path = Path::new(folder);
     let key = shares::share_keys(core, path)
         .into_iter()
@@ -372,7 +573,7 @@ fn project_key_and_name(core: &Core, folder: &str) -> (String, String) {
     (key, name)
 }
 
-fn first_name(name: &str) -> &str {
+pub(crate) fn first_name(name: &str) -> &str {
     name.split_whitespace()
         .next()
         .filter(|part| !part.is_empty())
@@ -467,13 +668,22 @@ pub(crate) fn send_targets(core: &Core, params: SendTargetsParams) -> Vec<SendTe
     targets
 }
 
-fn require_connected_teammate(
+pub(crate) fn require_connected_teammate(
     core: &Core,
     org: &str,
     member: &str,
 ) -> CoreResult<(Teammate, Vec<String>)> {
     if !shares::active(core, org) {
         return Err("This org's Team plan is not active".into());
+    }
+    if core
+        .harness()
+        .mailbox
+        .asks
+        .teammates
+        .is_revoked(Some(org), member)
+    {
+        return Err("Sending to that teammate is revoked on this host".into());
     }
     let teammate = peer::member_teammate(core, org, member)
         .ok_or_else(|| CoreError::from("That teammate is not in your org"))?;
@@ -549,12 +759,33 @@ pub(crate) async fn forward_ask(
     params: ForwardAskParams,
 ) -> CoreResult<SendDeliveryResult> {
     let call = person_calls::check_forwardable(core, access_peer, &params.id)?;
-    let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
+    forward_ask_call(core, call, params.org, params.member, params.note).await
+}
+
+/// Forwards an already-opened ask directly to a connected teammate (used by targeted agent `ask(to: ...)`).
+pub(crate) async fn forward_ask_for_agent(
+    core: &Arc<Core>,
+    call: PersonCall,
+    org: String,
+    member: String,
+    note: Option<String>,
+) -> CoreResult<SendDeliveryResult> {
+    forward_ask_call(core, call, org, member, note).await
+}
+
+async fn forward_ask_call(
+    core: &Arc<Core>,
+    call: PersonCall,
+    org: String,
+    member: String,
+    note: Option<String>,
+) -> CoreResult<SendDeliveryResult> {
+    let (teammate, hosts) = require_connected_teammate(core, &org, &member)?;
     let sender_host = core
         .remote()
         .core_id()
         .ok_or_else(|| CoreError::from("This host's peer identity is not ready yet"))?;
-    let note = clean_note(params.note);
+    let note = clean_note(note);
     let (project_key, project_name) = project_key_and_name(core, &call.project);
 
     let (pages, pictures) = {
@@ -593,7 +824,7 @@ pub(crate) async fn forward_ask(
         &call.id,
         CallForwarded {
             to: teammate.clone(),
-            org: params.org.clone(),
+            org: org.clone(),
             note: note.clone(),
             at: now,
             queued: true,
@@ -604,14 +835,14 @@ pub(crate) async fn forward_ask(
         id: 1,
         ask: Box::new(payload.clone()),
     };
-    match try_deliver_to_member(core, &params.org, &params.member, &hosts, &frame).await {
+    match try_deliver_to_member(core, &org, &member, &hosts, &frame).await {
         SendOutcome::Delivered => {
             let _ = person_calls::mark_forwarded(
                 core,
                 &call.id,
                 CallForwarded {
                     to: teammate.clone(),
-                    org: params.org,
+                    org,
                     note,
                     at: now,
                     queued: false,
@@ -627,8 +858,8 @@ pub(crate) async fn forward_ask(
         SendOutcome::Unreachable => {
             core.peer().outbox.enqueue(OutboxEntry {
                 id: format!("ask:{}", call.id),
-                org: params.org,
-                member: params.member,
+                org,
+                member,
                 hosts,
                 created_at: now,
                 payload: QueuedKind::ForwardAsk {
@@ -645,8 +876,8 @@ pub(crate) async fn forward_ask(
         SendOutcome::Refused(reason) if is_pending_trust(&reason) => {
             core.peer().outbox.enqueue(OutboxEntry {
                 id: format!("ask:{}", call.id),
-                org: params.org,
-                member: params.member,
+                org,
+                member,
                 hosts,
                 created_at: now,
                 payload: QueuedKind::ForwardAsk {
@@ -717,6 +948,21 @@ pub(crate) async fn send_artifact(
     params: SendArtifactParams,
 ) -> CoreResult<SendDeliveryResult> {
     person_calls::check_reclaim_client(access_peer)?;
+    send_artifact_inner(core, params).await
+}
+
+/// Sends a standalone copy of an artifact for a trusted, rate-limited agent.
+pub(crate) async fn send_artifact_for_agent(
+    core: &Arc<Core>,
+    params: SendArtifactParams,
+) -> CoreResult<SendDeliveryResult> {
+    send_artifact_inner(core, params).await
+}
+
+async fn send_artifact_inner(
+    core: &Arc<Core>,
+    params: SendArtifactParams,
+) -> CoreResult<SendDeliveryResult> {
     if !crate::pages::is_page_id(&params.page_id) {
         return Err("that is not a valid artifact id".into());
     }
@@ -755,6 +1001,64 @@ pub(crate) async fn send_artifact(
     let item_id = uuid::Uuid::new_v4().simple().to_string();
     let payload = GiveItemPayload {
         item_id: item_id.clone(),
+        project_key,
+        project_name,
+        kind: GiveItemKind::Artifact,
+        title,
+        note: clean_note(params.note),
+        html,
+        image_b64: None,
+        image_name: None,
+        chat_baton: None,
+        chat_transcript_tail: None,
+    };
+    deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
+}
+
+/// Sends a self-contained HTML snapshot (such as a deck) to a teammate as an Artifact.
+pub(crate) async fn send_html(
+    core: &Arc<Core>,
+    access_peer: &AccessPeer,
+    params: SendHtmlParams,
+) -> CoreResult<SendDeliveryResult> {
+    person_calls::check_reclaim_client(access_peer)?;
+    if params.html.is_empty() {
+        return Err("nothing to send".into());
+    }
+    if params.html.len() > MAX_ARTIFACT_BYTES {
+        return Err("that snapshot is larger than 12 MB".into());
+    }
+    let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
+    let raw = params.html;
+    let html = blocking(move || {
+        let closed = crate::pages::network_closed(&crate::pages::prepare(&raw), &[]);
+        if closed.len() > MAX_ARTIFACT_BYTES {
+            return Err(CoreError::from("that snapshot is larger than 12 MB"));
+        }
+        Ok(closed)
+    })
+    .await?;
+    let title: String = params
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    let title = if title.is_empty() {
+        "Deck".to_owned()
+    } else {
+        title
+    };
+    let (project_key, project_name) = params
+        .project
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| project_key_and_name(core, p))
+        .unwrap_or_default();
+    let payload = GiveItemPayload {
+        item_id: uuid::Uuid::new_v4().simple().to_string(),
         project_key,
         project_name,
         kind: GiveItemKind::Artifact,
@@ -1049,7 +1353,7 @@ pub(crate) fn cancel_forwarded_ask_async(
 
 // ---------- Server-side peer frame handlers ----------
 
-fn sender_teammate(core: &Core, ticket: &PeerTicket) -> Teammate {
+pub(crate) fn sender_teammate(core: &Core, ticket: &PeerTicket) -> Teammate {
     let picture =
         peer::member_teammate(core, &ticket.org, &ticket.member).and_then(|tm| tm.picture);
     Teammate {
@@ -1060,7 +1364,7 @@ fn sender_teammate(core: &Core, ticket: &PeerTicket) -> Teammate {
     }
 }
 
-fn receiver_project_folder(core: &Core, org: &str, project_key: &str) -> Option<String> {
+pub(crate) fn receiver_project_folder(core: &Core, org: &str, project_key: &str) -> Option<String> {
     if !project_key.is_empty() {
         if let Some(folder) = peer::local_folder_for_key(core, org, project_key) {
             return Some(folder);
@@ -1466,6 +1770,7 @@ pub(crate) async fn handle_give_item(
                     question,
                     from_person: share_sender,
                     from_note: share_note,
+                    work: None,
                 },
             );
             core.changed(What::Read(Topic::Pages));
@@ -1669,231 +1974,5 @@ fn image_mime(name: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::ServerCore;
-    use sikemux_repo::server::repo_state::RepoParts;
-
-    #[test]
-    fn pending_trust_reason_is_recognized_for_outbox_queueing() {
-        assert!(is_pending_trust(
-            "Waiting for Alice to accept your first request."
-        ));
-        assert!(!is_pending_trust("teammate is no longer sharing this org"));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn handle_give_item_builds_screenshot_html_on_receiver() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
-        core.harness()
-            .mailbox
-            .asks
-            .teammates
-            .allow_for_test("org-1", "mem-1");
-
-        let raw = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
-        let item_id = "0123456789abcdef0123456789abcdef".to_owned();
-        let ticket = PeerTicket {
-            v: 1,
-            key_id: String::new(),
-            org: "org-1".into(),
-            member: "mem-1".into(),
-            member_name: "Alice".into(),
-            from: "host-1".into(),
-            to: "host-2".into(),
-            issued_at: 1,
-            expires_at: 9_999_999_999,
-            signature: String::new(),
-        };
-        let payload = GiveItemPayload {
-            item_id: item_id.clone(),
-            project_key: String::new(),
-            project_name: "demo".into(),
-            kind: GiveItemKind::Screenshot,
-            title: "snap.png".into(),
-            note: None,
-            html: String::new(),
-            image_b64: Some(b64.clone()),
-            image_name: Some("snap.png".into()),
-            chat_baton: None,
-            chat_transcript_tail: None,
-        };
-        let ack = handle_give_item(&core, &ticket, 1, payload).await;
-        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
-        let pages_dir = dir.path().join(crate::pages::FOLDER);
-        let stored_html = crate::pages::read_html(&pages_dir, &item_id).unwrap();
-        assert!(stored_html.contains(&format!("data:image/png;base64,{b64}")));
-    }
-
-    fn test_ticket() -> PeerTicket {
-        PeerTicket {
-            v: 1,
-            key_id: String::new(),
-            org: "org-1".into(),
-            member: "mem-1".into(),
-            member_name: "Alice".into(),
-            from: "host-1".into(),
-            to: "host-2".into(),
-            issued_at: 1,
-            expires_at: 9_999_999_999,
-            signature: String::new(),
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn give_item_raises_immediate_ask_and_read_page_auto_settles_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
-        let mut policy = core.attention().policy();
-        policy.quiet_hours_enabled = false;
-        core.attention().set_policy(policy);
-        core.harness()
-            .mailbox
-            .asks
-            .teammates
-            .allow_for_test("org-1", "mem-1");
-
-        let item_id = "abcdef0123456789abcdef0123456789".to_owned();
-        let payload = GiveItemPayload {
-            item_id: item_id.clone(),
-            project_key: String::new(),
-            project_name: "demo".into(),
-            kind: GiveItemKind::Artifact,
-            title: "Auth flow audit".into(),
-            note: Some("Check step 3".into()),
-            html: "<html><body>hi</body></html>".into(),
-            image_b64: None,
-            image_name: None,
-            chat_baton: None,
-            chat_transcript_tail: None,
-        };
-        let ack = handle_give_item(&core, &test_ticket(), 1, payload).await;
-        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
-
-        let calls = person_calls::shown(&core);
-        let call = calls
-            .iter()
-            .find(|c| c.page.as_ref().is_some_and(|p| p.id == item_id))
-            .expect("teammate share ask should be raised");
-        assert_eq!(call.state, sikemux_view::calls::CallState::Open);
-        assert_eq!(call.lane, sikemux_view::attention::AttentionLane::Immediate);
-        assert!(call.asker.agent_id.is_empty());
-        assert_eq!(call.asker.name, "Alice");
-        assert_eq!(
-            call.from_person.as_ref().map(|p| p.member.as_str()),
-            Some("mem-1")
-        );
-        assert_eq!(call.from_note.as_deref(), Some("Check step 3"));
-        assert_eq!(call.pick.as_deref(), Some("seen"));
-        assert_eq!(
-            person_calls::key_of(&core, &call.id).as_deref(),
-            Some(format!("{}{item_id}", person_calls::TEAMMATE_SHARE).as_str())
-        );
-        assert!(core.attention().allows_push(call, 0, epoch_ms()));
-
-        crate::server::harness::pages::read_page(
-            &core,
-            sikemux_calls::harness::PageParams::new(&item_id),
-        )
-        .await
-        .unwrap();
-
-        assert!(person_calls::open_call(&core, &call.id).is_none());
-        let settled = person_calls::shown(&core)
-            .into_iter()
-            .find(|c| c.id == call.id)
-            .expect("settled call should remain in recent history");
-        assert_eq!(settled.state, sikemux_view::calls::CallState::Closed);
-        assert_eq!(
-            settled.outcome.as_ref().map(|o| o.result),
-            Some(CallResult::Heard)
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn give_item_seen_dismissal_and_undo_close_ask_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
-        core.harness()
-            .mailbox
-            .asks
-            .teammates
-            .allow_for_test("org-1", "mem-1");
-
-        let item_seen = "11111111111111111111111111111111".to_owned();
-        let payload_seen = GiveItemPayload {
-            item_id: item_seen.clone(),
-            project_key: String::new(),
-            project_name: "demo".into(),
-            kind: GiveItemKind::Chat,
-            title: "Debugging notes".into(),
-            note: None,
-            html: "<html><body>chat</body></html>".into(),
-            image_b64: None,
-            image_name: None,
-            chat_baton: None,
-            chat_transcript_tail: None,
-        };
-        let ack = handle_give_item(&core, &test_ticket(), 1, payload_seen).await;
-        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
-        let call_id = person_calls::shown(&core)
-            .into_iter()
-            .find(|c| c.page.as_ref().is_some_and(|p| p.id == item_seen))
-            .expect("share ask should be open")
-            .id;
-
-        person_calls::answer(
-            &core,
-            &AccessPeer::App,
-            sikemux_view::calls::AnswerCallParams {
-                id: call_id.clone(),
-                option: Some("seen".to_owned()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("1-tap Seen should settle without error on empty agent_id");
-        assert!(person_calls::open_call(&core, &call_id).is_none());
-
-        let item_undo = "22222222222222222222222222222222".to_owned();
-        let payload_undo = GiveItemPayload {
-            item_id: item_undo.clone(),
-            project_key: String::new(),
-            project_name: "demo".into(),
-            kind: GiveItemKind::Artifact,
-            title: "Accidental share".into(),
-            note: None,
-            html: "<html><body>oops</body></html>".into(),
-            image_b64: None,
-            image_name: None,
-            chat_baton: None,
-            chat_transcript_tail: None,
-        };
-        let ack = handle_give_item(&core, &test_ticket(), 2, payload_undo).await;
-        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
-        let undo_call_id = person_calls::shown(&core)
-            .into_iter()
-            .find(|c| c.page.as_ref().is_some_and(|p| p.id == item_undo))
-            .expect("undo share ask should be open")
-            .id;
-
-        let cancel_ack =
-            handle_cancel_given_item(&core, &test_ticket(), 3, item_undo.clone()).await;
-        assert!(
-            matches!(cancel_ack, PeerHear::Ack { ok: true, .. }),
-            "{cancel_ack:?}"
-        );
-        assert!(person_calls::open_call(&core, &undo_call_id).is_none());
-        let withdrawn = person_calls::shown(&core)
-            .into_iter()
-            .find(|c| c.id == undo_call_id)
-            .expect("cancelled share ask should be settled");
-        assert_eq!(withdrawn.state, sikemux_view::calls::CallState::Closed);
-        assert_eq!(
-            withdrawn.outcome.as_ref().map(|o| o.result),
-            Some(CallResult::Withdrawn)
-        );
-    }
-}
+#[path = "peer_send_tests.rs"]
+mod tests;

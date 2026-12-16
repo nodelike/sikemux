@@ -7,8 +7,9 @@ use std::borrow::Cow;
 use serde_json::{Map, Value};
 
 use sikemux_view::chat::{
-    DiffLine, DiffSummary, McpAppRef, OutputImage, OutputPage, OutputSummary, PageRef, PartTree,
-    TeammateAskDetail, TeammateAskStatus, ToolCall, ToolDetail, ToolDiff, ToolOutput,
+    DeliverableSet, DiffLine, DiffSummary, McpAppRef, OutputImage, OutputPage, OutputSummary,
+    PageRef, PartTree, RememberedDetail, RememberedKind, TeammateAskDetail, TeammateAskStatus,
+    ToolCall, ToolDetail, ToolDiff, ToolOutput,
 };
 
 use super::tool_rows::FAMILIES;
@@ -612,6 +613,21 @@ pub(super) fn tool_page(
     })
 }
 
+/// Deliverable files handed over by a finished `page_show` call, read from what it printed.
+pub(super) fn tool_deliverables(
+    title: &str,
+    status: Option<&str>,
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+) -> Option<DeliverableSet> {
+    if sikemux_tool_name(title) != "page_show" || status != Some("completed") {
+        return None;
+    }
+    let raw = printed(raw_output, content)?.get("deliverables")?.clone();
+    let set: DeliverableSet = serde_json::from_value(raw).ok()?;
+    (!set.items.is_empty()).then_some(set)
+}
+
 /// The line Claude writes beside a shell command to say what it is for.
 fn description(kind: Option<&str>, input: Option<&Value>) -> Option<String> {
     if kind != Some("execute") {
@@ -733,7 +749,9 @@ pub(super) struct Settled {
     pub diff: Option<ToolDiff>,
     pub output: Option<ToolOutput>,
     pub teammate_ask: Option<TeammateAskDetail>,
+    pub remembered: Option<RememberedDetail>,
     pub page: Option<PageRef>,
+    pub deliverables: Option<DeliverableSet>,
     pub app: Option<McpAppRef>,
     pub sent: Option<PartTree>,
     pub failure: Option<String>,
@@ -748,22 +766,254 @@ pub(super) fn settle(raw: &Map<String, Value>) -> Settled {
         raw.get("rawInput"),
         raw.get("rawOutput"),
     );
-    let output = tool_output(title, kind, raw_output, content);
+    let remembered = tool_remembered(title, status, raw_input, raw_output, content);
+    let output = remembered
+        .as_ref()
+        .map(remembered_output)
+        .or_else(|| tool_output(title, kind, raw_output, content));
     let teammate_ask = tool_teammate_ask(title, raw_input, raw_output, content);
     let page = tool_page(title, status, raw_output, content);
+    let deliverables = tool_deliverables(title, status, raw_output, content);
     Settled {
         diff: tool_diff(content, raw_input),
         failure: output
             .is_none()
             .then(|| tool_failure(status, raw_output))
             .flatten(),
-        output: page.is_none().then_some(output).flatten(),
+        output: (page.is_none() && deliverables.is_none())
+            .then_some(output)
+            .flatten(),
         teammate_ask,
+        remembered,
         page,
+        deliverables,
         app: tool_app(raw),
         sent: (!matches!(status, Some("failed")))
             .then(|| sent(title, raw_input))
             .flatten(),
+    }
+}
+
+fn parse_hash_id(text: &str) -> Option<u64> {
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+}
+
+fn remembered_id_from_note(note: &str) -> Option<u64> {
+    for prefix in ["Kept as #", "Decision #", "Rule #", "decision #", "rule #"] {
+        if let Some((_, rest)) = note.split_once(prefix) {
+            if let Some(id) = parse_hash_id(rest) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn goal_id_from_note(note: &str) -> Option<u64> {
+    for prefix in ["on goal #", "Goal #"] {
+        if let Some((_, rest)) = note.split_once(prefix) {
+            if let Some(id) = parse_hash_id(rest) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn extra_remembered_note(note: &str) -> Option<String> {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = if let Some((first, tail)) = trimmed.split_once('.') {
+        let boilerplate = first.starts_with("Kept as #")
+            || first.starts_with("Decision #")
+            || first.starts_with("Rule #")
+            || first.ends_with("is corrected")
+            || first.ends_with("is retired");
+        if boilerplate {
+            tail.trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
+fn tool_remembered(
+    title: &str,
+    status: Option<&str>,
+    raw_input: Option<&Value>,
+    raw_output: Option<&Value>,
+    content: Option<&Value>,
+) -> Option<RememberedDetail> {
+    if status == Some("failed") {
+        return None;
+    }
+    let args = super::row::arguments(raw_input);
+    let tool = sikemux_tool_of(title, raw_input, &args);
+    let (is_decide, is_add) = match tool.as_ref() {
+        "memory_add" => (false, true),
+        "memory_update" => (false, false),
+        "decide" => (true, false),
+        _ => return None,
+    };
+    let answer = printed(raw_output, content);
+    let answer_note = answer
+        .as_ref()
+        .and_then(|ans| text(ans.get("note")))
+        .map(str::trim)
+        .filter(|note| !note.is_empty());
+
+    let trimmed = |key: &str| {
+        text(args.get(key))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let id = answer
+        .as_ref()
+        .and_then(|ans| ans.get("id").and_then(Value::as_u64))
+        .or_else(|| args.get("id").and_then(Value::as_u64))
+        .or_else(|| args.get("decision").and_then(Value::as_u64))
+        .or_else(|| answer_note.and_then(remembered_id_from_note));
+    let kind = if is_decide {
+        Some(RememberedKind::Decision)
+    } else {
+        match text(args.get("kind")) {
+            Some("rule") => Some(RememberedKind::Rule),
+            Some("knowledge") => Some(RememberedKind::Knowledge),
+            _ => None,
+        }
+    };
+    let text_val = trimmed("text");
+    let why = is_decide.then(|| trimmed("why")).flatten();
+    let wrong = (!is_decide).then(|| trimmed("wrong")).flatten();
+    let retired = args.get("retire").and_then(Value::as_bool).unwrap_or(false);
+    let pinned = args
+        .get("pinned")
+        .and_then(Value::as_bool)
+        .filter(|&pin| pin || (!is_add && (!is_decide || args.get("decision").is_some())));
+    let scope = trimmed("scope").filter(|scope| scope != "project");
+    let goal = answer
+        .as_ref()
+        .and_then(|ans| ans.get("goal").and_then(Value::as_u64))
+        .or_else(|| answer_note.and_then(goal_id_from_note));
+    let goal_scoped = goal.is_none() && args.get("goal").and_then(Value::as_bool).unwrap_or(false);
+    let supersedes = args.get("supersedes").and_then(Value::as_u64);
+    let about: Vec<String> = args
+        .get("about")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let note = answer_note.and_then(extra_remembered_note);
+
+    if id.is_none()
+        && text_val.is_none()
+        && why.is_none()
+        && wrong.is_none()
+        && !retired
+        && pinned.is_none()
+        && about.is_empty()
+        && note.is_none()
+    {
+        return None;
+    }
+
+    Some(RememberedDetail {
+        id,
+        kind,
+        text: text_val,
+        why,
+        wrong,
+        retired,
+        pinned,
+        scope,
+        goal,
+        goal_scoped,
+        supersedes,
+        about,
+        note,
+    })
+}
+
+fn remembered_output(rem: &RememberedDetail) -> ToolOutput {
+    let mut meta = Vec::new();
+    if let Some(id) = rem.id {
+        meta.push(format!("#{id}"));
+    }
+    if let Some(kind) = rem.kind {
+        meta.push(
+            match kind {
+                RememberedKind::Rule => "rule",
+                RememberedKind::Knowledge => "knowledge",
+                RememberedKind::Decision => "decision",
+            }
+            .to_owned(),
+        );
+    }
+    match rem.pinned {
+        Some(true) => meta.push("pinned".to_owned()),
+        Some(false) => meta.push("unpinned".to_owned()),
+        None => {}
+    }
+    if rem.retired {
+        meta.push("retired".to_owned());
+    }
+    if let Some(scope) = rem.scope.as_deref() {
+        meta.push(scope.to_owned());
+    }
+    if let Some(goal) = rem.goal {
+        meta.push(format!("goal #{goal}"));
+    } else if rem.goal_scoped {
+        meta.push("goal".to_owned());
+    }
+    if let Some(supersedes) = rem.supersedes {
+        meta.push(format!("supersedes #{supersedes}"));
+    }
+
+    let mut sections = Vec::new();
+    if !meta.is_empty() {
+        sections.push(meta.join(" · "));
+    }
+    if let Some(body) = rem.text.as_deref() {
+        sections.push(body.to_owned());
+    }
+    let mut extras = Vec::new();
+    if let Some(why) = rem.why.as_deref() {
+        extras.push(format!("Why: {why}"));
+    }
+    if let Some(wrong) = rem.wrong.as_deref() {
+        extras.push(format!("Why wrong: {wrong}"));
+    }
+    if !rem.about.is_empty() {
+        extras.push(format!("About: {}", rem.about.join(", ")));
+    }
+    if let Some(note) = rem.note.as_deref() {
+        extras.push(format!("Note: {note}"));
+    }
+    if !extras.is_empty() {
+        sections.push(extras.join("\n"));
+    }
+
+    let (text, cut) = capped(&sections.join("\n\n"));
+    ToolOutput {
+        text,
+        cut,
+        exit_code: None,
+        image: None,
+        page: None,
     }
 }
 
@@ -882,5 +1132,6 @@ pub(super) fn detail(settled: &Settled) -> ToolDetail {
         diff: settled.diff.clone(),
         output: settled.output.clone(),
         teammate_ask: settled.teammate_ask.clone().map(Box::new),
+        remembered: settled.remembered.clone().map(Box::new),
     }
 }

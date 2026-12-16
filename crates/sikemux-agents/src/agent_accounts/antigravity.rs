@@ -180,19 +180,47 @@ pub fn withheld(provider: &str, env: &BTreeMap<String, String>) -> &'static [&'s
     }
 }
 
-/// Whether this host is Linux without an X11 or Wayland display session.
-pub fn is_headless_linux() -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
-    }
-    let has_display = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    !has_display("DISPLAY") && !has_display("WAYLAND_DISPLAY")
+/// Whether agy can reach a keyring here. On Linux the keyring is the session D-Bus, which a
+/// desktop runs even for a core started before it and so without its display.
+fn keyring_reachable(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    !cfg!(target_os = "linux")
+        || set("DBUS_SESSION_BUS_ADDRESS").is_some()
+        || set("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists())
 }
 
-/// Keeps agy on the file store, for an added account or on headless Linux where no D-Bus keyring runs.
+fn default_token_present() -> bool {
+    let Some(home) = sikemux_process::paths::home() else {
+        return false;
+    };
+    home.join(".gemini")
+        .join(DATA)
+        .join(TOKEN)
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// Keeps agy on the file store, for an added account, where no keyring is reachable, or on
+/// Linux when agy already keeps the first account's sign-in as a file. Every agy Sikemux starts,
+/// its sign-in included, follows this one rule, so none looks for a sign-in where another did
+/// not keep it.
 pub fn file_store(config_path: Option<&str>) -> Option<(&'static str, &'static str)> {
-    (config_path.is_some_and(|path| !path.trim().is_empty()) || is_headless_linux())
-        .then_some(FILE_STORE)
+    uses_file_store(
+        config_path,
+        |name| std::env::var_os(name),
+        cfg!(target_os = "linux") && default_token_present(),
+    )
+    .then_some(FILE_STORE)
+}
+
+fn uses_file_store(
+    config_path: Option<&str>,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    token_on_file: bool,
+) -> bool {
+    config_path.is_some_and(|path| !path.trim().is_empty())
+        || !keyring_reachable(var)
+        || token_on_file
 }
 
 /// Restricts the default Antigravity OAuth token file to owner-only permissions when present.
@@ -206,6 +234,27 @@ pub fn keep_default_private() {
         let _ = crate::os::make_private_folder(&dir);
         let _ = crate::os::make_private_file(&token);
     }
+}
+
+/// Removes stale `<gemini_dir>/antigravity-cli/mcp/<server>/instructions.md` left on disk by
+/// older builds before `--no-init-instructions`, so Antigravity never reads obsolete flat-tool docs.
+pub fn remove_stale_mcp_instructions(account: Option<&OnAccount>, server_name: &str) {
+    let base = match account {
+        Some(on_account) => Some(on_account.account.folder.clone()),
+        None => sikemux_process::paths::home().map(|home| home.join(".gemini")),
+    };
+    if let Some(gemini_dir) = base {
+        remove_stale_mcp_instructions_in(&gemini_dir, server_name);
+    }
+}
+
+pub fn remove_stale_mcp_instructions_in(gemini_dir: &Path, server_name: &str) {
+    let stale = gemini_dir
+        .join(DATA)
+        .join("mcp")
+        .join(server_name)
+        .join("instructions.md");
+    let _ = std::fs::remove_file(stale);
 }
 
 /// One agy question or sign-in on an added account.
@@ -394,6 +443,24 @@ pub fn remove(config_path: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A Linux core started at boot, before the desktop, has the session D-Bus and keyring but
+    /// no display. A sign-in from a terminal there keeps the token in the keyring, so checking
+    /// the file store instead read the account as signed out.
+    #[test]
+    fn first_account_stays_on_the_keyring_with_a_session_bus_and_no_display() {
+        let core = |name: &str| {
+            (name == "DBUS_SESSION_BUS_ADDRESS").then(|| "unix:path=/run/user/1000/bus".into())
+        };
+        assert!(!uses_file_store(None, core, false));
+        assert!(uses_file_store(None, core, true));
+        assert!(uses_file_store(Some("~/.gemini-work"), core, false));
+        let server = |_: &str| None;
+        assert_eq!(
+            uses_file_store(None, server, false),
+            cfg!(target_os = "linux")
+        );
+    }
+
     #[test]
     fn startup_log_detects_mcp_preload_failure_and_cleans_up_on_drop() {
         let log = StartupLog::new();
@@ -416,5 +483,21 @@ mod tests {
 
         drop(log);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn removes_stale_mcp_instructions_without_touching_tool_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_dir = dir.path().join(DATA).join("mcp").join("sikemux-tools");
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        let instructions = mcp_dir.join("instructions.md");
+        let schema = mcp_dir.join("guide.json");
+        std::fs::write(&instructions, "stale flat tool list").unwrap();
+        std::fs::write(&schema, "{}").unwrap();
+
+        remove_stale_mcp_instructions_in(dir.path(), "sikemux-tools");
+
+        assert!(!instructions.exists());
+        assert!(schema.exists());
     }
 }

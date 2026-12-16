@@ -204,18 +204,19 @@ extension DeviceView {
     }
 
     /// Every open agent in the main list once, in the order the core lists them on every device, each with what the inbox says about it
-    /// and the question it asks from `questions`. Agents on other hosts the inbox lists follow; items that are not about
-    /// an agent are left out.
+    /// and the question it asks from `questions`. Agents on other hosts the inbox lists follow, while their host is in reach; items
+    /// that are not about an agent are left out.
     func entries(_ questions: [AgentQuestion]) -> [Entry] {
         let localAgents = inbox.agents.filter { $0.snoozedUntil == nil && $0.settledAt == nil }
-        let hidden = Set(inbox.agents.map(\.agentId)).subtracting(localAgents.map(\.agentId))
+        let localIds = Set(localAgents.map(\.agentId))
+        let outOfReach = inbox.remoteAgents.filter { !$0.reachable && !localIds.contains($0.agentId) }.map(\.agentId)
+        let hidden = Set(inbox.agents.map(\.agentId)).subtracting(localIds).union(outOfReach)
         let remoteById = Dictionary(
             inbox.remoteAgents
                 .filter { $0.snoozedUntil == nil && $0.settledAt == nil && !hidden.contains($0.agentId) }
                 .map { ($0.agentId, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        let localIds = Set(localAgents.map(\.agentId))
         let remotes = inbox.remoteAgents
             .filter { $0.snoozedUntil == nil && $0.settledAt == nil && !localIds.contains($0.agentId) && !hidden.contains($0.agentId) }
             .map { $0.shown }

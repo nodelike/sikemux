@@ -324,6 +324,28 @@ async function mergeUserRow(
   }
 }
 
+async function moveVaultUses(
+  trx: Transaction<Tables>,
+  sourceUserId: string,
+  targetUserId: string,
+): Promise<void> {
+  await sql`
+    insert into vault_uses (user_id, entry_id, plugin, host_key, actor, count, first_at, last_at)
+    select ${targetUserId}, entry_id, plugin, host_key, 'host', 1, last_at, last_at
+    from vault_uses
+    where user_id = ${sourceUserId}
+    on conflict (user_id, entry_id, host_key) do update set
+      plugin = excluded.plugin,
+      actor = 'host',
+      count = 1,
+      first_at = greatest(vault_uses.last_at, excluded.last_at),
+      last_at = greatest(vault_uses.last_at, excluded.last_at)`.execute(trx);
+  await trx
+    .deleteFrom("vault_uses")
+    .where("user_id", "=", sourceUserId)
+    .execute();
+}
+
 async function mergeVaultAndMods(
   trx: Transaction<Tables>,
   sourceUserId: string,
@@ -349,11 +371,7 @@ async function mergeVaultAndMods(
   ]);
 
   if (!sourceVault) {
-    await trx
-      .updateTable("vault_uses")
-      .set({ user_id: targetUserId })
-      .where("user_id", "=", sourceUserId)
-      .execute();
+    await moveVaultUses(trx, sourceUserId, targetUserId);
     return { vaultMoved: false, modsMoved: false, vaultConflict: false };
   }
 
@@ -398,11 +416,17 @@ async function mergeVaultAndMods(
     .set({ user_id: targetUserId })
     .where("user_id", "=", sourceUserId)
     .execute();
-  await trx
-    .updateTable("vault_uses")
-    .set({ user_id: targetUserId })
-    .where("user_id", "=", sourceUserId)
-    .execute();
+  await moveVaultUses(trx, sourceUserId, targetUserId);
+  for (const table of [
+    "vault_personal_entries",
+    "vault_personal_docs",
+    "vault_host_modes",
+  ] as const)
+    await trx
+      .updateTable(table)
+      .set({ user_id: targetUserId })
+      .where("user_id", "=", sourceUserId)
+      .execute();
 
   if (sourceModCounter) {
     await trx

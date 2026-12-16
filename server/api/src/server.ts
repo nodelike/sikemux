@@ -15,8 +15,18 @@ import { sweepDeletedBilling } from "./billing/deleted.ts";
 import { PaddleProvider } from "./billing/paddle.ts";
 import { PaddleApi } from "./billing/paddle-api.ts";
 import { endSandboxPlans } from "./billing/sandbox.ts";
+import { GitHubBugBot } from "./bugs/githubApp.ts";
+import {
+  cloudflareTurnstileVerifier,
+  createPowManager,
+} from "./bugs/routes.ts";
 import { createApp } from "./app.ts";
-import { attachStandingCache, clerkVerifier, StandingCache } from "./auth.ts";
+import {
+  attachStandingCache,
+  clerkVerifier,
+  purgeTakenSignatures,
+  StandingCache,
+} from "./auth.ts";
 import type { Config } from "./config.ts";
 import { openDatabase } from "./db.ts";
 import { RateLimiter } from "./limits.ts";
@@ -38,7 +48,6 @@ import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
 import { R2Client } from "./storage/r2.ts";
 import { StandInProvider } from "./billing/stand-in.ts";
-import { invalidateManifestCache } from "./updates/routes.ts";
 
 /** How long a stop waits for requests in flight before closing them anyway. */
 const DRAIN_MS = 25_000;
@@ -135,14 +144,26 @@ export async function startServer(config: Config, log: Logger) {
   const r2 = config.r2 ? new R2Client(config.r2) : null;
   if (r2)
     log.info(
-      { bucket: r2.bucket, publicOrigin: r2.publicOrigin },
-      "storing large blobs and update assets in Cloudflare R2",
+      { bucket: r2.bucket, region: r2.region, publicOrigin: r2.publicOrigin },
+      "storing large blobs and update assets in S3-compatible object storage",
     );
   if (config.stash?.dir)
     mkdirSync(config.stash.dir, { recursive: true, mode: 0o700 });
-  if (!config.stash)
+  if (!config.featureStash)
+    log.info("FEATURE_STASH is off: stash routes answer unavailable");
+  else if (!config.stash)
     log.warn(
       "STASH_DIR (or R2_*) and STASH_KEY are not set: the stash answers unavailable",
+    );
+  if (!config.stashPreviewEnabled)
+    log.info("STASH_PREVIEW_ENABLED is off: stash link previews are disabled");
+  if (!config.featureHooks)
+    log.info(
+      "FEATURE_HOOKS is off: webhook routes and /v1/hooks/live are disabled",
+    );
+  if (!config.pagePreviewEnabled)
+    log.info(
+      "PAGE_PREVIEW_ENABLED is off: shared page titles and preview metadata are suppressed",
     );
   const inviteMail = config.resend ? resendInviteMailer(config.resend) : null;
   if (!inviteMail)
@@ -154,6 +175,29 @@ export async function startServer(config: Config, log: Logger) {
       "stateless Remote MCP OAuth broker configured",
     );
   const oauthBroker = createOauthBroker(config.oauthBroker, config.apiOrigin);
+  const bugBot = config.bugBot ? new GitHubBugBot(config.bugBot) : null;
+  if (bugBot && config.bugBot)
+    log.info(
+      {
+        appId: config.bugBot.appId,
+        repo: `${config.bugBot.owner}/${config.bugBot.repo}`,
+        channels: [...config.bugReportGate.channels],
+        dailyCap: config.bugReportGate.dailyCap,
+      },
+      "filing in-app bug reports through GitHub App",
+    );
+  else
+    log.warn(
+      "SIKEMUX_BUG_BOT_* is not set: POST /v1/bug-reports answers unavailable",
+    );
+  const bugPow = createPowManager({ secret: config.bugPowSecret });
+  const turnstile = config.turnstileSecretKey
+    ? cloudflareTurnstileVerifier(config.turnstileSecretKey)
+    : null;
+  if (!turnstile)
+    log.warn(
+      "TURNSTILE_SECRET_KEY is not set: web Turnstile bug reports answer unavailable",
+    );
   const standing = new StandingCache();
   attachStandingCache(database.db, standing);
   const pageViews = new PageViewBatcher(database.db, log);
@@ -191,7 +235,16 @@ export async function startServer(config: Config, log: Logger) {
     addressProofKey: config.addressProofKey,
     workGoogle: config.workGoogle ? workGoogle(config.workGoogle) : null,
     oauthBroker,
+    bugBot,
+    bugReportGate: config.bugReportGate,
+    bugPow,
+    turnstile,
     limiter,
+    trustedProxyHops: config.trustedProxyHops,
+    stashPreviewEnabled: config.stashPreviewEnabled,
+    featureStash: config.featureStash,
+    featureHooks: config.featureHooks,
+    pagePreviewEnabled: config.pagePreviewEnabled,
     relayAccess,
     clerk,
     review,
@@ -204,7 +257,6 @@ export async function startServer(config: Config, log: Logger) {
     places,
     relayAccessToken: config.relayAccessToken,
     stash: config.stash ? new StashFiles({ ...config.stash, r2 }) : null,
-    r2,
     previews: openPreviews(log),
     pageViews,
     hookHosts,
@@ -223,29 +275,33 @@ export async function startServer(config: Config, log: Logger) {
     database,
     verifier,
     limiter,
+    trustedProxyHops: config.trustedProxyHops,
     log,
     appOrigin: config.appOrigin,
   });
 
-  const hooks = attachHooks(server, {
-    database,
-    verifier,
-    limiter,
-    log,
-    hosts: hookHosts,
-  });
+  const hooks = config.featureHooks
+    ? attachHooks(server, {
+        database,
+        verifier,
+        limiter,
+        trustedProxyHops: config.trustedProxyHops,
+        log,
+        hosts: hookHosts,
+      })
+    : null;
 
   const live = attachLive(server, {
     database,
     databaseUrl: config.databaseUrl,
     verifier,
     limiter,
+    trustedProxyHops: config.trustedProxyHops,
     log,
     appOrigin: config.appOrigin,
     pusher,
     presence,
-    watchers: [shares, relayAccess, hooks, standing],
-    onUpdates: () => invalidateManifestCache(database.db),
+    watchers: [shares, relayAccess, ...(hooks ? [hooks] : []), standing],
   });
   let sweeping = false;
   const sweep = setInterval(() => {
@@ -270,6 +326,9 @@ export async function startServer(config: Config, log: Logger) {
           "ending deleted accounts' billing with the payment provider failed",
         ),
       ),
+      purgeTakenSignatures(database.db, log).catch((error: unknown) =>
+        log.error({ err: error }, "purging expired auth signatures failed"),
+      ),
     ]).finally(() => {
       sweeping = false;
     });
@@ -290,7 +349,11 @@ export async function startServer(config: Config, log: Logger) {
     const force = setTimeout(() => server.closeAllConnections(), DRAIN_MS);
     force.unref();
     const liveStopped = Promise.race([
-      Promise.all([live.stop(), shares.stop(), hooks.stop()]),
+      Promise.all([
+        live.stop(),
+        shares.stop(),
+        ...(hooks ? [hooks.stop()] : []),
+      ]),
       new Promise((resolve) => setTimeout(resolve, GOODBYE_MS)),
     ])
       .catch((error: unknown) =>

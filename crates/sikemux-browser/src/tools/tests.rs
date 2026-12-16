@@ -47,6 +47,86 @@ fn blind_fill_redaction_scrubs_outputs_errors_and_cleans_staged_files() {
 }
 
 #[test]
+#[allow(clippy::unwrap_used)]
+fn blind_fill_redaction_preserves_inline_image_base64_and_redacts_metadata() {
+    use base64::Engine as _;
+
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    jpeg.extend((0..66_000usize).map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xFF) as u8));
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    assert!(b64.len() > 66_450);
+
+    let colliding_cvc = b64.get(66_442..66_445).unwrap().to_owned();
+    let secrets = vec!["4242424242424242".to_owned(), colliding_cvc.clone()];
+
+    let mut screenshot = json!({
+        "tabId": "tab-1",
+        "url": format!("https://checkout.example/?cvc={colliding_cvc}"),
+        "title": "Card 4242424242424242",
+        "mimeType": "image/jpeg",
+        "data": b64,
+        "elements": format!("[1] input {colliding_cvc}"),
+    });
+    redact_value(&mut screenshot, &secrets);
+
+    assert_eq!(screenshot["data"].as_str(), Some(b64.as_str()));
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(screenshot["data"].as_str().unwrap())
+            .unwrap(),
+        jpeg
+    );
+    assert!(!screenshot["url"].as_str().unwrap().contains(&colliding_cvc));
+    assert!(!screenshot["title"]
+        .as_str()
+        .unwrap()
+        .contains("4242424242424242"));
+    assert!(!screenshot["elements"]
+        .as_str()
+        .unwrap()
+        .contains(&colliding_cvc));
+
+    let mut nested_drive = json!({
+        "result": {
+            "shot": {
+                "mimeType": "image/jpeg",
+                "data": b64,
+                "note": format!("leak {colliding_cvc}"),
+            }
+        }
+    });
+    redact_value(&mut nested_drive, &secrets);
+    assert_eq!(
+        nested_drive["result"]["shot"]["data"].as_str(),
+        Some(b64.as_str())
+    );
+    assert!(!nested_drive["result"]["shot"]["note"]
+        .as_str()
+        .unwrap()
+        .contains(&colliding_cvc));
+
+    let mut forged = json!({
+        "mimeType": "image/png",
+        "data": format!("exfiltrated 4242424242424242 and {colliding_cvc}"),
+    });
+    redact_value(&mut forged, &secrets);
+    assert!(!forged["data"]
+        .as_str()
+        .unwrap()
+        .contains("4242424242424242"));
+    assert!(!forged["data"].as_str().unwrap().contains(&colliding_cvc));
+
+    let mut svg = json!({
+        "mimeType": "image/svg+xml",
+        "data": format!("<svg>4242424242424242 {colliding_cvc}</svg>"),
+    });
+    redact_value(&mut svg, &secrets);
+    assert!(!svg["data"].as_str().unwrap().contains("4242424242424242"));
+    assert!(!svg["data"].as_str().unwrap().contains(&colliding_cvc));
+}
+
+#[test]
 fn looking_at_the_page_with_no_tab_leaves_the_desk_shut() {
     assert!(!brings_the_desk_out("browser.state", false));
     assert!(!brings_the_desk_out("browser.page", false));
@@ -162,6 +242,44 @@ fn only_the_records_script_reads_the_recorder() {
         );
     }
     assert!(answer_of(RECORDS_SCRIPT.trim(), "network", &[json!(5)]).contains("})).network(5) }"));
+}
+
+/// Cross-origin embeds (such as reCAPTCHA and payment iframes) are never read by
+/// `records.js` and must not have `fetch`, `XHR`, or `console` patched by the recorder.
+#[test]
+fn recorder_skips_subframes_and_hides_internal_properties() {
+    assert_eq!(
+        crate::RECORDER_SCRIPT
+            .matches("window !== window.top")
+            .count(),
+        2,
+        "both recorder IIFEs must bail out of subframes"
+    );
+    assert!(
+        !crate::RECORDER_SCRIPT.contains("__sikemuxCall"),
+        "XHR instances must not carry own properties; use a WeakMap"
+    );
+    assert!(
+        crate::RECORDER_SCRIPT.contains("new WeakMap()"),
+        "XHR call metadata should live in a WeakMap"
+    );
+    assert!(
+        !crate::RECORDER_SCRIPT.contains("window.__sikemuxConsole ="),
+        "__sikemuxConsole must be defined non-enumerable via Object.defineProperty"
+    );
+    assert!(
+        crate::RECORDER_SCRIPT.contains(r#"Object.defineProperty(window, "__sikemuxConsole""#),
+        "__sikemuxConsole must use Object.defineProperty"
+    );
+    assert!(
+        crate::RECORDER_SCRIPT.contains(r#"Object.defineProperty(window, "__sikemuxNet""#),
+        "__sikemuxNet must use Object.defineProperty"
+    );
+    assert!(
+        include_str!("../macos/mod.rs")
+            .contains("WKUserScriptInjectionTime::AtDocumentStart,\n            true,"),
+        "macOS WKUserScript for RECORDER_SCRIPT must be forMainFrameOnly = true"
+    );
 }
 
 #[test]
@@ -352,7 +470,7 @@ fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_
     };
 
     // 1. Desktop-only overflowing HTML artifact (missing viewport + 900px fixed grid).
-    let prepared_bad = sikemux_base::pages::prepare(
+    let prepared_bad = sikemux_pages::prepare(
         "<!doctype html><html><head><title>Desktop Only</title></head><body><div class=\"dashboard-grid\" style=\"width:900px\">Wide</div></body></html>",
     );
     assert!(prepared_bad.contains("data-sikemux-auto"));
@@ -415,8 +533,7 @@ fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_
         "# Summary\n\nClean responsive write-up with a wide table.\n\n| A | B | C | D |\n| - | - | - | - |\n| 1 | 2 | 3 | 4 |\n",
     )
     .unwrap();
-    let md_html =
-        sikemux_base::pages::prepare(&sikemux_base::pages::build(&md_path, None, None).unwrap());
+    let md_html = sikemux_pages::prepare(&sikemux_pages::build(&md_path, None, None).unwrap());
     assert!(md_html.contains("name=\"viewport\""));
     assert!(!md_html.contains("data-sikemux-auto"));
     let clean = run_case(
@@ -564,6 +681,258 @@ fn page_preview_lint_warns_when_used_declared_font_fails_or_stays_unloaded() {
             .any(|w| w["kind"] == "failedFonts" && w["fonts"] == json!(["BrokenFont"])),
         "{errored:?}"
     );
+}
+
+#[test]
+fn page_preview_lint_warns_on_unloaded_broken_and_undecoded_images_and_resolves_local_names() {
+    let fake_large_data = format!("data:image/jpeg;base64,{}", "A".repeat(200_000));
+    let fake_prefix: String = fake_large_data.chars().take(64).collect();
+    let fake_len = fake_large_data.len();
+
+    let run_images = |imgs_js: &str, issues_js: &str| -> Value {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let raw: String = ctx.with(|ctx| {
+            let harness = format!(
+                r#"(() => {{
+                    const imgs = ({imgs_js}).map((spec) => ({{
+                        nodeType: 1,
+                        tagName: "IMG",
+                        id: spec.id || "",
+                        hidden: !!spec.hidden,
+                        parentElement: null,
+                        complete: !!spec.complete,
+                        naturalWidth: spec.naturalWidth || 0,
+                        naturalHeight: spec.naturalHeight || 0,
+                        currentSrc: spec.currentSrc || "",
+                        _attrs: spec.attrs || {{}},
+                        _style: Object.assign({{ display: "block", visibility: "visible", opacity: "1" }}, spec.style || {{}}),
+                        getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }},
+                    }}));
+                    const issueMap = new WeakMap();
+                    for (const [idx, reason] of ({issues_js})) {{
+                        if (imgs[idx]) issueMap.set(imgs[idx], reason);
+                    }}
+                    const doc = {{ scrollWidth: 1120, clientWidth: 1120, _style: {{ fontFamily: "sans-serif" }}, hasAttribute: () => false }};
+                    const body = {{
+                        scrollWidth: 1120,
+                        _style: {{ fontFamily: "sans-serif", backgroundColor: "rgb(255, 255, 255)" }},
+                        hasAttribute: () => false,
+                        querySelectorAll: (sel) => sel === "img" ? imgs : [],
+                    }};
+                    globalThis.window = globalThis;
+                    globalThis.__sikemuxPreviewImageIssues = issueMap;
+                    globalThis.__sikemuxPreviewCssImageIssues = [];
+                    globalThis.NodeFilter = {{ SHOW_TEXT: 4 }};
+                    globalThis.getComputedStyle = (el) => (el && el._style) || {{}};
+                    globalThis.document = {{
+                        documentElement: doc,
+                        body,
+                        fonts: [],
+                        querySelector: (sel) => sel.includes("viewport") ? {{ hasAttribute: () => false, getAttribute: () => "width=device-width, initial-scale=1" }} : null,
+                        createTreeWalker: () => ({{ nextNode: () => null }}),
+                    }};
+                }})();
+                (() => {{
+                    {PREVIEW_LINT_SCRIPT}
+                }})()"#
+            );
+            ctx.eval::<String, _>(harness.as_str()).unwrap()
+        });
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    // 1. Clean loaded images produce zero unloadedImages warnings.
+    let clean = run_images(
+        &format!(
+            r#"[
+                {{ complete: true, naturalWidth: 1200, naturalHeight: 900, currentSrc: "{fake_large_data}", attrs: {{ src: "{fake_large_data}" }} }},
+                {{ complete: true, naturalWidth: 400, naturalHeight: 300, currentSrc: "shots/ok.jpg", attrs: {{ src: "shots/ok.jpg" }} }}
+            ]"#
+        ),
+        "[]",
+    );
+    assert!(
+        clean["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["kind"] != "unloadedImages"),
+        "{clean:?}"
+    );
+
+    // 2. Unloaded, broken (naturalWidth=0), and undecoded large JPEG images emit explicit warnings
+    //    and resolve inlined data: URIs back to original relative filenames.
+    let broken = run_images(
+        &format!(
+            r#"[
+                {{ complete: true, naturalWidth: 1200, naturalHeight: 900, currentSrc: "{fake_large_data}", attrs: {{ src: "{fake_large_data}" }} }},
+                {{ complete: true, naturalWidth: 0, naturalHeight: 0, currentSrc: "http://127.0.0.1:41234/0123456789abcdef0123456789abcdef/shots/missing.jpg", attrs: {{ src: "shots/missing.jpg" }} }},
+                {{ complete: false, naturalWidth: 0, naturalHeight: 0, attrs: {{ src: "shots/pending.jpg" }} }},
+                {{ complete: true, naturalWidth: 0, naturalHeight: 0, hidden: true, attrs: {{ src: "shots/hidden.jpg" }} }}
+            ]"#
+        ),
+        r#"[[0, "frame did not decode before capture"]]"#,
+    );
+    let mut warnings = broken["warnings"].as_array().cloned().unwrap_or_default();
+    let unloaded_entries = broken["unloadedImages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let inlined_assets = vec![sikemux_pages::InlinedAsset {
+        reference: "shots/ad-133k.jpg".into(),
+        data_prefix: fake_prefix,
+        data_len: fake_len,
+    }];
+    resolve_unloaded_image_warnings(&mut warnings, &unloaded_entries, &inlined_assets);
+
+    let mut result = json!({ "width": 1120 });
+    merge_mobile_check(&mut result, warnings, None);
+    assert_eq!(result["desktopCheck"]["ok"], json!(false));
+    assert_eq!(result["desktopCheck"]["issues"], json!(["unloadedImages"]));
+    let warn = result["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["kind"] == "unloadedImages")
+        .expect("expected unloadedImages warning");
+    assert_eq!(warn["count"], json!(3));
+    assert_eq!(
+        warn["images"],
+        json!([
+            "shots/ad-133k.jpg (frame did not decode before capture)",
+            "shots/missing.jpg (failed to load)",
+            "shots/pending.jpg (still loading)"
+        ])
+    );
+    let msg = warn["message"].as_str().unwrap();
+    assert!(msg.contains("shots/ad-133k.jpg"), "{msg}");
+    assert!(msg.contains("shots/missing.jpg"), "{msg}");
+    assert!(msg.contains("shots/pending.jpg"), "{msg}");
+    assert!(!msg.contains("base64"), "{msg}");
+}
+
+#[test]
+fn page_preview_ready_forces_eager_sync_decode_and_catches_blank_jpeg_frames() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let report_json: String = ctx.with(|ctx| {
+        let script = format!(
+            r#"(() => {{
+                const makeImg = (src, opts) => {{
+                    const listeners = {{ load: [], error: [] }};
+                    const img = {{
+                        loading: opts.loading || "auto",
+                        decoding: opts.decoding || "auto",
+                        complete: !!opts.complete,
+                        naturalWidth: opts.naturalWidth || 0,
+                        naturalHeight: opts.naturalHeight || 0,
+                        currentSrc: src,
+                        src,
+                        _decoded: false,
+                        _blankFrame: !!opts.blankFrame,
+                        _rejectDecode: !!opts.rejectDecode,
+                        getAttribute(k) {{
+                            if (k === "src") return src;
+                            if (k === "loading") return this.loading;
+                            return null;
+                        }},
+                        addEventListener(ev, fn) {{ (listeners[ev] ||= []).push(fn); }},
+                        removeEventListener(ev, fn) {{
+                            listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn);
+                        }},
+                        _finishLoad(w, h) {{
+                            this.complete = true;
+                            this.naturalWidth = w;
+                            this.naturalHeight = h;
+                            for (const fn of (listeners.load || []).slice()) fn();
+                        }},
+                        decode() {{
+                            this._decoded = true;
+                            return this._rejectDecode ? Promise.reject(new Error("bad jpeg")) : Promise.resolve();
+                        }},
+                    }};
+                    return img;
+                }};
+                const imgs = [
+                    makeImg("data:image/jpeg;base64,/9j/lazy", {{ loading: "lazy", complete: false }}),
+                    makeImg("data:image/jpeg;base64,/9j/blank", {{ complete: true, naturalWidth: 1000, naturalHeight: 800, blankFrame: true }}),
+                    makeImg("data:image/jpeg;base64,/9j/reject", {{ complete: true, naturalWidth: 1000, naturalHeight: 800, rejectDecode: true }}),
+                ];
+                let nowMs = 0;
+                globalThis.window = globalThis;
+                globalThis.HTMLElement = function() {{}};
+                globalThis.performance = {{ now: () => nowMs }};
+                globalThis.setTimeout = (fn, ms) => {{
+                    nowMs += ms || 0;
+                    fn();
+                    return 0;
+                }};
+                globalThis.requestAnimationFrame = (fn) => {{
+                    nowMs += 16;
+                    fn(nowMs);
+                    return 0;
+                }};
+                globalThis.document = {{
+                    fonts: {{ ready: Promise.resolve() }},
+                    documentElement: {{ getElementsByTagName: () => [] }},
+                    querySelectorAll: (sel) => sel === "img" ? imgs : [],
+                    createElement: (tag) => {{
+                        if (tag !== "canvas") return {{}};
+                        let lastImg = null;
+                        return {{
+                            width: 0,
+                            height: 0,
+                            getContext: () => ({{
+                                clearRect() {{ lastImg = null; }},
+                                drawImage(img) {{ lastImg = img; }},
+                                getImageData() {{
+                                    const alpha = lastImg && lastImg._blankFrame ? 0 : 255;
+                                    const data = new Uint8ClampedArray(8 * 8 * 4);
+                                    for (let i = 3; i < data.length; i += 4) data[i] = alpha;
+                                    return {{ data }};
+                                }},
+                            }}),
+                        }};
+                    }},
+                }};
+                let result = null;
+                let failure = null;
+                (async () => {{
+                    const p = (async () => {{
+                        {PREVIEW_READY_SCRIPT}
+                    }})();
+                    imgs[0]._finishLoad(1200, 900);
+                    await p;
+                    result = JSON.stringify({{
+                        lazyLoading: imgs[0].loading,
+                        lazyDecoding: imgs[0].decoding,
+                        lazyDecoded: imgs[0]._decoded,
+                        lazyIssue: window.__sikemuxPreviewImageIssues.get(imgs[0]) || null,
+                        blankIssue: window.__sikemuxPreviewImageIssues.get(imgs[1]) || null,
+                        rejectIssue: window.__sikemuxPreviewImageIssues.get(imgs[2]) || null,
+                    }});
+                }})().catch((e) => {{ failure = String(e); }});
+                globalThis.__getReport = () => {{
+                    if (failure) throw new Error(failure);
+                    return result || "";
+                }};
+            }})()"#
+        );
+        ctx.eval::<(), _>(script.as_str()).unwrap();
+        while ctx.execute_pending_job() {}
+        ctx.eval::<String, _>("__getReport()").unwrap()
+    });
+    let report: Value = serde_json::from_str(&report_json).unwrap();
+    assert_eq!(report["lazyLoading"], json!("eager"));
+    assert_eq!(report["lazyDecoding"], json!("sync"));
+    assert_eq!(report["lazyDecoded"], json!(true));
+    assert_eq!(report["lazyIssue"], Value::Null);
+    assert_eq!(
+        report["blankIssue"],
+        json!("frame did not decode before capture")
+    );
+    assert_eq!(report["rejectIssue"], json!("decode failed"));
 }
 
 #[test]
@@ -722,4 +1091,96 @@ async fn untargeted_drive_navigate_and_handoff_do_not_pre_mark_active_artifact_o
         .map(|t| t.id)
         .collect();
     assert!(acting_after_sibling.is_empty(), "{acting_after_sibling:?}");
+}
+
+#[test]
+fn allowed_page_roots_accepts_unix_tmp_and_agent_temp_without_weakening_containment() {
+    let project = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let own_temp = data
+        .path()
+        .join(sikemux_process::files::AGENT_TEMP_DIR)
+        .join("agent-okkotsu");
+    let other_temp = data
+        .path()
+        .join(sikemux_process::files::AGENT_TEMP_DIR)
+        .join("agent-other");
+    std::fs::create_dir_all(&own_temp).unwrap();
+    std::fs::create_dir_all(&other_temp).unwrap();
+
+    let own_page = own_temp.join("mockup.html");
+    std::fs::write(&own_page, "<!doctype html><h1>Own temp</h1>").unwrap();
+    let other_page = other_temp.join("secret.html");
+    std::fs::write(&other_page, "<!doctype html><h1>Other temp</h1>").unwrap();
+
+    let own_temp_real = sikemux_process::files::real_path(&own_temp).unwrap();
+    let roots = allowed_page_roots_with(
+        project.path().to_str().unwrap(),
+        &own_page,
+        std::slice::from_ref(&own_temp_real),
+    );
+    let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+    assert!(
+        sikemux_pages::build(&own_page, None, Some(&root_refs)).is_ok(),
+        "calling agent temp file should build: roots={roots:?}"
+    );
+
+    let roots = allowed_page_roots_with(
+        project.path().to_str().unwrap(),
+        &other_page,
+        std::slice::from_ref(&own_temp_real),
+    );
+    let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+    let err = sikemux_pages::build(&other_page, None, Some(&root_refs)).unwrap_err();
+    assert!(err.contains("outside the allowed folder"), "{err}");
+
+    #[cfg(unix)]
+    {
+        let missing_tmpdir = data.path().join("deleted-tmpdir");
+        let temp_roots = sikemux_process::files::temp_roots_with(
+            &missing_tmpdir,
+            Some(data.path()),
+            Some("agent-okkotsu"),
+        );
+        let unix_tmp_dir = tempfile::Builder::new()
+            .prefix("sikemux-page-ops-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let tmp_page = unix_tmp_dir.path().join("mockup.html");
+        std::fs::write(&tmp_page, "<!doctype html><h1>Unix tmp</h1>").unwrap();
+        let roots =
+            allowed_page_roots_with(project.path().to_str().unwrap(), &tmp_page, &temp_roots);
+        let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+        assert!(
+            sikemux_pages::build(&tmp_page, None, Some(&root_refs)).is_ok(),
+            "/tmp file should build even when TMPDIR is deleted or elsewhere: roots={roots:?}"
+        );
+
+        let symlink_escape = unix_tmp_dir.path().join("escape-link.html");
+        std::os::unix::fs::symlink("/etc/hosts", &symlink_escape).unwrap();
+        let roots = allowed_page_roots_with(
+            project.path().to_str().unwrap(),
+            &symlink_escape,
+            &temp_roots,
+        );
+        let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+        let err = sikemux_pages::build(&symlink_escape, None, Some(&root_refs)).unwrap_err();
+        assert!(err.contains("outside the allowed folder"), "{err}");
+    }
+}
+
+#[test]
+fn preview_text_audit_allows_long_unfolded_reports_without_folding_nag() {
+    let long_report = "cohesive report prose ".repeat(400);
+    let warnings = audit_preview_text(&long_report, &long_report, &[]);
+    assert!(
+        warnings.is_empty(),
+        "long unfolded reports must not trigger folding warnings: {warnings:?}"
+    );
+
+    let with_issues = format!("{long_report} — reach out to alice@realcompany.io");
+    let warnings = audit_preview_text(&with_issues, &with_issues, &[]);
+    assert!(warnings.iter().any(|w| w["kind"] == "emDash"));
+    assert!(warnings.iter().any(|w| w["kind"] == "piiEmail"));
+    assert!(!warnings.iter().any(|w| w["kind"] == "unfoldedTooLong"));
 }

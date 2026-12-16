@@ -3,16 +3,16 @@ import { CopyButton } from "../ui/CopyButton";
 import { FileIcon } from "../files/FileIcon";
 import { Markdown, MarkdownBlocks, type MarkdownComponents } from "./Markdown";
 import { warmMarkdown } from "./useMarkdownBlocks";
-import { tableSource } from "@shared/markdown/tableSource";
+import { tableSource } from "../../shared/markdown/tableSource";
 import type { MarkdownOptions, MdElement } from "@shared/markdown/types";
-import { fencedDiff } from "@shared/chat/diff";
+import { fencedDiff } from "../../shared/chat/diff";
 import {
   CodeTokens,
   fenceLanguage,
   useCodeTokens,
   useDiffTokens,
 } from "../code/codeHighlight";
-import { localImagePath } from "@shared/lib/imagePaths";
+import { localImagePath } from "../../shared/lib/imagePaths";
 import { useImagePreview } from "../files/imagePreview";
 import { ChatFileRef, useFileRef } from "../files/FileRef";
 import {
@@ -20,14 +20,14 @@ import {
   cutLongText,
   showRestLabel,
   useLongTextFold,
-} from "@shared/chat/longText";
+} from "../../shared/chat/longText";
 import { openLink } from "../transcript/chatAgent";
-import { WHY_URI, whyChip } from "@shared/chat/why";
+import { WHY_URI, whyChip } from "../../shared/chat/why";
 import type { WhyChip } from "@shared/wire.generated";
 import { WhyChipLabel } from "../transcript/WhyChip";
 import { ChatImage } from "../files/ChatImage";
 import { DiffText } from "../tools/DiffView";
-import { decodedFenceName } from "@shared/chat/transcript";
+import { decodedFenceName } from "../../shared/chat/transcript";
 
 /** A link made from a name the message only mentioned: written plainly, or between backticks. */
 type PathGuess = "text" | "code";

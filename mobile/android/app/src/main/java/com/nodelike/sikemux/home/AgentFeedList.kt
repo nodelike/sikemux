@@ -42,6 +42,7 @@ internal fun AgentFeedList(
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onOpenChat: (core: String, agentId: String) -> Unit,
+    onOpenTerminal: (core: String, session: Long, title: String) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHaptics.current
@@ -166,6 +167,7 @@ internal fun AgentFeedList(
                         toast = toast,
                         nowMs = nowMs,
                         onOpenChat = onOpenChat,
+                        onOpenTerminal = onOpenTerminal,
                         onHoldAgent = { core, agent -> snoozing = core to agent },
                         revealedCloseKey = swipeClose.revealedKey,
                         onRevealCloseChange = { key, revealed ->

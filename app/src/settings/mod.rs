@@ -114,15 +114,16 @@ pub struct Open {
 }
 
 /// Whose core, which strip and which of its tabs is in front.
-type Behind = (crate::hosts::Place, Option<Strip>, Option<String>);
+pub(crate) type Behind = (crate::hosts::Place, Option<Strip>, Option<String>);
 
-fn behind(bench: &Workbench) -> Behind {
+pub(crate) fn behind(bench: &Workbench) -> Behind {
     let tab = bench.tab().map(|tab| tab.id.clone());
     (bench.place(), bench.strip(), tab)
 }
 
 /// Opens settings on `page`, or shows `page` when they are open.
 pub fn open(bench: &mut Workbench, page: Page, window: &mut Window, cx: &mut Context<Workbench>) {
+    bench.close_screen(cx);
     let shown = change(bench, cx, |settings, _| {
         settings.page = page;
         settings.sub = None;
@@ -218,7 +219,7 @@ pub fn close(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbe
 }
 
 /// Closes Settings, leaving the keyboard to whatever the stage gives it next.
-fn leave(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+pub(crate) fn leave(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     bench
         .settings
         .update(cx, |settings, _| settings.open = None);
@@ -235,25 +236,31 @@ pub fn front_moved(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     }
 }
 
-/// Closes Settings on a press inside `element`, as rows of the rails, tabs and the Git chip take
-/// the person somewhere even when it is already in front.
+/// Closes Settings or a screen on a press inside `element`, as rows of the rails, tabs and the
+/// Git chip take the person somewhere even when it is already in front.
 pub fn leaves<E: InteractiveElement>(element: E, cx: &mut Context<Workbench>) -> E {
     element.capture_any_mouse_down(cx.listener(|bench, event: &MouseDownEvent, window, cx| {
-        if event.button == MouseButton::Left && bench.settings.read(cx).is_open() {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        if bench.settings.read(cx).is_open() {
             close(bench, window, cx);
+        }
+        if bench.screen().is_some() {
+            bench.leave_screen(window, cx);
         }
     }))
 }
 
-/// What a shortcut does first while Settings covers the window, as on the Mac: most close
-/// it before they run, and closing a tab or project closes only Settings.
+/// What a shortcut does first while Settings or a screen covers the window, as on the Mac: most
+/// close it before they run, and closing a tab or project closes only what covers it.
 pub fn before_shortcut(
     bench: &mut Workbench,
     keystroke: &gpui_kit::Keystroke,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    if !bench.settings.read(cx).is_open() {
+    if !bench.stage_covered(cx) {
         return;
     }
     let Some(id) = crate::keymap::command_for(keystroke, cx) else {
@@ -261,7 +268,12 @@ pub fn before_shortcut(
     };
     let (keeps, only_closes) = crate::keymap::over_settings(&id);
     if !keeps {
-        close(bench, window, cx);
+        if bench.settings.read(cx).is_open() {
+            close(bench, window, cx);
+        }
+        if bench.screen().is_some() {
+            bench.leave_screen(window, cx);
+        }
     }
     if only_closes {
         cx.stop_propagation();

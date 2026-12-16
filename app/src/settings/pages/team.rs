@@ -11,19 +11,19 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, Window,
 };
+use sikemux_accounts as accounts;
 use sikemux_calls::board::{
     BoardParams, DismissShareSuggestionParams, RequestOrgRepoApprovalParams, SetSharePausedParams,
     SetTeammateAskTrustParams, ShareProjectParams,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
-use sikemux_corekit::accounts;
 use sikemux_view::calls::AnswerCallParams;
 use sikemux_view::device::OrgRole;
 use sikemux_view::teammates::{
-    ApprovalEntryKind, PendingOrgApproval, ProjectAskSummary, ProjectOrgAccess, RepoAllowStatus,
-    ShareSuggestion, SharedChildRepo, SuggestionReason, TeamOrg, TeamProject, TeamSharing,
-    TeammateTrust, TeammateTrustState,
+    ApprovalEntryKind, NoRepo, PendingOrgApproval, ProjectAskSummary, ProjectOrgAccess,
+    RepoAllowStatus, ShareSuggestion, SharedChildRepo, SuggestionReason, TeamOrg, TeamProject,
+    TeamSharing, TeammateTrust, TeammateTrustState,
 };
 
 use crate::core::Target;
@@ -553,6 +553,11 @@ fn join_names(names: &[String]) -> String {
 }
 
 fn repo_kind_label(project: &TeamProject) -> String {
+    match project.no_repo {
+        Some(NoRepo::OrgSpace) => return t!("Org space, no repository needed").to_owned(),
+        Some(NoRepo::Folder) => return t!("Folder, no repository needed").to_owned(),
+        None => {}
+    }
     if !project.shareable {
         return t!("Not a git repository. Open a git repo or a folder of git repos to connect.")
             .to_owned();
@@ -565,6 +570,56 @@ fn repo_kind_label(project: &TeamProject) -> String {
     } else {
         t!("Repository").to_owned()
     }
+}
+
+fn project_icon(project: &TeamProject) -> Icon {
+    match project.no_repo {
+        Some(NoRepo::OrgSpace) => Icon::Users,
+        Some(NoRepo::Folder) => Icon::Folder,
+        None if project.is_polyrepo || !project.shareable => Icon::Folder,
+        None => Icon::Git,
+    }
+}
+
+/// An org's people where the window has them in front: how many are online, a chip each that
+/// starts a work request to them, and one click to a request for whoever is picked next.
+fn people_row(
+    bench: &Workbench,
+    org: &TeamOrg,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let t = Tokens::get(cx);
+    let team = bench.team.read(cx);
+    let shown = team.presence_in(&org.org)?;
+    let online = match shown.online() {
+        0 => t!("Nobody online").to_owned(),
+        count => t!("{count} online", count = count),
+    };
+    let handle = this.downgrade();
+    let chips = div()
+        .pt(px(6.))
+        .flex()
+        .flex_wrap()
+        .gap(px(6.))
+        .children(
+            (shown.people.iter())
+                .map(|teammate| crate::team_presence::chip(teammate, &handle, bench, cx)),
+        )
+        .into_any_element();
+    let send = ui::Button::new(
+        SharedString::from(format!("team-work-request-{}", org.org)),
+        t!("Send work request"),
+        ui::Variant::Outline,
+    )
+    .icon(Icon::Briefcase)
+    .on_click(move |_, window, cx| {
+        crate::team_presence::open_work_request(None, &handle, window, cx);
+    });
+    let mark = ui::mark_box(24., ui::icon(Icon::Users, 15.))
+        .text_color(t.text_tertiary)
+        .into_any_element();
+    Some(rows::row_parts(Some(mark), online, Some(chips), send, cx).into_any_element())
 }
 
 fn git_host_icon(host: &str) -> Icon {
@@ -1427,19 +1482,9 @@ fn shared_project_row(
         .children(pause_button)
         .child(disconnect_button);
 
-    let mark = ui::mark_box(
-        24.,
-        ui::icon(
-            if project.is_polyrepo {
-                Icon::Folder
-            } else {
-                Icon::Git
-            },
-            15.,
-        ),
-    )
-    .text_color(t.text_tertiary)
-    .into_any_element();
+    let mark = ui::mark_box(24., ui::icon(project_icon(project), 15.))
+        .text_color(t.text_tertiary)
+        .into_any_element();
 
     let main_row = rows::row_with(
         Some(mark),
@@ -1670,18 +1715,26 @@ fn org_section(
         ))
         .into_any_element();
 
+    let people = people_row(bench, org, this, cx);
     let body: AnyElement = if shared_projects.is_empty() && top_suggestions.is_empty() {
-        rows::note(
+        let none = rows::note(
             t!(
                 "No projects on this host are connected to {org} yet.",
                 org = org.name
             ),
             cx,
-        )
+        );
+        div()
+            .flex()
+            .flex_col()
+            .children(people)
+            .child(none)
+            .into_any_element()
     } else {
         div()
             .flex()
             .flex_col()
+            .children(people)
             .children(shared_projects.iter().map(|project| {
                 shared_project_row(bench, project, org, child_suggestions, busy, this, cx)
             }))
@@ -1718,19 +1771,9 @@ fn only_you_section(
         .flex_col()
         .children(projects.iter().map(|project| {
             let share_busy = busy.contains(&format!("share:{}", project.project));
-            let mark = ui::mark_box(
-                24.,
-                ui::icon(
-                    if project.is_polyrepo || !project.shareable {
-                        Icon::Folder
-                    } else {
-                        Icon::Git
-                    },
-                    15.,
-                ),
-            )
-            .text_color(t.text_tertiary)
-            .into_any_element();
+            let mark = ui::mark_box(24., ui::icon(project_icon(project), 15.))
+                .text_color(t.text_tertiary)
+                .into_any_element();
 
             let access_for = |org_id: &str| -> Option<&ProjectOrgAccess> {
                 project.org_access.iter().find(|entry| entry.org == org_id)

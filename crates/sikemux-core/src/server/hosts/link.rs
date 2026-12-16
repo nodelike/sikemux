@@ -22,6 +22,8 @@ pub(super) const NOT_LINKED: u32 = 2;
 const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const CHUNK: usize = 256 * 1024;
+/// How long an outgoing file stream may go without writing a chunk before it is judged stalled.
+const BODY_WRITE_STALL: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 struct Ask {
@@ -191,7 +193,11 @@ async fn read_message<T: for<'de> Deserialize<'de>>(recv: &mut RecvStream) -> st
     Ok(serde_json::from_slice(&frame.payload)?)
 }
 
-async fn write_body(send: &mut SendStream, path: &Path) -> std::io::Result<()> {
+async fn write_body_stalled(
+    send: &mut SendStream,
+    path: &Path,
+    stall: Duration,
+) -> std::io::Result<()> {
     let mut file = std::fs::File::open(path)?;
     let mut buffer = vec![0u8; CHUNK];
     loop {
@@ -199,7 +205,10 @@ async fn write_body(send: &mut SendStream, path: &Path) -> std::io::Result<()> {
         if read == 0 {
             return Ok(());
         }
-        AsyncWriteExt::write_all(send, buffer.get(..read).unwrap_or_default()).await?;
+        let chunk = buffer.get(..read).unwrap_or_default();
+        tokio::time::timeout(stall, AsyncWriteExt::write_all(send, chunk))
+            .await
+            .map_err(|_| std::io::Error::other("sending the file stalled"))??;
     }
 }
 
@@ -241,20 +250,56 @@ pub(crate) async fn ask(
     call: Option<&str>,
 ) -> Result<Value, Failed> {
     let sent = AtomicBool::new(false);
-    let exchange = async {
-        let (mut send, mut recv) = connection.open_bi().await.map_err(broken)?;
-        let ask = Ask {
-            method: method.to_owned(),
-            params,
-            body: body.is_some(),
-            call: call.map(str::to_owned),
-        };
+    let ask = Ask {
+        method: method.to_owned(),
+        params,
+        body: body.is_some(),
+        call: call.map(str::to_owned),
+    };
+    let open_and_header = async {
+        let (mut send, recv) = connection.open_bi().await.map_err(broken)?;
         write_message(&mut send, &ask).await.map_err(broken)?;
-        if let Some(path) = body {
-            write_body(&mut send, path).await.map_err(broken)?;
+        Ok((send, recv))
+    };
+    let (mut send, mut recv) = match body {
+        Some(path) => {
+            let (mut send, recv) = tokio::time::timeout(limit, open_and_header)
+                .await
+                .unwrap_or_else(|_| Err(broken("the other host did not answer in time")))?;
+            // Stream the body with a per-chunk stall timeout so large transfers over slow links
+            // keep flowing instead of timing out against the reply budget.
+            write_body_stalled(&mut send, path, BODY_WRITE_STALL)
+                .await
+                .map_err(broken)?;
+            (send, recv)
         }
-        send.finish().map_err(broken)?;
-        sent.store(true, Ordering::Relaxed);
+        None => {
+            let exchange = async {
+                let (mut send, mut recv) = open_and_header.await?;
+                send.finish().map_err(broken)?;
+                sent.store(true, Ordering::Relaxed);
+                let reply: Reply = read_message(&mut recv)
+                    .await
+                    .map_err(|error| Failed::Unknown(error.to_string()))?;
+                match (reply.ok, reply.error) {
+                    (_, Some(error)) => Err(refused(error, reply.refusal.as_deref())),
+                    (ok, None) => Ok(ok.unwrap_or(Value::Null)),
+                }
+            };
+            return tokio::time::timeout(limit, exchange)
+                .await
+                .unwrap_or_else(|_| {
+                    let why = "the other host did not answer in time".to_owned();
+                    Err(match sent.load(Ordering::Relaxed) {
+                        true => Failed::Unknown(why),
+                        false => Failed::Unreachable(why),
+                    })
+                });
+        }
+    };
+    send.finish().map_err(broken)?;
+    sent.store(true, Ordering::Relaxed);
+    let reply_exchange = async {
         let reply: Reply = read_message(&mut recv)
             .await
             .map_err(|error| Failed::Unknown(error.to_string()))?;
@@ -263,7 +308,7 @@ pub(crate) async fn ask(
             (ok, None) => Ok(ok.unwrap_or(Value::Null)),
         }
     };
-    tokio::time::timeout(limit, exchange)
+    tokio::time::timeout(limit, reply_exchange)
         .await
         .unwrap_or_else(|_| {
             let why = "the other host did not answer in time".to_owned();
@@ -418,7 +463,9 @@ impl Incoming {
             body: true,
         };
         if write_message(&mut self.send, &reply).await.is_ok()
-            && write_body(&mut self.send, path).await.is_ok()
+            && write_body_stalled(&mut self.send, path, BODY_WRITE_STALL)
+                .await
+                .is_ok()
         {
             let _ = self.send.finish();
         }

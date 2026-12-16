@@ -346,7 +346,11 @@ impl Workspaces {
                     _ => format!("{} · {}", def.label, profile.name),
                 };
                 let id = LauncherId::on(def.kind, &profile.id).to_string();
-                offered.push(launcher(id, label, profile.spec()));
+                offered.push(launcher(
+                    id,
+                    label,
+                    sikemux_agents::agent_accounts::profile_spec(profile),
+                ));
             }
         }
         offered.truncate(MAX_LAUNCHERS);
@@ -682,8 +686,10 @@ impl Workspaces {
     pub fn account_spec(&self, provider: &str, config_path: Option<&str>) -> AgentSpec {
         let published = self.published.locked();
         match &published.saved.accounts {
-            Some(book) => book.spec(provider, config_path),
-            None => Book::default().spec(provider, config_path),
+            Some(book) => sikemux_agents::agent_accounts::book_spec(book, provider, config_path),
+            None => {
+                sikemux_agents::agent_accounts::book_spec(&Book::default(), provider, config_path)
+            }
         }
     }
 

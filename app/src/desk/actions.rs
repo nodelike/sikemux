@@ -9,12 +9,12 @@ use gpui_kit::{
     App, AppContext, Context, Entity, Focusable, Keystroke, Subscription, Task, Window,
 };
 use gpui_native_view::NativeSurface;
-use sikemux_agents::harness::runs::RunStatus;
 use sikemux_browser::BrowserManager;
 use sikemux_calls::call;
 use sikemux_calls::layout::DeskModParams;
 use sikemux_view::device::DeviceView;
 use sikemux_view::layout::PaneKind;
+use sikemux_view::runs::RunStatus;
 use sikemux_view::turn::TurnPhase;
 use sikemux_wire::protocol::AgentStatus;
 
@@ -85,7 +85,7 @@ impl Workbench {
                 self.element_picked(&agent, tab, element, window, cx)
             }
             Heard::PinAnswered(answer) => self.pin_answered(answer, cx),
-            Heard::Snipped(snip) => self.snipped(snip, window, cx),
+            Heard::Snipped(agent, tab, snip) => self.snipped(&agent, &tab, snip, window, cx),
             Heard::SnipEnded(agent) => self.snip_ended(&agent, cx),
             Heard::Downloaded(download) => {
                 #[cfg(feature = "drive")]
@@ -229,6 +229,12 @@ impl Workbench {
                         let _ = told.await;
                     })
                     .detach();
+            }
+            Heard::DroppedFiles { agent, paths } => {
+                self.open_dropped_files_on_desk(&agent, paths, cx);
+            }
+            Heard::Quoted { agent, tab, words } => {
+                self.quote_on_page(&agent, &tab, &words, window, cx)
             }
         }
     }
@@ -431,6 +437,8 @@ impl Workbench {
             self.desks.update(cx, |desks, cx| {
                 if projections_changed {
                     desks.redraw_call_pages(cx);
+                } else {
+                    desks.redraw_page_feet(cx);
                 }
                 cx.notify();
             });
@@ -735,9 +743,12 @@ impl Workbench {
         })
     }
 
-    /// Turns the agent's desk to the calls its chat lists, bringing the desk out if it is
-    /// closed.
+    /// Turns the agent's desk to the full list of calls its chat lists, leaving any single
+    /// call left open there, and brings the desk out if it is closed.
     pub(crate) fn show_calls(&mut self, agent: &str, cx: &mut Context<Self>) {
+        if let Some(page) = self.desks.read(cx).call_pages.get(agent).cloned() {
+            page.update(cx, |page, cx| page.back_to_list(cx));
+        }
         self.show_desk_kind(agent, DeskKind::Calls, cx);
     }
 
@@ -804,6 +815,37 @@ impl Workbench {
             self.editors.update(cx, |editors, _| editors.reveal(at));
         }
         self.put_on_desk(agent, DeskItem::File(path), true, cx);
+    }
+
+    /// Opens local files dropped onto `agent`'s desk, skipping plain folders and focusing the
+    /// last opened file.
+    pub(crate) fn open_dropped_files_on_desk(
+        &mut self,
+        agent: &str,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut files = Vec::new();
+        let mut skipped_folders = 0usize;
+        for path in paths {
+            if is_plain_folder(&path) {
+                skipped_folders += 1;
+                continue;
+            }
+            files.push(path);
+        }
+        let Some(last) = files.pop() else {
+            if skipped_folders > 0 {
+                self.notify(toast::info(t!("Drop a file to open it on the desk")), cx);
+            }
+            return;
+        };
+        for path in files {
+            self.put_on_desk(agent, DeskItem::File(path), false, cx);
+        }
+        self.take_keys_when_shown(crate::keyboard::TakesKeys::File(last.clone()), cx);
+        self.open_file_on_desk(agent, last, None, None, cx);
+        self.parts.redraw_stage(cx);
     }
 
     /// Puts `item` on the agent's desk once, in front when `front`, bringing the desk out then.
@@ -1485,4 +1527,27 @@ pub(super) fn sim_active_agents(inbox: &sikemux_view::inbox::Inbox) -> HashSet<S
         .map(|row| row.agent_id.clone())
         .chain(awaiting_need)
         .collect()
+}
+
+/// Plain directories cannot open in an editor tab; macOS document bundles (iWork, rtfd) still
+/// preview through Quick Look.
+fn is_plain_folder(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        let bundle = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "pages" | "numbers" | "key" | "rtfd"
+                )
+            });
+        if bundle {
+            return false;
+        }
+    }
+    true
 }

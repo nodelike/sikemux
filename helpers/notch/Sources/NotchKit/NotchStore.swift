@@ -6,8 +6,18 @@ import SwiftUI
 /// actions that reach back to the core.
 @Observable
 final class NotchStore {
-    private(set) var view = DeviceView.empty
+    struct RollupCount: Equatable {
+        let mark: Rollup
+        let count: Int
+    }
+
+    @ObservationIgnored private(set) var view = DeviceView.empty
     private(set) var entries: [Entry] = []
+    private(set) var rollups: [RollupCount] = []
+    private(set) var faceMotion = true
+    private(set) var busy: String?
+    private(set) var projects: [ProjectInfo] = []
+    private(set) var launchers: [LauncherInfo] = []
     private(set) var settings: NotchSettings
     private(set) var error: String?
     /// Devices waiting to be let in, oldest first.
@@ -188,21 +198,55 @@ final class NotchStore {
     }
 
     func apply(_ view: DeviceView) {
+        if heard && Self.sameContent(view, self.view) {
+            self.view = view
+            return
+        }
         let before = Dictionary(self.view.inbox.items.map { ($0.id, $0.kind) }, uniquingKeysWith: { first, _ in first })
         let waited = Set(calls.map(\.id))
         self.view = view
         Theme.worn.wear(view.workspace.palette)
-        withAnimation(Motion.open) {
-            entries = view.entries(questions)
-            keepCalls(view)
+
+        let nextEntries = view.entries(questions)
+        let nextCalls = Self.openCalls(view)
+        let nextRollups = Self.computeRollups(entries: nextEntries, calls: nextCalls, view: view)
+        let openIds = Set(nextCalls.map(\.id))
+        let entriesChanged = nextEntries != entries
+        let callsChanged = nextCalls != calls
+        let rollupsChanged = nextRollups != rollups
+        let draftsChanged = openIds != Set(drafts.keys)
+        if entriesChanged || callsChanged || rollupsChanged || draftsChanged {
+            withAnimation(Motion.open) {
+                if entriesChanged { entries = nextEntries }
+                if callsChanged { calls = nextCalls }
+                if rollupsChanged { rollups = nextRollups }
+                if draftsChanged {
+                    drafts = Dictionary(uniqueKeysWithValues: nextCalls.map { ($0.id, drafts[$0.id] ?? CallDraft()) })
+                }
+            }
         }
-        onView?()
+        if faceMotion != view.faceStyle.motion { faceMotion = view.faceStyle.motion }
+        if busy != view.busy { busy = view.busy }
+        if projects != view.workspace.projects { projects = view.workspace.projects }
+        if launchers != view.workspace.launchers { launchers = view.workspace.launchers }
+
+        syncSeenCalls(openIds: openIds)
+        if entriesChanged || callsChanged { onView?() }
         if !Set(view.inbox.items.compactMap(\.questionId)).isSubset(of: questions.map(\.id)) { readQuestions() }
         defer { heard = true }
         guard heard else { return }
         if let peek = Self.peek(items: view.inbox.items, before: before, entries: entries, calls: calls, waited: waited) {
             onPeek?(peek)
         }
+    }
+
+    private static func sameContent(_ lhs: DeviceView, _ rhs: DeviceView) -> Bool {
+        lhs.workspace == rhs.workspace
+            && lhs.attentions == rhs.attentions
+            && lhs.inbox == rhs.inbox
+            && lhs.calls == rhs.calls
+            && lhs.faceStyle == rhs.faceStyle
+            && lhs.load == rhs.load
     }
 
     /// What arrived to peek at: a new call, else a new request, else a turn that ended. Only items
@@ -222,12 +266,12 @@ final class NotchStore {
         return nil
     }
 
-    /// The open calls, newest first, each with its card's draft; what was done on a card goes
-    /// once its call does.
-    private func keepCalls(_ view: DeviceView) {
-        calls = (view.calls ?? []).filter { $0.state == .open && $0.snoozedUntil == nil }.sorted { $0.raisedAt > $1.raisedAt }
-        let openIds = Set(calls.map(\.id))
-        drafts = Dictionary(uniqueKeysWithValues: calls.map { ($0.id, drafts[$0.id] ?? CallDraft()) })
+    /// The open calls, newest first.
+    private static func openCalls(_ view: DeviceView) -> [PersonCall] {
+        (view.calls ?? []).filter { $0.state == .open && $0.snoozedUntil == nil }.sorted { $0.raisedAt > $1.raisedAt }
+    }
+
+    private func syncSeenCalls(openIds: Set<String>) {
         seen.formIntersection(openIds)
         drawnCalls.formIntersection(openIds)
         inFlightSeen.formIntersection(openIds)
@@ -243,7 +287,7 @@ final class NotchStore {
 
     /// A project's name, from the folder a call names it by.
     func projectName(_ path: String) -> String? {
-        view.workspace.projects.first { $0.path == path }?.name
+        projects.first { $0.path == path }?.name
     }
 
     private func readQuestions() {
@@ -256,7 +300,15 @@ final class NotchStore {
     func apply(_ questions: [AgentQuestion]) {
         guard questions != self.questions else { return }
         self.questions = questions
-        withAnimation(Motion.open) { entries = view.entries(questions) }
+        let nextEntries = view.entries(questions)
+        let nextRollups = Self.computeRollups(entries: nextEntries, calls: calls, view: view)
+        let entriesChanged = nextEntries != entries
+        let rollupsChanged = nextRollups != rollups
+        guard entriesChanged || rollupsChanged else { return }
+        withAnimation(Motion.open) {
+            if entriesChanged { entries = nextEntries }
+            if rollupsChanged { rollups = nextRollups }
+        }
     }
 
     /// Unlike an agent's request, a device already waiting when the notch connects still opens the island.
@@ -276,18 +328,25 @@ final class NotchStore {
         heard = false
         view = .empty
         questions = []
-        withAnimation(Motion.open) {
-            entries = []
-            calls = []
+        if !entries.isEmpty || !calls.isEmpty || !rollups.isEmpty {
+            withAnimation(Motion.open) {
+                if !entries.isEmpty { entries = [] }
+                if !calls.isEmpty { calls = [] }
+                if !rollups.isEmpty { rollups = [] }
+            }
         }
-        drafts = [:]
+        if !drafts.isEmpty { drafts = [:] }
+        if !faceMotion { faceMotion = true }
+        if busy != nil { busy = nil }
+        if !projects.isEmpty { projects = [] }
+        if !launchers.isEmpty { launchers = [] }
         seen = []
         drawnCalls = []
         inFlightSeen = []
         seenTimers.values.forEach { $0.cancel() }
         seenTimers = [:]
-        devices = []
-        deviceAsked = [:]
+        if !devices.isEmpty { devices = [] }
+        if !deviceAsked.isEmpty { deviceAsked = [:] }
         onView?()
     }
 
@@ -414,6 +473,11 @@ final class NotchStore {
         openLink("sikemux://artifact/", page.id, query: "?ask=\(call.id)")
     }
 
+    /// Brings the live browser tab a call hands over onto the person's desk in Sikemux, as its Take over does there.
+    func takeOver(_ call: PersonCall) {
+        openLink("sikemux://take-over/", call.id)
+    }
+
     func openExternal(_ url: URL) {
         if url.scheme?.lowercased() == "sikemux", let app = options.app, app.hasSuffix(".app") {
             NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: app), configuration: NSWorkspace.OpenConfiguration())
@@ -446,12 +510,12 @@ final class NotchStore {
     }
 
     func launcher(for provider: String) -> LauncherInfo? {
-        view.workspace.launchers.first { $0.provider == provider }
+        launchers.first { $0.provider == provider }
     }
 
     var providers: [String] {
         var seen: [String] = []
-        for launcher in view.workspace.launchers where !seen.contains(launcher.provider) {
+        for launcher in launchers where !seen.contains(launcher.provider) {
             seen.append(launcher.provider)
         }
         return seen
@@ -510,14 +574,13 @@ final class NotchStore {
 
     /// The project shown first when starting an agent: the one most of the inbox is in.
     var defaultProject: ProjectInfo? {
-        let projects = view.workspace.projects
         let counts = Dictionary(grouping: entries, by: \.projectId).mapValues(\.count)
         return projects.max { (counts[$0.id] ?? 0) < (counts[$1.id] ?? 0) } ?? projects.first
     }
 
     /// How many calls wait on you, how many non-call items need you, how many agents work, how many subagents run across every agent, and
     /// how many items are done, leaving out what is none.
-    var rollups: [(mark: Rollup, count: Int)] {
+    private static func computeRollups(entries: [Entry], calls: [PersonCall], view: DeviceView) -> [RollupCount] {
         let callIds = Set(calls.map(\.id))
         let otherNeeds = entries.filter { entry in
             guard entry.mark == .needs else { return false }
@@ -532,6 +595,6 @@ final class NotchStore {
             (.subagents, view.inbox.rollup?.subagents ?? 0),
             (.mark(.done), entries.filter { $0.mark == .done || $0.mark == .failed }.count),
         ]
-        return counts.filter { $0.1 > 0 }.map { (mark: $0.0, count: $0.1) }
+        return counts.filter { $0.1 > 0 }.map { RollupCount(mark: $0.0, count: $0.1) }
     }
 }

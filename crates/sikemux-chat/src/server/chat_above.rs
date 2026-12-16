@@ -61,6 +61,10 @@ pub struct ChatAbove {
     /// or unpaid plan, which keeps that account off new chats.
     pub agent_accounts_turn_ended:
         fn(&Arc<Core>, &str, Option<&str>, Option<crate::acp::failure::FailureKind>),
+    /// Enriches a `sikemux://artifact/<id>` chat context item with version ordinal and status.
+    pub artifact_context: fn(&Core, &str, &str, &str) -> Option<String>,
+    /// Resolves a `TurnShown` picture id to its saved image file on disk, when still kept.
+    pub turn_picture_path: fn(&Core, &str) -> Option<std::path::PathBuf>,
     /// What the agent is told with the person's next message, once.
     pub board_take_note: fn(&Core, &str) -> Option<ChatContext>,
     /// The agent's calls still open to the person, told with each message of theirs.
@@ -132,6 +136,9 @@ pub struct ChatAbove {
     /// Project and goal rules kept for the agent after a compaction, without repeating
     /// decisions, knowledge or agent notes already sent at launch.
     pub memory_after_compaction: fn(&Core, &str) -> Option<String>,
+    /// Ultra-lean active person requests and recent un-asked project artifacts handed to
+    /// `@Chief` across compactions so overnight work survives repeated compactions.
+    pub chief_compaction_continuity: fn(&Core, &str) -> Option<String>,
     /// What a chat the person starts in `cwd` is handed as it begins: the
     /// project's rules and the knowledge that names nothing in particular. A
     /// goal's rules and decisions, and knowledge about what its work names, come
@@ -166,6 +173,8 @@ pub struct ChatAbove {
     pub locate_saved: fn(&Core, &str, Option<&str>) -> Result<Saved, String>,
     /// The note for an agent on a linked host.
     pub note_elsewhere: fn(&Core, &str) -> Option<String>,
+    /// Resolves a team member on a linked host (open or closed) named `name` in `caller`'s project.
+    pub mention_elsewhere: fn(&Core, &str, &str) -> Option<sikemux_view::chat::NamedAgent>,
     /// Asks the linked hosts for an agent by id, name or `Name on host`, when none here goes by it.
     pub find_elsewhere: for<'a> fn(&'a Arc<Core>, &'a str) -> Doing<'a, ()>,
     /// The calls open to the person in the chat's project, what the chat waits on, and where
@@ -179,6 +188,8 @@ pub struct ChatAbove {
     pub note_ending: fn(&Arc<Core>, &str, Ending),
     /// The agent stopped running, whether it ended by itself or was closed.
     pub note_agent_gone: fn(&Core, &str),
+    /// A chat's CLI reported its cumulative USD session cost on a live update.
+    pub spend_reported: fn(&Arc<Core>, &str, f64),
     /// The chats as clients are sent them.
     pub chat_infos: fn(&Core) -> Vec<ChatInfo>,
     /// The terminals as clients are sent them.

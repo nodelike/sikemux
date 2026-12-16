@@ -4,41 +4,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::ai::{AI_COMMAND_TIMEOUT, AI_RESPONSE_LIMIT};
 use super::read_bounded_pipe;
 use crate::agent_catalog::AgentKind;
 use sikemux_process::kill_and_reap;
 
-/// The agent that writes a commit message, and its model for one when the
-/// person names none.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct GitAiProvider {
-    kind: AgentKind,
-    default_model: &'static str,
-}
-
-impl GitAiProvider {
-    pub(super) fn parse(raw: Option<String>) -> Result<Self, String> {
-        let name = raw.unwrap_or_default().trim().to_ascii_lowercase();
-        let name = if name.is_empty() {
-            super::ai::DEFAULT_WRITER
-        } else {
-            &name
-        };
-        AgentKind::from_name(name)
-            .and_then(|kind| {
-                Some(Self {
-                    kind,
-                    default_model: kind.entry().commit_models.first()?,
-                })
-            })
-            .ok_or_else(|| format!("unknown local AI provider: {name}"))
-    }
-
-    pub(super) fn default_model(self) -> &'static str {
-        self.default_model
-    }
-}
+const AI_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const AI_RESPONSE_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum AiOutputFormat {
@@ -389,7 +360,7 @@ fn run_codex_app_server_candidate(
     let repo = sikemux_process::files::real_path(repo)
         .map_err(|error| format!("Could not resolve repository path: {error}"))?;
     let repo = repo.to_string_lossy().into_owned();
-    let mut command = sikemux_process::user_environment::agent_command(bin);
+    let mut command = sikemux_process::user_environment::agent_command_in_own_cgroup(bin);
     on_account(&mut command, "codex", account);
     command
         .current_dir(&repo)
@@ -699,26 +670,6 @@ where
     ))
 }
 
-pub(super) fn run_ai_commit_model(
-    repo: &str,
-    provider: GitAiProvider,
-    model: &str,
-    prompt: &str,
-) -> Result<String, String> {
-    let model = if model.trim().is_empty() {
-        provider.default_model()
-    } else {
-        model.trim()
-    };
-    match provider.kind.ops().ask_once() {
-        Some(write) => write(repo, model, prompt, None),
-        None => Err(format!(
-            "{} cannot write commit messages",
-            provider.kind.entry().label
-        )),
-    }
-}
-
 fn on_account(command: &mut Command, provider: &str, account: Option<&str>) {
     if account.is_some() {
         if let Some((variable, folder)) = crate::launch::account_environment(provider, account) {
@@ -735,7 +686,7 @@ pub(crate) fn hermes_once(
     account: Option<&str>,
 ) -> Result<String, String> {
     run_ai_candidate(AgentKind::Hermes.entry().command, |bin| {
-        let mut command = sikemux_process::user_environment::agent_command(bin);
+        let mut command = sikemux_process::user_environment::agent_command_in_own_cgroup(bin);
         on_account(&mut command, "hermes", account);
         command
             .current_dir(repo)
@@ -773,7 +724,7 @@ fn claude_print(
     sources: &[&str],
 ) -> Result<String, String> {
     run_ai_candidate(AgentKind::Claude.entry().command, |bin| {
-        let mut command = sikemux_process::user_environment::agent_command(bin);
+        let mut command = sikemux_process::user_environment::agent_command_in_own_cgroup(bin);
         on_account(&mut command, "claude", account);
         let (entrypoint, caller) = sikemux_process::vars::CLAUDE_ENTRYPOINT;
         command

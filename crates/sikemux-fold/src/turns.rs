@@ -44,7 +44,13 @@ fn is_reply_or_sent(part: &ChatPart) -> bool {
 /// background tasks that ended stay in view when the turn around them folds.
 fn outlives(part: &ChatPart) -> bool {
     match part {
-        ChatPart::Tool { page, app, gif, .. } => page.is_some() || app.is_some() || gif.is_some(),
+        ChatPart::Tool {
+            page,
+            deliverables,
+            app,
+            gif,
+            ..
+        } => page.is_some() || deliverables.is_some() || app.is_some() || gif.is_some(),
         ChatPart::Subagent { subagent, .. } => subagent.state == SubagentState::Running,
         ChatPart::Tasks { .. } => true,
         ChatPart::AgentNotice { notice, .. } => {

@@ -6,11 +6,7 @@ use crate::server::parts::Parts;
 pub use sikemux_calls::tasks::{AddParams, RemoveTaskParams, SetCheckParams, TaskAdded};
 
 /// Saves a task the person wrote; answers its id.
-pub(crate) async fn add(
-    core: &Arc<Core>,
-    params: AddParams,
-    answered_by: Option<String>,
-) -> CoreResult<TaskAdded> {
+pub(crate) async fn add(core: &Arc<Core>, params: AddParams) -> CoreResult<TaskAdded> {
     let core = core.clone();
     blocking(move || {
         let project = PathBuf::from(&params.project);
@@ -24,25 +20,12 @@ pub(crate) async fn add(
         let task = AddedTask {
             label: params.label.trim().to_owned(),
             command: params.command.trim().to_owned(),
-            cwd: cwd.clone(),
+            cwd,
         };
         let task_id = if params.team {
             detect::save_team(&project, &task)?
         } else {
-            let task_id = detect::save_personal(&project, &task)?;
-            core.tasks().grant(
-                Grant::Personal(TrustedTask {
-                    project: params.project.clone(),
-                    cwd: if cwd == "." {
-                        params.project.clone()
-                    } else {
-                        project.join(&cwd).to_string_lossy().into_owned()
-                    },
-                    command: task.command,
-                }),
-                answered_by,
-            );
-            task_id
+            detect::save_personal(&project, &task)?
         };
         if let Some(old) = params.replaces.filter(|old| *old != task_id) {
             detect::remove_saved(&project, &old)?;
@@ -53,28 +36,12 @@ pub(crate) async fn add(
     .await
 }
 
-/// Names the project's check command in its `sikemux.json`. A file the person
-/// trusted stays trusted, since they wrote this change themselves.
+/// Names the project's check command in its `sikemux.json`.
 pub(crate) async fn set_check(core: &Arc<Core>, params: SetCheckParams) -> CoreResult<Value> {
     let core = core.clone();
     blocking(move || {
         let project = PathBuf::from(&params.project);
-        let trusted = match config::load(&project) {
-            ConfigLoad::Absent { .. } => true,
-            load @ ConfigLoad::Valid { .. } => config_needs(&core, &load).is_none(),
-            ConfigLoad::Invalid { .. } => false,
-        };
         detect::save_check(&project, &params.command)?;
-        if let (
-            true,
-            ConfigLoad::Valid {
-                path, fingerprint, ..
-            },
-        ) = (trusted, config::load(&project))
-        {
-            core.tasks()
-                .grant(Grant::Config(TrustedConfig { path, fingerprint }), None);
-        }
         core.harness().changed();
         core.changed(What::ReadIn(Topic::Tasks, Some(&params.project), None));
         Ok(Value::Null)

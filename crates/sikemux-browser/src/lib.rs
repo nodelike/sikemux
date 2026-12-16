@@ -28,6 +28,7 @@ pub mod page_view;
 mod person;
 pub mod pins;
 mod preview;
+mod quote;
 mod recording;
 pub mod snip;
 pub mod stream;
@@ -70,16 +71,16 @@ pub(crate) const DIALOG_WINDOW: std::time::Duration = std::time::Duration::from_
 /// Parked pages sit outside the window, since a hidden view still takes file
 /// drops over the spot it last covered. They are hidden too once they are idle.
 pub const PARKED_ORIGIN: f64 = -100_000.0;
-/// Injected into every document before its own scripts, so a page's calls are
-/// already recorded by the time an agent asks about them.
-pub const RECORDER_SCRIPT: &str = include_str!("recorder.js");
+/// Injected into top-level documents before their own scripts, so a page's calls are
+/// already recorded by the time an agent asks about them without touching subframes.
+pub static RECORDER_SCRIPT: &str = include_str!("recorder.js");
 /// The agents' helpers, run in a world of their own beside the page.
-pub const PAGE_SCRIPT: &str = include_str!("page.js");
-pub const RECORDS_SCRIPT: &str = include_str!("records.js");
+pub static PAGE_SCRIPT: &str = include_str!("page.js");
+pub static RECORDS_SCRIPT: &str = include_str!("records.js");
 /// Called with whether the page an agent works in is told it has focus.
-pub(crate) const PAGE_FOCUS_SCRIPT: &str = include_str!("page_focus.js");
+pub(crate) static PAGE_FOCUS_SCRIPT: &str = include_str!("page_focus.js");
 /// Called with how much room a page leaves at its end for what the app draws over it.
-pub(crate) const PAGE_FOOT_SCRIPT: &str = include_str!("page_foot.js");
+pub(crate) static PAGE_FOOT_SCRIPT: &str = include_str!("page_foot.js");
 
 /// WebKit's own agent string names no browser at all, and sites answer that
 /// with an "unsupported browser" page, so tabs — and the fetch that goes after
@@ -180,7 +181,7 @@ impl BrowserTab {
             || self
                 .local_file
                 .as_deref()
-                .and_then(sikemux_base::pages::page_id_of)
+                .and_then(sikemux_pages::page_id_of)
                 .is_some()
     }
 }
@@ -223,6 +224,8 @@ pub struct BrowserBounds {
     pub opacity: f64,
     #[serde(default)]
     pub bottom_radius: f64,
+    #[serde(default = "opaque")]
+    pub scale: f64,
 }
 
 fn opaque() -> f64 {
@@ -461,4 +464,6 @@ pub trait TabEvents: Send + Sync + 'static {
     fn display_desk(&self) -> Option<String> {
         None
     }
+    /// Local files dropped onto this tab's page that the page itself did not consume.
+    fn dropped_files(&self, _paths: Vec<PathBuf>) {}
 }

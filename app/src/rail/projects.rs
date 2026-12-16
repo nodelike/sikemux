@@ -148,11 +148,12 @@ pub(super) fn project_tree(
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let in_front = bench.copy_in_front(folded).cloned();
-    let active = !bench.settings.read(cx).is_open()
+    let active = !bench.stage_covered(cx)
         && in_front
             .as_ref()
             .is_some_and(|copy| bench.strip() == Some(Strip::Project(copy.project.clone())));
-    let agents = bench.agents_of_folded(folded);
+    let mut agents = bench.agents_of_folded(folded);
+    agents.retain(|agent| agent.reachable);
     let key = folded.key();
     let front = bench.front_copy(folded).cloned();
     let closing = (front.clone())
@@ -319,6 +320,15 @@ fn project_menu(
         Some(front) if front.place == Place::This => Some(front.path.clone()),
         _ => folded.own.as_ref().map(|own| own.path.clone()),
     };
+    let held = match &front {
+        Some(front) if front.place == Place::This => {
+            folded.here().find(|held| held.id == front.project)
+        }
+        _ => folded.own.as_ref(),
+    };
+    let renamed = held
+        .filter(|held| !held.space_home && held.cloning.is_none())
+        .map(|held| held.id.clone());
     let workspaces = workspace_menu(bench, folded, cx);
     let open_on = (folded.copies.len() > 1).then(|| crate::copies::open_on_menu(bench, folded, cx));
     let copy_to = (front.is_some() && !bench.copy_targets(folded).is_empty())
@@ -390,6 +400,23 @@ fn project_menu(
                             bench.notify(toast::success(t!("Path copied")), cx)
                         }))),
                 );
+            if let Some(id) = renamed.clone() {
+                popup = popup.item(if path.is_dir() {
+                    ui::MenuRow::new(t!("Rename folder…"))
+                        .icon(Icon::Pencil)
+                        .item(cx)
+                        .on_click(act(Rc::new(move |bench, window, cx| {
+                            bench.rename_folder(&id, window, cx)
+                        })))
+                } else {
+                    ui::MenuRow::new(t!("Relocate folder…"))
+                        .icon(Icon::Search)
+                        .item(cx)
+                        .on_click(act(Rc::new(move |bench, _, cx| {
+                            bench.relocate_folder(&id, cx)
+                        })))
+                });
+            }
             group = true;
         }
         let submenus = [
@@ -617,7 +644,7 @@ fn team_menu(
                                 false => t!("Pause"),
                             })
                             .icon(match shared.paused {
-                                true => Icon::Resume,
+                                true => Icon::Run,
                                 false => Icon::Pause,
                             })
                             .item(cx)
@@ -919,18 +946,21 @@ fn surfaces(
                 .into_any_element(),
         );
     }
-    let pages = crate::workbench::actions::FocusPages::ID;
+    let in_library = workbench.screen() == Some(crate::stage_screen::Screen::Library);
+    let library = bench.clone();
     let pages = tree_row(
-        "surface-pages".into(),
-        Icon::Presentation,
-        n!("Artifacts"),
+        "surface-library".into(),
+        Icon::Library,
+        n!("Library"),
+        in_library,
         false,
-        false,
-        keymap::hint(pages, cx),
+        None,
         cx,
     )
-    .clicks(move |_, window, cx| keymap::dispatch(pages, window, cx));
-    let pages = keyed.row("surface-pages", t!("Artifacts"), pages, cx);
+    .clicks(move |_, _, cx| {
+        let _ = library.update(cx, |bench, cx| bench.show_library(cx));
+    });
+    let pages = keyed.row("surface-library", t!("Library"), pages, cx);
     let playbook = crate::workbench::actions::FocusPlaybook::ID;
     let playbook = tree_row(
         "surface-playbook".into(),

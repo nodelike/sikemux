@@ -237,6 +237,23 @@ find "$APPDIR"/usr/lib* -name 'libwebkit*' -type f -exec sed -i -e 's|/usr|././|
 rm -f "$APPDIR/AppRun" "$APPDIR/AppRun.wrapped"
 cat >"$APPDIR/AppRun" <<'APPRUN'
 #!/bin/sh
+if [ -n "${APPDIR:-}" ] && [ "${GIO_MODULE_DIR:-}" = "$APPDIR/usr/lib/gio/modules" ]; then
+  _appdir_prefix="$APPDIR/usr/share:/usr/share:"
+  case "${XDG_DATA_DIRS:-}" in
+    "$_appdir_prefix"*)
+      _xdg="${XDG_DATA_DIRS#"$_appdir_prefix"}"
+      if [ -n "$_xdg" ]; then
+        export XDG_DATA_DIRS="$_xdg"
+      else
+        unset XDG_DATA_DIRS
+      fi
+      ;;
+  esac
+  unset _appdir_prefix _xdg APPDIR GDK_BACKEND GDK_PIXBUF_MODULE_FILE GIO_MODULE_DIR \
+    GI_TYPELIB_PATH GSETTINGS_SCHEMA_DIR GST_PLUGIN_PATH_1_0 GST_PLUGIN_SCANNER_1_0 \
+    GST_PLUGIN_SYSTEM_PATH_1_0 GST_PTP_HELPER_1_0 GST_REGISTRY_REUSE_PLUGIN_SCANNER \
+    GTK_DATA_PREFIX GTK_EXE_PREFIX GTK_IM_MODULE_FILE GTK_PATH GTK_THEME
+fi
 APPDIR="$(dirname "$(readlink -f "$0")")"
 export APPDIR
 for hook in "$APPDIR"/apprun-hooks/*.sh; do

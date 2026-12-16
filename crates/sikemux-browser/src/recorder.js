@@ -1,8 +1,14 @@
-// Runs before a page's own scripts, on every document, so the calls a page
-// makes and what it logs are already recorded by the time an agent asks.
+// Runs before a page's own scripts, on top-level documents only, so the calls
+// a page makes and what it logs are already recorded by the time an agent asks
+// without touching cross-origin subframes (such as payment or reCAPTCHA frames).
 // Reading the DOM cannot answer "did that button reach the server, and what
 // came back", nor "did the page throw".
 (() => {
+  try {
+    if (window !== window.top) return;
+  } catch {
+    return;
+  }
   if (window.__sikemuxNet) return;
   const MAX_ENTRIES = 120;
   const MAX_BODY = 4000;
@@ -113,24 +119,26 @@
   }
 
   if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+    const calls = new WeakMap();
     const open = window.XMLHttpRequest.prototype.open;
     const send = window.XMLHttpRequest.prototype.send;
     const setRequestHeader = window.XMLHttpRequest.prototype.setRequestHeader;
     const abort = window.XMLHttpRequest.prototype.abort;
     window.XMLHttpRequest.prototype.open = function (method, url) {
-      this.__sikemuxCall = { method, url, headers: {} };
+      calls.set(this, { method, url, headers: {} });
       return open.apply(this, arguments);
     };
     window.XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-      if (this.__sikemuxCall) this.__sikemuxCall.headers[name] = value;
+      const call = calls.get(this);
+      if (call) call.headers[name] = value;
       return setRequestHeader.apply(this, arguments);
     };
     window.XMLHttpRequest.prototype.abort = function () {
-      this.__sikemuxCall = null;
+      calls.delete(this);
       return abort.apply(this, arguments);
     };
     window.XMLHttpRequest.prototype.send = function (body) {
-      const call = this.__sikemuxCall;
+      const call = calls.get(this);
       if (call) {
         const entry = begin("xhr", call.method, call.url);
         entry.requestBody = describeRequest(body);
@@ -177,6 +185,11 @@
 })();
 
 (() => {
+  try {
+    if (window !== window.top) return;
+  } catch {
+    return;
+  }
   if (window.__sikemuxConsole) return;
   const MAX_ENTRIES = 200;
   const MAX_TEXT = 2000;
@@ -230,5 +243,9 @@
     add("unhandled rejection", [event.reason]);
   });
 
-  window.__sikemuxConsole = { entries: () => entries };
+  Object.defineProperty(window, "__sikemuxConsole", {
+    value: Object.freeze({ entries: () => entries }),
+    writable: false,
+    configurable: false,
+  });
 })();

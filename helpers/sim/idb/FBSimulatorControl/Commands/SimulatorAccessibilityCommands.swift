@@ -91,9 +91,8 @@ final class SimulatorAccessibilityCommands: AccessibilityOperations {
       return nil
     case let .target(.sole(display)):
       return .sole(display)
-    case let .target(.selected(display)):
-      let accessibilityID = try await displays.accessibilityID(for: display, transport: simulator.frameworkBridgeTransport(scope: .exclusive))
-      return .selected(display, accessibilityID: accessibilityID)
+    case .target(.selected):
+      throw SimulatorDisplayInteractionError.unsupportedCapability("multiple integrated displays")
     }
   }
 

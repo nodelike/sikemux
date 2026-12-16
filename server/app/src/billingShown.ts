@@ -1,4 +1,4 @@
-import { ApiProblem } from "@shared/account/api";
+import { ApiProblem } from "./shared/account/api";
 import { useEffect, useState } from "react";
 
 import { useClient } from "./client.ts";

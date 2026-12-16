@@ -199,7 +199,7 @@ impl Prefixes {
 #[serde(from = "Wire")]
 pub struct Node {
     pub kind: Kind,
-    /// A text node's text, or a code element's.
+    /// A text node's text, a code element's, or a link's title.
     pub text: String,
     pub children: Vec<Node>,
     flow: OnceCell<Vec<Piece>>,
@@ -241,6 +241,8 @@ pub struct Rich {
     pub text: SharedString,
     pub marks: Vec<(Range<usize>, Marks)>,
     pub links: Vec<(Range<usize>, SharedString)>,
+    /// The links that carry a title, each with it, to show while the pointer rests on them.
+    pub titles: Vec<(Range<usize>, SharedString)>,
     /// The runs that name what could be files, each with the name as written.
     pub paths: Vec<(Range<usize>, SharedString)>,
 }
@@ -318,7 +320,7 @@ impl Node {
         self.written(true)
     }
 
-    /// A paragraph or list item written back as markdown, as a reply quotes it.
+    /// A paragraph, list item or table written back as markdown, as a reply quotes it.
     pub fn quoted(&self) -> String {
         match &self.kind {
             Kind::Bullets | Kind::Numbers(_) => (self.children.iter())
@@ -326,6 +328,7 @@ impl Node {
                 .collect::<Vec<_>>()
                 .join("\n"),
             Kind::Paragraph | Kind::Item(_) | Kind::Quote => Self::quoted_all(&self.children),
+            Kind::Table(_) => self.table_source().unwrap_or_default(),
             _ => self.written(false),
         }
     }
@@ -422,7 +425,10 @@ impl Node {
             Kind::FootnoteRef(n) => superscript(*n),
             Kind::Image { alt, .. } => alt.to_string(),
             Kind::Link(href) => {
-                let words = inner();
+                let words = match self.text.is_empty() {
+                    true => inner(),
+                    false => self.text.clone(),
+                };
                 let bare = ["https://", "http://", "mailto:"]
                     .iter()
                     .fold(href.as_ref(), |href, scheme| {
@@ -524,6 +530,7 @@ impl Node {
             Kind::Strong => format!("**{}**", inner()),
             Kind::Emphasis => format!("*{}*", inner()),
             Kind::Strike => format!("~~{}~~", inner()),
+            Kind::Link(href) if !self.text.is_empty() => format!("[{}]({href})", raw(&self.text)),
             Kind::Link(href) => format!("[{}]({href})", inner()),
             Kind::Image { src, alt, .. } => format!("![{alt}]({src})"),
             Kind::Break => "<br>".to_owned(),
@@ -569,6 +576,7 @@ impl Node {
     pub(crate) fn parts_count(&self) -> usize {
         match self.kind {
             Kind::Paragraph => usize::from(!self.is_only_pictures()),
+            Kind::Table(_) => 1,
             Kind::Bullets | Kind::Numbers(_) => (self.children.iter())
                 .flat_map(|item| {
                     item.stretches().into_iter().map(|stretch| match stretch {
@@ -751,6 +759,7 @@ impl Node {
         into: &mut Vec<Passage>,
     ) {
         match &self.kind {
+            Kind::Table(_) => into.push(self.passage(block, texts, open)),
             Kind::Paragraph if !self.is_only_pictures() => {
                 into.push(self.passage(block, texts, open));
             }
@@ -759,7 +768,7 @@ impl Node {
                     into.push(item.passage(block, texts, open));
                 }
             }
-            Kind::Paragraph | Kind::Table(_) => self.walk(texts, open),
+            Kind::Paragraph => self.walk(texts, open),
             Kind::Details { open: written, .. } if !open(*written) => {
                 let mut held = Vec::new();
                 for child in &self.children {
@@ -848,6 +857,7 @@ struct Builder(
     Vec<(Range<usize>, Marks)>,
     Vec<(Range<usize>, SharedString)>,
     Vec<(Range<usize>, SharedString)>,
+    Vec<(Range<usize>, SharedString)>,
 );
 
 impl Builder {
@@ -900,6 +910,9 @@ impl Builder {
             .for_each(|child| self.flatten(child, marks, link));
         if let (Some(href), Kind::Link(_), true) = (link, &node.kind, self.0.len() > start) {
             self.2.push((start..self.0.len(), href.clone()));
+            if !node.text.is_empty() {
+                self.4.push((start..self.0.len(), node.text.clone().into()));
+            }
         }
         if let (None, Kind::Path(name), true) = (link, &node.kind, self.0.len() > start) {
             self.3.push((start..self.0.len(), name.clone()));
@@ -911,6 +924,7 @@ impl Builder {
             text: self.0.into(),
             marks: self.1,
             links: self.2,
+            titles: self.4,
             paths: self.3,
         }
     }
@@ -954,6 +968,8 @@ struct Element {
     open: bool,
     math: bool,
     href: SharedString,
+    /// A link's title, shown while the pointer rests on it.
+    title: String,
     src: SharedString,
     alt: SharedString,
     dark: Option<SharedString>,
@@ -1026,9 +1042,13 @@ impl From<Wire> for Node {
         } else {
             element.rows
         };
+        let text = match kind {
+            Kind::Link(_) => element.title,
+            _ => element.v,
+        };
         Node {
             kind,
-            text: element.v,
+            text,
             children,
             ..Node::default()
         }

@@ -7,12 +7,8 @@ use std::path::Path;
 use reqwest::Method;
 use serde::Deserialize;
 use sikemux_plugin_api::codehost::answers;
-use sikemux_plugin_api::codehost::asks::{
-    numeric, ExcerptQuery, JobRef, Rerun, RerunJob, RunQuery, RunRef,
-};
-use sikemux_plugin_api::codehost::{
-    Job, JobLog, LogExcerpt, LogLine, Outcome, Run, RunDetail, RunPage, Step,
-};
+use sikemux_plugin_api::codehost::asks::{numeric, JobRef, Rerun, RerunJob, RunQuery, RunRef};
+use sikemux_plugin_api::codehost::{Job, JobLog, LogLine, Outcome, Run, RunDetail, RunPage, Step};
 use sikemux_plugin_api::http::{Read, MAX_ANSWER};
 use sikemux_plugin_api::terminal::plain;
 
@@ -192,7 +188,12 @@ pub async fn list(data_dir: &Path, input: RunQuery) -> ForgejoResult<RunPage> {
     Ok(RunPage {
         runs,
         total: found.total_count,
-        next_page: client::next_page(page, per_page, got, Some(found.total_count)),
+        next_page: sikemux_plugin_api::http::next_page(
+            page,
+            per_page,
+            got,
+            Some(found.total_count),
+        ),
     })
 }
 
@@ -371,20 +372,8 @@ pub async fn rerun_job(data_dir: &Path, input: RerunJob) -> ForgejoResult<()> {
     }
 }
 
-/// A log line without its colour codes, with the time the runner wrote before it set apart.
 pub fn line_of(number: u64, raw: &str) -> LogLine {
-    let raw = raw.trim_end_matches('\r');
-    let stamped = raw.split_once(' ').filter(|(time, _)| {
-        let bytes = time.as_bytes();
-        time.len() >= 20
-            && bytes.get(4) == Some(&b'-')
-            && bytes.get(10) == Some(&b'T')
-            && time.ends_with('Z')
-    });
-    let (timestamp, text) = match stamped {
-        Some((time, text)) => (Some(time.to_string()), text),
-        None => (None, raw),
-    };
+    let (timestamp, text) = answers::split_iso_stamp(raw.trim_end_matches('\r'));
     LogLine {
         number,
         timestamp,
@@ -392,47 +381,16 @@ pub fn line_of(number: u64, raw: &str) -> LogLine {
     }
 }
 
-/// A job that has not started yet has no log, which reads as an empty one.
 pub async fn log(data_dir: &Path, input: JobRef) -> ForgejoResult<JobLog> {
     let job = numeric(&input.job_id)?;
-    let answer = client::API
-        .send(
-            data_dir,
-            Method::GET,
-            &input.repo.path(&format!("/actions/jobs/{job}/logs"))?,
-            &[],
-            None,
-            Read::Tail(MAX_ANSWER),
-        )
-        .await?;
-    if answer.status.as_u16() == 404 {
-        return Ok(JobLog {
-            lines: Vec::new(),
-            expired: false,
-            truncated: false,
-        });
-    }
-    let answer = answer.succeeded()?;
-    let text = String::from_utf8_lossy(&answer.bytes);
-    let text = if answer.cut {
-        text.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        &text
-    };
-    Ok(JobLog {
-        lines: text
-            .lines()
+    let path = input.repo.path(&format!("/actions/jobs/{job}/logs"))?;
+    answers::fetch_job_log(&client::API, data_dir, &path, MAX_ANSWER, |text| {
+        text.lines()
             .enumerate()
             .map(|(index, raw)| line_of(index as u64 + 1, raw))
-            .collect(),
-        expired: false,
-        truncated: answer.cut,
+            .collect()
     })
-}
-
-pub async fn excerpt(data_dir: &Path, input: ExcerptQuery) -> ForgejoResult<LogExcerpt> {
-    let whole = log(data_dir, input.job).await?;
-    Ok(answers::log_excerpt(whole, input.pick))
+    .await
 }
 
 #[cfg(test)]

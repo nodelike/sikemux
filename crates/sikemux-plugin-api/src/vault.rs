@@ -226,6 +226,14 @@ impl<A: Listing> Listed<A> {
         self
     }
 
+    pub const fn accounts(secrets: Secrets) -> Self {
+        Self::new("config.json", "accounts", "id", Some("default"), secrets)
+    }
+
+    pub const fn workspaces(secrets: Secrets) -> Self {
+        Self::new("config.json", "workspaces", "id", Some("default"), secrets)
+    }
+
     fn records(settings: &Map<String, Value>, list: &str) -> Vec<Value> {
         settings
             .get(list)
@@ -393,6 +401,10 @@ impl<C: Whole> Single<C> {
             file,
             settings: PhantomData,
         }
+    }
+
+    pub const fn config() -> Self {
+        Self::new("config.json")
     }
 
     fn read(&self, data_dir: &Path) -> Result<Option<(C, Value)>, String> {

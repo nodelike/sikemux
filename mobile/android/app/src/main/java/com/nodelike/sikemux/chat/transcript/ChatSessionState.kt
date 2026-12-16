@@ -12,6 +12,9 @@ import com.nodelike.sikemux.core.ChatChange
 import com.nodelike.sikemux.core.ChatLeftOut
 import com.nodelike.sikemux.core.ChatLeftOutParams
 import com.nodelike.sikemux.core.ChatPart
+import com.nodelike.sikemux.core.DeliverableInfoParams
+import com.nodelike.sikemux.core.DeliverableSet
+import com.nodelike.sikemux.core.DeliverableShareResult
 import com.nodelike.sikemux.core.DropHandoffParams
 import com.nodelike.sikemux.core.EditParams
 import com.nodelike.sikemux.core.FindAnswer
@@ -27,6 +30,8 @@ import com.nodelike.sikemux.core.PartTree
 import com.nodelike.sikemux.core.PermissionAsk
 import com.nodelike.sikemux.core.PhoneCall
 import com.nodelike.sikemux.core.QueuedParams
+import com.nodelike.sikemux.core.ShareDeliverableParams
+import com.nodelike.sikemux.core.StopDeliverableShareParams
 import com.nodelike.sikemux.core.call
 import com.nodelike.sikemux.haptics.Haptics
 import kotlinx.coroutines.withContext
@@ -293,6 +298,20 @@ suspend fun ChatSession.loadAccounts(): ChatAccounts? =
     runCatching {
         openConnection().call(PhoneCall.ChatAccounts, ChatAccountsParams(agentId = agentId))
     }.getOrNull()
+
+suspend fun ChatSession.loadDeliverableInfo(params: DeliverableInfoParams): DeliverableSet? =
+    runCatching {
+        openConnection().call(PhoneCall.DeliverableInfo, params)
+    }.getOrNull()
+
+suspend fun ChatSession.shareDeliverable(params: ShareDeliverableParams): DeliverableShareResult =
+    openConnection().call(PhoneCall.ShareDeliverable, params)
+
+suspend fun ChatSession.stopDeliverableShare(params: StopDeliverableShareParams) {
+    openConnection().call(PhoneCall.StopDeliverableShare, params)
+}
+
+fun ChatSession.reportNotice(text: String) = updateState { it.copy(notice = text) }
 
 fun ChatSession.toggleLeftOut(messageId: String) {
     val current = state.value.leftOut

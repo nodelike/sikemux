@@ -1268,15 +1268,17 @@ pub fn animate<V: 'static>(window: &mut Window, cx: &mut Context<V>, on_battery:
     cx.default_global::<Paces>();
     follow_reduced_motion(cx);
     #[cfg(target_os = "linux")]
-    cx.spawn(async move |bench, cx| {
-        let mut changes = linux::watch_motion();
-        while changes.recv().await.is_some() {
-            if bench.update(cx, |_, cx| follow_reduced_motion(cx)).is_err() {
-                break;
+    if !cx.background_executor().is_test() {
+        cx.spawn(async move |bench, cx| {
+            let mut changes = linux::watch_motion();
+            while changes.recv().await.is_some() {
+                if bench.update(cx, |_, cx| follow_reduced_motion(cx)).is_err() {
+                    break;
+                }
             }
-        }
-    })
-    .detach();
+        })
+        .detach();
+    }
     let ticking = Rc::new(RefCell::new(None));
     let sync = |ticking: Rc<RefCell<Option<Task<()>>>>| {
         move |_: &mut V, window: &mut Window, cx: &mut Context<V>| {

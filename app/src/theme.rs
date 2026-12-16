@@ -16,8 +16,8 @@ use sikemux_view::theme::{Palette, ThemeEditor, ThemeHighlight, UiStyle};
 
 /// The interface's own face, bundled, which a theme's font falls back to.
 pub const BUNDLED_UI: &str = "Figtree";
-pub const UI_REGULAR: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_400Regular.ttf");
-pub const UI_SEMIBOLD: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_600SemiBold.ttf");
+pub static UI_REGULAR: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_400Regular.ttf");
+pub static UI_SEMIBOLD: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_600SemiBold.ttf");
 
 /// How much lighter-than-mid-grey text is thinned, as the power its glyphs' coverage is raised to
 /// for white text: the person's pick, nearer WebKit's weight on a dark ground. Retina screens
@@ -457,7 +457,7 @@ pub fn install(cx: &mut App) {
         UI_REGULAR,
         include_bytes!("../../helpers/notch/Fonts/Figtree_500Medium.ttf").as_slice(),
         UI_SEMIBOLD,
-        include_bytes!("../assets/fonts/Figtree_400Regular_Italic.ttf").as_slice(),
+        include_bytes!("../../shared/fonts/Figtree_400Regular_Italic.ttf").as_slice(),
         include_bytes!("../assets/fonts/Figtree_600SemiBold_Italic.ttf").as_slice(),
         include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular-Base.ttf").as_slice(),
         include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Bold-Base.ttf").as_slice(),
@@ -560,6 +560,14 @@ fn install_tokens(palette: &Palette, cx: &mut App) {
     highlight.style.editor_line_number = Some(color(&tokens.editor.gutter));
     highlight.style.editor_active_line_number = Some(color(&tokens.editor.gutter_active));
     kit.highlight_theme = std::sync::Arc::new(highlight);
+    kit.table = Hsla::transparent_black();
+    kit.table_head = Hsla::transparent_black();
+    kit.table_head_foreground = tokens.text_tertiary;
+    kit.table_even = Hsla::transparent_black();
+    kit.table_hover = tokens.surface_hover;
+    kit.table_active = tokens.surface_chosen;
+    kit.table_active_border = tokens.border_selected;
+    kit.table_row_border = tokens.line_soft;
     kit.tokens = ThemeTokens::from(&kit.colors);
     cx.set_global(tokens);
     crate::ui::grain::welcome_theme_changed(cx);
@@ -754,5 +762,5 @@ pub fn page_rule(t: &Tokens, ground: Option<Hsla>) -> String {
             format!("\"{}\", ui-monospace", mono_font()),
         ),
     ]);
-    sikemux_base::pages::theme_rule(t.dark, &variables)
+    sikemux_pages::theme_rule(t.dark, &variables)
 }

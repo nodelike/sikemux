@@ -5,6 +5,7 @@ import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.core.KeptView
 import com.nodelike.sikemux.core.ListedPage
 import com.nodelike.sikemux.core.PageShare
+import com.nodelike.sikemux.core.PageVersions
 import com.nodelike.sikemux.core.PagesParams
 import com.nodelike.sikemux.core.SharePageParams
 import com.nodelike.sikemux.core.problemOf
@@ -41,6 +42,9 @@ class ArtifactStore(
 ) {
     private val _lists = MutableStateFlow<Map<ArtifactListKey, ArtifactList>>(emptyMap())
     val lists: StateFlow<Map<ArtifactListKey, ArtifactList>> = _lists.asStateFlow()
+
+    private val _byId = MutableStateFlow<Map<String, ArtifactItem>>(emptyMap())
+    val byId: StateFlow<Map<String, ArtifactItem>> = _byId.asStateFlow()
 
     private val _refreshing = MutableStateFlow<Set<ArtifactListKey>>(emptySet())
     val refreshing: StateFlow<Set<ArtifactListKey>> = _refreshing.asStateFlow()
@@ -126,6 +130,11 @@ class ArtifactStore(
         doc.page?.let { record(ArtifactItem.of(core, it)) }
     }
 
+    suspend fun versions(
+        core: String,
+        id: String,
+    ): Result<PageVersions> = runCatchingHost { source.versions(core, id) }
+
     fun serveAsset(
         core: String,
         pageId: String,
@@ -198,6 +207,7 @@ class ArtifactStore(
     private suspend fun hydrate(key: ArtifactListKey) {
         val cached = kept.loadCached(key.diskKey, pagesSerializer) ?: return
         val items = cached.map { ArtifactItem.of(key.core, it) }
+        _byId.update { map -> map + items.associateBy { it.key } }
         _lists.update {
                 lists ->
             if (lists[key] != null) lists else lists + (key to ArtifactList(items, hasLoaded = true))
@@ -209,12 +219,14 @@ class ArtifactStore(
         listed: List<ListedPage>,
     ) {
         val items = listed.map { ArtifactItem.of(key.core, it) }
+        _byId.update { map -> map + items.associateBy { it.key } }
         if (_lists.value[key] == ArtifactList(items, hasLoaded = true)) return
         _lists.update { it + (key to ArtifactList(items, hasLoaded = true)) }
         if (key.cached) kept.saveCached(key.diskKey, listed, pagesSerializer)
     }
 
     private fun record(item: ArtifactItem) {
+        _byId.update { it + (item.key to item) }
         _lists.update { lists ->
             lists.mapValues { (key, list) ->
                 if (key.core != item.core || list.items.none { it.id == item.id && it != item }) {

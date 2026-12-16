@@ -4,18 +4,14 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct PageParams {
     pub id: String,
-    /// The agent whose desk it would open on, such as the one whose ask links it; the one that
-    /// showed it when none is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_html: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_picture: bool,
-    /// Return self-contained, themed, CSP-locked HTML bounded for a remote WebView.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub standalone: bool,
-    /// Return CSP-locked HTML with `{id}/...` asset references intact for on-demand `pageAsset` streaming.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lazy_assets: bool,
 }
@@ -58,26 +54,18 @@ impl PageParams {
 pub struct PageHtml {
     #[serde(default)]
     pub html: String,
-    /// Where the core keeps the page on its computer, so a local app can serve it directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<std::path::PathBuf>,
-    /// A JPEG of the page as its desk tab first drew it, in base64, for a page shown in a tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
-    /// The folder on the core's computer holding the videos and sounds the page names under it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<std::path::PathBuf>,
-    /// The folder on the core's computer the agent wrote the page in, which the page's other
-    /// relative addresses are served from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_in: Option<std::path::PathBuf>,
-    /// The open agent whose desk it opens on, or none when nobody it belongs with is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk: Option<String>,
-    /// Indexed metadata for the page, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<ListedPage>,
-    /// True when `html` was prepared for on-demand `pageAsset` streaming instead of inlining media.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lazy_assets: bool,
 }
@@ -103,12 +91,8 @@ pub struct PageAsset {
     pub etag: String,
 }
 
-/// A project's pages, or all projects' when `project` is empty, narrowed to those whose title
-/// holds every word in `words`. When `agent` is set, returns only pages shown by that agent or
-/// its spawned workers, newest first.
 #[derive(Deserialize, Serialize, Default)]
 pub struct PagesParams {
-    /// The project's folder, or empty for all projects.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -117,7 +101,6 @@ pub struct PagesParams {
     pub agent: Option<String>,
 }
 
-/// What kind of item a teammate sent directly to your host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReceivedKind {
@@ -126,7 +109,6 @@ pub enum ReceivedKind {
     Screenshot,
 }
 
-/// Sender attribution on an artifact, chat snapshot, or screenshot received from a teammate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageSender {
@@ -147,7 +129,6 @@ pub struct PageSender {
     pub unread: bool,
 }
 
-/// The latest version of a page an agent showed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListedPage {
@@ -155,27 +136,62 @@ pub struct ListedPage {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
-    /// The name of the agent that showed it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent: String,
-    /// The id of the agent that showed it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent_id: String,
     pub shown_at: u64,
+    /// 1-based ordinal within the `(agent, title)` version group.
+    #[serde(default)]
+    pub version: u64,
     pub versions: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub latest_id: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(flatten)]
     pub life: PageLife,
-    /// The link it is shared through, while it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<PageShare>,
-    /// Set when a teammate sent this artifact, chat snapshot, or screenshot directly to your host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_teammate: Option<PageSender>,
+    /// The stored asset kind (`markdown`, `html`, `artifact`, ...).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
 
-/// A page's link, which shows its latest version until sharing stops.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageVersionsParams {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageVersion {
+    pub id: String,
+    pub version: u64,
+    pub title: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    #[serde(flatten)]
+    pub life: PageLife,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_latest: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageVersions {
+    pub latest_id: String,
+    pub versions: Vec<PageVersion>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageShare {
@@ -184,12 +200,10 @@ pub struct PageShare {
     pub expires_at: u64,
     // phone-compat: 0.2.0
     pub anyone: bool,
-    /// Why the latest version could not update the link, once the core stopped retrying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
 }
 
-/// How long Sikemux keeps a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "life", rename_all = "camelCase")]
 pub enum PageLife {
@@ -199,7 +213,6 @@ pub enum PageLife {
     WithCall,
 }
 
-/// Shares page `id` through a public link. A page already shared keeps its link.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharePageParams {
@@ -210,12 +223,12 @@ pub struct SharePageParams {
     // phone-compat: 0.2.0
     #[serde(default)]
     pub anyone: bool,
-    /// The person was told that our server and chat apps can read the page's title and their name.
     #[serde(default)]
     pub told: bool,
-    /// The `:root` rule of the theme the page is read in, or empty for the host's current theme.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub theme: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -224,14 +237,75 @@ pub struct PinPageParams {
     pub pinned: bool,
 }
 
-// phone-compat: 0.2.0
-#[derive(Deserialize, Serialize)]
-pub struct KeepPageParams {
-    pub id: String,
-    pub keep: bool,
+fn default_true() -> bool {
+    true
 }
 
-/// The runs that match every field given.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ShareSource {
+    File {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Page {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableInfoParams {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub page_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareDeliverableParams {
+    pub items: Vec<ShareSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default = "default_true")]
+    pub told: bool,
+    #[serde(default = "default_true")]
+    pub strip_speaker_notes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopDeliverableShareParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub items: Vec<ShareSource>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableSharesParams {
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableShareResult {
+    pub share: sikemux_view::chat::DeliverableShare,
+    pub items: Vec<sikemux_view::chat::DeliverableRef>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSelector {
@@ -241,7 +315,6 @@ pub struct RunSelector {
 }
 
 impl RunSelector {
-    /// The one run `execution_id` names.
     pub fn of_execution(execution_id: &str) -> Self {
         Self {
             execution_id: Some(execution_id.to_owned()),

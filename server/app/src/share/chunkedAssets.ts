@@ -9,6 +9,20 @@ import {
 import type { ShareLink } from "@shared/share/link";
 
 import { config } from "../config.ts";
+import {
+  decodeBase64Bytes,
+  parseDeliverableItems,
+  parseInlineAssets,
+  type InlineShareAsset,
+  type SharedDeliverableItem,
+} from "./deliverable.ts";
+
+export type {
+  InlineShareAsset,
+  SharedDeliverableItem,
+  SharedDeliverableKind,
+  SharedDeliverableMeta,
+} from "./deliverable.ts";
 
 export interface ShareAssetEntry {
   id: string;
@@ -17,11 +31,14 @@ export interface ShareAssetEntry {
 }
 
 export interface SealedPage {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   title: string;
   html: string;
   chunkSize: number;
   assets: Record<string, ShareAssetEntry>;
+  kind?: string;
+  items?: SharedDeliverableItem[];
+  inlineAssets?: Record<string, InlineShareAsset>;
 }
 
 const ASSET_URL_REFRESH_BUFFER_MS = 60_000;
@@ -37,11 +54,64 @@ export const ASSET_MSG = {
   error: "sikemux-asset-error",
 } as const;
 
+function parseAssetMap(
+  rawAssets: unknown,
+): Record<string, ShareAssetEntry> | null {
+  if (!rawAssets || typeof rawAssets !== "object" || Array.isArray(rawAssets))
+    return null;
+  const assets: Record<string, ShareAssetEntry> = {};
+  for (const [ref, raw] of Object.entries(
+    rawAssets as Record<string, unknown>,
+  )) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const item = raw as Record<string, unknown>;
+    if (
+      typeof item.id !== "string" ||
+      typeof item.mime !== "string" ||
+      typeof item.size !== "number" ||
+      !Number.isSafeInteger(item.size) ||
+      item.size < 0
+    )
+      return null;
+    assets[ref] = { id: item.id, mime: item.mime, size: item.size };
+  }
+  return assets;
+}
+
 export function parseSealedPage(value: unknown): SealedPage | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const page = value as Record<string, unknown>;
-  if (typeof page.title !== "string" || typeof page.html !== "string")
-    return null;
+  if (typeof page.title !== "string") return null;
+
+  if (page.version === 3) {
+    const chunkSize =
+      typeof page.chunkSize === "number" &&
+      Number.isSafeInteger(page.chunkSize) &&
+      page.chunkSize > 0
+        ? page.chunkSize
+        : CHUNK_PLAIN_BYTES;
+    const assets = page.assets === undefined ? {} : parseAssetMap(page.assets);
+    if (!assets) return null;
+    const inlineAssets = parseInlineAssets(page.inlineAssets);
+    if (!inlineAssets) return null;
+    const items = parseDeliverableItems(page.items);
+    if (!items) return null;
+    const html = typeof page.html === "string" ? page.html : "";
+    const kind = typeof page.kind === "string" ? page.kind : undefined;
+    return {
+      version: 3,
+      title: page.title,
+      html,
+      chunkSize,
+      assets,
+      kind,
+      items,
+      inlineAssets:
+        Object.keys(inlineAssets).length > 0 ? inlineAssets : undefined,
+    };
+  }
+
+  if (typeof page.html !== "string") return null;
   if (page.version !== 2) {
     return {
       version: 1,
@@ -57,28 +127,8 @@ export function parseSealedPage(value: unknown): SealedPage | null {
     page.chunkSize > 0
       ? page.chunkSize
       : CHUNK_PLAIN_BYTES;
-  if (
-    !page.assets ||
-    typeof page.assets !== "object" ||
-    Array.isArray(page.assets)
-  )
-    return null;
-  const assets: Record<string, ShareAssetEntry> = {};
-  for (const [ref, raw] of Object.entries(
-    page.assets as Record<string, unknown>,
-  )) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    const item = raw as Record<string, unknown>;
-    if (
-      typeof item.id !== "string" ||
-      typeof item.mime !== "string" ||
-      typeof item.size !== "number" ||
-      !Number.isSafeInteger(item.size) ||
-      item.size < 0
-    )
-      return null;
-    assets[ref] = { id: item.id, mime: item.mime, size: item.size };
-  }
+  const assets = parseAssetMap(page.assets);
+  if (!assets) return null;
   return {
     version: 2,
     title: page.title,
@@ -172,9 +222,21 @@ export class ChunkedAssetLoader {
   }
 
   getEntry(ref: string): ShareAssetEntry | null {
-    return Object.prototype.hasOwnProperty.call(this.page.assets, ref)
-      ? (this.page.assets[ref] ?? null)
-      : null;
+    if (Object.prototype.hasOwnProperty.call(this.page.assets, ref)) {
+      return this.page.assets[ref] ?? null;
+    }
+    const inline = this.getInline(ref);
+    if (inline) {
+      return { id: ref, mime: inline.mime, size: inline.size };
+    }
+    return null;
+  }
+
+  getInline(ref: string): InlineShareAsset | null {
+    const inline = this.page.inlineAssets;
+    if (!inline || !Object.prototype.hasOwnProperty.call(inline, ref))
+      return null;
+    return inline[ref] ?? null;
   }
 
   private cipherFor(assetId: string): ChunkedAssetCipher {
@@ -343,6 +405,17 @@ export class ChunkedAssetLoader {
     end: number,
     signal?: AbortSignal,
   ): Promise<Uint8Array<ArrayBuffer>> {
+    const inline = this.getInline(ref);
+    if (inline) {
+      const full = decodeBase64Bytes(inline.base64);
+      if (full.byteLength === 0) return new Uint8Array(0);
+      const clampedStart = Math.max(0, Math.min(start, full.byteLength - 1));
+      const clampedEnd = Math.max(
+        clampedStart,
+        Math.min(end, full.byteLength - 1),
+      );
+      return full.slice(clampedStart, clampedEnd + 1);
+    }
     const entry = this.getEntry(ref);
     if (!entry) throw new Error("Unknown asset.");
     if (entry.size === 0) return new Uint8Array(0);
@@ -385,6 +458,12 @@ export class ChunkedAssetLoader {
     ) => void,
     signal?: AbortSignal,
   ): Promise<void> {
+    const inline = this.getInline(ref);
+    if (inline) {
+      if (signal?.aborted) return;
+      onChunk(0, 1, decodeBase64Bytes(inline.base64));
+      return;
+    }
     const entry = this.getEntry(ref);
     if (!entry) throw new Error("Unknown asset.");
     const totalChunks = chunkCount(entry.size, this.page.chunkSize);
@@ -412,6 +491,39 @@ export class ChunkedAssetLoader {
       onChunk(idx, totalChunks, bytes);
       schedule();
     }
+  }
+
+  /**
+   * Decrypts and assembles a complete asset (chunked R2 or inline fallback) into a single buffer.
+   */
+  async readAll(
+    ref: string,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    const inline = this.getInline(ref);
+    if (inline) return decodeBase64Bytes(inline.base64);
+    const entry = this.getEntry(ref);
+    if (!entry) throw new Error("Unknown asset.");
+    if (entry.size === 0) return new Uint8Array(0);
+    const out = new Uint8Array(new ArrayBuffer(entry.size));
+    let offset = 0;
+    await this.streamAsset(
+      ref,
+      (_idx, _total, bytes) => {
+        out.set(bytes, offset);
+        offset += bytes.byteLength;
+      },
+      signal,
+    );
+    return offset === out.byteLength ? out : out.slice(0, offset);
+  }
+
+  /** Decrypts a complete asset into a typed Blob ready for preview or download. */
+  async readBlob(ref: string, signal?: AbortSignal): Promise<Blob> {
+    const entry = this.getEntry(ref);
+    if (!entry) throw new Error("Unknown asset.");
+    const bytes = await this.readAll(ref, signal);
+    return new Blob([bytes], { type: entry.mime });
   }
 }
 

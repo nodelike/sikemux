@@ -832,6 +832,63 @@ pub(crate) fn project_removed(core: &Core, project: &str) {
     }
 }
 
+pub(crate) fn project_renamed(
+    core: &Core,
+    old_root: &Path,
+    new_root: &Path,
+    old_worktrees: &Path,
+    new_worktrees: &Path,
+) {
+    let rebase = |text: &str| {
+        sikemux_process::files::rebase_project_path(
+            Path::new(text),
+            old_root,
+            new_root,
+            old_worktrees,
+            new_worktrees,
+        )
+        .map(|rebased| rebased.to_string_lossy().into_owned())
+    };
+    let pins = core.pins();
+    let (old_projects, new_projects): (HashSet<String>, HashMap<String, Vec<Pin>>) = {
+        let mut by_id = pins.by_id.locked();
+        let mut old_projects = HashSet::new();
+        let mut touched_new = HashSet::new();
+        for pin in by_id.values_mut() {
+            if let Some(next) = rebase(&pin.project) {
+                old_projects.insert(pin.project.clone());
+                pin.project = next.clone();
+                touched_new.insert(next);
+            }
+        }
+        if old_projects.is_empty() {
+            return;
+        }
+        let mut new_projects: HashMap<String, Vec<Pin>> = HashMap::new();
+        for project in touched_new {
+            let kept = by_id
+                .values()
+                .filter(|pin| pin.project == project)
+                .cloned()
+                .collect();
+            new_projects.insert(project, kept);
+        }
+        (old_projects, new_projects)
+    };
+    let _writing = pins.writing.locked();
+    for (project, kept) in new_projects {
+        if let Some(path) = pins.file(&project) {
+            let refs: Vec<&Pin> = kept.iter().collect();
+            let _ = write_lines(&path, &refs, true);
+        }
+    }
+    for old_project in old_projects {
+        if let Some(path) = pins.file(&old_project) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// The page's own words, which can never close the markers they sit between.
 fn page_text(words: &str) -> String {
     words.replace("</page-text", "&lt;/page-text")

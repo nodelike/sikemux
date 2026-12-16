@@ -80,30 +80,3 @@ public final class MinicapFrameWriter: EncodedFrameWriter {
     consumer.consumeData(Data(header))
   }
 }
-
-/// The sample's pixel bytes as they are, unframed. Sync consumers receive zero-copy `Data` backed by
-/// the pixel buffer for the duration of the call; async consumers receive a copy.
-public struct BGRAFrameWriter: EncodedFrameWriter {
-  public init() {}
-
-  public func write(_ sampleBuffer: CMSampleBuffer, to consumer: any DataConsumer, logger: any ControlCoreLogger) throws {
-    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-      throw EncodedFrameWriterError.failedToGetDataBuffer
-    }
-    try write(pixelBuffer, to: consumer)
-  }
-
-  public func write(_ pixelBuffer: CVPixelBuffer, to consumer: any DataConsumer) throws {
-    CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-    guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
-      throw EncodedFrameWriterError.failedToGetDataBuffer
-    }
-    let size = CVPixelBufferGetDataSize(pixelBuffer)
-    if consumer is DataConsumerSync {
-      consumer.consumeData(Data(bytesNoCopy: baseAddress, count: size, deallocator: .none))
-    } else {
-      consumer.consumeData(Data(bytes: baseAddress, count: size))
-    }
-  }
-}

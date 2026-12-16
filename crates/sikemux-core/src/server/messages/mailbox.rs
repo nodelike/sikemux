@@ -204,12 +204,20 @@ pub(super) struct ConsultHop {
     pub(super) at: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WakeFailure {
+    pub(super) at: u64,
+    pub(super) attempts: u32,
+    pub(super) fatal: bool,
+    pub(super) lead_notified: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) waiting: HashMap<String, Vec<Queued>>,
     pub(super) sent: VecDeque<Sent>,
     pub(super) delivering: HashSet<String>,
-    pub(super) wake_failed: HashMap<String, u64>,
+    pub(super) wake_failed: HashMap<String, WakeFailure>,
     pub(super) pasted: HashMap<String, Pasted>,
     /// How many pastes in a row each terminal agent did not take.
     pub(super) missed_pastes: HashMap<String, u8>,

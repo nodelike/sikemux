@@ -74,15 +74,15 @@ class LiveMessagesTest {
 
     @Test
     fun unreadableOrUnknownMessagesAreIgnored() {
-        assertEquals(LiveServerMessage.Other, LiveServerMessage.parse("not json"))
-        assertEquals(LiveServerMessage.Other, LiveServerMessage.parse("""{"type":"something-new"}"""))
-        assertEquals(LiveServerMessage.Other, LiveServerMessage.parse("""{"type":"challenge"}"""))
+        assertEquals(LiveServerMessage.Unknown, parseLiveServerMessage("not json"))
+        assertEquals(LiveServerMessage.Unknown, parseLiveServerMessage("""{"type":"something-new"}"""))
+        assertEquals(LiveServerMessage.Unknown, parseLiveServerMessage("""{"type":"challenge"}"""))
     }
 
     @Test
     fun unknownEventTypesStillParse() {
-        val message = LiveServerMessage.parse("""{"type":"events","events":[{"id":3,"type":"later.thing","at":"x"}]}""")
-        assertEquals(AccountEventType.Unknown, (message as LiveServerMessage.Events).events.single().type)
+        val message = parseLiveServerMessage("""{"type":"events","events":[{"id":3,"type":"later.thing","at":"x"}]}""")
+        assertEquals(AccountEventType.Unknown, (message as LiveServerMessage.Events).value.events.single().type)
     }
 
     @Test

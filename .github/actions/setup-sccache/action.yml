@@ -1,0 +1,76 @@
+name: Setup sccache
+description: Installs sccache and starts it against Cloudflare R2 when credentials are present; skips cleanly on fork PRs.
+inputs:
+  bucket:
+    description: Cloudflare R2 bucket name (SCCACHE_R2_BUCKET)
+    required: false
+    default: ""
+  endpoint:
+    description: Cloudflare R2 S3 endpoint URL (SCCACHE_R2_ENDPOINT)
+    required: false
+    default: ""
+  access-key-id:
+    description: Cloudflare R2 access key ID (SCCACHE_R2_ACCESS_KEY_ID)
+    required: false
+    default: ""
+  secret-access-key:
+    description: Cloudflare R2 secret access key (SCCACHE_R2_SECRET_ACCESS_KEY)
+    required: false
+    default: ""
+  key-prefix:
+    description: S3 key prefix in the bucket
+    required: false
+    default: v1
+  rw-mode:
+    description: S3 read/write mode (READ_WRITE or READ_ONLY)
+    required: false
+    default: READ_WRITE
+  version:
+    description: Pinned sccache release tag
+    required: false
+    default: v0.21.0
+outputs:
+  enabled:
+    description: Whether R2 sccache is active for this job
+    value: ${{ steps.start.outputs.enabled }}
+runs:
+  using: composite
+  steps:
+    - name: Install sccache
+      if: inputs.bucket != '' && inputs.endpoint != '' && inputs.access-key-id != '' && inputs.secret-access-key != ''
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: ${{ inputs.version }}
+        disable_annotations: "true"
+
+    # Credentials stay scoped to this step: the daemon holds them in memory, so build scripts and tests never see them.
+    - name: Start sccache against Cloudflare R2
+      id: start
+      shell: bash
+      env:
+        SCCACHE_BUCKET: ${{ inputs.bucket }}
+        SCCACHE_ENDPOINT: ${{ inputs.endpoint }}
+        SCCACHE_REGION: auto
+        SCCACHE_S3_USE_SSL: "true"
+        SCCACHE_S3_KEY_PREFIX: ${{ inputs.key-prefix }}
+        SCCACHE_S3_RW_MODE: ${{ inputs.rw-mode }}
+        SCCACHE_IDLE_TIMEOUT: "0"
+        AWS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+      run: |
+        if [ -z "$SCCACHE_BUCKET" ] || [ -z "$SCCACHE_ENDPOINT" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+          echo "enabled=false" >>"$GITHUB_OUTPUT"
+          echo "Skipping R2 sccache: credentials are unavailable in this context."
+          exit 0
+        fi
+        if sccache --start-server; then
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "CARGO_INCREMENTAL=0"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
+          } >>"$GITHUB_ENV"
+          echo "enabled=true" >>"$GITHUB_OUTPUT"
+        else
+          echo "::warning::sccache failed to connect to Cloudflare R2; continuing without sccache."
+          echo "enabled=false" >>"$GITHUB_OUTPUT"
+        fi

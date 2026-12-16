@@ -731,7 +731,7 @@ async fn a_watched_shared_checkout_flushes_the_callers_bash_edit_before_grace() 
     assert_eq!(left[0]["path"], "UntouchedByBash.kt");
 }
 
-/// @Ashiro worked in child-repo worktree `marketingiq-web.worktrees/story-in-input` under a
+/// @Ashiro worked in child-repo worktree `acme-web.worktrees/story-in-input` under a
 /// non-git polyrepo parent while its session cwd briefly moved to non-git
 /// `notes/ads-studio/story-in-input`: `git_commit` with `paths` fell back to snapshotting the
 /// large non-git folder ("folder exceeds 512 MB") instead of resolving the git worktree.
@@ -1223,5 +1223,201 @@ async fn isolated_own_worktree_commits_shell_edits_first_try_while_shared_checko
     assert!(
         refused_shared_wt.contains("None of the uncommitted lines here are yours"),
         "{refused_shared_wt}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_deleted_path_resolves_to_itself_before_suffix_match() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let main_repo = repos.folder.join("web");
+
+    for root in [&main_repo, &tree] {
+        let orig = root.join("a/file.ts");
+        std::fs::create_dir_all(orig.parent().unwrap()).unwrap();
+        std::fs::write(&orig, "export const a = 1;\n").unwrap();
+        git_in(root, &["add", "a/file.ts"]);
+        git_in(root, &["commit", "-qm", "add a/file.ts"]);
+    }
+
+    let moved = tree.join("sub/a/file.ts");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::write(&moved, "export const a = 1;\n").unwrap();
+    repos.core.edits().record_formatted(
+        &repos.core,
+        &tree,
+        "agent",
+        &moved,
+        "",
+        "export const a = 1;\n",
+    );
+    let committed_move = repos
+        .git_commit(serde_json::json!({
+            "message": "add sub/a/file.ts",
+            "paths": ["sub/a/file.ts"],
+        }))
+        .await
+        .unwrap();
+    assert!(committed_move.get("commit").is_some(), "{committed_move}");
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+
+    std::fs::remove_file(tree.join("a/file.ts")).unwrap();
+    std::fs::remove_dir(tree.join("a")).unwrap();
+
+    let committed = repos
+        .git_commit(serde_json::json!({
+            "message": "remove old a/file.ts",
+            "paths": ["a/file.ts"],
+        }))
+        .await
+        .unwrap();
+    let files = committed["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{committed}");
+    assert_eq!(files[0]["path"], "a/file.ts");
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert!(run(&tree, &["cat-file", "-e", "HEAD:a/file.ts"], None, None).is_err());
+    assert_eq!(
+        git_in(&tree, &["show", "HEAD:sub/a/file.ts"]),
+        "export const a = 1;"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_host_project_worktree_adds_agent_trailer_and_pushes() {
+    use crate::server::chat::Origin;
+    use crate::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(tmp.path()).unwrap();
+    let data_dir = root.join("data");
+    let remote = root.join("origin.git");
+    git_in(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+
+    let mirror = data_dir.join("host-projects/sikemux-abcdef123456");
+    std::fs::create_dir_all(&mirror).unwrap();
+    git_in(&mirror, &["init", "-q", "-b", "main"]);
+    git_in(&mirror, &["config", "user.name", "Test"]);
+    git_in(&mirror, &["config", "user.email", "test@example.com"]);
+    std::fs::write(mirror.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    git_in(&mirror, &["add", "lib.rs"]);
+    git_in(&mirror, &["commit", "-qm", "initial"]);
+    git_in(
+        &mirror,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git_in(&mirror, &["push", "-q", "-u", "origin", "main"]);
+
+    let wt = data_dir.join("host-projects/sikemux-abcdef123456.worktrees/fix-space-blobs");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git_in(
+        &mirror,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "fix/space-blobs",
+            wt.to_str().unwrap(),
+        ],
+    );
+
+    let external = root.join("unrelated-repo");
+    std::fs::create_dir_all(&external).unwrap();
+    git_in(&external, &["init", "-q", "-b", "main"]);
+    git_in(&external, &["config", "user.name", "Test"]);
+    git_in(&external, &["config", "user.email", "test@example.com"]);
+    std::fs::write(external.join("README.md"), "ext\n").unwrap();
+    git_in(&external, &["add", "README.md"]);
+    git_in(&external, &["commit", "-qm", "init"]);
+
+    // No workspace project is registered on this remote host.
+    let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
+    assert!(core.workspaces().project_paths().is_empty());
+    assert!(crate::server::edits::footer::in_managed_project(&core, &wt));
+    assert!(crate::server::edits::footer::in_managed_project(
+        &core, &mirror
+    ));
+    assert!(crate::server::edits::guard::in_project(&core, &wt).unwrap());
+    assert!(!crate::server::edits::footer::in_managed_project(
+        &core, &external
+    ));
+    assert!(!crate::server::edits::guard::in_project(&core, &external).unwrap());
+
+    core.names().give(
+        Starting {
+            agent_id: "remote-worker",
+            project: wt.to_string_lossy().into_owned(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        HashSet::from(["remote-worker".to_owned()]),
+    );
+    let _chat = core
+        .chats()
+        .insert(
+            &core,
+            ChatLaunch {
+                agent_id: "remote-worker".into(),
+                provider: "claude".into(),
+                cwd: wt.clone(),
+                program: "/bin/false".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                mcp_servers: Vec::new(),
+                resume_id: None,
+                permission_mode: PermissionMode::Bypass,
+                model: None,
+                model_provider: None,
+                effort: None,
+                account: None,
+                fallbacks: Vec::new(),
+            },
+            Origin::default(),
+            None,
+        )
+        .unwrap();
+
+    let file = wt.join("lib.rs");
+    std::fs::write(&file, "pub fn ok() -> bool { true }\n").unwrap();
+    core.edits().record_formatted(
+        &core,
+        &wt,
+        "remote-worker",
+        &file,
+        "pub fn ok() {}\n",
+        "pub fn ok() -> bool { true }\n",
+    );
+
+    let request = HarnessRequest {
+        id: "1".into(),
+        project: wt.to_string_lossy().into_owned(),
+        agent_id: Some("remote-worker".into()),
+        method: "git.commit".into(),
+        params: serde_json::json!({
+            "message": "fix space blobs on remote host",
+            "push": true,
+        }),
+    };
+    let answer = call(&core, &request).await.unwrap();
+    let sha = answer["commit"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected commit sha: {answer}"));
+    let msg = git_in(&wt, &["log", "-1", "--format=%B", sha]);
+    assert!(
+        msg.contains("Agent: "),
+        "remote host-projects worktree commit must carry Agent trailer: {msg}"
+    );
+    assert!(
+        answer.get("notPushed").is_none(),
+        "remote host-projects worktree push must succeed: {answer}"
+    );
+    let pushed = answer["pushed"]["pushed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected pushed array: {answer}"));
+    assert_eq!(pushed.len(), 1, "{answer}");
+    assert_eq!(
+        git_in(&remote, &["rev-parse", "refs/heads/fix/space-blobs"]).trim(),
+        sha
     );
 }

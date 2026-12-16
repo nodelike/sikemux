@@ -1,18 +1,22 @@
 #!/usr/bin/env node
 /*
- * Takes pictures of a commit on throwaway data: no account, no paired device, never the person's
- * core or app. It builds in one checkout kept only for pictures, so each run after the first is
- * incremental. The "before" of each picture is the last one taken under the same scene name.
+ * Takes before/after pictures of a landed commit on throwaway data (stand-in Claude, real core):
+ * no account, no paired device, no signed-in simulator. Builds incrementally in a single shared
+ * checkout (~/Library/Caches/com.nodelike.sikemux/shots), one run at a time, so take shots after
+ * landing rather than from your own checkout.
  *
- *   node scripts/shots.mjs mac <commit> <film scene>...       film/scenes/<scene>.film, its snaps
- *   node scripts/shots.mjs phone <commit>                     builds the native Android app on the showcase's data,
- *                                                             then prints the sim calls that take each picture
- *   node scripts/shots.mjs iphone <commit>                    builds the iPhone app on the showcase's data,
- *                                                             then prints the sim calls that take each picture
- *   node scripts/shots.mjs phone|iphone <commit> --compare    once its pictures are in <out>/after
+ * The "before" of each picture is the last shot taken under the same scene name (keep scene names
+ * stable when changing how something looks). Keep fixture data what a real core folded (showcase's
+ * recorded chats or scene replies played through the core), never hand-drawn rows.
+ *
+ *   node scripts/shots.mjs mac <commit> <scene>...            snap steps of film/scenes/<scene>.film
+ *   node scripts/shots.mjs mac <commit> --scene-file <path>   snap a local or scratch .film file (repeatable)
+ *   node scripts/shots.mjs phone <commit>                     native Android showcase (mobile/android/), prints sim calls
+ *   node scripts/shots.mjs iphone <commit>                    native iPhone showcase (-SikemuxShowcase, Debug only), prints sim calls
+ *   node scripts/shots.mjs phone|iphone <commit> --compare    stacks before/after once pictures are in <out>/after
  *     [--out <folder>]   default ~/Library/Caches/com.nodelike.sikemux/shots/out/<commit>
  *
- * It writes compare.html beside the pictures, each pair stacked at full width, for page_show.
+ * Writes compare.html beside the pictures, each pair stacked at full width, for page_show.
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
@@ -27,27 +31,91 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 import { stopProcessTree } from "./dev-process.mjs";
 import { guardCheckout, SAFE_SHOOTER } from "./lib/shots-checkout.mjs";
 
+const HELP = `Usage:
+  node scripts/shots.mjs mac <commit> <scene>...            snap steps of film/scenes/<scene>.film on throwaway core
+  node scripts/shots.mjs mac <commit> --scene-file <path>   snap a local or scratch .film file against <commit> (repeatable)
+  node scripts/shots.mjs phone <commit>                     native Android showcase (mobile/android/), prints sim calls
+  node scripts/shots.mjs iphone <commit>                    native iPhone showcase (-SikemuxShowcase, Debug only), prints sim calls
+  node scripts/shots.mjs phone|iphone <commit> --compare    write compare.html once pictures are in <out>/after
+  [--out <folder>]  default ~/Library/Caches/com.nodelike.sikemux/shots/out/<commit>
+
+Notes:
+  - Builds incrementally in ~/Library/Caches/com.nodelike.sikemux/shots after landing (one run at a time).
+  - "Before" is the last picture under the same scene name; keep scene names stable for visual changes.
+  - --scene-file shoots an uncommitted/scratch .film file without touching committed "before" baselines; relative fixtures resolve beside the file and fall back to film/scenes/.
+  - Use real-core folded data (recorded showcase chats or film scene replies), never hand-drawn rows.
+  - Writes compare.html beside the pictures for page_show.`;
+
 const { values: options, positionals } = parseArgs({
   allowPositionals: true,
-  options: { out: { type: "string" }, compare: { type: "boolean" } },
+  options: {
+    out: { type: "string" },
+    compare: { type: "boolean" },
+    "scene-file": { type: "string", multiple: true },
+    help: { type: "boolean", short: "h" },
+  },
 });
+if (options.help) {
+  console.log(HELP);
+  process.exit(0);
+}
 const [platform, wanted, ...scenes] = positionals;
+const sceneFiles = options["scene-file"] ?? [];
 const PLATFORMS = { mac: shootMac, phone: shootPhone, iphone: buildIphone };
+if (sceneFiles.length > 0 && platform !== "mac") {
+  console.error("--scene-file is only supported for mac");
+  process.exit(2);
+}
 if (
   !PLATFORMS[platform] ||
   !wanted ||
-  (scenes.length === 0 && platform === "mac")
+  (scenes.length === 0 && sceneFiles.length === 0 && platform === "mac")
 ) {
   console.error(
-    "usage: node scripts/shots.mjs mac <commit> <scene>... | phone|iphone <commit> [--compare] [--out <folder>]",
+    "usage: node scripts/shots.mjs mac <commit> [<scene>...] [--scene-file <path>...] | phone|iphone <commit> [--compare] [--out <folder>]",
   );
   process.exit(2);
+}
+
+const macScenes = [];
+if (platform === "mac") {
+  const seenNames = new Set();
+  for (const scene of scenes) {
+    if (seenNames.has(scene)) {
+      console.error(`duplicate scene name: ${scene}`);
+      process.exit(2);
+    }
+    seenNames.add(scene);
+    macScenes.push({ name: scene, path: null, external: false });
+  }
+  for (const rawPath of sceneFiles) {
+    const filePath = resolve(rawPath);
+    if (!existsSync(filePath)) {
+      console.error(`--scene-file not found: ${rawPath}`);
+      process.exit(2);
+    }
+    if (!statSync(filePath).isFile()) {
+      console.error(`--scene-file is not a file: ${rawPath}`);
+      process.exit(2);
+    }
+    const name = basename(filePath, ".film");
+    if (!name || name === "." || name === "..") {
+      console.error(`--scene-file has an invalid name: ${rawPath}`);
+      process.exit(2);
+    }
+    if (seenNames.has(name)) {
+      console.error(`duplicate scene name: ${name}`);
+      process.exit(2);
+    }
+    seenNames.add(name);
+    macScenes.push({ name, path: filePath, external: true });
+  }
 }
 
 const here = resolve(import.meta.dirname, "..");
@@ -217,11 +285,12 @@ const cargoPath = {
   PATH: `${join(checkout, "scripts/bin")}:${process.env.PATH}`,
 };
 
+const scenePath = (scene) =>
+  scene.path ?? join(checkout, `film/scenes/${scene.name}.film`);
+
 /** Whether a scene signs in to the film's local accounts API, which runs from `server/`. */
 const signsIn = (scene) =>
-  /^(signed-in|host)\b/m.test(
-    readFileSync(join(checkout, `film/scenes/${scene}.film`), "utf8"),
-  );
+  /^(signed-in|host)\b/m.test(readFileSync(scenePath(scene), "utf8"));
 
 async function shootMac(side) {
   const built =
@@ -263,7 +332,7 @@ async function shootMac(side) {
       checkout,
       cargoPath,
     )) +
-    (scenes.some(signsIn)
+    (macScenes.some(signsIn)
       ? await run(
           "pnpm",
           ["install", "--silent", "--frozen-lockfile", "--prefer-offline"],
@@ -272,7 +341,7 @@ async function shootMac(side) {
       : 0);
   say(`${side}: built in ${Math.round(built)} s`);
   const bin = join(checkout, "target/debug");
-  for (const scene of scenes) {
+  for (const scene of macScenes) {
     const work = mkdtempSync(join(tmpdir(), "sxshot"));
     activeWorkDirs.add(work);
     // The film puts run/bin first on its cores' PATH. Builds older than its own stand-in `open`
@@ -282,25 +351,27 @@ async function shootMac(side) {
       mode: 0o755,
     });
     try {
+      const filmArgs = [
+        scenePath(scene),
+        ...(scene.path ? ["--scenes-dir", join(checkout, "film/scenes")] : []),
+        "--core",
+        join(bin, "sikemux-host"),
+        "--claude",
+        join(bin, "sikemux-fake-claude"),
+        "--work",
+        join(work, "run"),
+        "--lockup",
+        "brand/wordmark/lockup-white-2048.png",
+        "--world",
+        "film/world.json",
+        "--stills",
+        "",
+        "--out",
+        join(out, side, scene.name),
+      ];
       await run(
         join(bin, "examples/film"),
-        [
-          join(checkout, `film/scenes/${scene}.film`),
-          "--core",
-          join(bin, "sikemux-host"),
-          "--claude",
-          join(bin, "sikemux-fake-claude"),
-          "--work",
-          join(work, "run"),
-          "--lockup",
-          "brand/wordmark/lockup-white-2048.png",
-          "--world",
-          "film/world.json",
-          "--stills",
-          "",
-          "--out",
-          join(out, side, scene),
-        ],
+        filmArgs,
         checkout,
         { SIKEMUX_CONFIG_DIR: join(work, "config") },
         { timeoutMs: SCENE_TIMEOUT_MS },
@@ -445,13 +516,19 @@ function compare() {
   const after = pictures(join(out, "after"))
     .map((path) => relative(join(out, "after"), path))
     .sort();
+  const externalScenes = new Set(
+    macScenes.filter((scene) => scene.external).map((scene) => scene.name),
+  );
+  const isExternal = (name) => externalScenes.has(name.split(/[/\\]/)[0]);
   if (!existsSync(join(out, "before"))) {
     for (const name of after) {
-      if (existsSync(join(kept, name)))
+      if (!isExternal(name) && existsSync(join(kept, name)))
         cpSync(join(kept, name), join(out, "before", name));
     }
   }
-  for (const name of after) cpSync(join(out, "after", name), join(kept, name));
+  for (const name of after) {
+    if (!isExternal(name)) cpSync(join(out, "after", name), join(kept, name));
+  }
   const pairs = after
     .map((name) => {
       const before = existsSync(join(out, "before", name))

@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "bugs.json",
+  "$defs": {
+    "BugReportArea": {
+      "description": "Product area a bug report applies to, mapped to server-allowlisted GitHub labels.",
+      "type": "string",
+      "enum": [
+        "chat",
+        "terminal",
+        "browser",
+        "mobile",
+        "updates",
+        "sync",
+        "plugins",
+        "other"
+      ]
+    },
+    "BugReportChallenge": {
+      "description": "Short-lived proof-of-work challenge for signed-out desktop bug reports.",
+      "type": "object",
+      "properties": {
+        "challenge": {
+          "description": "HMAC-signed opaque challenge token.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "difficulty": {
+          "description": "Required number of leading zero bits in SHA-256(challenge:installId:nonce).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "expiresAt": {
+          "description": "When the challenge stops being accepted.",
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["challenge", "difficulty", "expiresAt"],
+      "additionalProperties": false
+    },
+    "BugReportPow": {
+      "description": "Solved proof-of-work challenge proving CPU work for a signed-out desktop bug report.",
+      "type": "object",
+      "properties": {
+        "challenge": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "nonce": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": ["challenge", "nonce"],
+      "additionalProperties": false
+    },
+    "BugReportRequest": {
+      "description": "User-reviewed public bug report submitted to file a GitHub issue via sikemux-bot.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "area": { "$ref": "#/$defs/BugReportArea" },
+        "diagnostics": {
+          "description": "Optional pre-scrubbed diagnostics text or JSON block attached in a collapsible details section.",
+          "type": "string",
+          "maxLength": 8000
+        },
+        "creditGithubHandle": {
+          "description": "Optional GitHub handle to credit as reporter.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^@?[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+        },
+        "channel": { "$ref": "devices.json#/$defs/Channel" },
+        "os": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "appVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "harness": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "sentryEventId": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{32}$"
+        },
+        "dedupeKey": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        },
+        "installId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        },
+        "pow": { "$ref": "#/$defs/BugReportPow" },
+        "turnstileToken": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": ["title", "body"],
+      "additionalProperties": false
+    },
+    "BugReportResponse": {
+      "description": "GitHub issue created or reused via dedupe for a submitted bug report.",
+      "type": "object",
+      "properties": {
+        "issueNumber": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "issueUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "deduplicated": {
+          "description": "True when an existing issue from the last 15 minutes matched dedupeKey.",
+          "type": "boolean"
+        }
+      },
+      "required": ["issueNumber", "issueUrl"],
+      "additionalProperties": false
+    }
+  }
+}

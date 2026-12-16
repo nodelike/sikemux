@@ -1,7 +1,8 @@
 //! How updating this app stands: the rail's note, the screen an update that must be taken puts
 //! over the window, and installing it.
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -47,9 +48,18 @@ static RESTARTING: AtomicBool = AtomicBool::new(false);
 /// does not start another one beside it.
 static WAITING_FOR_IDLE: AtomicBool = AtomicBool::new(false);
 
+static WAITING_FOR_KEYS_REST: AtomicBool = AtomicBool::new(false);
+
+static USER_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static CHECKING_REQUIRED: AtomicBool = AtomicBool::new(false);
+
 /// Starts the app again, once however many times it is asked.
 pub(crate) fn restart_once(cx: &mut App) {
     if !RESTARTING.swap(true, Ordering::SeqCst) {
+        crate::window_bounds::flush(cx);
+        if let Some(launcher) = restart_launcher() {
+            cx.set_restart_path(launcher);
+        }
         cx.restart();
     }
 }
@@ -58,36 +68,137 @@ pub(crate) fn is_restarting() -> bool {
     RESTARTING.load(Ordering::SeqCst)
 }
 
+pub(crate) fn observe_status(status: &UpdateStatus) {
+    match status.state {
+        UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
+            if !status.by_itself =>
+        {
+            USER_INSTALL_IN_FLIGHT.store(true, Ordering::SeqCst);
+        }
+        UpdateState::Failed => {
+            USER_INSTALL_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct LinuxLauncherPaths<'a> {
+    overlay_root: &'a Path,
+    current_link: &'a Path,
+    current_app: &'a Path,
+    current_app_run: PathBuf,
+    installed_app_run: PathBuf,
+    system_root: &'a Path,
+    system_app: &'a Path,
+    launcher_app: &'a Path,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxLauncherPaths<'static> {
+    fn system() -> Self {
+        use sikemux_corekit::host_update;
+        Self {
+            overlay_root: Path::new(host_update::OVERLAY_ROOT),
+            current_link: Path::new(host_update::CURRENT_LINK),
+            current_app: Path::new(host_update::CURRENT_APP),
+            current_app_run: Path::new(host_update::CURRENT_APP_DIR).join("AppRun"),
+            installed_app_run: Path::new(host_update::INSTALLED_APP).join("AppRun"),
+            system_root: Path::new(host_update::SYSTEM_ROOT),
+            system_app: Path::new(host_update::SYSTEM_APP),
+            launcher_app: Path::new(host_update::LAUNCHER_APP),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn pick_linux_managed_launcher(paths: &LinuxLauncherPaths<'_>) -> Option<PathBuf> {
+    let overlay_bin = [
+        paths.current_app,
+        paths.current_app_run.as_path(),
+        paths.installed_app_run.as_path(),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+    .map(Path::to_path_buf);
+
+    let system_bin = paths.system_app.is_file().then(|| {
+        if paths.launcher_app.is_file() {
+            paths.launcher_app.to_path_buf()
+        } else {
+            paths.system_app.to_path_buf()
+        }
+    });
+
+    match (overlay_bin, system_bin) {
+        (Some(ovr), Some(sys)) => {
+            let overlay_ver = sikemux_corekit::host_update::read_version_file(paths.current_link);
+            let system_ver = sikemux_corekit::host_update::read_version_file(paths.system_root);
+            let prefer_overlay = overlay_ver.as_deref().is_some_and(|ov| {
+                system_ver
+                    .as_deref()
+                    .is_none_or(|sv| sikemux_corekit::build::older_version(sv, ov))
+            });
+            Some(if prefer_overlay { ovr } else { sys })
+        }
+        (Some(ovr), None) => Some(ovr),
+        (None, Some(sys)) => Some(sys),
+        (None, None) => paths
+            .launcher_app
+            .is_file()
+            .then(|| paths.launcher_app.to_path_buf()),
+    }
+}
+
+fn resolve_restart_launcher(
+    appimage: Option<&OsStr>,
+    appdir: Option<&OsStr>,
+    #[cfg(any(target_os = "linux", test))] current_exe: Option<&Path>,
+    #[cfg(any(target_os = "linux", test))] linux: Option<&LinuxLauncherPaths<'_>>,
+) -> Option<PathBuf> {
+    if let Some(appimage) = appimage.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(appimage));
+    }
+    let appdir_path = appdir.filter(|value| !value.is_empty()).map(Path::new);
+    #[cfg(any(target_os = "linux", test))]
+    if let Some(paths) = linux {
+        let exe_managed = current_exe.is_some_and(|exe| {
+            let exe_str = exe.to_string_lossy();
+            let clean = Path::new(exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str));
+            clean == paths.system_app || clean.starts_with(paths.overlay_root)
+        });
+        let appdir_managed = appdir_path.is_some_and(|dir| dir.starts_with(paths.overlay_root));
+        if exe_managed || appdir_managed {
+            return pick_linux_managed_launcher(paths);
+        }
+    }
+    appdir_path.map(|folder| folder.join("AppRun"))
+}
+
 /// Path the app should re-exec when restarting into an update so an AppImage or
 /// Linux overlay/system install launches the new version instead of the old binary.
 pub(crate) fn restart_launcher() -> Option<PathBuf> {
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        return Some(appimage.into());
-    }
-    if let Some(folder) = std::env::var_os("APPDIR") {
-        return Some(std::path::Path::new(&folder).join("AppRun"));
-    }
+    let appimage = std::env::var_os("APPIMAGE");
+    let appdir = std::env::var_os("APPDIR");
     #[cfg(target_os = "linux")]
     {
-        use std::path::Path;
-        let exe = std::env::current_exe().ok()?;
-        let exe_str = exe.to_string_lossy();
-        let clean = Path::new(exe_str.strip_suffix(" (deleted)").unwrap_or(&exe_str));
-        let managed = clean == Path::new(sikemux_corekit::host_update::SYSTEM_APP)
-            || clean.starts_with(sikemux_corekit::host_update::OVERLAY_ROOT);
-        if managed {
-            for candidate in [
-                PathBuf::from(sikemux_corekit::host_update::LAUNCHER_APP),
-                PathBuf::from(sikemux_corekit::host_update::CURRENT_APP),
-                Path::new(sikemux_corekit::host_update::INSTALLED_APP).join("AppRun"),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
+        let exe = std::env::current_exe().ok();
+        let paths = LinuxLauncherPaths::system();
+        resolve_restart_launcher(
+            appimage.as_deref(),
+            appdir.as_deref(),
+            exe.as_deref(),
+            Some(&paths),
+        )
     }
-    None
+    #[cfg(all(not(target_os = "linux"), test))]
+    {
+        resolve_restart_launcher(appimage.as_deref(), appdir.as_deref(), None, None)
+    }
+    #[cfg(all(not(target_os = "linux"), not(test)))]
+    {
+        resolve_restart_launcher(appimage.as_deref(), appdir.as_deref())
+    }
 }
 
 /// Starts the app again on the update in place. On Windows the core only fetched the release's
@@ -97,6 +208,7 @@ pub(crate) fn restart_into_update(asks: &UnboundedSender<Ask>, cx: &mut App) {
     if RESTARTING.swap(true, Ordering::SeqCst) {
         return;
     }
+    crate::window_bounds::flush(cx);
     if let Some(launcher) = restart_launcher() {
         cx.set_restart_path(launcher);
     }
@@ -126,19 +238,34 @@ pub(crate) fn restart_into_update(asks: &UnboundedSender<Ask>, cx: &mut App) {
 /// Restarts into the installed update once the person's keys have rested, so the windows never
 /// close under a word being typed.
 pub(crate) fn restart_when_keys_rest(asks: UnboundedSender<Ask>, cx: &mut App) {
-    cx.spawn(async move |cx| loop {
-        let rested = cx.update(|cx| cx.try_global::<LastKey>().map(|key| key.0.elapsed()));
-        match rested {
-            Some(rested) if rested < KEYS_REST => {
-                cx.background_executor().timer(KEYS_REST - rested).await;
-            }
-            _ => {
-                cx.update(|cx| restart_into_update(&asks, cx));
-                return;
+    if WAITING_FOR_KEYS_REST.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let waiting = WaitingForKeysRest;
+    cx.spawn(async move |cx| {
+        let _waiting = waiting;
+        loop {
+            let rested = cx.update(|cx| cx.try_global::<LastKey>().map(|key| key.0.elapsed()));
+            match rested {
+                Some(rested) if rested < KEYS_REST => {
+                    cx.background_executor().timer(KEYS_REST - rested).await;
+                }
+                _ => {
+                    cx.update(|cx| restart_into_update(&asks, cx));
+                    return;
+                }
             }
         }
     })
     .detach();
+}
+
+struct WaitingForKeysRest;
+
+impl Drop for WaitingForKeysRest {
+    fn drop(&mut self) {
+        WAITING_FOR_KEYS_REST.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Restarts into an update that began by itself once the person has been idle a while.
@@ -181,6 +308,14 @@ struct WaitingForIdle;
 impl Drop for WaitingForIdle {
     fn drop(&mut self) {
         WAITING_FOR_IDLE.store(false, Ordering::SeqCst);
+    }
+}
+
+struct CheckingRequired;
+
+impl Drop for CheckingRequired {
+    fn drop(&mut self) {
+        CHECKING_REQUIRED.store(false, Ordering::SeqCst);
     }
 }
 
@@ -288,14 +423,26 @@ pub(crate) fn stale_window(bench: &Workbench) -> Option<String> {
     stale_window_version(own, core_version, disk_version.as_deref(), exe_replaced)
 }
 
-/// Schedules an idle restart when the running window is older than the core and the
+/// Schedules a restart when the running window is older than the core and the
 /// updated app binary is already on disk.
 pub(crate) fn check_stale_window(bench: &Workbench, cx: &mut Context<Workbench>) {
     if stale_window(bench).is_some() {
         if let Some(launcher) = restart_launcher() {
             cx.set_restart_path(launcher);
         }
-        restart_when_idle(cx);
+        if USER_INSTALL_IN_FLIGHT.load(Ordering::SeqCst) {
+            let asks = bench.asks.clone();
+            cx.defer(move |cx| restart_when_keys_rest(asks, cx));
+        } else {
+            restart_when_idle(cx);
+        }
+    } else if !bench.reads.update.as_ref().is_some_and(|update| {
+        matches!(
+            update.state,
+            UpdateState::Downloading | UpdateState::Installing | UpdateState::Ready
+        )
+    }) {
+        USER_INSTALL_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }
 
@@ -564,16 +711,52 @@ pub fn required(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEle
             };
             ui::Button::new("required-update", label, ui::Variant::Primary)
                 .disabled(!pressable)
-                .on_click(cx.listener(|bench, _, _, _| install(bench, false)))
+                .on_click(cx.listener(|bench, _, _, cx| install_now(bench, cx)))
         }
-        None => ui::Button::new(
-            "required-check",
-            t!("Check for updates"),
-            ui::Variant::Primary,
-        )
-        .on_click(cx.listener(|bench, _, _, _| {
-            Target::here(&bench.asks).call_typed::<call::UpdateCheck>(NoParams {});
-        })),
+        None => {
+            let checking = CHECKING_REQUIRED.load(Ordering::SeqCst);
+            ui::Button::new(
+                "required-check",
+                if checking {
+                    t!("Checking…")
+                } else {
+                    t!("Check for updates")
+                },
+                ui::Variant::Primary,
+            )
+            .disabled(checking)
+            .on_click(cx.listener(|bench, _, _, cx| {
+                if CHECKING_REQUIRED.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                bench.redraw(crate::workbench::PartSet::SHELL, cx);
+                let checked =
+                    Target::here(&bench.asks).request_typed::<call::UpdateCheck>(NoParams {});
+                let guard = CheckingRequired;
+                cx.spawn(async move |bench, cx| {
+                    let result = checked.await;
+                    drop(guard);
+                    let _ = bench.update(cx, |bench, cx| {
+                        match result {
+                            Ok(status) => {
+                                observe_status(&status);
+                                bench.reads.update = Some(status);
+                            }
+                            Err(error) => {
+                                bench.notify(crate::toast::error(error), cx);
+                            }
+                        }
+                        bench.redraw(
+                            crate::workbench::PartSet::SIDE
+                                | crate::workbench::PartSet::STAGE
+                                | crate::workbench::PartSet::SHELL,
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            }))
+        }
     };
     Some(
         div()
@@ -636,6 +819,7 @@ pub fn required(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEle
 }
 
 pub(crate) fn install(bench: &Workbench, force: bool) {
+    USER_INSTALL_IN_FLIGHT.store(true, Ordering::SeqCst);
     Target::here(&bench.asks).call_typed::<call::UpdateInstall>(UpdateInstallParams { force });
 }
 
@@ -681,71 +865,5 @@ pub(crate) fn install_button(update: &UpdateStatus) -> (String, bool) {
 }
 
 #[cfg(test)]
-mod tests {
-    use sikemux_view::updates::{UpdateRelease, UpdateState, UpdateStatus};
-
-    use super::{is_pending_for, plist_short_version, stale_window_version};
-
-    fn status_with(version: &str) -> UpdateStatus {
-        UpdateStatus {
-            updates: true,
-            current: "0.6.4-nightly.726".into(),
-            available: Some(UpdateRelease {
-                version: version.into(),
-                notes: None,
-                date: None,
-                credits: None,
-            }),
-            state: UpdateState::Ready,
-            by_itself: true,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn hides_update_already_running_on_restarted_app() {
-        let ready = status_with("0.6.4-nightly.733");
-        assert!(is_pending_for(&ready, "0.6.4-nightly.726"));
-        assert!(!is_pending_for(&ready, "0.6.4-nightly.733"));
-        assert!(!is_pending_for(&ready, "0.6.4-nightly.734"));
-        assert!(!is_pending_for(&ready, "0.6.4"));
-    }
-
-    #[test]
-    fn offers_newer_stable_over_nightly() {
-        let stable = status_with("0.6.4");
-        assert!(is_pending_for(&stable, "0.6.4-nightly.733"));
-        assert!(!is_pending_for(&stable, "0.6.4"));
-    }
-
-    #[test]
-    fn detects_stale_window_when_core_and_disk_binary_are_newer() {
-        assert_eq!(
-            stale_window_version("0.6.1-nightly.22", "0.6.4", Some("0.6.4"), false),
-            Some("0.6.4".into())
-        );
-        assert_eq!(
-            stale_window_version("0.6.4", "0.6.4", Some("0.6.4"), false),
-            None
-        );
-        assert_eq!(
-            stale_window_version("0.6.1-nightly.22", "0.6.4", Some("0.6.1-nightly.22"), false),
-            None
-        );
-        assert_eq!(
-            stale_window_version("0.6.1-nightly.22", "0.6.4", None, true),
-            Some("0.6.4".into())
-        );
-        assert_eq!(
-            stale_window_version("0.6.1-nightly.22", "0.6.4", None, false),
-            None
-        );
-    }
-
-    #[test]
-    fn reads_short_version_from_info_plist() {
-        let plist =
-            "<dict><key>CFBundleShortVersionString</key>\n<string>0.6.4-nightly.42</string></dict>";
-        assert_eq!(plist_short_version(plist), Some("0.6.4-nightly.42"));
-    }
-}
+#[path = "updates_tests.rs"]
+mod tests;

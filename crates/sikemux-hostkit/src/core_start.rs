@@ -14,7 +14,7 @@ use sikemux_corekit::client::frozen_request;
 use sikemux_corekit::client::probe;
 use sikemux_corekit::frozen::FrozenReply;
 use sikemux_corekit::frozen::FrozenRequest;
-use sikemux_wire::protocol::BuildIdentity;
+use sikemux_wire::protocol::{BuildIdentity, PROTOCOL_VERSION};
 
 use crate::login_item::{start_core, CoreLaunch};
 
@@ -104,6 +104,14 @@ pub async fn start(
                 }
             }
         }
+        Err(ClientError::VersionMismatch {
+            version,
+            pid,
+            message,
+        }) if version > PROTOCOL_VERSION => Err(StartError::Incompatible {
+            pid,
+            reason: message,
+        }),
         Err(ClientError::VersionMismatch { pid, message, .. }) => {
             upgrade(&launch.socket, binary, pid, None, force, true)
                 .await
@@ -121,7 +129,9 @@ pub async fn start(
 /// rather than one inside an AppImage. Where the system cannot tell, it counts as so.
 fn runs(pid: u32, binary: &Path) -> bool {
     if cfg!(target_os = "linux") {
-        std::fs::read_link(format!("/proc/{pid}/exe")).map_or(true, |exe| exe == binary)
+        let target =
+            sikemux_process::files::real_path(binary).unwrap_or_else(|_| binary.to_path_buf());
+        std::fs::read_link(format!("/proc/{pid}/exe")).map_or(true, |exe| exe == target)
     } else {
         true
     }

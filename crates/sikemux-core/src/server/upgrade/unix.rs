@@ -193,7 +193,7 @@ fn check_binary(
             own.commit,
         ));
     }
-    let same_file = own_binary().is_ok_and(|own_binary| own_binary == binary);
+    let same_file = own_binary().is_ok_and(|own_binary| same_executable(&own_binary, binary));
     if replacement == Replacement::Update && info.build().same_build(own) && same_file {
         return Err(format!(
             "{} is the build this core already runs",
@@ -201,6 +201,15 @@ fn check_binary(
         ));
     }
     Ok(())
+}
+
+fn same_executable(own: &Path, other: &Path) -> bool {
+    if own == other {
+        return true;
+    }
+    let own = sikemux_process::files::real_path(own).unwrap_or_else(|_| own.to_path_buf());
+    let other = sikemux_process::files::real_path(other).unwrap_or_else(|_| other.to_path_buf());
+    own == other
 }
 
 /// The path this core was started from. Once a package manager replaces that file, Linux

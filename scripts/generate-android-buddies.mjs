@@ -5,116 +5,29 @@
 // and iOS without bundling a JS engine or raster assets.
 
 import { resolve } from "node:path";
-import { deflateRawSync } from "node:zlib";
-import { root, typescriptLoader, write } from "./lib/generated.mjs";
+import { packBuddyCatalogue, withBuddyModules } from "./lib/buddies.mjs";
+import { root, write } from "./lib/generated.mjs";
 
 const outputPath = resolve(
   root,
   "mobile/android/app/build/generated/buddies/com/nodelike/sikemux/design/Buddies.generated.kt",
 );
-const BUDDY_STATES = ["idle", "working", "waiting", "done", "error"];
-
-const PATH_ARGS = {
-  m: 2,
-  l: 2,
-  h: 1,
-  v: 1,
-  c: 6,
-  s: 4,
-  q: 4,
-  t: 2,
-  a: 7,
-  z: 0,
-};
-const SVG_NUMBER_RE = /^[-+]?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/i;
-
-// Separates compact SVG arc flags (e.g. `a1 1 0 012 0`) for Compose PathParser.
-function normalizeSvgPath(d) {
-  const out = [];
-  let i = 0;
-  let cmd = "";
-  let argIndex = 0;
-  const len = d.length;
-  while (i < len) {
-    const ch = d[i];
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ",") {
-      i += 1;
-      continue;
-    }
-    if (/[a-zA-Z]/.test(ch)) {
-      cmd = ch;
-      argIndex = 0;
-      out.push(ch);
-      i += 1;
-      continue;
-    }
-    const lower = cmd.toLowerCase();
-    const count = PATH_ARGS[lower];
-    const at = count ? argIndex % count : 0;
-    if (lower === "a" && (at === 3 || at === 4) && (ch === "0" || ch === "1")) {
-      out.push(ch);
-      argIndex += 1;
-      i += 1;
-      continue;
-    }
-    const match = SVG_NUMBER_RE.exec(d.slice(i));
-    if (!match) {
-      i += 1;
-      continue;
-    }
-    out.push(match[0]);
-    argIndex += 1;
-    i += match[0].length;
-  }
-  return out.join(" ");
-}
-
-const firstAttributes = (markup) =>
-  markup.replace(/<[a-zA-Z][^>]*>/g, (tag) => {
-    const seen = new Set();
-    return tag.replace(/\s([a-zA-Z:-]+)="([^"]*)"/g, (attribute, name, val) => {
-      if (seen.has(name)) return "";
-      seen.add(name);
-      if (name === "d") return ` d="${normalizeSvgPath(val)}"`;
-      return attribute;
-    });
-  });
 
 const ktString = (value) => JSON.stringify(value).replace(/\$/g, "\\$");
 
-const server = await typescriptLoader();
-let packEntries;
-let compressedBytes = 0;
-try {
-  const { BUDDY_PACKS } = await server.ssrLoadModule(
-    "/shared/buddies/catalogue.ts",
-  );
-  packEntries = BUDDY_PACKS.map((pack) => {
-    const segments = [];
-    for (const shape of pack.shapes) {
-      for (const color of pack.colors) {
-        for (const state of BUDDY_STATES) {
-          const markup = firstAttributes(shape.draw(color, state, "notch"));
-          if (markup.includes("\0"))
-            throw new Error(`buddy ${pack.id}/${shape.id} contains a NUL byte`);
-          segments.push(markup);
-        }
-      }
-    }
-    const packed = deflateRawSync(Buffer.from(segments.join("\0"), "utf8"), {
-      level: 9,
-    });
-    compressedBytes += packed.length;
-    return `    BuddyPackData(
+const { entries: packedBuddies, compressedBytes } = await withBuddyModules(
+  ({ BUDDY_PACKS }) =>
+    packBuddyCatalogue(BUDDY_PACKS, { normalizePathD: true }),
+);
+
+const packEntries = packedBuddies.map(
+  (pack) => `    BuddyPackData(
         id = ${ktString(pack.id)},
-        shapes = listOf(${pack.shapes.map((shape) => ktString(shape.id)).join(", ")}),
-        colors = ${pack.colors.length},
-        compressed = ${ktString(packed.toString("base64"))},
-    )`;
-  });
-} finally {
-  await server.close();
-}
+        shapes = listOf(${pack.shapes.map((id) => ktString(id)).join(", ")}),
+        colors = ${pack.colors},
+        compressed = ${ktString(pack.compressed)},
+    )`,
+);
 
 await write(
   outputPath,

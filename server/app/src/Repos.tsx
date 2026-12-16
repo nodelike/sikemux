@@ -4,7 +4,7 @@ import type {
   OrgRepoRule,
   TeamAccess,
 } from "@sikemux/protocol";
-import { formatDay } from "@shared/lib/format";
+import { formatDay } from "./shared/lib/format";
 import { IconHourglass, IconMore, IconPause } from "@shared/ui/Icons";
 import { useState } from "react";
 

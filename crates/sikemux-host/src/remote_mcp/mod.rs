@@ -87,6 +87,7 @@ pub struct RemoteMcpManager {
     state: RwLock<PersistedState>,
     sessions: Mutex<HashMap<String, String>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    host_api_signer: RwLock<Option<Arc<dyn sikemux_core::server::plugins::HostApiSigner>>>,
     reserved_families: HashSet<String>,
 }
 
@@ -138,8 +139,20 @@ impl RemoteMcpManager {
             state: RwLock::new(state),
             sessions: Mutex::default(),
             refresh_locks: Mutex::default(),
+            host_api_signer: RwLock::new(None),
             reserved_families,
         })
+    }
+
+    pub fn set_host_api_signer(
+        &self,
+        signer: Arc<dyn sikemux_core::server::plugins::HostApiSigner>,
+    ) {
+        *self.host_api_signer.write_locked() = Some(signer);
+    }
+
+    fn host_api_signer(&self) -> Option<Arc<dyn sikemux_core::server::plugins::HostApiSigner>> {
+        self.host_api_signer.read_locked().clone()
     }
 
     fn client(&self, plugin_id: &str) -> Result<&Client, PluginFailure> {
@@ -736,6 +749,7 @@ impl RemoteMcpManager {
 
         let (bundle, landed) = if let Some(provider) = broker_provider.as_deref() {
             let preset_scopes = preset.map_or(&[][..], |p| p.default_scopes);
+            let signer = self.host_api_signer();
             oauth::run_brokered_oauth(
                 http,
                 &server.name,
@@ -743,6 +757,7 @@ impl RemoteMcpManager {
                 &url,
                 preset_scopes,
                 extra_scopes.as_deref(),
+                signer.as_deref(),
                 &sink,
             )
             .await
@@ -942,7 +957,8 @@ impl RemoteMcpManager {
                 client::close_session(http, url, token, sid).await;
             }
             if let Some(bundle) = &existing_bundle {
-                oauth::revoke_tokens(http, bundle).await;
+                let signer = self.host_api_signer();
+                oauth::revoke_tokens(http, bundle, signer.as_deref()).await;
             }
         }
         let _ = oauth::delete_tokens(plugin_id);
@@ -1350,15 +1366,18 @@ impl RemoteMcpManager {
         }
 
         let http = self.client(plugin_id)?;
-        let refreshed = oauth::refresh_tokens(http, &current).await.map_err(|msg| {
-            self.record_auth_error(plugin_id, &msg);
-            PluginFailure {
-                plugin: plugin_id.to_owned(),
-                category: FailureCategory::Auth,
-                message: msg,
-                status: Some(401),
-            }
-        })?;
+        let signer = self.host_api_signer();
+        let refreshed = oauth::refresh_tokens(http, &current, signer.as_deref())
+            .await
+            .map_err(|msg| {
+                self.record_auth_error(plugin_id, &msg);
+                PluginFailure {
+                    plugin: plugin_id.to_owned(),
+                    category: FailureCategory::Auth,
+                    message: msg,
+                    status: Some(401),
+                }
+            })?;
         oauth::save_tokens(plugin_id, &refreshed)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("keychain"), msg))?;
         Ok(refreshed.access_token)

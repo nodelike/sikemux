@@ -78,21 +78,8 @@ pub fn avatar_of(user: Option<&User>) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
-pub fn slug(repo: &Repo) -> String {
-    format!("{}/{}", repo.owner, repo.name)
-}
-
 pub fn from_remote(remote: &str) -> Option<Repo> {
-    let (host, path) = answers::split_remote(remote)?;
-    let (owner, name) = path.split_once('/')?;
-    if !valid_segment(owner) || !valid_segment(name) {
-        return None;
-    }
-    Some(Repo {
-        host,
-        owner: owner.to_string(),
-        name: name.to_string(),
-    })
+    answers::parse_owner_repo(remote, 255)
 }
 
 #[derive(Deserialize)]
@@ -168,7 +155,7 @@ mod tests {
     use super::*;
 
     fn slug(remote: &str) -> Option<String> {
-        from_remote(remote).map(|repo| format!("{} {}", repo.host, super::slug(&repo)))
+        from_remote(remote).map(|repo| format!("{} {}", repo.host, repo.slug()))
     }
 
     #[test]

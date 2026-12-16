@@ -1,0 +1,32 @@
+# Storefront export: orders and refunds, November 2026
+# Generated 2026-12-01 09:14 UTC by the nightly job
+order_id,placed_at,customer,city,items,total,status,note
+10421,2026-11-02,"Okafor, Ada",Lagos,3,"1,240.50",paid,
+10422,2026-11-02,Lena Brandt,Berlin,1,89.00,paid,"Said ""leave at the door"""
+10423,2026-11-03,"Moreau, Jules",Lyon,2,312.40,refunded,"Damaged in transit, box crushed"
+10424,2026-11-04,Priya Nair,Pune,5,"2,018.75",paid,Gift wrap
+10425,2026-11-04,Tom Hale,Leeds,1,45.99,pending,
+10426,2026-11-05,"Sato, Ken",Osaka,4,"1,102.00",paid,
+10427,2026-11-06,Maria Lopes,Porto,2,230.10,paid,"Second order, same address"
+10428,2026-11-07,"Okafor, Ada",Lagos,1,99.00,paid,
+10429,2026-11-08,Jonas Berg,Oslo,3,640.00,cancelled,Changed mind
+10430,2026-11-09,Amara Diallo,Dakar,2,415.25,paid,
+10431,2026-11-10,"Kim, Seo-yeon",Seoul,6,"3,480.00",paid,"Wholesale, invoice to follow"
+10432,2026-11-11,Lucas Ferreira,Recife,1,59.90,paid,
+10433,2026-11-12,Ines Duarte,Faro,2,188.00,pending,Awaiting stock
+10434,2026-11-13,"Novak, Petr",Brno,3,402.60,paid,
+10435,2026-11-14,Hana Ito,Kyoto,1,72.00,paid,
+10436,2026-11-15,Wren Calloway,Austin,4,"1,560.00",paid,
+
+# Refunds
+refund_id,order_id,amount,reason,approved_by
+R-77,10423,312.40,"Damaged, box crushed",ops
+R-78,10429,640.00,Cancelled before dispatch,ops
+R-79,10433,40.00,"Late, partial refund",support
+
+# Totals, per status
+status,orders,revenue
+paid,12,"12,029.29"
+refunded,1,312.40
+cancelled,1,640.00
+pending,2,233.99

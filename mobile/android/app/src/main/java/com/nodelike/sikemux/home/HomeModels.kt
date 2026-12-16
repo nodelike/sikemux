@@ -67,6 +67,7 @@ data class AccountHostsState(
 @Immutable
 data class HomeCallbacks(
     val onOpenChat: (core: String, agentId: String, pendingFind: FoundLine?) -> Unit = { _, _, _ -> },
+    val onOpenTerminal: (core: String, session: Long, title: String) -> Unit = { _, _, _ -> },
     val onOpenNewChat: (core: String, projectId: String?) -> Unit = { _, _ -> },
     val onOpenAsk: (core: String, callId: String) -> Unit = { _, _ -> },
     val onOpenArtifact: (core: String, pageId: String) -> Unit = { _, _ -> },

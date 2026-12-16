@@ -32,11 +32,53 @@ case "${1:-}" in
     cargo nextest run "${members[@]}" --all-features "${targets[@]}"
     ;;
   gpui-clippy) cargo clippy "${gpui[@]}" --all-targets -- -D warnings ;;
-  gpui-test) cargo test "${gpui[@]}" --all-targets ;;
+  gpui-test)
+    if command -v cargo-nextest >/dev/null 2>&1; then
+      cargo nextest run "${gpui[@]}" --all-targets
+    else
+      cargo test "${gpui[@]}" --all-targets
+    fi
+    ;;
   backdrop-shaders) cargo run --locked -q -p backdrop-shaders -- --check ;;
   phone-deps) node scripts/check-phone-deps.mjs ;;
+  workspace-lints)
+    node -e '
+      const { execFileSync } = require("node:child_process");
+      const fs = require("node:fs");
+      const meta = JSON.parse(
+        execFileSync(
+          "cargo",
+          ["metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"],
+          { encoding: "utf8" },
+        ),
+      );
+      const members = new Set(meta.workspace_members);
+      const missing = [];
+      for (const pkg of meta.packages) {
+        if (!members.has(pkg.id) || pkg.name === "workspace-hack") continue;
+        let inLints = false;
+        let ok = false;
+        for (const raw of fs.readFileSync(pkg.manifest_path, "utf8").split(/\r?\n/)) {
+          const line = raw.replace(/#.*$/, "").trim();
+          if (line.startsWith("[")) {
+            inLints = line === "[lints]";
+            continue;
+          }
+          if (/^lints\.workspace\s*=\s*true$/.test(line) || (inLints && /^workspace\s*=\s*true$/.test(line))) {
+            ok = true;
+            break;
+          }
+        }
+        if (!ok) missing.push(pkg.manifest_path);
+      }
+      if (missing.length) {
+        console.error("Workspace crates missing lints.workspace = true:\n" + missing.join("\n"));
+        process.exit(1);
+      }
+    '
+    ;;
   *)
-    echo "usage: $0 fmt|hakari|clippy|no-plugins|core-unit-tests|other-tests|gpui-clippy|gpui-test|backdrop-shaders|phone-deps" >&2
+    echo "usage: $0 fmt|hakari|clippy|no-plugins|core-unit-tests|other-tests|gpui-clippy|gpui-test|backdrop-shaders|phone-deps|workspace-lints" >&2
     exit 2
     ;;
 esac

@@ -593,7 +593,7 @@ pub(super) fn tab_menu(
                 }
                 menu.item(
                     PopupMenuItem::new(t!("Copy Link"))
-                        .icon(Icon::Copy)
+                        .icon(Icon::Link)
                         .disabled(url.is_empty() || url == sikemux_browser::BLANK_URL)
                         .on_click(copy(url.clone(), t!("Copied link"))),
                 )
@@ -631,7 +631,7 @@ pub(super) fn tab_menu(
                     .separator()
                     .item(
                         PopupMenuItem::new(t!("Copy Link"))
-                            .icon(Icon::Copy)
+                            .icon(Icon::Link)
                             .disabled(url.is_empty() || url == sikemux_browser::BLANK_URL)
                             .on_click(copy(url.clone(), t!("Copied link"))),
                     )

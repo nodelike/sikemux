@@ -101,25 +101,12 @@ pub fn avatar_of(user: Option<&User>) -> Option<String> {
     user.and_then(User::avatar)
 }
 
-pub fn slug(repo: &Repo) -> String {
-    format!("{}/{}", repo.owner, repo.name)
-}
-
 pub fn from_remote(remote: &str) -> Option<Repo> {
-    let (host, path) = answers::split_remote(remote)?;
-    let mut parts = path.split('/').filter(|part| !part.is_empty());
-    let (owner, name) = (parts.next()?, parts.next()?);
-    if parts.next().is_some() || !valid_slug(owner) || !valid_slug(name) {
-        return None;
+    let mut repo = answers::parse_owner_repo(remote, 128)?;
+    if repo.host == SSH_HOST {
+        repo.host = HOST.to_string();
     }
-    Some(Repo {
-        host: match host.as_str() {
-            SSH_HOST => HOST.to_string(),
-            _ => host,
-        },
-        owner: owner.to_string(),
-        name: name.to_string(),
-    })
+    Some(repo)
 }
 
 #[derive(Deserialize)]
@@ -203,23 +190,23 @@ mod tests {
     use super::*;
 
     fn slug(remote: &str) -> Option<String> {
-        from_remote(remote).map(|repo| format!("{} {}", repo.host, super::slug(&repo)))
+        from_remote(remote).map(|repo| format!("{} {}", repo.host, repo.slug()))
     }
 
     #[test]
     fn reads_every_way_a_bitbucket_remote_is_written() {
         for remote in [
-            "git@bitbucket.org:swishx/api-docs.git",
-            "git@ssh.bitbucket.org:swishx/api-docs.git",
-            "ssh://git@ssh.bitbucket.org/swishx/api-docs.git",
-            "https://nodelike@bitbucket.org/swishx/api-docs.git",
-            "https://bitbucket.org/swishx/api-docs",
-            "ssh://git@bitbucket.org/swishx/api-docs.git",
-            "https://bitbucket.org/swishx/api-docs/",
+            "git@bitbucket.org:acme/api-docs.git",
+            "git@ssh.bitbucket.org:acme/api-docs.git",
+            "ssh://git@ssh.bitbucket.org/acme/api-docs.git",
+            "https://nodelike@bitbucket.org/acme/api-docs.git",
+            "https://bitbucket.org/acme/api-docs",
+            "ssh://git@bitbucket.org/acme/api-docs.git",
+            "https://bitbucket.org/acme/api-docs/",
         ] {
             assert_eq!(
                 slug(remote).as_deref(),
-                Some("bitbucket.org swishx/api-docs"),
+                Some("bitbucket.org acme/api-docs"),
                 "{remote}"
             );
         }

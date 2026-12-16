@@ -39,6 +39,9 @@ docs/research/
 # Scratch renders of film/film.sh
 /film/out/
 
+# Recorded tool eval trace dumps
+evals/tools/results/
+
 # Written by scripts/generate-wire-types.mjs, which each client's build runs first.
 /shared/wire.generated.ts
 /helpers/notch/Sources/NotchKit/Wire.generated.swift

@@ -5,7 +5,6 @@ use crate::server::agent_now::AgentNowCore;
 use crate::server::board_state::BoardParts;
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceParts;
-pub use sikemux_calls::board::ChatGoalParams;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -20,12 +19,11 @@ use sikemux_view::slice::SliceState;
 use super::{holder, state_of, waits_on_person, Board, Card, CardStatus};
 use crate::server::chat::feed::Feed;
 use crate::server::chat::Chat;
-use crate::server::connection::blocking;
 use crate::server::kept::Kept;
 use crate::server::Core;
 use sikemux_fold::update::goal_notice;
 use sikemux_fold::ChatEventKind;
-use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
+use sikemux_wire::protocol::ChatContext;
 
 /// Chats kept, past which those touched longest ago go.
 const MAX_CHATS: usize = 512;
@@ -135,52 +133,6 @@ pub fn take_note(core: &Core, agent: &str) -> Option<ChatContext> {
     let note = chats.get_mut(agent)?.note.take()?;
     goals.save(&mut chats);
     Some(note)
-}
-
-/// Undo: the card goes as if it never was. The agent hears of it with the person's next message
-/// rather than in a turn of its own.
-pub async fn undo(core: &Arc<Core>, agent: String) -> Result<(), String> {
-    let notices = {
-        let (core, agent) = (core.clone(), agent.clone());
-        blocking(move || {
-            let goals = &core.boards().chat_goals;
-            let goal = {
-                let mut chats = goals.chats.locked();
-                let record = chats
-                    .get_mut(&agent)
-                    .ok_or("This chat has no goal to take back")?;
-                let goal = (record.goal.take_if(|goal| goal.undoable))
-                    .ok_or("This chat's goal can no longer be taken back")?;
-                record.note = Some(ChatContext {
-                    uri: format!("{FOR_AGENT_URI}goal-{}", goal.card),
-                    title: format!("Goal #{}", goal.card),
-                    text: format!(
-                        "The person took goal #{} off the board, so this work is not tracked as a goal. Carry on as you were, and don't add it again.",
-                        goal.card
-                    ),
-                });
-                goals.save(&mut chats);
-                goal
-            };
-            let removed = (core.board_above().records_act)(
-                &core,
-                &goal.project,
-                "boardRemove",
-                json!({ "id": goal.card }),
-            );
-            let mut notices = match removed {
-                Some(removed) => removed.map(|_| Vec::new())?,
-                None => super::remove_card(&core, &goal.project, goal.card)?,
-            };
-            notices.retain(|notice| notice.to != agent);
-            Ok(notices)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    };
-    super::send_notices(core, notices);
-    push_head(core, &agent);
-    Ok(())
 }
 
 fn say(chat: &Chat, title: String, marker: GoalMarker) {

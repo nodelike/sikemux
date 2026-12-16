@@ -144,7 +144,62 @@ fn fit(area: &BrowserBounds, viewport: Viewport) -> BrowserBounds {
         dim: area.dim,
         opacity: area.opacity,
         bottom_radius: area.bottom_radius / scale,
+        scale: area.scale,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinuxParkedPlacement {
+    pub clip_size: (f64, f64),
+    pub logical_view_size: (f64, f64),
+    pub zoom: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinuxShownPlacement {
+    pub shown: (f64, f64, f64, f64),
+    pub page: (f64, f64, f64, f64),
+    pub zoom: f64,
+}
+
+pub fn linux_parked_placement(css_size: (f64, f64), gtk_scale: f64) -> LinuxParkedPlacement {
+    let scale = gtk_scale.max(1.0);
+    LinuxParkedPlacement {
+        clip_size: (css_size.0 * scale, css_size.1 * scale),
+        logical_view_size: css_size,
+        zoom: 1.0,
+    }
+}
+
+pub fn linux_shown_placement(
+    frame: (f64, f64, f64, f64),
+    sides: (f64, f64),
+    window_scale: f64,
+    gtk_scale: f64,
+    page_width: Option<f64>,
+) -> LinuxShownPlacement {
+    let scale = if window_scale.is_finite() && window_scale > 0.0 {
+        window_scale
+    } else {
+        1.0
+    };
+    let gtk_scale = gtk_scale.max(1.0);
+    let page = (
+        frame.0 * scale,
+        frame.1 * scale,
+        frame.2 * scale,
+        frame.3 * scale,
+    );
+    let left = sides.0 * scale;
+    let right = sides.1 * scale;
+    let shown = (
+        page.0 + left,
+        page.1,
+        (page.2 - left - right).max(0.0),
+        page.3,
+    );
+    let zoom = page_width.map_or(1.0, |width| (page.2 / gtk_scale) / width);
+    LinuxShownPlacement { shown, page, zoom }
 }
 
 /// Whether the page's own `innerWidth` and `innerHeight` match `expected`.
@@ -162,130 +217,5 @@ pub fn parse_inner_size(raw: &str) -> Option<(f64, f64)> {
     Some((width.parse().ok()?, height.parse().ok()?))
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn area(width: f64, height: f64) -> BrowserBounds {
-        BrowserBounds {
-            x: 100.0,
-            y: 50.0,
-            width,
-            height,
-            clip_left: 0.0,
-            clip_right: 0.0,
-            holes: Vec::new(),
-            dim: 0.0,
-            opacity: 1.0,
-            bottom_radius: 0.0,
-        }
-    }
-
-    const SEEN: (f64, f64) = (900.0, 700.0);
-
-    #[test]
-    fn a_wide_viewport_lays_out_at_its_size_and_is_drawn_at_half_in_a_narrow_pane() {
-        let desktop = Viewport::preset("desktop").unwrap();
-        let Layout::Shown { frame, page } = layout(Some(&area(640.0, 900.0)), Some(desktop), SEEN)
-        else {
-            panic!("the shown tab was parked");
-        };
-        assert_eq!(page, Some((1440.0, 900.0)));
-        assert_eq!((frame.width, frame.height), (640.0, 400.0));
-        assert_eq!((frame.x, frame.y), (100.0, 50.0));
-    }
-
-    #[test]
-    fn a_small_viewport_keeps_its_size_and_sits_centred_along_the_top() {
-        let mobile = Viewport::preset("mobile").unwrap();
-        let frame = fit(&area(1200.0, 900.0), mobile);
-        assert_eq!((frame.width, frame.height), (390.0, 844.0));
-        assert_eq!(frame.x, 100.0 + (1200.0 - 390.0) / 2.0);
-        assert_eq!(frame.y, 50.0);
-    }
-
-    #[test]
-    fn a_tall_viewport_is_fitted_by_its_height() {
-        let tablet = Viewport::preset("tablet").unwrap();
-        let frame = fit(&area(1200.0, 590.0), tablet);
-        assert_eq!((frame.width, frame.height), (410.0, 590.0));
-    }
-
-    #[test]
-    fn clips_and_holes_move_into_the_page_s_own_pixels() {
-        let mut pane = area(1000.0, 1000.0);
-        pane.clip_left = 400.0;
-        pane.holes.push(BrowserHole {
-            x: 500.0,
-            y: 20.0,
-            width: 40.0,
-            height: 40.0,
-            radius: 6.0,
-        });
-        let frame = fit(&pane, Viewport::sized(400, 400).unwrap());
-        assert_eq!(frame.x, 400.0);
-        assert_eq!(frame.clip_left, 100.0);
-        assert_eq!(frame.clip_right, 0.0);
-        assert_eq!((frame.holes[0].x, frame.holes[0].y), (200.0, 20.0));
-
-        let halved = fit(&pane, Viewport::sized(2000, 2000).unwrap());
-        assert_eq!(halved.width, 1000.0);
-        assert_eq!(halved.clip_left, 800.0);
-        assert_eq!(
-            (
-                halved.holes[0].x,
-                halved.holes[0].width,
-                halved.holes[0].radius
-            ),
-            (1000.0, 80.0, 12.0)
-        );
-    }
-
-    #[test]
-    fn a_tab_that_follows_the_pane_takes_the_pane_as_it_is() {
-        let pane = area(640.0, 480.0);
-        let shown = layout(Some(&pane), None, SEEN);
-        assert_eq!(
-            shown,
-            Layout::Shown {
-                frame: pane,
-                page: None
-            }
-        );
-        assert_eq!(shown.page_size(), (640.0, 480.0));
-    }
-
-    #[test]
-    fn a_parked_tab_lays_out_at_its_viewport_or_the_pane_s_last_real_size() {
-        let mobile = Viewport::preset("mobile").unwrap();
-        assert_eq!(
-            layout(None, Some(mobile), SEEN),
-            Layout::Parked {
-                page: (390.0, 844.0)
-            }
-        );
-        assert_eq!(layout(None, None, SEEN), Layout::Parked { page: SEEN });
-    }
-
-    #[test]
-    fn a_pane_shrunk_to_a_sliver_counts_as_collapsed() {
-        assert!(collapsed(&area(1.0, 1.0)));
-        assert!(collapsed(&area(900.0, 12.0)));
-        assert!(!collapsed(&area(320.0, 240.0)));
-    }
-
-    #[test]
-    fn the_page_s_reported_size_is_read_and_matched_to_the_pixel() {
-        assert_eq!(parse_inner_size(r#""1280x800""#), Some((1280.0, 800.0)));
-        assert_eq!(parse_inner_size("1280x800"), None);
-        assert_eq!(parse_inner_size(r#""nonsense""#), None);
-        assert!(matches((640.0, 480.0), (640.4, 479.6)));
-        assert!(!matches((1280.0, 1280.0), (1280.0, 800.0)));
-    }
-
-    #[test]
-    fn sizes_outside_the_range_are_refused() {
-        assert!(Viewport::sized(100, 800).is_err());
-        assert!(Viewport::sized(1280, 5000).is_err());
-        assert!(Viewport::preset("watch").is_none());
-    }
-}
+#[path = "viewport_tests.rs"]
+mod tests;

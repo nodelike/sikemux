@@ -804,7 +804,7 @@ impl Workbench {
         let id = (request.params.get("id").and_then(Value::as_str))
             .unwrap_or_default()
             .to_owned();
-        if !sikemux_base::pages::is_page_id(&id) {
+        if !sikemux_pages::is_page_id(&id) {
             return answer(Err("that is not a page the core keeps".into()));
         }
         let title = request
@@ -823,9 +823,39 @@ impl Workbench {
             .request_typed::<call::ReadPage>(PageParams::new(&id).without_html().without_picture());
         let picture = request.params.get("picture") == Some(&Value::Bool(true));
         let quiet = request.params.get("quiet") == Some(&Value::Bool(true));
+        let person_turn = request
+            .params
+            .get("personTurn")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let desk_open = self.desk_open_anywhere(&agent);
         let agent_in_front = self.agent_in_front(&agent);
-        let update_existing_only = picture && quiet;
+        let active_page = self.page_on_desk(&agent, cx);
+        let other_artifact_open = active_page
+            .as_deref()
+            .is_some_and(|shown_id| shown_id != id);
+        let composing_busy = self.artifact_composer_busy(&agent, &id, cx);
+        let active_tab_id = self
+            .desks
+            .read(cx)
+            .displayed_page(&agent)
+            .map(|page| page.tab().id.clone());
+        let reading_older_of = active_page
+            .as_deref()
+            .filter(|_| desk_open)
+            .and_then(|shown| self.pages.older_version(shown))
+            .and_then(crate::pages::artifact_group_key);
+        let plan = plan_show_page(ShowPageInput {
+            picture,
+            quiet,
+            person_turn,
+            desk_open,
+            agent_in_front,
+            other_artifact_open,
+            composing_busy,
+        });
+        let preserve_tab_id = plan.preserve_active.then_some(active_tab_id).flatten();
+        let update_existing_only = plan.update_existing_only;
         let shut = update_existing_only && !desk_open;
         let desks = self.desks.read(cx);
         let files = desks.page_files.clone();
@@ -841,34 +871,53 @@ impl Workbench {
                         .map(|listed| listed.title.clone())
                         .unwrap_or_default()
                 };
-                let group = (!resolved_title.is_empty())
-                    .then(|| (owner_agent.clone(), resolved_title.clone()));
+                let group = page
+                    .page
+                    .as_ref()
+                    .and_then(crate::pages::artifact_group_key)
+                    .or_else(|| {
+                        (!resolved_title.is_empty())
+                            .then(|| (format!("agent:{owner_agent}"), resolved_title.clone()))
+                    });
                 let url = files.kept_url(&id, &page, true)?;
                 let engine = files.engine()?;
-                let front = picture && !update_existing_only && agent_in_front;
-                let outcome = engine
-                    .open_artifact(
-                        &agent,
-                        sikemux_browser::ArtifactOpen {
-                            url: &url,
-                            title: &resolved_title,
-                            group,
-                            front,
-                            pin: false,
-                            update_existing_only,
-                        },
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                // The person reading an older version of this artifact stays on it.
+                let outcome = if group.is_some() && group == reading_older_of {
+                    None
+                } else {
+                    let opened = engine
+                        .open_artifact(
+                            &agent,
+                            sikemux_browser::ArtifactOpen {
+                                url: &url,
+                                title: &resolved_title,
+                                group,
+                                front: plan.front,
+                                pin: false,
+                                update_existing_only,
+                                reuse_preview: false,
+                                preserve_tab_id: preserve_tab_id.as_deref(),
+                                into_tab: None,
+                            },
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Some(opened)
+                };
                 if !update_existing_only
-                    && matches!(outcome, sikemux_browser::ArtifactOutcome::Shown { .. })
+                    && matches!(
+                        outcome,
+                        Some(sikemux_browser::ArtifactOutcome::Shown { .. })
+                    )
+                    && (plan.turn_to_pages || !desk_open)
                 {
                     let _ = told.send(crate::desk::Heard::ArtifactShown {
                         agent: agent.clone(),
-                        turn_to_pages: !desk_open || front,
+                        turn_to_pages: plan.turn_to_pages,
                     });
                 }
-                let shut = shut || matches!(outcome, sikemux_browser::ArtifactOutcome::Skipped);
+                let shut =
+                    shut || matches!(outcome, Some(sikemux_browser::ArtifactOutcome::Skipped));
                 if !picture {
                     return Ok(json!({ "shut": shut }));
                 }
@@ -932,7 +981,7 @@ impl Workbench {
                 let valid = !page.url.is_empty()
                     && page.url != sikemux_browser::BLANK_URL
                     && !engine.is_artifact_page(&page)
-                    && !sikemux_base::pages::is_internal_page_url(&page.url);
+                    && !sikemux_pages::is_internal_page_url(&page.url);
                 valid.then_some((agent_id, tab_id, page))
             }),
         };
@@ -1439,6 +1488,20 @@ fn agent_project_in(view: &DeviceView, id: &str) -> Option<String> {
         })
 }
 
+fn remote_worker_project_in(view: &DeviceView, id: &str) -> Option<String> {
+    let raw = view
+        .inbox
+        .remote_agents
+        .iter()
+        .find(|worker| worker.shown.agent_id == id)
+        .and_then(|worker| worker.shown.project.as_deref())?;
+    view.workspace
+        .projects
+        .iter()
+        .find(|held| held.id == raw || held.path.to_string_lossy() == raw)
+        .map(|held| held.id.clone())
+}
+
 fn resolve_open_agent(
     id: &str,
     shown: Option<&DeviceView>,
@@ -1450,7 +1513,13 @@ fn resolve_open_agent(
     if let Some(project) = shown.and_then(|view| agent_project_in(view, id)) {
         return OpenAgentPlan::InFront { project };
     }
+    if let Some(project) = shown.and_then(|view| remote_worker_project_in(view, id)) {
+        return OpenAgentPlan::InFront { project };
+    }
     if let Some(project) = this_view.and_then(|view| agent_project_in(view, id)) {
+        return OpenAgentPlan::OnThis { project };
+    }
+    if let Some(project) = this_view.and_then(|view| remote_worker_project_in(view, id)) {
         return OpenAgentPlan::OnThis { project };
     }
     if let Some((host, reached, project)) = hosts.iter().find_map(|(host, reached, view)| {
@@ -1458,6 +1527,19 @@ fn resolve_open_agent(
             (*host).to_owned(),
             *reached,
             agent_project_in((*view)?, id)?,
+        ))
+    }) {
+        return OpenAgentPlan::OnHost {
+            host,
+            project,
+            reached,
+        };
+    }
+    if let Some((host, reached, project)) = hosts.iter().find_map(|(host, reached, view)| {
+        Some((
+            (*host).to_owned(),
+            *reached,
+            remote_worker_project_in((*view)?, id)?,
         ))
     }) {
         return OpenAgentPlan::OnHost {
@@ -1496,19 +1578,31 @@ fn resolve_open_agent(
                     view.workspace
                         .projects
                         .iter()
-                        .flat_map(|held| &held.copies)
-                        .chain(
+                        .find_map(|held| {
+                            let held_matches =
+                                held.id == project || held.path.to_string_lossy() == project;
+                            held.copies
+                                .iter()
+                                .find(|copy| {
+                                    copy.host == host
+                                        && (held_matches
+                                            || copy.project == project
+                                            || copy.path.to_string_lossy() == project)
+                                })
+                                .map(|copy| copy.project.clone())
+                        })
+                        .or_else(|| {
                             view.workspace
                                 .elsewhere
                                 .iter()
-                                .flat_map(|held| &held.copies),
-                        )
-                        .find(|copy| {
-                            copy.host == host
-                                && (copy.project == project
-                                    || copy.path.to_string_lossy() == project)
+                                .flat_map(|held| &held.copies)
+                                .find(|copy| {
+                                    copy.host == host
+                                        && (copy.project == project
+                                            || copy.path.to_string_lossy() == project)
+                                })
+                                .map(|copy| copy.project.clone())
                         })
-                        .map(|copy| copy.project.clone())
                 })
                 .unwrap_or_else(|| project.to_owned());
             return OpenAgentPlan::OnHost {
@@ -1555,6 +1649,7 @@ mod tests {
             chief_targets: Vec::new(),
             host_kind: Default::default(),
             attention: None,
+            swarm_safety: None,
         }
     }
 
@@ -1738,5 +1833,185 @@ mod tests {
                 place: Place::Account("throne".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn clicking_remote_worker_remapped_to_local_project_opens_in_front_without_switching_host() {
+        let mut throne = empty_view();
+        throne.workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "throne-sikemux",
+                "name": "sikemux",
+                "path": "/Users/nodelike/proj/pers/sikemux",
+                "createdAt": 1,
+            }))
+            .expect("throne project"),
+        );
+        let worker: RemoteAgent = serde_json::from_value(json!({
+            "agentId": "agent-osaragi",
+            "name": "Osaragi",
+            "cli": "claude",
+            "title": "Osaragi work",
+            "status": "working",
+            "group": "working",
+            "label": "Working",
+            "unread": false,
+            "subagents": 0,
+            "tasks": 0,
+            "busy": true,
+            "failed": false,
+            "background": false,
+            "activeAt": null,
+            "project": "throne-sikemux",
+            "lead": "agent-chief",
+            "host": "temple",
+            "hostId": "temple",
+            "reachable": true,
+        }))
+        .expect("remote worker");
+        throne.inbox.remote_agents.push(worker);
+
+        let mut temple = empty_view();
+        temple.workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "temple-pptx",
+                "name": "feat-2-pm-executive-workflow-pptx",
+                "path": "/home/nodelike/proj/feat-2-pm-executive-workflow-pptx",
+                "createdAt": 1,
+            }))
+            .expect("temple project"),
+        );
+
+        let hosts = [("temple", true, Some(&temple))];
+        let plan = resolve_open_agent(
+            "agent-osaragi",
+            Some(&throne),
+            Some(&throne),
+            &hosts,
+            Some("throne"),
+            &Place::Account("temple".to_owned()),
+        );
+        assert_eq!(
+            plan,
+            OpenAgentPlan::InFront {
+                project: "throne-sikemux".to_owned(),
+            }
+        );
+
+        let from_other_host = resolve_open_agent(
+            "agent-osaragi",
+            Some(&temple),
+            Some(&throne),
+            &hosts,
+            Some("throne"),
+            &Place::Account("temple".to_owned()),
+        );
+        assert_eq!(
+            from_other_host,
+            OpenAgentPlan::OnThis {
+                project: "throne-sikemux".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn show_page_never_steals_focus_when_composing_or_on_non_person_turn_with_open_artifact() {
+        let typing = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: false,
+            person_turn: true,
+            desk_open: true,
+            agent_in_front: true,
+            other_artifact_open: true,
+            composing_busy: true,
+        });
+        assert!(!typing.front);
+        assert!(!typing.turn_to_pages);
+        assert!(typing.preserve_active);
+        assert!(!typing.update_existing_only);
+
+        let worker_woken_over_open_artifact = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: false,
+            person_turn: false,
+            desk_open: true,
+            agent_in_front: true,
+            other_artifact_open: true,
+            composing_busy: false,
+        });
+        assert!(!worker_woken_over_open_artifact.front);
+        assert!(!worker_woken_over_open_artifact.turn_to_pages);
+        assert!(worker_woken_over_open_artifact.preserve_active);
+
+        let worker_woken_shut_desk = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: false,
+            person_turn: false,
+            desk_open: false,
+            agent_in_front: false,
+            other_artifact_open: false,
+            composing_busy: false,
+        });
+        assert!(!worker_woken_shut_desk.front);
+        assert!(worker_woken_shut_desk.turn_to_pages);
+        assert!(!worker_woken_shut_desk.preserve_active);
+
+        let person_turn_free = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: false,
+            person_turn: true,
+            desk_open: true,
+            agent_in_front: true,
+            other_artifact_open: true,
+            composing_busy: false,
+        });
+        assert!(person_turn_free.front);
+        assert!(person_turn_free.turn_to_pages);
+        assert!(!person_turn_free.preserve_active);
+
+        let quiet_worker = plan_show_page(ShowPageInput {
+            picture: true,
+            quiet: true,
+            person_turn: false,
+            desk_open: false,
+            agent_in_front: false,
+            other_artifact_open: false,
+            composing_busy: false,
+        });
+        assert!(quiet_worker.update_existing_only);
+        assert!(!quiet_worker.front);
+        assert!(!quiet_worker.turn_to_pages);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShowPageInput {
+    picture: bool,
+    quiet: bool,
+    person_turn: bool,
+    desk_open: bool,
+    agent_in_front: bool,
+    other_artifact_open: bool,
+    composing_busy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShowPagePlan {
+    update_existing_only: bool,
+    front: bool,
+    turn_to_pages: bool,
+    preserve_active: bool,
+}
+
+fn plan_show_page(input: ShowPageInput) -> ShowPagePlan {
+    let update_existing_only = input.picture && input.quiet;
+    let preserve_active = input.composing_busy || (!input.person_turn && input.other_artifact_open);
+    let front = input.picture && !update_existing_only && input.agent_in_front && !preserve_active;
+    let turn_to_pages = !update_existing_only && !preserve_active && (!input.desk_open || front);
+    ShowPagePlan {
+        update_existing_only,
+        front,
+        turn_to_pages,
+        preserve_active,
     }
 }

@@ -77,6 +77,9 @@ pub struct Workbench {
     /// What the per-project and worktree watches were last made for.
     pub(crate) watched: feed::Watched,
     pub hosts_page: crate::hosts::page::Page,
+    pub swarm: crate::swarm::Page,
+    /// Swarm or Devices while one covers the stage in place of the tab in front.
+    pub(crate) screen: Option<crate::stage_screen::Shown>,
     pub battery: Option<Battery>,
     pub agent_setup: crate::agents::setup::Setup,
     /// A connector's sign-in, while it is open over the window.
@@ -90,12 +93,13 @@ pub struct Workbench {
     pub(crate) open_waits: Vec<(sikemux_wire::protocol::CallId, HashMap<String, bool>)>,
     /// Each open Playbook tab's state, by the project's folder.
     pub project_settings: HashMap<String, crate::playbook::PlaybookTab>,
-    /// A Playbook folder to open on Memory once its tab is first made.
-    pub(crate) playbook_opens_on_memory: Option<String>,
+    /// A Playbook folder and the page its tab opens on once it is first made.
+    pub(crate) playbook_opens_on: Option<(String, crate::playbook::Tab)>,
     /// What the core last said each project's Playbook holds, by the project's folder, for its
     /// Playbook tab and its chats; none while the first read is out.
     pub(crate) playbooks: HashMap<String, Option<sikemux_view::playbook::Playbook>>,
     pub(crate) pages: crate::pages::Pages,
+    pub(crate) library: crate::pages::library::Library,
     /// The search over the tab rail's mods.
     pub(crate) mod_search: crate::agents::searched::Search,
     pub shown: crate::screens::experience::Shown,
@@ -169,6 +173,8 @@ pub struct Workbench {
     /// Settings, while they take the stage's place.
     pub settings: Entity<crate::settings::Settings>,
     pub feeds: crate::hosts::Feeds,
+    /// Moves on whenever what the agent rail lists may have changed: a core's view, or whether
+    /// a host is in reach.
     pub(crate) view_rev: u64,
     /// The stage's tabs while they move between one another.
     pub(crate) track: crate::track::Slide<crate::visits::Visit>,
@@ -190,6 +196,7 @@ pub struct Workbench {
     /// Where the person's teammates stand, for the bar's faces and the rail's team row.
     pub(crate) team: Entity<crate::team_presence::Team>,
     pub(crate) vault_cards: crate::chat::vault_cards::VaultCards,
+    pub(crate) bug_cards: crate::chat::bug_cards::BugCards,
     pub(crate) _older: Option<Task<()>>,
 }
 
@@ -249,12 +256,17 @@ impl Workbench {
         crate::motion::keep_time_by(cx.background_executor().clone());
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         cx.set_decoded_image_budget(PICTURE_BUDGET);
-        // The window's close button hides the app as ⌘H does, so the Dock, a link or
-        // `sikemux open` brings the window back as it was.
-        #[cfg(target_os = "macos")]
-        window.on_window_should_close(cx, |_, cx| {
-            cx.hide();
-            false
+        window.on_window_should_close(cx, |window, cx| {
+            crate::window_bounds::flush_window(window, cx);
+            #[cfg(target_os = "macos")]
+            {
+                // The window's close button hides the app as ⌘H does, so the Dock, a link or
+                // `sikemux open` brings the window back as it was.
+                cx.hide();
+                false
+            }
+            #[cfg(not(target_os = "macos"))]
+            true
         });
         actions::install(asks.clone(), cx);
         #[cfg(target_os = "macos")]
@@ -266,22 +278,24 @@ impl Workbench {
         crate::ui::clock::follow(window, cx);
         #[cfg(target_os = "linux")]
         crate::xwayland_scale::follow(window, cx);
-        let (power_changed, mut power) = mpsc::unbounded_channel();
-        crate::battery::watch(move || {
-            let _ = power_changed.send(());
-        });
-        cx.spawn(async move |this, cx| {
-            while power.recv().await.is_some() {
-                let read = |bench: &mut Self, cx: &mut Context<Self>| {
-                    bench.battery = crate::battery::read();
-                    bench.parts.redraw(&bench.parts.bar, cx);
-                };
-                if this.update(cx, read).is_err() {
-                    break;
+        if !cx.background_executor().is_test() {
+            let (power_changed, mut power) = mpsc::unbounded_channel();
+            crate::battery::watch(move || {
+                let _ = power_changed.send(());
+            });
+            cx.spawn(async move |this, cx| {
+                while power.recv().await.is_some() {
+                    let read = |bench: &mut Self, cx: &mut Context<Self>| {
+                        bench.battery = crate::battery::read();
+                        bench.parts.redraw(&bench.parts.bar, cx);
+                    };
+                    if this.update(cx, read).is_err() {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let mut batch = vec![update];
@@ -387,10 +401,19 @@ impl Workbench {
                 sikemux_process::paths::data_dir()
             }
             fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+            #[cfg(target_os = "macos")]
+            fn request_accessibility_once(&self) {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static PROMPTED: AtomicBool = AtomicBool::new(false);
+                if !PROMPTED.swap(true, Ordering::SeqCst) {
+                    crate::snapshot::request_accessibility_prompt();
+                }
+            }
         }
         let desktop = Arc::new(sikemux_desktop::DesktopManager::new(Arc::new(DesktopHost)));
         let desks = cx.new(|cx| crate::desk::Desks::new(window, cx));
         let calls = cx.new(|_| crate::calls::Cards::default());
+        let vault_cards = crate::chat::vault_cards::VaultCards::new(cx);
         let mut bench = Self {
             connection: crate::boot::Connection::default(),
             reads: Reads::default(),
@@ -402,14 +425,17 @@ impl Workbench {
             on_screen: None,
             watched: feed::Watched::default(),
             hosts_page: crate::hosts::page::Page::new(window, cx),
+            swarm: crate::swarm::Page::new(cx),
+            screen: None,
             battery: crate::battery::read(),
             agent_setup: Default::default(),
             connector_sign_in: None,
             overlays: Overlays::default(),
             project_settings: HashMap::new(),
-            playbook_opens_on_memory: None,
+            playbook_opens_on: None,
             playbooks: HashMap::new(),
             pages: crate::pages::Pages::new(window, cx),
+            library: crate::pages::library::Library::new(window, cx),
             mod_search: crate::agents::searched::Search::new(t!("Find a mod"), window, cx),
             kept_running_told: false,
             open_waits: Vec::new(),
@@ -475,7 +501,8 @@ impl Workbench {
             }),
             calls,
             team: cx.new(|_| crate::team_presence::Team::default()),
-            vault_cards: crate::chat::vault_cards::VaultCards::new(cx),
+            bug_cards: crate::chat::bug_cards::BugCards::new(vault_cards.signal().clone()),
+            vault_cards,
             _older: None,
         };
         bench.parts.stage_follows(&bench.sims, cx);
@@ -680,6 +707,11 @@ impl Workbench {
             .map_or(&[], |view| view.workspace.launchers.as_slice())
     }
 
+    pub fn launchers_at(&self, place: &Place) -> &[LauncherInfo] {
+        self.view_at(place)
+            .map_or(&[], |view| view.workspace.launchers.as_slice())
+    }
+
     /// The agents the host has that run only in their own terminal, such as Pi.
     pub fn terminal_launchers(&self) -> &[LauncherInfo] {
         self.shown()
@@ -689,6 +721,12 @@ impl Workbench {
     /// Whether the host in front has the agent `provider`.
     pub fn has_agent(&self, provider: &str) -> bool {
         self.launchers().iter().any(|launcher| {
+            launcher.provider == provider && launcher.status.as_deref() != Some("missing")
+        })
+    }
+
+    pub fn has_agent_at(&self, place: &Place, provider: &str) -> bool {
+        self.launchers_at(place).iter().any(|launcher| {
             launcher.provider == provider && launcher.status.as_deref() != Some("missing")
         })
     }
@@ -1063,6 +1101,7 @@ impl Render for Workbench {
         self.settle_limits();
         self.follow_question_drafts(window, cx);
         crate::chat::vault_cards::sync(self, window, cx);
+        crate::chat::bug_cards::sync(self, window, cx);
         let asked = self.asked(window, cx);
         #[cfg(feature = "drive")]
         if asked.is_some() {

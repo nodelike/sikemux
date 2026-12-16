@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// What a call that takes nothing is sent; whatever a client sends reads as nothing.
 #[derive(Serialize)]
 pub struct NoParams {}
 
@@ -26,7 +25,6 @@ pub struct GoFirstParams {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskParams {
-    /// The project's folder.
     pub project: String,
     pub id: u64,
 }
@@ -37,7 +35,6 @@ pub struct AgentParams {
     pub agent_id: String,
 }
 
-/// A field the params name, null or not, as against one they leave out.
 pub fn given<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     field: D,
 ) -> Result<Option<Option<T>>, D::Error> {

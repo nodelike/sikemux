@@ -2,8 +2,7 @@ import AppKit
 @testable import NotchKit
 import SwiftUI
 
-// Renders each state of the island against demo agents, to compare with
-// helpers/notch/design/screens.html: `swift run notch-snapshots <dir>`.
+// Renders each state of the island against demo agents: `swift run notch-snapshots <dir>`.
 // `--bare` leaves out the backdrop, so the showcase can lay the island over its own wallpaper;
 // `--scale 3` draws it at three pixels a point, `--fixture <file>` reads another device view, and `--faces`
 // gives each agent a face from the core's catalogue, as if faces were on.
@@ -224,13 +223,13 @@ func asker(_ id: String, _ name: String, _ cli: String) -> CallAsker { CallAsker
 /// The calls the demo agents put to the person: Maple's question, naming and font, Kite's two ships to production,
 /// each with a picture where it has one.
 let demoCalls = [
-    PersonCall(id: "q1", project: "/Users/me/server", asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+    PersonCall(id: "q1", project: "/Users/me/server", asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil, tab: nil,
                question: "Should amounts be stored in cents or as decimals?", headline: nil,
                context: "The API sends decimals but the ledger table uses integers.", assumption: nil,
                options: [CallOption(id: "1", label: "Cents", detail: nil, picture: nil), CallOption(id: "2", label: "Decimals", detail: nil, picture: nil)],
                pick: "1", against: "every import converts what the API sends.", evidence: nil, action: nil, brief: nil, place: nil,
                canHandBack: false, multi: nil, raisedAt: now - 60_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
-    PersonCall(id: "7", project: "/Users/me/storefront", asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+    PersonCall(id: "7", project: "/Users/me/storefront", asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil, tab: nil,
                question: "Ship the new welcome screen to everyone?", headline: nil,
                context: "You asked for a friendlier welcome screen. It's on staging, and sign-ups there held at 4.1% over two days.", assumption: nil,
                options: [CallOption(id: "all", label: "Ship it to everyone", detail: nil, picture: nil),
@@ -241,13 +240,13 @@ let demoCalls = [
                           CallEvidence(what: "New", picture: welcomePicture(file: "welcome"))],
                action: "vercel deploy --prod", brief: nil,
                place: CallPlace(id: "production", name: "production"), canHandBack: false, multi: nil, raisedAt: now - 720_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
-    PersonCall(id: "m1", project: "/Users/me/storefront", asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+    PersonCall(id: "m1", project: "/Users/me/storefront", asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil, tab: nil,
                question: "Buy the display font, $40?", headline: nil, context: "The welcome screen's heading uses it. The licence covers the web and the app for good.", assumption: nil,
                options: [CallOption(id: "buy", label: "Buy it", detail: "$40 once", picture: nil),
                          CallOption(id: "free", label: "Use a free font instead", detail: nil, picture: nil)],
                pick: "buy", against: "a free font is close enough that most people won't see the difference.", evidence: nil, action: nil, brief: nil,
                place: nil, canHandBack: false, multi: nil, raisedAt: now - 180_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
-    PersonCall(id: "w1", project: "/Users/me/server", asker: asker("a13", "Yuki", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+    PersonCall(id: "w1", project: "/Users/me/server", asker: asker("a13", "Yuki", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil, tab: nil,
                question: "Ship bank transfer on invoices to everyone?", headline: nil, context: nil, assumption: nil,
                options: [CallOption(id: "allow", label: "Ship it to everyone", detail: nil, picture: nil),
                          CallOption(id: "tenth", label: "Ship to a tenth of customers first", detail: nil, picture: nil),
@@ -260,13 +259,21 @@ let demoCalls = [
                                 cannotUndo: "If it is rolled back, invoices already paid by transfer stay paid."),
                place: CallPlace(id: "production", name: "production"), canHandBack: false, multi: nil,
                raisedAt: now - 120_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
-    PersonCall(id: "t1", project: "/Users/me/server", asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+    PersonCall(id: "t1", project: "/Users/me/server", asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil, tab: nil,
                question: "What do we call the new way to pay?", headline: nil, context: "It sits beside Card on every invoice. Testers asked when the money arrives.", assumption: nil,
                options: [CallOption(id: "1", label: "Bank transfer (2–3 days)", detail: nil, picture: invoicePicture("Bank transfer (2–3 days)", file: "name-1")),
                          CallOption(id: "2", label: "Pay by bank", detail: nil, picture: invoicePicture("Pay by bank", file: "name-2")),
                          CallOption(id: "3", label: "Bank transfer", detail: nil, picture: invoicePicture("Bank transfer", file: "name-3"))],
                pick: "1", against: "it is the longest, and on a phone it takes two lines beside Card.", evidence: nil, action: nil, brief: nil,
                place: nil, canHandBack: false, multi: nil, raisedAt: now - 3_600_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
+    PersonCall(id: "tab1", project: "/Users/me/server", asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+               tab: CallTab(agentId: "a9", tabId: "tab-login", url: "https://login.microsoftonline.com/common/login"),
+               question: "Enter your Authenticator code in the live tab, then tell me when it's verified.", headline: "Enter Authenticator code",
+               context: nil, assumption: nil,
+               options: [CallOption(id: "done", label: "Done, code verified", detail: nil, picture: nil),
+                         CallOption(id: "mfa", label: "Need to re-enroll MFA", detail: nil, picture: nil)],
+               pick: nil, against: nil, evidence: nil, action: nil, brief: nil,
+               place: nil, canHandBack: false, multi: nil, raisedAt: now - 30_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
 ]
 
 /// The workspace with each project standing as the core would put it, for the agents and calls shown.
@@ -274,7 +281,7 @@ let demoCalls = [
 let chiefCalls = [
     PersonCall(id: "c1q", project: "/Users/me/sikemux",
                asker: CallAsker(agentId: "c1", name: "Chief", cli: "claude", chief: true), joined: nil,
-               about: asker("a9", "Maple", "codex"), page: CallPage(id: "5f0c2b8e9d1a4c7b8e6f3a2d1c0b9a87", title: "Welcome greeting, both ways"), morePages: nil, shownIn: nil,
+               about: asker("a9", "Maple", "codex"), page: CallPage(id: "5f0c2b8e9d1a4c7b8e6f3a2d1c0b9a87", title: "Welcome greeting, both ways"), morePages: nil, shownIn: nil, tab: nil,
                question: "Should the welcome screen say hello by name?", headline: nil, context: "Sign-up already has the name; the screen greets everyone the same today.",
                assumption: nil,
                options: [CallOption(id: "name", label: "Greet them by name", detail: nil, picture: nil),
@@ -284,7 +291,7 @@ let chiefCalls = [
                answer: nil, outcome: nil),
     PersonCall(id: "c1md", project: "/Users/me/sikemux",
                asker: CallAsker(agentId: "c1", name: "Chief", cli: "claude", chief: true), joined: nil,
-               about: nil, page: CallPage(id: "8b1e3f2a9c4d7e6f1a2b3c4d5e6f7a8b", title: "WebArena-Pro Benchmark: Sikemux Meta-Harness vs Official"), morePages: nil, shownIn: nil,
+               about: nil, page: CallPage(id: "8b1e3f2a9c4d7e6f1a2b3c4d5e6f7a8b", title: "WebArena-Pro Benchmark: Sikemux Meta-Harness vs Official"), morePages: nil, shownIn: nil, tab: nil,
                question: """
                WebArena-Pro benchmark dashboard is ready — open the artifact for the full 1:1 official parity, before/after speedups, per-site breakdown, and failure audit.
 
@@ -479,6 +486,7 @@ render("P8-own-words", agents: ["a2", "a9"], height: 380, card: { store in
 }) { $0.mode = .call("q1") }
 render("P10-money-call", agents: ["a2", "a12"], height: 420) { $0.mode = .call("m1") }
 render("P13-chief-call", agents: ["c1", "a2"], height: 420) { $0.mode = .call("c1q") }
+render("P16-tab-takeover-call", agents: ["a2", "a9"], height: 380) { $0.mode = .call("tab1") }
 render("P15-markdown-call", agents: ["c1", "a2"], height: 560) { $0.mode = .call("c1md") }
 render("P9-what-runs", agents: ["a2", "a12"], height: 720, card: { $0.drafts["7"]?.actionOpen = true }) { $0.mode = .call("7") }
 render("P2-finished", agents: ["a2", "a4"]) { $0.mode = .peekDone("agent:a4") }
@@ -499,6 +507,11 @@ render("O1e-list-chief-call", agents: ["c1", "a1", "a2", "a9"], height: 900) {
 render("O1f-list-markdown-call", agents: ["c1", "a1", "a2", "a9"], height: 760) {
     $0.mode = .open
     $0.listCall = "c1md"
+    $0.callsOpen = true
+}
+render("O1g-list-tab-call", agents: ["a1", "a2", "a9"], height: 760) {
+    $0.mode = .open
+    $0.listCall = "tab1"
     $0.callsOpen = true
 }
 render("O1c-list-weighty-call", agents: ["a1", "a2", "a13"], height: 900, card: { $0.drafts["w1"]?.actionOpen = true }) {

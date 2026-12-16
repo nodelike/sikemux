@@ -64,10 +64,6 @@ pub fn avatar_of(user: Option<&User>) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
-pub fn slug(repo: &Repo) -> String {
-    format!("{}/{}", repo.owner, repo.name)
-}
-
 pub fn from_remote(remote: &str) -> Option<Repo> {
     let (host, path) = answers::split_remote(remote)?;
     let (owner, name) = path.rsplit_once('/')?;
@@ -160,21 +156,21 @@ mod tests {
     use super::*;
 
     fn slug(remote: &str) -> Option<String> {
-        from_remote(remote).map(|repo| format!("{} {}", repo.host, super::slug(&repo)))
+        from_remote(remote).map(|repo| format!("{} {}", repo.host, repo.slug()))
     }
 
     #[test]
     fn reads_every_way_a_gitlab_remote_is_written() {
         for remote in [
-            "git@gitlab.com:swishx/api-docs.git",
-            "https://oauth2:token@gitlab.com/swishx/api-docs.git",
-            "https://gitlab.com/swishx/api-docs",
-            "ssh://git@gitlab.com:2222/swishx/api-docs.git",
-            "https://gitlab.com/swishx/api-docs/",
+            "git@gitlab.com:acme/api-docs.git",
+            "https://oauth2:token@gitlab.com/acme/api-docs.git",
+            "https://gitlab.com/acme/api-docs",
+            "ssh://git@gitlab.com:2222/acme/api-docs.git",
+            "https://gitlab.com/acme/api-docs/",
         ] {
             assert_eq!(
                 slug(remote).as_deref(),
-                Some("gitlab.com swishx/api-docs"),
+                Some("gitlab.com acme/api-docs"),
                 "{remote}"
             );
         }

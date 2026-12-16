@@ -1,6 +1,9 @@
 //! Pages an agent shows: writing one down, where it shows, and reading it back.
 
 use super::page_index;
+pub use super::page_index::{
+    AssetQuery, GeneratedAssetInput, NewAnchorNote, NewAnchorThread, PageIndex,
+};
 use super::*;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chat_state::ChatParts;
@@ -9,11 +12,13 @@ use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
 use crate::server::share::page::{PutError, Sharing, SIGNED_OUT_PROBLEM};
 pub use sikemux_calls::harness::{
-    KeepPageParams, ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PagesParams,
-    PinPageParams,
+    ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PageVersion, PageVersions,
+    PageVersionsParams, PagesParams, PinPageParams,
 };
 use sikemux_calls::harness::{PageShare, SharePageParams};
 use sikemux_corekit::backoff::Backoff;
+use sikemux_view::assets::{AssetKind, AssetRef};
+use sikemux_view::chat::{DeliverableKind, DeliverableSet};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -27,6 +32,7 @@ const UPLOAD_BACKOFF: Backoff = Backoff {
 };
 const PAGE_ON_SHUT_DESK: &str = "The person did not start this turn, so your reply shows a card for the page without opening a desk tab. To have them look, raise a call with ask and this page's id in page.";
 pub(super) const PAGE_NO_WINDOW: &str = "No Sikemux window is open to show it on your desk.";
+const MAX_EXCERPT_CHARS: usize = 8_000;
 
 /// Coordinates background retries and direct share/stop calls so two versions never cross and a
 /// stopped share is never uploaded after stopping.
@@ -53,7 +59,7 @@ impl Default for LinkGate {
 }
 
 impl PageShares {
-    fn wake_now(&self, reset_backoff: bool) {
+    pub(crate) fn wake_now(&self, reset_backoff: bool) {
         if reset_backoff {
             self.reset_backoff.store(true, Ordering::Release);
         }
@@ -74,7 +80,7 @@ impl PageShares {
         gate
     }
 
-    fn forget_gate(&self, link_id: &str) {
+    pub(crate) fn forget_gate(&self, link_id: &str) {
         self.links.locked().remove(link_id);
     }
 }
@@ -100,20 +106,214 @@ fn pages_dir(core: &Core) -> Result<(PathBuf, PathBuf), String> {
     Ok((data_dir, pages))
 }
 
+/// Indexes a promoted agent-generated asset (`page_show`, generated image, browser/simulator
+/// screenshot, recording, PDF, or document) in the local pages index and notifies subscribers.
+pub(crate) async fn index_generated_asset(
+    core: &Core,
+    input: page_index::GeneratedAssetInput,
+) -> Result<AssetRef, String> {
+    let index = core.harness().page_index.clone();
+    let asset = blocking(move || Ok(index.index_generated_asset(&input)))
+        .await
+        .map_err(|error| error.to_string())??;
+    core.changed(What::Read(Topic::Pages));
+    Ok(asset)
+}
+
+fn asset_kind_from_deliverable(kind: DeliverableKind) -> AssetKind {
+    match kind {
+        DeliverableKind::Workbook => AssetKind::Workbook,
+        DeliverableKind::Deck => AssetKind::Deck,
+        DeliverableKind::Pdf => AssetKind::Pdf,
+        DeliverableKind::Document => AssetKind::Document,
+        DeliverableKind::Image => AssetKind::Image,
+        DeliverableKind::Table => AssetKind::Table,
+        DeliverableKind::Markdown => AssetKind::Markdown,
+        DeliverableKind::Html => AssetKind::Html,
+        DeliverableKind::Artifact => AssetKind::Artifact,
+        DeliverableKind::Audio => AssetKind::Audio,
+        DeliverableKind::Video => AssetKind::Video,
+        DeliverableKind::Code | DeliverableKind::Archive | DeliverableKind::File => AssetKind::File,
+    }
+}
+
+async fn index_deliverable_items(
+    core: &Core,
+    request: &HarnessRequest,
+    deliverables: &DeliverableSet,
+) {
+    let asker = request.agent_id.clone();
+    let owner = asker.clone().unwrap_or_default();
+    let agent_name = asker
+        .as_deref()
+        .and_then(|agent_id| core.names().get(agent_id))
+        .map(|named| named.name)
+        .unwrap_or_default();
+    let project = crate::server::caller::project_of(core, request);
+    let ask = asker
+        .as_deref()
+        .and_then(|agent_id| core.chats().get(agent_id)?.answering());
+    let work_id = request.params.get("workId").and_then(Value::as_i64);
+    let single_title = (deliverables.items.len() == 1)
+        .then_some(deliverables.title.as_deref())
+        .flatten();
+    let inputs: Vec<page_index::GeneratedAssetInput> = deliverables
+        .items
+        .iter()
+        .map(|item| {
+            let title = single_title.unwrap_or(&item.name).to_owned();
+            let media_meta_json = serde_json::to_string(&json!({
+                "bytes": item.size,
+                "mime": item.mime,
+                "meta": item.meta,
+            }))
+            .ok();
+            page_index::GeneratedAssetInput {
+                id: item.page_id.clone(),
+                title,
+                project: project.clone(),
+                agent: owner.clone(),
+                agent_name: agent_name.clone(),
+                ask,
+                work_id,
+                asset_kind: asset_kind_from_deliverable(item.kind),
+                source_path: item.path.clone(),
+                media_meta_json,
+                version_group: None,
+                starred: false,
+            }
+        })
+        .collect();
+    if inputs.is_empty() {
+        return;
+    }
+    for input in inputs {
+        let title = input.title.clone();
+        if let Err(error) = index_generated_asset(core, input).await {
+            eprintln!("sikemux core: deliverable {title} was not indexed: {error}");
+        }
+    }
+}
+
 /// Keeps the page an agent wrote, or takes one already kept by its id, and opens it in a tab on
 /// the agent's desk. A chat's reply shows a card with a picture of it that brings the tab forward.
-pub(super) async fn show_page(
+pub(crate) async fn show_page(
     core: &Arc<Core>,
     mut request: HarnessRequest,
 ) -> Result<Value, String> {
+    if let Some(paths_val) = request.params.get("paths").and_then(Value::as_array) {
+        let paths: Vec<String> = paths_val
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if paths.is_empty() {
+            return Err("paths must hold at least one absolute file path".into());
+        }
+        let title = request
+            .params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let deliverables = super::deliverables::deliverable_info(
+            core,
+            sikemux_calls::harness::DeliverableInfoParams {
+                paths,
+                page_ids: Vec::new(),
+                title,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        index_deliverable_items(core, &request, &deliverables).await;
+        return Ok(json!({
+            "deliverables": deliverables,
+            "note": "Your reply shows a deliverable card for these files. Do not restate their raw paths.",
+        }));
+    }
+    let requested_id = request
+        .params
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    if requested_id.is_none() {
+        if let Some(path_str) = request.params.get("path").and_then(Value::as_str) {
+            let candidate = Path::new(path_str);
+            if !sikemux_pages::is_artifact_source(candidate) {
+                let title = request
+                    .params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                let deliverables = super::deliverables::deliverable_info(
+                    core,
+                    sikemux_calls::harness::DeliverableInfoParams {
+                        paths: vec![path_str.to_owned()],
+                        page_ids: Vec::new(),
+                        title,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                index_deliverable_items(core, &request, &deliverables).await;
+                return Ok(json!({
+                    "deliverables": deliverables,
+                    "note": "Your reply shows a deliverable card for this file. Do not restate its raw path.",
+                }));
+            }
+        }
+    }
     let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let asker = request.agent_id.clone();
+    let project = crate::server::caller::project_of(core, &request);
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
-    let (page, owner_agent) = match request.params.get("id").and_then(Value::as_str) {
+    let (page, owner_agent, content_changed, should_sync, archived_id) = match requested_id {
         Some(id) => {
-            let id = id.trim().to_owned();
+            if !crate::pages::is_page_id(&id) {
+                return Err(format!(
+                    "{id} is no page Sikemux keeps; page_list finds the kept ones"
+                ));
+            }
+            let explicit_path = request
+                .params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
+            if let Some(path) = explicit_path.as_deref() {
+                if !path.is_absolute() {
+                    return Err("path must be absolute".into());
+                }
+                if !sikemux_pages::is_artifact_source(path) {
+                    return Err("page_show with id only updates .md or .html artifacts".into());
+                }
+            }
+            let explicit_title = request
+                .params
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            if crate::pages::page_file(&dir, &id).is_none() {
+                let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
+            }
             let fallback_agent = asker.clone().unwrap_or_default();
+            let fallback_name = asker
+                .as_deref()
+                .and_then(|agent_id| core.names().get(agent_id))
+                .map(|named| named.name)
+                .unwrap_or_default();
+            let fallback_project = project.clone();
             blocking(move || {
                 let kept = crate::pages::page_file(&dir, &id).is_some();
                 if !kept {
@@ -121,21 +321,104 @@ pub(super) async fn show_page(
                         "{id} is no page Sikemux keeps; page_list finds the kept ones"
                     )));
                 }
-                let changed = match crate::pages::refresh(&dir, &id) {
-                    Ok(changed) => changed,
-                    Err(error) => return Ok(Err(error)),
-                };
+                let is_latest = index.is_latest(&id).unwrap_or(true);
+                let existing_title = index
+                    .title_of(&id)
+                    .or_else(|| crate::pages::title(&dir, &id));
+                let (changed, new_title, archived_id, asset_kind, source_path, media_meta_json) =
+                    if let Some(path) = explicit_path.as_deref() {
+                        if !is_latest {
+                            return Ok(Err(format!(
+                                "{id} is an older snapshot and cannot be overwritten; pass the latest page id or omit id to publish a new version"
+                            )));
+                        }
+                        match crate::pages::overwrite_versioned(
+                            &dir,
+                            &id,
+                            path,
+                            existing_title.as_deref(),
+                            explicit_title.as_deref(),
+                        ) {
+                            Ok(result) => {
+                                let title_changed =
+                                    existing_title.as_deref() != Some(result.title.as_str());
+                                let asset_kind = Some(match AssetKind::from_path(path) {
+                                    AssetKind::Markdown => AssetKind::Markdown,
+                                    AssetKind::Html => AssetKind::Html,
+                                    _ => AssetKind::Artifact,
+                                });
+                                let source_path = Some(path.to_string_lossy().into_owned());
+                                let media_meta_json = std::fs::metadata(path)
+                                    .ok()
+                                    .map(|meta| json!({ "bytes": meta.len() }).to_string());
+                                (
+                                    result.changed || title_changed,
+                                    Some(result.title),
+                                    result.archived_id,
+                                    asset_kind,
+                                    source_path,
+                                    media_meta_json,
+                                )
+                            }
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    } else if is_latest {
+                        match crate::pages::refresh_versioned(&dir, &id, existing_title.as_deref())
+                        {
+                            Ok(result) => {
+                                (result.changed, None, result.archived_id, None, None, None)
+                            }
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    } else {
+                        (false, None, None, None, None, None)
+                    };
+                if changed {
+                    let _ = std::fs::remove_file(picture_path(&dir, &id));
+                }
                 let owner = index
                     .shown_by(&id)
                     .map(|(agent, _)| agent)
-                    .unwrap_or(fallback_agent);
-                let title = index
-                    .shown_again(&id, ask, changed)
-                    .ok()
-                    .flatten()
-                    .or_else(|| crate::pages::title(&dir, &id))
+                    .filter(|agent| !agent.is_empty())
+                    .unwrap_or_else(|| fallback_agent.clone());
+                adopt_deliverable_share_for_page(&index, &dir, &id, 0);
+                let title_override = explicit_title.as_deref().and(new_title.as_deref());
+                let indexed_title = if let Some(archived) = archived_id.as_deref() {
+                    let fallback_old_title = existing_title.as_deref().unwrap_or("Page");
+                    index
+                        .archive_and_update(&page_index::RevisionUpdate {
+                            id: &id,
+                            archived_id: archived,
+                            ask,
+                            new_title: title_override,
+                            fallback_project: &fallback_project,
+                            fallback_agent: &fallback_agent,
+                            fallback_name: &fallback_name,
+                            fallback_old_title,
+                            asset_kind,
+                            source_path: source_path.as_deref(),
+                            media_meta_json: media_meta_json.as_deref(),
+                        })
+                        .ok()
+                        .flatten()
+                } else {
+                    index
+                        .shown_again(&id, ask, changed, title_override)
+                        .ok()
+                        .flatten()
+                };
+                let title = indexed_title
+                    .or(new_title)
+                    .or(existing_title)
                     .unwrap_or_else(|| "Page".to_owned());
-                Ok(Ok((crate::pages::PageRef { id, title }, owner)))
+                let should_sync = changed || explicit_path.is_some();
+                Ok(Ok((
+                    crate::pages::PageRef { id, title },
+                    owner,
+                    changed,
+                    should_sync,
+                    archived_id,
+                )))
             })
             .await
             .map_err(|error| error.to_string())??
@@ -147,33 +430,56 @@ pub(super) async fn show_page(
             }
             let title = required_text(&request.params, "title")?.to_owned();
             let owner = asker.clone().unwrap_or_default();
-            let mut shown = page_index::Shown {
-                project: crate::server::caller::project_of(core, &request),
+            let work_id = request.params.get("workId").and_then(Value::as_i64);
+            let agent_name = (asker.as_deref())
+                .and_then(|agent_id| core.names().get(agent_id))
+                .map(|named| named.name)
+                .unwrap_or_default();
+            let asset_kind = match AssetKind::from_path(&path) {
+                AssetKind::Markdown => AssetKind::Markdown,
+                AssetKind::Html => AssetKind::Html,
+                _ => AssetKind::Artifact,
+            };
+            let source_path = Some(path.to_string_lossy().into_owned());
+            let mut asset_input = page_index::GeneratedAssetInput {
+                project: project.clone(),
                 agent: owner.clone(),
-                name: (asker.as_deref())
-                    .and_then(|agent_id| core.names().get(agent_id))
-                    .map(|named| named.name)
-                    .unwrap_or_default(),
+                agent_name,
                 ask,
+                work_id,
+                asset_kind,
+                source_path,
                 ..Default::default()
             };
             let page = blocking(move || {
                 let page = crate::pages::publish(&dir, &path, &title);
                 if let Ok(page) = &page {
-                    shown.id = page.id.clone();
-                    shown.title = page.title.clone();
-                    if let Err(error) = index.add(&shown) {
+                    asset_input.id = Some(page.id.clone());
+                    asset_input.title = page.title.clone();
+                    asset_input.media_meta_json = std::fs::metadata(&path)
+                        .ok()
+                        .map(|meta| json!({ "bytes": meta.len() }).to_string());
+                    if let Err(error) = index.index_generated_asset(&asset_input) {
                         eprintln!("sikemux core: page {} was not indexed: {error}", page.id);
                     }
+                    adopt_deliverable_share_for_page(&index, &dir, &page.id, 1);
                 }
                 Ok(page)
             })
             .await
             .map_err(|error| error.to_string())??;
-            (page, owner)
+            (page, owner, true, true, None)
         }
     };
-    core.changed(What::Read(Topic::Pages));
+    if content_changed {
+        core.changed(What::ReadIn(
+            Topic::Pages,
+            None,
+            Some(vec![page.id.clone()]),
+        ));
+    } else {
+        core.changed(What::Read(Topic::Pages));
+    }
     core.harness().page_shares.wake_now(true);
     let (_, kept) = pages_dir(core)?;
     let in_chat = (asker.as_deref()).is_none_or(|agent_id| core.chats().get(agent_id).is_some());
@@ -181,6 +487,9 @@ pub(super) async fn show_page(
         && asker
             .as_deref()
             .is_some_and(|agent_id| super::is_quiet_page_agent(core, agent_id));
+    let person_turn = !asker
+        .as_deref()
+        .is_some_and(|agent_id| super::is_background_agent(core, agent_id));
     let mut on_desk = false;
     let mut shut = false;
     if core.window().is_open() {
@@ -190,6 +499,7 @@ pub(super) async fn show_page(
             "agent": owner_agent,
             "picture": in_chat,
             "quiet": quiet,
+            "personTurn": person_turn,
         });
         let shown = forward(core, request).await;
         on_desk = shown.is_ok();
@@ -205,6 +515,30 @@ pub(super) async fn show_page(
     if let Some(agent_id) = asker.as_deref() {
         shown_by(core, agent_id, &page);
     }
+    if should_sync {
+        crate::server::hosts::pages::sync_shown(
+            core,
+            asker.as_deref(),
+            (!owner_agent.is_empty()).then_some(owner_agent.as_str()),
+            &project,
+            &page.id,
+            &page.title,
+            ask,
+        )
+        .await;
+        if let Some(archived_id) = archived_id.as_deref() {
+            crate::server::hosts::pages::sync_archived(
+                core,
+                asker.as_deref(),
+                (!owner_agent.is_empty()).then_some(owner_agent.as_str()),
+                &project,
+                archived_id,
+                &page.id,
+                &page.title,
+            )
+            .await;
+        }
+    }
     let note = match (on_desk, in_chat) {
         (true, true) if shut => PAGE_ON_SHUT_DESK,
         (true, true) => PAGE_IN_TAB,
@@ -212,21 +546,23 @@ pub(super) async fn show_page(
         (false, _) => PAGE_NO_WINDOW,
     };
     let kept = format!(
-        "Sikemux keeps it as page {} for a week, or a day after the call it goes with settles: page_list finds it and page_show with that id opens it again.",
-        page.id
+        "Sikemux keeps it as page {id} until you delete it: page_list finds it and page_show with that id opens it again. To name it in a message to the person, link its title as [{title}]({uri}{id}); never write the bare id.",
+        id = page.id,
+        title = page.title.replace(['[', ']'], ""),
+        uri = sikemux_view::chat::ARTIFACT_URI,
     );
     let existing_share = {
         let index = core.harness().page_index.clone();
         let id = page.id.clone();
-        blocking(move || Ok(index.share_of(&id).ok().flatten()))
+        blocking(move || Ok(index.share_status(&id).ok().flatten()))
             .await
             .ok()
             .flatten()
-            .map(|link| PageShare {
+            .map(|(link, problem)| PageShare {
                 url: crate::server::share::page::url(&link.id, &link.key),
                 expires_at: 0,
                 anyone: true,
-                problem: None,
+                problem,
             })
     };
     let mut answer = json!({ "page": page, "note": format!("{note} {kept}") });
@@ -239,10 +575,127 @@ pub(super) async fn show_page(
     Ok(answer)
 }
 
-/// The latest version of each page agents showed, newest first.
-pub(super) async fn list_pages(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
-    let _ = pages_dir(core)?;
+/// The latest version of each page agents showed, newest first, or metadata and a text excerpt
+/// for one specific kept snapshot when `id` is provided.
+pub(crate) async fn list_pages(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
+    let open_calls = core.harness().questions.open_ids();
+    if let Some(id) = request
+        .params
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if !crate::pages::is_page_id(id) {
+            return Err("id must be a 32-character page id from page_show or page_list".into());
+        }
+        let id = id.to_owned();
+        if crate::pages::page_file(&dir, &id).is_none() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
+        }
+        let id_read = id.clone();
+        let index_read = index.clone();
+        let (mut meta, needs_remote_share, lookup_agent, lookup_title) = blocking(move || {
+            let Some(page_path) = crate::pages::page_file(&dir, &id_read) else {
+                return Ok(Err(format!(
+                    "{id_read} is no page Sikemux keeps; page_list finds the kept ones"
+                )));
+            };
+            adopt_deliverable_share_for_page(&index_read, &dir, &id_read, 0);
+            let html = crate::pages::read_file_html(&page_path)
+                .map_err(|error| format!("could not read page {id_read}: {error}"))?;
+            let (excerpt, truncated) = crate::pages::text_excerpt(&html, MAX_EXCERPT_CHARS);
+            let source_path = std::fs::read_to_string(crate::pages::source_file(&dir, &id_read))
+                .ok()
+                .map(|path| path.trim().to_owned())
+                .filter(|path| !path.is_empty());
+            let (mut meta, needs_remote_share, lookup_agent, lookup_title) =
+                match index_read.get(&id_read, &open_calls).ok().flatten() {
+                    Some(mut page) => {
+                        let needs_remote = page.shared.is_none();
+                        let agent = Some(page.agent_id.clone());
+                        let title = Some(page.title.clone());
+                        page.agent = crate::server::names::at_name(&page.agent);
+                        let superseded =
+                            page.version > 0 && page.versions > 0 && page.version < page.versions;
+                        let mut value = serde_json::to_value(&page).unwrap_or_else(|_| json!({}));
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert("superseded".into(), json!(superseded));
+                        }
+                        (value, needs_remote, agent, title)
+                    }
+                    None => {
+                        let title = crate::pages::title(&dir, &id_read)
+                            .unwrap_or_else(|| "Page".to_owned());
+                        let value = json!({
+                            "id": id_read,
+                            "title": title,
+                            "version": 1,
+                            "versions": 1,
+                            "latestId": id_read,
+                            "superseded": false,
+                        });
+                        (value, true, None, Some(title))
+                    }
+                };
+            if let Some(object) = meta.as_object_mut() {
+                object.insert("path".into(), json!(page_path.to_string_lossy()));
+                if let Some(source) = source_path {
+                    object.insert("sourcePath".into(), json!(source));
+                }
+                object.insert("excerpt".into(), json!(excerpt));
+                object.insert("truncated".into(), json!(truncated));
+            }
+            Ok(Ok((meta, needs_remote_share, lookup_agent, lookup_title)))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if needs_remote_share && !core.remote().links().is_empty() {
+            if let Some(link) = crate::server::hosts::pages::find_share_elsewhere(
+                core,
+                crate::server::hosts::pages::FindPageShareParams {
+                    page_id: Some(id.clone()),
+                    agent: lookup_agent.clone(),
+                    title: lookup_title.clone(),
+                    share_id: None,
+                },
+            )
+            .await
+            {
+                let index_save = core.harness().page_index.clone();
+                let (id_save, agent_save, title_save, link_save) = (
+                    id.clone(),
+                    lookup_agent.unwrap_or_default(),
+                    lookup_title.unwrap_or_default(),
+                    link.clone(),
+                );
+                let _ = blocking(move || {
+                    index_save
+                        .record_synced_share(&id_save, &agent_save, &title_save, &link_save)
+                        .map_err(CoreError::from)
+                })
+                .await;
+                let shared = PageShare {
+                    url: crate::server::share::page::url(&link.id, &link.key),
+                    expires_at: 0,
+                    anyone: true,
+                    problem: None,
+                };
+                if let Some(object) = meta.as_object_mut() {
+                    object.insert(
+                        "shared".into(),
+                        serde_json::to_value(shared).unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        return Ok(json!({ "page": meta }));
+    }
     let words = request.params.get("words").and_then(Value::as_str);
     let words: Vec<String> = (words.unwrap_or_default().split_whitespace())
         .take(8)
@@ -250,17 +703,32 @@ pub(super) async fn list_pages(core: &Core, request: &HarnessRequest) -> Result<
         .collect();
     let every = request.params.get("allProjects").and_then(Value::as_bool) == Some(true);
     let project = (!every).then(|| crate::server::caller::project_of(core, request));
-    let open_calls = core.harness().questions.open_ids();
-    let pages = blocking(move || {
+    let words_local = words.clone();
+    let project_local = project.clone();
+    let local_pages = blocking(move || {
         Ok(index.list(
-            &words,
-            project.as_deref(),
+            &words_local,
+            project_local.as_deref(),
             &open_calls,
             page_index::MOST_LISTED,
         ))
     })
     .await
     .map_err(|error| error.to_string())??;
+    let remote_pages = crate::server::hosts::pages::list_elsewhere(
+        core,
+        request.agent_id.as_deref(),
+        project.as_deref(),
+        &words,
+        every,
+        page_index::MOST_LISTED,
+    )
+    .await;
+    let pages = crate::server::hosts::pages::merge_listed(
+        local_pages,
+        remote_pages,
+        page_index::MOST_LISTED as usize,
+    );
     let pages: Vec<ListedPage> = pages
         .into_iter()
         .map(|mut page| {
@@ -277,16 +745,122 @@ pub(super) async fn list_pages(core: &Core, request: &HarnessRequest) -> Result<
     }))
 }
 
-/// Shares a kept page through a sealed link, or stops sharing it, for an agent's `page_share` tool.
+/// Shares a kept page, workspace deliverable file, or multi-item bundle through a sealed link,
+/// or stops sharing it, for an agent's `page_share` tool.
 pub(super) async fn share_page_tool(
     core: &Core,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
+    let stop = request.params.get("stop").and_then(Value::as_bool) == Some(true);
+    let has_deliverable_params = request.params.get("path").is_some()
+        || request.params.get("paths").is_some()
+        || request.params.get("ids").is_some()
+        || request.params.get("shareId").is_some();
+
+    if has_deliverable_params {
+        let mut sources = Vec::new();
+        if let Some(path) = request
+            .params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            sources.push(sikemux_calls::harness::ShareSource::File {
+                path: path.to_owned(),
+                title: None,
+            });
+        }
+        if let Some(paths) = request.params.get("paths").and_then(Value::as_array) {
+            for entry in paths {
+                if let Some(path) = entry.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                    sources.push(sikemux_calls::harness::ShareSource::File {
+                        path: path.to_owned(),
+                        title: None,
+                    });
+                }
+            }
+        }
+        if let Some(id) = request
+            .params
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            sources.push(sikemux_calls::harness::ShareSource::Page {
+                id: id.to_owned(),
+                title: None,
+            });
+        }
+        if let Some(ids) = request.params.get("ids").and_then(Value::as_array) {
+            for entry in ids {
+                if let Some(id) = entry.as_str().map(str::trim).filter(|id| !id.is_empty()) {
+                    sources.push(sikemux_calls::harness::ShareSource::Page {
+                        id: id.to_owned(),
+                        title: None,
+                    });
+                }
+            }
+        }
+        let share_id = request
+            .params
+            .get("shareId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+
+        if stop {
+            super::deliverables::stop_deliverable_share(
+                core,
+                sikemux_calls::harness::StopDeliverableShareParams {
+                    share_id: share_id.clone(),
+                    path: None,
+                    items: sources,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok(json!({ "shareId": share_id, "stopped": true }));
+        }
+        if sources.is_empty() {
+            return Err("page_share needs id, path, paths, or ids".into());
+        }
+        let title = request
+            .params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let result = super::deliverables::share_deliverable(
+            core,
+            sikemux_calls::harness::ShareDeliverableParams {
+                items: sources,
+                title,
+                told: true,
+                strip_speaker_notes: true,
+                share_id,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        return Ok(json!({
+            "shareId": result.share.share_id,
+            "url": result.share.url,
+            "title": result.share.title,
+            "kind": result.share.kind,
+            "itemCount": result.share.item_count,
+            "items": result.items,
+        }));
+    }
+
     let id = required_text(&request.params, "id")?.trim().to_owned();
     if !crate::pages::is_page_id(&id) {
         return Err("id must be a 32-character page id from page_show or page_list".into());
     }
-    if request.params.get("stop").and_then(Value::as_bool) == Some(true) {
+    if stop {
         stop_page_share(core, PageParams::new(&id))
             .await
             .map_err(|error| error.to_string())?;
@@ -300,6 +874,7 @@ pub(super) async fn share_page_tool(
             anyone: true,
             told: true,
             theme: String::new(),
+            share_id: None,
         },
     )
     .await
@@ -310,8 +885,194 @@ pub(super) async fn share_page_tool(
     }))
 }
 
+/// All versions in `params.id`'s version group, ordered newest-first, merging versions held on
+/// reachable linked hosts.
+pub(crate) async fn page_versions(
+    core: &Core,
+    params: PageVersionsParams,
+) -> CoreResult<PageVersions> {
+    let id = params.id.trim().to_owned();
+    if !crate::pages::is_page_id(&id) {
+        return Err("that is not a page's id".into());
+    }
+    let (_, dir) = pages_dir(core)?;
+    let index = core.harness().page_index.clone();
+    if crate::pages::page_file(&dir, &id).is_none() && !index.has_page(&id) {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &id).await;
+        }
+    }
+    let open_calls = core.harness().questions.open_ids();
+    let (found, project_and_title) = blocking({
+        let index = index.clone();
+        let dir = dir.clone();
+        let id = id.clone();
+        move || {
+            let found = index.versions(&id, &open_calls).map_err(CoreError::from)?;
+            let scope = found.as_ref().and_then(|group| {
+                let project = index.shown_by(&id).map(|(_, project)| project)?;
+                let title = group.versions.first().map(|v| v.title.clone())?;
+                Some((project, title))
+            });
+            if let Some(found) = found {
+                return Ok((Some(found), scope));
+            }
+            if crate::pages::page_file(&dir, &id).is_some() {
+                let title = crate::pages::title(&dir, &id).unwrap_or_else(|| "Page".to_owned());
+                return Ok((
+                    Some(PageVersions {
+                        latest_id: id.clone(),
+                        versions: vec![PageVersion {
+                            id,
+                            version: 1,
+                            title,
+                            created_at: 0,
+                            agent: String::new(),
+                            agent_id: String::new(),
+                            pinned: false,
+                            life: sikemux_calls::harness::PageLife::Kept,
+                            is_latest: true,
+                        }],
+                    }),
+                    None,
+                ));
+            }
+            Ok((None, None))
+        }
+    })
+    .await?;
+    let Some(local) = found else {
+        return Err("that page is gone".into());
+    };
+    let Some((project, title)) = project_and_title.filter(|(p, t)| !p.is_empty() && !t.is_empty())
+    else {
+        return Ok(local);
+    };
+    let Some(arc) = core.arc() else {
+        return Ok(local);
+    };
+    let remote = crate::server::hosts::pages::versions_elsewhere(&arc, &project, &title).await;
+    if remote.is_empty() {
+        return Ok(local);
+    }
+    Ok(merge_page_versions(local, remote))
+}
+
+fn merge_page_versions(local: PageVersions, remote: Vec<PageVersion>) -> PageVersions {
+    let mut by_id: std::collections::HashMap<String, (bool, PageVersion)> =
+        std::collections::HashMap::new();
+    let mut pinned = false;
+    for version in local.versions {
+        pinned |= version.pinned;
+        by_id.insert(version.id.clone(), (true, version));
+    }
+    let mut added_remote = false;
+    for version in remote {
+        pinned |= version.pinned;
+        by_id.entry(version.id.clone()).or_insert_with(|| {
+            added_remote = true;
+            (false, version)
+        });
+    }
+    if !added_remote {
+        let mut versions = by_id
+            .into_values()
+            .map(|(_, mut v)| {
+                v.pinned = pinned;
+                v
+            })
+            .collect::<Vec<_>>();
+        versions.sort_by_key(|a| std::cmp::Reverse(a.version));
+        let latest_id = versions
+            .first()
+            .map(|v| v.id.clone())
+            .unwrap_or(local.latest_id);
+        return PageVersions {
+            latest_id,
+            versions,
+        };
+    }
+    let mut versions: Vec<PageVersion> = by_id
+        .into_values()
+        .map(|(_, mut v)| {
+            v.pinned = pinned;
+            v.is_latest = false;
+            v
+        })
+        .collect();
+    versions.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for (idx, version) in versions.iter_mut().enumerate() {
+        version.version = (idx + 1) as u64;
+    }
+    versions.reverse();
+    let latest_id = versions
+        .first()
+        .map(|v| v.id.clone())
+        .unwrap_or(local.latest_id);
+    if let Some(first) = versions.first_mut() {
+        first.is_latest = true;
+    }
+    PageVersions {
+        latest_id,
+        versions,
+    }
+}
+
+/// Enriches a `sikemux://artifact/<id>` chat context item with its version ordinal and group
+/// status so the agent knows when the person is commenting on a superseded snapshot.
+pub(crate) fn artifact_context(
+    core: &Core,
+    id: &str,
+    title: &str,
+    existing_text: &str,
+) -> Option<String> {
+    let id = id.trim();
+    if !crate::pages::is_page_id(id) {
+        return None;
+    }
+    let existing = existing_text.trim();
+    if let Some(info) = core.harness().page_index.version_info(id) {
+        let marker = format!("v{} of {}", info.version, info.versions);
+        if existing.contains(&marker) {
+            return None;
+        }
+        let display_title = if info.title.is_empty() {
+            title
+        } else {
+            &info.title
+        };
+        let base = if existing.is_empty() {
+            format!("Written over the artifact \"{display_title}\" (page id {id}).")
+        } else {
+            existing.to_owned()
+        };
+        let detail = if info.versions > 1 && info.version < info.versions {
+            format!(
+                "Viewing {marker} (superseded; latest is v{} page id {}). Call page_list with id \"{}\" to inspect this snapshot.",
+                info.versions, info.latest_id, info.id
+            )
+        } else if info.versions > 1 {
+            format!("Viewing {marker} (latest).")
+        } else {
+            format!("Viewing {marker}.")
+        };
+        return Some(format!("{base} {detail}"));
+    }
+    if existing.is_empty() && !title.is_empty() {
+        return Some(format!(
+            "Written over the artifact \"{title}\" (page id {id})."
+        ));
+    }
+    None
+}
+
 /// Every page agents showed in a project, across all projects when `project` is empty, or for one
-/// agent and its spawned workers when `agent` is set.
+/// agent and its spawned workers when `agent` is set. Federates across reachable linked hosts so
+/// remote worker artifacts remain visible even if push sync was missed.
 pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<ListedPage>> {
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
@@ -322,36 +1083,87 @@ pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<
     let open_calls = core.harness().questions.open_ids();
     if let Some(agent) = params.agent.as_deref().filter(|a| !a.trim().is_empty()) {
         let team = session_agents(core, agent);
-        return blocking(move || {
+        let team_local = team.clone();
+        let words_local = words.clone();
+        let local = blocking(move || {
             index
-                .list_for_agents(&team, &words, &open_calls, page_index::LIBRARY_HOLDS)
+                .list_for_agents(
+                    &team_local,
+                    &words_local,
+                    &open_calls,
+                    page_index::LIBRARY_HOLDS,
+                )
                 .map_err(CoreError::from)
         })
-        .await;
+        .await?;
+        let remote = match core.arc() {
+            Some(arc) => {
+                crate::server::hosts::pages::list_elsewhere_for_agents(
+                    &arc,
+                    agent,
+                    &team,
+                    &words,
+                    page_index::LIBRARY_HOLDS,
+                )
+                .await
+            }
+            None => Vec::new(),
+        };
+        return Ok(crate::server::hosts::pages::merge_listed(
+            local,
+            remote,
+            page_index::LIBRARY_HOLDS as usize,
+        ));
     }
     let project = (!params.project.trim().is_empty())
         .then(|| core.workspaces().project_of(Path::new(&params.project)));
-    blocking(move || {
+    let words_local = words.clone();
+    let project_local = project.clone();
+    let local = blocking(move || {
         index
             .list(
-                &words,
-                project.as_deref(),
+                &words_local,
+                project_local.as_deref(),
                 &open_calls,
                 page_index::LIBRARY_HOLDS,
             )
             .map_err(CoreError::from)
     })
-    .await
+    .await?;
+    let remote = match core.arc() {
+        Some(arc) => {
+            crate::server::hosts::pages::list_elsewhere(
+                &arc,
+                None,
+                project.as_deref(),
+                &words,
+                project.is_none(),
+                page_index::LIBRARY_HOLDS,
+            )
+            .await
+        }
+        None => Vec::new(),
+    };
+    Ok(crate::server::hosts::pages::merge_listed(
+        local,
+        remote,
+        page_index::LIBRARY_HOLDS as usize,
+    ))
 }
 
 fn session_agents(core: &Core, lead: &str) -> Vec<String> {
     let mut team = core.names().session_team(lead);
     let mut seen: std::collections::HashSet<String> = team.iter().cloned().collect();
-    let workspace_leads = core.workspaces().agent_leads();
+    let workspace_leads = core.workspaces().agent_leads_including_closed();
+    let foreign_leads = core.hosts().team.lead_edges();
     let mut added = true;
     while added {
         added = false;
-        for (worker, parent) in &workspace_leads {
+        for (worker, parent) in workspace_leads.iter().chain(
+            foreign_leads
+                .iter()
+                .map(|(worker, parent)| (worker, parent)),
+        ) {
             if seen.contains(parent) && seen.insert(worker.clone()) {
                 team.push(worker.clone());
                 added = true;
@@ -364,6 +1176,11 @@ fn session_agents(core: &Core, lead: &str) -> Vec<String> {
 pub(crate) async fn pin_page(core: &Core, params: PinPageParams) -> CoreResult<()> {
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
+    if crate::pages::is_page_id(&params.id) && !index.has_page(&params.id) {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &params.id).await;
+        }
+    }
     blocking(move || {
         index
             .pin(&params.id, params.pinned)
@@ -374,25 +1191,30 @@ pub(crate) async fn pin_page(core: &Core, params: PinPageParams) -> CoreResult<(
     Ok(())
 }
 
-// phone-compat: 0.2.0
-pub(crate) async fn keep_page(core: &Core, params: KeepPageParams) -> CoreResult<()> {
-    pin_page(
-        core,
-        PinPageParams {
-            id: params.id,
-            pinned: params.keep,
-        },
-    )
-    .await
-}
-
 /// Shares a page through a public link of its own, which keeps it until sharing stops.
 pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResult<PageShare> {
     let (_, dir) = pages_dir(core)?;
+    if crate::pages::is_page_id(&params.id) && crate::pages::page_file(&dir, &params.id).is_none() {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &params.id).await;
+        }
+    }
     let index = core.harness().page_index.clone();
-    let initial = read_shared(index.clone(), dir.clone(), params.id.clone()).await?;
-    let (link, existing) = match initial.link {
-        Some(link) => (
+    let requested_share_id = params
+        .share_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let initial = read_shared(
+        index.clone(),
+        dir.clone(),
+        params.id.clone(),
+        requested_share_id.clone(),
+    )
+    .await?;
+    let (link, existing) = match (requested_share_id, initial.link) {
+        (Some(_), Some(link)) => (
             page_index::Link {
                 theme: String::new(),
                 told: link.told || params.told,
@@ -400,17 +1222,84 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
             },
             true,
         ),
-        None => {
-            let (id, key) = crate::server::share::page::new_link()?;
+        (Some(req_id), None) => {
+            let remote_link = if let Some(arc) = core.arc() {
+                crate::server::hosts::pages::find_share_elsewhere(
+                    &arc,
+                    crate::server::hosts::pages::FindPageShareParams {
+                        share_id: Some(req_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            } else {
+                None
+            };
+            let Some(link) = remote_link else {
+                return Err(format!(
+                    "share {req_id} was not found on this host or linked hosts; its encryption key is required to update it in place"
+                )
+                .into());
+            };
             (
                 page_index::Link {
-                    id,
-                    key,
                     theme: String::new(),
-                    told: params.told,
+                    told: link.told || params.told,
+                    ..link
                 },
-                false,
+                true,
             )
+        }
+        (None, Some(link)) => (
+            page_index::Link {
+                theme: String::new(),
+                told: link.told || params.told,
+                ..link
+            },
+            true,
+        ),
+        (None, None) => {
+            let remote_link = if let Some(arc) = core.arc() {
+                let (agent, title) = initial
+                    .group
+                    .clone()
+                    .map(|(a, t)| (Some(a), Some(t)))
+                    .unwrap_or((None, None));
+                crate::server::hosts::pages::find_share_elsewhere(
+                    &arc,
+                    crate::server::hosts::pages::FindPageShareParams {
+                        page_id: Some(params.id.clone()),
+                        agent,
+                        title,
+                        share_id: None,
+                    },
+                )
+                .await
+            } else {
+                None
+            };
+            match remote_link {
+                Some(link) => (
+                    page_index::Link {
+                        theme: String::new(),
+                        told: link.told || params.told,
+                        ..link
+                    },
+                    true,
+                ),
+                None => {
+                    let (id, key) = crate::server::share::page::new_link()?;
+                    (
+                        page_index::Link {
+                            id,
+                            key,
+                            theme: String::new(),
+                            told: params.told,
+                        },
+                        false,
+                    )
+                }
+            }
         }
     };
     let gate = core.harness().page_shares.cancel_and_gate(&link.id);
@@ -428,15 +1317,21 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
         }
         if matches!(error, PutError::Ended) && existing {
             let (index, link_id) = (index.clone(), link.id.clone());
-            let _ = blocking(move || index.drop_share(&link_id).map_err(CoreError::from)).await;
+            let _ = blocking(move || {
+                let _ = index.drop_share(&link_id);
+                let _ = index.delete_deliverable_share_by_id(&link_id);
+                Ok(())
+            })
+            .await;
             core.harness().page_shares.forget_gate(&link.id);
             core.changed(What::Read(Topic::Pages));
         }
         return Err(error.into());
     }
     let (id, stored) = (params.id, link.clone());
+    let index_save = index.clone();
     let still_behind = blocking(move || {
-        index
+        index_save
             .shared(&id, &stored, seen_behind)
             .map_err(CoreError::from)
     })
@@ -444,6 +1339,17 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     drop(_busy);
     if still_behind {
         core.harness().page_shares.wake_now(false);
+    }
+    if let Some(arc) = core.arc() {
+        let (agent, group_title) = initial.group.unwrap_or_else(|| (String::new(), title));
+        crate::server::hosts::pages::sync_share_to_linked_hosts(
+            &arc,
+            &latest_id,
+            &agent,
+            &group_title,
+            Some(link.clone()),
+        )
+        .await;
     }
     core.changed(What::Read(Topic::Pages));
     Ok(PageShare {
@@ -459,7 +1365,12 @@ pub(crate) async fn stop_page_share(core: &Core, params: PageParams) -> CoreResu
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let (from, id) = (index.clone(), params.id.clone());
-    let link = blocking(move || from.share_of(&id).map_err(CoreError::from)).await?;
+    let (link, group) = blocking(move || {
+        let link = from.share_of(&id).map_err(CoreError::from)?;
+        let group = from.group_of(&id);
+        Ok((link, group))
+    })
+    .await?;
     if let Some(link) = link {
         let gate = core.harness().page_shares.cancel_and_gate(&link.id);
         let _busy = gate.busy.lock().await;
@@ -468,26 +1379,114 @@ pub(crate) async fn stop_page_share(core: &Core, params: PageParams) -> CoreResu
         blocking(move || index.unshared(&id).map(drop).map_err(CoreError::from)).await?;
         core.harness().page_shares.forget_gate(&link.id);
     } else {
-        blocking(move || {
-            index
-                .unshared(&params.id)
-                .map(drop)
-                .map_err(CoreError::from)
-        })
-        .await?;
+        let id = params.id.clone();
+        blocking(move || index.unshared(&id).map(drop).map_err(CoreError::from)).await?;
+    }
+    if let Some(arc) = core.arc() {
+        let (agent, title) = group.unwrap_or_default();
+        crate::server::hosts::pages::sync_share_to_linked_hosts(
+            &arc, &params.id, &agent, &title, None,
+        )
+        .await;
     }
     core.changed(What::Read(Topic::Pages));
     Ok(())
 }
 
+/// Ends a `page_shares` entry identified directly by its `share_id`.
+pub(crate) async fn stop_page_share_by_id(core: &Core, share_id: &str) -> CoreResult<bool> {
+    let _ = pages_dir(core)?;
+    let index = core.harness().page_index.clone();
+    let sid = share_id.to_owned();
+    let (found, group) = blocking(move || {
+        let link = index.share_by_id(&sid).map_err(CoreError::from)?;
+        let group = index.group_of_share(&sid);
+        Ok((link, group))
+    })
+    .await?;
+    let Some(link) = found else {
+        return Ok(false);
+    };
+    let gate = core.harness().page_shares.cancel_and_gate(&link.id);
+    let _busy = gate.busy.lock().await;
+    crate::server::share::page::delete(core, &link.id).await?;
+    let index_drop = core.harness().page_index.clone();
+    let link_id = link.id.clone();
+    blocking(move || {
+        index_drop
+            .drop_share(&link_id)
+            .map(drop)
+            .map_err(CoreError::from)
+    })
+    .await?;
+    core.harness().page_shares.forget_gate(&link.id);
+    if let Some(arc) = core.arc() {
+        if let Some((agent, title)) = group {
+            crate::server::hosts::pages::sync_share_to_linked_hosts(&arc, "", &agent, &title, None)
+                .await;
+        }
+    }
+    core.changed(What::Read(Topic::Pages));
+    Ok(true)
+}
+
+fn find_deliverable_share_for_page(
+    index: &page_index::PageIndex,
+    dir: &Path,
+    page_id: &str,
+) -> Option<page_index::Link> {
+    let page_key = format!("page:{page_id}");
+    if let Ok(Some(stored)) = index.deliverable_share_by_key(&page_key) {
+        return Some(page_index::Link {
+            id: stored.share_id,
+            key: stored.key,
+            theme: String::new(),
+            told: stored.told,
+        });
+    }
+    let source = std::fs::read_to_string(crate::pages::source_file(dir, page_id))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let canonical = sikemux_process::files::real_path(Path::new(&source))
+        .unwrap_or_else(|_| PathBuf::from(&source));
+    let file_key = format!("file:{}", canonical.to_string_lossy());
+    index
+        .deliverable_share_by_key(&file_key)
+        .ok()
+        .flatten()
+        .map(|stored| page_index::Link {
+            id: stored.share_id,
+            key: stored.key,
+            theme: String::new(),
+            told: stored.told,
+        })
+}
+
+fn adopt_deliverable_share_for_page(
+    index: &page_index::PageIndex,
+    dir: &Path,
+    page_id: &str,
+    behind: i64,
+) {
+    if index.share_of(page_id).ok().flatten().is_some() {
+        return;
+    }
+    if let Some(link) = find_deliverable_share_for_page(index, dir, page_id) {
+        let _ = index.adopt_deliverable_share(page_id, &link, behind);
+    }
+}
+
 struct ToShare {
     link: Option<page_index::Link>,
+    group: Option<(String, String)>,
 }
 
 async fn read_shared(
     index: Arc<page_index::PageIndex>,
     dir: PathBuf,
     id: String,
+    requested_share_id: Option<String>,
 ) -> CoreResult<ToShare> {
     if !crate::pages::is_page_id(&id) {
         return Err("that is not a page's id".into());
@@ -496,8 +1495,26 @@ async fn read_shared(
         if crate::pages::page_file(&dir, &id).is_none() {
             return Err("that page is gone".into());
         }
-        let link = index.share_of(&id)?;
-        Ok(ToShare { link })
+        let group = index.group_of(&id);
+        let link = if let Some(req_id) = requested_share_id.as_deref() {
+            match index.share_by_id(req_id)? {
+                Some(link) => Some(link),
+                None => index
+                    .deliverable_share_by_id(req_id)?
+                    .map(|stored| page_index::Link {
+                        id: stored.share_id,
+                        key: stored.key,
+                        theme: String::new(),
+                        told: stored.told,
+                    }),
+            }
+        } else {
+            match index.share_of(&id)? {
+                Some(link) => Some(link),
+                None => find_deliverable_share_for_page(&index, &dir, &id),
+            }
+        };
+        Ok(ToShare { link, group })
     })
     .await
 }
@@ -538,7 +1555,10 @@ async fn upload_prepared(
 ) -> Result<(), PutError> {
     let html = crate::pages::network_closed(&crate::pages::prepare(&prepared.html), &[]);
     let at = (link.id.as_str(), link.key.as_str());
-    let sharing = Sharing { told: link.told };
+    let sharing = Sharing {
+        told: link.told,
+        kind: None,
+    };
     if prepared.assets.is_empty() {
         return crate::server::share::page::put(core, at, title, &html, sharing).await;
     }
@@ -548,7 +1568,10 @@ async fn upload_prepared(
         title,
         &html,
         &prepared.assets,
-        Sharing { told: sharing.told },
+        Sharing {
+            told: sharing.told,
+            kind: None,
+        },
     )
     .await
     {
@@ -833,6 +1856,11 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     }
     let data_dir = (core.config().data_dir.clone()).ok_or("this core keeps no pages")?;
     let dir = data_dir.join(crate::pages::FOLDER);
+    if crate::pages::page_file(&dir, &params.id).is_none() {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &params.id).await;
+        }
+    }
     let index = core.harness().page_index.clone();
     let open_calls = core.harness().questions.open_ids();
     let id = params.id.clone();
@@ -852,10 +1880,20 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
         sikemux_view::calls::CallResult::Heard,
     );
     let desk = desk_for(core, params.agent, shown);
+    let has_offline_host = core
+        .remote()
+        .links()
+        .iter()
+        .any(|link| !core.hosts().reachable(&link.id));
     blocking(move || {
         use base64::Engine as _;
-        let path = crate::pages::page_file(&dir, &params.id)
-            .ok_or_else(|| CoreError::from("that page is gone"))?;
+        let path = crate::pages::page_file(&dir, &params.id).ok_or_else(|| {
+            if has_offline_host {
+                CoreError::from("that artifact is not cached here and a linked host is offline")
+            } else {
+                CoreError::from("that page is gone")
+            }
+        })?;
         let (html, lazy_assets) = if params.skip_html {
             (String::new(), false)
         } else if params.lazy_assets {
@@ -910,6 +1948,11 @@ pub(crate) async fn read_page_asset(core: &Core, params: PageAssetParams) -> Cor
     }
     let data_dir = (core.config().data_dir.clone()).ok_or("this core keeps no pages")?;
     let dir = data_dir.join(crate::pages::FOLDER);
+    if crate::pages::page_file(&dir, &params.id).is_none() {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, &params.id).await;
+        }
+    }
     blocking(move || {
         use base64::Engine as _;
         let chunk = crate::pages::read_page_asset(
@@ -949,738 +1992,5 @@ fn desk_for(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::remote;
-    use crate::server::remote_state::RemoteParts;
-    use crate::server::ServerCore;
-    use iroh::SecretKey;
-    use std::collections::HashMap;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-    #[derive(Default)]
-    struct ServerState {
-        stored: HashMap<String, String>,
-        ended: HashMap<String, bool>,
-        puts: usize,
-        failing: Option<u16>,
-        hold_next_put: Option<Arc<tokio::sync::Notify>>,
-        put_arrived: Option<Arc<tokio::sync::Notify>>,
-    }
-
-    async fn stand_in_server(state: Arc<Mutex<ServerState>>) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let mut stream = BufReader::new(stream);
-                    let mut first = String::new();
-                    if stream.read_line(&mut first).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let mut length = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            break;
-                        }
-                        let lower = line.trim().to_ascii_lowercase();
-                        if lower.is_empty() {
-                            break;
-                        }
-                        if let Some(value) = lower.strip_prefix("content-length:") {
-                            length = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut body = vec![0; length];
-                    if length > 0 {
-                        let _ = stream.read_exact(&mut body).await;
-                    }
-                    let mut parts = first.split_whitespace();
-                    let method = parts.next().unwrap_or("");
-                    let path = parts.next().unwrap_or("");
-                    let link_id = path.strip_prefix("/v1/pages/").unwrap_or("").to_owned();
-                    if method == "PUT" {
-                        let hold = {
-                            let mut s = state.locked();
-                            if let Some(arrived) = s.put_arrived.take() {
-                                arrived.notify_one();
-                            }
-                            s.hold_next_put.take()
-                        };
-                        if let Some(hold) = hold {
-                            hold.notified().await;
-                        }
-                    }
-                    let (status, answer) = {
-                        let mut s = state.locked();
-                        match method {
-                            "PUT" => {
-                                s.puts += 1;
-                                if let Some(code) = s.failing {
-                                    (
-                                        code,
-                                        json!({ "error": { "code": "refused", "message": format!("status {code}") } }).to_string(),
-                                    )
-                                } else if s.ended.get(&link_id).copied().unwrap_or(false) {
-                                    (
-                                        404,
-                                        json!({ "error": { "code": "not_found", "message": "That share has ended." } }).to_string(),
-                                    )
-                                } else {
-                                    s.stored
-                                        .insert(link_id.clone(), String::from_utf8(body).unwrap());
-                                    (
-                                        200,
-                                        json!({ "id": link_id, "expiresAt": 0, "views": 0 })
-                                            .to_string(),
-                                    )
-                                }
-                            }
-                            "DELETE" => {
-                                s.ended.insert(link_id.clone(), true);
-                                s.stored.remove(&link_id);
-                                (
-                                    200,
-                                    json!({ "id": link_id, "expiresAt": 0, "views": 0, "ended": true }).to_string(),
-                                )
-                            }
-                            _ => (404, "{}".to_owned()),
-                        }
-                    };
-                    let reply = format!(
-                        "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-                        answer.len()
-                    );
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        base
-    }
-
-    async fn wait_until(mut check: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !check() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("condition was not met in time");
-    }
-
-    fn show_request(project: &str, agent: &str, path: &Path, title: &str) -> HarnessRequest {
-        HarnessRequest {
-            id: "show".into(),
-            project: project.into(),
-            agent_id: Some(agent.into()),
-            method: "page.show".into(),
-            params: json!({
-                "path": path.to_string_lossy(),
-                "title": title,
-            }),
-        }
-    }
-
-    fn signed_in_core(dir: &Path, base: &str) -> Arc<Core> {
-        let core = Core::new(Default::default(), Some(dir)).unwrap();
-        core.remote()
-            .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
-        core.remote().set_accounts_api(base);
-        core
-    }
-
-    #[tokio::test]
-    async fn a_shared_page_retries_failed_uploads_without_reviving_or_reordering() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(Mutex::new(ServerState::default()));
-        let base = stand_in_server(state.clone()).await;
-        const LONG_BACKOFF: Backoff = Backoff {
-            first: Duration::from_secs(60),
-            cap: Duration::from_secs(60),
-        };
-
-        let core = signed_in_core(dir.path(), &base);
-        let uploader = tokio::spawn(serve_uploads_with(
-            core.clone(),
-            dir.path().to_owned(),
-            LONG_BACKOFF,
-        ));
-
-        let src = dir.path().join("report.html");
-        std::fs::write(&src, "<p>v1</p>").unwrap();
-        let shown = show_page(&core, show_request("/proj", "agent-1", &src, "Report"))
-            .await
-            .unwrap();
-        let v1_id = shown["page"]["id"].as_str().unwrap().to_owned();
-
-        let shared = share_page(
-            &core,
-            SharePageParams {
-                id: v1_id,
-                lifetime_ms: 0,
-                anyone: true,
-                told: false,
-                theme: String::new(),
-            },
-        )
-        .await
-        .unwrap();
-        let link_id = shared
-            .url
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .split('#')
-            .next()
-            .unwrap()
-            .to_owned();
-        let v1_len = state.locked().stored[&link_id].len();
-
-        // 1. Failing upload retries immediately when network/wake returns.
-        state.locked().failing = Some(503);
-        let v2_html = format!("<p>v2 {}</p>", "a".repeat(400));
-        std::fs::write(&src, &v2_html).unwrap();
-        show_page(&core, show_request("/proj", "agent-1", &src, "Report"))
-            .await
-            .unwrap();
-        wait_until(|| state.locked().puts >= 2).await;
-        assert_eq!(state.locked().stored[&link_id].len(), v1_len);
-
-        state.locked().failing = None;
-        remote::network_back(&core).await;
-        wait_until(|| state.locked().stored[&link_id].len() > v1_len + 400).await;
-        let v2_len = state.locked().stored[&link_id].len();
-
-        // 2. Two versions close together end with the newest stored, never the older one over it.
-        let arrived = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        {
-            let mut s = state.locked();
-            s.put_arrived = Some(arrived.clone());
-            s.hold_next_put = Some(release.clone());
-        }
-        std::fs::write(&src, format!("<p>v3 {}</p>", "b".repeat(800))).unwrap();
-        show_page(&core, show_request("/proj", "agent-1", &src, "Report"))
-            .await
-            .unwrap();
-        arrived.notified().await;
-        std::fs::write(&src, format!("<p>v4 {}</p>", "c".repeat(1600))).unwrap();
-        show_page(&core, show_request("/proj", "agent-1", &src, "Report"))
-            .await
-            .unwrap();
-        release.notify_one();
-        wait_until(|| state.locked().stored[&link_id].len() > v2_len + 1200).await;
-        let v4_len = state.locked().stored[&link_id].len();
-
-        // 3. Permanent refusal (413) stops retrying and shows in library(); signed-out (401)
-        // stops retrying until sign-in comes back.
-        state.locked().failing = Some(413);
-        std::fs::write(&src, format!("<p>v5 {}</p>", "d".repeat(2000))).unwrap();
-        show_page(&core, show_request("/proj", "agent-1", &src, "Report"))
-            .await
-            .unwrap();
-        wait_until(|| {
-            core.harness()
-                .page_index
-                .list(&[], Some("/proj"), &HashSet::new(), 10)
-                .ok()
-                .and_then(|pages| pages.into_iter().next()?.shared?.problem)
-                .is_some()
-        })
-        .await;
-        let listed = library(
-            &core,
-            PagesParams {
-                project: "/proj".into(),
-                words: String::new(),
-                agent: None,
-            },
-        )
-        .await
-        .unwrap();
-        let problem = listed[0].shared.as_ref().unwrap().problem.as_deref();
-        assert!(problem.is_some_and(|p| p.contains("25 MiB")), "{problem:?}");
-        let puts = state.locked().puts;
-        remote::network_back(&core).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(state.locked().puts, puts, "permanent 413 must not retry");
-        assert_eq!(state.locked().stored[&link_id].len(), v4_len);
-
-        state.locked().failing = Some(401);
-        std::fs::write(&src, format!("<p>v6 {}</p>", "e".repeat(2400))).unwrap();
-        show_page(&core, show_request("/proj", "agent-1", &src, "Report"))
-            .await
-            .unwrap();
-        wait_until(|| {
-            core.harness()
-                .page_index
-                .list(&[], Some("/proj"), &HashSet::new(), 10)
-                .ok()
-                .and_then(|pages| pages.into_iter().next()?.shared?.problem)
-                .as_deref()
-                == Some(SIGNED_OUT_PROBLEM)
-        })
-        .await;
-        let puts = state.locked().puts;
-        remote::network_back(&core).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(
-            state.locked().puts,
-            puts,
-            "signed-out refusal waits for sign-in"
-        );
-        state.locked().failing = None;
-        signed_in(&core);
-        wait_until(|| state.locked().stored[&link_id].len() > v4_len + 800).await;
-        let v6_len = state.locked().stored[&link_id].len();
-
-        // 4. Surviving a core restart: a behind version left on disk uploads when a new core starts.
-        uploader.abort();
-        std::fs::write(&src, format!("<p>v7 {}</p>", "f".repeat(3000))).unwrap();
-        let shown_v7 = show_page(&core, show_request("/proj", "agent-1", &src, "Report"))
-            .await
-            .unwrap();
-        let v7_id = shown_v7["page"]["id"].as_str().unwrap().to_owned();
-        drop(core);
-
-        let restarted = signed_in_core(dir.path(), &base);
-        let uploader = tokio::spawn(serve_uploads_with(
-            restarted.clone(),
-            dir.path().to_owned(),
-            LONG_BACKOFF,
-        ));
-        wait_until(|| state.locked().stored[&link_id].len() > v6_len + 600).await;
-
-        // 5. Stopping a share while an upload waits drops it and never revives it.
-        let puts = state.locked().puts;
-        state.locked().failing = Some(503);
-        std::fs::write(&src, format!("<p>v8 {}</p>", "g".repeat(3400))).unwrap();
-        show_page(&restarted, show_request("/proj", "agent-1", &src, "Report"))
-            .await
-            .unwrap();
-        wait_until(|| state.locked().puts > puts).await;
-        stop_page_share(&restarted, PageParams::new(&v7_id))
-            .await
-            .unwrap();
-        // An upload the stop cut off may still reach the server.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let puts = state.locked().puts;
-        state.locked().failing = None;
-        remote::network_back(&restarted).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(
-            state.locked().puts,
-            puts,
-            "stopped share must never upload again"
-        );
-        assert!(!state.locked().stored.contains_key(&link_id));
-        uploader.abort();
-    }
-
-    #[tokio::test]
-    async fn library_returns_kept_worker_pages_through_canonicalized_project_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let real_project = dir.path().join("real-proj");
-        std::fs::create_dir_all(&real_project).unwrap();
-        #[cfg(unix)]
-        let query_project = {
-            let link = dir.path().join("link-proj");
-            std::os::unix::fs::symlink(&real_project, &link).unwrap();
-            link
-        };
-        #[cfg(not(unix))]
-        let query_project = real_project.clone();
-
-        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-        let src = dir.path().join("dreaming.html");
-        std::fs::write(&src, "<p>Dreaming in the Playbook</p>").unwrap();
-
-        let req = show_request(
-            &real_project.to_string_lossy(),
-            "agent-hayasaka",
-            &src,
-            "Dreaming in the Playbook: three directions",
-        );
-        let shown = show_page(&core, req).await.unwrap();
-        let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
-
-        let listed = library(
-            &core,
-            PagesParams {
-                project: query_project.to_string_lossy().into_owned(),
-                words: String::new(),
-                agent: None,
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, page_id);
-        assert!(matches!(
-            listed[0].life,
-            sikemux_calls::harness::PageLife::Goes { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn lazy_page_streams_media_chunks_beyond_standalone_cap_and_rejects_traversal() {
-        use base64::Engine as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-        let project = dir.path().join("proj");
-        std::fs::create_dir_all(&project).unwrap();
-
-        let video_len = 11 * 1024 * 1024;
-        let mut video = vec![0u8; video_len];
-        for (i, byte) in video.iter_mut().enumerate() {
-            *byte = (i % 251) as u8;
-        }
-        std::fs::write(project.join("reel.mp4"), &video).unwrap();
-        let src = project.join("showcase.html");
-        std::fs::write(&src, "<video src=\"reel.mp4\" controls></video>").unwrap();
-
-        let shown = show_page(
-            &core,
-            show_request(&project.to_string_lossy(), "agent-1", &src, "Showcase"),
-        )
-        .await
-        .unwrap();
-        let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
-
-        // Standalone (0.2.0 store clients) still rejects >10 MiB media.
-        let standalone_err = read_page(
-            &core,
-            PageParams::new(&page_id).standalone().without_picture(),
-        )
-        .await
-        .err()
-        .expect("standalone must enforce 10 MiB cap");
-        assert!(standalone_err.to_string().contains("10 MiB"));
-
-        // Lazy mode returns immediately with relative media reference intact.
-        let lazy = read_page(
-            &core,
-            PageParams::new(&page_id).lazy_assets().without_picture(),
-        )
-        .await
-        .unwrap();
-        assert!(lazy.lazy_assets);
-        assert!(lazy.html.contains(&format!("{page_id}/0-reel.mp4")));
-        assert!(!lazy.html.contains(";base64,"));
-
-        // Stream chunks across offset boundaries and verify clamping + EOF.
-        let chunk0 = read_page_asset(
-            &core,
-            PageAssetParams {
-                id: page_id.clone(),
-                asset: "0-reel.mp4".into(),
-                offset: 0,
-                length: Some(4 * 1024 * 1024),
-            },
-        )
-        .await
-        .unwrap();
-        let decoded0 = base64::engine::general_purpose::STANDARD
-            .decode(&chunk0.bytes_b64)
-            .unwrap();
-        assert_eq!(decoded0.len(), 1024 * 1024);
-        assert_eq!(decoded0, video[..1024 * 1024]);
-        assert_eq!(chunk0.total_size, video_len as u64);
-        assert_eq!(chunk0.content_type, "video/mp4");
-
-        let tail_offset = (video_len - 128) as u64;
-        let tail = read_page_asset(
-            &core,
-            PageAssetParams {
-                id: page_id.clone(),
-                asset: "0-reel.mp4".into(),
-                offset: tail_offset,
-                length: Some(1024),
-            },
-        )
-        .await
-        .unwrap();
-        let decoded_tail = base64::engine::general_purpose::STANDARD
-            .decode(&tail.bytes_b64)
-            .unwrap();
-        assert_eq!(decoded_tail, video[tail_offset as usize..]);
-        assert_eq!(tail.etag, chunk0.etag);
-
-        let eof = read_page_asset(
-            &core,
-            PageAssetParams {
-                id: page_id.clone(),
-                asset: "0-reel.mp4".into(),
-                offset: video_len as u64,
-                length: Some(64),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(eof.bytes_b64.is_empty());
-
-        // Path traversal is rejected.
-        assert!(read_page_asset(
-            &core,
-            PageAssetParams {
-                id: page_id.clone(),
-                asset: "../etc/passwd".into(),
-                offset: 0,
-                length: Some(64),
-            },
-        )
-        .await
-        .is_err());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn page_show_quiet_allows_chief_and_person_chats_on_worker_turns_but_keeps_workers_and_headless_quiet(
-    ) {
-        use crate::server::access::Peer;
-        use crate::server::connection::ClientConn;
-        use crate::server::names::{Starting, Worker};
-        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
-        use crate::server::workspace_state::WorkspaceParts;
-        use sikemux_chat::server::chat::{Origin as ChatOrigin, Whose};
-        use sikemux_wire::protocol::{
-            ChatLaunch, ChatStart, FrameKind, PermissionMode, ServerMessage, WindowAnswer,
-            WindowCall,
-        };
-        use std::collections::HashSet;
-
-        let dir = tempfile::tempdir().unwrap();
-        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-        let project_dir = dir.path().join("proj");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        let project =
-            crate::server::workspace::add_project(&core, AddProjectParams::at(project_dir.clone()))
-                .await
-                .unwrap();
-        let project_path = project.path.to_string_lossy().into_owned();
-        let src = project_dir.join("review.md");
-        std::fs::write(&src, "# Review\n\nFindings.\n").unwrap();
-
-        let (window, mut frames) = ClientConn::inside(&core, Peer::App);
-        let window_id = window.id;
-        core.window().register(window);
-
-        let spawn_chat = |agent_id: &str| {
-            let launch = ChatLaunch {
-                agent_id: agent_id.into(),
-                provider: "claude".into(),
-                cwd: project_dir.clone(),
-                program: "/bin/false".into(),
-                args: Vec::new(),
-                env: Default::default(),
-                mcp_servers: Vec::new(),
-                resume_id: None,
-                permission_mode: PermissionMode::Auto,
-                model: None,
-                model_provider: None,
-                effort: None,
-                account: None,
-                fallbacks: Vec::new(),
-            };
-            let running = core
-                .chats()
-                .insert(&core, launch, ChatOrigin::default(), None)
-                .unwrap();
-            running.chat.mark_ready(ChatStart {
-                session_id: format!("ses-{agent_id}"),
-                capabilities: json!({}),
-                setup: json!({}),
-            });
-            running
-        };
-
-        let chief = spawn_chat("agent-chief");
-        core.workspaces()
-            .set_chief(&project.id, "agent-chief", 1)
-            .unwrap();
-        core.names().name_chief("agent-chief", &project_path);
-        chief
-            .chat
-            .record_prompt(None, "Review the strategy", &[], &[], Whose::PERSON);
-        chief.chat.start_prompted();
-        chief
-            .chat
-            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
-        chief
-            .chat
-            .emit(sikemux_fold::ChatEventKind::TurnCompleted, json!({}));
-        chief.chat.record_prompt(
-            None,
-            "How turns of agents you started ended: @Yagami finished.",
-            &[],
-            &[],
-            Whose::NOT_PERSON,
-        );
-        chief.chat.start_prompted();
-        chief
-            .chat
-            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
-        assert!(chief.chat.feed.person_said().is_empty());
-
-        let top_level = spawn_chat("agent-top");
-        core.names().give(
-            Starting {
-                agent_id: "agent-top",
-                project: project_path.clone(),
-                provider: Some("claude"),
-                resume_id: None,
-            },
-            HashSet::new(),
-        );
-        top_level
-            .chat
-            .record_prompt(None, "Analyze competitors", &[], &[], Whose::PERSON);
-        top_level.chat.start_prompted();
-        top_level
-            .chat
-            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
-        top_level
-            .chat
-            .emit(sikemux_fold::ChatEventKind::TurnCompleted, json!({}));
-        top_level.chat.record_prompt(
-            None,
-            "How turns of agents you started ended: @Worker finished.",
-            &[],
-            &[],
-            Whose::NOT_PERSON,
-        );
-        top_level.chat.start_prompted();
-        top_level
-            .chat
-            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
-        assert!(top_level.chat.feed.person_said().is_empty());
-
-        let worker = spawn_chat("agent-worker");
-        core.names()
-            .hire(
-                Worker {
-                    agent_id: "agent-worker",
-                    lead: "agent-chief",
-                    project: Some(project_path.clone()),
-                    provider: "claude",
-                    session: None,
-                    reports: true,
-                    task: None,
-                },
-                HashSet::new(),
-            )
-            .unwrap();
-        worker.chat.record_prompt(
-            None,
-            "<agent-message from=\"@Chief\">Draft review</agent-message>",
-            &[],
-            &[],
-            Whose::NOT_PERSON,
-        );
-        worker.chat.start_prompted();
-        worker
-            .chat
-            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
-
-        let headless = spawn_chat("agent-trigger");
-        core.names().give(
-            Starting {
-                agent_id: "agent-trigger",
-                project: project_path.clone(),
-                provider: Some("claude"),
-                resume_id: None,
-            },
-            HashSet::new(),
-        );
-        headless
-            .chat
-            .record_prompt(None, "Scheduled nightly check", &[], &[], Whose::NOT_PERSON);
-        headless.chat.start_prompted();
-        headless
-            .chat
-            .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
-
-        let responder = {
-            let core = core.clone();
-            tokio::spawn(async move {
-                let mut seen = Vec::new();
-                while let Some(frame) = frames.recv().await {
-                    if frame.get(4) != Some(&(FrameKind::Control as u8)) {
-                        continue;
-                    }
-                    let Ok(ServerMessage::WindowCall { call_id, call }) =
-                        serde_json::from_slice(&frame[5..])
-                    else {
-                        continue;
-                    };
-                    if let WindowCall::Harness { request } = call {
-                        let agent = request["agentId"].as_str().unwrap_or_default().to_owned();
-                        let quiet = request["params"]["quiet"].as_bool().unwrap();
-                        seen.push((agent, quiet));
-                        core.window().answer(
-                            window_id,
-                            call_id,
-                            WindowAnswer::Value {
-                                value: json!({ "shut": quiet }),
-                            },
-                        );
-                        if seen.len() == 4 {
-                            break;
-                        }
-                    }
-                }
-                seen
-            })
-        };
-
-        let chief_res = show_page(
-            &core,
-            show_request(&project_path, "agent-chief", &src, "Chief Review"),
-        )
-        .await
-        .unwrap();
-        let top_res = show_page(
-            &core,
-            show_request(&project_path, "agent-top", &src, "Top Review"),
-        )
-        .await
-        .unwrap();
-        let worker_res = show_page(
-            &core,
-            show_request(&project_path, "agent-worker", &src, "Worker Draft"),
-        )
-        .await
-        .unwrap();
-        let trigger_res = show_page(
-            &core,
-            show_request(&project_path, "agent-trigger", &src, "Nightly Check"),
-        )
-        .await
-        .unwrap();
-
-        let forwarded = responder.await.unwrap();
-        assert_eq!(
-            forwarded,
-            vec![
-                ("agent-chief".to_owned(), false),
-                ("agent-top".to_owned(), false),
-                ("agent-worker".to_owned(), true),
-                ("agent-trigger".to_owned(), true),
-            ]
-        );
-        assert!(chief_res["note"].as_str().unwrap().contains(PAGE_IN_TAB));
-        assert!(top_res["note"].as_str().unwrap().contains(PAGE_IN_TAB));
-        assert!(worker_res["note"]
-            .as_str()
-            .unwrap()
-            .contains(PAGE_ON_SHUT_DESK));
-        assert!(trigger_res["note"]
-            .as_str()
-            .unwrap()
-            .contains(PAGE_ON_SHUT_DESK));
-    }
-}
+#[path = "pages_tests.rs"]
+mod tests;

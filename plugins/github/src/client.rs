@@ -8,7 +8,7 @@ use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sikemux_plugin_api::account::chosen;
-use sikemux_plugin_api::http::{self, Api, Calls, Http, Read, Redirects};
+use sikemux_plugin_api::http::{Api, Calls, Http, Read, Redirects};
 use sikemux_plugin_api::ratelimit::LimitHeaders;
 use sikemux_plugin_api::store;
 
@@ -27,6 +27,7 @@ pub static HTTP: Http<Github> = Http::with_limits(
     LimitHeaders {
         remaining: Some("x-ratelimit-remaining"),
         reset: Some("x-ratelimit-reset"),
+        resource: Some("x-ratelimit-resource"),
     },
 );
 pub static API: Calls<Github> = Calls::new();
@@ -114,6 +115,20 @@ fn api_request(
         .header("X-GitHub-Api-Version", API_VERSION)
 }
 
+/// GitHub enforces independent quotas per resource (notably `search` at 30/min vs `core` at 5000/hr).
+pub fn limit_bucket(path: &str) -> &'static str {
+    let path = path.split('?').next().unwrap_or(path);
+    if path == "/search/code" {
+        "code_search"
+    } else if path == "/search" || path.starts_with("/search/") {
+        "search"
+    } else if path == "/graphql" {
+        "graphql"
+    } else {
+        "core"
+    }
+}
+
 impl Api for Github {
     type Session = Session;
 
@@ -129,6 +144,10 @@ impl Api for Github {
         &session.account.id
     }
 
+    fn limit_bucket(path: &str) -> &'static str {
+        limit_bucket(path)
+    }
+
     fn request(session: &Session, client: &Client, method: Method, path: &str) -> RequestBuilder {
         api_request(client, session, method, path, JSON)
     }
@@ -138,9 +157,6 @@ impl Api for Github {
     }
 }
 
-/// Every page of a list GitHub splits into pages of a hundred, up to
-/// `max_pages` of them. `items` takes the list out of a page, for the
-/// endpoints that wrap it in an object.
 pub async fn get_all<P: DeserializeOwned, T>(
     data_dir: &Path,
     path: &str,
@@ -148,19 +164,8 @@ pub async fn get_all<P: DeserializeOwned, T>(
     max_pages: u32,
     items: impl Fn(P) -> Vec<T>,
 ) -> GithubResult<Vec<T>> {
-    const PAGE: usize = 100;
-    let items = &items;
-    http::collect_pages(1, max_pages, |page: u32| {
-        let mut paged = query.to_vec();
-        paged.push(("per_page", PAGE.to_string()));
-        paged.push(("page", page.to_string()));
-        async move {
-            let batch = items(API.get::<P>(data_dir, path, &paged).await?);
-            let next = (batch.len() >= PAGE).then_some(page + 1);
-            Ok((batch, next))
-        }
-    })
-    .await
+    API.get_all_numbered(data_dir, path, query, 100, max_pages, items)
+        .await
 }
 
 /// Logs, artifacts and release files are served as a redirect to storage,
@@ -170,11 +175,14 @@ pub async fn open_download(data_dir: &Path, path: &str, accept: &str) -> GithubR
     let session = Session::current(data_dir).await?;
     let client = HTTP.transfer_client()?;
     let account = session.account.id.as_str();
-    HTTP.check(account)?;
+    let mut bucket = limit_bucket(path);
+    HTTP.check_in(account, bucket)?;
     let mut response = HTTP
         .send(api_request(client, &session, Method::GET, path, accept))
         .await?;
-    HTTP.observe(account, response.status(), response.headers(), b"");
+    if response.status().is_success() || response.status().is_redirection() {
+        HTTP.observe_in(account, bucket, response.status(), response.headers(), b"");
+    }
     if response.status().is_redirection() {
         let location = response
             .headers()
@@ -185,18 +193,19 @@ pub async fn open_download(data_dir: &Path, path: &str, accept: &str) -> GithubR
         response = HTTP
             .limited(client.execute(from_storage(&location)?))
             .await?;
+        bucket = "storage";
     }
     if !response.status().is_success() {
-        return Err(failure(account, response).await);
+        return Err(failure(account, bucket, response).await);
     }
     Ok(response)
 }
 
-pub async fn failure(account: &str, response: Response) -> GithubError {
+pub async fn failure(account: &str, bucket: &str, response: Response) -> GithubError {
     if response.status() == StatusCode::UNAUTHORIZED {
         config::forget_token(Some(account));
     }
-    HTTP.refusal(account, response).await
+    HTTP.refusal_in(account, bucket, response).await
 }
 
 /// A file GitHub hands over whole, such as a log or a workflow's YAML.
@@ -288,5 +297,39 @@ mod tests {
     fn storage_is_only_reached_over_https() {
         assert!(from_storage("http://storage.example/log?sig=abc").is_err());
         assert!(from_storage("not an address").is_err());
+    }
+
+    #[test]
+    fn search_rate_limit_does_not_block_ci_run_requests() {
+        assert_eq!(limit_bucket("/search/issues"), "search");
+        assert_eq!(limit_bucket("/search/issues?q=repo:o/r"), "search");
+        assert_eq!(limit_bucket("/search/code"), "code_search");
+        assert_eq!(limit_bucket("/graphql"), "graphql");
+        assert_eq!(limit_bucket("/repos/o/r/actions/runs/49429425183"), "core");
+        assert_eq!(limit_bucket("/repos/o/r"), "core");
+
+        let account = "github.com:search-does-not-block-core";
+        let reset = (sikemux_process::clock::epoch_secs() + 31).to_string();
+        let search_spent = headers(&[
+            ("x-ratelimit-limit", "30"),
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset),
+            ("x-ratelimit-resource", "search"),
+        ]);
+        let spent = HTTP.observe_in(
+            account,
+            limit_bucket("/search/issues"),
+            StatusCode::FORBIDDEN,
+            &search_spent,
+            br#"{"message":"API rate limit exceeded"}"#,
+        );
+        assert!(spent.is_some_and(|secs| (29..=31).contains(&secs)));
+        assert!(HTTP
+            .check_in(account, limit_bucket("/search/issues"))
+            .is_err());
+        assert!(HTTP
+            .check_in(account, limit_bucket("/repos/o/r/actions/runs/49429425183"))
+            .is_ok());
+        assert!(HTTP.check_in(account, limit_bucket("/repos/o/r")).is_ok());
     }
 }

@@ -69,8 +69,8 @@ pub use agents::{
 };
 use projects::*;
 pub use projects::{
-    add_project, move_project, project_of, remove_project, set_defaults, set_spaces, sort_projects,
-    update_project, AddProjectParamsExt,
+    add_project, is_managed_host_mirror, move_project, project_of, remove_project, set_defaults,
+    set_spaces, sort_projects, update_project, AddProjectParamsExt,
 };
 
 pub use launchers::*;
@@ -346,6 +346,28 @@ pub struct Workspaces {
     offers_read: Mutex<HashMap<String, OfferRead>>,
 }
 
+fn prune_managed_host_mirrors(saved: &mut Saved) -> bool {
+    let mut removed = HashSet::new();
+    saved.projects.retain(|project| {
+        if is_managed_host_mirror(&project.path) {
+            removed.insert(project.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if removed.is_empty() {
+        return false;
+    }
+    saved
+        .agents
+        .retain(|kept| !removed.contains(&kept.agent.project));
+    saved
+        .closed
+        .retain(|agent| !removed.contains(&agent.project));
+    true
+}
+
 impl Workspaces {
     /// The workspace kept in `data_dir`, taking over what the earlier app last saved, `app`,
     /// the first time.
@@ -382,6 +404,8 @@ impl Workspaces {
         if saved.version < 7 {
             migrate::name_accounts(&mut saved, |agent| agent.accounts_by_hand);
         }
+        let pruned = prune_managed_host_mirrors(&mut saved);
+        let reconciled = projects::reconcile_worktree_projects(&mut saved);
         saved.version = VERSION;
         let workspaces = Self {
             published: Mutex::new(Published {
@@ -401,7 +425,7 @@ impl Workspaces {
             offers_asking: Mutex::default(),
             offers_read: Mutex::default(),
         };
-        if upgraded {
+        if upgraded || pruned || reconciled {
             workspaces.file.save(&workspaces.published.locked().saved);
         }
         workspaces

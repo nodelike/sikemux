@@ -35,6 +35,16 @@ export function swift(
   definitions: Definitions,
   options: { roots: string[]; renamed?: Set<string>; provided?: Set<string> },
 ): string;
+export function kotlin(
+  definitions: Definitions,
+  options: {
+    packageName: string;
+    roots: string[];
+    renamed?: Map<string, string> | Record<string, string>;
+    provided?: Set<string>;
+    imports?: string[];
+  },
+): string;
 export function openapi(
   definitions: Definitions,
   routes: { routes: unknown[] },

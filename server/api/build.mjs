@@ -1,6 +1,5 @@
 // Bundles the API into one file, so a release needs no node_modules on the server.
 import { execFileSync } from "node:child_process";
-import { copyFileSync } from "node:fs";
 import { sentryEsbuildPlugin } from "@sentry/node/esbuild";
 import { build } from "esbuild";
 
@@ -45,6 +44,4 @@ await build({
   loader: { ".ttf": "binary", ".wasm": "binary", ".svg": "text" },
   logLevel: "warning",
 });
-// publish-update checks bundles against the certificate the phones trust, so it ships beside the API.
-copyFileSync("certs/updates-certificate.pem", "dist/updates-certificate.pem");
 console.log(`Built server/api/dist/main.mjs for ${version}`);

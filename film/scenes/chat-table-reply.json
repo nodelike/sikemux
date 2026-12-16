@@ -1,0 +1,10 @@
+[
+  {
+    "when": "compare the plans",
+    "steps": [
+      {
+        "say": "Here is how the three plans compare.\n\n| Plan | Price | Seats | Best for |\n| --- | ---: | ---: | --- |\n| Starter | $0 | 1 | Trying the shop out |\n| Team | $24 | 10 | A small storefront crew |\n| Scale | $96 | 50 | Several shops under one account |\n\nTeam is the one I would start on. The last run of the checkout suite is below.\n\n| Check | Result | Notes |\n| --- | --- | --- |\n| Cart totals | Pass | Tax is applied after discounts on every plan, including the yearly ones. |\n| Checkout | Fail | The **Pay** button stays disabled until the address form is revalidated, see `checkout.ts`. |\n| Receipts | Pass | Sent within a minute of payment. |\n\nWant me to fix the checkout first?\n"
+      }
+    ]
+  }
+]

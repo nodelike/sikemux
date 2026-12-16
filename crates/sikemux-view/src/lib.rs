@@ -1,8 +1,6 @@
-//! What clients read from the core as JSON and draw: a chat's rows, the device view, goals, the
-//! inbox, preferences. The phone reads these in TypeScript and never links this crate, so a
-//! change here reaches it over the air. A type the phone's Rust acts on belongs in
-//! `sikemux-wire` instead.
-
+pub mod agent_accounts;
+pub mod agent_catalog;
+pub mod assets;
 pub mod attention;
 pub mod audit;
 pub mod backdrop;
@@ -11,13 +9,17 @@ pub mod calls;
 pub mod catalog;
 pub mod changed;
 pub mod chat;
+pub mod custom_agents;
 pub mod detection;
 pub mod device;
+pub mod files;
+pub mod git;
 pub mod goals;
 pub mod host_stats;
 pub mod inbox;
 pub mod layout;
 pub mod memory;
+pub mod model_providers;
 pub mod notch;
 pub mod now;
 pub mod owners;
@@ -28,15 +30,20 @@ pub mod prefs;
 pub mod proof;
 pub mod push;
 pub mod questions;
+pub mod runs;
 pub mod sent;
+pub mod sessions;
 pub mod share;
 pub mod shown;
+pub mod skills;
 pub mod slice;
 pub mod space_context;
 pub mod start;
+pub mod swarm_safety;
 pub mod task_list;
 pub mod teammates;
 pub mod theme;
 pub mod turn;
 pub mod updates;
 pub mod workspace;
+pub mod worktree;

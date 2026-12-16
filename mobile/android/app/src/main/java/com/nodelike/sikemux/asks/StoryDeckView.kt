@@ -166,17 +166,15 @@ fun StoryDeckView(
         )
 
         if (!watchOnly) {
-            StoryDeckBottomDock(
-                store = store,
-                core = core,
-                call = call,
-                draft = draft,
-                canAnswer = canAnswer,
-                composerExpanded = composerExpanded,
-                bottomClearance = bottomClearance,
-                hostFiles = hostFiles,
-                onExpandedChange = { composerExpanded = it },
-            )
+            if (WorkCallRules.isWorkCall(call)) {
+                WorkCallBottomDock(store, core, call, draft, canAnswer, bottomClearance)
+            } else {
+                StoryDeckBottomDock(
+                    store = store, core = core, call = call, draft = draft, canAnswer = canAnswer,
+                    composerExpanded = composerExpanded, bottomClearance = bottomClearance,
+                    hostFiles = hostFiles, onExpandedChange = { composerExpanded = it },
+                )
+            }
         }
 
         StoryDeckOverlays(

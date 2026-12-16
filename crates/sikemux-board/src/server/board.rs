@@ -12,10 +12,9 @@ use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::board::{
-    BoardAddParams, BoardAddTicketParams, BoardCard, BoardCardParams, BoardColumn, BoardParams,
-    BoardSettings, BoardSettingsParams, BoardTicketCard, BoardTicketParams, BoardUpdateParams,
-    CardCommit, CardDropped, CardPull, CardStatus, CardTicket, DroppedBy, Landing, ProjectBoard,
-    PullState, Tracker,
+    BoardAddParams, BoardCard, BoardColumn, BoardParams, BoardSettings, BoardSettingsParams,
+    BoardTicketParams, BoardUpdateParams, CardCommit, CardDropped, CardPull, CardStatus,
+    CardTicket, DroppedBy, Landing, ProjectBoard, PullState, Tracker,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -88,8 +87,9 @@ pub use mutations::{
 };
 pub use views::{
     agent_card, asked_for_name, attach_recording, card_line, cards_done_since, goal_of,
-    goals_to_name, ticket_of_agent, titles, told_to_teammate, unnamed_goals, wants_name, Adding,
-    AddingExt, BoardTicketParamsExt, Changes, Dropping, GoalRef, Summary,
+    goals_to_name, open_person_requests, ticket_of_agent, titles, told_to_teammate, unnamed_goals,
+    wants_name, Adding, AddingExt, BoardTicketParamsExt, Changes, Dropping, GoalRef,
+    OpenPersonRequest, Summary,
 };
 
 use mutations::*;
@@ -97,9 +97,7 @@ use views::*;
 
 pub use super::checks::CiCard;
 pub use failing::ci_ruled;
-pub use hand_off::hand_off;
-pub use hand_off::{BoardHandOffParams, HandedOff};
-pub use key::rekey;
+pub use key::{rekey, rename_project};
 pub use task_rows::task_rows;
 
 const FOLDER: &str = "boards";
@@ -301,10 +299,12 @@ impl Board {
         }
     }
 
-    /// Card `id`, when it is a goal whose log can keep a decision.
-    fn goal_log(&mut self, id: u64) -> Option<&mut Card> {
-        let goal = self.card(id).is_ok_and(|card| self.is_goal(card));
-        goal.then(|| self.card_mut(id).ok()).flatten()
+    /// Card `id`, when it is an active (not done, not dropped) top-level goal card.
+    fn active_goal_log(&mut self, id: u64) -> Option<&mut Card> {
+        let active = self.card(id).is_ok_and(|card| {
+            card.status != CardStatus::Done && card.dropped.is_none() && self.is_goal(card)
+        });
+        active.then(|| self.card_mut(id).ok()).flatten()
     }
 
     /// The goal `card` belongs to: the card at the top above it, or itself

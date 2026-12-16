@@ -16,11 +16,11 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 #[cfg(feature = "drive")]
 use serde_json::{json, Value};
-use sikemux_agents::git::revisions::GitCompare;
-use sikemux_agents::git::status::{GitChange, GitFile, GitStatus};
-use sikemux_agents::git::worktree::GitWorktree;
 use sikemux_calls::git::{call as git_call, PullRequestUrlParams};
 use sikemux_calls::{call, Call};
+use sikemux_view::git::GitCompare;
+use sikemux_view::git::GitWorktree;
+use sikemux_view::git::{GitChange, GitFile, GitStatus};
 use sikemux_view::owners::{CommitLines, Owners};
 use sikemux_view::workspace::{ProjectCodeHost, ProjectPull};
 

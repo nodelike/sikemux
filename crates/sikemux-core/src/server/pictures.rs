@@ -118,6 +118,42 @@ impl Pictures {
         (self.state.locked().sets.iter()).any(|set| set.agent == agent && set.turn == turn)
     }
 
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut state = self.state.locked();
+        let mut changed = false;
+        for set in &mut state.sets {
+            if let Some(next) = rebase(&set.project) {
+                set.project = next;
+                changed = true;
+            }
+        }
+        if changed {
+            let shown = shown_by_agent(&state.sets);
+            *self.shown.locked() = shown;
+            self.kept.save_soon(&*state);
+        }
+        drop(state);
+        if changed {
+            self.kept.flush();
+        }
+    }
+
     /// Keeps `set`, letting go of the project's oldest past the bound.
     fn keep(&self, set: Set) {
         let project = set.project.clone();
@@ -183,7 +219,7 @@ impl Pictures {
     }
 
     /// The file a picture's id names, when it is a plain file name the core keeps.
-    fn file_of(&self, id: &str) -> Option<PathBuf> {
+    pub(crate) fn file_of(&self, id: &str) -> Option<PathBuf> {
         let plain = !id.is_empty()
             && !id.starts_with('.')
             && !id.contains(['/', '\\'])
@@ -647,5 +683,140 @@ mod tests {
         tidy(&core, true);
         assert_eq!(core.pictures().turns_of("agent-a").len(), 1);
         assert_eq!(core.pictures().turns_of("agent-b").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn media_reply_context_resolves_turn_shown_and_relative_sources() {
+        use crate::server::workspace::new_agent;
+        use sikemux_chat::server::chat::mentions;
+        use sikemux_view::chat::{
+            media_reply_quote, reply_openings, reply_written, SentChipKind, SentContext, REPLY_URI,
+        };
+        use sikemux_view::sent::{sent_spans, SentNames};
+        use sikemux_wire::protocol::{ChatContext, PermissionMode};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (data, folder) = (dir.path().join("data"), dir.path().join("repo"));
+        std::fs::create_dir_all(folder.join("shots")).expect("shots dir");
+        let rel_shot = folder.join("shots/hero.png");
+        std::fs::write(&rel_shot, b"png").expect("write hero.png");
+
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(&data),
+        )
+        .expect("core");
+        let added = super::super::workspace::add_project(
+            &core,
+            super::super::workspace::AddProjectParams::at(folder.clone()),
+        )
+        .await
+        .expect("project");
+        let project = core.workspaces().project_of(&folder);
+        core.workspaces()
+            .put_agent(new_agent(
+                "agent-a".to_owned(),
+                "claude".to_owned(),
+                added.id,
+                folder.clone(),
+                PermissionMode::default(),
+            ))
+            .expect("agent");
+
+        let shot_id = "abc123-1-w1440.jpg";
+        let pic_dir = data.join(FOLDER);
+        std::fs::create_dir_all(&pic_dir).expect("pictures dir");
+        let saved_shot = pic_dir.join(shot_id);
+        std::fs::write(&saved_shot, b"jpg").expect("write shot");
+        core.pictures().keep(Set {
+            project,
+            agent: "agent-a".to_owned(),
+            turn: 1,
+            page: "/pricing".to_owned(),
+            at: 1,
+            shots: vec![Shot {
+                width: 1440,
+                id: shot_id.to_owned(),
+            }],
+        });
+
+        let shown_uri = format!("{REPLY_URI}msg-1#media:shown:1:{shot_id}");
+        let shown_quote = media_reply_quote(
+            "Desktop · After (/pricing)",
+            &[
+                ("Page", "/pricing"),
+                ("Viewport", "Desktop (1440px)"),
+                ("State", "After"),
+                ("Picture ID", shot_id),
+            ],
+        );
+        let img_uri = format!("{REPLY_URI}msg-1#media:part-1:img.b0.0");
+        let img_quote = media_reply_quote(
+            "Image: Hero layout",
+            &[("Caption", "Hero layout"), ("Source", "shots/hero.png")],
+        );
+        let minimal_uri = format!("{REPLY_URI}msg-2#media:shown:1:{shot_id}");
+
+        let mut context = vec![
+            ChatContext {
+                uri: shown_uri.clone(),
+                title: "Inline media".to_owned(),
+                text: shown_quote.clone(),
+            },
+            ChatContext {
+                uri: img_uri.clone(),
+                title: "Inline media".to_owned(),
+                text: img_quote.clone(),
+            },
+            ChatContext {
+                uri: minimal_uri,
+                title: "Desktop · After (/pricing)".to_owned(),
+                text: String::new(),
+            },
+        ];
+
+        mentions::fill(&core, "agent-a", &mut context);
+        let first_pass = context.clone();
+        mentions::fill(&core, "agent-a", &mut context);
+        assert_eq!(
+            context, first_pass,
+            "media reply enrichment must be idempotent"
+        );
+
+        let expected_shown_file = format!("File: {}", saved_shot.display());
+        assert!(context[0].text.starts_with("Desktop · After (/pricing)\n"));
+        assert!(
+            context[0].text.contains(&expected_shown_file),
+            "expected {expected_shown_file} in {}",
+            context[0].text
+        );
+
+        let expected_rel_file = format!("File: {}", rel_shot.display());
+        assert!(context[1].text.starts_with("Image: Hero layout\n"));
+        assert!(
+            context[1].text.contains(&expected_rel_file),
+            "expected {expected_rel_file} in {}",
+            context[1].text
+        );
+
+        assert!(context[2].text.contains(&expected_shown_file));
+        assert!(context[2].text.contains(shot_id));
+
+        // Enriched TurnShown reply still matches the original sent reply chip.
+        let opening = reply_openings(&shown_uri, &shown_quote)[0].clone();
+        let sent_ctx =
+            SentContext::new(shown_uri.clone(), "Inline media".into()).with_text(&context[0].text);
+        let prompt_text = format!("{} bump the contrast", reply_written(&opening));
+        let spans = sent_spans(
+            &prompt_text,
+            SentNames {
+                context: &[sent_ctx],
+                ..SentNames::default()
+            },
+        );
+        let chip = spans[0].chip.as_ref().expect("sent reply chip");
+        assert_eq!(chip.kind, SentChipKind::Reply);
+        assert_eq!(chip.label, opening);
+        assert_eq!(chip.carried.as_deref(), Some(shown_uri.as_str()));
     }
 }

@@ -136,7 +136,7 @@ struct CloseAgentConfirmSheet: View {
                 .foregroundStyle(palette.tertiary)
                 .padding(.horizontal, 4)
                 .padding(.bottom, 6)
-            ActionButton("Close", kind: .danger, icon: Icons.trash, action: onConfirm)
+            ActionButton("Close", kind: .danger, icon: Icons.close, action: onConfirm)
             ActionButton("Cancel", action: onCancel)
         }
         .padding(.bottom, 4)
@@ -192,7 +192,7 @@ struct SwipeToCloseRow<Content: View>: View {
                 } label: {
                     ZStack {
                         shape.fill(palette.danger.opacity(0.86 + 0.14 * progress))
-                        IconView(icon: Icons.trash, size: 17)
+                        IconView(icon: Icons.close, size: 17)
                             .foregroundStyle(.white)
                             .opacity(min(1, pulled / (Self.revealWidth * 0.5)))
                             .scaleEffect(armed ? 1.12 : 0.88 + 0.12 * progress)

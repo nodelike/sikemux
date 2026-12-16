@@ -179,7 +179,8 @@ impl Outbox {
             let posts = record.posts.entry(host.to_owned()).or_default();
             if let Some(key) = &post.key {
                 posts.retain(|waiting| {
-                    let replaced = waiting.key.as_ref() == Some(key);
+                    let replaced =
+                        waiting.key.as_ref() == Some(key) && (!waiting.keep || post.keep);
                     if replaced {
                         if let Some(body) = &waiting.body {
                             drop_bodies.push(body.clone());

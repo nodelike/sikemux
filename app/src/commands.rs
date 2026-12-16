@@ -8,13 +8,13 @@ use sikemux_calls::call;
 use sikemux_calls::tasks::ConfigStatus;
 use sikemux_calls::tasks::ProjectConfigRead;
 use sikemux_calls::tasks::ProjectParams;
-use sikemux_corekit::tasks::config::ConfigLoad;
-use sikemux_corekit::tasks::config::Stated;
+use sikemux_tasks::config::ConfigLoad;
+use sikemux_tasks::config::Stated;
 use sikemux_view::layout::PaneKind;
 use tokio::sync::oneshot;
 
-use sikemux_agents::git::worktree::GitWorktree;
 use sikemux_calls::git::call as git_call;
+use sikemux_view::git::GitWorktree;
 
 use crate::core;
 use crate::keymap;
@@ -81,21 +81,26 @@ fn language_servers_allowed(bench: &Workbench) -> Option<bool> {
     Some(crate::editor::language_servers_allowed(bench, &path))
 }
 
-fn allow_language_servers(bench: &mut Workbench, allow: bool) {
+fn allow_language_servers(
+    bench: &mut Workbench,
+    allow: bool,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
     if let Some(project) = bench.project() {
         let path = project.path.to_string_lossy().into_owned();
-        crate::editor::allow_language_servers(bench, path, allow);
+        crate::editor::allow_language_servers(bench, path, allow, window, cx);
     }
 }
 
-const STANDALONE: [Standalone; 8] = [
+const STANDALONE: [Standalone; 9] = [
     Standalone {
         id: "project.language-servers.stop",
         title: n!("Stop language servers for this project"),
         detail: n!("Stop them now and do not start them again"),
         category: n!("Project · Language servers"),
         offered: |bench| language_servers_allowed(bench) == Some(true),
-        run: |bench, _, _| allow_language_servers(bench, false),
+        run: |bench, window, cx| allow_language_servers(bench, false, window, cx),
     },
     Standalone {
         id: "project.language-servers.allow",
@@ -103,7 +108,7 @@ const STANDALONE: [Standalone; 8] = [
         detail: n!("Start them when you open a file here"),
         category: n!("Project · Language servers"),
         offered: |bench| language_servers_allowed(bench) == Some(false),
-        run: |bench, _, _| allow_language_servers(bench, true),
+        run: |bench, window, cx| allow_language_servers(bench, true, window, cx),
     },
     Standalone {
         id: "support.diagnostics",
@@ -112,6 +117,16 @@ const STANDALONE: [Standalone; 8] = [
         category: n!("Support"),
         offered: |_| true,
         run: |bench, _, cx| crate::screens::experience::open_diagnostics(bench, cx),
+    },
+    Standalone {
+        id: "support.report-bug",
+        title: n!("Report a bug"),
+        detail: n!("Write it, read it over as GitHub will show it, then file it"),
+        category: n!("Support"),
+        offered: |_| true,
+        run: |bench, window, cx| {
+            crate::screens::bug_report::open(bench, Default::default(), window, cx)
+        },
     },
     Standalone {
         id: "support.whats-new",

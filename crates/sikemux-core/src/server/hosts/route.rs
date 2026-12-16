@@ -33,7 +33,7 @@ use super::super::names::Worker;
 use super::super::roster::{self, Reach};
 use super::super::{inbox, Core, CoreError, CoreResult};
 use super::calls::{self as asks, params_of, HostAsk};
-use super::team::{Foreign, Role, Said};
+use super::team::{Foreign, Role, Said, Tree};
 use super::{ask, call, call_id, goes_now, name_of, post, Failed, Sending};
 
 const ASK_WAIT: Duration = Duration::from_secs(30);
@@ -80,11 +80,17 @@ fn watchers(core: &Core, agent_id: &str) -> HashSet<String> {
 /// The host the lead at the top of `agent_id`'s team runs on, when that is
 /// another host.
 pub(crate) fn lead_host(core: &Core, agent_id: &str) -> Option<String> {
+    lead_remote(core, agent_id).map(|(host, _)| host)
+}
+
+/// The host and agent id of the lead at the top of `agent_id`'s team, when that
+/// lead runs on another host.
+pub(crate) fn lead_remote(core: &Core, agent_id: &str) -> Option<(String, String)> {
     let mut current = agent_id.to_owned();
     for _ in 0..MAX_CHAIN {
         let parent = core.names().get(&current)?.parent?;
         if let Some(foreign) = core.hosts().team.get(&parent) {
-            return (foreign.role == Role::Lead).then_some(foreign.host);
+            return (foreign.role == Role::Lead).then_some((foreign.host, foreign.agent_id));
         }
         current = parent;
     }
@@ -282,12 +288,50 @@ fn tell(
     });
 }
 
-/// An agent here was closed: a lead on another host that has no other worker here goes. Its
-/// checkout's record stays while this host keeps the session it ran, so its lead can reopen it.
+/// Removes a linked-host worker's checkout directory (including build output like `target/`).
+pub(super) fn remove_worker_tree(tree: &Tree) {
+    if tree.workspace_sync {
+        super::workspace_sync::remove_workspace_tree(tree);
+    } else {
+        super::super::worktree::remove(&tree.repo, &tree.path, &tree.branch);
+    }
+}
+
+fn tree_used_by_others(core: &Core, path: &std::path::Path, except: &str) -> bool {
+    let open = core.open_agents();
+    let other_tree =
+        core.hosts().team.trees().into_iter().any(|tree| {
+            tree.agent_id != except && open.contains(&tree.agent_id) && tree.path == path
+        });
+    if other_tree {
+        return true;
+    }
+    core.workspaces()
+        .agent_ids()
+        .into_iter()
+        .filter(|id| id != except)
+        .filter_map(|id| core.workspaces().agent(&id))
+        .any(|agent| {
+            agent.cwd.starts_with(path)
+                || agent
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|wt| wt.path.starts_with(path))
+        })
+}
+
+/// An agent here was closed: delete its own worker worktree (including `target/`), and drop a
+/// lead on another host that has no other worker here.
 fn local_gone(core: &Core, agent_id: &str) {
-    core.hosts()
-        .team
-        .retain_trees(|tree| core.names().ran_session(&tree.agent_id).is_some());
+    if let Some(tree) = core.hosts().team.remove_tree(agent_id) {
+        if !tree_used_by_others(core, &tree.path, agent_id) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || remove_worker_tree(&tree));
+            } else {
+                remove_worker_tree(&tree);
+            }
+        }
+    }
     let Some(lead) = core.names().get(agent_id).and_then(|named| named.parent) else {
         return;
     };
@@ -353,6 +397,13 @@ fn hear(core: &Core, agent_id: &str, status: AgentStatus, said: Option<Said>) {
 }
 
 pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> CoreResult<Value> {
+    let closed = params.kind == Happened::Gone.kind();
+    if closed
+        && core.hosts().peers.host(&params.agent_id).as_deref() == Some(host)
+        && core.hosts().peers.forget(&params.agent_id)
+    {
+        core.changed(What::Agents);
+    }
     let Some(foreign) = core
         .hosts()
         .team
@@ -366,11 +417,35 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
         ASLEEP | SHOWN => None,
         kind => Happened::of(kind),
     };
-    let closed = params.kind == Happened::Gone.kind();
     if params.said.is_none() && happened.is_some() {
         core.hosts().team.update(&foreign.agent_id, |foreign| {
             foreign.active_at = Some(epoch_ms());
         });
+    }
+    let auth_expired = params.said.as_ref().is_some_and(|said| {
+        said.items.iter().any(|item| {
+            item.kind == InboxKind::SignIn
+                || (item.kind == InboxKind::Failed
+                    && (super::machine::is_auth_expired_error(&item.heading)
+                        || item
+                            .about
+                            .as_deref()
+                            .is_some_and(super::machine::is_auth_expired_error)))
+        })
+    });
+    if auth_expired {
+        core.hosts()
+            .machines
+            .mark_auth_expired(host, &foreign.cli, epoch_ms());
+        if let Some(core_arc) = core.arc() {
+            super::machine::ask_status(&core_arc, host);
+        }
+    } else if happened == Some(Happened::Done)
+        && core.hosts().machines.clear_auth_expired(host, &foreign.cli)
+    {
+        if let Some(core_arc) = core.arc() {
+            super::machine::ask_status(&core_arc, host);
+        }
     }
     hear(core, &foreign.agent_id, params.status, params.said);
     if let Some(happened) = happened {
@@ -396,6 +471,7 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
         }
         let leads = foreign.role == Role::Lead && leads_here(core, &foreign.agent_id, None);
         if closed && !leads {
+            core.hosts().peers.forget(&foreign.agent_id);
             core.hosts().team.close(&foreign.agent_id);
             pin(core);
         }
@@ -410,6 +486,15 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
 pub(crate) fn resync(core: &Arc<Core>, host: &str) {
     let foreign = core.hosts().team.on(host);
     if foreign.is_empty() {
+        post(
+            core,
+            host,
+            Sending::new(
+                asks::Team::METHOD,
+                params_of::<asks::Team>(&TeamParams { agents: Vec::new() }),
+            )
+            .keyed("team".to_owned()),
+        );
         return;
     }
     let (core, host) = (core.clone(), host.to_owned());
@@ -550,13 +635,17 @@ pub(super) struct TeamParams {
 /// What `host` says its agents of shared teams are doing. Those it no longer
 /// lists have stopped running there.
 pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResult<Value> {
+    let on_host = core.hosts().team.on(host);
+    if on_host.is_empty() {
+        return Ok(Value::Null);
+    }
     let present: HashMap<String, (AgentStatus, Option<Said>)> = params
         .agents
         .into_iter()
         .map(|standing| (standing.agent_id, (standing.status, standing.said)))
         .collect();
     let was_away = core.hosts().take_told_away(host);
-    for foreign in core.hosts().team.on(host) {
+    for foreign in on_host {
         match present.get(&foreign.agent_id) {
             None if foreign.pending.is_some() => {}
             Some((status, said)) => {
@@ -568,6 +657,7 @@ pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResu
                     Happened::Gone.kind(),
                     &foreign.agent_id,
                 );
+                core.hosts().peers.forget(&foreign.agent_id);
                 core.hosts().team.close(&foreign.agent_id);
                 if foreign.role == Role::Lead
                     && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
@@ -803,6 +893,18 @@ pub(super) async fn deliver_here(
             &carried.cli,
         );
     }
+    if carried.kind == MessageKind::Report && !carried.cli.is_empty() {
+        if super::machine::is_failure_report_with_auth_expired(&carried.text) {
+            core.hosts()
+                .machines
+                .mark_auth_expired(host, &carried.cli, epoch_ms());
+            super::machine::ask_status(core, host);
+        } else if !super::machine::is_failure_report(&carried.text)
+            && core.hosts().machines.clear_auth_expired(host, &carried.cli)
+        {
+            super::machine::ask_status(core, host);
+        }
+    }
     let host = (teammate || !answer_copy).then(|| name_of(core, host));
     messages::from_host(core, host.as_deref(), carried, landed).await
 }
@@ -856,7 +958,32 @@ pub(crate) async fn close(
     agent_id: &str,
 ) -> Result<String, String> {
     let (name, _) = ask_about::<asks::Close>(core, caller, agent_id, "closed").await?;
+    close_local_foreign(core, &[agent_id.to_owned()]);
     Ok(name)
+}
+
+fn close_local_foreign(core: &Core, agent_ids: &[String]) {
+    let mut changed = false;
+    for agent_id in agent_ids {
+        changed |= core.hosts().peers.forget(agent_id);
+        let leads =
+            core.hosts().team.get(agent_id).is_some_and(|foreign| {
+                foreign.role == Role::Lead && leads_here(core, agent_id, None)
+            });
+        if leads {
+            continue;
+        }
+        if let Some(worker) = core.hosts().team.close(agent_id) {
+            core.harness()
+                .note_agent(&worker.project, Happened::Gone.kind(), agent_id);
+            changed = true;
+        }
+    }
+    if changed {
+        pin(core);
+        core.changed(What::Agents);
+        super::changed(core);
+    }
 }
 
 /// Stops the turn of `agent_id`, an agent on another host that `caller` leads. Answers the agent
@@ -905,10 +1032,26 @@ pub(super) struct CloseParams {
 }
 
 pub(super) fn close_here(core: &Core, host: &str, params: CloseParams) -> CoreResult<Value> {
-    if !led_from(core, host, &params) {
+    let in_workspace = core.workspaces().agent(&params.agent_id).is_some();
+    let open = in_workspace || core.open_agents().contains(&params.agent_id);
+    if open {
+        if !led_from(core, host, &params) {
+            return Err("only the agent's lead may close it".into());
+        }
+        if in_workspace {
+            super::super::workspace::close(core, &[params.agent_id])?;
+        } else {
+            super::super::base::agents_gone(core, &[&params.agent_id]);
+            core.names().settle(core.open_agents());
+        }
+        return Ok(Value::Null);
+    }
+    let known = core.names().get(&params.agent_id).is_some()
+        || !core.names().leads_of(&params.agent_id).is_empty();
+    if known && !roster::started_by(core, &params.agent_id, &params.caller) {
         return Err("only the agent's lead may close it".into());
     }
-    super::super::workspace::close(core, &[params.agent_id])?;
+    closed(core, &[&params.agent_id]);
     Ok(Value::Null)
 }
 
@@ -1212,15 +1355,7 @@ pub(crate) async fn act(
             Failed::Refused(why) | Failed::NotLinked(why) => CoreError::from(why),
         })?;
     if let Some(workers) = workers {
-        for agent_id in workers {
-            if let Some(worker) = core.hosts().team.close(&agent_id) {
-                core.harness()
-                    .note_agent(&worker.project, Happened::Gone.kind(), &agent_id);
-            }
-        }
-        pin(core);
-        core.changed(What::Agents);
-        super::changed(core);
+        close_local_foreign(core, &workers);
     }
     Ok(answered)
 }
@@ -1337,193 +1472,5 @@ pub(super) fn pass_on_here(
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::{json, Value};
-    use sikemux_view::inbox::{AgentShown, RemoteAgent};
-    use sikemux_view::workspace::AgentFace;
-    use sikemux_wire::protocol::{AgentGroup, AgentStatus};
-
-    use super::{heard, Foreign, HappenedParams, Role, Said, Standing, SHOWN};
-    use crate::server::inbox::shown_here;
-
-    /// What a row says only of the host that made it, so the host showing a teammate's row
-    /// says its own.
-    const HOST_OWN: [&str; 4] = ["project", "projectName", "session", "lead"];
-
-    /// A row with every field set to something a client would draw. A field added to
-    /// `AgentShown` has to be given here, and then has to cross hosts below.
-    fn local_row() -> AgentShown {
-        AgentShown {
-            agent_id: "agent-1".into(),
-            chief: true,
-            name: Some("Otter".into()),
-            cli: "claude".into(),
-            title: "Fix the login flake".into(),
-            titled: true,
-            session: Some(7),
-            status: AgentStatus::Working,
-            group: AgentGroup::Working,
-            label: "Working".into(),
-            turn: Some(
-                serde_json::from_value(json!({ "state": "working", "since": 5, "on": "Tests" }))
-                    .expect("a turn"),
-            ),
-            unread: true,
-            subagents: 2,
-            tasks: 3,
-            busy: true,
-            failed: true,
-            background: true,
-            active_at: Some(11),
-            started_at: Some(17),
-            next_trigger: Some(12),
-            triggers: 4,
-            line: Some(sikemux_view::inbox::InLine {
-                what: "cargo test".into(),
-                place: 2,
-                expected_ms: Some(13),
-                by: None,
-            }),
-            called_at: Some(14),
-            face: Some(AgentFace {
-                pack: "buddies".into(),
-                shape: "mochi".into(),
-                color: 1,
-                view_box: "0 0 24 24".into(),
-            }),
-            lead: Some("lead-there".into()),
-            project: Some("/there/widget".into()),
-            project_name: Some("widget there".into()),
-            reconnecting: Some(2),
-            snoozed_until: Some(15),
-            settled_at: Some(16),
-            tags: vec!["urgent".into()],
-            proof: Some(sikemux_view::proof::ProofBadge {
-                state: sikemux_view::proof::ProofState::Verified,
-                tier: sikemux_view::proof::RiskTier::Standard,
-                kind: sikemux_view::proof::ProofKind::RustCheck,
-                label: "cargo check".into(),
-                passed: 1,
-                failed: 0,
-                ran_at: 18,
-                commit: Some("abc1234".into()),
-                receipt_id: Some(1),
-            }),
-        }
-    }
-
-    fn worker() -> Foreign {
-        Foreign {
-            agent_id: "agent-1".into(),
-            host: "host-key".into(),
-            name: "Otter".into(),
-            cli: "claude".into(),
-            project: "widget".into(),
-            parent: Some("lead".into()),
-            role: Role::Worker,
-            status: AgentStatus::Starting,
-            said: None,
-            active_at: None,
-            last_heard: None,
-            repo: None,
-            landed: None,
-            landed_head: None,
-            branch: None,
-            pending: None,
-        }
-    }
-
-    fn said(shown: &AgentShown) -> Said {
-        Said {
-            shown: shown.clone(),
-            items: Vec::new(),
-            attentions: Vec::new(),
-        }
-    }
-
-    fn fields(value: &impl serde::Serialize) -> serde_json::Map<String, Value> {
-        match serde_json::to_value(value).expect("json") {
-            Value::Object(fields) => fields,
-            other => panic!("not an object: {other}"),
-        }
-    }
-
-    /// The row of `foreign` as this host's clients get it.
-    fn remote_row(foreign: &Foreign) -> serde_json::Map<String, Value> {
-        fields(&RemoteAgent {
-            shown: shown_here(foreign, Some("widget".into()), || "Claude".into()),
-            host: "studio".into(),
-            host_id: foreign.host.clone(),
-            reachable: true,
-            last_heard: None,
-            pressure_hint: None,
-        })
-    }
-
-    fn assert_shows_all(local: &AgentShown, remote: &serde_json::Map<String, Value>) {
-        let local = fields(local);
-        for (field, value) in &local {
-            assert!(
-                !matches!(value, Value::Null | Value::Bool(false))
-                    && value.as_u64() != Some(0)
-                    && value.as_array().is_none_or(|list| !list.is_empty()),
-                "the test's row leaves `{field}` empty, so it does not show whether it crosses hosts"
-            );
-            if HOST_OWN.contains(&field.as_str()) {
-                continue;
-            }
-            assert_eq!(
-                remote.get(field),
-                Some(value),
-                "a local agent's row shows `{field}`, and the row of the same agent on a linked host does not"
-            );
-        }
-    }
-
-    #[test]
-    fn an_agent_on_a_linked_host_shows_every_field_a_local_one_does() {
-        let local = local_row();
-
-        let sent = serde_json::to_value(HappenedParams {
-            agent_id: local.agent_id.clone(),
-            kind: SHOWN.into(),
-            status: local.status,
-            said: Some(said(&local)),
-        })
-        .expect("json");
-        let got: HappenedParams = serde_json::from_value(sent).expect("the report");
-        let mut foreign = worker();
-        heard(&mut foreign, got.status, got.said);
-        assert_shows_all(&local, &remote_row(&foreign));
-
-        let sent = serde_json::to_value(Standing {
-            agent_id: local.agent_id.clone(),
-            status: local.status,
-            said: Some(said(&local)),
-        })
-        .expect("json");
-        let got: Standing = serde_json::from_value(sent).expect("the standing");
-        let mut foreign = worker();
-        heard(&mut foreign, got.status, got.said);
-        assert_shows_all(&local, &remote_row(&foreign));
-    }
-
-    #[test]
-    fn its_row_is_in_the_project_here_and_off_its_hosts_terminal_and_team() {
-        let mut foreign = worker();
-        heard(&mut foreign, AgentStatus::Working, Some(said(&local_row())));
-        let shown = shown_here(&foreign, Some("widget".into()), || "Claude".into());
-        assert_eq!(shown.project.as_deref(), Some("widget"));
-        assert_eq!(shown.project_name.as_deref(), Some("widget"));
-        assert_eq!(shown.session, None);
-        assert_eq!(shown.lead.as_deref(), Some("lead"));
-    }
-
-    #[test]
-    fn a_worker_its_host_has_not_shown_yet_stands_in_as_a_row() {
-        let shown = shown_here(&worker(), Some("widget".into()), || "Claude".into());
-        assert_eq!(shown.name.as_deref(), Some("Otter"));
-        assert_eq!(shown.title, "Claude");
-        assert_eq!(shown.status, AgentStatus::Starting);
-    }
-}
+#[path = "route_tests.rs"]
+mod tests;

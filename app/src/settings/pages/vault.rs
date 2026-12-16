@@ -12,6 +12,7 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ParentElement, PathPromptOptions, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window,
 };
+use sikemux_accounts as accounts;
 use sikemux_calls::call;
 use sikemux_calls::vault::{
     VaultAuditEntry, VaultAuditLogParams, VaultCategory, VaultDeleteParams, VaultDocumentInput,
@@ -19,7 +20,6 @@ use sikemux_calls::vault::{
     VaultGetParams, VaultListParams, VaultScope, VaultSource, VaultStageDocumentParams,
     VaultUpsertParams,
 };
-use sikemux_corekit::accounts;
 
 use crate::core::Target;
 use crate::icons::Icon;

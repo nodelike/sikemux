@@ -73,6 +73,13 @@ impl AgentSpec {
             env.insert("PATH".into(), path);
         }
         env.extend(crate::custom_agents::env_for(&self.provider));
+        if self.provider == "antigravity" {
+            if let Some((name, value)) =
+                crate::agent_accounts::antigravity::file_store(self.config_path.as_deref())
+            {
+                env.insert(name.into(), value.into());
+            }
+        }
         env.extend(providers);
         AgentLaunch {
             program,

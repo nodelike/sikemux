@@ -33,12 +33,6 @@ public struct VideoStreamFrameWriters {
 public extension VideoStreamTransport {
   func frameWriters(for codec: VideoStreamCodec) -> VideoStreamFrameWriters {
     switch self {
-    case .fmp4:
-      let writer = FMP4FrameWriter(codec: codec)
-      return VideoStreamFrameWriters(frameWriter: writer, timedMetadataWriter: writer)
-    case .mpegts:
-      let writer = MPEGTSFrameWriter(codec: codec)
-      return VideoStreamFrameWriters(frameWriter: writer, timedMetadataWriter: writer)
     case .annexB:
       return VideoStreamFrameWriters(frameWriter: AnnexBFrameWriter(codec: codec), timedMetadataWriter: nil)
     }
@@ -46,8 +40,6 @@ public extension VideoStreamTransport {
 }
 
 public extension VideoStreamFormat {
-  /// Fresh writers for one stream in this format. Only the compressed-video transports carry a
-  /// metadata channel.
   func frameWriters() -> VideoStreamFrameWriters {
     switch self {
     case let .compressedVideo(codec, transport):
@@ -56,8 +48,6 @@ public extension VideoStreamFormat {
       return VideoStreamFrameWriters(frameWriter: MJPEGFrameWriter(), timedMetadataWriter: nil)
     case .minicap:
       return VideoStreamFrameWriters(frameWriter: MinicapFrameWriter(), timedMetadataWriter: nil)
-    case .bgra:
-      return VideoStreamFrameWriters(frameWriter: BGRAFrameWriter(), timedMetadataWriter: nil)
     }
   }
 }

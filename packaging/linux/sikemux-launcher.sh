@@ -12,6 +12,24 @@ esac
 SYS_DIR="${SIKEMUX_SYSTEM_DIR:-/usr/lib/sikemux}"
 OVR_DIR="${SIKEMUX_OVERLAY_DIR:-/usr/local/lib/sikemux/current}"
 
+if [ -n "${APPDIR:-}" ] && [ "${GIO_MODULE_DIR:-}" = "$APPDIR/usr/lib/gio/modules" ]; then
+  _appdir_prefix="$APPDIR/usr/share:/usr/share:"
+  case "${XDG_DATA_DIRS:-}" in
+    "$_appdir_prefix"*)
+      _xdg="${XDG_DATA_DIRS#"$_appdir_prefix"}"
+      if [ -n "$_xdg" ]; then
+        export XDG_DATA_DIRS="$_xdg"
+      else
+        unset XDG_DATA_DIRS
+      fi
+      ;;
+  esac
+  unset _appdir_prefix _xdg APPDIR GDK_BACKEND GDK_PIXBUF_MODULE_FILE GIO_MODULE_DIR \
+    GI_TYPELIB_PATH GSETTINGS_SCHEMA_DIR GST_PLUGIN_PATH_1_0 GST_PLUGIN_SCANNER_1_0 \
+    GST_PLUGIN_SYSTEM_PATH_1_0 GST_PTP_HELPER_1_0 GST_REGISTRY_REUSE_PLUGIN_SCANNER \
+    GTK_DATA_PREFIX GTK_EXE_PREFIX GTK_IM_MODULE_FILE GTK_PATH GTK_THEME
+fi
+
 # Returns 0 if semver $1 > semver $2, 1 otherwise.
 semver_gt() {
   a=$1

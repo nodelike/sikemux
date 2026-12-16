@@ -56,6 +56,8 @@ pub struct State {
     pub cli_busy: bool,
     /// Whether About shows what usage and crash reports send.
     pub whats_sent: bool,
+    /// Whether About is waiting on a manual update check.
+    pub checking_update: bool,
 }
 
 /// Changes what the pages keep while Settings are open, and draws them again.

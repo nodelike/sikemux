@@ -4,6 +4,8 @@
 //! is what the message sends: the agent or chat for the core to describe (an earlier
 //! chat the core opens again first), the file as a path.
 
+use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +17,6 @@ use gpui_kit::{
     px, App, AppContext, Context, Focusable, IntoElement, ScrollHandle, SharedString, Styled, Task,
     Window,
 };
-use sikemux_agents::skills::Skill;
 use sikemux_calls::call;
 use sikemux_calls::codehost::CodeHostProjectParams;
 use sikemux_calls::codehost::TrackedContextParams;
@@ -25,17 +26,21 @@ use sikemux_calls::saved::SessionSearchParams;
 use sikemux_calls::stash::ShownStashItem;
 use sikemux_plugin_api::codehost::{TrackedItem, TrackedKind};
 use sikemux_plugin_api::FailureCategory;
+use sikemux_view::skills::Skill;
 use sikemux_view::workspace::ProjectInfo;
 use sikemux_wire::protocol::{ChatContext, PermissionMode};
 
 use super::Composing;
+use crate::agents::rows::AgentRow;
 use crate::drag::DraggedChat;
 use crate::icons::Icon;
 use crate::ui::{self, DockMenu, DockRow, DockScope};
 use crate::workbench::Workbench;
-use sikemux_view::chat::{AGENT_URI, EARLIER_URI, SKILL_URI};
+use sikemux_view::chat::{SentSpan, AGENT_URI, EARLIER_URI, SKILL_URI};
+use sikemux_view::sent::SentNames;
 
 const SHOWN: usize = 8;
+const MATES_SHOWN: usize = 200;
 const COMMANDS_SHOWN: usize = 10;
 const STASH_SHOWN: usize = 8;
 pub(crate) const AGENT: &str = "agent:";
@@ -77,7 +82,7 @@ impl Own {
 }
 
 /// A word the caret is at the end of that starts with one of the menu's triggers.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Typed {
     trigger: char,
     /// Where the word starts, in bytes.
@@ -87,21 +92,75 @@ struct Typed {
 
 fn typed(text: &str, caret: usize) -> Option<Typed> {
     let before = text.get(..caret)?;
-    let start = before
+    let word_start = before
         .char_indices()
         .rfind(|(_, ch)| ch.is_whitespace())
         .map_or(0, |(at, ch)| at + ch.len_utf8());
-    let (head, word) = before.split_at_checked(start)?;
-    let mut word = word.chars();
-    let trigger = word
+    let word = before.get(word_start..)?;
+    let offset = word
+        .char_indices()
+        .find(|(_, ch)| !matches!(ch, '(' | '[' | '{' | '"' | '\'' | '*' | '_'))
+        .map(|(at, _)| at)?;
+    let mut start = word_start + offset;
+    let mut slice = before.get(start..)?;
+    if let Some((slash_at, _)) = slice.char_indices().rfind(|(_, ch)| *ch == '/') {
+        let after_slash = slice.get(slash_at + 1..)?;
+        if after_slash.starts_with('@') && slice.starts_with('@') {
+            start += slash_at + 1;
+            slice = after_slash;
+        }
+    }
+    let (head, rest) = before.split_at_checked(start)?;
+    debug_assert_eq!(rest, slice);
+    let mut chars = rest.chars();
+    let trigger = chars
         .next()
         .filter(|first| matches!(first, '@' | '+' | '/' | '#' | '!' | '&' | '$'))
         .filter(|&first| first != '/' || head.trim().is_empty())?;
     Some(Typed {
         trigger,
         start,
-        needle: word.as_str().to_owned(),
+        needle: chars.as_str().to_owned(),
     })
+}
+
+/// Whether `name` matches a typed `@` query by full prefix or any word-start prefix.
+pub(crate) fn matches_mention_query(name: &str, needle: &str) -> bool {
+    let query = needle.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    lower.starts_with(&query)
+        || lower
+            .split_whitespace()
+            .any(|word| word.starts_with(&query))
+}
+
+/// Canonical context URI carried by a draft agent, earlier chat, or skill token.
+fn context_uri(id: &str) -> Option<String> {
+    if let Some(agent) = id.strip_prefix(AGENT) {
+        return Some(format!("{AGENT_URI}{agent}"));
+    }
+    if let Some(chat) = id.strip_prefix(EARLIER) {
+        return Some(format!("{EARLIER_URI}{chat}"));
+    }
+    if let Some(skill) = id.strip_prefix(SKILL) {
+        return Some(format!("{SKILL_URI}{skill}"));
+    }
+    None
+}
+
+pub(crate) fn contains_mention(text: &str, written: &str) -> bool {
+    sikemux_view::sent::contains_token(text, written)
+}
+
+pub(crate) fn find_mention_ranges(text: &str, written: &str) -> Vec<Range<usize>> {
+    sikemux_view::sent::find_token_ranges(text, written)
+}
+
+pub(crate) fn resolve_sent_spans(text: &str, names: SentNames<'_>) -> Vec<SentSpan> {
+    sikemux_view::sent::sent_spans(text, names)
 }
 
 /// The word the person is writing in `draft`; a pill's own words are not one.
@@ -220,6 +279,8 @@ fn tracked_empty(
 pub struct Menu {
     typed: Typed,
     choices: Rc<[Choice]>,
+    /// Total matching items behind `choices` (may exceed `STASH_SHOWN` for Stash).
+    total: usize,
     selected: usize,
     /// What the menu says while it has no choices, where that depends on more than the trigger.
     empty: Option<SharedString>,
@@ -227,15 +288,16 @@ pub struct Menu {
     pinned: bool,
     /// The stash items that were new when the tray opened.
     fresh: Rc<[String]>,
-    /// Where the tray's rows are scrolled, so the keys keep the picked one in sight.
+    /// Where the menu's rows are scrolled, so the keys keep the picked one in sight.
     scroll: ScrollHandle,
     _ranking: Option<Task<()>>,
 }
 
-/// The Stash's tray as the menu holds it: its items, the one picked, those new when it opened,
-/// and what was typed after `&`.
+/// The Stash's tray as the menu holds it: its items, total matching count, the one picked,
+/// those new when it opened, and what was typed after `&`.
 pub struct Tray<'a> {
     pub items: Vec<&'a ShownStashItem>,
+    pub total: usize,
     pub selected: usize,
     pub fresh: &'a [String],
     pub needle: &'a str,
@@ -246,6 +308,20 @@ impl Menu {
     /// Whether the caret is still at the end of the word the menu was made for.
     pub fn answers(&self, draft: &TextareaState) -> bool {
         self.pinned || writing(draft).as_ref() == Some(&self.typed)
+    }
+
+    /// Updates an open Stash menu's choices, total count, fresh badges, and selection clamp.
+    fn refresh_stash(&mut self, choices: Rc<[Choice]>, total: usize, live_ids: &HashSet<String>) {
+        self.choices = choices;
+        self.total = total;
+        self.selected = self.selected.min(self.choices.len().saturating_sub(1));
+        self.fresh = self
+            .fresh
+            .iter()
+            .filter(|id| live_ids.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
     }
 
     /// The Stash's tray, when the menu is it.
@@ -259,6 +335,7 @@ impl Menu {
                     _ => None,
                 })
                 .collect(),
+            total: self.total,
             selected: self.selected,
             fresh: &self.fresh,
             needle: &self.typed.needle,
@@ -294,19 +371,7 @@ impl Composing {
                 if !paths.iter().any(|held| held == path) {
                     paths.push(path.to_owned());
                 }
-            } else if let Some(uri) = token
-                .id()
-                .strip_prefix(AGENT)
-                .map(|agent| format!("{AGENT_URI}{agent}"))
-                .or_else(|| {
-                    let chat = token.id().strip_prefix(EARLIER)?;
-                    Some(format!("{EARLIER_URI}{chat}"))
-                })
-                .or_else(|| {
-                    let skill = token.id().strip_prefix(SKILL)?;
-                    Some(format!("{SKILL_URI}{skill}"))
-                })
-            {
+            } else if let Some(uri) = context_uri(token.id().as_ref()) {
                 if !context.iter().any(|item: &ChatContext| item.uri == uri) {
                     context.push(ChatContext {
                         uri,
@@ -349,32 +414,82 @@ impl Workbench {
         self.redraw_composer(agent, cx);
     }
 
+    fn stash_choices(&self, needle: &str) -> (Rc<[Choice]>, usize) {
+        let stash = crate::stash::Stash::of(self);
+        let fresh = stash.new_items();
+        let (mut new, old): (Vec<&ShownStashItem>, Vec<&ShownStashItem>) = stash
+            .items
+            .iter()
+            .filter(|shown| crate::stash::matches(&shown.item, needle))
+            .partition(|item| fresh.contains(item));
+        new.extend(old);
+        let total = new.len();
+        let choices = new
+            .into_iter()
+            .take(STASH_SHOWN)
+            .map(|item| Choice::Stashed(Box::new(item.clone())))
+            .collect::<Vec<_>>()
+            .into();
+        (choices, total)
+    }
+
+    /// Refreshes any open `&` Stash popover/tray whenever the stash list changes so rows and the
+    /// `STASH N` count reflect takes, removals, optimistic additions, and `Read::Stash` live.
+    pub fn refresh_stash_trays(&mut self, cx: &mut Context<Self>) {
+        let open: Vec<(String, String)> = self
+            .composers()
+            .filter_map(|(owner, composing)| {
+                let typed = &composing.menu.as_ref()?.typed;
+                (typed.trigger == '&').then(|| (owner.to_owned(), typed.needle.clone()))
+            })
+            .collect();
+        if !open.is_empty() {
+            let live_ids: HashSet<String> = crate::stash::Stash::of(self)
+                .items
+                .iter()
+                .map(|shown| shown.item.id.clone())
+                .collect();
+            for (agent, needle) in open {
+                let (choices, total) = self.stash_choices(&needle);
+                if let Some(menu) = self
+                    .composing_mut(&agent)
+                    .and_then(|composing| composing.menu.as_mut())
+                {
+                    menu.refresh_stash(choices, total, &live_ids);
+                    self.redraw_composer(&agent, cx);
+                }
+            }
+        }
+        self.redraw_composers(cx);
+        self.parts.redraw(&self.parts.stage, cx);
+    }
+
     fn menu(&mut self, agent: &str, typed: Typed, cx: &mut Context<Self>) -> Menu {
         let needle = typed.needle.to_lowercase();
-        let choices: Rc<[Choice]> = match typed.trigger {
-            '@' => self.mates(agent, &needle).into(),
-            '$' => self.skill_choices(agent, &typed.needle).into(),
-            '/' => self.commands(agent, &needle).into(),
+        let (choices, total): (Rc<[Choice]>, usize) = match typed.trigger {
+            '@' => {
+                let c: Rc<[Choice]> = self.mates(agent, &needle).into();
+                let n = c.len();
+                (c, n)
+            }
+            '$' => {
+                let c: Rc<[Choice]> = self.skill_choices(agent, &typed.needle).into();
+                let n = c.len();
+                (c, n)
+            }
+            '/' => {
+                let c: Rc<[Choice]> = self.commands(agent, &needle).into();
+                let n = c.len();
+                (c, n)
+            }
             '#' | '!' => {
                 let tracked = self.tracked_of(agent);
-                tracked_choices(tracked, typed.trigger, &typed.needle).into()
+                let c: Rc<[Choice]> = tracked_choices(tracked, typed.trigger, &typed.needle).into();
+                let n = c.len();
+                (c, n)
             }
-            '&' => {
-                let stash = crate::stash::Stash::of(self);
-                let fresh = stash.new_items();
-                let (mut new, old): (Vec<&ShownStashItem>, Vec<&ShownStashItem>) = stash
-                    .items
-                    .iter()
-                    .filter(|shown| crate::stash::matches(&shown.item, &typed.needle))
-                    .partition(|item| fresh.contains(item));
-                new.extend(old);
-                new.into_iter()
-                    .take(STASH_SHOWN)
-                    .map(|item| Choice::Stashed(Box::new(item.clone())))
-                    .collect::<Vec<_>>()
-                    .into()
-            }
-            _ => Rc::from(Vec::new()),
+            '&' => self.stash_choices(&typed.needle),
+            _ => (Rc::from(Vec::new()), 0),
         };
         let ranking = match typed.trigger {
             '+' => Some(self.rank_entries(agent, typed.needle.clone(), cx)),
@@ -401,6 +516,7 @@ impl Workbench {
         Menu {
             typed,
             choices,
+            total,
             selected: 0,
             empty,
             pinned: false,
@@ -660,20 +776,7 @@ impl Workbench {
 
     fn mates(&self, agent: &str, needle: &str) -> Vec<Choice> {
         let agent = self.written_to(agent);
-        (self.nameable_by(agent).into_iter())
-            .filter_map(|(project, row)| {
-                let mate = (row.name.clone())
-                    .filter(|mate| row.id != agent && mate.to_lowercase().starts_with(needle))?;
-                Some(Choice::Mate {
-                    id: row.id,
-                    name: mate,
-                    title: row.titled.then_some(row.title),
-                    project,
-                    provider: row.provider,
-                })
-            })
-            .take(SHOWN)
-            .collect()
+        ranked_mates(agent, needle, self.nameable_by(agent))
     }
 
     /// Asks the core for the closed agents the person named and the earlier chats that
@@ -712,6 +815,7 @@ impl Workbench {
         let closed = target.request_typed::<call::ClosedAgents>(ClosedAgentsParams {
             cwd: PathBuf::from(&cwd),
         });
+        let raw_needle = needle.clone();
         let wanted = needle.trim().to_lowercase();
         let search = (!wanted.is_empty()).then(|| {
             let params = SessionSearchParams {
@@ -728,7 +832,10 @@ impl Workbench {
                 this.update(cx, |bench: &mut Workbench, cx| {
                     let menu = bench
                         .composing_mut(&agent)
-                        .and_then(|composing| composing.menu.as_mut());
+                        .and_then(|composing| composing.menu.as_mut())
+                        .filter(|menu| {
+                            menu.typed.trigger == '@' && menu.typed.needle == raw_needle
+                        });
                     if let Some(menu) = menu.filter(|_| !choices.is_empty()) {
                         menu.choices = menu.choices.iter().cloned().chain(choices).collect();
                         bench.redraw_composer(&agent, cx);
@@ -739,7 +846,7 @@ impl Workbench {
             let closed = closed.await.unwrap_or_default();
             let named: Vec<Choice> = closed
                 .into_iter()
-                .filter(|closed| closed.name.to_lowercase().starts_with(&wanted))
+                .filter(|closed| matches_mention_query(&closed.name, &wanted))
                 .take(SHOWN)
                 .map(|closed| Choice::Earlier {
                     cli: closed.provider,
@@ -973,8 +1080,18 @@ impl Workbench {
             Choice::Stashed(shown) => Some(shown.item.id.clone()),
             _ => None,
         };
+        if let Some(id) = stashed
+            .as_deref()
+            .filter(|id| crate::stash::is_pending_id(id))
+        {
+            let _ = id;
+            if let Some(composing) = self.composing_mut(agent) {
+                composing.menu = Some(menu);
+            }
+            return self.redraw_composer(agent, cx);
+        }
         if let Some(id) = stashed.clone().filter(|_| menu.pinned) {
-            self.add_from_stash(agent, vec![id], cx);
+            self.add_from_stash(agent, vec![id], window, cx);
             return self.redraw_composer(agent, cx);
         }
         if let (Choice::Tracked(item), Some(project)) = (&choice, &project) {
@@ -1088,7 +1205,7 @@ impl Workbench {
             }
         });
         if let Some(id) = stashed {
-            self.add_from_stash(agent, vec![id], cx);
+            self.add_from_stash(agent, vec![id], window, cx);
         }
         self.redraw_composer(agent, cx);
     }
@@ -1124,6 +1241,85 @@ fn ranked_entries(needle: &str, files: &Arc<Vec<String>>) -> Vec<Choice> {
             path: entry.path,
             folder: entry.folder,
         })
+        .collect()
+}
+
+/// Matches an open agent against what was typed after `@`: exact/prefix agent name first,
+/// then `<agent>:<project>` / `<agent>/<project>`, then project name exact/prefix/substring.
+fn mate_rank(name: &str, project: &str, needle: &str) -> Option<u8> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let name = name.to_lowercase();
+    let project = project.to_lowercase();
+    if name == needle {
+        return Some(0);
+    }
+    if name.starts_with(needle) {
+        return Some(1);
+    }
+    if let Some((agent_q, project_q)) = needle.split_once([':', '/']) {
+        let agent_ok = agent_q.is_empty() || matches_mention_query(&name, agent_q);
+        let project_ok = project_q.is_empty() || project.contains(project_q);
+        if agent_ok && project_ok {
+            let exact_agent = !agent_q.is_empty() && name == agent_q;
+            let exact_project = !project_q.is_empty() && project == project_q;
+            let prefix_project = !project_q.is_empty() && project.starts_with(project_q);
+            return Some(match (exact_agent, exact_project, prefix_project) {
+                (true, true, _) => 0,
+                (false, true, _) => 1,
+                (true, false, true) => 2,
+                (false, false, true) => 3,
+                (true, false, false) => 4,
+                (false, false, false) => 5,
+            });
+        }
+        return None;
+    }
+    if name.split_whitespace().any(|word| word.starts_with(needle)) {
+        return Some(2);
+    }
+    if project == needle {
+        return Some(3);
+    }
+    if project.starts_with(needle) {
+        return Some(4);
+    }
+    if project.contains(needle) {
+        return Some(5);
+    }
+    None
+}
+
+fn ranked_mates(agent: &str, needle: &str, nameable: Vec<(String, AgentRow)>) -> Vec<Choice> {
+    let needle = needle.trim().to_lowercase();
+    let mut seen = HashSet::new();
+    let mut ranked: Vec<((u8, usize), Choice)> = nameable
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (project, row))| {
+            if row.id == agent || !seen.insert(row.id.clone()) {
+                return None;
+            }
+            let mate = row.name?;
+            let rank = mate_rank(&mate, &project, &needle)?;
+            Some((
+                (rank, index),
+                Choice::Mate {
+                    id: row.id,
+                    name: mate,
+                    title: row.titled.then_some(row.title),
+                    project,
+                    provider: row.provider,
+                },
+            ))
+        })
+        .collect();
+    ranked.sort_by_key(|(key, _)| *key);
+    ranked
+        .into_iter()
+        .take(MATES_SHOWN)
+        .map(|(_, choice)| choice)
         .collect()
 }
 
@@ -1383,6 +1579,530 @@ pub fn dock(
     });
     let rows: Vec<DockRow> = rows.collect();
     Some(headed(
-        DockMenu::new(rows, menu.selected).found(menu.typed.needle.clone()),
+        DockMenu::new(rows, menu.selected)
+            .found(menu.typed.needle.clone())
+            .scroll(menu.scroll.clone()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hosts::Place;
+    use gpui_kit::base::input::InputContent;
+    use sikemux_view::chat::{SentChipKind, SentContext, WOKEN_URI};
+    use sikemux_view::sent::{is_token_boundary, SentSpanAnchor};
+    use sikemux_wire::protocol::{AgentGroup, AgentStatus};
+
+    fn fake_row(id: &str, name: Option<&str>, project: &str, chief: bool) -> (String, AgentRow) {
+        (
+            project.to_owned(),
+            AgentRow {
+                id: id.to_owned(),
+                provider: "claude".to_owned(),
+                title: name.unwrap_or("Untitled").to_owned(),
+                name: name.map(str::to_owned),
+                titled: false,
+                status: AgentStatus::Idle,
+                subagents: 0,
+                tasks: 0,
+                project: project.to_owned(),
+                face: None,
+                group: AgentGroup::Idle,
+                busy: false,
+                background: false,
+                active_at: 0,
+                started_at: None,
+                next_trigger: None,
+                triggers: 0,
+                line: None,
+                called_at: None,
+                lead: None,
+                place: Place::This,
+                reachable: true,
+                pressure_hint: None,
+                snoozed_until: None,
+                settled_at: None,
+                turn: None,
+                chief,
+                tags: Vec::new(),
+                urgency: 0,
+                activity: 0,
+            },
+        )
+    }
+
+    fn mate_ids(choices: &[Choice]) -> Vec<(&str, &str, &str)> {
+        choices
+            .iter()
+            .filter_map(|choice| match choice {
+                Choice::Mate {
+                    id, name, project, ..
+                } => Some((id.as_str(), name.as_str(), project.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn all_chiefs_beyond_eight_projects_appear_for_prefix_and_empty_query() {
+        let projects = [
+            "sikemux",
+            "alpha",
+            "beta",
+            "gamma",
+            "delta",
+            "epsilon",
+            "zeta",
+            "eta",
+            "theta",
+            "iota",
+            "kappa",
+            "moodboard-studio",
+            "academy-mobile",
+            "marketingiq",
+            "swishx",
+        ];
+        let mut nameable: Vec<(String, AgentRow)> = projects
+            .iter()
+            .enumerate()
+            .map(|(i, project)| fake_row(&format!("chief-{i}"), Some("Chief"), project, true))
+            .collect();
+        nameable.push(fake_row("self-worker", Some("Worker"), "sikemux", false));
+
+        let by_prefix = ranked_mates("self-worker", "chie", nameable.clone());
+        let found = mate_ids(&by_prefix);
+        assert_eq!(found.len(), 15);
+        assert_eq!(found[0], ("chief-0", "Chief", "sikemux"));
+        for expected in [
+            "moodboard-studio",
+            "academy-mobile",
+            "marketingiq",
+            "swishx",
+        ] {
+            assert!(
+                found
+                    .iter()
+                    .any(|&(_, name, project)| name == "Chief" && project == expected),
+                "expected @Chief in {expected} to appear in mention menu"
+            );
+        }
+
+        let all = ranked_mates("self-worker", "", nameable);
+        assert_eq!(all.len(), 15);
+    }
+
+    #[test]
+    fn project_name_and_qualified_queries_find_and_rank_cleanly() {
+        let nameable = vec![
+            fake_row("c-sike", Some("Chief"), "sikemux", true),
+            fake_row("c-front", Some("Chief"), "sikemux-front", true),
+            fake_row("w-moody", Some("Moody"), "other", false),
+            fake_row("c-my-mood", Some("Chief"), "my-moodboard", true),
+            fake_row("c-mood", Some("Chief"), "moodboard-studio", true),
+            fake_row("w-mood", Some("Designer"), "moodboard-studio", false),
+            fake_row("c-mood", Some("Chief"), "moodboard-studio", true),
+        ];
+
+        // @moodboard finds moodboard-studio agents before substring my-moodboard, with no duplicates.
+        let moodboard = ranked_mates("self", "moodboard", nameable.clone());
+        assert_eq!(
+            mate_ids(&moodboard),
+            vec![
+                ("c-mood", "Chief", "moodboard-studio"),
+                ("w-mood", "Designer", "moodboard-studio"),
+                ("c-my-mood", "Chief", "my-moodboard"),
+            ]
+        );
+
+        // Agent-name prefix (@Moody) outranks project-name prefix (moodboard-studio),
+        // which outranks project-name substring (my-moodboard).
+        let mood = ranked_mates("self", "mood", nameable.clone());
+        assert_eq!(
+            mate_ids(&mood),
+            vec![
+                ("w-moody", "Moody", "other"),
+                ("c-mood", "Chief", "moodboard-studio"),
+                ("w-mood", "Designer", "moodboard-studio"),
+                ("c-my-mood", "Chief", "my-moodboard"),
+            ]
+        );
+
+        // Qualified <agent>:<project> and <agent>/<project> filter both agent and project.
+        let colon = ranked_mates("self", "chief:mood", nameable.clone());
+        assert_eq!(
+            mate_ids(&colon),
+            vec![
+                ("c-mood", "Chief", "moodboard-studio"),
+                ("c-my-mood", "Chief", "my-moodboard"),
+            ]
+        );
+        let slash = ranked_mates("self", "chief/mood", nameable.clone());
+        assert_eq!(mate_ids(&slash), mate_ids(&colon));
+
+        // Exact project name outranks project prefix.
+        let exact_proj = ranked_mates("self", "sikemux", nameable);
+        assert_eq!(
+            mate_ids(&exact_proj),
+            vec![
+                ("c-sike", "Chief", "sikemux"),
+                ("c-front", "Chief", "sikemux-front"),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_word_display_names_are_not_truncated_in_sent_spans() {
+        let context = [
+            SentContext::new(format!("{AGENT_URI}chief-1"), "@Chief on throne".to_owned()),
+            SentContext::new(
+                format!("{WOKEN_URI}eng-2"),
+                "@Platform Eng · Deploy train".to_owned(),
+            ),
+            SentContext::new(
+                format!("{AGENT_URI}priya-3"),
+                "@Priya Nair is an agent in another project, core, not the person.".to_owned(),
+            ),
+        ];
+        let text = "Ask @Chief on throne, (@Platform Eng), and @Priya Nair.";
+        let spans = resolve_sent_spans(
+            text,
+            SentNames {
+                context: &context,
+                ..Default::default()
+            },
+        );
+        let chips: Vec<(&str, SentChipKind, Option<&str>)> = spans
+            .iter()
+            .filter_map(|span| {
+                let chip = span.chip.as_ref()?;
+                Some((span.text.as_str(), chip.kind, chip.carried.as_deref()))
+            })
+            .collect();
+        assert_eq!(
+            chips,
+            vec![
+                (
+                    "@Chief on throne",
+                    SentChipKind::Agent,
+                    Some("sikemux://agent/chief-1"),
+                ),
+                (
+                    "@Platform Eng",
+                    SentChipKind::Agent,
+                    Some("sikemux://woken/eng-2"),
+                ),
+                (
+                    "@Priya Nair",
+                    SentChipKind::Agent,
+                    Some("sikemux://agent/priya-3"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn trailing_punctuation_and_chained_mentions_keep_exact_boundaries() {
+        let agents = [
+            ("Chief on throne".to_owned(), "chief".to_owned()),
+            ("Robin".to_owned(), "robin".to_owned()),
+        ];
+        let text =
+            "(@Chief on throne), @Chief on throne's fix! _@Robin_? @Chief on throne/@Robin: done.";
+        let spans = resolve_sent_spans(
+            text,
+            SentNames {
+                agents: &agents,
+                ..Default::default()
+            },
+        );
+        let matched: Vec<&str> = spans
+            .iter()
+            .filter(|span| span.chip.is_some())
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(
+            matched,
+            vec![
+                "@Chief on throne",
+                "@Chief on throne",
+                "@Robin",
+                "@Chief on throne",
+                "@Robin",
+            ]
+        );
+        let rebuilt: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(rebuilt, text);
+    }
+
+    #[test]
+    fn boundary_checks_reject_emails_domains_and_longer_identifiers() {
+        let text = "email@Robin.com @Robin.com @Robinson @Robin2 @Robin_2 @Robin-bot user_@Robin foo-@Robin @Robin/pkg node_modules/@Robin @Platform Engineer";
+        assert!(!contains_mention(text, "@Robin"));
+        assert!(!contains_mention(text, "@Platform Eng"));
+        assert!(find_mention_ranges(text, "@Robin").is_empty());
+
+        let mixed = "email@Robin.com and @Robinson, but ping @Robin and (@Robin).";
+        let ranges = find_mention_ranges(mixed, "@Robin");
+        let hits: Vec<Option<&str>> = ranges
+            .iter()
+            .map(|range| mixed.get(range.clone()))
+            .collect();
+        assert_eq!(hits, vec![Some("@Robin"), Some("@Robin")]);
+        assert_eq!(ranges, vec![40..46, 52..58]);
+        assert!(is_token_boundary(mixed, 40, 46));
+        assert!(!is_token_boundary(mixed, 5, 11));
+        assert!(!is_token_boundary(mixed, 20, 26));
+    }
+
+    #[test]
+    fn anchored_spans_from_draft_tokens_disambiguate_nature_worker_collisions() {
+        let raw = "  🚀 Ask @Robin and @Chief on throne!  ";
+        let robin_at = raw.find("@Robin").expect("@Robin");
+        let chief_at = raw.find("@Chief on throne").expect("@Chief on throne");
+        let content = InputContent::new(raw)
+            .with_token(
+                robin_at..robin_at + "@Robin".len(),
+                InlineToken::new(format!("{AGENT}explicit-robin"), "@Robin"),
+            )
+            .expect("robin token")
+            .with_token(
+                chief_at..chief_at + "@Chief on throne".len(),
+                InlineToken::new(format!("{AGENT}chief-1"), "@Chief on throne"),
+            )
+            .expect("chief token");
+
+        let leading = raw.len() - raw.trim_start().len();
+        let trimmed = raw.trim();
+        let anchors: Vec<SentSpanAnchor> = content
+            .tokens()
+            .iter()
+            .filter_map(|span| {
+                let uri = context_uri(span.token().id().as_ref())?;
+                Some(SentSpanAnchor {
+                    start: span.range().start - leading,
+                    end: span.range().end - leading,
+                    uri,
+                })
+            })
+            .collect();
+        assert_eq!(anchors.len(), 2);
+        assert_eq!(
+            trimmed.get(anchors[0].start..anchors[0].end),
+            Some("@Robin")
+        );
+        assert_eq!(anchors[0].uri, "sikemux://agent/explicit-robin");
+        assert_eq!(
+            trimmed.get(anchors[1].start..anchors[1].end),
+            Some("@Chief on throne")
+        );
+        assert_eq!(anchors[1].uri, "sikemux://agent/chief-1");
+
+        // Even with a colliding ambient NATURE worker named Robin and a shorter Chief,
+        // the anchored byte ranges bind directly to the explicit URIs.
+        let spans = resolve_sent_spans(
+            trimmed,
+            SentNames {
+                context: &[
+                    SentContext::new(format!("{AGENT_URI}explicit-robin"), "@Robin".to_owned()),
+                    SentContext::new(format!("{AGENT_URI}chief-1"), "@Chief on throne".to_owned()),
+                ],
+                agents: &[
+                    ("Robin".to_owned(), "nature-robin".to_owned()),
+                    ("Chief".to_owned(), "ambient-chief".to_owned()),
+                ],
+                anchors: &anchors,
+                ..Default::default()
+            },
+        );
+        let carried: Vec<(&str, &str)> = spans
+            .iter()
+            .filter_map(|span| {
+                let uri = span.chip.as_ref()?.carried.as_deref()?;
+                Some((span.text.as_str(), uri))
+            })
+            .collect();
+        assert_eq!(
+            carried,
+            vec![
+                ("@Robin", "sikemux://agent/explicit-robin"),
+                ("@Chief on throne", "sikemux://agent/chief-1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn current_project_stays_first_and_self_is_excluded() {
+        // `nameable_by` always delivers the current project's rows first.
+        let nameable = vec![
+            fake_row("own-chief", Some("Chief"), "sikemux", true),
+            fake_row("own-self", Some("Suzi"), "sikemux", false),
+            fake_row("own-peer", Some("Naobito"), "sikemux", false),
+            fake_row("other-chief", Some("Chief"), "moodboard-studio", true),
+            fake_row("other-suzi", Some("Suzi"), "moodboard-studio", false),
+            fake_row("unnamed", None, "sikemux", false),
+        ];
+
+        let chiefs = ranked_mates("own-self", "chief", nameable.clone());
+        assert_eq!(
+            mate_ids(&chiefs),
+            vec![
+                ("own-chief", "Chief", "sikemux"),
+                ("other-chief", "Chief", "moodboard-studio"),
+            ]
+        );
+
+        let all = ranked_mates("own-self", "", nameable.clone());
+        assert_eq!(
+            mate_ids(&all),
+            vec![
+                ("own-chief", "Chief", "sikemux"),
+                ("own-peer", "Naobito", "sikemux"),
+                ("other-chief", "Chief", "moodboard-studio"),
+                ("other-suzi", "Suzi", "moodboard-studio"),
+            ]
+        );
+
+        let by_own_project = ranked_mates("own-self", "sikemux", nameable.clone());
+        assert_eq!(
+            mate_ids(&by_own_project),
+            vec![
+                ("own-chief", "Chief", "sikemux"),
+                ("own-peer", "Naobito", "sikemux"),
+            ]
+        );
+
+        let self_name = ranked_mates("own-self", "suzi", nameable);
+        assert_eq!(
+            mate_ids(&self_name),
+            vec![("other-suzi", "Suzi", "moodboard-studio")]
+        );
+    }
+
+    #[test]
+    fn typed_trigger_handles_opening_punctuation_and_rejects_emails_or_midline_slash() {
+        assert_eq!(
+            typed("(@Chi", 5),
+            Some(Typed {
+                trigger: '@',
+                start: 1,
+                needle: "Chi".to_owned(),
+            })
+        );
+        assert_eq!(
+            typed("(_@Plat", 7),
+            Some(Typed {
+                trigger: '@',
+                start: 2,
+                needle: "Plat".to_owned(),
+            })
+        );
+        assert_eq!(
+            typed("@Azuma/@Swe", 11),
+            Some(Typed {
+                trigger: '@',
+                start: 7,
+                needle: "Swe".to_owned(),
+            })
+        );
+        assert_eq!(typed("email@Robin", 11), None);
+        assert_eq!(typed("node_modules/@scope", 19), None);
+        assert_eq!(typed("(/side", 6), None);
+        assert_eq!(
+            typed("  /side", 7),
+            Some(Typed {
+                trigger: '/',
+                start: 2,
+                needle: "side".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn mention_query_matches_multi_word_names_on_word_boundaries() {
+        assert!(matches_mention_query("Chief on throne", "chief"));
+        assert!(matches_mention_query("Chief on throne", "throne"));
+        assert!(matches_mention_query("Platform Eng", "eng"));
+        assert!(!matches_mention_query("Robin", "bin"));
+
+        let nameable = vec![
+            fake_row("chief-1", Some("Chief on throne"), "sikemux", true),
+            fake_row("eng-2", Some("Platform Eng"), "core", false),
+        ];
+        assert_eq!(
+            mate_ids(&ranked_mates("self", "throne", nameable.clone())),
+            vec![("chief-1", "Chief on throne", "sikemux")]
+        );
+        assert_eq!(
+            mate_ids(&ranked_mates("self", "throne:sike", nameable)),
+            vec![("chief-1", "Chief on throne", "sikemux")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod stash_tray_tests {
+    use super::*;
+    use sikemux_accounts::protocol::{StashItem, StashKind};
+
+    fn stash_choice(id: &str) -> Choice {
+        Choice::Stashed(Box::new(ShownStashItem {
+            item: StashItem {
+                id: id.to_owned(),
+                kind: StashKind::Prompt,
+                url: None,
+                text: Some(format!("prompt {id}")),
+                note: None,
+                name: None,
+                mime: None,
+                size: None,
+                preview: None,
+                links: None,
+                attachments: None,
+                target: None,
+                from_device: None,
+                created_at: "2026-12-16T02:00:00Z".to_owned(),
+                taken_at: None,
+            },
+            title: format!("prompt {id}"),
+            fresh: true,
+            links: None,
+            words: Some(format!("prompt {id}")),
+        }))
+    }
+
+    #[test]
+    fn open_stash_tray_refreshes_rows_total_count_selection_and_fresh_live() {
+        let mut menu = Menu {
+            typed: Typed {
+                trigger: '&',
+                start: 0,
+                needle: String::new(),
+            },
+            choices: vec![stash_choice("s1"), stash_choice("s2"), stash_choice("s3")].into(),
+            total: 10,
+            selected: 2,
+            empty: None,
+            pinned: true,
+            fresh: vec!["s1".to_owned(), "s2".to_owned()].into(),
+            scroll: ScrollHandle::new(),
+            _ranking: None,
+        };
+
+        // Taking s1 removes it immediately from the open tray, decrements total (10 -> 9),
+        // clamps selection (2 -> 1), and drops s1 from fresh badges.
+        let live: HashSet<String> = ["s2", "s3"].into_iter().map(str::to_owned).collect();
+        menu.refresh_stash(
+            vec![stash_choice("s2"), stash_choice("s3")].into(),
+            9,
+            &live,
+        );
+
+        let tray = menu.tray().expect("stash tray");
+        let ids: Vec<&str> = tray.items.iter().map(|i| i.item.id.as_str()).collect();
+        assert_eq!(ids, vec!["s2", "s3"]);
+        assert_eq!(tray.total, 9);
+        assert_eq!(tray.selected, 1);
+        assert_eq!(tray.fresh, &["s2".to_owned()]);
+    }
 }

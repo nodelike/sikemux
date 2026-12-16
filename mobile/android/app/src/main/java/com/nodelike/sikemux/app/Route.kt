@@ -15,6 +15,12 @@ sealed interface Route {
         val pendingFind: FoundLine? = null,
     ) : Route
 
+    data class Terminal(
+        val core: String,
+        val session: Long,
+        val title: String,
+    ) : Route
+
     data class NewChat(
         val core: String? = null,
         val projectId: String? = null,

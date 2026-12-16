@@ -12,7 +12,9 @@ use std::sync::Arc;
 use crate::server::connection::blocking;
 use crate::server::workspace::{new_agent, LauncherId};
 use crate::server::{display, Core, CoreError, CoreResult};
-use sikemux_view::chat::{AGENT_URI, EARLIER_URI, SKILL_URI, WOKEN_URI};
+use sikemux_view::chat::{
+    is_media_reply_uri, AGENT_URI, ARTIFACT_URI, EARLIER_URI, REPLY_URI, SKILL_URI, WOKEN_URI,
+};
 use sikemux_view::workspace::WorkspaceAgent;
 use sikemux_wire::protocol::{ChatContext, ChatState};
 
@@ -159,6 +161,18 @@ async fn woken(
 pub fn fill(core: &Core, caller: &str, context: &mut Vec<ChatContext>) {
     let mut named = false;
     context.retain_mut(|item| {
+        if let Some(id) = item.uri.strip_prefix(ARTIFACT_URI) {
+            if let Some(enriched) =
+                (core.chat_above().artifact_context)(core, id, &item.title, &item.text)
+            {
+                item.text = enriched;
+            }
+            return true;
+        }
+        if is_media_reply_uri(&item.uri) {
+            enrich_media_reply(core, caller, item);
+            return true;
+        }
         if !item.text.is_empty() {
             return true;
         }
@@ -186,6 +200,68 @@ pub fn fill(core: &Core, caller: &str, context: &mut Vec<ChatContext>) {
     });
     if named {
         core.changed(What::Agents);
+    }
+}
+
+fn enrich_media_reply(core: &Core, caller: &str, item: &mut ChatContext) {
+    let append_line = |text: &mut String, line: &str| {
+        if text.lines().any(|existing| existing.trim() == line) {
+            return;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line);
+    };
+    let fragment = item
+        .uri
+        .strip_prefix(REPLY_URI)
+        .and_then(|rest| rest.split_once('#'))
+        .map(|(_, fragment)| fragment);
+    if let Some(shown) = fragment.and_then(|frag| frag.strip_prefix("media:shown:")) {
+        let picture_id = shown.rsplit_once(':').map_or(shown, |(_, id)| id);
+        if let Some(path) = (core.chat_above().turn_picture_path)(core, picture_id) {
+            if item.text.trim().is_empty() {
+                let title = item.title.trim();
+                let head = if title.is_empty() {
+                    "Inline media"
+                } else {
+                    title
+                };
+                item.text = format!("{head}\nPicture ID: {picture_id}");
+            }
+            append_line(&mut item.text, &format!("File: {}", path.display()));
+        }
+    }
+    let source = item
+        .text
+        .lines()
+        .find_map(|line| line.strip_prefix("Source: ").map(str::trim))
+        .map(str::to_owned);
+    if let Some(source) = source {
+        let resolved = if source.starts_with("file://") {
+            url::Url::parse(&source)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+        } else if !source.contains("://") && !source.starts_with("data:") {
+            let path = std::path::Path::new(&source);
+            if path.is_absolute() {
+                None
+            } else {
+                core.workspaces().agent(caller).and_then(|agent| {
+                    let joined = std::path::Path::new(&agent.cwd).join(path);
+                    joined.exists().then_some(joined)
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(path) = resolved {
+            append_line(&mut item.text, &format!("File: {}", path.display()));
+        }
+    }
+    if item.text.trim().is_empty() && !item.title.trim().is_empty() {
+        item.text = item.title.trim().to_owned();
     }
 }
 

@@ -78,6 +78,8 @@ pub struct RemoteAbove {
     pub account_changed: fn(&Core),
     /// A newer release is looked for soon.
     pub check_updates_soon: fn(&Core),
+    /// This host left the account: what it kept of the person's own vault goes.
+    pub vault_left: fn(&Core),
     /// Each plugin's sign-ins for the vault, with the folder the plugin keeps them in.
     pub vault_books: fn(&Core) -> Vec<VaultBook>,
     /// The account said these things happened; the stash and the mods take what is theirs.

@@ -1,7 +1,6 @@
-//! What the core is built on that knows nothing of a running core: its accounts client, the
-//! protocol its command line speaks, tasks, releases and the small helpers they share.
+//! What the core is built on that knows nothing of a running core: the
+//! protocol its command line speaks, releases, themes, and the small helpers they share.
 
-pub mod accounts;
 pub mod android_sdk;
 pub mod backoff;
 pub mod build;
@@ -15,11 +14,9 @@ pub mod host_update;
 pub mod join;
 pub mod lines;
 pub mod lock;
-pub mod peer;
 pub mod push;
 pub mod release_feed;
 pub mod releases;
-pub mod tasks;
 pub mod text;
 pub mod themes;
 pub mod timeout;

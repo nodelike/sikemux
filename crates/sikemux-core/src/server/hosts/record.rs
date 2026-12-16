@@ -25,17 +25,11 @@ use super::outbox::Post;
 use super::{ask, name_of, Failed, ASK_WAIT};
 
 /// The calls from the app that change a project's record.
-pub(crate) const APP_WRITES: [&str; 12] = [
-    "boardAdd",
-    "boardAddTicket",
+pub(crate) const APP_WRITES: [&str; 6] = [
     "boardUpdate",
-    "boardRemove",
     "boardSettings",
-    "boardAuditEvery",
-    "boardAuditNow",
     "overruleDecision",
     "undoOverrule",
-    "boardDecide",
     "shareProject",
     "unshareProject",
 ];

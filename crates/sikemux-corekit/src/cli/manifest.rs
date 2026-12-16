@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 use sikemux_base::cli::protocol::{RESOURCES_OFFER, SETUP_OFFER};
 
-pub const TOOLS: &str = include_str!("../../../../tools/tools.json");
-pub const GUIDE: &str = include_str!("../../../../tools/SIKEMUX_GUIDE.md");
+pub static TOOLS: &str = include_str!("../../../../tools/tools.json");
+pub static GUIDE: &str = include_str!("../../../../tools/SIKEMUX_GUIDE.md");
 pub const GATEWAY_CALL: &str = "call";
 /// Top hot tools whose compact parameter signatures are inlined in gateway instructions so
 /// models avoid extra `guide` round-trips and schema-mismatch retries.
@@ -118,16 +118,16 @@ pub fn built_in_tool_names() -> &'static [String] {
 
 pub fn instructions_for(guide: &str, simulator: bool) -> String {
     let mut instructions = format!(
-        "Sikemux runs the project and desk browser. Call `{guide}` when unsure of parameters or topics; habits live in editable `sikemux-workflows`.\n\
-         - Processes & waits: use `process_start` for dev servers, builds, and watchers (project-only: never cd or pass outside paths). For waits >1 min, set `trigger_add` and end turn; never sleep or poll.\n\
-         - Browser, auth & visuals: use `browser_navigate`/`browser_drive` on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault_list`/`vault_fill` (passwords + TOTP) first; open CLI auth URLs in `browser_navigate` (`desktop_drive` only for external-only sessions). Use `page_show` artifacts (`.md`, or `page_preview` -> `page_show` for `.html`) + brief summary for plans, specs, proposals, audits, reports, walkthroughs, mockups; keep standalone images (`![caption](/abs/path.png)`, never raw paths or `page_show`) and `mermaid`/`dbml`/`<details>` inline.\n\
+        "Sikemux runs the project and desk browser. Call `{guide}` for parameters/topics; habits live in editable `sikemux-workflows`.\n\
+         - Processes & waits: use `process` (`start`) for servers, builds, watchers (project-only: never cd or outside paths). For waits >1 min, call `trigger` (`add`) and end turn; never sleep/poll.\n\
+         - Browser, auth & visuals: use `browser` (`navigate`/`drive`) on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions). Use `page` (`show` `.md`, `preview` -> `show` `.html`) artifacts + brief summary for plans, specs, proposals, audits, reports, walkthroughs, mockups; link as `[title](sikemux://artifact/<id>)` (never bare id); keep standalone images (`![caption](/abs/path.png)`, never raw paths or `page` `show`) and `mermaid`/`dbml`/`<details>` inline.\n\
          - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never prose, never substitute another MCP/CLI/API). Manage skills only via `skills`.\n\
-         - Agents & Git boundary: reach Sikemux agents via `agent_*` (`@` prefix), never CLI SendMessage. Commit only via `git_commit`, never raw `git commit` or hand staging. On refusal, follow its error or report to the person; never bypass with raw git or cd.\n\
-         - Human & secret gates (never prose): missing secrets/details -> `vault_request` (after `vault_list`; never Settings -> Vault or pasted secrets); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or human choice -> `ask` (<=80 words, detail in page; lead, else person; end turn). Pass `tabId` on `ask` for live browser takeover; for disruptive local actions (quitting apps, commands), offer a choice to run it yourself."
+         - Agents & Git boundary: reach Sikemux agents via `agent` (`@` prefix), never CLI SendMessage. Commit only via `git_commit`, never raw `git commit` or hand staging. On refusal, follow its error or report to the person; never bypass with raw git/cd.\n\
+         - Human & secret gates (never prose): missing secrets/details -> `vault` (`request`, after `list`; never Settings -> Vault or pasted secrets); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or human choice -> `ask` (<=80 words, detail in page; lead, else person; end turn). Pass `tabId` on `ask` for live browser takeover after pre-filling known fields/checkboxes (reload stale CAPTCHA forms first); for disruptive local actions, offer a choice to run it yourself."
     );
     if simulator {
         instructions.push_str(
-            "\n- Mobile simulator: `sim attach` attaches iOS/Android live on your desk (never Simulator.app, `simctl`, or `adb install`). Read with `sim state`, act with `sim tap`/`type`/`swipe`, and install with `sim install`/`launch` (never `expo run`, `react-native run-*`, or `flutter run`).",
+            "\n- Mobile simulator: `sim` (`attach`) attaches iOS/Android live on your desk (never Simulator.app, `simctl`, or `adb install`). Read with `sim` (`state`), act with `sim` (`tap`/`type`/`swipe`), and install with `sim` (`install`/`launch`; never `expo run`, `react-native run-*`, or `flutter run`).",
         );
     }
     instructions
@@ -501,11 +501,10 @@ mod tests {
     #[test]
     fn instructions_enforce_auth_ladder_and_human_only_gates() {
         let text = instructions_for("guide", false);
-        assert!(text.contains("vault_list"), "{text}");
-        assert!(text.contains("vault_fill"), "{text}");
+        assert!(text.contains("`vault` (`list`/`fill`"), "{text}");
         assert!(text.contains("TOTP"), "{text}");
         assert!(
-            text.contains("CLI auth URLs in `browser_navigate`"),
+            text.contains("CLI auth URLs via `browser` (`navigate`"),
             "{text}"
         );
         assert!(text.contains("desktop_drive"), "{text}");
@@ -516,9 +515,31 @@ mod tests {
         assert!(text.contains("payment"), "{text}");
         assert!(text.contains("unexpected OAuth scope"), "{text}");
         assert!(text.contains("Pass `tabId` on `ask`"), "{text}");
+        assert!(
+            text.contains("pre-filling known fields/checkboxes"),
+            "{text}"
+        );
+        assert!(text.contains("reload stale CAPTCHA forms first"), "{text}");
         assert!(text.contains("offer a choice to run it yourself"), "{text}");
         assert!(text.contains("![caption](/abs/path.png)"), "{text}");
-        assert!(text.contains("never raw paths or `page_show`"), "{text}");
+        assert!(text.contains("never raw paths or `page` `show`"), "{text}");
+        for flat in [
+            "process_start",
+            "trigger_add",
+            "browser_navigate",
+            "browser_drive",
+            "vault_list",
+            "vault_fill",
+            "vault_request",
+            "page_show",
+            "page_preview",
+            "agent_*",
+        ] {
+            assert!(
+                !text.contains(flat),
+                "instructions must use canonical family syntax instead of flat name {flat}: {text}"
+            );
+        }
         assert!(!text.contains('—'), "no em dashes in instructions: {text}");
         assert!(
             text.split_whitespace().count() <= 265,

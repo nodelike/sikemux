@@ -201,6 +201,7 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
                         .children(crate::hosts::bar::set_up_offer(bench, cx))
                         .children(crate::team_presence::pile(bench, cx))
                         .children(crate::calls::chip(bench, cx))
+                        .child(crate::swarm::chip(bench, cx))
                         .child(crate::hosts::bar::devices(bench, cx))
                         .children(crate::overload::chip(bench, roomy, cx))
                         .children(battery_chip(bench, cx))
@@ -449,15 +450,7 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
                 .when(faded && edges.0, |strip| strip.child(fade(90.).left_0()))
                 .when(faded && edges.1, |strip| strip.child(fade(270.).right_0())),
         )
-        .child(
-            div().occlude().child(
-                IconButton::new("new-tab", Icon::Plus, t!("New tab"))
-                    .glyph(13.)
-                    .on_click(|_, window, cx| {
-                        crate::keymap::dispatch(actions::NewTab::ID, window, cx)
-                    }),
-            ),
-        )
+        .child(div().occlude().child(new_tab_button()))
         .child(
             canvas(
                 move |bounds, window, cx| roomed(bounds, window, cx),
@@ -467,6 +460,34 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
             .size_full(),
         )
         .into_any_element()
+}
+
+/// The bar's `+`: a menu of the two kinds of tab the bar holds, agents and terminals.
+fn new_tab_button() -> impl IntoElement {
+    let choices = [
+        (PaneKind::Agent, actions::NewChat::ID),
+        (PaneKind::Terminal, actions::NewTerminal::ID),
+    ];
+    ui::menu_button(
+        "new-tab-menu",
+        gpui_kit::Anchor::TopLeft,
+        IconButton::new("new-tab", Icon::Plus, t!("New tab")).glyph(13.),
+        move |mut popup, _, cx| {
+            for (kind, command) in choices {
+                let kind = crate::pane_kind::of(kind);
+                popup = popup.item(
+                    ui::MenuRow::new(kind.label)
+                        .icon(kind.icon)
+                        .when_some(crate::keymap::hint(command, cx), |row, keys| row.hint(keys))
+                        .item(cx)
+                        .on_click(move |_, window, cx| {
+                            crate::keymap::dispatch(command, window, cx)
+                        }),
+                );
+            }
+            popup
+        },
+    )
 }
 
 /// What the strip remembers between draws to move its tabs: those drawn last, for telling
@@ -609,7 +630,7 @@ fn strip_tab(
                 && bench
                     .editors
                     .read(cx)
-                    .is_dirty(&crate::editor::FileKey::new(bench.place(), target));
+                    .is_dirty(&crate::editor::FileKey::new(bench.place(), target), cx);
             let file_icon = (kind == PaneKind::Files)
                 .then(|| Path::new(target).file_name())
                 .flatten()
@@ -792,7 +813,7 @@ impl TabMenu {
                         !bench
                             .editors
                             .read(cx)
-                            .is_dirty(&crate::editor::FileKey::new(bench.place(), path)),
+                            .is_dirty(&crate::editor::FileKey::new(bench.place(), path), cx),
                     )),
                     _ => None,
                 })
@@ -842,7 +863,7 @@ impl TabMenu {
             let (strip, tab) = (strip.clone(), tab.clone());
             popup = popup.item(
                 PopupMenuItem::new(t!("Duplicate"))
-                    .icon(Icon::SquarePlus)
+                    .icon(Icon::CopyPlus)
                     .on_click(on_bench(&self.bench, move |bench, _| {
                         bench.duplicate_tab(&strip, &tab)
                     })),
@@ -1292,5 +1313,237 @@ mod tests {
             let buttons_middle = window_buttons_at().y.as_f32() + WINDOW_BUTTON_SIZE / 2.;
             assert_eq!(buttons_middle, tabs_top() + crate::ui::tab_height() / 2.);
         }
+    }
+
+    use gpui::{
+        size, Bounds, Entity, FocusHandle, Modifiers, Render, TestAppContext, VisualTestContext,
+    };
+    use gpui_kit::AppContext as _;
+    use serde_json::json;
+    use sikemux_view::device::DeviceView;
+    use tokio::sync::mpsc;
+
+    use crate::core::{Ask, Link, Update};
+    use crate::hosts::Place;
+
+    /// Stands in for the window's root: it holds the keys and keeps the commands it is sent.
+    struct Bar {
+        focus: FocusHandle,
+        ran: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for Bar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (chat, terminal) = (self.ran.clone(), self.ran.clone());
+            div()
+                .id("bar")
+                .track_focus(&self.focus)
+                .size_full()
+                .on_action(move |_: &actions::NewChat, _, _| chat.borrow_mut().push("agent"))
+                .on_action(move |_: &actions::NewTerminal, _, _| {
+                    terminal.borrow_mut().push("terminal")
+                })
+                .child(div().p(px(40.)).child(new_tab_button()))
+        }
+    }
+
+    fn drawn(window: &mut VisualTestContext, id: &str) -> Vec<Bounds<Pixels>> {
+        window.update(|window, _| {
+            gpui_base::test_support::snapshots(window)
+                .into_iter()
+                .filter(|element| element.visible())
+                .filter(|element| element.path().iter().any(|part| part.to_string() == id))
+                .map(|element| element.bounds())
+                .collect()
+        })
+    }
+
+    fn settle(window: &mut VisualTestContext) {
+        for _ in 0..3 {
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+        }
+    }
+
+    fn click(window: &mut VisualTestContext, id: &str) {
+        let at = drawn(window, id);
+        assert!(!at.is_empty(), "{id} is drawn");
+        window.simulate_click(at[0].center(), Modifiers::none());
+        settle(window);
+    }
+
+    fn link() -> (
+        Link,
+        mpsc::UnboundedSender<Update>,
+        mpsc::UnboundedReceiver<Ask>,
+    ) {
+        let (updates, from_core) = mpsc::unbounded_channel();
+        let (asks, asked) = mpsc::unbounded_channel();
+        let link = Link {
+            updates: from_core,
+            asks,
+        };
+        (link, updates, asked)
+    }
+
+    fn bar(cx: &mut TestAppContext) -> (&mut VisualTestContext, Rc<RefCell<Vec<&'static str>>>) {
+        let (link, _, _) = link();
+        let asks = link.asks;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+            crate::keymap::install(asks, cx);
+            crate::keymap::bind(&Default::default(), cx);
+        });
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let kept = ran.clone();
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bar = cx.new(|cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Bar { focus, ran: kept }
+            });
+            gpui_kit::base::Root::new(bar, window, cx)
+        });
+        window.simulate_resize(size(px(800.), px(600.)));
+        settle(window);
+        (window, ran)
+    }
+
+    fn open(window: &mut VisualTestContext) {
+        click(window, "new-tab");
+        assert_eq!(drawn(window, "Agent").len(), 1, "the menu offers an agent");
+        assert_eq!(
+            drawn(window, "Terminal").len(),
+            1,
+            "the menu offers a terminal"
+        );
+        for gone in [
+            "Browser",
+            "Simulator",
+            "Files",
+            "Changes",
+            "Devices",
+            "Swarm",
+            "Mod",
+        ] {
+            assert!(drawn(window, gone).is_empty(), "{gone} is not in the menu");
+        }
+    }
+
+    #[gpui::test]
+    fn plus_offers_an_agent_and_a_terminal_and_opens_each(cx: &mut TestAppContext) {
+        let (window, ran) = bar(cx);
+        open(window);
+        click(window, "Agent");
+        assert!(
+            drawn(window, "Agent").is_empty(),
+            "the menu closes once picked"
+        );
+        open(window);
+        click(window, "Terminal");
+        assert_eq!(*ran.borrow(), ["agent", "terminal"]);
+    }
+
+    #[gpui::test]
+    fn plus_menu_goes_by_keys_and_closes_on_escape_or_a_click_away(cx: &mut TestAppContext) {
+        let (window, ran) = bar(cx);
+        open(window);
+        window.simulate_keystrokes("escape");
+        settle(window);
+        assert!(drawn(window, "Agent").is_empty(), "escape closes the menu");
+
+        open(window);
+        window.simulate_click(point(px(700.), px(500.)), Modifiers::none());
+        settle(window);
+        assert!(
+            drawn(window, "Agent").is_empty(),
+            "a click away closes the menu"
+        );
+
+        open(window);
+        window.simulate_keystrokes("down down enter");
+        settle(window);
+        assert!(drawn(window, "Agent").is_empty(), "enter closes the menu");
+        assert_eq!(*ran.borrow(), ["terminal"]);
+    }
+
+    fn view_with_project() -> DeviceView {
+        let mut workspace = sikemux_view::workspace::Workspace::default();
+        workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "project-1",
+                "name": "sikemux",
+                "path": "/tmp/sikemux",
+                "createdAt": 1,
+            }))
+            .expect("project"),
+        );
+        workspace.launchers.push(
+            serde_json::from_value(json!({
+                "id": "claude",
+                "provider": "claude",
+                "label": "Claude",
+                "permissionMode": "auto",
+                "configOptions": null,
+            }))
+            .expect("launcher"),
+        );
+        DeviceView {
+            workspace,
+            sessions: Vec::new(),
+            chats: Vec::new(),
+            attentions: Vec::new(),
+            recent: Vec::new(),
+            inbox: Default::default(),
+            calls: Vec::new(),
+            now: Vec::new(),
+            pins: Vec::new(),
+            layout: Default::default(),
+            account: None,
+            face_style: Default::default(),
+            load: None,
+            alerts: Vec::new(),
+            updates: None,
+            chief_targets: Vec::new(),
+            host_kind: Default::default(),
+            attention: None,
+            swarm_safety: None,
+        }
+    }
+
+    #[gpui::test]
+    fn new_chat_starts_a_chat_with_no_picker_between(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let (link, updates, mut asked) = link();
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench: Entity<Workbench> = made.expect("workbench made");
+        window.simulate_resize(size(px(1200.), px(800.)));
+        updates
+            .send(Update::View(Place::This, Box::new(view_with_project())))
+            .expect("window listens");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        window.update(|window, cx| crate::keymap::dispatch(actions::NewChat::ID, window, cx));
+        settle(window);
+
+        let mut started = false;
+        while let Ok(ask) = asked.try_recv() {
+            started |= matches!(ask, Ask::StartChat(_));
+        }
+        assert!(started, "the chat starts at once");
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert!(bench.overlays.palette.is_none(), "no palette opens first");
+        });
     }
 }

@@ -21,8 +21,10 @@ mod join;
 mod link;
 mod listed;
 pub(crate) mod machine;
+pub(crate) mod mirror;
 pub mod open;
 mod outbox;
+pub(crate) mod pages;
 pub(crate) mod peers;
 pub(crate) mod place;
 pub(crate) mod probe;
@@ -32,9 +34,11 @@ pub(crate) mod rehome;
 pub(crate) mod reopen;
 pub(crate) mod route;
 pub(crate) mod search;
+pub(crate) mod space_blobs;
 pub(crate) mod spawn;
 pub(crate) mod team;
 pub mod transfer;
+pub(crate) mod workspace_sync;
 
 use crate::server::board_state::BoardParts;
 use crate::server::changed::ChangedCore;
@@ -69,7 +73,7 @@ use calls::HostAsk;
 pub use install::{AliasParams as HostAliasParams, SetUpWork, SetupEnded, SetupRow};
 pub(crate) use join::link_host;
 pub(crate) use link::{Failed, LINK_ALPN};
-pub(crate) use listed::{installed_from, rows};
+pub(crate) use listed::{rows, rows_for_peer};
 pub use listed::{HostRow, Reach as HostReach};
 pub(crate) use outbox::Sending;
 pub use probe::{Found as HostFound, Unanswered as HostUnanswered};
@@ -993,6 +997,7 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
     core.hosts().copies.reached(host);
     route::resync(core, host);
     tokio::task::spawn_blocking(machine::refresh_tools_cache);
+    core.hosts().machines.clear_host_auth_expired(host);
     machine::ask_status(core, host);
     spawn::settle_pending_on(core, host);
     route::ask_after_workers(core, host);
@@ -1031,9 +1036,12 @@ async fn answer_asks(core: Arc<Core>, host: String, connection: Connection) {
             let mut incoming = incoming;
             let method = std::mem::take(&mut incoming.method);
             let params = std::mem::take(&mut incoming.params);
-            if method == calls::PullCommits::METHOD {
-                match calls::pulled(&core, &host, &method, params) {
-                    Ok(path) => incoming.reply_body(&path).await,
+            if method == calls::PullCommits::METHOD
+                || method == calls::PullPage::METHOD
+                || method == calls::PullSpaceBlob::METHOD
+            {
+                match calls::pulled(&core, &host, &method, params).await {
+                    Ok(pulled) => incoming.reply_body(pulled.path()).await,
                     Err(refusal) => incoming.reply(Err(refusal)).await,
                 }
                 drop(slot);
@@ -1286,6 +1294,45 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
 }
 
+pub(crate) async fn freeze_peer(
+    core: &Arc<Core>,
+    host: &str,
+    params: super::swarm_safety::HostFreezeParams,
+    wait: Duration,
+) -> Result<Value, String> {
+    let payload = calls::params_of::<calls::FreezeSwarm>(&params);
+    tokio::time::timeout(
+        wait,
+        ask(core, host, calls::FreezeSwarm::METHOD, payload, None, wait),
+    )
+    .await
+    .map_err(|_| "Timed out waiting for linked host to freeze".to_owned())?
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn unfreeze_peer(
+    core: &Arc<Core>,
+    host: &str,
+    params: super::swarm_safety::HostUnfreezeParams,
+    wait: Duration,
+) -> Result<Value, String> {
+    let payload = calls::params_of::<calls::UnfreezeSwarm>(&params);
+    tokio::time::timeout(
+        wait,
+        ask(
+            core,
+            host,
+            calls::UnfreezeSwarm::METHOD,
+            payload,
+            None,
+            wait,
+        ),
+    )
+    .await
+    .map_err(|_| "Timed out waiting for linked host to unfreeze".to_owned())?
+    .map_err(|error| error.to_string())
+}
+
 /// The JSON a host answers a link ask with, from a core result.
 fn answered<T: Serialize>(result: CoreResult<T>) -> link::Answer {
     result
@@ -1319,6 +1366,7 @@ impl crate::server::part::Part for Hosts {
             on_wake(core, |core| &core.hosts().copies.wake, copies::share),
             on_wake(core, |core| &core.hosts().rows, route::tell_rows_soon),
             tokio::spawn(machine::refresh_loop(core.clone())),
+            tokio::spawn(mirror::gc_loop(core.clone())),
         ]
     }
 }

@@ -154,6 +154,19 @@ describe("stateless OAuth broker", () => {
       "OAUTH_BROKER_GOOGLE_CLIENT_ID and OAUTH_BROKER_GOOGLE_CLIENT_SECRET must be set together",
     ]);
 
+    const disabledProblems: string[] = [];
+    expect(
+      readOauthBroker(
+        {
+          OAUTH_BROKER_ENABLED: "false",
+          OAUTH_BROKER_FIGMA_CLIENT_ID: "fig-id",
+          OAUTH_BROKER_FIGMA_CLIENT_SECRET: "fig-secret",
+        },
+        disabledProblems,
+      ),
+    ).toEqual({});
+    expect(disabledProblems).toEqual([]);
+
     const broker = createOauthBroker(
       { asana: { clientId: "a-id", clientSecret: "a-sec" } },
       "https://api.sikemux.com",

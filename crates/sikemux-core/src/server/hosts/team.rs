@@ -18,6 +18,9 @@ use super::super::kept::Kept;
 const FILE: &str = "host-team.json";
 /// How many closed workers on linked hosts are kept, so their leads can reopen them there.
 const MAX_CLOSED: usize = 50;
+/// Lightweight `(worker_id, parent_id)` lineage kept beyond `MAX_CLOSED` so session artifact
+/// queries never lose closed remote workers once their full handoff record rolls off.
+const MAX_CLOSED_LEADS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +101,15 @@ pub(crate) struct Tree {
     pub lead_changes: Option<String>,
     /// The commit its work last went back to the lead at.
     pub sent: Option<String>,
+    /// True when this checkout is a non-git or 0-commit workspace snapshot rather than a git worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_sync: bool,
+    /// True when this workspace snapshot came from a 0-commit git repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_commit_git: bool,
+    /// Path to the JSON base manifest captured when this workspace snapshot was unpacked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_manifest: Option<PathBuf>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -108,6 +120,9 @@ struct Record {
     /// Workers on linked hosts that closed there, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed: Vec<Foreign>,
+    /// Lightweight `(worker_id, parent_id)` lineage for closed remote workers, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    closed_leads: Vec<(String, String)>,
 }
 
 pub(crate) struct Team {
@@ -136,6 +151,54 @@ impl Team {
         changed
     }
 
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase_str = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let rebase_path = |path: &Path| {
+            sikemux_process::files::rebase_project_path(
+                path,
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+        };
+        self.change(|record| {
+            for agent in record.agents.iter_mut().chain(&mut record.closed) {
+                if let Some(next) = rebase_str(&agent.project) {
+                    agent.project = next;
+                }
+                if let Some(repo) = agent.repo.as_mut() {
+                    if let Some(next) = rebase_path(repo) {
+                        *repo = next;
+                    }
+                }
+            }
+            for tree in &mut record.trees {
+                if let Some(next) = rebase_path(&tree.repo) {
+                    tree.repo = next;
+                }
+                if let Some(next) = rebase_path(&tree.path) {
+                    tree.path = next;
+                }
+            }
+        });
+    }
+
     pub(crate) fn get(&self, agent_id: &str) -> Option<Foreign> {
         self.record
             .locked()
@@ -145,8 +208,28 @@ impl Team {
             .cloned()
     }
 
+    pub(crate) fn get_any(&self, agent_id: &str) -> Option<Foreign> {
+        let record = self.record.locked();
+        record
+            .agents
+            .iter()
+            .chain(&record.closed)
+            .find(|agent| agent.agent_id == agent_id)
+            .cloned()
+    }
+
     pub(crate) fn all(&self) -> Vec<Foreign> {
         self.record.locked().agents.clone()
+    }
+
+    pub(crate) fn all_including_closed(&self) -> Vec<Foreign> {
+        let record = self.record.locked();
+        record
+            .agents
+            .iter()
+            .chain(&record.closed)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn ids(&self) -> HashSet<String> {
@@ -185,8 +268,38 @@ impl Team {
             record
                 .agents
                 .retain(|agent| agent.agent_id != foreign.agent_id);
+            if let Some(parent) = &foreign.parent {
+                record
+                    .closed_leads
+                    .retain(|(worker, _)| worker != &foreign.agent_id);
+                record
+                    .closed_leads
+                    .insert(0, (foreign.agent_id.clone(), parent.clone()));
+                record.closed_leads.truncate(MAX_CLOSED_LEADS);
+            }
             record.agents.push(foreign);
         });
+    }
+
+    /// All known `(worker_id, parent_id)` lineage edges across open, closed, and evicted remote
+    /// workers.
+    pub(crate) fn lead_edges(&self) -> Vec<(String, String)> {
+        let record = self.record.locked();
+        let mut seen = HashSet::new();
+        let mut edges = Vec::new();
+        for foreign in record.agents.iter().chain(record.closed.iter()) {
+            if let Some(parent) = &foreign.parent {
+                if seen.insert(foreign.agent_id.clone()) {
+                    edges.push((foreign.agent_id.clone(), parent.clone()));
+                }
+            }
+        }
+        for (worker, parent) in &record.closed_leads {
+            if seen.insert(worker.clone()) {
+                edges.push((worker.clone(), parent.clone()));
+            }
+        }
+        edges
     }
 
     pub(crate) fn remove(&self, agent_id: &str) -> Option<Foreign> {
@@ -205,6 +318,15 @@ impl Team {
             let index = (record.agents.iter()).position(|agent| agent.agent_id == agent_id)?;
             let gone = record.agents.remove(index);
             if gone.role == Role::Worker {
+                if let Some(parent) = &gone.parent {
+                    record
+                        .closed_leads
+                        .retain(|(worker, _)| worker != &gone.agent_id);
+                    record
+                        .closed_leads
+                        .insert(0, (gone.agent_id.clone(), parent.clone()));
+                    record.closed_leads.truncate(MAX_CLOSED_LEADS);
+                }
                 record
                     .closed
                     .retain(|closed| closed.agent_id != gone.agent_id);
@@ -276,6 +398,10 @@ impl Team {
             .cloned()
     }
 
+    pub(crate) fn trees(&self) -> Vec<Tree> {
+        self.record.locked().trees.clone()
+    }
+
     pub(crate) fn add_tree(&self, tree: Tree) {
         self.change(|record| {
             record.trees.retain(|known| known.agent_id != tree.agent_id);
@@ -306,10 +432,6 @@ impl Team {
                 tree.sent = None;
             }
         });
-    }
-
-    pub(crate) fn retain_trees(&self, keep: impl Fn(&Tree) -> bool) {
-        self.change(|record| record.trees.retain(|tree| keep(tree)));
     }
 
     pub(crate) fn remove_tree(&self, agent_id: &str) -> Option<Tree> {

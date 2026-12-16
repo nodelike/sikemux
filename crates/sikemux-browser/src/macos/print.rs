@@ -1,8 +1,10 @@
 //! Native macOS printing for visible desk browser tabs via `NSPrintOperation`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use objc2::AnyThread;
 use objc2_app_kit::{
     NSPrintInfo, NSPrintJobSavingURL, NSPrintOperation, NSPrintSaveJob, NSPrintingPaginationMode,
     NSWindow,
@@ -39,13 +41,15 @@ thread_local! {
     static PRINTING: Cell<bool> = const { Cell::new(false) };
     static PRINT_DELEGATE: RefCell<Option<Retained<PrintDelegate>>> = const { RefCell::new(None) };
     static PDF_EXPORT: RefCell<Option<PdfExport>> = const { RefCell::new(None) };
+    static STALE_EXPORT_PATHS: RefCell<HashMap<usize, PathBuf>> = RefCell::new(HashMap::new());
     static LAST_EXPORT_TOKEN: Cell<usize> = const { Cell::new(0) };
 }
 
 define_class!(
-    // SAFETY: a plain NSObject subclass with no ivars and no dealloc, used only on the main thread.
+    // SAFETY: a plain NSObject subclass with no ivars and no dealloc; AppKit invokes its
+    // `didRunSelector` on a background thread when the print operation runs off the main thread.
     #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
+    #[thread_kind = AnyThread]
     struct PrintDelegate;
 
     // SAFETY: every NSObject subclass conforms to NSObjectProtocol.
@@ -56,36 +60,47 @@ define_class!(
         #[unsafe(method(printOperationDidRun:success:contextInfo:))]
         fn did_run(
             &self,
-            operation: Option<&NSPrintOperation>,
+            _operation: Option<&AnyObject>,
             success: Bool,
             context_info: *mut c_void,
         ) {
             let token = context_info.addr();
-            let export = PDF_EXPORT.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                match slot.as_ref() {
-                    Some(export) if export.token == token => slot.take(),
-                    _ => None,
-                }
-            });
-            if let Some(export) = export {
-                PRINTING.with(|active| active.set(false));
-                finish_export(export, success.as_bool());
-            } else if token == 0 {
-                PRINTING.with(|active| active.set(false));
-            } else if let Some(operation) = operation {
-                remove_saved_file(operation);
+            let success = success.as_bool();
+            if MainThreadMarker::new().is_some() {
+                handle_did_run(token, success);
+            } else {
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    handle_did_run(token, success);
+                });
             }
         }
     }
 );
 
+fn handle_did_run(token: usize, success: bool) {
+    let export = PDF_EXPORT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_ref() {
+            Some(export) if export.token == token => slot.take(),
+            _ => None,
+        }
+    });
+    if let Some(export) = export {
+        PRINTING.with(|active| active.set(false));
+        finish_export(export, success);
+    } else if token == 0 {
+        PRINTING.with(|active| active.set(false));
+    } else if let Some(path) = STALE_EXPORT_PATHS.with(|stale| stale.borrow_mut().remove(&token)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 impl PrintDelegate {
-    fn shared(mtm: MainThreadMarker) -> Retained<Self> {
+    fn shared(_mtm: MainThreadMarker) -> Retained<Self> {
         PRINT_DELEGATE.with(|slot| {
             slot.borrow_mut()
                 .get_or_insert_with(|| {
-                    let delegate = mtm.alloc::<PrintDelegate>().set_ivars(());
+                    let delegate = PrintDelegate::alloc().set_ivars(());
                     // SAFETY: NSObject's `init` takes nothing and returns the object it was sent to.
                     unsafe { msg_send![super(delegate), init] }
                 })
@@ -172,23 +187,6 @@ fn size_print_view(operation: &NSPrintOperation, webview: &WKWebView) {
     }
 }
 
-fn remove_saved_file(operation: &NSPrintOperation) {
-    // SAFETY: main thread, `operation` is live, and `NSPrintJobSavingURL` is an AppKit constant.
-    let saved = unsafe {
-        operation
-            .printInfo()
-            .dictionary()
-            .objectForKey(NSPrintJobSavingURL)
-    };
-    if let Some(path) = saved
-        .as_deref()
-        .and_then(|value| value.downcast_ref::<NSURL>())
-        .and_then(|url| url.path())
-    {
-        let _ = std::fs::remove_file(path.to_string());
-    }
-}
-
 fn finish_export(export: PdfExport, success: bool) {
     export.restore_backgrounds();
     let PdfExport {
@@ -225,6 +223,9 @@ fn drop_stuck_export() {
     if let Some(export) = stuck {
         export.restore_backgrounds();
         let _ = std::fs::remove_file(&export.path);
+        STALE_EXPORT_PATHS.with(|stale| {
+            stale.borrow_mut().insert(export.token, export.path);
+        });
         PRINTING.with(|active| active.set(false));
     }
 }
@@ -241,7 +242,10 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone, fallback: Box<dyn Fn
         done(Err("another print or PDF export is still running".into()));
         return;
     }
-    let Some(window) = webview.window() else {
+    let Some(window) = webview
+        .window()
+        .filter(|window| window.attachedSheet().is_none())
+    else {
         fallback(done);
         return;
     };

@@ -1,7 +1,7 @@
 import { useUser } from "@clerk/react";
 import type { Org } from "@sikemux/protocol";
 import { avatarSeed } from "@sikemux/protocol/avatar";
-import { clerkImageUrl } from "@shared/lib/format";
+import { clerkImageUrl } from "./shared/lib/format";
 import { useId, useMemo, useState, type CSSProperties } from "react";
 
 import { memberSvg, orgSvg, personSvg } from "./avatarSvg.ts";

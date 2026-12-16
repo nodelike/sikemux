@@ -359,6 +359,8 @@ extern dispatch_time_t FBCreateDispatchTimeFromDuration(NSTimeInterval inDuratio
  */
 @property (nullable, atomic, readonly, copy) NSString *name;
 
+- (nullable T)block:(NSError * _Nullable * _Nullable)error;
+
 @end
 
 /**

@@ -16,7 +16,6 @@ use crate::agent_accounts::folders::{sessions_root, sessions_shared};
 use crate::agent_catalog::AgentKind;
 use crate::cli::protocol::HarnessRequest;
 use crate::launch::{account_variable, named_account};
-use crate::sessions::asked;
 use crate::sessions::recent::RecentProvider;
 use crate::sessions::search::{self, Scope, SearchRequest, SearchResult, SessionMatch, MAX_LIMIT};
 use sikemux_wire::protocol::ChatLaunch;
@@ -128,16 +127,6 @@ pub(crate) fn chosen_account(core: &Core, agent: AgentKind) -> Option<String> {
     book.profile(&book.chosen(agent.as_str()))?
         .config_path
         .clone()
-}
-
-/// What the person typed in `project`'s saved sessions, a list per session,
-/// newest session first.
-pub(crate) fn typed_in(core: &Core, project: &str, budget: Duration) -> Vec<Vec<String>> {
-    asked::asked(
-        &providers(core),
-        &scope_of(core, vec![project.to_owned()]),
-        budget,
-    )
 }
 
 fn run_search(

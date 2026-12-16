@@ -6,18 +6,13 @@ use std::path::Path;
 
 use reqwest::Url;
 use sikemux_plugin_api::codehost::asks::ImageRef;
-use sikemux_plugin_api::{images, Service};
+use sikemux_plugin_api::images;
 
 use crate::client::{self, Session};
-use crate::error::{Bitbucket, BitbucketError, BitbucketResult};
+use crate::error::{Bitbucket, BitbucketResult};
 
-/// Whether an image may be fetched, and if so whether it gets the credential.
-/// Avatars live on Atlassian's and Gravatar's hosts, which need none.
 fn access(url: &Url) -> Option<bool> {
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return None;
-    }
-    let host = url.host_str()?;
+    let (host, _) = images::https_authority(url)?;
     if host == "bitbucket.org" || host == "api.bitbucket.org" {
         return Some(true);
     }
@@ -29,21 +24,14 @@ fn access(url: &Url) -> Option<bool> {
 }
 
 pub async fn image(data_dir: &Path, input: ImageRef) -> BitbucketResult<String> {
-    let refused = || BitbucketError::BadArg("that is not an image Bitbucket serves".into());
-    let url = Url::parse(&input.url).map_err(|_| refused())?;
-    let response = images::follow(&client::HTTP, url, move |url, request| async move {
-        if !access(&url).ok_or_else(refused)? {
+    images::fetch(&client::HTTP, &input.url, move |url, request| async move {
+        if !access(&url).ok_or_else(images::refused::<Bitbucket>)? {
             return Ok(request);
         }
         let session = Session::current(data_dir).await?;
         Ok(session.credential.apply(request))
     })
-    .await?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(Bitbucket::refused(status, &[], None));
-    }
-    images::read_image(response).await
+    .await
 }
 
 #[cfg(test)]

@@ -51,6 +51,20 @@ pub fn middle(path: &str, most: usize) -> String {
     format!("{head}/…/{}", tail.join("/"))
 }
 
+/// Where a save dialog for something exported starts: the Desktop, or home without one.
+pub fn export_folder() -> std::path::PathBuf {
+    let Some(home) = this_home() else {
+        return std::path::PathBuf::from(".");
+    };
+    let home = std::path::PathBuf::from(home);
+    let desktop = home.join("Desktop");
+    if desktop.is_dir() {
+        desktop
+    } else {
+        home
+    }
+}
+
 /// The last part of `path`, or all of it when it has none.
 pub fn file_name(path: &std::path::Path) -> String {
     path.file_name()

@@ -211,6 +211,9 @@ struct CallCard: View {
             if let context {
                 prose(context)
             }
+            if let tab = call.tab {
+                tabRow(tab).padding(.top, 12)
+            }
             if let page = call.page {
                 pageRow(page).padding(.top, 12)
             }
@@ -275,10 +278,10 @@ struct CallCard: View {
                 Button { store.focus(about.agentId) } label: {
                     HStack(spacing: 4) {
                         Text("about").foregroundStyle(Theme.inkDim)
-                        Text("@\(about.name)").font(Theme.ui(12, .medium)).foregroundStyle(Theme.inkSoft)
+                        Text(verbatim: "@\(about.name)").font(Theme.ui(12, .medium)).foregroundStyle(Theme.inkSoft)
                     }
                 }
-                .buttonStyle(.plain)
+                .plainButton()
             }
         }
         .font(Theme.ui(12))
@@ -306,7 +309,44 @@ struct CallCard: View {
             .background(RoundedRectangle(cornerRadius: 8).fill(Theme.raised))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline, lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .plainButton()
+    }
+
+    /// The live browser tab the call hands over, which Take over brings onto the person's desk in Sikemux.
+    private func tabRow(_ tab: CallTab) -> some View {
+        let owner = ([call.asker] + (call.about.map { [$0] } ?? []) + (call.joined ?? []))
+            .first { $0.agentId == tab.agentId } ?? call.asker
+        return Button { store.takeOver(call) } label: {
+            HStack(spacing: 10) {
+                IconView(icon: Icons.globe, size: 14).foregroundStyle(Theme.inkDim)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(Self.hostAndPath(tab.url)).font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(verbatim: "@\(owner.name)'s browser tab").lineLimit(1)
+                        Circle().fill(Theme.warn).frame(width: 5, height: 5)
+                        Text("Waiting").fixedSize()
+                    }
+                    .font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim)
+                }
+                Spacer(minLength: 8)
+                Text("Take over").font(Theme.ui(12, .medium)).foregroundStyle(Theme.ink).fixedSize()
+                    .padding(.horizontal, 9).frame(height: 24)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Theme.hover))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.hairline, lineWidth: 1))
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.raised))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.hairline, lineWidth: 1))
+        }
+        .plainButton()
+    }
+
+    /// A page's address without its scheme, as the app labels a browser tab.
+    static func hostAndPath(_ url: String) -> String {
+        guard let parts = URLComponents(string: url), let host = parts.host else { return url }
+        let path = parts.path
+        return path.isEmpty || path == "/" ? host : host + path
     }
 
     static func age(_ at: Int, now: Date = .now) -> String {
@@ -341,7 +381,7 @@ struct CallCard: View {
                     } label: {
                         tile(call.options[index]).opacity(0.72)
                     }
-                    .buttonStyle(.plain)
+                    .plainButton()
                     .accessibilityLabel(call.options[index].label)
                 }
             }
@@ -412,7 +452,7 @@ struct CallCard: View {
                 .foregroundStyle(Theme.inkDim)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .plainButton()
             if draft.actionOpen {
                 Text(action)
                     .font(Theme.mono(12))
@@ -478,7 +518,7 @@ private struct OptionRow: View {
             .background(chosen ? Theme.chosen : hovering ? Theme.hover : .clear)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .disabled(sending)
         .onHover { hovering = $0 }
     }
@@ -516,7 +556,7 @@ private struct TextButton: View {
             .background(RoundedRectangle(cornerRadius: 5).fill(hovering ? Theme.hover : .clear))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
     }
 }
@@ -536,7 +576,7 @@ private struct GoButton: View {
                 .background(RoundedRectangle(cornerRadius: 5).fill(Theme.accent))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.5)
     }
@@ -633,7 +673,7 @@ private struct CallsLine: View {
             .background(RoundedRectangle(cornerRadius: 12).fill(hovering ? Theme.hover : Theme.raised))
             .contentShape(RoundedRectangle(cornerRadius: 12))
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
         .padding(.bottom, 4)
     }
@@ -691,7 +731,7 @@ private struct CallRow: View {
             .frame(height: 36)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .plainButton()
         .onHover { hovering = $0 }
         .opacity(hovering ? 0.85 : 1)
     }

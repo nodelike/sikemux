@@ -7,6 +7,7 @@ pub(crate) mod dialog;
 mod dock;
 mod file_card;
 pub mod find_bar;
+mod find_field;
 mod floats;
 pub mod grain;
 pub mod keyed;
@@ -36,9 +37,10 @@ pub use dialog::{Cheatsheet, Choice, Choices, Confirm, Prompt, Section};
 pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};
 pub use file_card::{file_head, Opens};
 pub use find_bar::FindBar;
+pub use find_field::FindField;
 pub use floats::{
-    card_tooltip, float, icon_gutter, marked_item, menu, menu_button, menu_label, tooltip, MenuRow,
-    FLOAT_INSET, PANEL_INSET,
+    card_tooltip, float, icon_gutter, marked_item, menu, menu_button, menu_label, tooltip,
+    tooltip_placed, MenuRow, FLOAT_INSET, PANEL_INSET,
 };
 pub use gpui_clicks::Clicks;
 pub(crate) use lists::relist;
@@ -446,6 +448,14 @@ pub fn caps(value: &str, cx: &App) -> Div {
         .letter_spacing(0.2)
         .line_height(crate::theme::ui_text(TEXT_LG))
         .text_color(Tokens::get(cx).text_tertiary)
+}
+
+/// `words` starting with a capital, for words from elsewhere shown as a line of their own.
+pub fn sentence_case(words: &str) -> String {
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
 }
 
 /// `value` with the letters a search for `query` found in it in the primary ink at semibold,

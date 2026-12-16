@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
+use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
@@ -52,6 +53,7 @@ const EXCLUDE_DESKTOP: u32 = 1 << 4;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
@@ -60,6 +62,15 @@ extern "C" {
     ) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
+}
+
+extern "C" {
+    static _dispatch_main_q: u8;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
 }
 
 const AX_POINT: u32 = 1;
@@ -97,6 +108,26 @@ pub fn capture() -> Result<Shot, Missed> {
         scale,
         text,
     })
+}
+
+extern "C" fn prompt_accessibility_on_main(_: *mut c_void) {
+    let key = CFString::new("AXTrustedCheckOptionPrompt");
+    let options =
+        CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFBoolean::true_value().as_CFType())]);
+    // SAFETY: `options` is a live CFDictionary for the duration of the call.
+    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+}
+
+/// Prompts macOS from Sikemux.app itself so TCC registers `com.nodelike.sikemux` in Accessibility.
+pub fn request_accessibility_prompt() {
+    // SAFETY: `_dispatch_main_q` is libSystem's static main GCD queue and the callback ignores its context.
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of!(_dispatch_main_q).cast::<c_void>(),
+            std::ptr::null_mut(),
+            prompt_accessibility_on_main,
+        );
+    }
 }
 
 /// Sikemux's own front window as a JPEG, at no more than `most` pixels a side. Screen Recording

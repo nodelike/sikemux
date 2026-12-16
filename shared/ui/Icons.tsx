@@ -118,17 +118,20 @@ export const IconMenu = makeSvgIcon(
         <path d="M4 18h16" />
     </>,
 );
-export const IconDiscard = makeSvgIcon(
-    <>
-        <path d="M9 14 4 9l5-5" />
-        <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" />
-    </>,
-);
 export const IconMerge = makeSvgIcon(
     <>
         <circle cx="18" cy="18" r="3" />
         <circle cx="6" cy="6" r="3" />
         <path d="M6 21V9a9 9 0 0 0 9 9" />
+    </>,
+);
+export const IconGavel = makeSvgIcon(
+    <>
+        <path d="m14 13-8.381 8.38a1 1 0 0 1-3.001-3l8.384-8.381" />
+        <path d="m16 16 6-6" />
+        <path d="m21.5 10.5-8-8" />
+        <path d="m8 8 6-6" />
+        <path d="m8.5 7.5 8 8" />
     </>,
 );
 export const IconPlus = makeSvgIcon(
@@ -169,9 +172,17 @@ export const IconImage = makeSvgIcon(
 );
 export const IconShare = makeSvgIcon(
     <>
-        <path d="M12 2v13" />
-        <path d="m16 6-4-4-4 4" />
-        <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+        <circle cx="18" cy="5" r="3" />
+        <circle cx="6" cy="12" r="3" />
+        <circle cx="18" cy="19" r="3" />
+        <path d="m8.59 13.51 6.83 3.98" />
+        <path d="m15.41 6.51-6.82 3.98" />
+    </>,
+);
+export const IconSend = makeSvgIcon(
+    <>
+        <path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z" />
+        <path d="m21.854 2.147-10.94 10.939" />
     </>,
 );
 export const IconEye = makeSvgIcon(
@@ -231,6 +242,13 @@ export const IconClock = makeSvgIcon(
     <>
         <circle cx="12" cy="12" r="10" />
         <path d="M12 6v6l4 2" />
+    </>,
+);
+export const IconHistory = makeSvgIcon(
+    <>
+        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+        <path d="M3 3v5h5" />
+        <path d="M12 7v5l4 2" />
     </>,
 );
 export const IconTimer = makeSvgIcon(
@@ -298,6 +316,14 @@ export const IconPower = makeSvgIcon(
     <>
         <path d="M12 2v10" />
         <path d="M18.4 6.6a9 9 0 1 1-12.77.04" />
+    </>,
+);
+export const IconCoffee = makeSvgIcon(
+    <>
+        <path d="M10 2v2" />
+        <path d="M14 2v2" />
+        <path d="M16 8a1 1 0 0 1 1 1v8a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1h14a4 4 0 1 1 0 8h-1" />
+        <path d="M6 2v2" />
     </>,
 );
 /** Two arrows passing each other: one model handing a chat to another. */
@@ -374,6 +400,12 @@ export const IconCamera = makeSvgIcon(
     <>
         <path d="M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z" />
         <circle cx="12" cy="13" r="3" />
+    </>,
+);
+export const IconVideo = makeSvgIcon(
+    <>
+        <path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5" />
+        <rect x="2" y="6" width="14" height="12" rx="2" />
     </>,
 );
 export const IconLaptop = makeSvgIcon(
@@ -463,6 +495,12 @@ export const IconPanelRight = makeSvgIcon(
     <>
         <rect x="3" y="3" width="18" height="18" rx="2" />
         <path d="M15 3v18" />
+    </>,
+);
+export const IconPanelBottom = makeSvgIcon(
+    <>
+        <rect x="3" y="3" width="18" height="18" rx="2" />
+        <path d="M3 15h18" />
     </>,
 );
 export const IconMic = makeSvgIcon(
@@ -568,6 +606,14 @@ export const IconCopy = makeSvgIcon(
         <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
     </>,
 );
+export const IconCopyPlus = makeSvgIcon(
+    <>
+        <path d="M15 12v6" />
+        <path d="M12 15h6" />
+        <rect x="8" y="8" width="14" height="14" rx="2" />
+        <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+    </>,
+);
 export const IconReply = makeSvgIcon(
     <>
         <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
@@ -595,6 +641,12 @@ export const IconTrash = makeSvgIcon(
         <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
         <path d="M3 6h18" />
         <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+    </>,
+);
+export const IconEraser = makeSvgIcon(
+    <>
+        <path d="M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21" />
+        <path d="m5.082 11.09 8.828 8.828" />
     </>,
 );
 export const IconFolderPlus = makeSvgIcon(
@@ -692,6 +744,10 @@ export const IconHandOff = makeSvgIcon(
 export const IconStar = makeSvgIcon(
     <path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" />,
 );
+export const IconStarFill = makeSvgIcon(
+    <path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" />,
+    { fill: "currentColor" },
+);
 export const IconHeart = makeSvgIcon(
     <path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" />,
 );
@@ -723,6 +779,47 @@ export const IconServer = makeSvgIcon(
         <rect x="2" y="14" width="20" height="8" rx="2" />
         <path d="M6 6L6.01 6" />
         <path d="M6 18L6.01 18" />
+    </>,
+);
+export const IconCpu = makeSvgIcon(
+    <>
+        <path d="M12 20v2" />
+        <path d="M12 2v2" />
+        <path d="M17 20v2" />
+        <path d="M17 2v2" />
+        <path d="M2 12h2" />
+        <path d="M2 17h2" />
+        <path d="M2 7h2" />
+        <path d="M20 12h2" />
+        <path d="M20 17h2" />
+        <path d="M20 7h2" />
+        <path d="M7 20v2" />
+        <path d="M7 2v2" />
+        <rect x="4" y="4" width="16" height="16" rx="2" />
+        <rect x="8" y="8" width="8" height="8" rx="1" />
+    </>,
+);
+export const IconMemoryStick = makeSvgIcon(
+    <>
+        <path d="M12 12v-2" />
+        <path d="M12 18v-2" />
+        <path d="M16 12v-2" />
+        <path d="M16 18v-2" />
+        <path d="M2 11h1.5" />
+        <path d="M20 18v-2" />
+        <path d="M20.5 11H22" />
+        <path d="M4 18v-2" />
+        <path d="M8 12v-2" />
+        <path d="M8 18v-2" />
+        <rect x="2" y="6" width="20" height="10" rx="2" />
+    </>,
+);
+export const IconHardDrive = makeSvgIcon(
+    <>
+        <path d="M10 16h.01" />
+        <path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+        <path d="M21.946 12.013H2.054" />
+        <path d="M6 16h.01" />
     </>,
 );
 export const IconTerminal = makeSvgIcon(
@@ -973,6 +1070,34 @@ export const IconText = makeSvgIcon(
         <path d="M9 20h6" />
     </>,
 );
+export const IconClipboardPaste = makeSvgIcon(
+    <>
+        <path d="M11 14h10" />
+        <path d="M16 4h2a2 2 0 0 1 2 2v1.344" />
+        <path d="m17 18 4-4-4-4" />
+        <path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 1.793-1.113" />
+        <rect x="8" y="2" width="8" height="4" rx="1" />
+    </>,
+);
+export const IconTextSelect = makeSvgIcon(
+    <>
+        <path d="M14 21h1" />
+        <path d="M14 3h1" />
+        <path d="M19 3a2 2 0 0 1 2 2" />
+        <path d="M21 14v1" />
+        <path d="M21 19a2 2 0 0 1-2 2" />
+        <path d="M21 9v1" />
+        <path d="M3 14v1" />
+        <path d="M3 9v1" />
+        <path d="M5 21a2 2 0 0 1-2-2" />
+        <path d="M5 3a2 2 0 0 0-2 2" />
+        <path d="M7 12h10" />
+        <path d="M7 16h6" />
+        <path d="M7 8h8" />
+        <path d="M9 21h1" />
+        <path d="M9 3h1" />
+    </>,
+);
 export const IconKeyboard = makeSvgIcon(
     <>
         <path d="M10 8h.01" />
@@ -1012,6 +1137,14 @@ export const IconResize = makeSvgIcon(
         <path d="m21 3-7 7" />
         <path d="m3 21 7-7" />
         <path d="M9 21H3v-6" />
+    </>,
+);
+export const IconMinimize = makeSvgIcon(
+    <>
+        <path d="m14 10 7-7" />
+        <path d="M20 10h-6V4" />
+        <path d="m3 21 7-7" />
+        <path d="M4 14h6v6" />
     </>,
 );
 export const IconMouse = makeSvgIcon(
@@ -1058,6 +1191,25 @@ export const IconHourglass = makeSvgIcon(
         <path d="M5 2h14" />
         <path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22" />
         <path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2" />
+    </>,
+);
+export const IconFlame = makeSvgIcon(
+    <path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" />,
+);
+export const IconSnowflake = makeSvgIcon(
+    <>
+        <path d="m10 20-1.25-2.5L6 18" />
+        <path d="M10 4 8.75 6.5 6 6" />
+        <path d="m14 20 1.25-2.5L18 18" />
+        <path d="m14 4 1.25 2.5L18 6" />
+        <path d="m17 21-3-6h-4" />
+        <path d="m17 3-3 6 1.5 3" />
+        <path d="M2 12h6.5L10 9" />
+        <path d="m20 10-1.5 2 1.5 2" />
+        <path d="M22 12h-6.5L14 15" />
+        <path d="m4 10 1.5 2L4 14" />
+        <path d="m7 21 3-6-1.5-3" />
+        <path d="m7 3 3 6h4" />
     </>,
 );
 export const IconTabs = makeSvgIcon(
@@ -1174,6 +1326,12 @@ export const IconArrowLeft = makeSvgIcon(
         <path d="M19 12H5" />
     </>,
 );
+export const IconArrowRight = makeSvgIcon(
+    <>
+        <path d="M5 12h14" />
+        <path d="m12 5 7 7-7 7" />
+    </>,
+);
 export const IconMinus = makeSvgIcon(<path d="M5 12h14" />);
 export const IconTablet = makeSvgIcon(
     <>
@@ -1209,14 +1367,6 @@ export const IconExpandAll = makeSvgIcon(
     <>
         <path d="m7 15 5 5 5-5" />
         <path d="m7 9 5-5 5 5" />
-    </>,
-);
-export const IconMaximize = makeSvgIcon(
-    <>
-        <path d="M15 3h6v6" />
-        <path d="m21 3-7 7" />
-        <path d="m3 21 7-7" />
-        <path d="M9 21H3v-6" />
     </>,
 );
 export const IconTag = makeSvgIcon(

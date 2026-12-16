@@ -64,6 +64,6 @@ impl Drop for Descriptor {
     }
 }
 
-pub(crate) fn wide(text: &str) -> Vec<u16> {
+pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }

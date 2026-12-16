@@ -161,3 +161,50 @@ describe("sikemux.caddy api.sikemux.com request_body limits", () => {
     }
   });
 });
+
+describe("sikemux.caddy api.sikemux.com access log redaction", () => {
+  function parseUriFilter(source: string): {
+    regex: RegExp;
+    replacement: string;
+  } {
+    const apiStart = source.indexOf("api.sikemux.com {");
+    const appStart = source.indexOf("app.sikemux.com {");
+    const block = source.slice(apiStart, appStart);
+    const match = /^\t+request>uri\s+regexp\s+(\S+)\s+(\S+)$/m.exec(block);
+    if (!match?.[1] || !match[2]) {
+      throw new Error("Missing request>uri regexp filter in api.sikemux.com");
+    }
+    return {
+      regex: new RegExp(match[1]),
+      replacement: match[2].replace(/\$\{(\d+)\}/g, "$$$1"),
+    };
+  }
+
+  it("redacts webhook tokens, webhook queries, OAuth callback queries, and share/page slugs", () => {
+    const { regex, replacement } = parseUriFilter(CADDYFILE);
+    const redact = (uri: string) => uri.replace(regex, replacement);
+
+    expect(redact("/v1/hooks/hookid123/supersecret64hextoken")).toBe(
+      "/v1/hooks/hookid123/-",
+    );
+    expect(
+      redact("/v1/hooks/hookid123/supersecret64hextoken?token=leak&x=1"),
+    ).toBe("/v1/hooks/hookid123/-");
+    expect(redact("/v1/pages/slug123")).toBe("/v1/pages/-");
+    expect(redact("/v1/pages/slug123/assets/pic.png")).toBe(
+      "/v1/pages/-/assets/pic.png",
+    );
+    expect(redact("/v1/shares/share123")).toBe("/v1/shares/-");
+    expect(
+      redact(
+        "/v1/oauth/broker/figma/callback?code=auth_code&state=smx1.54321.csrf",
+      ),
+    ).toBe("/v1/oauth/broker/figma/callback?-");
+
+    expect(redact("/v1/hooks")).toBe("/v1/hooks");
+    expect(redact("/v1/hooks/hookid123")).toBe("/v1/hooks/hookid123");
+    expect(redact("/v1/oauth/broker/figma/config")).toBe(
+      "/v1/oauth/broker/figma/config",
+    );
+  });
+});

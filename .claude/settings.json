@@ -13,9 +13,6 @@
     "minimalist-ui": "off",
     "pr-generation": "off",
     "ship-ticket": "off",
-    "swishx-api-docs": "off",
-    "swishx-infra": "off",
-    "swishx-rundeck-ops": "off",
     "work-log": "off"
   }
 }

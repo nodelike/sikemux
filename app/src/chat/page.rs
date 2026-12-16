@@ -21,7 +21,12 @@ use sikemux_calls::call;
 use sikemux_calls::harness::PageParams;
 
 const ROW_HEIGHT: f32 = 72.;
-const THUMB_WIDTH: f32 = 136.;
+pub(super) const THUMB_WIDTH: f32 = 136.;
+/// The least a row's picture and its title are left with where the row is short of room.
+const THUMB_NARROW: f32 = 48.;
+const TITLE_NARROW: f32 = 88.;
+/// How tall a row's framed picture is.
+pub(super) const THUMB_HEIGHT: f32 = THUMB_WIDTH / THUMB_KEPT_SHAPE;
 /// How wide the picture a row shows is kept, sharp on a Retina screen.
 const THUMB_KEPT_WIDTH: u32 = 408;
 /// The picture keeps only the top of the page, as wide as this is to its height.
@@ -56,6 +61,16 @@ fn shown<'a>(page: &PageRef, looks: &Looks, window: &mut Window, cx: &'a mut App
         failed: None,
     };
     cx.global::<Pages>().shown.get(&page.id).unwrap_or(NOT_YET)
+}
+
+/// The picture of the page's tab, once the core has sent it.
+pub(super) fn picture(
+    page: &PageRef,
+    looks: &Looks,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Arc<Image>> {
+    shown(page, looks, window, cx).picture.clone()
 }
 
 /// Pages the agent showed, one row each in a shared frame: the top of the page, its title, and
@@ -148,8 +163,11 @@ pub(crate) fn tab_row_with_pin(
         id: format!("page-card-{}", page.id).into(),
         thumb,
         title: page.title.clone().into(),
+        wraps: true,
+        mark: None,
         meta: place,
         status: None,
+        actions: None,
         button: Some((t!("Open").into(), Icon::Presentation)),
         below_another,
         open: Some(open),
@@ -158,15 +176,19 @@ pub(crate) fn tab_row_with_pin(
     .render(cx)
 }
 
-/// A row in the look of a page's: `thumb` framed at the left, `title` over `meta`, then
-/// `status` and `button`, which runs `open`, as a click anywhere on the row does. With no
-/// `open`, the row only shows.
+/// A row in the look of a page's: `thumb` framed at the left, `title` over `mark`, `meta` and
+/// `status`, then `actions` and `button`, which runs `open`, as a click anywhere on the row
+/// does. With no `open`, the row only shows. The row is a hover group named by its `id`. A
+/// long `title` goes on to a second line where it `wraps`, and is cut short where it does not.
 pub(crate) struct Row {
     pub id: SharedString,
     pub thumb: AnyElement,
     pub title: SharedString,
+    pub wraps: bool,
+    pub mark: Option<AnyElement>,
     pub meta: SharedString,
     pub status: Option<AnyElement>,
+    pub actions: Option<AnyElement>,
     pub button: Option<(SharedString, Icon)>,
     pub below_another: bool,
     pub open: Option<Opens>,
@@ -180,17 +202,21 @@ impl Row {
             id,
             thumb,
             title,
+            wraps,
+            mark,
             meta,
             status,
+            actions,
             button,
             below_another,
             open,
             open_pinned,
         } = self;
+        // In a narrow pane the picture gives up width so the title keeps room to read.
         let thumb = div()
-            .flex_none()
             .w(px(THUMB_WIDTH))
-            .h(px(THUMB_WIDTH / THUMB_KEPT_SHAPE))
+            .min_w(px(THUMB_NARROW))
+            .h(px(THUMB_HEIGHT))
             .rounded(px(6.))
             .overflow_hidden()
             .border(crate::theme::border())
@@ -227,6 +253,7 @@ impl Row {
         });
         div()
             .id(id.clone())
+            .group(id.clone())
             .h(px(ROW_HEIGHT))
             .flex()
             .items_center()
@@ -251,15 +278,15 @@ impl Row {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(TITLE_NARROW))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .child(
-                        ui::text(title, 14., FontWeight::MEDIUM)
-                            .whitespace_normal()
-                            .line_clamp(2)
-                            .text_ellipsis(),
+                        ui::text(title, 14., FontWeight::MEDIUM).map(|title| match wraps {
+                            true => title.whitespace_normal().line_clamp(2).text_ellipsis(),
+                            false => title.truncate(),
+                        }),
                     )
                     .child(
                         div()
@@ -267,10 +294,21 @@ impl Row {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(ui::meta(meta, cx).min_w_0().truncate())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .children(mark)
+                                    .when(!meta.is_empty(), |line| {
+                                        line.child(ui::meta(meta, cx).min_w_0().truncate())
+                                    }),
+                            )
                             .children(status),
                     ),
             )
+            .children(actions)
             .children(button)
             .into_any_element()
     }
@@ -288,7 +326,7 @@ pub(super) fn opens_page(id: &str, looks: &Looks) -> Opens {
     })
 }
 
-fn opens_page_pinned(id: &str, looks: &Looks) -> Opens {
+pub(super) fn opens_page_pinned(id: &str, looks: &Looks) -> Opens {
     let id = id.to_owned();
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
     Rc::new(move |_, cx| {

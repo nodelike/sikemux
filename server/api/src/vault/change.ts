@@ -6,6 +6,7 @@ import type {
   VaultPqKeyPut,
   VaultRotate,
   VaultUsesAdd,
+  VaultVouches,
   WrappedKey,
 } from "@sikemux/protocol";
 import { sql, type Kysely, type Transaction } from "kysely";
@@ -20,17 +21,17 @@ import { ENTRY_COLUMNS, toEntry } from "./state.ts";
 
 const MAX_ENTRIES = 500;
 
-interface Asker {
+export interface Asker {
   userId: string;
   hostKey: string;
 }
 
-function conflict(message: string): ApiFailure {
+export function conflict(message: string): ApiFailure {
   return new ApiFailure(409, "conflict", message);
 }
 
 /** The account's vault, locked until the transaction ends so its changes happen one at a time. */
-async function lockedVault(trx: Transaction<Tables>, userId: string) {
+export async function lockedVault(trx: Transaction<Tables>, userId: string) {
   const vault = await trx
     .selectFrom("vaults")
     .select("generation")
@@ -41,15 +42,15 @@ async function lockedVault(trx: Transaction<Tables>, userId: string) {
   return vault;
 }
 
-function atCurrent(current: number, generation: number) {
+export function atCurrent(current: number, generation: number) {
   if (generation !== current)
     throw conflict(
       `The vault's key is at generation ${current}, not ${generation}.`,
     );
 }
 
-async function requireHolder(
-  trx: Transaction<Tables>,
+export async function requireHolder(
+  trx: Kysely<Tables>,
   { userId, hostKey }: Asker,
   generation: number,
 ) {
@@ -221,10 +222,72 @@ export async function addKeys(
   });
 }
 
+/** A holder keeps what it signed of the account's other hosts, so each host can check who may hold the key. */
+export async function putVaultVouches(
+  db: Kysely<Tables>,
+  asker: Asker,
+  { vouches }: VaultVouches,
+): Promise<void> {
+  const { userId, hostKey } = asker;
+  if (vouches.some((vouch) => vouch.hostKey === hostKey))
+    throw badRequest("A host does not vouch for itself.");
+  await db.transaction().execute(async (trx) => {
+    const { generation } = await lockedVault(trx, userId);
+    await requireHolder(trx, asker, generation);
+    await requireHosts(
+      trx,
+      userId,
+      vouches.map((vouch) => ({ hostKey: vouch.hostKey, wrapped: "" })),
+    );
+    const kept = await trx
+      .insertInto("vault_vouches")
+      .values(
+        vouches.map((vouch) => ({
+          user_id: userId,
+          host_key: vouch.hostKey,
+          by_key: hostKey,
+          at: vouch.at,
+          signature: vouch.signature,
+          introduction: vouch.introduction ?? null,
+        })),
+      )
+      .onConflict((oc) =>
+        oc
+          .columns(["user_id", "host_key", "by_key"])
+          .doUpdateSet((eb) => ({
+            at: eb.ref("excluded.at"),
+            signature: eb.ref("excluded.signature"),
+            introduction: eb.fn.coalesce(
+              "excluded.introduction",
+              "vault_vouches.introduction",
+            ),
+          }))
+          .where((eb) =>
+            eb.or([
+              eb("excluded.introduction", "is not", null),
+              eb("vault_vouches.signature", "!=", eb.ref("excluded.signature")),
+            ]),
+          ),
+      )
+      .returning("host_key")
+      .execute();
+    if (!kept.length) return;
+    await appendEvent(trx, { userId, type: "vault.changed" });
+    for (const { host_key } of kept)
+      await audit(trx, {
+        userId,
+        actor: `device:${hostKey}`,
+        action: "vault.host_vouched",
+        subject: host_key,
+        detail: { generation },
+      });
+  });
+}
+
 export async function rotateVault(
   db: Kysely<Tables>,
   asker: Asker,
-  { from, recoveryWrap, keys, entries }: VaultRotate,
+  { from, recoveryWrap, keys, entries, personal = [] }: VaultRotate,
 ): Promise<void> {
   const { userId, hostKey } = asker;
   if (!keys.some((key) => key.hostKey === hostKey))
@@ -247,6 +310,20 @@ export async function rotateVault(
     )
       throw conflict(
         "The entries are not every entry in the vault at its current revision.",
+      );
+    const items = await trx
+      .selectFrom("vault_personal_entries")
+      .select(["id", "revision"])
+      .where("user_id", "=", userId)
+      .execute();
+    const itemRevisions = new Map(items.map((row) => [row.id, row.revision]));
+    if (
+      new Set(personal.map((item) => item.id)).size !== personal.length ||
+      personal.length !== items.length ||
+      personal.some((item) => itemRevisions.get(item.id) !== item.revision)
+    )
+      throw conflict(
+        "The personal items are not every item in the vault at its current revision.",
       );
     const next = from + 1;
     await trx
@@ -274,12 +351,26 @@ export async function rotateVault(
         where vault_entries.id = resealed.id and vault_entries.user_id = ${userId}`.execute(
         trx,
       );
+    if (personal.length)
+      await sql`
+        update vault_personal_entries
+        set sealed = resealed.sealed, generation = ${next}, revision = revision + 1,
+          updated_by = ${hostKey}, updated_at = now()
+        from unnest(${personal.map((item) => item.id)}::text[], ${personal.map((item) => item.sealed)}::text[])
+          as resealed (id, sealed)
+        where vault_personal_entries.id = resealed.id
+          and vault_personal_entries.user_id = ${userId}`.execute(trx);
     await appendEvent(trx, { userId, type: "vault.changed" });
     await audit(trx, {
       userId,
       actor: `device:${hostKey}`,
       action: "vault.rotated",
-      detail: { generation: next, hosts: keys.length, entries: entries.length },
+      detail: {
+        generation: next,
+        hosts: keys.length,
+        entries: entries.length,
+        personal: personal.length,
+      },
     });
   });
 }
@@ -396,6 +487,11 @@ export async function removeEntry(
       .insertInto("vault_ended")
       .values({ user_id: userId, id, revision })
       .execute();
+    await trx
+      .deleteFrom("vault_uses")
+      .where("user_id", "=", userId)
+      .where("entry_id", "=", id)
+      .execute();
     await appendEvent(trx, { userId, type: "vault.changed" });
     await audit(trx, {
       userId,
@@ -412,48 +508,51 @@ export async function addUses(
   { userId, hostKey }: Asker,
   { uses }: VaultUsesAdd,
 ): Promise<void> {
-  if (uses.some((use) => Date.parse(use.lastAt) < Date.parse(use.firstAt)))
-    throw badRequest("A use's lastAt is not before its firstAt.");
+  const latestByEntry = new Map<string, { lastAt: string; ms: number }>();
+  for (const use of uses) {
+    const ms = Date.parse(use.lastAt);
+    const prev = latestByEntry.get(use.entryId);
+    if (!prev || ms > prev.ms)
+      latestByEntry.set(use.entryId, { lastAt: use.lastAt, ms });
+  }
+  const entryIds = [...latestByEntry.keys()];
+  if (entryIds.length === 0) return;
   await db.transaction().execute(async (trx) => {
-    for (const use of uses) {
-      const added = await trx
-        .updateTable("vault_uses")
-        .set({
-          count: sql`least(count + ${use.count}, 1000000)`,
-          first_at: sql`least(first_at, ${use.firstAt}::timestamptz)`,
-          last_at: sql`greatest(last_at, ${use.lastAt}::timestamptz)`,
-        })
-        .where("id", "=", (eb) =>
-          eb
-            .selectFrom("vault_uses")
-            .select("id")
-            .where("user_id", "=", userId)
-            .where("entry_id", "=", use.entryId)
-            .where("host_key", "=", hostKey)
-            .where("actor", "=", use.actor)
-            .where(
-              sql`(first_at at time zone 'UTC')::date`,
-              "=",
-              sql`(${use.firstAt}::timestamptz at time zone 'UTC')::date`,
-            )
-            .orderBy("id", "desc")
-            .limit(1),
-        )
-        .executeTakeFirst();
-      if (added.numUpdatedRows > 0n) continue;
-      await trx
-        .insertInto("vault_uses")
-        .values({
+    const live = await trx
+      .selectFrom("vault_entries")
+      .select(["id", "plugin"])
+      .where("user_id", "=", userId)
+      .where("id", "in", entryIds)
+      .execute();
+    const rows = live.flatMap((entry) => {
+      const use = latestByEntry.get(entry.id);
+      if (!use) return [];
+      return [
+        {
           user_id: userId,
-          entry_id: use.entryId,
-          plugin: use.plugin,
+          entry_id: entry.id,
+          plugin: entry.plugin,
           host_key: hostKey,
-          actor: use.actor,
-          count: use.count,
-          first_at: use.firstAt,
+          actor: "host",
+          count: 1,
+          first_at: use.lastAt,
           last_at: use.lastAt,
-        })
-        .execute();
-    }
+        },
+      ];
+    });
+    if (rows.length === 0) return;
+    await trx
+      .insertInto("vault_uses")
+      .values(rows)
+      .onConflict((oc) =>
+        oc.columns(["user_id", "entry_id", "host_key"]).doUpdateSet({
+          plugin: sql`excluded.plugin`,
+          actor: "host",
+          count: 1,
+          first_at: sql`greatest(vault_uses.last_at, excluded.last_at)`,
+          last_at: sql`greatest(vault_uses.last_at, excluded.last_at)`,
+        }),
+      )
+      .execute();
   });
 }

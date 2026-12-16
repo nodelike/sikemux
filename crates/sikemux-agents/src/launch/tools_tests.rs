@@ -1,0 +1,199 @@
+use super::*;
+
+fn launch() -> McpLaunch {
+    McpLaunch {
+        command: "/Apps/Sikemux.app/sikemux-host".into(),
+        args: vec!["--tools-mcp".into()],
+    }
+}
+
+#[test]
+fn opencode_adds_the_skills_library_beside_the_tools() {
+    let library = PathBuf::from("/data/skills");
+    let config: Value = serde_json::from_str(
+        &opencode_config(
+            Some(r#"{"skills":{"paths":["/inherited"]}}"#),
+            &launch(),
+            Some((vec!["/own".into()], library)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        config["skills"]["paths"],
+        json!(["/inherited", "/own", "/data/skills"])
+    );
+    assert!(config["mcp"]["sikemux_tools"].is_object());
+}
+
+#[test]
+fn sikemux_options_land_before_the_launch_the_pane_built() {
+    let integration = TerminalTools {
+        args_prefix: vec!["--mcp-config=/state/claude-mcp.json".into()],
+        environment: vec![("SIKEMUX_TOOLS_AGENT_ID".into(), "agent-one".into())],
+    };
+    let mut args = vec![
+        "--model".to_string(),
+        "opus".into(),
+        "--resume".into(),
+        "abc".into(),
+    ];
+    let environment = integration.apply(&mut args);
+    assert_eq!(
+        args,
+        vec![
+            "--mcp-config=/state/claude-mcp.json",
+            "--model",
+            "opus",
+            "--resume",
+            "abc"
+        ]
+    );
+    assert_eq!(environment.len(), 1);
+}
+
+/// An ACP adapter tells a stdio server apart by the absence of a type
+/// tag, so the shape matters as much as the values.
+#[test]
+fn an_acp_stdio_server_is_untagged_with_its_environment_spelled_out() {
+    let mut stdio = McpServerStdio::new("sikemux-tools", "/apps/sikemux-host");
+    stdio.args = vec!["--tools-mcp".into()];
+    stdio.env = vec![EnvVariable::new("SIKEMUX_TOOLS_AGENT_ID", "agent-one")];
+    let value = serde_json::to_value(McpServer::Stdio(stdio)).unwrap();
+    assert!(value.get("type").is_none(), "{value}");
+    assert_eq!(value["name"], "sikemux-tools");
+    assert_eq!(value["command"], "/apps/sikemux-host");
+    assert_eq!(value["args"], json!(["--tools-mcp"]));
+    assert_eq!(value["env"][0]["name"], "SIKEMUX_TOOLS_AGENT_ID");
+    assert_eq!(value["env"][0]["value"], "agent-one");
+}
+
+#[test]
+fn an_acp_session_is_given_an_absolute_command_even_in_development() {
+    #[cfg(unix)]
+    let (absolute, bare) = ("/bin/sh", "sh");
+    #[cfg(windows)]
+    let (absolute, bare) = (r"C:\Windows\System32\cmd.exe", "cmd");
+    assert_eq!(
+        absolute_command(Path::new(absolute)).unwrap(),
+        PathBuf::from(absolute)
+    );
+    let found = absolute_command(Path::new(bare)).unwrap();
+    assert!(found.is_absolute(), "{found:?} should be absolute");
+    assert!(absolute_command(Path::new("sikemux-no-such-program")).is_err());
+}
+
+#[test]
+fn codex_learns_the_server_through_dotted_overrides() {
+    assert_eq!(
+        codex_args(&launch()).unwrap(),
+        vec![
+            "-c".to_string(),
+            "mcp_servers.sikemux_tools.command=\"/Apps/Sikemux.app/sikemux-host\"".to_string(),
+            "-c".to_string(),
+            "mcp_servers.sikemux_tools.args=[\"--tools-mcp\"]".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn claude_is_handed_a_stdio_server_named_for_sikemux() {
+    let document = json!({ "mcpServers": { "sikemux-tools": mcp_server_document(&launch()) } });
+    let server = &document["mcpServers"]["sikemux-tools"];
+    assert_eq!(server["type"], "stdio");
+    assert_eq!(server["command"], "/Apps/Sikemux.app/sikemux-host");
+    assert_eq!(server["args"], json!(["--tools-mcp"]));
+}
+
+#[test]
+fn opencode_keeps_the_settings_it_already_had() {
+    let existing = r#"{"theme":"dark","mcp":{"other":{"type":"local"}}}"#;
+    let merged: Value =
+        serde_json::from_str(&opencode_config(Some(existing), &launch(), None).unwrap()).unwrap();
+    assert_eq!(merged["theme"], "dark");
+    assert_eq!(merged["mcp"]["other"]["type"], "local");
+    assert_eq!(
+        merged["mcp"]["sikemux_tools"]["command"],
+        json!(["/Apps/Sikemux.app/sikemux-host", "--tools-mcp"])
+    );
+    assert_eq!(merged["mcp"]["sikemux_tools"]["enabled"], true);
+}
+
+#[test]
+fn opencode_starts_from_nothing_and_refuses_junk() {
+    let fresh: Value =
+        serde_json::from_str(&opencode_config(None, &launch(), None).unwrap()).unwrap();
+    assert!(fresh["mcp"]["sikemux_tools"].is_object());
+    assert!(opencode_config(Some("   "), &launch(), None).is_ok());
+    assert!(opencode_config(Some("not json"), &launch(), None).is_err());
+    assert!(opencode_config(Some("[1,2]"), &launch(), None).is_err());
+}
+
+const LIBRARY: &str = "/Users/me/Library/Application Support/sikemux/skills";
+
+#[test]
+fn hermes_keeps_external_dirs_in_either_yaml_form() {
+    let block = "model: x\nskills:\n  enabled: true\n  external_dirs:\n    - ~/team-skills\n    - \"/opt/skills\"\nmcp_servers: {}\n";
+    assert_eq!(
+        hermes_external_dirs(block, Path::new(LIBRARY)),
+        json!(["~/team-skills", "/opt/skills", LIBRARY]).to_string()
+    );
+    let flow = "skills:\n  external_dirs: [~/a, '/b']\n";
+    assert_eq!(
+        hermes_external_dirs(flow, Path::new(LIBRARY)),
+        json!(["~/a", "/b", LIBRARY]).to_string()
+    );
+    assert_eq!(
+        hermes_external_dirs("{}\n", Path::new(LIBRARY)),
+        json!([LIBRARY]).to_string()
+    );
+}
+
+#[test]
+fn grok_adds_the_library_to_its_skills_paths_and_keeps_the_rest() {
+    let config =
+        "model = \"grok-5\"\n\n[skills]\npaths = [\"/own\"]\n\n[mcp_servers.x]\ncommand = \"x\"\n";
+    let merged: toml::Table = grok_config(config, Path::new(LIBRARY))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(merged["model"].as_str(), Some("grok-5"));
+    assert_eq!(merged["skills"]["paths"].as_array().unwrap().len(), 2);
+    assert_eq!(merged["mcp_servers"]["x"]["command"].as_str(), Some("x"));
+    let empty: toml::Table = grok_config("", Path::new(LIBRARY))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(empty["skills"]["paths"][0].as_str(), Some(LIBRARY));
+    assert!(grok_config("skills = 3", Path::new(LIBRARY)).is_err());
+}
+
+#[tokio::test]
+async fn a_grok_sign_in_in_a_terminal_reaches_its_chat() {
+    let data = tempfile::tempdir().unwrap();
+    let own = data.path().join("own-grok");
+    std::env::set_var("GROK_HOME", &own);
+    std::env::remove_var("GROK_AUTH_PATH");
+    let tools = Tools {
+        executable: "/Apps/Sikemux.app/sikemux-host".into(),
+        endpoint: data.path().join("core.sock"),
+        data_dir: Some(data.path().to_path_buf()),
+    };
+    let library = data.path().join("skills");
+    let chat = AgentKind::Grok.ops();
+    let login = |env: Vec<(String, String)>| {
+        env.into_iter()
+            .find(|(name, _)| name == "GROK_AUTH_PATH")
+            .map(|(_, path)| PathBuf::from(path))
+    };
+    let shared = Some(own.join("auth.json"));
+    let terminal = tools.grok_home("grok", "agent-one", "grok", None, None);
+    assert_eq!(login(terminal.await.unwrap()), shared);
+    let first = chat.chat_home(&tools, "agent-one", "grok", Some(&library), None);
+    assert_eq!(login(first.unwrap().await.unwrap()), shared);
+
+    let elsewhere = data.path().join("secrets").join("grok.json");
+    std::env::set_var("GROK_AUTH_PATH", &elsewhere);
+    let again = chat.chat_home(&tools, "agent-one", "grok", Some(&library), None);
+    assert_eq!(login(again.unwrap().await.unwrap()), Some(elsewhere));
+}

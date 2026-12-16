@@ -62,6 +62,10 @@ pub(super) fn invalidate_path(path: &Path) {
     cache().locked().remove(parent);
 }
 
+pub fn invalidate_all() {
+    cache().locked().clear();
+}
+
 /// Remembers a parsed `Indexed` record on the cached file entry so repeat scans avoid re-locking
 /// the session index for unchanged files.
 pub(super) fn remember_indexed(path: &Path, stamp: FileStamp, read: Arc<Indexed>) {

@@ -46,6 +46,17 @@ macro_rules! code_host {
                     Box::pin(async { Err(PluginError::unknown_method($name)) })
                 }
             )*
+
+            fn job_log_excerpt<'a>(
+                &'a self,
+                dir: &'a Path,
+                ask: ExcerptQuery,
+            ) -> PluginFuture<'a, LogExcerpt> {
+                Box::pin(async move {
+                    let whole = self.job_log(dir, ask.job).await?;
+                    Ok(answers::log_excerpt(whole, ask.pick))
+                })
+            }
         }
 
         pub async fn dispatch(
@@ -55,6 +66,7 @@ macro_rules! code_host {
             input: Value,
         ) -> PluginResult<Value> {
             match method {
+                "jobLogExcerpt" => reply(host.job_log_excerpt(dir, params(input)?).await?),
                 $($name => reply(host.$method(dir, params(input)?).await?),)*
                 _ => Err(PluginError::unknown_method(method)),
             }
@@ -62,6 +74,7 @@ macro_rules! code_host {
 
         pub fn reads(method: &str) -> bool {
             match method {
+                "jobLogExcerpt" => true,
                 $($name => code_host!(@read $($read)?),)*
                 _ => false,
             }
@@ -69,6 +82,7 @@ macro_rules! code_host {
 
         pub fn writes(method: &str) -> bool {
             match method {
+                "jobLogExcerpt" => false,
                 $($name => !code_host!(@read $($read)?),)*
                 _ => false,
             }
@@ -106,7 +120,6 @@ code_host! {
     delete_run "deleteRun" (RunRef) -> ();
     delete_run_logs "deleteRunLogs" (RunRef) -> ();
     job_log "jobLog" read (JobRef) -> JobLog;
-    job_log_excerpt "jobLogExcerpt" read (ExcerptQuery) -> LogExcerpt;
     annotations "annotations" read (CheckRunRef) -> Vec<Annotation>;
     job_summary "jobSummary" read (CheckRunRef) -> Option<JobSummary>;
     checks "checks" read (ChecksQuery) -> Vec<Check>;

@@ -2,12 +2,12 @@ use crate::params::given;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use serde_json::Value;
-use sikemux_agents::launch::PermissionMode;
-use sikemux_agents::sessions::said::FoundLine;
 use sikemux_view::device::RecentInfo;
+use sikemux_view::sessions::FoundLine;
 use sikemux_view::workspace::AgentBuddy;
 use sikemux_view::workspace::PinnedChat;
 use sikemux_view::workspace::SpaceInfo;
+use sikemux_wire::protocol::PermissionMode;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -23,7 +23,6 @@ pub struct UpdateProjectParams {
 }
 
 impl UpdateProjectParams {
-    /// Moves the project into `space`, or out of any.
     pub fn space(id: impl Into<String>, space: Option<String>) -> Self {
         let mut patch = Map::new();
         patch.insert("space".to_owned(), Value::from(space));
@@ -57,14 +56,12 @@ pub struct CloseAgentsParams {
     pub agent_ids: Vec<String>,
 }
 
-/// An agent's session a client takes up again, named by its agent and the project it ran in.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionChoice {
     pub provider: String,
     pub session_id: String,
     pub project: PathBuf,
-    /// The worktree of `project` it ran in, when it ran in one.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     #[serde(default)]
@@ -85,6 +82,33 @@ pub struct AddProjectParams {
     pub space: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameProjectParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<PathBuf>,
+    #[serde(default)]
+    pub already_moved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameProjectResult {
+    pub project: sikemux_view::workspace::ProjectInfo,
+    pub old_path: PathBuf,
+    pub new_path: PathBuf,
+    pub worktrees_moved: usize,
+    pub sessions_relocated: usize,
+    pub agents_rotated: usize,
+    pub tasks_stopped: usize,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAgentParams {
@@ -92,8 +116,6 @@ pub struct UpdateAgentParams {
     pub patch: AgentPatch,
 }
 
-/// The fields of an agent a client may change; a null one is cleared. The
-/// rest, such as its terminal or worktree, only the core sets.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentPatch {
@@ -170,20 +192,14 @@ pub struct PinnedParams {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentChatsParams {
-    /// Every project's when absent.
     pub project: Option<String>,
     pub query: Option<String>,
-    pub cursor: Option<sikemux_agents::sessions::recent::RecentCursor>,
+    pub cursor: Option<sikemux_view::sessions::RecentCursor>,
     pub limit: Option<usize>,
-    /// Answers at once from what the core holds, by names and titles only, without
-    /// reading what the saved chats said.
     #[serde(default)]
     pub quick: bool,
-    /// Searches the account's linked hosts instead of this one, answering once each has
-    /// answered or the wait for them is over.
     #[serde(default)]
     pub elsewhere: bool,
-    /// With `elsewhere`, only these linked hosts, by key; every one when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
 }
@@ -191,14 +207,11 @@ pub struct RecentChatsParams {
 #[derive(Default, Serialize, Deserialize)]
 pub struct RecentChats {
     pub chats: Vec<RecentInfo>,
-    pub next: Option<sikemux_agents::sessions::recent::RecentCursor>,
-    /// Where each chat found by its words said them, by the chat's id.
+    pub next: Option<sikemux_view::sessions::RecentCursor>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub said: HashMap<String, FoundLine>,
-    /// What the query found, open agents and saved chats together, in the order to show them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub found: Vec<sikemux_view::device::FoundChat>,
-    /// The linked hosts, by key, that did not answer a search of them in time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unanswered: Vec<String>,
 }

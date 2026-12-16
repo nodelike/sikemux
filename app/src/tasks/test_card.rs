@@ -12,8 +12,8 @@ use gpui_kit::{
 };
 use sikemux_calls::tasks::RunView;
 use sikemux_calls::tasks::TaskView;
-use sikemux_corekit::tasks::results::TestFailure;
-use sikemux_corekit::tasks::results::TestResults;
+use sikemux_tasks::results::TestFailure;
+use sikemux_tasks::results::TestResults;
 
 use crate::editor::OpenAt;
 use crate::icons::Icon;
@@ -317,7 +317,7 @@ fn project_path(bench: &Workbench) -> String {
 /// What an agent is asked when the person hands it failing tests.
 fn test_fix_request(bench: &Workbench, finished: &Finished, failures: &[TestFailure]) -> String {
     let project = project_path(bench);
-    sikemux_corekit::tasks::results::fix_prompt(
+    sikemux_tasks::results::fix_prompt(
         &project,
         &crate::ui::path::file_name(Path::new(&project)),
         &finished.task.label,

@@ -115,6 +115,69 @@
       "required": ["id", "revision"],
       "additionalProperties": false
     },
+    "VaultVouchSignature": {
+      "description": "The signing host's Ed25519 signature, in URL-safe base64, over the account, both hosts and the time.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{86}$"
+    },
+    "VaultVouchAt": {
+      "description": "When it was signed, in milliseconds since 1970 by the signing host's clock.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "VaultVouch": {
+      "description": "What one of the account's hosts signed of another: that it may hold the vault key. Hosts seal the key only for hosts they let in themselves, by a code or the person's approval, or reach through these, and check each signature: the server only passes them on.",
+      "type": "object",
+      "properties": {
+        "hostKey": { "$ref": "devices.json#/$defs/DeviceKey" },
+        "by": { "$ref": "devices.json#/$defs/DeviceKey" },
+        "at": { "$ref": "#/$defs/VaultVouchAt" },
+        "signature": { "$ref": "#/$defs/VaultVouchSignature" },
+        "introduction": {
+          "description": "The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed.",
+          "$ref": "#/$defs/VaultIntroduction"
+        }
+      },
+      "required": ["hostKey", "by", "at", "signature"],
+      "additionalProperties": false
+    },
+    "VaultIntroduction": {
+      "description": "The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 180000,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "VaultVouchPut": {
+      "description": "A host that holds the vault key says it trusts another of the account's hosts with it.",
+      "type": "object",
+      "properties": {
+        "hostKey": { "$ref": "devices.json#/$defs/DeviceKey" },
+        "at": { "$ref": "#/$defs/VaultVouchAt" },
+        "signature": { "$ref": "#/$defs/VaultVouchSignature" },
+        "introduction": {
+          "description": "The hosts the signing host trusts, sealed for hostKey alone and bound to the code it showed.",
+          "$ref": "#/$defs/VaultIntroduction"
+        }
+      },
+      "required": ["hostKey", "at", "signature"],
+      "additionalProperties": false
+    },
+    "VaultVouches": {
+      "description": "A holder adds what it signed of the account's other hosts. Each replaces what it signed of that host before; an introduction stays until another comes.",
+      "type": "object",
+      "properties": {
+        "vouches": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/VaultVouchPut" },
+          "minItems": 1,
+          "maxItems": 16
+        }
+      },
+      "required": ["vouches"],
+      "additionalProperties": false
+    },
     "Vault": {
       "description": "The account's vault, as the host that asked sees it.",
       "type": "object",
@@ -156,6 +219,15 @@
           "description": "The account's hosts that have published an ML-KEM-768 encapsulation key for Envelope v3 wrapping.",
           "type": "array",
           "items": { "$ref": "#/$defs/VaultHostPqKey" }
+        },
+        "vouches": {
+          "description": "What the account's hosts signed of each other. Absent means none.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/VaultVouch" }
+        },
+        "mode": {
+          "description": "How the asking host keeps the person's own vault. Absent means on_demand.",
+          "$ref": "#/$defs/VaultHostMode"
         }
       },
       "required": [
@@ -245,6 +317,14 @@
           "type": "array",
           "items": { "$ref": "#/$defs/VaultEntryReseal" },
           "maxItems": 500
+        },
+        "personal": {
+          "description": "Every item of the person's own vault, each once, sealed under the new key. Required while it has any. Documents keep their own keys, so they stay as they are.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VaultPersonalReseal"
+          },
+          "maxItems": 5000
         }
       },
       "required": ["from", "recoveryWrap", "keys", "entries"],
@@ -271,23 +351,32 @@
       "additionalProperties": false
     },
     "VaultUse": {
-      "description": "How often one agent on the signing host used one entry.",
+      "description": "When the signing host last used one entry. Older hosts also send actor, count and firstAt, which the server ignores.",
       "type": "object",
       "properties": {
         "entryId": { "$ref": "#/$defs/VaultEntryId" },
         "plugin": { "$ref": "#/$defs/PluginId" },
         "actor": {
-          "description": "Who used it: an agent's name such as @Otter, or Sikemux for the host itself.",
+          "description": "Deprecated: ignored by the server; kept so older hosts can still post.",
           "type": "string",
           "minLength": 1,
           "maxLength": 80,
           "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
         },
-        "count": { "type": "integer", "minimum": 1, "maximum": 1000000 },
-        "firstAt": { "type": "string", "format": "date-time" },
+        "count": {
+          "description": "Deprecated: ignored by the server; kept so older hosts can still post.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "firstAt": {
+          "description": "Deprecated: ignored by the server; kept so older hosts can still post.",
+          "type": "string",
+          "format": "date-time"
+        },
         "lastAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["entryId", "plugin", "actor", "count", "firstAt", "lastAt"],
+      "required": ["entryId", "plugin", "lastAt"],
       "additionalProperties": false
     },
     "VaultUsesAdd": {
@@ -305,7 +394,7 @@
       "additionalProperties": false
     },
     "VaultUseRow": {
-      "description": "Uses one host reported of one entry by one agent.",
+      "description": "When one host last used one live entry.",
       "type": "object",
       "properties": {
         "entryId": { "$ref": "#/$defs/VaultEntryId" },
@@ -315,9 +404,20 @@
           "description": "The host's name, or null once it has left the account.",
           "type": ["string", "null"]
         },
-        "actor": { "type": "string" },
-        "count": { "type": "integer", "minimum": 1 },
-        "firstAt": { "type": "string", "format": "date-time" },
+        "actor": {
+          "description": "Deprecated: always empty string.",
+          "type": "string"
+        },
+        "count": {
+          "description": "Deprecated: always 1.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "firstAt": {
+          "description": "Deprecated: matches lastAt.",
+          "type": "string",
+          "format": "date-time"
+        },
         "lastAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -333,7 +433,7 @@
       "additionalProperties": false
     },
     "VaultUses": {
-      "description": "Uses of the vault's entries in the last 30 days, newest first, at most 500.",
+      "description": "Uses of the vault's live entries in the last 30 days, one per entry and host, newest first.",
       "type": "object",
       "properties": {
         "uses": {
@@ -613,6 +713,185 @@
       },
       "required": ["seq"],
       "additionalProperties": false
+    },
+    "VaultPersonalId": {
+      "description": "A personal vault item's id: an HMAC-SHA256, in lowercase hex, of the host's own id for it under a key only hosts holding the vault key can make, so the server cannot link it to anything.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "VaultPersonalEntry": {
+      "description": "One item of the person's own vault, padded and sealed under the vault key of its generation. Its title, fields, values and document names are all inside the seal.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/VaultPersonalId"
+        },
+        "generation": {
+          "$ref": "#/$defs/VaultGeneration"
+        },
+        "sealed": {
+          "$ref": "#/$defs/VaultSealed"
+        },
+        "revision": {
+          "$ref": "#/$defs/VaultRevision"
+        },
+        "updatedBy": {
+          "$ref": "devices.json#/$defs/DeviceKey"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "generation",
+        "sealed",
+        "revision",
+        "updatedBy",
+        "updatedAt"
+      ],
+      "additionalProperties": false
+    },
+    "VaultPersonalEntryPut": {
+      "description": "A host adds or replaces an item of the person's own vault.",
+      "type": "object",
+      "properties": {
+        "generation": {
+          "description": "The generation of the key it is sealed under, which must be current.",
+          "$ref": "#/$defs/VaultGeneration"
+        },
+        "sealed": {
+          "$ref": "#/$defs/VaultSealed"
+        },
+        "revision": {
+          "description": "The item's revision as the writer last saw it, or 0 to add it.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999999999
+        }
+      },
+      "required": ["generation", "sealed", "revision"],
+      "additionalProperties": false
+    },
+    "VaultPersonalReseal": {
+      "description": "An item of the person's own vault sealed again under the new key.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/VaultPersonalId"
+        },
+        "sealed": {
+          "$ref": "#/$defs/VaultSealed"
+        },
+        "revision": {
+          "description": "The item's current revision.",
+          "$ref": "#/$defs/VaultRevision"
+        }
+      },
+      "required": ["id", "sealed", "revision"],
+      "additionalProperties": false
+    },
+    "VaultPersonalDoc": {
+      "description": "A document of the person's own vault: a padded blob sealed under its own key, which only its item holds.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/VaultPersonalId"
+        },
+        "size": {
+          "description": "The sealed blob's padded size in bytes.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 33554432
+        },
+        "revision": {
+          "$ref": "#/$defs/VaultRevision"
+        },
+        "updatedBy": {
+          "$ref": "devices.json#/$defs/DeviceKey"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "size", "revision", "updatedBy", "updatedAt"],
+      "additionalProperties": false
+    },
+    "VaultHostMode": {
+      "description": "How a host keeps the person's own vault: full keeps a sealed copy on disk to work offline, on_demand holds the key and items in memory only and keeps nothing on disk.",
+      "type": "string",
+      "enum": ["full", "on_demand"]
+    },
+    "VaultHostModeRow": {
+      "description": "How one of the account's hosts keeps the person's own vault. A host with no row is on_demand.",
+      "type": "object",
+      "properties": {
+        "hostKey": {
+          "$ref": "devices.json#/$defs/DeviceKey"
+        },
+        "mode": {
+          "$ref": "#/$defs/VaultHostMode"
+        }
+      },
+      "required": ["hostKey", "mode"],
+      "additionalProperties": false
+    },
+    "VaultHostModePut": {
+      "description": "A host that holds the vault key sets how one of the account's hosts keeps the person's own vault.",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/VaultHostMode"
+        }
+      },
+      "required": ["mode"],
+      "additionalProperties": false
+    },
+    "VaultPersonal": {
+      "description": "The person's own vault, as hosts holding the key sync it.",
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VaultPersonalEntry"
+          },
+          "maxItems": 5000
+        },
+        "docs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VaultPersonalDoc"
+          },
+          "maxItems": 5000
+        },
+        "used": {
+          "description": "Bytes stored, items and documents together.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "quota": {
+          "description": "Bytes the account may store: 1 GiB on Pro, 100 MiB on Free.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "modes": {
+          "description": "How each host keeps it, for hosts that chose; the rest keep it on demand.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VaultHostModeRow"
+          }
+        }
+      },
+      "required": ["entries", "docs", "used", "quota", "modes"],
+      "additionalProperties": false
+    },
+    "VaultPersonalRevisionParam": {
+      "description": "A personal vault item's revision, as the writer last saw it, or 0 to add it, in a query string.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,8})$"
     }
   }
 }

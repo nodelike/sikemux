@@ -120,7 +120,7 @@ impl sikemux_plugin_api::vault::Whole for SignozConfig {
 }
 
 pub static BOOK: sikemux_plugin_api::vault::Single<SignozConfig> =
-    sikemux_plugin_api::vault::Single::new("config.json");
+    sikemux_plugin_api::vault::Single::config();
 
 #[cfg(test)]
 mod tests {

@@ -56,6 +56,9 @@ pub async fn find(core: &Core, query: &str) -> Result<Value, String> {
 }
 
 async fn klipy(path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
+    if sikemux_corekit::usage::do_not_track() {
+        return Err("GIFs are disabled when telemetry is turned off".to_owned());
+    }
     let key = KLIPY_KEY
         .filter(|key| !key.is_empty())
         .ok_or("GIFs are not set up in this build of Sikemux")?;

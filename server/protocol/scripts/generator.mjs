@@ -766,6 +766,341 @@ export function swift(
   return out;
 }
 
+const KOTLIN_KEYWORDS = new Set([
+  "as",
+  "break",
+  "class",
+  "continue",
+  "do",
+  "else",
+  "false",
+  "for",
+  "fun",
+  "if",
+  "in",
+  "interface",
+  "is",
+  "null",
+  "object",
+  "package",
+  "return",
+  "super",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typealias",
+  "typeof",
+  "val",
+  "var",
+  "when",
+  "while",
+]);
+
+function kotlinIdent(name) {
+  return KOTLIN_KEYWORDS.has(name) ? `\`${name}\`` : name;
+}
+
+function kotlinConstant(title) {
+  return title.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase();
+}
+
+function wrapKDocLines(description, maxWidth) {
+  const safe = description.replaceAll("/*", "/ *").replaceAll("*/", "* /");
+  const out = [];
+  for (const paragraph of safe.split("\n")) {
+    const words = paragraph.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) continue;
+    let line = words[0];
+    for (let i = 1; i < words.length; i += 1) {
+      if (line.length + 1 + words[i].length > maxWidth) {
+        out.push(line);
+        line = words[i];
+      } else {
+        line += ` ${words[i]}`;
+      }
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+function kotlinKDoc(description, indent = "") {
+  if (!description) return "";
+  const maxWidth = Math.max(40, 114 - indent.length);
+  const lines = wrapKDocLines(description, maxWidth);
+  if (lines.length === 0) return "";
+  if (lines.length === 1 && indent.length + lines[0].length + 7 <= 120) {
+    return `${indent}/** ${lines[0]} */\n`;
+  }
+  return `${indent}/**\n${lines.map((line) => `${indent} * ${line}`).join("\n")}\n${indent} */\n`;
+}
+
+/**
+ * The Kotlin types of `roots` and what they refer to, for the native Android app.
+ * A name the app gives another type, in `renamed`, takes its mapped name; one already
+ * declared in another file or in the core's wire types, in `provided`, is omitted here.
+ */
+export function kotlin(
+  definitions,
+  {
+    packageName,
+    roots,
+    renamed = new Map(),
+    provided = new Set(),
+    imports = [],
+  },
+) {
+  const renameMap =
+    renamed instanceof Map ? renamed : new Map(Object.entries(renamed));
+  const chosen = reachable(definitions, roots);
+  for (const name of provided) chosen.delete(name);
+  const nameOf = (name) => renameMap.get(name) ?? name;
+  const ktType = (type) => {
+    let base;
+    if (type.ref) base = nameOf(type.ref);
+    else if (type.array) base = `List<${ktType(type.array)}>`;
+    else
+      base = {
+        string: "String",
+        integer: "Long",
+        number: "Double",
+        boolean: "Boolean",
+      }[type.primitive];
+    return type.nullable ? `${base}?` : base;
+  };
+
+  const selected = sortedDefinitions(definitions).filter(({ name }) =>
+    chosen.has(name),
+  );
+  const usedImports = new Set(imports);
+  let hasUnion = false;
+  for (const { schema } of selected) {
+    const kind = kindOf(schema);
+    if (kind === "object" || kind === "enum" || kind === "union") {
+      usedImports.add("androidx.compose.runtime.Immutable");
+      usedImports.add("kotlinx.serialization.Serializable");
+    }
+    if (kind === "enum") {
+      usedImports.add("kotlinx.serialization.KSerializer");
+      usedImports.add("kotlinx.serialization.descriptors.PrimitiveKind");
+      usedImports.add(
+        "kotlinx.serialization.descriptors.PrimitiveSerialDescriptor",
+      );
+      usedImports.add("kotlinx.serialization.descriptors.SerialDescriptor");
+      usedImports.add("kotlinx.serialization.encoding.Decoder");
+      usedImports.add("kotlinx.serialization.encoding.Encoder");
+    }
+    if (kind === "union") {
+      hasUnion = true;
+      usedImports.add("kotlinx.serialization.KSerializer");
+      usedImports.add("kotlinx.serialization.SerializationException");
+      usedImports.add("kotlinx.serialization.descriptors.SerialDescriptor");
+      usedImports.add(
+        "kotlinx.serialization.descriptors.buildClassSerialDescriptor",
+      );
+      usedImports.add("kotlinx.serialization.encoding.Decoder");
+      usedImports.add("kotlinx.serialization.encoding.Encoder");
+      usedImports.add("kotlinx.serialization.json.JsonDecoder");
+      usedImports.add("kotlinx.serialization.json.JsonEncoder");
+      usedImports.add("kotlinx.serialization.json.JsonObject");
+      usedImports.add("kotlinx.serialization.json.JsonPrimitive");
+      usedImports.add("kotlinx.serialization.json.buildJsonObject");
+      usedImports.add("kotlinx.serialization.json.contentOrNull");
+      usedImports.add("kotlinx.serialization.json.jsonObject");
+      usedImports.add("kotlinx.serialization.json.jsonPrimitive");
+    }
+  }
+
+  const blocks = [];
+  for (const { name: schemaName, file, schema } of selected) {
+    const name = nameOf(schemaName);
+    const kind = kindOf(schema);
+    const doc = kotlinKDoc(schema.description);
+    if (kind === "object") {
+      const required = new Set(schema.required ?? []);
+      const entries = Object.entries(schema.properties ?? {});
+      const ordered = [
+        ...entries.filter(([, value]) => !("const" in value)),
+        ...entries.filter(([, value]) => "const" in value),
+      ];
+      if (ordered.length === 0) {
+        blocks.push(
+          `${doc}@Immutable\n@Serializable\nclass ${name} {\n    override fun equals(other: Any?): Boolean = other is ${name}\n\n    override fun hashCode(): Int = ${JSON.stringify(name)}.hashCode()\n\n    override fun toString(): String = ${JSON.stringify(`${name}()`)}\n}`,
+        );
+        continue;
+      }
+      const props = ordered.map(([property, value]) => {
+        const propDoc = kotlinKDoc(value.description, "    ");
+        const field = kotlinIdent(property);
+        if ("const" in value) {
+          return `${propDoc}    val ${field}: String = ${JSON.stringify(value.const)},`;
+        }
+        const type = propertyType(schemaName, value, file, definitions);
+        const raw = ktType(type);
+        const optional = !required.has(property) || type.nullable;
+        const fullType = optional && !raw.endsWith("?") ? `${raw}?` : raw;
+        const defaultVal = optional ? " = null" : "";
+        return `${propDoc}    val ${field}: ${fullType}${defaultVal},`;
+      });
+      blocks.push(
+        `${doc}@Immutable\n@Serializable\ndata class ${name}(\n${props.join("\n")}\n)`,
+      );
+    } else if (kind === "enum") {
+      const serializerName = `${name}Serializer`;
+      const entries = schema.enum.map(
+        (value) => `    ${pascalCase(value)}(${JSON.stringify(value)}),`,
+      );
+      const fromWireLine = `        fun fromWire(value: String): ${name} = entries.firstOrNull { it.wire == value } ?: Unknown`;
+      const fromWire =
+        fromWireLine.length <= 120
+          ? fromWireLine
+          : `        fun fromWire(value: String): ${name} =\n            entries.firstOrNull { it.wire == value } ?: Unknown`;
+      const deserializeLine = `    override fun deserialize(decoder: Decoder): ${name} = ${name}.fromWire(decoder.decodeString())`;
+      const deserialize =
+        deserializeLine.length <= 120
+          ? deserializeLine
+          : `    override fun deserialize(decoder: Decoder): ${name} =\n        ${name}.fromWire(decoder.decodeString())`;
+      blocks.push(`${doc}@Immutable
+@Serializable(with = ${serializerName}::class)
+enum class ${name}(
+    val wire: String,
+) {
+${entries.join("\n")}
+
+    /** A value added after this build, which it cannot act on. */
+    Unknown("unknown"),
+    ;
+
+    companion object {
+${fromWire}
+    }
+}
+
+object ${serializerName} : KSerializer<${name}> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor(${JSON.stringify(`${packageName}.${name}`)}, PrimitiveKind.STRING)
+
+${deserialize}
+
+    override fun serialize(
+        encoder: Encoder,
+        value: ${name},
+    ) = encoder.encodeString(value.wire)
+}`);
+    } else if (kind === "union") {
+      const tag = schema.discriminator.propertyName;
+      const serializerName = `${name}Serializer`;
+      const members = schema.oneOf.map((member) => {
+        const target = definitions.get(
+          resolveRef(schemaName, member.$ref, file, definitions),
+        );
+        const value = tagOf(target, tag);
+        return {
+          value,
+          variant: pascalCase(value),
+          type: nameOf(target.name),
+        };
+      });
+      const subtypes = members.map(
+        ({ variant, type }) =>
+          `    @Immutable\n    data class ${variant}(\n        val value: ${type},\n    ) : ${name}`,
+      );
+      const decodeCases = members.map(
+        ({ value, variant, type }) =>
+          `            ${JSON.stringify(value)} ->\n                ${name}.${variant}(\n                    jsonDecoder.json.decodeFromJsonElement(${type}.serializer(), obj),\n                )`,
+      );
+      const encodeCases = members.map(
+        ({ value, variant, type }) =>
+          `            is ${name}.${variant} ->\n                encodeUnionMember(jsonEncoder, ${JSON.stringify(tag)}, ${JSON.stringify(value)}, ${type}.serializer(), value.value)`,
+      );
+      blocks.push(`${doc}@Immutable
+@Serializable(with = ${serializerName}::class)
+sealed interface ${name} {
+${subtypes.join("\n\n")}
+
+    /** A message added after this build, which it cannot act on. */
+    @Immutable
+    data object Unknown : ${name}
+}
+
+object ${serializerName} : KSerializer<${name}> {
+    override val descriptor: SerialDescriptor =
+        buildClassSerialDescriptor(${JSON.stringify(`${packageName}.${name}`)})
+
+    override fun deserialize(decoder: Decoder): ${name} {
+        val jsonDecoder =
+            decoder as? JsonDecoder
+                ?: throw SerializationException(${JSON.stringify(`${name} requires Json`)})
+        val obj = jsonDecoder.decodeJsonElement().jsonObject
+        val tag =
+            obj[${JSON.stringify(tag)}]?.jsonPrimitive?.contentOrNull
+                ?: throw SerializationException(${JSON.stringify(`${name} missing ${tag}`)})
+        return when (tag) {
+${decodeCases.join("\n")}
+            else -> ${name}.Unknown
+        }
+    }
+
+    override fun serialize(
+        encoder: Encoder,
+        value: ${name},
+    ) {
+        val jsonEncoder =
+            encoder as? JsonEncoder
+                ?: throw SerializationException(${JSON.stringify(`${name} requires Json`)})
+        when (value) {
+${encodeCases.join("\n")}
+            ${name}.Unknown ->
+                jsonEncoder.encodeJsonElement(
+                    buildJsonObject { put(${JSON.stringify(tag)}, JsonPrimitive("unknown")) },
+                )
+        }
+    }
+}`);
+    } else if (kind === "numbered") {
+      const constants = schema.oneOf.map((member, index) => {
+        const memberDoc = kotlinKDoc(member.description, "    ");
+        const prefix = memberDoc && index > 0 ? "\n" : "";
+        return `${prefix}${memberDoc}    const val ${kotlinConstant(member.title)}: Int = ${member.const}`;
+      });
+      blocks.push(`${doc}object ${name} {\n${constants.join("\n")}\n}`);
+    } else {
+      const aliasType = ktType(
+        propertyType(schemaName, schema, file, definitions),
+      );
+      blocks.push(`${doc}typealias ${name} = ${aliasType}`);
+    }
+  }
+
+  if (hasUnion) {
+    blocks.push(`private fun <T> encodeUnionMember(
+    jsonEncoder: JsonEncoder,
+    tagKey: String,
+    tagValue: String,
+    serializer: KSerializer<T>,
+    value: T,
+) {
+    val encoded = jsonEncoder.json.encodeToJsonElement(serializer, value).jsonObject
+    jsonEncoder.encodeJsonElement(
+        JsonObject(
+            buildMap(encoded.size + 1) {
+                put(tagKey, JsonPrimitive(tagValue))
+                putAll(encoded)
+            },
+        ),
+    )
+}`);
+  }
+
+  const importLines = [...usedImports]
+    .sort()
+    .map((imp) => `import ${imp}`)
+    .join("\n");
+  const headerImports = importLines ? `\n${importLines}\n` : "";
+  return `${HEADER}\npackage ${packageName}\n${headerImports}\n${blocks.join("\n\n")}\n`;
+}
+
 const AUTH = new Set([
   "none",
   "session",

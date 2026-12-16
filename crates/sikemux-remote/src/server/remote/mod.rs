@@ -3,7 +3,6 @@
 //! release cores keep separate ones; the core's key and the digest of what
 //! that file trusts live in the person's secret store.
 
-use serde_json::{json, Value};
 pub use sikemux_corekit::usage::remote_file as file_path;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -1109,10 +1108,10 @@ impl Remote {
     pub fn check_peer(&self, ticket: &PeerTicket, from: &str) -> Result<(), Refusal> {
         let keys = self.join_keys();
         let to = self.core_id().unwrap_or_default();
-        sikemux_corekit::peer::check(
+        sikemux_accounts::peer::check(
             ticket,
             &keys,
-            &sikemux_corekit::peer::Expected {
+            &sikemux_accounts::peer::Expected {
                 from,
                 to: &to,
                 now: epoch_secs() as i64,
@@ -1360,27 +1359,4 @@ pub fn load(keeper: &Keeper, path: &Path) -> CoreResult<(Stored, HostKey, String
     }
     write_stored(path, &stored)?;
     Ok((stored, key, trusted))
-}
-
-pub fn signed((key, signature): (String, String)) -> Value {
-    json!({ "key": key, "signature": signature })
-}
-
-#[derive(Debug, Deserialize)]
-pub struct NonceParams {
-    nonce: String,
-}
-
-impl Remote {
-    /// Signs what a program on this host, such as the CLI, asks the accounts server as this host.
-    pub fn host_request_signature(
-        &self,
-        request: &crate::accounts::HostRequest,
-    ) -> CoreResult<Value> {
-        Ok(signed(self.sign_host_request(request)?))
-    }
-
-    pub fn share_viewer_signature(&self, params: NonceParams) -> CoreResult<Value> {
-        Ok(signed(self.sign_share_viewer(&params.nonce)?))
-    }
 }

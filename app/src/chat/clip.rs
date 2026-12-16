@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use sikemux_calls::call;
-use sikemux_git::files::FileBytesParams;
+use sikemux_view::files::FileBytesParams;
 
 use super::attach::{about_uri, mime_of, MAX_KEPT};
 use super::draft::{restored, Kept};

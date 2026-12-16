@@ -26,6 +26,7 @@ use super::super::wake::Wake;
 use super::super::Core;
 use super::calls::{self as asks, params_of, HostAsk};
 use super::link::Answer;
+use super::mirror::{self, HeldMirror};
 use super::{ask, ASK_WAIT};
 
 const KEPT_FILE: &str = "host-copies.json";
@@ -90,23 +91,45 @@ impl Rank<'_> {
 #[derive(Serialize, Deserialize)]
 pub(super) struct HeldParams {
     projects: Vec<Held>,
+    /// Warm mirrors cached under `<data_dir>/host-projects/` and `<data_dir>/host-workspaces/`.
+    /// Advertised separately from `projects` so placement sees `warm_repo: true` without adding
+    /// cached mirrors to the sidebar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mirrors: Vec<HeldMirror>,
 }
+
+type ToldCopies = (Vec<Held>, Vec<HeldMirror>);
 
 pub(crate) struct Copies {
     /// What each linked host last said it holds, by its key.
     heard: Mutex<BTreeMap<String, Vec<Held>>>,
+    /// Warm mirrors each linked host advertised, by its key.
+    mirrors: Mutex<BTreeMap<String, Vec<HeldMirror>>>,
     kept: Kept,
-    /// What this host last told each linked host, by its key.
-    told: Mutex<BTreeMap<String, Vec<Held>>>,
-    /// This host's projects may have changed since the linked hosts were told.
+    /// What this host last told each linked host (projects, mirrors), by its key.
+    told: Mutex<BTreeMap<String, ToldCopies>>,
+    /// This host's projects or mirrors may have changed since the linked hosts were told.
     pub(crate) wake: Wake,
 }
 
 impl Copies {
     pub(super) fn new(data_dir: Option<&Path>) -> Self {
         let kept = Kept::new(data_dir, KEPT_FILE);
+        let mut heard: BTreeMap<String, Vec<Held>> = kept.load();
+        let mut pruned = false;
+        for projects in heard.values_mut() {
+            let before = projects.len();
+            projects.retain(|held| !crate::server::workspace::is_managed_host_mirror(&held.path));
+            if projects.len() != before {
+                pruned = true;
+            }
+        }
+        if pruned {
+            kept.save(&heard);
+        }
         Self {
-            heard: Mutex::new(kept.load()),
+            heard: Mutex::new(heard),
+            mirrors: Mutex::default(),
             kept,
             told: Mutex::default(),
             wake: Wake::default(),
@@ -135,15 +158,16 @@ impl Copies {
             .collect()
     }
 
-    /// Whether `host` holds a warm copy of the repository identified by `identity` or
-    /// `root_commit` (trunk root-commit fallback when remote URL spelling differs).
+    /// Whether `host` holds a warm copy (either an open project or a cached remote mirror) of the
+    /// repository/workspace identified by `identity` or `root_commit`.
     pub(crate) fn has_repo(
         &self,
         host: &str,
         identity: Option<&str>,
         root_commit: Option<&str>,
     ) -> bool {
-        self.heard
+        let in_projects = self
+            .heard
             .locked()
             .get(host)
             .into_iter()
@@ -151,7 +175,24 @@ impl Copies {
             .any(|held| {
                 identity.is_some_and(|id| held.identity.as_deref() == Some(id))
                     || root_commit.is_some_and(|root| held.root_commit.as_deref() == Some(root))
+            });
+        if in_projects {
+            return true;
+        }
+        self.mirrors
+            .locked()
+            .get(host)
+            .into_iter()
+            .flatten()
+            .any(|mirror| {
+                identity.is_some_and(|id| mirror.identity.as_deref() == Some(id))
+                    || root_commit.is_some_and(|root| mirror.root_commit.as_deref() == Some(root))
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mirrors_for_test(&self, host: &str, mirrors: Vec<HeldMirror>) {
+        self.mirrors.locked().insert(host.to_owned(), mirrors);
     }
 
     /// The linked hosts that said they hold the repository `identity`.
@@ -166,9 +207,20 @@ impl Copies {
 
     /// `host`'s project of the repository `identity`, by its id there.
     pub(super) fn project_on(&self, host: &str, identity: &str) -> Option<String> {
-        (self.heard.locked().get(host).into_iter().flatten())
-            .find(|held| held.identity.as_deref() == Some(identity))
-            .map(|held| held.id.clone())
+        let heard = self.heard.locked();
+        let mut fallback = None;
+        for held in heard
+            .get(host)
+            .into_iter()
+            .flatten()
+            .filter(|held| held.identity.as_deref() == Some(identity))
+        {
+            if !sikemux_view::workspace::is_worktree_path(&held.path) {
+                return Some(held.id.clone());
+            }
+            fallback.get_or_insert_with(|| held.id.clone());
+        }
+        fallback
     }
 
     /// The linked hosts that said they hold a copy of the record of the repository `identity`.
@@ -202,6 +254,7 @@ impl Copies {
 
     pub(super) fn forget(&self, host: &str) {
         self.told.locked().remove(host);
+        self.mirrors.locked().remove(host);
         let save = {
             let mut heard = self.heard.locked();
             heard.remove(host).and_then(|_| self.kept.prepare(&*heard))
@@ -220,41 +273,7 @@ impl Copies {
                 continue;
             };
             let away = core.hosts().connected(&link.id).is_none();
-            for project in held {
-                let copy = ProjectCopy {
-                    host: link.id.clone(),
-                    host_name: link.name.clone(),
-                    project: project.id.clone(),
-                    name: project.name.clone(),
-                    path: project.path.clone(),
-                    git: project.git.clone(),
-                    away,
-                };
-                let Some(identity) = &project.identity else {
-                    workspace.elsewhere.push(ProjectElsewhere {
-                        name: project.name.clone(),
-                        identity: None,
-                        copies: vec![copy],
-                    });
-                    continue;
-                };
-                let same = |known: &Option<String>| known.as_ref() == Some(identity);
-                if let Some(here) =
-                    (workspace.projects.iter_mut()).find(|here| same(&here.identity))
-                {
-                    here.copies.push(copy);
-                } else if let Some(there) =
-                    (workspace.elsewhere.iter_mut()).find(|there| same(&there.identity))
-                {
-                    there.copies.push(copy);
-                } else {
-                    workspace.elsewhere.push(ProjectElsewhere {
-                        name: project.name.clone(),
-                        identity: Some(identity.clone()),
-                        copies: vec![copy],
-                    });
-                }
-            }
+            fold_held(workspace, &link.id, &link.name, away, held);
         }
         for here in &mut workspace.projects {
             here.chief_home = self.home_of(core, here);
@@ -289,21 +308,21 @@ impl Copies {
         let heard = self.heard.locked();
         let mut home = None;
         for link in &links {
-            let held = (heard.get(&link.id).into_iter().flatten()).find(|held| {
+            for held in heard.get(&link.id).into_iter().flatten().filter(|held| {
                 (held.identity.as_deref()).is_some_and(|known| identities.contains(&known))
-            });
-            let Some((held, chief)) = held.and_then(|held| Some((held, held.chief.as_ref()?)))
-            else {
-                continue;
-            };
-            let theirs = Rank {
-                count: held.chief_count,
-                wrote: held.chief_wrote,
-                host: &link.id,
-            };
-            if best.as_ref().is_none_or(|best| theirs.over(best)) {
-                best = Some(theirs);
-                home = Some((link, chief));
+            }) {
+                let Some(chief) = held.chief.as_ref() else {
+                    continue;
+                };
+                let theirs = Rank {
+                    count: held.chief_count,
+                    wrote: held.chief_wrote,
+                    host: &link.id,
+                };
+                if best.as_ref().is_none_or(|best| theirs.over(best)) {
+                    best = Some(theirs);
+                    home = Some((link, chief));
+                }
             }
         }
         let (link, chief) = home?;
@@ -313,6 +332,72 @@ impl Copies {
             agent_id: chief.clone(),
             away_since: core.hosts().away_since(&link.id),
         })
+    }
+}
+
+fn insert_copy(copies: &mut Vec<ProjectCopy>, copy: ProjectCopy) {
+    if !sikemux_view::workspace::is_worktree_path(&copy.path) {
+        if let Some(at) = copies
+            .iter()
+            .position(|existing| sikemux_view::workspace::is_worktree_path(&existing.path))
+        {
+            copies.insert(at, copy);
+            return;
+        }
+    }
+    copies.push(copy);
+}
+
+fn fold_held(workspace: &mut Workspace, host_id: &str, host_name: &str, away: bool, held: &[Held]) {
+    for project in held {
+        if crate::server::workspace::is_managed_host_mirror(&project.path) {
+            continue;
+        }
+        let is_wt = sikemux_view::workspace::is_worktree_path(&project.path);
+        let name = sikemux_view::workspace::canonical_project_name(
+            &project.name,
+            &project.path,
+            project.identity.as_deref(),
+        );
+        let copy = ProjectCopy {
+            host: host_id.to_owned(),
+            host_name: host_name.to_owned(),
+            project: project.id.clone(),
+            name: name.clone(),
+            path: project.path.clone(),
+            git: project.git.clone(),
+            away,
+        };
+        let Some(identity) = &project.identity else {
+            workspace.elsewhere.push(ProjectElsewhere {
+                name,
+                identity: None,
+                copies: vec![copy],
+            });
+            continue;
+        };
+        let same = |known: &Option<String>| known.as_ref() == Some(identity);
+        if let Some(here) = (workspace.projects.iter_mut()).find(|here| same(&here.identity)) {
+            insert_copy(&mut here.copies, copy);
+        } else if let Some(there) =
+            (workspace.elsewhere.iter_mut()).find(|there| same(&there.identity))
+        {
+            if !is_wt
+                && there
+                    .copies
+                    .first()
+                    .is_some_and(|first| sikemux_view::workspace::is_worktree_path(&first.path))
+            {
+                there.name = name;
+            }
+            insert_copy(&mut there.copies, copy);
+        } else {
+            workspace.elsewhere.push(ProjectElsewhere {
+                name,
+                identity: Some(identity.clone()),
+                copies: vec![copy],
+            });
+        }
     }
 }
 
@@ -326,14 +411,20 @@ pub(super) fn holds_copy(core: &Core, identity: &str) -> bool {
 fn held_here(core: &Core) -> Vec<Held> {
     let ids_from = crate::server::memory::free_here(core);
     (core.workspaces().projects().into_iter())
+        .filter(|project| !crate::server::workspace::is_managed_host_mirror(&project.path))
         .map(|project| {
             let path_str = project.path.to_string_lossy();
             let git = core.git().shown(&path_str).1;
             let root_commit = crate::git::remote::root_commit(&path_str);
+            let name = sikemux_view::workspace::canonical_project_name(
+                &project.name,
+                &project.path,
+                project.identity.as_deref(),
+            );
             Held {
                 git,
                 id: project.id,
-                name: project.name,
+                name,
                 path: project.path,
                 copy: (project.identity.as_deref())
                     .is_some_and(|identity| holds_copy(core, identity)),
@@ -366,25 +457,33 @@ pub(crate) fn share(core: &Arc<Core>) {
         return;
     }
     let held = held_here(core);
+    let mirrors = core
+        .config()
+        .data_dir
+        .as_deref()
+        .map(mirror::scan_mirrors)
+        .unwrap_or_default();
+    let payload = (held, mirrors);
     let told = core.hosts().copies.told.locked().clone();
     for host in reached {
-        if told.get(&host) == Some(&held) {
+        if told.get(&host) == Some(&payload) {
             continue;
         }
         core.hosts()
             .copies
             .told
             .locked()
-            .insert(host.clone(), held.clone());
-        let (core, held) = (core.clone(), held.clone());
+            .insert(host.clone(), payload.clone());
+        let (core, payload) = (core.clone(), payload.clone());
         tokio::spawn(async move {
             let params = params_of::<asks::Copies>(&HeldParams {
-                projects: held.clone(),
+                projects: payload.0.clone(),
+                mirrors: payload.1.clone(),
             });
             let sent = ask(&core, &host, asks::Copies::METHOD, params, None, ASK_WAIT).await;
             if sent.is_err_and(|failed| failed.passing()) {
                 let mut told = core.hosts().copies.told.locked();
-                if told.get(&host) == Some(&held) {
+                if told.get(&host) == Some(&payload) {
                     told.remove(&host);
                 }
             }
@@ -393,8 +492,15 @@ pub(crate) fn share(core: &Arc<Core>) {
 }
 
 /// `host` told this one what it holds.
-pub(super) fn heard(core: &Core, host: &str, params: HeldParams) -> Answer {
+pub(super) fn heard(core: &Core, host: &str, mut params: HeldParams) -> Answer {
+    params
+        .projects
+        .retain(|held| !crate::server::workspace::is_managed_host_mirror(&held.path));
     let copies = &core.hosts().copies;
+    copies
+        .mirrors
+        .locked()
+        .insert(host.to_owned(), params.mirrors);
     let (changed, save) = {
         let mut heard = copies.heard.locked();
         let changed = heard.get(host) != Some(&params.projects);
@@ -461,5 +567,234 @@ fn stand_down(core: &Core) {
             "sikemux core: @Chief of {} stood down for {}'s",
             project.name, home.host_name
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::remote::StoredLink;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+    use sikemux_calls::remote::AdmittedBy;
+
+    fn held(id: &str, name: &str, path: &str, identity: Option<&str>, copy: bool) -> Held {
+        Held {
+            id: id.into(),
+            name: name.into(),
+            path: PathBuf::from(path),
+            identity: identity.map(str::to_owned),
+            root_commit: None,
+            git: None,
+            chief: None,
+            chief_count: 0,
+            chief_wrote: 0,
+            ids_from: 0,
+            copy,
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_host_mirrors_never_leak_into_elsewhere_or_copies_while_remote_projects_stay() {
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let peer_id = "e541fbff2eccd2bc8776ecb571f812085bdef2b5e5017851645c99eac13de4c3";
+
+        // Seed a stale host-copies.json containing a leaked host-projects mirror with a fresh
+        // ws: identity and copy: false, alongside a legitimate remote-only project.
+        let stale: BTreeMap<String, Vec<Held>> = BTreeMap::from([(
+            peer_id.to_owned(),
+            vec![
+                held(
+                    "leaked-id",
+                    "personal-records-2943e4a3f0a9",
+                    "/home/nodelike/.local/share/com.nodelike.sikemux/host-projects/personal-records-2943e4a3f0a9",
+                    Some("ws:11111111-2222-3333-4444-555555555555"),
+                    false,
+                ),
+                held(
+                    "solo-id",
+                    "solo-remote",
+                    "/home/nodelike/proj/pers/solo-remote",
+                    Some("ws:99999999-aaaa-bbbb-cccc-dddddddddddd"),
+                    false,
+                ),
+            ],
+        )]);
+        std::fs::write(
+            data_dir.path().join(KEPT_FILE),
+            serde_json::to_vec(&stale).expect("encode stale host-copies"),
+        )
+        .expect("write stale host-copies");
+
+        let core = Core::new(Default::default(), Some(data_dir.path())).expect("core");
+        {
+            let mut inner = core.remote().inner.locked();
+            inner.stored.owner = Some("user_2test".into());
+            inner.stored.enabled = true;
+        }
+        core.remote()
+            .add_link(
+                StoredLink {
+                    id: peer_id.to_owned(),
+                    name: "nexus".into(),
+                    platform: "linux".into(),
+                    kind: None,
+                    addresses: Vec::new(),
+                    linked_at: 0,
+                    last_seen: None,
+                },
+                AdmittedBy::Ticket,
+            )
+            .expect("add link");
+
+        let local_repo = data_dir.path().join("personal-records");
+        std::fs::create_dir_all(&local_repo).expect("local repo dir");
+        let added =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(local_repo.clone()))
+                .await
+                .expect("add local project");
+        core.workspaces().set_identities(vec![(
+            added.path.clone(),
+            Some("github.com/nodelike/personal-records".into()),
+        )]);
+
+        // Startup load must self-heal the persisted host-copies.json immediately.
+        let mut on_boot = core.workspaces().view();
+        core.hosts().copies.fold(&core, &mut on_boot);
+        assert_eq!(on_boot.elsewhere.len(), 1);
+        assert_eq!(on_boot.elsewhere[0].name, "solo-remote");
+        let persisted: BTreeMap<String, Vec<Held>> = serde_json::from_slice(
+            &std::fs::read(data_dir.path().join(KEPT_FILE)).expect("read cleaned host-copies"),
+        )
+        .expect("decode cleaned host-copies");
+        assert_eq!(persisted[peer_id].len(), 1);
+        assert_eq!(persisted[peer_id][0].name, "solo-remote");
+
+        // An un-upgraded peer re-sending managed mirrors (Unix, Windows, host-workspaces) must
+        // never re-introduce duplicates into elsewhere or project.copies, while legitimate
+        // remote projects (both matching-identity copies and remote-only ws: projects) remain.
+        heard(
+            &core,
+            peer_id,
+            HeldParams {
+                projects: vec![
+                    held(
+                        "leaked-unix",
+                        "personal-records-2943e4a3f0a9",
+                        "/home/nodelike/.local/share/com.nodelike.sikemux/host-projects/personal-records-2943e4a3f0a9",
+                        Some("ws:22222222-3333-4444-5555-666666666666"),
+                        false,
+                    ),
+                    held(
+                        "leaked-win",
+                        "personal-records-2943e4a3f0a9",
+                        r"C:\Users\dev\AppData\Roaming\com.nodelike.sikemux\host-projects\personal-records-2943e4a3f0a9",
+                        Some("github.com/nodelike/personal-records"),
+                        true,
+                    ),
+                    held(
+                        "leaked-ws",
+                        "agent-1",
+                        "/home/nodelike/.local/share/com.nodelike.sikemux/host-workspaces/scratch-0123456789ab/agent-1",
+                        Some("ws:33333333-4444-5555-6666-777777777777"),
+                        false,
+                    ),
+                    held(
+                        "real-copy",
+                        "personal-records",
+                        "/home/nodelike/proj/pers/personal-records",
+                        Some("github.com/nodelike/personal-records"),
+                        false,
+                    ),
+                    held(
+                        "solo-id",
+                        "solo-remote",
+                        "/home/nodelike/proj/pers/solo-remote",
+                        Some("ws:99999999-aaaa-bbbb-cccc-dddddddddddd"),
+                        false,
+                    ),
+                ],
+                mirrors: Vec::new(),
+            },
+        )
+        .expect("heard");
+
+        let mut folded = core.workspaces().view();
+        core.hosts().copies.fold(&core, &mut folded);
+
+        assert_eq!(folded.elsewhere.len(), 1);
+        assert_eq!(folded.elsewhere[0].name, "solo-remote");
+        assert_eq!(folded.projects.len(), 1);
+        assert_eq!(folded.projects[0].copies.len(), 1);
+        assert_eq!(
+            folded.projects[0].copies[0].path,
+            PathBuf::from("/home/nodelike/proj/pers/personal-records")
+        );
+
+        // Producer-side held_here must also exclude any managed mirror even if added directly.
+        let mirror_dir = data_dir
+            .path()
+            .join("host-projects")
+            .join("personal-records-2943e4a3f0a9");
+        std::fs::create_dir_all(&mirror_dir).expect("mirror dir");
+        let _ = crate::server::workspace::add_project(&core, AddProjectParams::at(mirror_dir))
+            .await
+            .expect("add mirror directly");
+        let advertised = held_here(&core);
+        assert_eq!(advertised.len(), 1);
+        let expected_local_repo =
+            sikemux_process::files::real_path(&local_repo).expect("canonical local repo");
+        assert_eq!(advertised[0].path, expected_local_repo);
+        assert_eq!(advertised[0].path, added.path);
+    }
+
+    #[test]
+    fn fold_held_prefers_main_checkout_name_and_order_over_worktree_entry() {
+        let mut workspace = Workspace::default();
+        let projects = vec![
+            held(
+                "wt-id",
+                "feat-2-pm-executive-workflow-pptx",
+                "/home/nodelike/proj/pers/sikemux.worktrees/feat-2-pm-executive-workflow-pptx",
+                Some("github.com/nodelike/sikemux"),
+                false,
+            ),
+            held(
+                "main-id",
+                "sikemux",
+                "/home/nodelike/proj/pers/sikemux",
+                Some("github.com/nodelike/sikemux"),
+                false,
+            ),
+        ];
+
+        fold_held(&mut workspace, "temple", "temple", false, &projects);
+
+        assert_eq!(workspace.elsewhere.len(), 1);
+        let row = &workspace.elsewhere[0];
+        assert_eq!(row.name, "sikemux");
+        assert_eq!(row.copies.len(), 2);
+        assert_eq!(row.copies[0].project, "main-id");
+        assert_eq!(row.copies[0].name, "sikemux");
+        assert_eq!(row.copies[1].project, "wt-id");
+        assert_eq!(row.copies[1].name, "sikemux");
+    }
+
+    #[test]
+    fn fold_held_normalizes_solo_worktree_elsewhere_entry() {
+        let mut workspace = Workspace::default();
+        let projects = vec![held(
+            "wt-id",
+            "feat-2-pm-executive-workflow-pptx",
+            "/home/nodelike/proj/pers/sikemux.worktrees/feat-2-pm-executive-workflow-pptx",
+            Some("github.com/nodelike/sikemux"),
+            false,
+        )];
+
+        fold_held(&mut workspace, "temple", "temple", false, &projects);
+
+        assert_eq!(workspace.elsewhere.len(), 1);
+        assert_eq!(workspace.elsewhere[0].name, "sikemux");
+        assert_eq!(workspace.elsewhere[0].copies[0].name, "sikemux");
     }
 }

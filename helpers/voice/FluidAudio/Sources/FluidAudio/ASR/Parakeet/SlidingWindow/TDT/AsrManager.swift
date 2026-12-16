@@ -7,7 +7,6 @@ public actor AsrManager {
 
     internal let logger = AppLogger(category: "ASR")
     internal let config: ASRConfig
-    private let audioConverter: AudioConverter = AudioConverter()
 
     internal var preprocessorModel: MLModel?
     internal var encoderModel: MLModel?
@@ -38,12 +37,6 @@ public actor AsrManager {
     /// long-form audio can use the no-mel boundary warmup path.
     internal var melChunkContext: Bool {
         config.melChunkContext
-    }
-
-    /// Opt-in dual-decode arbitration flag exposed to `ChunkProcessor`.
-    /// Only active alongside `melChunkContext == false` on v3.
-    internal var dualDecodeArbitration: Bool {
-        config.dualDecodeArbitration
     }
 
     /// Cached vocabulary loaded once during initialization
@@ -251,8 +244,7 @@ public actor AsrManager {
                 parallelChunkConcurrency: workingConfig.parallelChunkConcurrency,
                 streamingEnabled: workingConfig.streamingEnabled,
                 streamingThreshold: workingConfig.streamingThreshold,
-                melChunkContext: workingConfig.melChunkContext,
-                dualDecodeArbitration: workingConfig.dualDecodeArbitration
+                melChunkContext: workingConfig.melChunkContext
             )
         }
 
@@ -266,203 +258,28 @@ public actor AsrManager {
                 parallelChunkConcurrency: workingConfig.parallelChunkConcurrency,
                 streamingEnabled: workingConfig.streamingEnabled,
                 streamingThreshold: workingConfig.streamingThreshold,
-                melChunkContext: workingConfig.melChunkContext,
-                dualDecodeArbitration: workingConfig.dualDecodeArbitration
+                melChunkContext: workingConfig.melChunkContext
             )
         } else {
             adaptedConfig = workingConfig
         }
 
-        switch models.version {
-        case .v2, .tdtCtc110m:
-            if language != nil {
-                logger.debug(
-                    "Ignoring `language` hint: script filtering requires the v3 joint decoder; loaded model is \(models.version)."
-                )
-            }
-            let decoder = TdtDecoderV2(config: adaptedConfig)
-            return try await decoder.decodeWithTimings(
-                encoderOutput: encoderOutput,
-                encoderSequenceLength: encoderSequenceLength,
-                actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
-                jointModel: joint,
-                decoderState: &decoderState,
-                contextFrameAdjustment: contextFrameAdjustment,
-                isLastChunk: isLastChunk,
-                globalFrameOffset: globalFrameOffset
-            )
-        case .v3:
-            // Pass `vocabulary` unconditionally. `TdtDecoderV3.tokenLanguageFilter`
-            // short-circuits when `language` is nil, so there's no cost to
-            // forwarding vocab in the default path.
-            let decoder = TdtDecoderV3(config: adaptedConfig)
-            return try await decoder.decodeWithTimings(
-                encoderOutput: encoderOutput,
-                encoderSequenceLength: encoderSequenceLength,
-                actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
-                jointModel: joint,
-                decoderState: &decoderState,
-                contextFrameAdjustment: contextFrameAdjustment,
-                isLastChunk: isLastChunk,
-                globalFrameOffset: globalFrameOffset,
-                language: language,
-                vocabulary: vocabulary,
-                emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
-                initialTimeIndexOverride: initialTimeIndexOverride
-            )
-        case .tdtJa:
-            // The Japanese model outputs Kanji / Hiragana / Katakana, none of
-            // which are covered by the current Latin/Cyrillic filter.
-            // Propagating `language` here would either be a no-op (if no
-            // right-language top-K candidates exist) or — worse — silently
-            // filter out valid Japanese tokens. Drop the hint and log at debug.
-            if language != nil {
-                logger.debug(
-                    "Ignoring `language` hint for tdtJa: TokenLanguageFilter currently supports Latin/Cyrillic only; Japanese output is always kept."
-                )
-            }
-            let decoder = TdtDecoderV3(config: adaptedConfig)
-            return try await decoder.decodeWithTimings(
-                encoderOutput: encoderOutput,
-                encoderSequenceLength: encoderSequenceLength,
-                actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
-                jointModel: joint,
-                decoderState: &decoderState,
-                contextFrameAdjustment: contextFrameAdjustment,
-                isLastChunk: isLastChunk,
-                globalFrameOffset: globalFrameOffset
-            )
-        case .ctcZhCn:
-            throw ASRError.processingFailed(
-                "CTC-only model .ctcZhCn does not support TDT decoding. Use CtcZhCnManager instead."
-            )
-        }
-    }
-
-    /// Transcribe audio from an AVAudioPCMBuffer.
-    ///
-    /// Performs speech-to-text transcription on the provided audio buffer.
-    ///
-    /// - Parameters:
-    ///   - audioBuffer: The audio buffer to transcribe
-    ///   - decoderState: The TDT decoder state to use and update during transcription
-    ///   - language: Optional language hint for script-aware token filtering (v3 only).
-    ///     When set, top-K tokens that don't match the language's script are skipped
-    ///     in favor of matching candidates. Silently ignored for v2 / tdtCtc110m / tdtJa.
-    /// - Returns: An ASRResult containing the transcribed text and token timings
-    /// - Throws: ASRError if transcription fails or models are not initialized
-    public func transcribe(
-        _ audioBuffer: AVAudioPCMBuffer,
-        decoderState: inout TdtDecoderState,
-        language: Language? = nil
-    ) async throws -> ASRResult {
-        let audioFloatArray = try audioConverter.resampleBuffer(audioBuffer)
-        return try await transcribe(audioFloatArray, decoderState: &decoderState, language: language)
-    }
-
-    /// Transcribe audio from a file URL.
-    ///
-    /// Performs speech-to-text transcription on the audio file at the provided URL.
-    ///
-    /// For large files (exceeding `config.streamingThreshold`), automatically uses disk-backed processing
-    /// to maintain constant memory usage regardless of file size.
-    ///
-    /// - Parameters:
-    ///   - url: The URL to the audio file
-    ///   - decoderState: The TDT decoder state to use and update during transcription
-    ///   - language: Optional language hint for script-aware token filtering (v3 only).
-    ///     When set, top-K tokens that don't match the language's script are skipped
-    ///     in favor of matching candidates. Silently ignored for v2 / tdtCtc110m / tdtJa.
-    /// - Returns: An ASRResult containing the transcribed text and token timings
-    /// - Throws: ASRError if transcription fails, models are not initialized, or the file cannot be read
-    public func transcribe(
-        _ url: URL, decoderState: inout TdtDecoderState, language: Language? = nil
-    ) async throws -> ASRResult {
-        // Check file size to decide streaming vs memory loading
-        if config.streamingEnabled {
-            let audioFile = try AVAudioFile(forReading: url)
-            let inputFormat = audioFile.processingFormat
-            let sampleRateRatio = Double(config.sampleRate) / inputFormat.sampleRate
-            let estimatedSamples = Int((Double(audioFile.length) * sampleRateRatio).rounded(.up))
-
-            if estimatedSamples > config.streamingThreshold {
-                return try await transcribeDiskBacked(url, decoderState: &decoderState, language: language)
-            }
-        }
-
-        let audioFloatArray = try audioConverter.resampleAudioFile(url)
-        let result = try await transcribe(audioFloatArray, decoderState: &decoderState, language: language)
-        return result
-    }
-
-    /// Transcribe audio from a file URL using disk-backed chunked processing.
-    ///
-    /// Memory-efficient transcription that memory-maps the file and processes audio in chunks,
-    /// maintaining constant memory usage (~1.2MB) regardless of file size. Ideal for long audio files.
-    ///
-    /// - Parameters:
-    ///   - url: The URL to the audio file
-    ///   - decoderState: The TDT decoder state to use and update during transcription
-    ///   - language: Optional language hint for script-aware token filtering (v3 only).
-    ///     When set, top-K tokens that don't match the language's script are skipped
-    ///     in favor of matching candidates. Silently ignored for v2 / tdtCtc110m / tdtJa.
-    /// - Returns: An ASRResult containing the transcribed text and token timings
-    /// - Throws: ASRError if transcription fails, models are not initialized, or the file cannot be read
-    public func transcribeDiskBacked(
-        _ url: URL, decoderState: inout TdtDecoderState, language: Language? = nil
-    ) async throws -> ASRResult {
-        guard isAvailable else { throw ASRError.notInitialized }
-
-        let startTime = Date()
-
-        // Create a disk-backed source for memory-efficient access
-        let factory = AudioSourceFactory()
-        let (sampleSource, _) = try factory.makeDiskBackedSource(
-            from: url,
-            targetSampleRate: config.sampleRate
+        let decoder = TdtDecoderV3(config: adaptedConfig)
+        return try await decoder.decodeWithTimings(
+            encoderOutput: encoderOutput,
+            encoderSequenceLength: encoderSequenceLength,
+            actualAudioFrames: actualAudioFrames,
+            decoderModel: decoder_,
+            jointModel: joint,
+            decoderState: &decoderState,
+            contextFrameAdjustment: contextFrameAdjustment,
+            isLastChunk: isLastChunk,
+            globalFrameOffset: globalFrameOffset,
+            language: language,
+            vocabulary: vocabulary,
+            emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
+            initialTimeIndexOverride: initialTimeIndexOverride
         )
-
-        let totalSamples = sampleSource.sampleCount
-        let minimumRequiredSamples = ASRConstants.minimumRequiredSamples(forSampleRate: config.sampleRate)
-        guard totalSamples >= minimumRequiredSamples else {
-            sampleSource.cleanup()
-            throw ASRError.invalidAudioData
-        }
-
-        let shouldEmitProgress = totalSamples > 240_000
-        if shouldEmitProgress {
-            _ = await progressEmitter.ensureSession()
-        }
-
-        do {
-            let processor = ChunkProcessor(sampleSource: sampleSource)
-            let result = try await processor.process(
-                using: self,
-                startTime: startTime,
-                progressHandler: { [weak self] progress in
-                    guard let self else { return }
-                    await self.progressEmitter.report(progress: progress)
-                },
-                language: language
-            )
-
-            sampleSource.cleanup()
-
-            if shouldEmitProgress {
-                await progressEmitter.finishSession()
-            }
-
-            return result
-        } catch {
-            sampleSource.cleanup()
-            if shouldEmitProgress {
-                await progressEmitter.failSession(error)
-            }
-            throw error
-        }
     }
 
     /// Transcribe audio from raw float samples.

@@ -542,3 +542,86 @@ fn frozen_phone_whose_connection_died_unseen_recovers_with_refresh_and_direct_pa
         after_away.close().await;
     });
 }
+
+#[test]
+fn a_phone_reads_and_types_in_a_terminal_agent_s_terminal() {
+    use sikemux_wire::protocol::{LaunchIdentity, SpawnTarget, TerminalSpawn};
+    let core_key = SecretKey::generate();
+    let phone_key = SecretKey::generate();
+    let core = start_core(&core_key, Some(&phone_key));
+    block_on(async {
+        let (app, _events) = CoreClient::connect(&core.socket).await.expect("app");
+        let addr = core_addr(&app).await;
+        let session = app
+            .spawn(
+                LaunchIdentity {
+                    version: "0.0.0-test".into(),
+                    ..LaunchIdentity::default()
+                },
+                SpawnTarget::Terminal(TerminalSpawn {
+                    cols: 80,
+                    rows: 24,
+                    cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+                    startup: Some("cat".into()),
+                    ..TerminalSpawn::default()
+                }),
+            )
+            .await
+            .expect("the terminal");
+        let device = loopback_device(phone_key).await;
+        let connection = device
+            .connect_to(addr, Arc::new(Views::default()))
+            .await
+            .expect("the phone connects");
+
+        connection
+            .call(
+                "typeInTerminal".into(),
+                serde_json::json!({
+                    "session": session,
+                    "text": "from the phone",
+                    "enter": true,
+                })
+                .to_string(),
+            )
+            .await
+            .expect("the phone types");
+        let deadline = Instant::now() + WAIT;
+        let version = loop {
+            let raw = connection
+                .call(
+                    "terminalText".into(),
+                    serde_json::json!({ "session": session, "maxLines": 200 }).to_string(),
+                )
+                .await
+                .expect("the text");
+            let answer: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+            let text = answer["text"].as_str().unwrap_or("");
+            if text.contains("from the phone") {
+                assert_eq!(answer["running"], serde_json::json!(true));
+                break answer["version"].as_u64().expect("version");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the terminal never showed it: {text}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let same_raw = connection
+            .call(
+                "terminalText".into(),
+                serde_json::json!({
+                    "session": session,
+                    "sinceVersion": version,
+                    "maxLines": 200,
+                })
+                .to_string(),
+            )
+            .await
+            .expect("unchanged poll");
+        let same: serde_json::Value = serde_json::from_str(&same_raw).expect("valid json");
+        assert_eq!(same["version"].as_u64(), Some(version));
+        assert!(same.get("text").is_none() || same["text"].is_null());
+    });
+}

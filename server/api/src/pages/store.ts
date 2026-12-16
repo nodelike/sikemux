@@ -37,9 +37,10 @@ export interface PageUploadAsset {
 
 export interface PageSettings {
   viewerCheck: string;
-  /** What the link previews as, when the host sent it: these two are all the server can read. */
+  /** What the link previews as, when the host sent it: these are all the server can read. */
   title: string | null;
   sharedBy: string | null;
+  kind: string | null;
 }
 
 interface PageRow {
@@ -67,6 +68,7 @@ function clearedFields() {
     stored_as: null,
     title: null,
     shared_by: null,
+    kind: null,
   };
 }
 
@@ -136,6 +138,7 @@ export async function putPage(
         expires_at: null,
         title: settings.title,
         shared_by: settings.sharedBy,
+        kind: settings.kind,
         stored_by: hostKey,
       };
       const row = before
@@ -305,6 +308,7 @@ export async function startPageUpload(
         anyone: true,
         title: settings.title,
         shared_by: settings.sharedBy,
+        kind: settings.kind,
         page_expires_at: null,
         manifest_size: manifestSize,
         assets: JSON.stringify(normalizedAssets),
@@ -450,6 +454,7 @@ export async function commitPageUpload(
       expires_at: null,
       title: session.title,
       shared_by: session.shared_by,
+      kind: session.kind,
       stored_by: hostKey,
     };
     const row = before
@@ -580,6 +585,7 @@ export interface PreviewedPage {
   userId: string;
   title: string;
   sharedBy: string | null;
+  kind: string | null;
 }
 
 /** What the live share at `id` previews as, or null when it is not live or its host sent no title. */
@@ -589,13 +595,18 @@ export async function previewedPage(
 ): Promise<PreviewedPage | null> {
   const row = await db
     .selectFrom("pages")
-    .select(["user_id", "title", "shared_by"])
+    .select(["user_id", "title", "shared_by", "kind"])
     .where("id", "=", id)
     .where("stored_as", "is not", null)
     .where("ended_at", "is", null)
     .executeTakeFirst();
   if (!row?.title) return null;
-  return { userId: row.user_id, title: row.title, sharedBy: row.shared_by };
+  return {
+    userId: row.user_id,
+    title: row.title,
+    sharedBy: row.shared_by,
+    kind: row.kind,
+  };
 }
 
 const VIEW_FLUSH_MS = 30_000;

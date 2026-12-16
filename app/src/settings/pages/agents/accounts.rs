@@ -11,7 +11,7 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, IntoElement, ParentElement,
     SharedString, Stateful, Styled, Window,
 };
-use sikemux_agents::agent_accounts::{by_hand, Profile};
+use sikemux_view::agent_accounts::{by_hand, Profile};
 
 use crate::accounts::{self, SignIn};
 use crate::hosts::Place;
@@ -22,7 +22,7 @@ use crate::theme::{
 };
 use crate::ui::{self, dialog, sign_in};
 use crate::workbench::Workbench;
-use sikemux_agents::agent_accounts::BUILT_IN;
+use sikemux_view::agent_accounts::BUILT_IN;
 
 /// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[

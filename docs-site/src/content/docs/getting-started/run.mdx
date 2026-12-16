@@ -23,7 +23,7 @@ Spring Boot processes appear only when the build uses Spring Boot. Android proce
 
 ## Your own processes
 
-When a project starts with its own script, such as `bash tool/run.sh`, add it with **Add a process** on Project Home's **Overview**: a name, the command and the folder it runs in. **For the team** saves it in `sikemux.json`, which you commit; **Only me** keeps it in a `.sikemux` folder that Git ignores, and it comes along into agent worktrees. Either way it comes first in the list, and agents see it in `workspace_inspect`. Change or remove it on the same page. A process in `.sikemux` that you did not add here, such as one a cloned project brought with it, shows its command and asks before it runs, as `sikemux.json` does.
+When a project starts with its own script, such as `bash tool/run.sh`, add it with **Add a process** on Project Home's **Overview**: a name, the command and the folder it runs in. **For the team** saves it in `sikemux.json`, which you commit; **Only me** keeps it in a `.sikemux` folder that Git ignores, and it comes along into agent worktrees. Either way it comes first in the list, runs automatically for open projects without a trust prompt, and agents see it in `workspace_inspect`. Change or remove it on the same page.
 
 ## Checked before it runs
 
@@ -57,7 +57,7 @@ Sikemux also removes whole worktrees it made, and only those; one you or another
 
 Once a land is pushed, or a landed worktree goes, its branch's copy on `origin` is deleted too, if all of it is on the default branch there, its tip is the one Sikemux pushed, it has no open pull request and nobody else pushed to it.
 
-A project can run its own commands at both ends of a worktree's life, in `sikemux.json` under `worktree`: `onCreate` in each new agent worktree, before its agent starts, `onRemove` before a checkout is deleted, such as to drop its database, and `onSettle` once the worktree settles, at the same moments its Cargo output goes, such as to stop the containers it started or delete other build output. Each is a list of `{ "id", "label", "command" }`, run one after another in the worktree until one fails. `onSettle` and `onRemove` run only once you trust the file, since no one is there to ask, and `onSettle` never in your own checkout. When one of its commands fails, the host's **Activity** says which, in which worktree, with the last line it printed.
+A project can run its own commands at both ends of a worktree's life, in `sikemux.json` under `worktree`: `onCreate` in each new agent worktree, before its agent starts, `onRemove` before a checkout is deleted, such as to drop its database, and `onSettle` once the worktree settles, at the same moments its Cargo output goes, such as to stop the containers it started or delete other build output. Each is a list of `{ "id", "label", "command" }`, run one after another in the worktree until one fails; `onSettle` never runs in your own checkout. When one of its commands fails, the host's **Activity** says which, in which worktree, with the last line it printed.
 
 When an agent starts a Spring Boot, Next.js, FastAPI or Flask app and its port is taken, often by another agent's copy, Sikemux runs it on the next free port and tells the agent where.
 
@@ -87,7 +87,6 @@ Every checkout Sikemux cuts gets a short name, taken from its branch, and ten po
 - `ports` names the ports your own folder uses, and a process with a `port` adds its id as one more name, up to ten. In another checkout the names take its ports in order, `ports` first, then the processes.
 - `{port.<name>}`, `{checkout}` and `{root}` are filled in `env`, a process's `env` and `preview.url`. A name no port has is an error in the file.
 - Everything started in a checkout gets `SIKEMUX_CHECKOUT`, `SIKEMUX_ROOT`, `SIKEMUX_PORT` (the first of its ten), `SIKEMUX_PORT_WEB` and the like, and `env`. Only a process with a `port` gets `PORT`, and in a checkout it always runs on that checkout's port; if something else holds it, the process does not start and says what holds it.
-- `env` is part of what you trust when Sikemux asks about the file.
 
 ### Setting a project up
 
@@ -127,10 +126,14 @@ When `sikemux.json` names a `check` command, which you can set under **Work & la
 
 When an agent works in its own worktree, its branch shows under it in the agent list. Click the branch to see what it did: its last message, the files it changed, its latest test results and the address its server is running at. From there, open the preview on its desk, or send the failing tests back to it.
 
-## Java code navigation
+## Language servers
+
+Language servers start automatically for open projects without an editor trust banner, and can be disabled per project in Project Settings (**General**) or the command palette.
+
+### Java code navigation
 
 Opening a `.java` file starts the Java language server, `jdtls`, for go-to-definition, references and errors. If it isn't installed, Sikemux offers to install it with Homebrew. It needs Java 21 or newer to run, and Sikemux starts it on one even when your `JAVA_HOME` is older.
 
-## Kotlin code navigation
+### Kotlin code navigation
 
 Opening a `.kt` or `.kts` file starts JetBrains' Kotlin language server, `kotlin-lsp`, for go-to-definition, references and errors in Gradle and Maven projects, with early support for Android ones. It brings its own Java, so you need neither a JDK nor Android Studio for it. On a Mac without it, Sikemux offers to install it with Homebrew, a download of about 390 MB. On Linux and Windows, download JetBrains' standalone server and put its launcher on your `PATH` as `kotlin-lsp`.

@@ -982,12 +982,22 @@ impl Builder {
             Kind::Strikethrough => MdElement::Del {
                 c: self.children(frame.children),
             },
-            Kind::Link { href, title } => MdElement::A {
-                file: paths::names_whole_path(&href),
-                href,
-                title,
-                c: Self::nodes(frame.children, false, false),
-            },
+            Kind::Link { href, title } => {
+                let mut c = Self::nodes(frame.children, false, false);
+                let mut title = title;
+                if let [MdNode::Text(words)] = c.as_slice() {
+                    if let Some(label) = url::artifact_label(&href, words) {
+                        title = Some(words.trim().to_owned());
+                        c = vec![MdNode::Text(label)];
+                    }
+                }
+                MdElement::A {
+                    file: paths::names_whole_path(&href),
+                    href,
+                    title,
+                    c,
+                }
+            }
             Kind::Image { src, title } => {
                 let mut alt = String::new();
                 plain_text(&Self::nodes(frame.children, false, false), &mut alt);

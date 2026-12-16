@@ -2440,6 +2440,31 @@
       }
     },
     {
+      "method": "put",
+      "path": "/v1/vault/vouches",
+      "operationId": "putVaultVouches",
+      "summary": "Keep what this host signed of the account's other hosts, so each host can check who may hold the vault key",
+      "auth": "host",
+      "request": "VaultVouches",
+      "responses": {
+        "204": {
+          "description": "Kept. Every host hears vault.changed."
+        },
+        "400": {
+          "description": "A vouch is for a device that is not a host on the account, for this host itself, or two are for one host.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "post",
       "path": "/v1/vault/rotate",
       "operationId": "rotateVault",
@@ -2544,6 +2569,202 @@
         "200": {
           "description": "Up to 500 uses, the most recent first.",
           "body": "VaultUses"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/vault/personal",
+      "operationId": "getVaultPersonal",
+      "summary": "The person's own vault: its sealed items, its sealed documents' sizes, how much it uses and may use, and how each host keeps it",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "The person's own vault.",
+          "body": "VaultPersonal"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/vault/personal/entries/{id}",
+      "operationId": "putVaultPersonalEntry",
+      "summary": "Add an item to the person's own vault, or replace one",
+      "auth": "host",
+      "request": "VaultPersonalEntryPut",
+      "responses": {
+        "200": {
+          "description": "The item as it is now. Every host hears vault.changed.",
+          "body": "VaultPersonalEntry"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The revision is not the item's current one or the generation is not current. Read the vault again and merge.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "The account's vault is full.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/vault/personal/entries/{id}",
+      "operationId": "deleteVaultPersonalEntry",
+      "summary": "Take an item out of the person's own vault, with its document",
+      "auth": "host",
+      "query": {
+        "revision": "VaultRevisionParam"
+      },
+      "responses": {
+        "204": {
+          "description": "Removed. Every host hears vault.changed."
+        },
+        "400": {
+          "description": "The revision is missing.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No item with that id is in the vault.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The revision is not the item's current one.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/vault/personal/docs/{id}",
+      "operationId": "putVaultPersonalDoc",
+      "summary": "Add a sealed document to the person's own vault, or replace one",
+      "auth": "host",
+      "bytes": "request",
+      "query": {
+        "revision": "VaultPersonalRevisionParam"
+      },
+      "responses": {
+        "200": {
+          "description": "The document as it is now. Every host hears vault.changed.",
+          "body": "VaultPersonalDoc"
+        },
+        "400": {
+          "description": "The revision is missing or the body is empty or over 32 MiB.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The revision is not the document's current one.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "The account's vault is full.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/vault/personal/docs/{id}",
+      "operationId": "getVaultPersonalDoc",
+      "summary": "A sealed document of the person's own vault",
+      "auth": "host",
+      "bytes": "response",
+      "responses": {
+        "200": {
+          "description": "The sealed blob."
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No document with that id is in the vault.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/vault/personal/docs/{id}",
+      "operationId": "deleteVaultPersonalDoc",
+      "summary": "Take a document out of the person's own vault",
+      "auth": "host",
+      "query": {
+        "revision": "VaultRevisionParam"
+      },
+      "responses": {
+        "204": {
+          "description": "Removed. Every host hears vault.changed."
+        },
+        "400": {
+          "description": "The revision is missing.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No document with that id is in the vault.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The revision is not the document's current one.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/vault/hosts/{key}/mode",
+      "operationId": "setVaultHostMode",
+      "summary": "Set how one of the account's hosts keeps the person's own vault",
+      "auth": "host",
+      "request": "VaultHostModePut",
+      "responses": {
+        "204": {
+          "description": "Set. Every host hears vault.changed."
+        },
+        "400": {
+          "description": "The key is not a host on the account.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the vault key.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The account has no vault.",
+          "body": "ApiError"
         }
       }
     },
@@ -3644,6 +3865,57 @@
         },
         "503": {
           "description": "The provider is not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/bug-reports/challenge",
+      "operationId": "createBugReportChallenge",
+      "summary": "Issue a short-lived proof-of-work challenge for signed-out desktop bug reports",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "The proof-of-work challenge, valid for five minutes.",
+          "body": "BugReportChallenge"
+        },
+        "429": {
+          "description": "Too many challenge requests from this address.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/bug-reports",
+      "operationId": "createBugReport",
+      "summary": "File a sanitized public bug report on GitHub through sikemux-bot",
+      "auth": "none",
+      "request": "BugReportRequest",
+      "responses": {
+        "200": {
+          "description": "An existing issue filed within the last 15 minutes matched dedupeKey.",
+          "body": "BugReportResponse"
+        },
+        "201": {
+          "description": "The GitHub issue was created.",
+          "body": "BugReportResponse"
+        },
+        "400": {
+          "description": "The request body, proof-of-work solution, or Turnstile token is invalid.",
+          "body": "ApiError"
+        },
+        "401": {
+          "description": "Missing or invalid authentication.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Rate limit exceeded for bug report submissions.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The GitHub bug bot or Turnstile verifier is not configured or unreachable.",
           "body": "ApiError"
         }
       }

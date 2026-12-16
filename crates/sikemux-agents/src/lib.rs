@@ -23,8 +23,10 @@ pub mod skills;
 #[cfg(windows)]
 pub mod tcp_table;
 
+use sikemux_accounts as accounts;
 use sikemux_base::http;
-use sikemux_corekit::{accounts, android_sdk, cli, flights, tasks, text, timeout, trailers};
+use sikemux_corekit::{android_sdk, cli, flights, text, timeout, trailers};
+use sikemux_tasks as tasks;
 
 /// Caps Rayon's global thread pool so the core does not keep one unnamed worker thread per CPU core.
 pub fn bound_rayon_pool() {

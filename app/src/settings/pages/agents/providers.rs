@@ -11,8 +11,6 @@ use gpui_kit::{
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use sikemux_agents::launch::providers::Helper;
-use sikemux_agents::launch::providers::Kind;
 use sikemux_calls::call;
 use sikemux_calls::model_providers::Check;
 use sikemux_calls::model_providers::CheckParams;
@@ -26,6 +24,8 @@ use sikemux_calls::vault::{
     ShownOrgOpener, ShownOrgVault,
 };
 use sikemux_calls::Call;
+use sikemux_view::model_providers::Helper;
+use sikemux_view::model_providers::Kind;
 
 use crate::core;
 use crate::core::Target;
@@ -1631,7 +1631,7 @@ fn org_menu(
                 }
                 popup = popup.item(
                     MenuRow::new(t!("Reset org vault…"))
-                        .icon(crate::icons::Icon::Rotate)
+                        .icon(crate::icons::Icon::Resume)
                         .danger(true)
                         .item(cx)
                         .disabled(!resets)

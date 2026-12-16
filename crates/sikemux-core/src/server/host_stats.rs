@@ -172,9 +172,30 @@ impl HostWatch {
         self.state.locked().pressure
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_memory_pressure_for_test(&self, pressure: Option<Pressure>) {
+        self.state.locked().pressure = pressure;
+    }
+
     pub(crate) fn latest_sample(&self) -> (HostSample, u64, u64) {
         let state = self.state.locked();
         (state.now, state.memory_total, state.disk_total)
+    }
+
+    /// Wakes the per-agent process sampler for a short window while a view watches it.
+    pub(crate) fn watch_agents(&self) {
+        self.watch();
+    }
+
+    /// Cached `(memory_bytes, cpu_tenths)` per local agent from the latest watched sample.
+    /// Pure in-memory read with zero syscalls.
+    pub(crate) fn cached_agent_usage(&self) -> HashMap<String, (u64, u16)> {
+        let state = self.state.locked();
+        state
+            .agents
+            .iter()
+            .map(|agent| (agent.agent_id.clone(), (agent.memory, agent.cpu)))
+            .collect()
     }
 
     pub(crate) fn heaviest_agent(&self, core: &Core, by_cpu: bool) -> Option<HeaviestAgentSample> {
@@ -421,6 +442,7 @@ fn watch_pressure(core: Weak<Core>) {
             core.changed(What::View);
             core.changed(What::Read(Topic::HostStats));
         }
+        super::swarm_safety::recheck(&core);
     });
 }
 
@@ -488,6 +510,7 @@ async fn run(core: Arc<Core>) {
                 }
                 super::worktree::build_output::sweep_set_aside(&core);
                 super::worktree::build_output::sweep_landed(&core);
+                super::swarm_safety::recheck(&core);
                 if now >= next_shown {
                     next_shown = now + LOAD_SHOWN_EVERY;
                     if core.shows_load() && core.load_moved(&load(&core)) {
@@ -509,6 +532,9 @@ async fn run(core: Arc<Core>) {
             }
             if moved.shown || moved.view {
                 core.changed(What::Read(Topic::HostStats));
+                if watched_due && moved.shown {
+                    core.changed(What::Read(Topic::SwarmSafety));
+                }
             }
         }
         let wake = if core.host_watch().watched() {

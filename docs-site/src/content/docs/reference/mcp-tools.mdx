@@ -100,10 +100,10 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `page preview` | Check a .html/.md artifact off-screen (desktop + 390px mobile in one call). Pass picture: false while iterating; omit for final check. |
-| `page show` | Show a .md/HTML artifact (plan, spec, report, mockup; not images). |
-| `page list` | Search previously shown artifacts. |
-| `page share` | Share or unshare a sealed /p/\<id>#\<key> artifact link. |
+| `page preview` | Check .html/.md off-screen (desktop + 390px mobile); picture: false while iterating. |
+| `page show` | Show a .md/HTML artifact or deliverable file(s). |
+| `page list` | List shown artifacts or inspect one by id. |
+| `page share` | Share/unshare a /p/\<id>#\<key> link for an artifact, file, or set. |
 
 ## events
 
@@ -115,16 +115,17 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `agent list` | List agents, hosts, and teammates. |
-| `agent send` | Message a Sikemux agent. |
-| `agent spawn` | Start a Sikemux agent. |
+| `agent list` | List agents, hosts, teammates. |
+| `agent send` | Message an agent. |
+| `agent spawn` | Start an agent. |
 | `agent sessions` | Search past agent sessions. |
 | `agent read` | Read an agent or ask a teammate read-only. |
 | `agent wait` | Wait until agents stop. |
 | `agent close` | Close agents. |
 | `agent stop` | Stop your agents' turns now. |
 | `agent account` | Move agents' chats to another account. |
-| `agent hire` | @Chief only: hire for a standing role. |
+| `agent hire` | @Chief: hire standing role. |
+| `agent teammate` | Send work request, artifact, status to teammate. |
 
 ## who
 
@@ -142,13 +143,13 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `sign_in` | Sign-in card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses. |
+| `sign_in` | Sign-in/install card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses. |
 
 ## ask
 
 | Tool | What it does |
 |---|---|
-| `ask` | Ask lead/person; no prose. |
+| `ask` | Ask lead/person/teammate. |
 
 ## task
 
@@ -219,6 +220,13 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `vault list` | List Vault refs (details, secrets, payments, docs; no raw values). |
 | `vault request` | Request Vault card (supports prefilled value/filePath; no prose). |
 | `vault fill` | Blind-fill Vault text/TOTP, HTTP auth, or doc upload (vault:\<id>). |
+
+## bug
+
+| Tool | What it does |
+|---|---|
+| `bug diagnose` | Scrubbed Sikemux diagnostics. |
+| `bug report` | Call only when the person asks (approval-gated). |
 
 ## desktop
 

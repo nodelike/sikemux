@@ -18,7 +18,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use crate::core::Ask;
-use crate::workbench::actions::{applies, Applies, CommandId, QuitAndStopEverything};
+use crate::workbench::actions::{applies, Applies, CommandId, QuitAndStopEverything, ReportBug};
 
 static TABLE: &str = include_str!("../../crates/sikemux-core/src/assets/keybindings.json");
 
@@ -648,6 +648,11 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Minimize", Minimize),
                 MenuItem::action("Zoom", Zoom),
             ],
+            disabled: false,
+        },
+        Menu {
+            name: "Help".into(),
+            items: vec![MenuItem::action("Report a Bug…", ReportBug)],
             disabled: false,
         },
     ]

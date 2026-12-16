@@ -122,6 +122,112 @@ impl Layouts {
             fronts: Mutex::default(),
         }
     }
+
+    pub(crate) fn open_pane_count(&self) -> u32 {
+        fn count_pane(pane: &Pane) -> u32 {
+            match pane {
+                Pane::View { .. } => 1,
+                Pane::Split { panes, .. } => panes.iter().map(count_pane).sum(),
+            }
+        }
+        let layout = self.layout.locked();
+        let project_panes: u32 = layout
+            .projects
+            .values()
+            .flat_map(|strip| strip.tabs.iter())
+            .map(|tab| count_pane(&tab.pane))
+            .sum();
+        let host_panes: u32 = layout
+            .hosts
+            .values()
+            .flat_map(|strip| strip.tabs.iter())
+            .map(|tab| count_pane(&tab.pane))
+            .sum();
+        let terminal_panes: u32 = layout
+            .terminals
+            .tabs
+            .iter()
+            .map(|tab| count_pane(&tab.pane))
+            .sum();
+        project_panes
+            .saturating_add(host_panes)
+            .saturating_add(terminal_panes)
+    }
+
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> bool {
+        fn rewrite_pane(
+            pane: &mut Pane,
+            old_root: &Path,
+            new_root: &Path,
+            old_worktrees: &Path,
+            new_worktrees: &Path,
+        ) -> bool {
+            match pane {
+                Pane::View { kind, target, .. } => {
+                    if matches!(
+                        kind,
+                        PaneKind::Files | PaneKind::Git | PaneKind::ProjectSettings
+                    ) {
+                        if let Some(rebased) = sikemux_process::files::rebase_project_path(
+                            Path::new(target.as_str()),
+                            old_root,
+                            new_root,
+                            old_worktrees,
+                            new_worktrees,
+                        ) {
+                            *target = rebased.to_string_lossy().into_owned();
+                            return true;
+                        }
+                    }
+                    false
+                }
+                Pane::Split { panes, .. } => {
+                    let mut changed = false;
+                    for child in panes {
+                        changed |=
+                            rewrite_pane(child, old_root, new_root, old_worktrees, new_worktrees);
+                    }
+                    changed
+                }
+            }
+        }
+
+        let changed = {
+            let mut guard = self.layout.locked();
+            let layout = &mut *guard;
+            let mut changed = false;
+            for strip in layout
+                .projects
+                .values_mut()
+                .chain(layout.hosts.values_mut())
+                .chain(std::iter::once(&mut layout.terminals))
+            {
+                for tab in &mut strip.tabs {
+                    changed |= rewrite_pane(
+                        &mut tab.pane,
+                        old_root,
+                        new_root,
+                        old_worktrees,
+                        new_worktrees,
+                    );
+                }
+            }
+            if changed {
+                self.kept.save_soon(layout);
+            }
+            changed
+        };
+        if changed {
+            self.kept.flush();
+        }
+        changed
+    }
 }
 
 /// The layout last kept, carried over from how earlier cores wrote it.
@@ -239,7 +345,23 @@ pub(crate) fn view(
     {
         front.lay_over(&mut layout);
     }
-    on_linked_host(core, fitted(layout, workspace, sessions))
+    let remote_workers = remote_worker_projects(core, workspace);
+    on_linked_host(core, fitted(layout, workspace, sessions, &remote_workers))
+}
+
+fn remote_worker_projects(core: &Core, workspace: &Workspace) -> HashMap<String, String> {
+    core.hosts()
+        .team
+        .all()
+        .into_iter()
+        .filter(|foreign| foreign.role == crate::server::hosts::team::Role::Worker)
+        .filter_map(|foreign| {
+            let project = workspace.projects.iter().find(|project| {
+                project.id == foreign.project || project.path == Path::new(&foreign.project)
+            })?;
+            Some((foreign.agent_id, project.id.clone()))
+        })
+        .collect()
 }
 
 pub(crate) fn fronted(core: &Core) -> HashSet<String> {
@@ -256,7 +378,12 @@ fn on_linked_host(core: &Core, mut layout: Layout) -> Layout {
     layout
 }
 
-fn fitted(mut layout: Layout, workspace: &Workspace, sessions: &[SessionInfo]) -> Layout {
+fn fitted(
+    mut layout: Layout,
+    workspace: &Workspace,
+    sessions: &[SessionInfo],
+    remote_workers: &HashMap<String, String>,
+) -> Layout {
     let agents: HashMap<&str, &str> = workspace
         .agents
         .iter()
@@ -269,7 +396,9 @@ fn fitted(mut layout: Layout, workspace: &Workspace, sessions: &[SessionInfo]) -
     let shown_in = |project: Option<&str>, kind: PaneKind, target: &str| match kind {
         PaneKind::Agent | PaneKind::Desk => agents
             .get(target)
-            .is_some_and(|held| project.is_none_or(|project| *held == project)),
+            .copied()
+            .or_else(|| remote_workers.get(target).map(String::as_str))
+            .is_some_and(|held| project.is_none_or(|project| held == project)),
         PaneKind::Terminal => terminals.contains(target),
         // A kind no core makes any more, saved in an older layout.
         PaneKind::Unknown => false,
@@ -277,13 +406,13 @@ fn fitted(mut layout: Layout, workspace: &Workspace, sessions: &[SessionInfo]) -
         | PaneKind::Git
         | PaneKind::ProjectSettings
         | PaneKind::InstallSikemux
-        | PaneKind::Stash
-        | PaneKind::Hosts => true,
+        | PaneKind::Stash => true,
     };
     let shown = |kind: PaneKind, target: &str| shown_in(None, kind, target);
-    layout
-        .mods
-        .retain(|agent, mods| agents.contains_key(agent.as_str()) && !mods.is_empty());
+    layout.mods.retain(|agent, mods| {
+        (agents.contains_key(agent.as_str()) || remote_workers.contains_key(agent.as_str()))
+            && !mods.is_empty()
+    });
     layout
         .projects
         .retain(|id, _| workspace.projects.iter().any(|project| &project.id == id));
@@ -691,7 +820,11 @@ fn edit_silent<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>
     let answer = {
         let mut kept = core.layouts().layout.locked();
         let mut fronts = core.layouts().fronts.locked();
-        let shared = on_linked_host(core, fitted(kept.clone(), &workspace, &sessions));
+        let remote_workers = remote_worker_projects(core, &workspace);
+        let shared = on_linked_host(
+            core,
+            fitted(kept.clone(), &workspace, &sessions, &remote_workers),
+        );
         let mut layout = shared.clone();
         if let Some(front) = device.as_ref().and_then(|device| fronts.get(device)) {
             front.lay_over(&mut layout);
@@ -799,7 +932,10 @@ pub(crate) fn open_tab(core: &Core, params: OpenTab) -> CoreResult<String> {
 
 /// Puts a mod on an agent's desk, last, unless it is there already.
 pub(crate) fn open_desk_mod(core: &Core, params: DeskModParams) -> CoreResult<()> {
-    if !(core.workspaces().agent_projects()).contains_key(&params.agent) {
+    let known_remote = core.hosts().team.all().iter().any(|foreign| {
+        foreign.role == crate::server::hosts::team::Role::Worker && foreign.agent_id == params.agent
+    });
+    if !(core.workspaces().agent_projects()).contains_key(&params.agent) && !known_remote {
         return Err("that agent is not on this host".into());
     }
     edit(core, |layout| {
@@ -942,7 +1078,7 @@ pub(crate) fn close_tabs(core: &Arc<Core>, params: TabsParams) -> CoreResult<()>
 /// A tab already gone, such as one closed twice before the window heard of the first, is
 /// closed already, so closing it does nothing.
 fn close(core: &Arc<Core>, at: &At, tabs: &[String]) -> CoreResult<()> {
-    let (changed, agents, terminals) = edit_silent(core, |layout| {
+    let (changed, mut agents, terminals) = edit_silent(core, |layout| {
         let Ok(strip) = strip_at(layout, at) else {
             return Ok((false, Vec::new(), Vec::new()));
         };
@@ -983,6 +1119,7 @@ fn close(core: &Arc<Core>, at: &At, tabs: &[String]) -> CoreResult<()> {
         Ok((true, agents, terminals))
     })?;
     stop_shells(core, &terminals);
+    agents.retain(|id| core.workspaces().agent(id).is_some());
     let result = if !agents.is_empty() {
         super::workspace::close(core, &agents)
     } else {
@@ -1095,8 +1232,7 @@ pub(crate) async fn lay_out_carried(
         | PaneKind::Files
         | PaneKind::Git
         | PaneKind::ProjectSettings
-        | PaneKind::Stash
-        | PaneKind::Hosts => true,
+        | PaneKind::Stash => true,
     };
     let mut carried = Vec::new();
     for mut tab in tabs {
@@ -1470,6 +1606,7 @@ pub(crate) fn close_pane(core: &Arc<Core>, params: PaneParams) -> CoreResult<()>
             stop_shells(core, &terminals);
             let mut agents = Vec::new();
             targets_in(&view, PaneKind::Agent, &mut agents);
+            agents.retain(|id| core.workspaces().agent(id).is_some());
             let result = if !agents.is_empty() {
                 super::workspace::close(core, &agents)
             } else {
@@ -1532,177 +1669,5 @@ pub(crate) fn resize_split(core: &Core, params: ResizeSplit) -> CoreResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::workspace::new_agent;
-    use crate::server::{BuildIdentity, ServerCore};
-    use sikemux_wire::protocol::PermissionMode;
-
-    async fn core_with_empty_chat() -> (tempfile::TempDir, Arc<Core>, String, String, String) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let project_dir = dir.path().join("sikemux");
-        std::fs::create_dir_all(&project_dir).expect("project dir");
-        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
-        let project = crate::server::workspace::add_project(
-            &core,
-            crate::server::workspace::AddProjectParams::at(project_dir.clone()),
-        )
-        .await
-        .expect("project");
-        let agent = new_agent(
-            "agent-hyuga".to_owned(),
-            "claude".to_owned(),
-            project.id.clone(),
-            project_dir,
-            PermissionMode::WorkspaceWrite,
-        );
-        core.workspaces().put_agent(agent).expect("agent");
-        let tab_id = open_tab(
-            &core,
-            OpenTab::new(At::project(&project.id), PaneKind::Agent, "agent-hyuga"),
-        )
-        .expect("open tab");
-        (dir, core, project.id, "agent-hyuga".to_owned(), tab_id)
-    }
-
-    #[tokio::test]
-    async fn closing_empty_local_chat_tab_removes_tab_and_agent_without_resurrection() {
-        let (_dir, core, project_id, agent_id, tab_id) = core_with_empty_chat().await;
-        close_tabs(
-            &core,
-            TabsParams {
-                at: At::project(&project_id),
-                tabs: vec![tab_id],
-            },
-        )
-        .expect("close tab");
-        assert!(core.workspaces().agent(&agent_id).is_none());
-        let after = view(&core, &core.workspace_view(), &core.session_infos(), None);
-        assert!(
-            after
-                .projects
-                .get(&project_id)
-                .is_none_or(|strip| strip.tabs.is_empty()),
-            "empty chat tab must not be resurrected after closing"
-        );
-    }
-
-    #[tokio::test]
-    async fn closing_empty_chat_agent_from_rail_removes_agent_and_tab() {
-        let (_dir, core, project_id, agent_id, _) = core_with_empty_chat().await;
-        crate::server::workspace::close_agents(
-            &core,
-            sikemux_calls::workspace::CloseAgentsParams {
-                agent_ids: vec![agent_id.clone()],
-            },
-        )
-        .expect("close agent");
-        assert!(core.workspaces().agent(&agent_id).is_none());
-        let after = view(&core, &core.workspace_view(), &core.session_infos(), None);
-        assert!(
-            after
-                .projects
-                .get(&project_id)
-                .is_none_or(|strip| strip.tabs.is_empty()),
-            "closing an empty agent must remove its tab too"
-        );
-    }
-
-    #[tokio::test]
-    async fn closing_empty_chat_tab_from_remote_device_removes_tab_and_agent() {
-        let (_dir, core, project_id, agent_id, tab_id) = core_with_empty_chat().await;
-        asked_by(Some("sanctum-app".to_owned()), async {
-            close_tabs(
-                &core,
-                TabsParams {
-                    at: At::project(&project_id),
-                    tabs: vec![tab_id],
-                },
-            )
-            .expect("remote close tab");
-        })
-        .await;
-        assert!(core.workspaces().agent(&agent_id).is_none());
-        let after = view(
-            &core,
-            &core.workspace_view(),
-            &core.session_infos(),
-            Some("sanctum-app"),
-        );
-        assert!(
-            after
-                .projects
-                .get(&project_id)
-                .is_none_or(|strip| strip.tabs.is_empty()),
-            "remote close of empty chat tab must leave no resurrected tab"
-        );
-    }
-
-    #[tokio::test]
-    async fn activating_a_lower_ranked_project_preserves_recent_project_order() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sikemux_dir = dir.path().join("sikemux");
-        let benchnode_dir = dir.path().join("benchnode");
-        std::fs::create_dir_all(&sikemux_dir).expect("sikemux dir");
-        std::fs::create_dir_all(&benchnode_dir).expect("benchnode dir");
-
-        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
-        let sikemux = crate::server::workspace::add_project(
-            &core,
-            crate::server::workspace::AddProjectParams::at(sikemux_dir.clone()),
-        )
-        .await
-        .expect("sikemux project");
-        let benchnode = crate::server::workspace::add_project(
-            &core,
-            crate::server::workspace::AddProjectParams::at(benchnode_dir.clone()),
-        )
-        .await
-        .expect("benchnode project");
-
-        for (agent_id, project_id, path) in [
-            ("agent-sikemux", &sikemux.id, &sikemux_dir),
-            ("agent-benchnode", &benchnode.id, &benchnode_dir),
-        ] {
-            let agent = new_agent(
-                agent_id.to_owned(),
-                "claude".to_owned(),
-                project_id.clone(),
-                path.clone(),
-                PermissionMode::WorkspaceWrite,
-            );
-            core.workspaces().put_agent(agent).expect("agent");
-        }
-
-        let recent_order = || {
-            core.workspace_view()
-                .projects
-                .into_iter()
-                .map(|project| project.id)
-                .collect::<Vec<_>>()
-        };
-
-        core.seen().started("agent-sikemux");
-        core.seen().started("agent-benchnode");
-        assert_eq!(
-            recent_order(),
-            vec![benchnode.id.clone(), sikemux.id.clone()]
-        );
-
-        activate_project(
-            &core,
-            ActivateProjectParams {
-                project: sikemux.id.clone(),
-            },
-        )
-        .expect("activate lower-ranked project");
-        assert_eq!(
-            recent_order(),
-            vec![benchnode.id.clone(), sikemux.id.clone()],
-            "merely opening or selecting a project must not reorder Recent projects"
-        );
-
-        core.seen().person_wrote("agent-sikemux");
-        assert_eq!(recent_order(), vec![sikemux.id, benchnode.id]);
-    }
-}
+#[path = "layout_tests.rs"]
+mod tests;

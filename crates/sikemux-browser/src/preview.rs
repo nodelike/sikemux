@@ -48,7 +48,7 @@ impl Preview {
             },
             events.clone(),
         )?;
-        crate::manager::place(&view, viewport::Layout::Parked { page: size }, true);
+        crate::manager::place(&view, viewport::Layout::Parked { page: size }, true, false);
         view.show();
         Ok(Self { view, load, events })
     }
@@ -56,7 +56,12 @@ impl Preview {
     /// Loads `url` again at `size`, introducing itself as `user_agent`, in the same view.
     pub(crate) fn load(&mut self, url: &str, size: (f64, f64), user_agent: &'static str) {
         self.events.load.send_replace(None);
-        crate::manager::place(&self.view, viewport::Layout::Parked { page: size }, true);
+        crate::manager::place(
+            &self.view,
+            viewport::Layout::Parked { page: size },
+            true,
+            false,
+        );
         self.view.show();
         self.view
             .run(move |webview| crate::manager::introduce_as(webview, user_agent));

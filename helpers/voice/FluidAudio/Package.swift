@@ -13,13 +13,7 @@ let package = Package(
     targets: [
         .target(
             name: "FluidAudio",
-            dependencies: ["MachTaskSelfWrapper"],
             path: "Sources/FluidAudio"
-        ),
-        .target(
-            name: "MachTaskSelfWrapper",
-            path: "Sources/MachTaskSelfWrapper",
-            publicHeadersPath: "include"
         ),
     ],
     cxxLanguageStandard: .cxx17

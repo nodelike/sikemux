@@ -5,10 +5,6 @@ The root `AGENTS.md` applies here too.
 - The island over the MacBook notch is `sikemux-notch`, a SwiftUI helper in `helpers/notch`
   and a client of the core: it reads the device view phones get. The app starts it; it keeps
   running after the app quits.
-- A new island state is mocked up in `helpers/notch/design/screens.html` before it is built;
-  view it by serving the repo root (`python3 -m http.server`) and opening
-  `/helpers/notch/design/screens.html`, after `node scripts/generate-notch-sources.mjs` has
-  written the buddies it draws.
 - Its icons come from `shared/ui/Icons.tsx`, the agent marks and `brand/`. Its Swift icons,
   settings, colours and buddies are build output, which `scripts/build-notch-helper.mjs`
   writes before it builds.

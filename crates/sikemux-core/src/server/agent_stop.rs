@@ -100,11 +100,18 @@ fn may_stop(core: &Core, target: &Listed, caller: &str) -> Result<(), String> {
     if target.agent_id == caller {
         return Err("that is you; end your turn instead".into());
     }
-    if target.reach == Reach::Remote || roster::started_by(core, &target.agent_id, caller) {
+    if target.reach == Reach::Remote
+        || roster::started_by(core, &target.agent_id, caller)
+        || super::chief::is_project_chief_of(core, caller, &target.agent_id, &target.project)
+    {
         return Ok(());
     }
     let name = core.names().name_or_id(&target.agent_id);
-    Err(format!("@{name} is not one you started"))
+    if super::chief::is_chief(core, caller) {
+        Err(format!("@{name} works in another project"))
+    } else {
+        Err(format!("@{name} is not one you started"))
+    }
 }
 
 /// Stops the turn of an agent here for `by`, which leads it, and drops the messages waiting for
@@ -243,5 +250,16 @@ pub(crate) fn may_start(core: &Core, from: &str, agent_id: &str) -> bool {
     };
     let names = core.names();
     let above = |id: &str| names.leads_of(id).iter().any(|lead| lead == from);
-    from == by || above(&by) || !core.agent_now(&by).open() && above(agent_id)
+    let target_project = names
+        .get(agent_id)
+        .map(|entry| entry.project)
+        .unwrap_or_default();
+    from == by
+        || above(&by)
+        || (!core.agent_now(&by).open() && above(agent_id))
+        || super::chief::is_project_chief_of(core, from, agent_id, &target_project)
 }
+
+#[cfg(test)]
+#[path = "agent_stop_tests.rs"]
+mod tests;

@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use reqwest::Method;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
+use sikemux_plugin_api::codehost::answers;
 use sikemux_plugin_api::codehost::asks::{NewComment, ThreadRef};
 use sikemux_plugin_api::codehost::{Comment, Label, Mention, TimelineItem};
 
@@ -154,29 +154,24 @@ pub async fn timeline(data_dir: &Path, thread: ThreadRef) -> GithubResult<Vec<Ti
 }
 
 pub async fn add_comment(data_dir: &Path, input: NewComment) -> GithubResult<()> {
-    let body = input.body.trim();
-    if body.is_empty() {
-        return Err(crate::error::GithubError::BadArg(
-            "a comment cannot be empty".into(),
-        ));
-    }
     let thread = &input.thread;
     let path = thread
         .repo
         .path(&format!("/issues/{}/comments", thread.number))?;
-    client::API
-        .write(
-            data_dir,
-            Method::POST,
-            &path,
-            Some(&json!({ "body": body })),
-        )
-        .await
+    answers::add_comment(
+        &client::API,
+        data_dir,
+        &path,
+        &input.body,
+        "a comment cannot be empty",
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_timeline_reads_each_event_into_one_shape() {

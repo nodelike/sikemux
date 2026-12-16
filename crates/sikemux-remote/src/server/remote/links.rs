@@ -98,14 +98,10 @@ impl Remote {
         Ok(())
     }
 
-    /// Whether a vault's key is sealed for the host with this key: this host's own, any the
-    /// person here approved, and while they did not ask to approve each, any the account lists.
-    pub fn vault_open_to(&self, id: &str) -> bool {
-        let inner = self.inner.locked();
-        let own = inner.secret.as_ref().map(SecretKey::public);
-        own.is_some_and(|own| own.to_string() == id)
-            || !inner.stored.require_approval
-            || inner.stored.approved(id, Joining::Host)
+    /// Whether the person here let the host with this key in, which the account vault trusts to
+    /// hold its key. A link made without asking them does not count.
+    pub fn person_approved_host(&self, id: &str) -> bool {
+        self.inner.locked().stored.approved_hosts.contains(id)
     }
 
     /// When, from `now` on, the person may be asked about a host the account lists: once a day for

@@ -27,14 +27,28 @@ impl Install {
     }
 }
 
-/// `DO_NOT_TRACK` is set in the environment, or `CI` is, as every CI service sets it, which
-/// turns off everything that reports. A build that runs on CI machines is never a person's install.
+/// Telemetry hard-off switch: `TELEMETRY_DISABLED=1`, `SIKEMUX_TELEMETRY=off`,
+/// `DO_NOT_TRACK=1`, or `CI=1` turns off all outbound usage/crash/GIF reporting.
 pub fn do_not_track() -> bool {
-    ["DO_NOT_TRACK", "CI"].into_iter().any(|name| {
-        std::env::var_os(name).is_some_and(|value| {
-            let value = value.to_string_lossy().trim().to_ascii_lowercase();
-            !["", "0", "false", "no", "off"].contains(&value.as_str())
-        })
+    do_not_track_with(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+}
+
+fn do_not_track_with(mut lookup: impl FnMut(&str) -> Option<String>) -> bool {
+    let is_falsy = |value: &str| matches!(value, "" | "0" | "false" | "no" | "off" | "disabled");
+    let opt_out = ["TELEMETRY_DISABLED", "DO_NOT_TRACK", "CI"]
+        .into_iter()
+        .any(|name| {
+            lookup(name).is_some_and(|raw| {
+                let value = raw.trim().to_ascii_lowercase();
+                !is_falsy(&value)
+            })
+        });
+    if opt_out {
+        return true;
+    }
+    lookup("SIKEMUX_TELEMETRY").is_some_and(|raw| {
+        let value = raw.trim().to_ascii_lowercase();
+        !value.is_empty() && is_falsy(&value)
     })
 }
 
@@ -108,4 +122,35 @@ pub fn signed_in_user(socket: &Path) -> Option<String> {
 /// An account as the usage ping names it: only this hash leaves the machine.
 pub fn account_hash(account: &str) -> String {
     hex::encode(Sha256::digest(format!("sikemux-usage|{account}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::do_not_track_with;
+
+    #[test]
+    fn telemetry_hard_off_flags_disable_tracking() {
+        assert!(!do_not_track_with(|_| None));
+        assert!(do_not_track_with(
+            |k| (k == "TELEMETRY_DISABLED").then(|| "1".into())
+        ));
+        assert!(do_not_track_with(
+            |k| (k == "TELEMETRY_DISABLED").then(|| "true".into())
+        ));
+        assert!(!do_not_track_with(
+            |k| (k == "TELEMETRY_DISABLED").then(|| "0".into())
+        ));
+        assert!(do_not_track_with(
+            |k| (k == "SIKEMUX_TELEMETRY").then(|| "off".into())
+        ));
+        assert!(do_not_track_with(
+            |k| (k == "SIKEMUX_TELEMETRY").then(|| "false".into())
+        ));
+        assert!(!do_not_track_with(
+            |k| (k == "SIKEMUX_TELEMETRY").then(|| "on".into())
+        ));
+        assert!(do_not_track_with(
+            |k| (k == "DO_NOT_TRACK").then(|| "1".into())
+        ));
+    }
 }

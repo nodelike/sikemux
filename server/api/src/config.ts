@@ -1,9 +1,11 @@
+import { createHash, randomBytes } from "node:crypto";
 import facts from "@sikemux/protocol/release.json" with { type: "json" };
 import { isAbsolute } from "node:path";
 import type { Network } from "@sikemux/protocol";
 import type { Level } from "pino";
 
 import { readAppleSignIn } from "./account/apple.ts";
+import { readBugBotSettings, type BugBotSettings } from "./bugs/githubApp.ts";
 import {
   readWorkGoogle,
   type WorkGoogleSettings,
@@ -13,6 +15,7 @@ import { isSandboxKey, PADDLE_KEY } from "./billing/paddle-api.ts";
 import type { AppleKey } from "./apple-key.ts";
 import { settingsFrom } from "./env.ts";
 import { readJoinSigner, type JoinSigner } from "./join/signer.ts";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "./limits.ts";
 import { readNetwork } from "./network/network.ts";
 import {
   readOauthBroker,
@@ -44,6 +47,8 @@ interface StashSettings {
 export interface Config extends MigrationConfig {
   host: string;
   port: number;
+  /** Number of trusted reverse proxies appending to X-Forwarded-For (0 ignores XFF). */
+  trustedProxyHops: number;
   /** The web app's origin, the only page allowed to call the API from a browser. */
   appOrigin: string;
   /** The API's own public origin, which webhook addresses start with. */
@@ -83,9 +88,86 @@ export interface Config extends MigrationConfig {
   resend: ResendSettings | null;
   /** Pre-registered OAuth app credentials for non-DCR Remote MCP providers. */
   oauthBroker: OauthBrokerSettings;
+  /** GitHub App credentials for filing in-app bug reports via sikemux-bot; null when unset. */
+  bugBot: BugBotSettings | null;
+  /** Channel allowlist and rolling 24h cap for POST /v1/bug-reports. */
+  bugReportGate: BugReportGate;
+  /** HMAC secret signing short-lived proof-of-work bug report challenges. */
+  bugPowSecret: Buffer;
+  /** Cloudflare Turnstile secret key for web /bug reports; null when TURNSTILE_SECRET_KEY is unset. */
+  turnstileSecretKey: string | null;
   billing: BillingSettings;
+  /** Whether link previews are fetched, stored, and returned on stash items (STASH_PREVIEW_ENABLED). */
+  stashPreviewEnabled: boolean;
+  /** Whether stash API routes and stash_items writes are enabled (FEATURE_STASH). */
+  featureStash: boolean;
+  /** Whether webhook routes, /v1/hooks/live, and hook_deliveries writes are enabled (FEATURE_HOOKS). */
+  featureHooks: boolean;
+  /** Whether plaintext link-preview metadata (title, shared_by, kind) is stored on shared pages (PAGE_PREVIEW_ENABLED). */
+  pagePreviewEnabled: boolean;
   /** Counts a host online only while it is connected, for a film that puts one to sleep. */
   presenceLiveOnly: boolean;
+}
+
+/** Channel allowlist and rolling 24h cap enforced before filing GitHub bug issues. */
+export interface BugReportGate {
+  /** Allowed build channels (trimmed lowercase). Empty pauses all in-app bug reporting. */
+  channels: ReadonlySet<string>;
+  /** Max filed bug reports per rolling 24h across all reporters. 0 pauses all filing. */
+  dailyCap: number;
+}
+
+export const DEFAULT_BUG_REPORT_CHANNELS = [
+  "dev",
+  "nightly",
+  "stable",
+] as const;
+export const DEFAULT_BUG_REPORT_DAILY_CAP = 50;
+
+const KNOWN_BUG_REPORT_CHANNELS = new Set<string>(DEFAULT_BUG_REPORT_CHANNELS);
+
+export function readBugReportGate(
+  env: NodeJS.ProcessEnv,
+  problems: string[],
+): BugReportGate {
+  let channels: Set<string>;
+  const rawChannels = env.SIKEMUX_BUG_REPORT_CHANNELS;
+  if (rawChannels === undefined) {
+    channels = new Set(DEFAULT_BUG_REPORT_CHANNELS);
+  } else {
+    const trimmed = rawChannels.trim();
+    if (trimmed === "" || trimmed.toLowerCase() === "off") {
+      channels = new Set();
+    } else {
+      channels = new Set();
+      for (const part of trimmed.split(",")) {
+        const channel = part.trim().toLowerCase();
+        if (!channel) continue;
+        if (!KNOWN_BUG_REPORT_CHANNELS.has(channel)) {
+          problems.push(
+            `SIKEMUX_BUG_REPORT_CHANNELS contains unknown channel "${channel}" (expected dev, nightly, stable, or off)`,
+          );
+          continue;
+        }
+        channels.add(channel);
+      }
+    }
+  }
+
+  let dailyCap = DEFAULT_BUG_REPORT_DAILY_CAP;
+  const rawCap = env.SIKEMUX_BUG_REPORT_DAILY_CAP?.trim();
+  if (rawCap !== undefined && rawCap !== "") {
+    const parsed = Number(rawCap);
+    if (!/^\d+$/.test(rawCap) || !Number.isSafeInteger(parsed)) {
+      problems.push(
+        "SIKEMUX_BUG_REPORT_DAILY_CAP is not a non-negative integer",
+      );
+    } else {
+      dailyCap = parsed;
+    }
+  }
+
+  return { channels, dailyCap };
 }
 
 /** Which payment provider billing goes through, and whether plans are on sale to everyone. */
@@ -188,6 +270,7 @@ export function loadConfig(
     optional,
     oneOf,
     flag,
+    toggle,
     port: readPort,
     readDatabaseUrl,
     readLogLevel,
@@ -278,6 +361,15 @@ export function loadConfig(
   );
   const resend = readResend(env, problems);
   const oauthBroker = readOauthBroker(env, problems);
+  const bugBot = readBugBotSettings(env, problems);
+  const bugReportGate = readBugReportGate(env, problems);
+  const rawPowSecret = optional("SIKEMUX_BUG_POW_SECRET");
+  if (rawPowSecret !== undefined && rawPowSecret.length < 16)
+    problems.push("SIKEMUX_BUG_POW_SECRET is shorter than 16 characters");
+  const bugPowSecret = rawPowSecret
+    ? createHash("sha256").update(rawPowSecret).digest()
+    : randomBytes(32);
+  const turnstileSecretKey = optional("TURNSTILE_SECRET_KEY") ?? null;
 
   const provider = oneOf(
     "BILLING_PROVIDER",
@@ -301,9 +393,30 @@ export function loadConfig(
   if (presenceLiveOnly && release)
     problems.push("PRESENCE_LIVE_ONLY is for development only");
 
+  const stashPreviewEnabled = toggle("STASH_PREVIEW_ENABLED", true);
+  const featureStash = toggle("FEATURE_STASH", true);
+  const featureHooks = toggle("FEATURE_HOOKS", true);
+  const pagePreviewEnabled = toggle("PAGE_PREVIEW_ENABLED", true);
+
+  const rawTrustedProxyHops = optional("TRUSTED_PROXY_HOPS");
+  let trustedProxyHops = DEFAULT_TRUSTED_PROXY_HOPS;
+  if (rawTrustedProxyHops !== undefined) {
+    if (!/^\d+$/.test(rawTrustedProxyHops)) {
+      problems.push("TRUSTED_PROXY_HOPS is not a non-negative integer");
+    } else {
+      const parsed = Number(rawTrustedProxyHops);
+      if (parsed > 32) {
+        problems.push("TRUSTED_PROXY_HOPS must be between 0 and 32");
+      } else {
+        trustedProxyHops = parsed;
+      }
+    }
+  }
+
   return finish({
     host,
     port,
+    trustedProxyHops,
     databaseUrl,
     appOrigin,
     apiOrigin,
@@ -327,7 +440,15 @@ export function loadConfig(
     workGoogle,
     resend,
     oauthBroker,
+    bugBot,
+    bugReportGate,
+    bugPowSecret,
+    turnstileSecretKey,
     billing,
+    stashPreviewEnabled,
+    featureStash,
+    featureHooks,
+    pagePreviewEnabled,
     presenceLiveOnly,
     logLevel,
   });

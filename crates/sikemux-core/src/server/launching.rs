@@ -11,7 +11,6 @@ use crate::server::serving::{ServeCore, ServeParts};
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
-use serde::Deserialize;
 pub use sikemux_calls::launching::{SessionTaken, SmartPickParams, StartParams};
 use sikemux_view::prefs::PreferenceChange;
 use std::collections::BTreeMap;
@@ -57,9 +56,6 @@ pub(crate) fn tools(core: &Core) -> Option<Tools> {
     })
 }
 
-/// The folder under the data folder each agent keeps its temporary files in.
-const TEMP_FOLDERS: &str = "temp";
-
 /// Points an agent's temporary files at a folder of its own on disk where `/tmp` is held in
 /// memory, as on many Linux hosts, so they take no memory from builds. Claude Code reads
 /// `CLAUDE_CODE_TMPDIR`, not `TMPDIR`.
@@ -68,7 +64,10 @@ fn own_temp(core: &Core, agent_id: &str) -> Vec<(String, String)> {
         return Vec::new();
     }
     let Some(folder) = (core.config().data_dir.as_ref())
-        .map(|data| data.join(TEMP_FOLDERS).join(agent_id))
+        .map(|data| {
+            data.join(sikemux_process::files::AGENT_TEMP_DIR)
+                .join(agent_id)
+        })
         .filter(|folder| std::fs::create_dir_all(folder).is_ok())
     else {
         return Vec::new();
@@ -83,7 +82,10 @@ fn own_temp(core: &Core, agent_id: &str) -> Vec<(String, String)> {
 /// Deletes the temporary files a closed agent left.
 pub(crate) fn clear_temp(core: &Core, agent_id: &str) {
     if let Some(data) = core.config().data_dir.as_ref() {
-        let _ = std::fs::remove_dir_all(data.join(TEMP_FOLDERS).join(agent_id));
+        let _ = std::fs::remove_dir_all(
+            data.join(sikemux_process::files::AGENT_TEMP_DIR)
+                .join(agent_id),
+        );
     }
 }
 
@@ -336,7 +338,7 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
         }
     }
     let antigravity = AgentKind::from_name(&launch.provider) == Some(AgentKind::Antigravity);
-    match tools.chat_server(&launch.agent_id, antigravity, antigravity) {
+    match tools.chat_server(&launch.agent_id, false, antigravity) {
         Ok(server) => launch.mcp_servers = vec![server],
         Err(error) => {
             eprintln!("sikemux core: Sikemux tools are unavailable to this chat: {error}")
@@ -346,22 +348,11 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
 
 pub(crate) async fn tool_instructions(
     core: &Core,
-    provider: &str,
+    _provider: &str,
     agent_id: &str,
     cwd: &Path,
 ) -> String {
     let simulator = simulator_offered(core, agent_id, cwd).await;
-    if AgentKind::from_name(provider) == Some(AgentKind::Antigravity) {
-        let resources = crate::tasks::config::names_resources_near(cwd);
-        let plugins = super::plugins::agent_tools(core, &cwd.to_string_lossy())
-            .await
-            .ok()
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
-        return sikemux_corekit::cli::manifest::gateway_instructions(
-            simulator, resources, &plugins,
-        );
-    }
     sikemux_corekit::cli::manifest::instructions(simulator)
 }
 
@@ -689,6 +680,37 @@ pub(crate) async fn start_asked(core: &Arc<Core>, params: StartParams) -> CoreRe
 /// Wakes an agent on its saved session: in its terminal for one that runs there, otherwise
 /// its chat, answering once it is ready.
 pub(crate) async fn wake(core: &Arc<Core>, agent_id: String) -> CoreResult<()> {
+    super::swarm_safety::check_not_frozen(core).map_err(CoreError::from)?;
+    let _governor_permit = if super::chief::is_chief(core, &agent_id) {
+        None
+    } else {
+        let agent = core.workspaces().agent(&agent_id);
+        let project = core
+            .names()
+            .get(&agent_id)
+            .map(|named| named.project)
+            .or_else(|| agent.as_ref().map(|a| a.project.clone()))
+            .unwrap_or_default();
+        let title = format!(
+            "Wake {}",
+            super::names::at_name(&core.names().name_or_id(&agent_id))
+        );
+        let cli = agent.as_ref().map(|a| a.provider.clone());
+        Some(
+            super::swarm_safety::admit_spawn(
+                core,
+                super::swarm_safety::SpawnTicketRequest {
+                    lead_id: None,
+                    lead_name: None,
+                    project,
+                    title,
+                    cli,
+                },
+            )
+            .await
+            .map_err(CoreError::from)?,
+        )
+    };
     if core
         .workspaces()
         .agent(&agent_id)
@@ -701,13 +723,34 @@ pub(crate) async fn wake(core: &Arc<Core>, agent_id: String) -> CoreResult<()> {
 }
 
 /// Wakes an agent's chat and answers once it is ready, so a client taking it
-/// up next finds it there.
+/// up next finds it there. If resuming fails because the CLI no longer has the
+/// saved session, clears the dead `resume_id` and retries once with a fresh session.
 pub(crate) async fn wake_chat(core: &Arc<Core>, agent_id: String) -> CoreResult<()> {
+    match wake_chat_once(core, &agent_id).await {
+        Ok(()) => Ok(()),
+        Err(error)
+            if crate::acp::failure::session_gone(&error.to_string())
+                && core
+                    .workspaces()
+                    .agent(&agent_id)
+                    .is_some_and(|agent| agent.resume_id.is_some()) =>
+        {
+            let _ = core
+                .workspaces()
+                .edit_agent(&agent_id, |agent| agent.resume_id = None);
+            core.chats().stop(&agent_id);
+            wake_chat_once(core, &agent_id).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn wake_chat_once(core: &Arc<Core>, agent_id: &str) -> CoreResult<()> {
     let deadline = tokio::time::Instant::now() + WAKE_WAIT;
-    tokio::time::timeout_at(deadline, lifecycle::ensure_running(core, &agent_id, false))
+    tokio::time::timeout_at(deadline, lifecycle::ensure_running(core, agent_id, false))
         .await
         .map_err(|_| CoreError::from("the chat did not wake in time"))??;
-    tokio::time::timeout_at(deadline, chat::until_ready(core, &agent_id))
+    tokio::time::timeout_at(deadline, chat::until_ready(core, agent_id))
         .await
         .map_err(|_| CoreError::from("the chat did not wake in time"))?
         .map(drop)
@@ -1000,24 +1043,6 @@ pub(crate) fn resume_chat(
         Ok(choice) => start_chat(core, client, request_id, choice),
         Err(error) => client.respond(request_id, Err(error)),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TerminalParams {
-    agent_id: String,
-    cols: u16,
-    rows: u16,
-}
-
-/// Starts the agent's terminal at the size the app shows it.
-pub(crate) async fn start_terminal_at(
-    core: &Arc<Core>,
-    params: TerminalParams,
-) -> CoreResult<Value> {
-    let size = (params.cols, params.rows);
-    let pty = start_terminal(core, &params.agent_id, size, None).await?;
-    Ok(json!({ "ptyId": pty }))
 }
 
 /// Whether the terminal would run an agent on an account its terminal cannot be held to.

@@ -12,12 +12,15 @@ use crate::tasks::detect::PERSONAL_TASKS;
 
 pub mod agent;
 pub mod build_output;
+pub mod cow;
 mod left;
 mod own;
 pub mod published;
 pub mod removal;
 pub mod snapshot;
 pub mod stale_builds;
+pub mod sync_all;
+mod uncommitted;
 mod warm;
 
 pub use warm::seed_in_background;
@@ -180,13 +183,37 @@ pub fn remove(repo: &Path, path: &Path, branch: &str) {
         }
         return;
     }
-    if let Err(error) = take_folder(repo, path, true) {
+    let record = git_folder(path);
+    let removed = take_folder(repo, path, true);
+    if path.exists() {
+        if let Err(error) = std::fs::remove_dir_all(path) {
+            let reason = match removed {
+                Err(git_err) => format!("{git_err}; {error}"),
+                Ok(()) => error.to_string(),
+            };
+            eprintln!(
+                "sikemux core: the worktree {} is left: {reason}",
+                path.display()
+            );
+        } else {
+            if let Some(record) = &record {
+                let _ = std::fs::remove_file(record.join("locked"));
+            }
+            let _ = Git::quick(repo).trimmed(&["worktree", "prune"]);
+        }
+    } else if let Err(error) = removed {
+        if let Some(record) = &record {
+            let _ = std::fs::remove_file(record.join("locked"));
+        }
+        let _ = Git::quick(repo).trimmed(&["worktree", "prune"]);
         eprintln!(
-            "sikemux core: the worktree {} is left: {error}",
+            "sikemux core: the worktree {} metadata prune followed error: {error}",
             path.display()
         );
     }
-    let _ = Git::quick(repo).trimmed(&["branch", "-D", branch]);
+    if !branch.is_empty() {
+        let _ = Git::quick(repo).trimmed(&["branch", "-D", branch]);
+    }
 }
 
 /// Removes the worktree at `path` from `repo`. Git forgets a worktree even when something writing
@@ -383,6 +410,27 @@ pub fn worktrees_folder(repo: &Path) -> PathBuf {
     main.with_file_name(format!("{name}.worktrees"))
 }
 
+/// Repairs git worktree links after a repository and/or its `.worktrees` folder moved.
+pub fn repair_after_rename(repo: &Path, worktrees_dir: &Path) -> Result<usize, String> {
+    if !repo.join(".git").exists() {
+        return Ok(0);
+    }
+    let mut worktrees: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(worktrees_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join(".git").exists() {
+                worktrees.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let count = worktrees.len();
+    let mut args: Vec<&str> = vec!["worktree", "repair"];
+    args.extend(worktrees.iter().map(String::as_str));
+    Git::slow(repo).trimmed(&args)?;
+    Ok(count)
+}
+
 /// Checks `branch` out at `start` in a worktree of `repo` at `path` again, after its folder
 /// was taken away, with what it needs copied in.
 pub fn add_again(repo: &Path, path: &Path, branch: &str, start: &str) -> Result<(), String> {
@@ -499,6 +547,57 @@ mod tests {
         assert_eq!(
             branch_for("The build pipeline is slow"),
             "feat/build-pipeline-slow"
+        );
+    }
+
+    #[test]
+    fn remove_deletes_worktree_including_target_even_when_git_worktree_remove_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("demo");
+        std::fs::create_dir_all(&repo).expect("create repo");
+        Git::quick(&repo)
+            .trimmed(&["init", "--quiet"])
+            .expect("git init");
+        Git::quick(&repo)
+            .trimmed(&["config", "user.email", "test@example.com"])
+            .expect("git email");
+        Git::quick(&repo)
+            .trimmed(&["config", "user.name", "Test"])
+            .expect("git name");
+        std::fs::write(repo.join(".gitignore"), "target/\n").expect("gitignore");
+        std::fs::write(repo.join("README.md"), "hello\n").expect("readme");
+        Git::quick(&repo).trimmed(&["add", "."]).expect("git add");
+        Git::quick(&repo)
+            .trimmed(&["commit", "-m", "init"])
+            .expect("git commit");
+
+        let head = Git::quick(&repo)
+            .trimmed(&["rev-parse", "HEAD"])
+            .expect("head");
+        let (branch, path) = cut(&repo, "fix/target-leak", &head).expect("cut worktree");
+        let target_artifact = path.join("target/debug/deps/big.rlib");
+        std::fs::create_dir_all(target_artifact.parent().expect("parent")).expect("target dir");
+        std::fs::write(&target_artifact, vec![b'a'; 4096]).expect("write target artifact");
+
+        // Lock the worktree so `git worktree remove --force` (single --force) fails, simulating
+        // real-world git worktree removal failure that previously left `target/` leaked on disk.
+        Git::quick(&repo)
+            .trimmed(&["worktree", "lock", &path.to_string_lossy()])
+            .expect("lock worktree");
+
+        remove(&repo, &path, &branch);
+
+        assert!(
+            !path.exists(),
+            "worktree directory including target/ must be deleted on remove"
+        );
+        assert!(
+            !target_artifact.exists(),
+            "target/ inside worktree must be deleted on remove"
+        );
+        assert!(
+            !branch_exists(&repo, &branch),
+            "worktree branch must be deleted on remove"
         );
     }
 }

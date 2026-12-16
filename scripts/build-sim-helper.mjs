@@ -2,7 +2,6 @@
 
 import { createHash } from "node:crypto";
 import {
-  copyFileSync,
   existsSync,
   readdirSync,
   readFileSync,
@@ -97,9 +96,8 @@ function buildFBControlCore() {
     [join(idbDir, "FBControlCore"), spec],
     [xcodeVersion, "arm64"],
   );
-  const archive = join(frameworks, "FBControlCore.a");
   if (
-    existsSync(archive) &&
+    existsSync(xcframework) &&
     existsSync(stamp) &&
     readFileSync(stamp, "utf8") === current
   )
@@ -146,17 +144,6 @@ function buildFBControlCore() {
       xcframework,
     ],
     { env },
-  );
-  // The same archive at a path of its own, for Package.swift to force-load.
-  copyFileSync(
-    join(
-      xcode,
-      "products",
-      "Release",
-      "FBControlCore.framework",
-      "FBControlCore",
-    ),
-    archive,
   );
   writeFileSync(stamp, current);
   markRebuilt(frameworks);

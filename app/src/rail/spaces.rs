@@ -35,7 +35,7 @@ pub(crate) fn workspace_menu(
             popup
                 .item(item(
                     t!("Open @Chief"),
-                    Icon::User,
+                    Icon::Agent,
                     |bench, space, _, cx| bench.open_space_chief(&space, cx),
                 ))
                 .item(item(
@@ -63,8 +63,7 @@ pub(super) fn space_chief_row(
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let home_id = sikemux_view::workspace::space_home_project_id(&space.id);
-    let active = !bench.settings.read(cx).is_open()
-        && bench.strip() == Some(Strip::Project(home_id.clone()));
+    let active = !bench.stage_covered(cx) && bench.strip() == Some(Strip::Project(home_id.clone()));
     let status = bench.this_view().and_then(|view| {
         let key = format!("space-chief:{}", space.id);
         let rolled = view.inbox.projects.get(&home_id)?;

@@ -449,6 +449,9 @@ pub fn unlink_all(core: &Core) {
 }
 
 pub fn let_go(core: &Core, reason: Option<RevokeReason>) {
+    if let Some(account) = core.remote().owner() {
+        crate::server::vault::personal::left(core, &account);
+    }
     let released = core.remote().change(|stored| {
         let asked = stored.pending_leave.is_some();
         stored.enabled = false;

@@ -383,6 +383,18 @@ pub fn keep_list(core: &Core, chat: &Chat) -> String {
         text.push_str("\n\n");
         text.push_str(&kept);
     }
+    if chat.chief() {
+        if let Some(continuity) =
+            (core.chat_above().chief_compaction_continuity)(core, chat.agent_id())
+        {
+            text.push_str("\n\n");
+            text.push_str(&clip_lines(
+                &continuity,
+                open_share / 2,
+                "use agent_list, task_list, or page_list for the rest",
+            ));
+        }
+    }
     let open = (core.chat_above().open_work)(core, chat.agent_id());
     if !open.is_empty() {
         text.push_str("\n\nStill open, as Sikemux has it now:");
@@ -422,6 +434,10 @@ pub fn after_compaction_text(
     let brief = (always_include_rules || chat.brief().is_none())
         .then(|| (core.chat_above().memory_after_compaction)(core, agent_id))
         .flatten();
+    let continuity = chat
+        .chief()
+        .then(|| (core.chat_above().chief_compaction_continuity)(core, agent_id))
+        .flatten();
     let open = if chat.chief() || always_include_rules {
         (core.chat_above().open_work)(core, agent_id)
     } else {
@@ -433,15 +449,42 @@ pub fn after_compaction_text(
             open.join("\n")
         )
     });
-    let text: Vec<String> = [brief, facts].into_iter().flatten().collect();
-    if text.is_empty() {
-        return None;
+    assemble_after_compaction(brief, continuity, facts, HOOK_CHARS)
+}
+
+pub(crate) fn assemble_after_compaction(
+    brief: Option<String>,
+    continuity: Option<String>,
+    facts: Option<String>,
+    max_chars: usize,
+) -> Option<String> {
+    let tail_parts: Vec<String> = [continuity, facts].into_iter().flatten().collect();
+    let tail = (!tail_parts.is_empty()).then(|| tail_parts.join("\n\n"));
+    match (brief, tail) {
+        (None, None) => None,
+        (Some(brief), None) => Some(clip_lines(
+            &brief,
+            max_chars,
+            "use memory_list for the rest",
+        )),
+        (None, Some(tail)) => Some(clip_lines(
+            &tail,
+            max_chars,
+            "use agent_list, task_list, or page_list for the rest",
+        )),
+        (Some(brief), Some(tail)) => {
+            // Reserve room for continuity and open-work facts so a long rules brief never
+            // clips them past the compaction hook budget.
+            let tail_kept = clip_lines(
+                &tail,
+                max_chars / 2,
+                "use agent_list, task_list, or page_list for the rest",
+            );
+            let brief_budget = max_chars.saturating_sub(tail_kept.chars().count() + 2);
+            let brief_kept = clip_lines(&brief, brief_budget, "use memory_list for the rest");
+            Some(format!("{brief_kept}\n\n{tail_kept}"))
+        }
     }
-    Some(clip_lines(
-        &text.join("\n\n"),
-        HOOK_CHARS,
-        "use memory_list for the rest",
-    ))
 }
 
 /// What a Claude session's native `SessionStart:compact` hook hands back after compaction.
@@ -822,5 +865,60 @@ mod tests {
         restored.compacted(15_000);
         restored.mark_after_compaction_delivered();
         assert!(!restored.take_after_compaction());
+    }
+
+    #[test]
+    fn assemble_after_compaction_preserves_continuity_and_facts_when_rules_exceed_budget() {
+        let huge_brief = (0..220)
+            .map(|i| format!("- #{i} A long project rule that keeps repeating across many lines"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let continuity = "\
+Open person requests:
+- #2973 Redesign Work hub (in progress, 2 h ago)
+
+Recent un-asked artifacts (last 72h):
+- art-1 \"Work UI Prototype\" (@Designer, 3 h ago)"
+            .to_owned();
+        let facts = "Sikemux's facts as the session goes on after its compaction:\n- Your worker @Designer: UI spec. Working".to_owned();
+
+        let rendered = assemble_after_compaction(
+            Some(huge_brief),
+            Some(continuity.clone()),
+            Some(facts.clone()),
+            HOOK_CHARS,
+        )
+        .expect("expected post-compaction text");
+
+        assert!(rendered.chars().count() <= HOOK_CHARS);
+        assert!(rendered.contains("Open person requests:\n- #2973 Redesign Work hub"));
+        assert!(rendered
+            .contains("Recent un-asked artifacts (last 72h):\n- art-1 \"Work UI Prototype\""));
+        assert!(rendered.contains(&facts));
+        assert!(rendered.contains("use memory_list for the rest"));
+    }
+
+    #[test]
+    fn assemble_after_compaction_uses_work_tools_hint_when_tail_clips() {
+        let huge_facts = format!(
+            "Sikemux's facts as the session goes on after its compaction:\n{}",
+            (0..80)
+                .map(|i| format!(
+                    "- A call to the person from @Worker{i}, open 2 h ago: Long open work item number {i} with extra details"
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let rendered = assemble_after_compaction(
+            Some("Rules:\n- #1 Keep responses concise.".to_owned()),
+            None,
+            Some(huge_facts),
+            HOOK_CHARS,
+        )
+        .expect("expected post-compaction text");
+
+        assert!(rendered.chars().count() <= HOOK_CHARS);
+        assert!(rendered.contains("use agent_list, task_list, or page_list for the rest"));
+        assert!(!rendered.contains("use memory_list for the rest"));
     }
 }

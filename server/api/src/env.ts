@@ -41,5 +41,15 @@ export function settingsFrom(env: NodeJS.ProcessEnv, problems: string[]) {
     return value === "1";
   };
 
-  return { problems, optional, text, oneOf, port, flag };
+  /** Accepts true/false, 1/0, yes/no, or on/off (case-insensitive). */
+  const toggle = (name: string, fallback: boolean): boolean => {
+    const raw = optional(name)?.toLowerCase();
+    if (raw === undefined) return fallback;
+    if (["1", "true", "yes", "on"].includes(raw)) return true;
+    if (["0", "false", "no", "off"].includes(raw)) return false;
+    problems.push(`${name} is not true or false`);
+    return fallback;
+  };
+
+  return { problems, optional, text, oneOf, port, flag, toggle };
 }

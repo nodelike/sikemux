@@ -48,6 +48,8 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
 
 fn call_row(call: &PersonCall) -> TaskRow {
     let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+    // What a teammate did with a request is only read: its one answer is no choice.
+    let notice = call.work.is_some() && !call.is_work_request();
     TaskRow {
         of: TaskOf::Call {
             id: call.id.clone(),
@@ -55,7 +57,7 @@ fn call_row(call: &PersonCall) -> TaskRow {
         section: TaskSection::ForYou,
         title: call.name().to_owned(),
         fact: Some(TaskFact::Call {
-            choices: count(call.options.len()),
+            choices: if notice { 0 } else { count(call.options.len()) },
             page: call.page.is_some(),
             pictures: count(
                 call.options

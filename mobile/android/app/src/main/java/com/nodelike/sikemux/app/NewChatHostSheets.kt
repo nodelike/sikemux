@@ -56,6 +56,7 @@ import com.nodelike.sikemux.home.DeviceKindIcon
 import com.nodelike.sikemux.home.resolveHostKind
 import com.nodelike.sikemux.stash.StashItem
 import com.nodelike.sikemux.stash.StashPicker
+import com.nodelike.sikemux.stash.carriesFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.File

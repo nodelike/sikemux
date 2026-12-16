@@ -131,6 +131,8 @@ struct ScreenFor: View {
         case .device(let core, let tab): HostScoped(core: core) { DeviceScreen(core: core, linkedTab: tab) }
         case .chat(let core, let agent):
             HostScoped(core: core) { ChatScreen(core: core, agentId: agent) }
+        case .terminal(let core, let session, let title):
+            HostScoped(core: core) { TerminalScreen(core: core, session: session, title: title) }
         case .call(let core, let call): HostScoped(core: core) { CallScreen(core: core, id: call) }
         case .artifact(let core, let id, let title):
             HostScoped(core: core) { ArtifactScreen(core: core, id: id, initialTitle: title) }

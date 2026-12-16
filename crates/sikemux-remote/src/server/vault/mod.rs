@@ -20,8 +20,10 @@ use super::changed::{Topic, What};
 use super::Core;
 
 mod floor;
+mod hosts;
 mod local;
 pub mod org;
+pub mod personal;
 mod seal;
 pub mod shown;
 mod sync;
@@ -67,13 +69,6 @@ pub enum Status {
     Failed(String),
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-struct Tally {
-    count: i64,
-    first: u64,
-    last: u64,
-}
-
 #[derive(Default)]
 pub struct State {
     account: Option<String>,
@@ -93,8 +88,8 @@ pub struct State {
     /// Who refreshes each entry this host held when it last reached the account, until it
     /// reaches it again in this run.
     rules: BTreeMap<String, local::Rule>,
-    /// Uses not yet sent to the account, by entry and who used it.
-    uses: BTreeMap<(String, String), Tally>,
+    /// Last use time not yet sent to the account, by entry id.
+    uses: BTreeMap<String, u64>,
     /// Entries whose body changed here and wait to be written to the vault.
     pending: BTreeSet<String>,
     /// Rounds that failed in a row since the last that synced.
@@ -118,8 +113,16 @@ pub struct State {
     left_out: BTreeSet<String>,
     /// The key is due to be replaced but this host holds off, as it last read the vault.
     rotation_held: bool,
-    /// This host has opened or written an authenticated v2 key wrap for this vault.
-    authenticated_wraps: bool,
+    /// The account's hosts this host trusts with the key, once read from the secret store.
+    pins: Option<trust::Pins>,
+    /// The secret half of the code this host shows while it waits for the key.
+    code: Option<trust::Secret>,
+    /// How this host keeps the person's own vault, as it last read the vault.
+    mode: Option<crate::accounts::vault::VaultHostMode>,
+    /// A code the person pasted here, for the next round to let its host in.
+    letting_in: Option<String>,
+    /// What letting in the last pasted code came to: the computer's name, or why not.
+    let_in: Option<Result<Option<String>, String>>,
 }
 
 impl State {
@@ -163,6 +166,19 @@ impl State {
             refresher: &rule.refresher,
             shared: None,
         })
+    }
+
+    fn record_use(&mut self, service: &str, account: &str, now: u64) -> bool {
+        if self.me.is_none() {
+            return false;
+        }
+        let Some(entry) = self.known(service, account) else {
+            return false;
+        };
+        let id = entry.id.clone();
+        let last = self.uses.entry(id).or_default();
+        *last = (*last).max(now);
+        true
     }
 }
 
@@ -298,25 +314,9 @@ impl Keeper for HostKeeper {
             return;
         }
         self.with((), |core, state| {
-            if state.me.is_none() {
-                return;
+            if state.record_use(service, account, epoch_ms()) {
+                core.vault().used.notify_one();
             }
-            let Some(entry) = state.known(service, account) else {
-                return;
-            };
-            let id = entry.id.clone();
-            let actor = caller
-                .and_then(|caller| caller.agent.as_deref())
-                .unwrap_or("Sikemux")
-                .to_owned();
-            let now = epoch_ms();
-            let tally = state.uses.entry((id, actor)).or_default();
-            if tally.count == 0 {
-                tally.first = now;
-            }
-            tally.count += 1;
-            tally.last = now;
-            core.vault().used.notify_one();
         });
     }
 
@@ -439,7 +439,9 @@ pub mod keys {
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
         let pq_keys = sync::verified_pq_keys(vault);
-        sync::add_keys(core, account, &secret, vault, key, &pq_keys).await
+        let pq = super::ensure_host_pq_key(core, &host).await;
+        let pins = sync::trusted(core, account, &Me::with_pq(&host, pq), vault).await?;
+        sync::add_keys(core, account, &secret, vault, key, &pq_keys, &pins).await
     }
 
     pub async fn replace(
@@ -455,6 +457,8 @@ pub mod keys {
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
         let pq_keys = sync::verified_pq_keys(vault);
+        let pq = super::ensure_host_pq_key(core, &host).await;
+        let pins = sync::trusted(core, account, &Me::with_pq(&host, pq), vault).await?;
         sync::rotate(
             core,
             account,
@@ -463,6 +467,7 @@ pub mod keys {
             vault,
             key,
             &pq_keys,
+            &pins,
             Default::default(),
         )
         .await
@@ -592,5 +597,53 @@ pub mod keys {
         seal::host_public(to)
             .and_then(|to| seal::wrap_from(key, &seal::host_secret(from), &to, context))
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_plugin_api::vault::Kept;
+
+    #[test]
+    fn record_use_tracks_only_latest_host_timestamp_per_entry() {
+        let mut state = State {
+            me: Some("host-a".into()),
+            ..State::default()
+        };
+        let entry_id = "a".repeat(32);
+        state.entries.insert(
+            entry_id.clone(),
+            Entry {
+                revision: 1,
+                body: Body {
+                    plugin: "sikemux.github".into(),
+                    sign_in: SignIn {
+                        identity: "octocat".into(),
+                        label: "GitHub (octocat)".into(),
+                        secrets: vec![Kept {
+                            service: "gh".into(),
+                            account: "octocat".into(),
+                            secret: "tok".into(),
+                        }],
+                        records: serde_json::Value::Null,
+                    },
+                    origin: "host-a".into(),
+                    refresher: "host-a".into(),
+                    shared: None,
+                    written_at: 1,
+                    limited_to: None,
+                },
+            },
+        );
+        state.reindex();
+
+        assert!(state.record_use("gh", "octocat", 1_000));
+        assert!(state.record_use("gh", "octocat", 3_000));
+        assert!(state.record_use("gh", "octocat", 2_000));
+        assert!(!state.record_use("gh", "unknown", 4_000));
+
+        assert_eq!(state.uses.len(), 1);
+        assert_eq!(state.uses.get(&entry_id), Some(&3_000));
     }
 }

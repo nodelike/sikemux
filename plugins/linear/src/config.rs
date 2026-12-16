@@ -5,21 +5,18 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sikemux_plugin_api::store::{self, Secrets};
-use sikemux_plugin_api::{accounts, keychain_service};
+use sikemux_plugin_api::keychain_service;
+use sikemux_plugin_api::store::{self, Secrets, WorkspaceBook};
 
 use crate::error::LinearResult;
 
-/// Each workspace's API key or refresh token, under the workspace's id.
 pub const KEYCHAIN: Secrets = Secrets::new(keychain_service!("sikemux-linear-key"));
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
-    /// Linear's organization id.
     pub id: String,
     pub name: String,
-    /// The workspace's part of its addresses, `linear.app/<url_key>/…`.
     pub url_key: String,
     pub user_id: String,
     pub user: String,
@@ -35,14 +32,7 @@ pub enum SignIn {
     Browser,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct LinearConfig {
-    #[serde(default)]
-    pub workspaces: Vec<Workspace>,
-    #[serde(default)]
-    pub default: Option<String>,
-}
+pub type LinearConfig = WorkspaceBook<Workspace>;
 
 impl store::Account for Workspace {
     fn id(&self) -> &str {
@@ -53,8 +43,6 @@ impl store::Account for Workspace {
         self.id == name || self.url_key == name
     }
 }
-
-accounts!(LinearConfig, Workspace, workspaces, default);
 
 pub fn load(data_dir: &Path) -> LinearResult<LinearConfig> {
     Ok(store::load(data_dir)?)

@@ -12,7 +12,7 @@ use sikemux_calls::harness::{ListedPage, ReceivedKind};
 
 use super::{folder_of, life_words};
 use crate::agents::searched;
-use crate::agents::{page_body, page_header, rail_empty};
+use crate::agents::{page_body, page_header_with, rail_empty};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::rail::Rail;
@@ -30,7 +30,16 @@ pub(crate) struct Arranged {
 }
 
 pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
-    let body = page_body().child(page_header(t!("Artifacts"), bench, cx));
+    let open_library = ui::IconButton::new(
+        "pages-open-library",
+        Icon::Maximize,
+        t!("Open project Library"),
+    )
+    .small()
+    .glyph(13.)
+    .on_click(cx.listener(|bench, _, _, cx| bench.show_library(cx)))
+    .into_any_element();
+    let body = page_body().child(page_header_with(t!("Library"), [open_library], bench, cx));
     let Some(project) = bench.project() else {
         return body
             .child(rail_empty(
@@ -67,14 +76,15 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
         false => rail_empty(Icon::Search, t!("No artifact matches"), None, cx),
     });
     let in_front = bench.front_page_id(cx);
+    let in_front = in_front.as_deref().map(|id| bench.pages.listed_as(id));
     let open = bench.open_pages(&project.id, cx);
     let sections = partition_sections(found, &open);
-    let [from_teammates, pinned, working, shared, going] =
+    let [from_teammates, pinned, working, shared, recent] =
         arranged(bench, (place, folder, words), sections);
     let mut rows = |pages: Vec<&ListedPage>| {
         (pages.into_iter())
             .map(|page| {
-                let chosen = in_front.as_deref() == Some(page.id.as_str());
+                let chosen = in_front == Some(page.id.as_str());
                 let open_on = open.get(&page.id).map(String::as_str);
                 row(bench, page, open_on, chosen, cx)
             })
@@ -82,10 +92,10 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     };
     let sections = [
         (t!("From teammates").into(), rows(from_teammates)),
-        (t!("Pinned").into(), rows(pinned)),
+        (t!("Starred").into(), rows(pinned)),
         (t!("Working").into(), rows(working)),
         (t!("Shared").into(), rows(shared)),
-        (t!("Expiring").into(), rows(going)),
+        (t!("Recent").into(), rows(recent)),
     ];
     let listed = searched::list(
         body,
@@ -145,8 +155,9 @@ fn partition_sections<'a>(
     [from_teammates, pinned, working, shared, going]
 }
 
-/// `sections` as they are drawn: as they were while the pointer is over them, so no row moves
-/// from under it. A page that came since waits until the pointer leaves.
+/// `sections` as they are drawn: existing rows stay where they were while the pointer is over
+/// them so nothing jumps under it, while newly arrived artifacts append at the end of their
+/// section so they are never hidden if hover lingers.
 fn arranged<'a>(
     bench: &Workbench,
     by: (Place, String, String),
@@ -162,26 +173,40 @@ fn arranged<'a>(
         return sections;
     }
     let found: HashMap<u64, &ListedPage> = (keys
-        .into_iter()
+        .iter()
         .flatten()
-        .zip(sections.into_iter().flatten()))
+        .copied()
+        .zip(sections.iter().flatten().copied()))
     .collect();
-    (drawn.sections.each_ref()).map(|keys| {
-        (keys.iter())
-            .filter_map(|key| found.get(key).copied())
-            .collect()
-    })
+    let mut kept_keys: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut out = (drawn.sections.each_ref()).map(|section_keys| {
+        section_keys
+            .iter()
+            .filter_map(|k| {
+                let page = found.get(k).copied()?;
+                kept_keys.insert(*k);
+                Some(page)
+            })
+            .collect::<Vec<_>>()
+    });
+    for (target, section) in out.iter_mut().zip(sections) {
+        for page in section {
+            let k = key(page);
+            if kept_keys.insert(k) {
+                target.push(page);
+            }
+        }
+    }
+    out
 }
 
 /// The same for every version of a page.
 fn key(page: &ListedPage) -> u64 {
     let mut hasher = DefaultHasher::new();
-    let owner = if page.agent_id.is_empty() {
-        page.agent.as_str()
-    } else {
-        page.agent_id.as_str()
-    };
-    (owner, &page.title).hash(&mut hasher);
+    match super::artifact_group_key(page) {
+        Some(group) => group.hash(&mut hasher),
+        None => page.id.hash(&mut hasher),
+    }
     hasher.finish()
 }
 
@@ -199,8 +224,8 @@ fn row(
         (None, None) => life_words(page.life, page.shown_at),
     };
     let ink = match (open_on.is_some(), page.pinned) {
-        (true, _) => t.accent,
-        (false, true) => t.text_secondary,
+        (_, true) => t.warn,
+        (true, false) => t.accent,
         (false, false) => t.text_tertiary,
     };
     let mark = match &page.from_teammate {
@@ -209,7 +234,7 @@ fn row(
             ReceivedKind::Chat => Icon::Message,
             ReceivedKind::Screenshot => Icon::Image,
         },
-        _ if page.pinned => Icon::Pin,
+        _ if page.pinned => Icon::StarFill,
         _ => Icon::Presentation,
     };
     let sender_avatar = page.from_teammate.as_ref().map(|sender| {
@@ -260,9 +285,9 @@ fn row(
         .context_menu(ui::menu(move |popup, _, _| {
             let (bench_pin, pin_id) = (bench_menu.clone(), menu_id.clone());
             let (label, icon) = if pinned {
-                (t!("Unpin"), Icon::PinOff)
+                (t!("Unstar"), Icon::StarFill)
             } else {
-                (t!("Pin to top"), Icon::Pin)
+                (t!("Star"), Icon::Star)
             };
             popup.item(
                 PopupMenuItem::new(label)
@@ -296,7 +321,9 @@ mod tests {
             agent: "@Hayasaka".to_owned(),
             agent_id: "agent-hayasaka".to_owned(),
             shown_at,
+            version: 1,
             versions: 1,
+            latest_id: id.to_owned(),
             pinned,
             life,
             shared: shared.then(|| PageShare {
@@ -306,16 +333,17 @@ mod tests {
                 problem: None,
             }),
             from_teammate: None,
+            kind: String::new(),
         }
     }
 
     #[test]
-    fn pinned_artifacts_appear_first_followed_by_working_shared_and_expiring() {
+    fn pinned_artifacts_appear_first_followed_by_working_shared_and_recent() {
         let pinned_open = sample(
             "3626a1c01bc04badb3b02e69eb3af812",
             "Multiplayer Multi-Agent Scale Benchmark",
             true,
-            PageLife::Goes { at: 9999 },
+            PageLife::Kept,
             false,
             300,
         );
@@ -323,7 +351,7 @@ mod tests {
             "ad6ecfe630924d5a876c16a107d6e051",
             "Dreaming in the Playbook: three directions",
             false,
-            PageLife::Goes { at: 9999 },
+            PageLife::Kept,
             false,
             500,
         );
@@ -331,15 +359,15 @@ mod tests {
             "78f0690063d44ce4b989c33f8dd45378",
             "Anthropic Antique",
             false,
-            PageLife::Goes { at: 9999 },
+            PageLife::Kept,
             true,
             400,
         );
-        let expiring = sample(
+        let recent_ordinary = sample(
             "2a0105f4c5724cdeb7df1eb8c300fb2e",
             "Digest 30 Nov",
             false,
-            PageLife::Goes { at: 9999 },
+            PageLife::Kept,
             false,
             200,
         );
@@ -347,7 +375,7 @@ mod tests {
             "981f1e56dc57458da467ffb8f9dad21f",
             "Composer model + effort picker",
             false,
-            PageLife::WithCall,
+            PageLife::Kept,
             false,
             100,
         );
@@ -356,14 +384,14 @@ mod tests {
             &pinned_open,
             &open_working,
             &shared_page,
-            &expiring,
+            &recent_ordinary,
             &with_call,
         ];
         let mut open = HashMap::new();
         open.insert(pinned_open.id.clone(), "agent-chief".to_owned());
         open.insert(open_working.id.clone(), "agent-chief".to_owned());
 
-        let [_from_teammates, pinned_section, working, shared, expiring_section] =
+        let [_from_teammates, pinned_section, working, shared, recent_section] =
             partition_sections(all, &open);
 
         assert_eq!(
@@ -382,11 +410,11 @@ mod tests {
             vec![shared_page.id.as_str()]
         );
         assert_eq!(
-            expiring_section
+            recent_section
                 .iter()
                 .map(|p| p.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![expiring.id.as_str(), with_call.id.as_str()]
+            vec![recent_ordinary.id.as_str(), with_call.id.as_str()]
         );
     }
 }

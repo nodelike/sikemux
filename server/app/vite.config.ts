@@ -108,6 +108,14 @@ function standInClerk(): Plugin {
 
 /** Sends the release's source maps to Sentry, when CI builds it with the token to. They are never served. */
 function sentrySourceMaps() {
+  const disabled = process.env.TELEMETRY_DISABLED?.trim().toLowerCase();
+  if (
+    disabled === "1" ||
+    disabled === "true" ||
+    disabled === "yes" ||
+    disabled === "on"
+  )
+    return null;
   const authToken = process.env.SENTRY_AUTH_TOKEN;
   const release = process.env.VITE_SENTRY_RELEASE;
   if (!authToken || !release) return null;

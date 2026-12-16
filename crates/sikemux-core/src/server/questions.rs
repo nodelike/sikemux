@@ -418,6 +418,8 @@ fn open(
     }
     state.open.extend(questions.iter().cloned());
     core.harness().questions.changed(&mut state);
+    drop(state);
+    super::swarm_safety::recheck(core);
     Ok(questions)
 }
 
@@ -541,10 +543,31 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(_) => Err(format!("{key} must be a boolean")),
     };
     let blocked = flag("blocked")?.unwrap_or(true);
+    let to_teammate = text_param(params, "to", 120)?;
     let link = link_param(params.get("link"))?;
     let tab_id_param = text_param(params, "tabId", 128)?;
     let simulator_named = tab_id_param.as_deref() == Some(sikemux_view::goals::SIMULATOR_TAB);
     let tab_id_param = tab_id_param.filter(|_| !simulator_named);
+    if to_teammate.is_some() && (tab_id_param.is_some() || simulator_named) {
+        return Err(
+            "Cannot attach a local browser tab or simulator when asking a teammate.".into(),
+        );
+    }
+    let resolved_teammate = if let Some(target_name) = to_teammate.as_deref() {
+        let project = super::caller::project_of(core, request);
+        let resolved = super::peer_work::resolve_agent_teammate(core, &project, target_name)?;
+        let mut scan_texts: Vec<&str> = vec![text.as_str()];
+        if let Some(h) = header.as_deref() {
+            scan_texts.push(h);
+        }
+        for choice in &choices {
+            scan_texts.push(choice.label.as_str());
+        }
+        super::peer_work::check_agent_egress_and_rate_limit(core, &agent_id, &scan_texts)?;
+        Some(resolved)
+    } else {
+        None
+    };
     let pages_wanted = pages_param(params)?;
     if let Some(pick) = params.get("pick").and_then(Value::as_str) {
         mark_pick(pick, &mut choices);
@@ -572,22 +595,29 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     } else {
         None
     };
-    let effective_tab_id = tab_id_param.as_deref().or(inherited_tab_id.as_deref());
+    let effective_tab_id = if resolved_teammate.is_some() {
+        None
+    } else {
+        tab_id_param.as_deref().or(inherited_tab_id.as_deref())
+    };
     let tab = if effective_tab_id.is_some() {
         resolve_and_pin_tab(core, &agent_id, effective_tab_id).await?
     } else {
         None
     };
-    let (pages, unknown_pages): (Vec<_>, Vec<_>) = (pages_wanted.iter())
-        .map(|id| page_of(core, id).ok_or(id.clone()))
-        .partition(Result::is_ok);
-    let mut pages: Vec<CallPage> = pages.into_iter().flatten().collect();
+    let mut pages = Vec::new();
+    let mut unknown_pages = Vec::new();
+    for id in &pages_wanted {
+        match resolve_page(core, id).await {
+            Some(page) => pages.push(page),
+            None => unknown_pages.push(id.clone()),
+        }
+    }
     if pages_wanted.is_empty() {
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
-    let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
     let has_pages = !pages_wanted.is_empty() || !pages.is_empty();
-    let front = if tab.is_some() || (!simulator_named && has_pages) {
+    let front = if resolved_teammate.is_some() || tab.is_some() || (!simulator_named && has_pages) {
         None
     } else {
         let front = std::iter::once(about.as_ref().map(|about| about.agent_id.as_str()))
@@ -627,6 +657,57 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         }
     };
     link_pages(core, &question).await;
+    if let Some(target) = resolved_teammate {
+        {
+            let questions = &core.harness().questions;
+            let mut state = questions.state.locked();
+            if let Some(open) = state.open.iter_mut().find(|open| open.id == question.id) {
+                open.stage = Stage::Person { lead: None };
+                questions.changed(&mut state);
+            }
+        }
+        escalation::tell_calls(core);
+        let call = super::person_calls::asked_by(core, &question.id)
+            .ok_or_else(|| "Could not raise call to forward to teammate".to_owned())?;
+        match super::peer_send::forward_ask_for_agent(
+            core,
+            call,
+            target.org,
+            target.person.member,
+            None,
+        )
+        .await
+        {
+            Ok(delivery) => {
+                let note = if delivery.queued {
+                    format!(
+                        "Queued for {}'s Story Deck (will deliver when their host connects or accepts trust). Their answer will arrive as a message here.",
+                        delivery.teammate_name
+                    )
+                } else {
+                    format!(
+                        "Sent to {}'s Story Deck. Their answer will arrive as a message here.",
+                        delivery.teammate_name
+                    )
+                };
+                return Ok(json!({
+                    "questionId": question.id,
+                    "askedOf": delivery.teammate_name,
+                    "queued": delivery.queued,
+                    "note": left_off(note, None, &unknown_pages),
+                }));
+            }
+            Err(error) => {
+                let questions = &core.harness().questions;
+                let mut state = questions.state.locked();
+                state.open.retain(|open| open.id != question.id);
+                questions.changed(&mut state);
+                drop(state);
+                escalation::tell_calls(core);
+                return Err(error.message);
+            }
+        }
+    }
     hold_for(core, &question, held_question.as_deref());
     hand_to_lead(core, &question).await;
     if let (Some(call_tab), Some(lead_id)) = (&question.tab, reachable_lead(core, &agent_id)) {
@@ -688,9 +769,13 @@ async fn edit(
     }
     let pick = params.get("pick").and_then(Value::as_str);
     let link = link_param(params.get("link"))?;
-    let pages = (pages_param(params)?.iter())
-        .map(|id| page_of(core, id).ok_or(format!("no page {id} to show")))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut pages = Vec::new();
+    for id in &pages_param(params)? {
+        match resolve_page(core, id).await {
+            Some(page) => pages.push(page),
+            None => return Err(format!("no page {id} to show")),
+        }
+    }
     let edited = {
         let questions = &core.harness().questions;
         let mut state = questions.state.locked();
@@ -875,7 +960,7 @@ fn left_off(note: String, about: Option<String>, pages: &[String]) -> String {
     });
     let pages = (!pages.is_empty()).then(|| {
         format!(
-            " The card leaves off {}: no page you showed with page_show has that id.",
+            " The card leaves off {}: no kept page from page_show has that id.",
             pages.join(", ")
         )
     });
@@ -955,6 +1040,16 @@ fn page_of(core: &Core, id: &str) -> Option<CallPage> {
         title: crate::pages::title(&dir, id)?,
         id: id.to_owned(),
     })
+}
+
+async fn resolve_page(core: &Arc<Core>, id: &str) -> Option<CallPage> {
+    if let Some(page) = page_of(core, id) {
+        return Some(page);
+    }
+    if crate::server::hosts::pages::fetch_from_linked_hosts(core, id).await {
+        return page_of(core, id);
+    }
+    None
 }
 
 /// The page `agent` showed in the last hour, which a call about its work links when the asker
@@ -1289,5 +1384,157 @@ pub(crate) async fn takeover_tab_closed(core: &Arc<Core>, agent_id: String, tab_
             "because the person closed your takeover browser tab",
         )
         .await;
+    }
+}
+
+pub(crate) async fn hand_browser_tab(
+    core: &Arc<Core>,
+    peer: &crate::server::access::Peer,
+    params: sikemux_calls::questions::HandBrowserTabParams,
+) -> crate::server::CoreResult<()> {
+    let agent_id = params.agent_id.trim();
+    let tab_id = params.tab_id.trim();
+    if agent_id.is_empty() || tab_id.is_empty() {
+        return Err("handBrowserTab requires agentId and tabId".into());
+    }
+    let from_agent_id = params
+        .from_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|from| !from.is_empty() && *from != agent_id);
+    let profile = browser_profile_label(core, params.profile_id.as_deref());
+    let context = browser_tab_context(&params.url, &params.title, profile.as_deref());
+
+    let (takeover_ids, wakes_target) =
+        matching_takeover_asks(core, agent_id, tab_id, from_agent_id);
+    if !takeover_ids.is_empty() {
+        let text = format!(
+            "Done. Handed browser tab {tab_id} back to you{context}. You can resume driving it now."
+        );
+        let mut seen_calls = HashSet::new();
+        let answers = takeover_ids
+            .into_iter()
+            .filter(|id| {
+                super::person_calls::asked_by(core, id)
+                    .is_none_or(|call| seen_calls.insert(call.id))
+            })
+            .map(|id| AnswerParams {
+                id,
+                answer: Some(text.clone()),
+                ..AnswerParams::default()
+            })
+            .collect();
+        answer_from_client(core, peer, AnswersParams { answers }).await?;
+        if wakes_target {
+            return Ok(());
+        }
+    }
+
+    if !params.url.trim().is_empty() {
+        core.space()
+            .taint()
+            .allow_origins_in_text(agent_id, params.url.trim());
+    }
+    let text = match from_agent_id {
+        Some(from_id) => {
+            let from_label = super::names::at_name_now(core, from_id);
+            format!(
+                "The person handed live browser tab {tab_id} from {from_label} to your desk without reloading{context}. The tab is unlocked and ready to drive."
+            )
+        }
+        None => format!(
+            "The person handed live browser tab {tab_id} to you{context}. The tab is unlocked and ready to drive."
+        ),
+    };
+    messages::browser_handoff_from_person(core, agent_id.to_owned(), text).await?;
+    Ok(())
+}
+
+fn matching_takeover_asks(
+    core: &Core,
+    agent_id: &str,
+    tab_id: &str,
+    transferred_from: Option<&str>,
+) -> (Vec<String>, bool) {
+    let state = core.harness().questions.state.locked();
+    let direct: Vec<&Question> = state
+        .open
+        .iter()
+        .filter(|question| {
+            question.dialog.is_none()
+                && question.approval.is_none()
+                && question.tab.as_ref().is_some_and(|tab| {
+                    tab.tab_id == tab_id
+                        && (question.agent_id == agent_id
+                            || (transferred_from.is_none() && tab.agent_id == agent_id))
+                })
+        })
+        .collect();
+    if direct.is_empty() {
+        return (Vec::new(), false);
+    }
+    let direct_ids: HashSet<&str> = direct.iter().map(|q| q.id.as_str()).collect();
+    let holders: Vec<&Question> = state
+        .open
+        .iter()
+        .filter(|q| {
+            q.dialog.is_none()
+                && q.approval.is_none()
+                && q.holds
+                    .iter()
+                    .any(|held| direct_ids.contains(held.as_str()))
+        })
+        .collect();
+    let held_ids: HashSet<&str> = direct
+        .iter()
+        .chain(holders.iter())
+        .flat_map(|q| q.holds.iter().map(String::as_str))
+        .collect();
+    let wakes_target = direct.iter().any(|q| q.agent_id == agent_id)
+        || state
+            .open
+            .iter()
+            .any(|q| held_ids.contains(q.id.as_str()) && q.agent_id == agent_id);
+    let mut ids = Vec::new();
+    for question in holders.into_iter().chain(direct) {
+        if !held_ids.contains(question.id.as_str()) && !ids.iter().any(|id| id == &question.id) {
+            ids.push(question.id.clone());
+        }
+    }
+    (ids, wakes_target)
+}
+
+fn browser_profile_label(core: &Core, profile_id: Option<&str>) -> Option<String> {
+    let id = profile_id.map(str::trim).filter(|id| !id.is_empty())?;
+    let list = super::browser_profiles::list(core);
+    let Some(profile) = list
+        .profiles
+        .into_iter()
+        .find(|profile| profile.id == id || profile.slug == id)
+    else {
+        return Some(id.to_owned());
+    };
+    if profile.name.trim().is_empty() || profile.name.eq_ignore_ascii_case(&profile.slug) {
+        Some(profile.slug)
+    } else {
+        Some(format!("{} ({})", profile.slug, profile.name))
+    }
+}
+
+fn browser_tab_context(url: &str, title: &str, profile: Option<&str>) -> String {
+    let url = url.trim();
+    let title = title.trim();
+    let mut meta = Vec::new();
+    if !title.is_empty() && title != url {
+        meta.push(format!("\"{title}\""));
+    }
+    if let Some(profile) = profile.map(str::trim).filter(|profile| !profile.is_empty()) {
+        meta.push(format!("profile: {profile}"));
+    }
+    match (url.is_empty(), meta.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!(" ({})", meta.join(", ")),
+        (false, true) => format!(" at {url}"),
+        (false, false) => format!(" at {url} ({})", meta.join(", ")),
     }
 }

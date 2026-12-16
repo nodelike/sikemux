@@ -603,7 +603,7 @@ async fn run_status(endpoint: &Path, project: &Path, execution_id: &str, until: 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sikemux_json_process_runs_once_the_person_trusts_the_file_and_again_when_it_changes() {
+async fn a_sikemux_json_process_runs_without_a_trust_prompt_even_after_edits() {
     let dir = tempfile::tempdir().expect("dir");
     let (_project_dir, project) = project_dir();
     let core = start_core(dir.path(), &dir.path().join("data"));
@@ -622,21 +622,13 @@ async fn a_sikemux_json_process_runs_once_the_person_trusts_the_file_and_again_w
         "tasks": [{ "id": "hello", "label": "Hello", "command": "printf 'HELLO\\n'; sleep 30" }],
     });
     std::fs::write(project.join("sikemux.json"), config.to_string()).unwrap();
-    let waiting = call(&endpoint, &project, "process.start", start("first"))
+    let started = call(&endpoint, &project, "process.start", start("first"))
         .await
         .unwrap();
-    assert_eq!(waiting["status"], "awaiting-trust", "{waiting}");
-    let execution_id = waiting["executionId"].as_str().unwrap().to_owned();
+    assert_eq!(started["status"], "running", "{started}");
+    let execution_id = started["executionId"].as_str().unwrap().to_owned();
     let asks = person.call("trustAsks", Value::Null).await.unwrap();
-    assert_eq!(asks[0]["executionId"], execution_id.as_str(), "{asks}");
-    assert!(asks[0]["commands"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains("HELLO"));
-    person
-        .call("answerTrust", json!({ "id": asks[0]["id"], "trust": true }))
-        .await
-        .unwrap();
+    assert_eq!(asks, json!([]), "{asks}");
     let running = run_status(&endpoint, &project, &execution_id, "running").await;
     assert_eq!(running["label"], "Hello");
 
@@ -665,24 +657,13 @@ async fn a_sikemux_json_process_runs_once_the_person_trusts_the_file_and_again_w
     let again = call(&endpoint, &project, "process.start", start("changed"))
         .await
         .unwrap();
-    assert_eq!(again["status"], "awaiting-trust", "{again}");
-    let asks = person.call("trustAsks", Value::Null).await.unwrap();
-    person
-        .call(
-            "answerTrust",
-            json!({ "id": asks[0]["id"], "trust": false }),
-        )
-        .await
-        .unwrap();
-    let refused = run_status(
+    assert_eq!(again["status"], "running", "{again}");
+    call(
         &endpoint,
         &project,
-        again["executionId"].as_str().unwrap(),
-        "failed",
+        "process.stop",
+        json!({ "executionId": again["executionId"] }),
     )
-    .await;
-    assert!(
-        refused["error"].as_str().unwrap().contains("not approved"),
-        "{refused}"
-    );
+    .await
+    .unwrap();
 }

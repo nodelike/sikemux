@@ -35,7 +35,8 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             Some(keys) => t!("Devices — {keys}", keys = keys),
             None => t!("Devices").to_owned(),
         },
-    );
+    )
+    .pressed(workbench.hosts_page_in_front());
     let menu = ui::menu_button(
         "devices-menu",
         Anchor::TopRight,
@@ -69,7 +70,7 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
             }
             popup.separator().item(
                 ui::MenuRow::new(t!("Open Devices"))
-                    .mark(move || mark((Icon::Gauge, t.text_secondary)))
+                    .mark(move || mark((Icon::Laptop, t.text_secondary)))
                     .when_some(keymap::hint(actions::FocusHosts::ID, cx), |row, hint| {
                         row.hint(hint)
                     })

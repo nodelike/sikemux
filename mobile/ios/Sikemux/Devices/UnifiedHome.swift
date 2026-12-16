@@ -390,7 +390,7 @@ struct UnifiedHome: View {
                                 projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
                         } else {
                             TerminalAgentRow(
-                                shown: agent, now: now,
+                                core: item.host.core, shown: agent, now: now,
                                 onHold: onHold, lead: lead, projectTag: projectTag,
                                 fold: fold, teamNeedsYou: shutNeedsYou)
                         }
@@ -596,7 +596,7 @@ struct UnifiedHome: View {
 
         for host in hosts {
             guard let view = host.view else { continue }
-            for worker in view.inbox.remoteAgents where !seen.contains(worker.agentId) {
+            for worker in view.inbox.remoteAgents where worker.reachable && !seen.contains(worker.agentId) {
                 seen.insert(worker.agentId)
                 let rawLead = worker.lead
                 let isChiefLed = rawLead.map { chiefs.contains($0) } == true

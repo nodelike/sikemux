@@ -1,0 +1,655 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::endpoint::RecvStream;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use sikemux_accounts::peer::{PeerHear, PeerSay, SharedBaton, SharedBoard, PEER_ALPN};
+use sikemux_client::join;
+use sikemux_process::clock::epoch_ms;
+use sikemux_process::sync::Locked;
+use sikemux_view::task_list::{SharedBy, TaskOf, TeammateTask};
+use sikemux_view::teammates::Teammate;
+use sikemux_wire::protocol::{read_frame_within, FrameKind, MAX_FRAME_BYTES};
+use tokio::io::AsyncRead;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::accounts::protocol::{PeerTicket, PeerTicketRequest};
+use crate::server::account::shares as registry;
+use crate::server::changed::{ChangedCore, Topic, What};
+use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
+use crate::server::workspace_state::WorkspaceParts;
+use crate::server::Core;
+
+use super::super::shares;
+use super::serve::shared_folder;
+use super::{
+    note_registry, now, Asking, Copies, Copy, Reading, Session, OPENING, RENEW_EARLY_SECS,
+    RETRY_FIRST, RETRY_MOST,
+};
+
+pub(super) async fn read_teammates(core: &Arc<Core>) {
+    let Some(shared) = registry::read(core).await else {
+        return;
+    };
+    note_registry(core, shared.clone());
+    let keys: HashSet<String> = (core.workspaces().projects().into_iter())
+        .flat_map(|known| shares::share_keys(core, &known.path))
+        .collect();
+    let mut wanted: HashMap<Reading, Teammate> = HashMap::new();
+    let mut listed: Vec<(String, String, String)> = Vec::new();
+    for list in &shared.orgs {
+        for share in &list.shares {
+            listed.push((
+                list.org.clone(),
+                share.member.clone(),
+                share.project.clone(),
+            ));
+            let Some(member) = (list.members.iter()).find(|member| member.id == share.member)
+            else {
+                continue;
+            };
+            if !keys.contains(&share.project) || !shares::active(core, &list.org) {
+                continue;
+            }
+            let reading = Reading {
+                org: list.org.clone(),
+                host: share.host.clone(),
+                project: share.project.clone(),
+            };
+            let person = Teammate {
+                member: member.id.clone(),
+                name: member.name.clone(),
+                picture: member.image_url.clone(),
+                you: false,
+            };
+            wanted.insert(reading, person);
+        }
+    }
+    let orgs = core.account().orgs();
+    let forgot = forget(core, |copy| {
+        let Some(orgs) = &orgs else {
+            return false;
+        };
+        match orgs.iter().find(|org| org.id == copy.org) {
+            None => true,
+            Some(org) => {
+                org.active
+                    && !listed.contains(&(
+                        copy.org.clone(),
+                        copy.person.member.clone(),
+                        copy.project.clone(),
+                    ))
+            }
+        }
+    });
+    if forgot {
+        core.changed(What::Read(Topic::Boards));
+    }
+    let mut reading = core.peer().reading.locked();
+    reading.retain(|open, session| {
+        let keep = wanted.contains_key(open) && !session.task.is_finished();
+        if !keep {
+            session.task.abort();
+        }
+        keep
+    });
+    for (open, person) in wanted {
+        if reading.contains_key(&open) {
+            continue;
+        }
+        let core = core.clone();
+        let member = person.member.clone();
+        let connected = Arc::new(AtomicBool::new(false));
+        let session_connected = connected.clone();
+        let (asks, mut asked) = mpsc::channel(4);
+        let task = tokio::spawn({
+            let open = open.clone();
+            async move { session(&core, open, person, session_connected, &mut asked).await }
+        });
+        reading.insert(
+            open,
+            Session {
+                task,
+                member,
+                connected,
+                asks,
+            },
+        );
+    }
+}
+
+enum Ended {
+    Over,
+    Lost { heard: bool, why: &'static str },
+}
+
+struct ConnectedGuard {
+    connected: Arc<AtomicBool>,
+    core: Arc<Core>,
+}
+
+impl Drop for ConnectedGuard {
+    fn drop(&mut self) {
+        if self.connected.swap(false, Ordering::AcqRel) {
+            self.core.changed(What::Read(Topic::Boards));
+        }
+    }
+}
+
+async fn session(
+    core: &Arc<Core>,
+    open: Reading,
+    person: Teammate,
+    connected: Arc<AtomicBool>,
+    asked: &mut mpsc::Receiver<Asking>,
+) {
+    let mut wait = RETRY_FIRST;
+    let mut wake = core.peer().wake.subscribe();
+    let mut logged_offline = false;
+    loop {
+        match read_once(core, &open, &person, &connected, asked).await {
+            Ended::Over => return,
+            Ended::Lost { heard, why } => {
+                if heard {
+                    wait = RETRY_FIRST;
+                    logged_offline = false;
+                } else if !logged_offline {
+                    logged_offline = true;
+                    let short_host = open.host.get(..8).unwrap_or(&open.host);
+                    let short_proj = open.project.get(..8).unwrap_or(&open.project);
+                    eprintln!(
+                        "sikemux core: teammate {} ({short_host}) board {short_proj} not reached yet: {why}",
+                        person.name
+                    );
+                }
+                let retry = tokio::time::sleep(wait);
+                tokio::pin!(retry);
+                let mut woke = false;
+                loop {
+                    tokio::select! {
+                        () = &mut retry => break,
+                        changed = wake.changed() => {
+                            if changed.is_ok() {
+                                woke = true;
+                                break;
+                            }
+                        }
+                        Some(unanswered) = asked.recv() => drop(unanswered),
+                    }
+                }
+                wait = if woke {
+                    RETRY_FIRST
+                } else {
+                    (wait * 2).min(RETRY_MOST)
+                };
+            }
+        }
+    }
+}
+
+async fn read_once(
+    core: &Arc<Core>,
+    open: &Reading,
+    person: &Teammate,
+    connected: &Arc<AtomicBool>,
+    asked: &mut mpsc::Receiver<Asking>,
+) -> Ended {
+    let _guard = ConnectedGuard {
+        connected: connected.clone(),
+        core: core.clone(),
+    };
+    let lost = |why: &'static str| Ended::Lost { heard: false, why };
+    let Some(mut ticket) = ticket(core, open).await else {
+        return lost("no peer ticket");
+    };
+    let Some(endpoint) = core.remote().endpoint() else {
+        return lost("local remote endpoint not started");
+    };
+    let Ok(addr) = super::super::hosts::addr_of(core, &open.host, &[]) else {
+        return Ended::Over;
+    };
+    let Ok(Ok(connection)) = tokio::time::timeout(OPENING, endpoint.connect(addr, PEER_ALPN)).await
+    else {
+        return lost("peer host unreachable or timed out");
+    };
+    let Ok((mut writer, reader)) = connection.open_bi().await else {
+        return lost("could not open peer stream");
+    };
+    let read = PeerSay::Read {
+        project: open.project.clone(),
+    };
+    let opening = PeerSay::Ticket {
+        ticket: ticket.clone(),
+    };
+    if join::send(&mut writer, &opening).await.is_err()
+        || join::send(&mut writer, &read).await.is_err()
+    {
+        return lost("failed sending peer handshake");
+    }
+    let mut heard = frames::<PeerHear>(reader);
+    let mut got = false;
+    let mut waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
+    let mut next_id = 0;
+    loop {
+        let renew = u64::try_from(ticket.expires_at - RENEW_EARLY_SECS - now()).unwrap_or(0);
+        tokio::select! {
+            next = heard.recv() => match next {
+                None => return Ended::Lost { heard: got, why: "peer closed stream" },
+                Some(PeerHear::Board { board }) => {
+                    let was_connected = connected.swap(true, Ordering::AcqRel);
+                    got = true;
+                    keep(core, open, person, board);
+                    if !was_connected {
+                        let core = core.clone();
+                        let org = open.org.clone();
+                        let member = person.member.clone();
+                        tokio::spawn(async move {
+                            super::super::peer_send::flush_outbox(&core, Some(&org), Some(&member))
+                                .await;
+                        });
+                    }
+                }
+                Some(PeerHear::Gone) => {
+                    let short_host = open.host.get(..8).unwrap_or(&open.host);
+                    let short_proj = open.project.get(..8).unwrap_or(&open.project);
+                    eprintln!(
+                        "sikemux core: teammate {} ({short_host}) no longer shares board {short_proj}",
+                        person.name
+                    );
+                    forget(core, |copy| {
+                        copy.org == open.org && copy.person.member == person.member && copy.project == open.project
+                    });
+                    core.changed(What::Read(Topic::Boards));
+                    return Ended::Over;
+                }
+                Some(PeerHear::Refused { reason }) => {
+                    eprintln!("sikemux core: a teammate's host would not share its board: {reason}");
+                    return Ended::Over;
+                }
+                Some(PeerHear::Answered { id, said }) => {
+                    if let Some(answer) = waiting.remove(&id) {
+                        let _ = answer.send(Ok(said));
+                    }
+                }
+                Some(PeerHear::NotAnswered { id, reason }) => {
+                    if let Some(answer) = waiting.remove(&id) {
+                        let _ = answer.send(Err(reason));
+                    }
+                }
+                Some(PeerHear::Ack { .. }) => {}
+            },
+            Some(asking) = asked.recv() => {
+                next_id += 1;
+                let ask = PeerSay::Ask {
+                    id: next_id,
+                    task: asking.task,
+                    focus: asking.focus,
+                    question: asking.question,
+                    agent: asking.agent,
+                    cli: asking.cli,
+                };
+                if join::send(&mut writer, &ask).await.is_err() {
+                    return Ended::Lost { heard: got, why: "failed sending peer ask" };
+                }
+                waiting.insert(next_id, asking.answer);
+            }
+            () = tokio::time::sleep(Duration::from_secs(renew)) => {
+                let Some(next) = self::ticket(core, open).await else {
+                    return Ended::Lost { heard: got, why: "could not renew peer ticket" };
+                };
+                ticket = next;
+                let again = PeerSay::Ticket { ticket: ticket.clone() };
+                if join::send(&mut writer, &again).await.is_err() {
+                    return Ended::Lost { heard: got, why: "failed sending renewed ticket" };
+                }
+            }
+        }
+    }
+}
+
+async fn ticket(core: &Core, open: &Reading) -> Option<PeerTicket> {
+    let request = PeerTicketRequest {
+        org: open.org.clone(),
+        host: open.host.clone(),
+    };
+    match registry::ticket(core, &request).await {
+        Ok(ticket) => Some(ticket),
+        Err(error) => {
+            eprintln!("sikemux core: no ticket to read a teammate's board: {error}");
+            None
+        }
+    }
+}
+
+fn keep(core: &Core, open: &Reading, person: &Teammate, board: SharedBoard) {
+    let owner = core.remote().owner();
+    let mut copies = core.peer().copies.locked();
+    if copies.owner != owner {
+        *copies = Copies {
+            owner,
+            boards: Vec::new(),
+        };
+    }
+    copies.boards.retain(|copy| {
+        !(copy.org == open.org
+            && copy.person.member == person.member
+            && copy.project == open.project)
+    });
+    copies.boards.push(Copy {
+        org: open.org.clone(),
+        person: person.clone(),
+        project: open.project.clone(),
+        heard: epoch_ms(),
+        board,
+    });
+    core.peer().kept.save_soon(&*copies);
+    drop(copies);
+    core.changed(What::Read(Topic::Boards));
+    core.changed(What::Read(Topic::Batons));
+}
+
+fn forget(core: &Core, gone: impl Fn(&Copy) -> bool) -> bool {
+    let mut copies = core.peer().copies.locked();
+    let before = copies.boards.len();
+    copies.boards.retain(|copy| !gone(copy));
+    let forgot = copies.boards.len() != before;
+    if forgot {
+        core.peer().kept.save_soon(&*copies);
+    }
+    forgot
+}
+
+pub(super) fn copies_of(core: &Core, folder: &str) -> Vec<Copy> {
+    let keys = shares::share_keys(core, Path::new(folder));
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let owner = core.remote().owner();
+    let mut found: Vec<Copy> = {
+        let copies = core.peer().copies.locked();
+        if copies.owner != owner {
+            return Vec::new();
+        }
+        (copies.boards.iter())
+            .filter(|copy| keys.contains(&copy.project))
+            .cloned()
+            .collect()
+    };
+    found.retain(|copy| !shares::hidden(core, &copy.org));
+    found
+}
+
+pub(crate) fn connected_org(core: &Core, folder: &str) -> Option<String> {
+    if let Some(org) = shares::effective_shared_org(core, folder) {
+        return Some(org.org);
+    }
+    if let Some(copy) = copies_of(core, folder).into_iter().next() {
+        return Some(copy.org);
+    }
+    let keys = shares::share_keys(core, Path::new(folder));
+    if keys.is_empty() {
+        return None;
+    }
+    let matched: Vec<String> = {
+        let registry = core.peer().registry.locked();
+        let registry = registry.as_ref()?;
+        registry
+            .orgs
+            .iter()
+            .filter(|list| {
+                list.shares
+                    .iter()
+                    .chain(list.mine.iter())
+                    .any(|share| keys.contains(&share.project))
+            })
+            .map(|list| list.org.clone())
+            .collect()
+    };
+    matched.into_iter().find(|org| !shares::hidden(core, org))
+}
+
+pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
+    let (org, member) = {
+        let reading = core.peer().reading.locked();
+        reading
+            .iter()
+            .find(|(open, _)| open.host == host)
+            .map(|(open, session)| (open.org.clone(), session.member.clone()))?
+    };
+    let copies = core.peer().copies.locked();
+    copies
+        .boards
+        .iter()
+        .find(|copy| copy.org == org && copy.person.member == member)
+        .map(|copy| Teammate {
+            you: false,
+            ..copy.person.clone()
+        })
+}
+
+pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    {
+        let reading = core.peer().reading.locked();
+        for (open, session) in reading.iter() {
+            if open.org == org
+                && session.member == member
+                && !session.task.is_finished()
+                && session.connected.load(Ordering::Acquire)
+                && !hosts.contains(&open.host)
+            {
+                hosts.push(open.host.clone());
+            }
+        }
+        for (open, session) in reading.iter() {
+            if open.org == org && session.member == member && !hosts.contains(&open.host) {
+                hosts.push(open.host.clone());
+            }
+        }
+    }
+    if let Some(registry) = core.peer().registry.locked().as_ref() {
+        for list in &registry.orgs {
+            if list.org != org {
+                continue;
+            }
+            for share in &list.shares {
+                if share.member == member && !hosts.contains(&share.host) {
+                    hosts.push(share.host.clone());
+                }
+            }
+        }
+    }
+    hosts
+}
+
+pub(crate) fn member_teammate(core: &Core, org: &str, member: &str) -> Option<Teammate> {
+    if let Some(registry) = core.peer().registry.locked().as_ref() {
+        for list in &registry.orgs {
+            if list.org != org {
+                continue;
+            }
+            if let Some(found) = list.members.iter().find(|m| m.id == member && !m.you) {
+                return Some(Teammate {
+                    member: found.id.clone(),
+                    name: found.name.clone(),
+                    picture: found.image_url.clone(),
+                    you: false,
+                });
+            }
+        }
+    }
+    let copies = core.peer().copies.locked();
+    copies
+        .boards
+        .iter()
+        .find(|copy| copy.org == org && copy.person.member == member)
+        .map(|copy| Teammate {
+            you: false,
+            ..copy.person.clone()
+        })
+}
+
+pub(crate) fn online_members(core: &Core) -> HashSet<(String, String)> {
+    let reading = core.peer().reading.locked();
+    reading
+        .iter()
+        .filter(|(_, session)| {
+            !session.task.is_finished() && session.connected.load(Ordering::Acquire)
+        })
+        .map(|(open, session)| (open.org.clone(), session.member.clone()))
+        .collect()
+}
+
+pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, bool)> {
+    let Some(registry) = core.peer().registry.locked().clone() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for list in &registry.orgs {
+        if shares::hidden(core, &list.org) || !shares::active(core, &list.org) {
+            continue;
+        }
+        let org_name = shares::org_name(core, &list.org).unwrap_or_default();
+        for member in list.members.iter().filter(|m| !m.you) {
+            let has_host = list.shares.iter().any(|s| s.member == member.id);
+            out.push((
+                list.org.clone(),
+                org_name.clone(),
+                Teammate {
+                    member: member.id.clone(),
+                    name: member.name.clone(),
+                    picture: member.image_url.clone(),
+                    you: false,
+                },
+                has_host,
+            ));
+        }
+    }
+    out
+}
+
+pub(crate) fn local_folder_for_key(core: &Core, org: &str, project_key: &str) -> Option<String> {
+    if let Some((folder, _)) = shared_folder(core, org, project_key) {
+        return Some(folder);
+    }
+    for known in core.workspaces().projects() {
+        if shares::match_share_key(core, &known.path, project_key).is_some() {
+            return Some(known.path.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn batons(core: &Core, folder: &str) -> Vec<(Teammate, SharedBaton)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for copy in copies_of(core, folder) {
+        for baton in copy.board.batons {
+            if seen.insert(baton.id.clone()) {
+                out.push((copy.person.clone(), baton));
+            }
+        }
+    }
+    out.sort_by_key(|(_, baton)| std::cmp::Reverse(baton.created_at));
+    out
+}
+
+pub(crate) fn tasks(core: &Core, folder: &str) -> Vec<TeammateTask> {
+    let mut seen: HashMap<(String, String), TeammateTask> = HashMap::new();
+    for copy in copies_of(core, folder) {
+        for row in copy.board.tasks {
+            let of_key = match &row.of {
+                TaskOf::Task { id } => format!("t:{id}"),
+                TaskOf::Call { id } => format!("c:{id}"),
+            };
+            let key = (copy.person.member.clone(), of_key);
+            let keep = seen
+                .get(&key)
+                .is_none_or(|existing| copy.heard > existing.heard);
+            if keep {
+                seen.insert(
+                    key,
+                    TeammateTask {
+                        person: copy.person.clone(),
+                        heard: copy.heard,
+                        row,
+                    },
+                );
+            }
+        }
+    }
+    let mut tasks: Vec<TeammateTask> = seen.into_values().collect();
+    tasks.sort_by(|one, other| {
+        (one.row.section.cmp(&other.row.section)).then(other.row.since.cmp(&one.row.since))
+    });
+    tasks
+}
+
+pub(crate) fn shared_by(core: &Core, folder: &str) -> Vec<SharedBy> {
+    let mut orgs: Vec<SharedBy> = Vec::new();
+    for copy in copies_of(core, folder) {
+        if copy.board.tasks.is_empty() {
+            continue;
+        }
+        if let Some(org) = orgs.iter_mut().find(|org| org.org == copy.org) {
+            if !org
+                .people
+                .iter()
+                .any(|person| person.member == copy.person.member)
+            {
+                org.people.push(copy.person);
+            }
+            continue;
+        }
+        let Some(name) = shares::org_name(core, &copy.org) else {
+            continue;
+        };
+        orgs.push(SharedBy {
+            can_ask: shares::active(core, &copy.org),
+            org: copy.org,
+            name,
+            people: vec![copy.person],
+        });
+    }
+    orgs
+}
+
+pub(crate) async fn heed_asking(core: &Core, orgs: &mut [SharedBy]) {
+    for org in orgs.iter_mut().filter(|org| org.can_ask) {
+        org.can_ask = crate::server::account::org_policy(core, &org.org)
+            .await
+            .asking;
+    }
+}
+
+pub(super) async fn receive_frame<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_bytes: usize,
+) -> std::io::Result<T> {
+    let frame = read_frame_within(reader, max_bytes)
+        .await?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+    if frame.kind != FrameKind::Control {
+        return Err(std::io::Error::other("unexpected frame"));
+    }
+    Ok(serde_json::from_slice(&frame.payload)?)
+}
+
+pub(super) fn frames<T: DeserializeOwned + Send + 'static>(
+    mut reader: RecvStream,
+) -> mpsc::Receiver<T> {
+    let (send, receive) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Ok(frame) = receive_frame::<T>(&mut reader, MAX_FRAME_BYTES).await {
+            if send.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    receive
+}

@@ -30,13 +30,20 @@ class DeviceIdentityStore(
     private val relayDirectory: RelayDirectory,
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val defaultDeviceName: () -> String = ::resolveAndroidDeviceName,
+    private val defaultDeviceName: () -> String = {
+        chooseAndroidDeviceName(emptyList(), Build.MANUFACTURER, Build.MODEL)
+    },
+    private val installationIdProvider: () -> String? = { null },
     private val createDevice: suspend (DeviceIdentity, List<RelaySetting>) -> DeviceInterface = { id, relays ->
         Device.create(identity = id, relays = relays)
     },
     private val generateKeyBytes: () -> ByteArray = {
         ensureNativeCoreLoaded()
         newDeviceKey()
+    },
+    private val keyIdForBytes: (ByteArray) -> String = { bytes ->
+        ensureNativeCoreLoaded()
+        DeviceIdentity(key = bytes).id()
     },
 ) {
     private val mutex = Mutex()
@@ -160,8 +167,42 @@ class DeviceIdentityStore(
         }
     }
 
+    fun installationId(): String? = installationIdProvider()?.takeIf { DEVICE_KEY_PATTERN.matches(it) }
+
+    suspend fun replacedKeys(): List<String> = withContext(ioDispatcher) { readReplacedKeys() }
+
+    suspend fun clearReplacedKeys(sent: List<String>) {
+        if (sent.isEmpty()) return
+        val drop = sent.toSet()
+        withContext(ioDispatcher) {
+            val remaining = readReplacedKeys().filterNot { it in drop }
+            if (remaining.isEmpty()) {
+                vault.delete(REPLACED_KEYS_ITEM)
+            } else {
+                vault.write(REPLACED_KEYS_ITEM, remaining.joinToString(","))
+            }
+        }
+    }
+
     suspend fun rotateKey() {
-        withContext(ioDispatcher) { vault.delete(DEVICE_KEY_ITEM) }
+        withContext(ioDispatcher) {
+            val previousId =
+                runCatching {
+                    val stored = vault.read(DEVICE_KEY_ITEM)
+                    if (stored != null && stored.length == 64) {
+                        stored.decodeHexOrNull()?.let(keyIdForBytes)
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+            if (previousId != null && DEVICE_KEY_PATTERN.matches(previousId)) {
+                val updated =
+                    (readReplacedKeys().filterNot { it == previousId } + previousId)
+                        .takeLast(MAX_REPLACED_KEYS)
+                vault.write(REPLACED_KEYS_ITEM, updated.joinToString(","))
+            }
+            vault.delete(DEVICE_KEY_ITEM)
+        }
         mutex.withLock { cachedIdentity = null }
         goOffline()?.join()
     }
@@ -257,6 +298,16 @@ class DeviceIdentityStore(
         }
     }
 
+    private fun readReplacedKeys(): List<String> =
+        vault
+            .read(REPLACED_KEYS_ITEM)
+            .orEmpty()
+            .split(',')
+            .map(String::trim)
+            .filter { DEVICE_KEY_PATTERN.matches(it) }
+            .distinct()
+            .takeLast(MAX_REPLACED_KEYS)
+
     private fun loadOrCreateKeyBytes(): ByteArray {
         val stored = vault.read(DEVICE_KEY_ITEM)
         if (stored != null) {
@@ -272,9 +323,12 @@ class DeviceIdentityStore(
     companion object {
         private const val DEVICE_KEY_ITEM = "sikemux.device-key"
         private const val DEVICE_NAME_KEY = "sikemux.device-name"
+        private const val REPLACED_KEYS_ITEM = "sikemux.replaced-keys"
+        private const val MAX_REPLACED_KEYS = 8
         private const val ONLINE_WAIT_MS = 12_000L
         private const val CLOSE_WAIT_MS = 200L
         private const val REFRESH_WAIT_MS = 3_000L
+        private val DEVICE_KEY_PATTERN = Regex("^[0-9a-f]{64}$")
 
         private val nativeLoaded = AtomicBoolean(false)
 
@@ -286,16 +340,6 @@ class DeviceIdentityStore(
                     nativeLoaded.set(false)
                     throw error
                 }
-            }
-        }
-
-        private fun resolveAndroidDeviceName(): String {
-            val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
-            val model = Build.MODEL?.trim().orEmpty()
-            return when {
-                model.isBlank() -> "Android"
-                manufacturer.isBlank() || model.startsWith(manufacturer, ignoreCase = true) -> model
-                else -> "${manufacturer.replaceFirstChar { it.uppercaseChar() }} $model"
             }
         }
     }

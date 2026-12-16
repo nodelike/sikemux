@@ -24,6 +24,8 @@ use sikemux_view::prefs::{
 pub const OMARCHY_THEME: &str = "omarchy";
 /// The most heavy commands the person can let run at once.
 pub const MOST_BUILD_RUNS: u32 = 64;
+/// The most concurrent local swarm workers the person can configure.
+pub const MOST_SWARM_WORKERS: u32 = 64;
 
 const FILE: &str = "preferences.json";
 const OLD_THEMES: &str = "customThemes";
@@ -100,6 +102,100 @@ impl Prefs {
             *values = fields;
         }
         self.kept.save_soon(&*values);
+    }
+
+    pub fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) -> bool {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let mut values = self.values.locked();
+        let mut prefs = read(&values);
+        let mut changed = false;
+
+        let rekey_bool_map = |map: &mut std::collections::BTreeMap<String, bool>| -> bool {
+            let mut moved = false;
+            let entries: Vec<(String, bool)> = std::mem::take(map).into_iter().collect();
+            for (key, val) in entries {
+                if let Some(next) = rebase(&key) {
+                    moved = true;
+                    map.entry(next).or_insert(val);
+                } else {
+                    map.insert(key, val);
+                }
+            }
+            moved
+        };
+        let rekey_str_map =
+            |map: &mut std::collections::BTreeMap<String, String>, rebase_values: bool| -> bool {
+                let mut moved = false;
+                let entries: Vec<(String, String)> = std::mem::take(map).into_iter().collect();
+                for (key, val) in entries {
+                    let next_key = match rebase(&key) {
+                        Some(next) => {
+                            moved = true;
+                            next
+                        }
+                        None => key,
+                    };
+                    let next_val = if rebase_values {
+                        match rebase(&val) {
+                            Some(next) => {
+                                moved = true;
+                                next
+                            }
+                            None => val,
+                        }
+                    } else {
+                        val
+                    };
+                    map.entry(next_key).or_insert(next_val);
+                }
+                moved
+            };
+
+        changed |= rekey_bool_map(&mut prefs.agent_worktree_defaults);
+        changed |= rekey_bool_map(&mut prefs.language_server_trust);
+        changed |= rekey_str_map(&mut prefs.default_git_repos, true);
+        changed |= rekey_str_map(&mut prefs.project_browser_profiles, false);
+        changed |= rekey_str_map(&mut prefs.front_copies, false);
+        changed |= rekey_str_map(&mut prefs.elsewhere_spaces, false);
+
+        for root in &mut prefs.project_roots {
+            if let Some(next) = rebase(&root.path) {
+                root.path = next;
+                changed = true;
+            }
+        }
+        for entry in &mut prefs.project_order {
+            if let Some(next) = rebase(entry) {
+                *entry = next;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return false;
+        }
+        if let Ok(Value::Object(fields)) = serde_json::to_value(within_limits(prefs)) {
+            *values = fields;
+        }
+        self.kept.save_soon(&*values);
+        drop(values);
+        self.kept.flush();
+        true
     }
 }
 
@@ -189,6 +285,14 @@ fn within_limits(mut preferences: Preferences) -> Preferences {
     preferences.pane_dot_size =
         ((preferences.pane_dot_size * 100.0).round() / 100.0).clamp(1.0, 6.0);
     preferences.build_runs = preferences.build_runs.min(MOST_BUILD_RUNS);
+    preferences.swarm_max_workers = preferences.swarm_max_workers.min(MOST_SWARM_WORKERS);
+    let clean_usd = |value: Option<f64>| {
+        value.and_then(|v| {
+            (v.is_finite() && v > 0.0).then(|| ((v * 100.0).round() / 100.0).min(100_000.0))
+        })
+    };
+    preferences.swarm_spend_warn_usd = clean_usd(preferences.swarm_spend_warn_usd);
+    preferences.swarm_spend_limit_usd = clean_usd(preferences.swarm_spend_limit_usd);
     preferences.pane_contrast = hundredths(preferences.pane_contrast, -1.0);
     preferences.pane_brightness = hundredths(preferences.pane_brightness, -1.0);
     preferences.pane_glow = hundredths(preferences.pane_glow, 0.0);

@@ -14,14 +14,7 @@ use super::{tell_clients, Held, MemoryView, Peer, MAX_STORES, PERSONAL};
 use crate::server::Core;
 
 /// The calls from the app that change what Sikemux keeps.
-pub(crate) const APP_WRITES: [&str; 6] = [
-    "memoryAdd",
-    "memoryUpdate",
-    "promoteRule",
-    "promoteRules",
-    "keepSeededRules",
-    "seedRules",
-];
+pub(crate) const APP_WRITES: [&str; 3] = ["memoryAdd", "memoryUpdate", "promoteRules"];
 
 /// What the store under `key` keeps, as its home sends it, without the notes for its own chats.
 pub(crate) fn record(core: &Core, key: &str) -> Option<Value> {
@@ -279,7 +272,6 @@ pub(crate) fn personal(core: &Core, method: &str, params: &Value) -> bool {
         "memoryAdd" => params.pointer("/entry/store").and_then(Value::as_str) == Some("personal"),
         "memory.update" => !goal && held_here(),
         "memoryUpdate" => store_asked(params).is_none() && !goal && held_here(),
-        "promoteRule" => held_here(),
         _ => false,
     }
 }

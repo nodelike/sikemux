@@ -22,7 +22,7 @@ const CHECK_OUTPUT: usize = 256 * 1024;
 #[serde(rename_all = "camelCase")]
 pub(super) struct Check {
     command: String,
-    dir: String,
+    pub(super) dir: String,
     /// The end of what it said the last time it ran.
     said: String,
     /// Whether it has fired and its agent no longer waits on it.

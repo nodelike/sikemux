@@ -1880,3 +1880,98 @@ async fn sakon_work_false_finish_wakes_idle_chief_despite_working_siblings_and_o
     );
     assert!(!mailbox.report_unread("sakon"));
 }
+
+#[tokio::test]
+async fn wake_failure_on_missing_session_clears_resume_id_and_notifies_lead() {
+    use crate::server::names::{Starting, Worker};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("proj");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.workspaces()
+        .put_agent_draft(
+            json!({
+                "id": "chief",
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": project.path,
+                "title": "chief",
+                "permissionMode": "auto",
+                "asleep": false,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+    core.workspaces()
+        .put_agent_draft(
+            json!({
+                "id": "hinawa",
+                "provider": "claude",
+                "project": project.id,
+                "cwd": project.path,
+                "title": "hinawa",
+                "lead": "chief",
+                "permissionMode": "auto",
+                "asleep": true,
+                "resumeId": "11111111-2222-3333-4444-555555555555",
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names()
+        .hire(
+            Worker {
+                agent_id: "hinawa",
+                lead: "chief",
+                project: None,
+                provider: "claude",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            open(&["chief", "hinawa"]),
+        )
+        .unwrap();
+    core.names().settle(open(&["chief", "hinawa"]));
+
+    let fatal = delivery::note_wake_failed(
+        &core,
+        "hinawa",
+        "Claude did not start: The agent exited with status 1: No conversation found with session ID: 11111111-2222-3333-4444-555555555555",
+    );
+    assert!(fatal);
+    assert_eq!(
+        core.workspaces().agent("hinawa").unwrap().resume_id,
+        None,
+        "dead resume_id must be cleared on missing-session wake failure"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let waiting = waiting_texts(&core, "chief");
+    assert!(
+        waiting
+            .iter()
+            .any(|text| text.contains("Could not wake") && text.contains("No conversation found")),
+        "lead must be notified instead of worker hanging silently asleep: {waiting:?}"
+    );
+}

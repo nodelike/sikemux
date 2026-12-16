@@ -5,16 +5,15 @@
 
 use std::path::Path;
 
-use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
+use sikemux_plugin_api::codehost::answers;
 use sikemux_plugin_api::codehost::asks::{
     IssueRef, NewComment, PullRef, RepoRef, ThreadOf, ThreadRef,
 };
 use sikemux_plugin_api::codehost::{Comment, TimelineItem};
 
 use crate::client;
-use crate::error::{GitlabError, GitlabResult};
+use crate::error::GitlabResult;
 use crate::repo::{avatar_of, login_of, ApiPath, User};
 
 /// Merge requests and issues are numbered apart, so a number is read in its kind's list.
@@ -70,31 +69,10 @@ fn named(text: &str, after: &str) -> Option<String> {
     found.map(str::to_string).filter(|name| !name.is_empty())
 }
 
-fn event(kind: &str) -> TimelineItem {
-    TimelineItem {
-        kind: kind.into(),
-        id: None,
-        actor: None,
-        avatar_url: None,
-        association: None,
-        at: None,
-        body: None,
-        state: None,
-        sha: None,
-        message: None,
-        subject: None,
-        source: None,
-    }
-}
-
-/// The events a system note stands for. A note that adds commits names each one
-/// on a line of its own, so it can stand for several.
 pub fn events_of(body: &str) -> Vec<TimelineItem> {
+    let event = TimelineItem::event;
     let first = body.lines().next().unwrap_or_default().trim();
-    let with_subject = |kind: &str, subject: Option<String>| TimelineItem {
-        subject,
-        ..event(kind)
-    };
+    let with_subject = TimelineItem::about;
     if first.starts_with("added ") && first.contains("commit") {
         return body
             .lines()
@@ -163,7 +141,7 @@ pub fn timeline_of(rows: Vec<NoteRow>) -> Vec<TimelineItem> {
             } else {
                 vec![TimelineItem {
                     body: Some(row.body.clone()),
-                    ..event("commented")
+                    ..TimelineItem::event("commented")
                 }]
             };
             items.into_iter().map(move |item| TimelineItem {
@@ -213,23 +191,20 @@ pub async fn comments(data_dir: &Path, thread: ThreadRef) -> GitlabResult<Vec<Co
 }
 
 pub async fn add_comment(data_dir: &Path, input: NewComment) -> GitlabResult<()> {
-    let body = input.body.trim();
-    if body.is_empty() {
-        return Err(GitlabError::BadArg("a comment needs some text".into()));
-    }
-    client::API
-        .write(
-            data_dir,
-            Method::POST,
-            &input.thread.path("/notes")?,
-            Some(&json!({ "body": body })),
-        )
-        .await
+    answers::add_comment(
+        &client::API,
+        data_dir,
+        &input.thread.path("/notes")?,
+        &input.body,
+        "a comment needs some text",
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn kinds(body: &str) -> Vec<(String, Option<String>)> {
         events_of(body)

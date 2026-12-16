@@ -11,11 +11,11 @@ use gpui_kit::{
     div, px, AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
-use sikemux_agents::agent_accounts::{by_hand, Profile};
 use sikemux_calls::agent_accounts::Authenticate;
 use sikemux_calls::agent_accounts::ChatAccountsParams;
 use sikemux_calls::call;
 use sikemux_calls::Call;
+use sikemux_view::agent_accounts::{by_hand, Profile};
 use sikemux_view::chat::{
     ChatActivity, ChatConnection, FailureKind, ToolAction, ToolFamily, ToolIntent, ToolRow,
 };
@@ -23,6 +23,7 @@ use sikemux_view::turn::{Remedy, TurnPhase, TurnState, TurnStep, TurnWaitKind};
 use sikemux_wire::protocol::AgentStatus;
 
 use super::Chat;
+use crate::accounts::Then;
 use crate::agents::rows::AgentRow;
 use crate::core::ChatAsk;
 use crate::icons::Icon;
@@ -524,6 +525,7 @@ impl Workbench {
     pub fn reconnect(&mut self, agent: &str) {
         self.ask_chat(ChatAsk::Restart {
             agent: agent.to_owned(),
+            held: false,
         });
     }
 
@@ -584,6 +586,11 @@ impl Workbench {
             Some(sheet) => crate::agents::setup::run(self, sheet, cx),
             None => crate::accounts::sign_in_agent(self, provider, None, window, cx),
         }
+    }
+
+    /// Sends the chat's failed turn again.
+    pub(crate) fn retry_failed(&self, agent: &str) {
+        self.account_call::<call::RetryFailed>(agent);
     }
 
     fn account_call<C: Call<Params = ChatAccountsParams>>(&self, agent: &str) {
@@ -675,12 +682,16 @@ pub(super) fn trouble(
                 t!("sign in, or pick another agent from the model menu").to_owned(),
             ];
             let buttons = sign_in.into_iter().chain([reconnect, start_over]).collect();
-            return Some(centred(failed(parts, buttons, cx), cx).into_any_element());
+            let row = failed(parts, buttons, cx);
+            let card = signed_out_card(bench, agent, chat, Then::Reconnect, cx);
+            let stack = div().flex().flex_col().child(row).children(card);
+            return Some(centred(stack, cx).into_any_element());
         }
         let why = ended.and_then(|ended| ended.message.clone());
+        let report = report_this(&agent.id, t!("The session dropped"), why.clone(), &this);
         let mut parts = vec![t!("the session dropped").to_owned()];
         parts.extend(why);
-        let buttons = vec![reconnect, start_over];
+        let buttons = vec![reconnect, start_over, report];
         return Some(centred(failed(parts, buttons, cx), cx).into_any_element());
     }
     let error = head.error.clone()?;
@@ -710,6 +721,11 @@ pub(super) fn trouble(
         }));
     }
     let kind = failure.map(|failure| failure.kind);
+    // A failure with no known cause may be Sikemux's own.
+    if matches!(kind, None | Some(FailureKind::Other | FailureKind::Unknown)) && verify_at.is_none()
+    {
+        buttons.push(report_this(&agent.id, &parts.join(": "), None, &this));
+    }
     if matches!(kind, Some(FailureKind::Limit | FailureKind::Payment)) {
         let can = (head.turn.as_ref())
             .and_then(|turn| turn.failed.as_ref())
@@ -789,7 +805,29 @@ pub(super) fn trouble(
         )
     });
     let row = failed(parts, buttons, cx);
-    Some(centred(div().flex().flex_col().child(row).children(details), cx).into_any_element())
+    let card = (kind == Some(FailureKind::SignIn))
+        .then(|| signed_out_card(bench, agent, chat, Then::Retry, cx))
+        .flatten();
+    let stack = div()
+        .flex()
+        .flex_col()
+        .child(row)
+        .children(details)
+        .children(card);
+    Some(centred(stack, cx).into_any_element())
+}
+
+/// The sign-in card under a failed line, for a chat another host runs: one click there signs
+/// its agent in on that host and picks the chat up again.
+fn signed_out_card(
+    bench: &Workbench,
+    agent: &AgentRow,
+    chat: &Chat,
+    then: Then,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    let card = super::sign_in_card::for_signed_out(bench, agent, chat, then, cx)?;
+    Some(div().px(px(22.)).pt(SPACE_1H).pb(SPACE_2).child(card))
 }
 
 /// What an empty chat says while its session is not ready, in the welcome's place: that it
@@ -1006,6 +1044,17 @@ fn carry_on_with(
         .collect()
 }
 
+/// Opens a bug report about what went wrong in `agent`'s chat, said as `said`.
+fn report_this(
+    agent: &str,
+    said: &str,
+    more: Option<String>,
+    this: &WeakEntity<Workbench>,
+) -> AnyElement {
+    let start = crate::screens::bug_report::Start::about(agent, said, more);
+    crate::bug_ui::report_button("chat-report-this", start, this).into_any_element()
+}
+
 fn action(
     this: &WeakEntity<Workbench>,
     agent: &str,
@@ -1032,12 +1081,20 @@ fn account_ways(
     capabilities: &ChatCapabilities,
     this: &WeakEntity<Workbench>,
 ) -> Vec<Button> {
-    // The accounts listed are this host's, and moving a chat to one is this host's to do.
+    let retry = action(
+        this,
+        &agent.id,
+        t!("Retry"),
+        "chat-retry-signed-in",
+        |bench, agent| bench.retry_failed(agent),
+    );
+    // The accounts listed are this host's, and moving a chat to one is this host's to do. A
+    // chat on another host signs in from the card under the line, or was signed in there.
     if !matches!(
         bench.chat_target(&agent.id).place(),
         crate::hosts::Place::This
     ) {
-        return Vec::new();
+        return vec![retry];
     }
     let on = chat_account(bench, agent, failure).cloned();
     let name = match &on {
@@ -1048,13 +1105,6 @@ fn account_ways(
             .find(|launcher| launcher.provider == agent.provider)
             .map_or_else(|| agent.provider.clone(), |launcher| launcher.label.clone()),
     };
-    let retry = action(
-        this,
-        &agent.id,
-        t!("Retry"),
-        "chat-retry-signed-in",
-        |bench, agent| bench.account_call::<call::RetryFailed>(agent),
-    );
     let on = on.filter(|on| !crate::accounts::signs_in_itself(on));
     if on.is_none() {
         let methods: Vec<Button> = (capabilities.sign_in_methods.iter())

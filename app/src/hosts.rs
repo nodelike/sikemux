@@ -11,7 +11,6 @@ use std::path::Path;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
 use gpui_kit::{App, Context, SharedString, Styled};
-use sikemux_agents::git::status::{GitStatus, ProjectRepo};
 use sikemux_calls::activity_log::ActivitySummary;
 use sikemux_calls::call;
 use sikemux_calls::hosts::AliasParams as HostAliasParams;
@@ -26,6 +25,7 @@ use sikemux_calls::tasks::TaskList;
 use sikemux_calls::tasks::TrustQuestion;
 use sikemux_plugin_api::codehost::PullList;
 use sikemux_view::device::{DeviceView, HostKind};
+use sikemux_view::git::{GitStatus, ProjectRepo};
 use sikemux_view::host_stats::{AlertLevel, HostAlert, HostAlertKind};
 
 use crate::chat::Question;
@@ -89,7 +89,8 @@ pub struct Feed {
     pub questions: Vec<Question>,
     pub vault_requests: Vec<sikemux_calls::vault::VaultPendingRequest>,
     pub vault_approvals: Vec<sikemux_calls::vault::VaultPendingApproval>,
-    pub skills: Vec<sikemux_agents::skills::Skill>,
+    pub bug_reports: Vec<sikemux_calls::bug_reports::BugReportPendingApproval>,
+    pub skills: Vec<sikemux_view::skills::Skill>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
     pub sharing: Option<sikemux_view::teammates::ProjectSharing>,
@@ -225,6 +226,7 @@ impl Feeds {
             gone.questions.clear();
             gone.vault_requests.clear();
             gone.vault_approvals.clear();
+            gone.bug_reports.clear();
             gone.skills.clear();
         }
         if let Some(host) = &host {
@@ -254,6 +256,13 @@ impl Feeds {
         let front = self.front.as_ref().and_then(|front| self.hosts.get(front));
         (self.this.vault_approvals.iter())
             .chain(front.into_iter().flat_map(|feed| &feed.vault_approvals))
+    }
+
+    pub fn bug_reports(
+        &self,
+    ) -> impl Iterator<Item = &sikemux_calls::bug_reports::BugReportPendingApproval> {
+        let front = self.front.as_ref().and_then(|front| self.hosts.get(front));
+        (self.this.bug_reports.iter()).chain(front.into_iter().flat_map(|feed| &feed.bug_reports))
     }
 
     /// The questions a chat answers outside a call: an assumption an agent went on that nobody
@@ -425,6 +434,21 @@ impl Workbench {
         );
     }
 
+    /// Makes the copy a new chat's host picker asked for, with nothing to confirm: the chat's
+    /// host chip says how it goes, and the chat moves onto the copy once it is there.
+    pub fn sync_chat_to(&mut self, copying: Copying, cx: &mut Context<Self>) {
+        if let Some(chat) = &copying.chat {
+            let sync = crate::copies::ChatSync {
+                key: copying.host.clone(),
+                host: copying.label.clone(),
+                ready: false,
+            };
+            self.rails.chat_syncs.insert(chat.clone(), sync);
+            self.parts.redraw_stage(cx);
+        }
+        self.copy_now(&copying, cx);
+    }
+
     fn copy_now(&mut self, copying: &Copying, cx: &mut Context<Self>) {
         let params = OpenOnParams {
             path: copying.from.path.clone(),
@@ -444,9 +468,12 @@ impl Workbench {
             cx,
         );
         let (place, chat) = (self.place_of(&copying.host), copying.chat.clone());
+        let host = copying.host.clone();
         cx.spawn(async move |bench, cx| {
             let opened = opening.await;
             let _ = bench.update(cx, |bench, cx| {
+                // The chat's host chip said how the copy went, unless the person called it off.
+                let on_chip = (chat.as_ref()).is_some_and(|chat| bench.chat_syncs_to(chat, &host));
                 let opened = opened.and_then(|opened| match opened.get("project").and_then(|project| project.as_str()) {
                     Some(_) => Ok(opened),
                     None => Err(t!("{label} did not add the project", label = label)),
@@ -463,6 +490,9 @@ impl Workbench {
                             cx,
                         );
                         bench.notify(toast::error(said), cx);
+                        if let Some(chat) = chat.as_ref().filter(|_| on_chip) {
+                            bench.end_chat_sync(chat, cx);
+                        }
                         return;
                     }
                 };
@@ -487,7 +517,9 @@ impl Workbench {
                     said.clone(),
                     cx,
                 );
-                bench.notify(toast::success(said), cx);
+                if !on_chip {
+                    bench.notify(toast::success(said), cx);
+                }
                 let copy = crate::copies::HostCopy {
                     place,
                     project: (opened.get("project").and_then(|project| project.as_str()))
@@ -501,7 +533,14 @@ impl Workbench {
                     away: false,
                 };
                 match &chat {
-                    Some(chat) => bench.move_chat_to_copy(chat, &copy, identity.as_deref(), cx),
+                    Some(chat) if on_chip => {
+                        if let Some(sync) = bench.rails.chat_syncs.get_mut(chat) {
+                            sync.ready = true;
+                        }
+                        bench.parts.redraw_stage(cx);
+                        bench.move_chat_to_copy(chat, &copy, identity.as_deref(), cx);
+                    }
+                    Some(_) => {}
                     None => bench.go_to_copy(&copy, identity.as_deref(), cx),
                 }
             });
@@ -989,7 +1028,7 @@ impl Workbench {
             gpui_kit::component::button::Button::new("open-account-devices")
                 .label(t!("Open Devices"))
                 .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |bench, _| bench.open_hosts(None));
+                    let _ = weak.update(cx, |bench, cx| bench.open_hosts(None, cx));
                     note.update(cx, |note, cx| note.dismiss(window, cx));
                 })
         });

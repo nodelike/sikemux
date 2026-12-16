@@ -3,11 +3,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sikemux_core::server::plugins::HostApiSigner;
 use sikemux_loopback::{Callback, Endings, Finish, SIKEMUX_MARK};
 use sikemux_plugin_api::StreamSink;
 use url::Url;
@@ -20,12 +21,20 @@ pub const CALLBACK_PATH: &str = "/oauth/mcp/callback";
 pub const REFRESH_AHEAD_SECS: u64 = 30;
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 
-pub fn broker_origin() -> String {
-    std::env::var(sikemux_process::vars::API_URL)
-        .ok()
-        .map(|v| v.trim().trim_end_matches('/').to_owned())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_BROKER_ORIGIN.to_owned())
+pub fn broker_origin(signer: Option<&dyn HostApiSigner>) -> String {
+    if let Ok(env_origin) = std::env::var(sikemux_process::vars::API_URL) {
+        let trimmed = env_origin.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(signed_origin) = signer.and_then(|s| s.api_origin()) {
+        let trimmed = signed_origin.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    DEFAULT_BROKER_ORIGIN.to_owned()
 }
 
 #[cfg(not(test))]
@@ -623,12 +632,13 @@ pub async fn run_brokered_oauth(
     mcp_url: &Url,
     preset_scopes: &[&str],
     extra_scopes: Option<&str>,
+    signer: Option<&dyn HostApiSigner>,
     sink: &StreamSink,
 ) -> Result<(TokenBundle, sikemux_loopback::Landed), String> {
-    let origin = broker_origin();
+    let origin = broker_origin(signer);
     let config_url = validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/config"))?;
     let config: BrokerConfigResponse =
-        fetch_broker_json(http, Method::GET, &config_url, None).await?;
+        fetch_broker_json(http, Method::GET, &config_url, None, signer).await?;
 
     let callback = Callback::bind_any(
         CALLBACK_PATH,
@@ -731,7 +741,7 @@ pub async fn run_brokered_oauth(
     }
     let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
     let tokens: BrokerTokensResponse =
-        match fetch_broker_json(http, Method::POST, &exchange_url, Some(body)).await {
+        match fetch_broker_json(http, Method::POST, &exchange_url, Some(body), signer).await {
             Ok(tokens) => tokens,
             Err(error) => {
                 landed.answer(Err(error.clone())).await;
@@ -806,14 +816,21 @@ async fn resolve_client_identity(
     Err("this server supports neither OAuth Client ID Metadata Document (CIMD) nor Dynamic Client Registration; sign in with a Bearer token instead".into())
 }
 
-pub async fn refresh_tokens(http: &Client, current: &TokenBundle) -> Result<TokenBundle, String> {
+pub async fn refresh_tokens(
+    http: &Client,
+    current: &TokenBundle,
+    signer: Option<&dyn HostApiSigner>,
+) -> Result<TokenBundle, String> {
     let refresh_token = current
         .refresh_token
         .as_deref()
         .filter(|t| !t.is_empty())
         .ok_or_else(|| "no refresh token available; sign in again".to_owned())?;
     if let Some(provider) = current.broker_provider.as_deref() {
-        let origin = current.broker_origin.clone().unwrap_or_else(broker_origin);
+        let origin = current
+            .broker_origin
+            .clone()
+            .unwrap_or_else(|| broker_origin(signer));
         let refresh_url =
             validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/refresh"))?;
         let mut payload = serde_json::Map::new();
@@ -823,7 +840,7 @@ pub async fn refresh_tokens(http: &Client, current: &TokenBundle) -> Result<Toke
         }
         let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
         let refreshed: BrokerTokensResponse =
-            fetch_broker_json(http, Method::POST, &refresh_url, Some(body)).await?;
+            fetch_broker_json(http, Method::POST, &refresh_url, Some(body), signer).await?;
         let mut next = current.clone();
         next.access_token = refreshed.access_token;
         if let Some(new_refresh) = refreshed.refresh_token.filter(|t| !t.is_empty()) {
@@ -870,7 +887,11 @@ pub async fn refresh_tokens(http: &Client, current: &TokenBundle) -> Result<Toke
     Ok(next)
 }
 
-pub async fn revoke_tokens(http: &Client, bundle: &TokenBundle) {
+pub async fn revoke_tokens(
+    http: &Client,
+    bundle: &TokenBundle,
+    signer: Option<&dyn HostApiSigner>,
+) {
     let mut tokens_to_revoke = Vec::new();
     if let Some(refresh) = bundle.refresh_token.as_deref().filter(|t| !t.is_empty()) {
         tokens_to_revoke.push(("refresh_token", refresh));
@@ -879,14 +900,14 @@ pub async fn revoke_tokens(http: &Client, bundle: &TokenBundle) {
         tokens_to_revoke.push(("access_token", bundle.access_token.as_str()));
     }
     if let Some(provider) = bundle.broker_provider.as_deref() {
-        let origin = bundle.broker_origin.clone().unwrap_or_else(broker_origin);
+        let origin = bundle
+            .broker_origin
+            .clone()
+            .unwrap_or_else(|| broker_origin(signer));
         let Ok(url) = validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/revoke"))
         else {
             return;
         };
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         for (hint, token) in tokens_to_revoke {
             let Ok(body) = serde_json::to_vec(&json!({
                 "token": token,
@@ -894,6 +915,12 @@ pub async fn revoke_tokens(http: &Client, bundle: &TokenBundle) {
             })) else {
                 continue;
             };
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+            if attach_broker_auth(&mut headers, signer, &Method::POST, &url, &body).is_err() {
+                return;
+            }
             let _ = send_pinned(http, Method::POST, &url, &headers, &[], Some(body)).await;
         }
         return;
@@ -933,17 +960,64 @@ pub async fn revoke_tokens(http: &Client, bundle: &TokenBundle) {
     }
 }
 
+fn attach_broker_auth(
+    headers: &mut HeaderMap,
+    signer: Option<&dyn HostApiSigner>,
+    method: &Method,
+    url: &Url,
+    body: &[u8],
+) -> Result<(), String> {
+    let signer = signer.ok_or_else(|| {
+        "Sign in to your Sikemux account to use this OAuth integration.".to_owned()
+    })?;
+    let signed_origin = signer.api_origin().ok_or_else(|| {
+        "Sign in to your Sikemux account to use this OAuth integration.".to_owned()
+    })?;
+    if origin_url(url) != signed_origin.trim_end_matches('/') {
+        return Err(format!(
+            "Refusing to send Sikemux host credentials to OAuth broker origin {} (signed in to {})",
+            origin_url(url),
+            signed_origin.trim_end_matches('/')
+        ));
+    }
+    let mut path = url.path().to_owned();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let (authorization, body_sha256) = signer
+        .sign(method.as_str(), &path, body)
+        .map_err(|error| format!("Could not sign OAuth broker request: {error}"))?;
+    let auth_value = HeaderValue::from_str(&authorization)
+        .map_err(|error| format!("invalid OAuth broker authorization header: {error}"))?;
+    headers.insert(AUTHORIZATION, auth_value);
+    if !body.is_empty() {
+        let sha_value = HeaderValue::from_str(&body_sha256)
+            .map_err(|error| format!("invalid OAuth broker body digest header: {error}"))?;
+        headers.insert(HeaderName::from_static("x-body-sha256"), sha_value);
+    }
+    Ok(())
+}
+
 async fn fetch_broker_json<T: serde::de::DeserializeOwned>(
     http: &Client,
     method: Method,
     url: &Url,
     body: Option<Vec<u8>>,
+    signer: Option<&dyn HostApiSigner>,
 ) -> Result<T, String> {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     if body.is_some() {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
+    attach_broker_auth(
+        &mut headers,
+        signer,
+        &method,
+        url,
+        body.as_deref().unwrap_or(&[]),
+    )?;
     let (_, response) = send_pinned(http, method, url, &headers, &[], body).await?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
@@ -1089,5 +1163,52 @@ mod tests {
             pkce_s256(verifier),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn broker_auth_attaches_signed_host_header_and_blocks_origin_mismatch() {
+        struct FakeSigner(&'static str);
+        impl HostApiSigner for FakeSigner {
+            fn api_origin(&self) -> Option<String> {
+                Some(self.0.to_owned())
+            }
+            fn sign(
+                &self,
+                method: &str,
+                path: &str,
+                body: &[u8],
+            ) -> Result<(String, String), String> {
+                let sha = hex::encode(Sha256::digest(body));
+                Ok((format!("SikemuxHost key.123.{method}:{path}:{sha}"), sha))
+            }
+        }
+
+        let signer = FakeSigner("https://api.sikemux.com");
+        let url = Url::parse("https://api.sikemux.com/v1/oauth/broker/figma/exchange").unwrap();
+        let mut headers = HeaderMap::new();
+        attach_broker_auth(&mut headers, Some(&signer), &Method::POST, &url, b"{}").unwrap();
+        assert!(headers
+            .get(AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("SikemuxHost key.123.POST:/v1/oauth/broker/figma/exchange:"));
+        assert!(headers.contains_key("x-body-sha256"));
+
+        let evil = Url::parse("https://evil.example/v1/oauth/broker/figma/exchange").unwrap();
+        let mut evil_headers = HeaderMap::new();
+        let err = attach_broker_auth(
+            &mut evil_headers,
+            Some(&signer),
+            &Method::POST,
+            &evil,
+            b"{}",
+        )
+        .unwrap_err();
+        assert!(err.contains("Refusing to send Sikemux host credentials"));
+        assert!(!evil_headers.contains_key(AUTHORIZATION));
+
+        let mut no_signer_headers = HeaderMap::new();
+        assert!(attach_broker_auth(&mut no_signer_headers, None, &Method::GET, &url, b"").is_err());
     }
 }

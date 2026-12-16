@@ -1,7 +1,8 @@
 //! Account-level browser profiles: CRUD, Space/Playbook binding, and deterministic
-//! Tab/Agent -> Playbook -> Space -> Global resolution.
+//! Tab/Agent -> Playbook -> ParentProject -> Space -> Global resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use sikemux_calls::browser_profiles::{
     BrowserProfileDeleteAnswer, BrowserProfileDeleteParams, BrowserProfileResolveAnswer,
@@ -16,7 +17,8 @@ use sikemux_view::browser_profiles::{
     MAX_PROFILE_NAME_CHARS,
 };
 use sikemux_view::prefs::PreferenceChange;
-use sikemux_view::workspace::SpaceInfo;
+use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
+use sikemux_workspace::server::followed_spaces::{resolve_path_uncached, Reaches};
 
 use crate::server::changed::{ChangedCore, What};
 use crate::server::workspace_state::WorkspaceParts;
@@ -34,51 +36,174 @@ pub fn list(core: &Core) -> BrowserProfilesView {
     }
 }
 
+struct ProjectPinIndex<'a> {
+    profiles: Vec<BrowserProfile>,
+    default_id: Option<&'a str>,
+    pins: HashMap<PathBuf, String>,
+    pinned_projects: HashMap<PathBuf, (String, String)>,
+}
+
+impl<'a> ProjectPinIndex<'a> {
+    fn new(
+        profiles: &[BrowserProfile],
+        default_id: Option<&'a str>,
+        project_pins: &BTreeMap<String, String>,
+        projects: &[ProjectInfo],
+        resolve_path: &mut dyn FnMut(&Path) -> PathBuf,
+    ) -> Self {
+        let profiles = ensure_profiles(profiles);
+        let mut pins = HashMap::with_capacity(project_pins.len());
+        for (folder, id) in project_pins {
+            if profiles.iter().any(|profile| profile.id == *id) {
+                pins.insert(resolve_path(Path::new(folder)), id.clone());
+            }
+        }
+        let mut pinned_projects = HashMap::new();
+        for project in projects {
+            if project.space_home {
+                continue;
+            }
+            let normalized = resolve_path(&project.path);
+            if let Some(pinned_id) = pins.get(&normalized) {
+                pinned_projects.insert(normalized, (project.name.clone(), pinned_id.clone()));
+            }
+        }
+        Self {
+            profiles,
+            default_id,
+            pins,
+            pinned_projects,
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<BrowserProfile> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+    }
+
+    fn resolve(
+        &self,
+        spaces: &[SpaceInfo],
+        project_path: Option<&Path>,
+        project_name: Option<&str>,
+        project_space_id: Option<&str>,
+        project_is_space_home: bool,
+        resolve_path: &mut dyn FnMut(&Path) -> PathBuf,
+    ) -> ResolvedBrowserProfile {
+        if let Some(folder) = project_path {
+            let normalized = resolve_path(folder);
+            if let Some(pinned_id) = self.pins.get(&normalized) {
+                if let Some(profile) = self.find(pinned_id) {
+                    return ResolvedBrowserProfile {
+                        profile,
+                        source: ProfileSource::Playbook,
+                        source_label: project_name.map(str::to_owned),
+                    };
+                }
+            }
+            if !project_is_space_home {
+                for ancestor in normalized.ancestors().skip(1) {
+                    if let Some((parent_name, pinned_id)) = self.pinned_projects.get(ancestor) {
+                        if let Some(profile) = self.find(pinned_id) {
+                            return ResolvedBrowserProfile {
+                                profile,
+                                source: ProfileSource::ParentProject,
+                                source_label: Some(parent_name.clone()),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(space_id) = project_space_id {
+            if let Some(space) = spaces.iter().find(|space| space.id == space_id) {
+                if let Some(profile_id) = space.browser_profile.as_deref() {
+                    if let Some(profile) = self.find(profile_id) {
+                        return ResolvedBrowserProfile {
+                            profile,
+                            source: ProfileSource::Space,
+                            source_label: Some(space.name.clone()),
+                        };
+                    }
+                }
+            }
+        }
+
+        let profile = global_default(&self.profiles, self.default_id)
+            .cloned()
+            .unwrap_or_else(default_profile);
+        ResolvedBrowserProfile {
+            profile,
+            source: ProfileSource::Global,
+            source_label: None,
+        }
+    }
+}
+
+pub fn apply_to_projects(
+    profiles: &[BrowserProfile],
+    default_id: Option<&str>,
+    project_pins: &BTreeMap<String, String>,
+    spaces: &[SpaceInfo],
+    projects: &mut [ProjectInfo],
+    reaches: &Reaches,
+) {
+    reaches.with_resolver(|resolve_path| {
+        let index =
+            ProjectPinIndex::new(profiles, default_id, project_pins, projects, resolve_path);
+        for project in projects.iter_mut() {
+            project.browser_profile = Some(index.resolve(
+                spaces,
+                Some(project.path.as_path()),
+                Some(project.name.as_str()),
+                project.space.as_deref(),
+                project.space_home,
+                resolve_path,
+            ));
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_for_project(
     profiles: &[BrowserProfile],
     default_id: Option<&str>,
     project_pins: &BTreeMap<String, String>,
     spaces: &[SpaceInfo],
+    projects: &[ProjectInfo],
     project_path: Option<&str>,
     project_name: Option<&str>,
     project_space_id: Option<&str>,
+    reaches: Option<&Reaches>,
 ) -> ResolvedBrowserProfile {
-    let profiles = ensure_profiles(profiles);
-    let find = |id: &str| profiles.iter().find(|profile| profile.id == id).cloned();
-
-    if let Some(folder) = project_path {
-        if let Some(pinned_id) = project_pins.get(folder) {
-            if let Some(profile) = find(pinned_id) {
-                return ResolvedBrowserProfile {
-                    profile,
-                    source: ProfileSource::Playbook,
-                    source_label: project_name.map(str::to_owned),
-                };
-            }
+    let run = |resolve_path: &mut dyn FnMut(&Path) -> PathBuf| {
+        let index =
+            ProjectPinIndex::new(profiles, default_id, project_pins, projects, resolve_path);
+        let path = project_path.map(Path::new);
+        let is_space_home = path.is_some_and(|folder| {
+            let target = resolve_path(folder);
+            projects
+                .iter()
+                .any(|project| project.space_home && resolve_path(&project.path) == target)
+        });
+        index.resolve(
+            spaces,
+            path,
+            project_name,
+            project_space_id,
+            is_space_home,
+            resolve_path,
+        )
+    };
+    match reaches {
+        Some(reaches) => reaches.with_resolver(run),
+        None => {
+            let mut resolve = resolve_path_uncached;
+            run(&mut resolve)
         }
-    }
-
-    if let Some(space_id) = project_space_id {
-        if let Some(space) = spaces.iter().find(|space| space.id == space_id) {
-            if let Some(profile_id) = space.browser_profile.as_deref() {
-                if let Some(profile) = find(profile_id) {
-                    return ResolvedBrowserProfile {
-                        profile,
-                        source: ProfileSource::Space,
-                        source_label: Some(space.name.clone()),
-                    };
-                }
-            }
-        }
-    }
-
-    let profile = global_default(&profiles, default_id)
-        .cloned()
-        .unwrap_or_else(default_profile);
-    ResolvedBrowserProfile {
-        profile,
-        source: ProfileSource::Global,
-        source_label: None,
     }
 }
 
@@ -315,17 +440,19 @@ pub fn set_space(
 pub fn set_project(core: &Core, params: BrowserProfileSetProjectParams) -> CoreResult<()> {
     let prefs = core.preferences().get();
     let profiles = ensure_profiles(&prefs.browser_profiles);
+    let next_id = params.profile_id.as_deref().filter(|id| !id.is_empty());
+    if let Some(id) = next_id {
+        if !profiles.iter().any(|profile| profile.id == id) {
+            return Err("that browser profile does not exist".into());
+        }
+    }
     let mut pins = prefs.project_browser_profiles.clone();
-    match params.profile_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(id) => {
-            if !profiles.iter().any(|profile| profile.id == id) {
-                return Err("that browser profile does not exist".into());
-            }
-            pins.insert(params.project, id.to_owned());
-        }
-        None => {
-            pins.remove(&params.project);
-        }
+    core.workspaces().reaches.with_resolver(|resolve_path| {
+        let target = resolve_path(Path::new(&params.project));
+        pins.retain(|folder, _| resolve_path(Path::new(folder)) != target);
+    });
+    if let Some(id) = next_id {
+        pins.insert(params.project, id.to_owned());
     }
     preferences::set(core, PreferenceChange::ProjectBrowserProfiles(pins))?;
     Ok(())
@@ -342,18 +469,21 @@ pub fn resolve(
         .unwrap_or_else(|| default_profile().id);
 
     let mut workspace = core.workspaces().view();
-    (core.workspaces().reaches).follow(&mut workspace.projects);
+    let reaches = &core.workspaces().reaches;
+    reaches.follow(&mut workspace.projects);
 
     let project_info = params
         .project
         .as_deref()
         .filter(|path| !path.is_empty())
         .and_then(|folder| {
-            let target = std::path::Path::new(folder);
-            workspace
-                .projects
-                .iter()
-                .find(|project| project.path == target || project.path.to_string_lossy() == folder)
+            reaches.with_resolver(|resolve_path| {
+                let target = resolve_path(Path::new(folder));
+                workspace
+                    .projects
+                    .iter()
+                    .find(|project| resolve_path(&project.path) == target)
+            })
         });
 
     let inherited = resolve_for_project(
@@ -361,6 +491,7 @@ pub fn resolve(
         prefs.default_browser_profile.as_deref(),
         &prefs.project_browser_profiles,
         &workspace.spaces,
+        &workspace.projects,
         params
             .project
             .as_deref()
@@ -368,6 +499,7 @@ pub fn resolve(
             .or_else(|| project_info.map(|project| project.path.to_str().unwrap_or_default())),
         project_info.map(|project| project.name.as_str()),
         project_info.and_then(|project| project.space.as_deref()),
+        Some(reaches),
     );
 
     let find_by_handle = |handle: &str| {
@@ -481,19 +613,25 @@ pub fn brief_line(core: &Core, project: &str) -> Option<String> {
         return None;
     }
     let mut workspace = core.workspaces().view();
-    (core.workspaces().reaches).follow(&mut workspace.projects);
-    let project_info = workspace
-        .projects
-        .iter()
-        .find(|entry| entry.path.to_string_lossy() == project);
+    let reaches = &core.workspaces().reaches;
+    reaches.follow(&mut workspace.projects);
+    let project_info = reaches.with_resolver(|resolve_path| {
+        let target = resolve_path(Path::new(project));
+        workspace
+            .projects
+            .iter()
+            .find(|entry| resolve_path(&entry.path) == target)
+    });
     let default = resolve_for_project(
         &profiles,
         prefs.default_browser_profile.as_deref(),
         &prefs.project_browser_profiles,
         &workspace.spaces,
+        &workspace.projects,
         Some(project),
         project_info.map(|entry| entry.name.as_str()),
         project_info.and_then(|entry| entry.space.as_deref()),
+        Some(reaches),
     );
     let entries: Vec<String> = profiles
         .iter()
@@ -535,4 +673,431 @@ fn link_space(core: &Core, space_id: &str, profile_id: Option<String>) -> CoreRe
     workspace::set_spaces(core, sikemux_calls::workspace::SpacesParams { spaces })?;
     core.changed(What::ViewNow);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_view::browser_profiles::DEFAULT_PROFILE_ID;
+    use sikemux_view::workspace::ProjectStanding;
+
+    fn make_profile(id: &str, name: &str) -> BrowserProfile {
+        BrowserProfile {
+            id: id.to_owned(),
+            slug: unique_slug(name, &[], None),
+            name: name.to_owned(),
+            description: String::new(),
+            access: ProfileAccess::Standard,
+            is_default_store: false,
+            created_at: 0,
+        }
+    }
+
+    fn make_project(name: &str, path: &str, space: Option<&str>) -> ProjectInfo {
+        ProjectInfo {
+            id: format!("proj-{name}"),
+            name: name.to_owned(),
+            path: PathBuf::from(path),
+            pinned: false,
+            added_at: 0,
+            space: space.map(str::to_owned),
+            space_parent: None,
+            space_followed: false,
+            space_unassigned: false,
+            code_hosts: BTreeMap::new(),
+            identity: None,
+            copies: Vec::new(),
+            git: None,
+            launcher: None,
+            worktree_default: false,
+            code_host: None,
+            saved_chats: BTreeMap::new(),
+            chief: None,
+            chief_count: 0,
+            chief_home: None,
+            agents: 0,
+            standing: ProjectStanding::AtRest,
+            calls: 0,
+            cloning: None,
+            shared: None,
+            browser_profile: None,
+            space_home: false,
+        }
+    }
+
+    fn make_space(id: &str, name: &str, browser_profile: Option<&str>) -> SpaceInfo {
+        SpaceInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            icon: String::new(),
+            browser_profile: browser_profile.map(str::to_owned),
+            org_id: None,
+            chief: None,
+            overlap_spaces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parent_pinned_child_inherits() {
+        let profiles = vec![default_profile(), make_profile("prof-acme", "Acme")];
+        let mut projects = vec![
+            make_project("acme", "/proj/acme", None),
+            make_project("ai-service", "/proj/acme/ai-service", None),
+        ];
+        let pins = BTreeMap::from([("/proj/acme".to_owned(), "prof-acme".to_owned())]);
+
+        let resolved = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &[],
+            &projects,
+            Some("/proj/acme/ai-service"),
+            Some("ai-service"),
+            None,
+            None,
+        );
+        assert_eq!(resolved.profile.id, "prof-acme");
+        assert_eq!(resolved.source, ProfileSource::ParentProject);
+        assert_eq!(resolved.source_label.as_deref(), Some("acme"));
+
+        let reaches = Reaches::default();
+        apply_to_projects(&profiles, None, &pins, &[], &mut projects, &reaches);
+        let parent_view = projects[0].browser_profile.as_ref().unwrap();
+        assert_eq!(parent_view.profile.id, "prof-acme");
+        assert_eq!(parent_view.source, ProfileSource::Playbook);
+        let child_view = projects[1].browser_profile.as_ref().unwrap();
+        assert_eq!(child_view.profile.id, "prof-acme");
+        assert_eq!(child_view.source, ProfileSource::ParentProject);
+        assert_eq!(child_view.source_label.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn nested_grandparent_and_parent_nearest_ancestor_wins() {
+        let profiles = vec![
+            default_profile(),
+            make_profile("prof-org", "Org"),
+            make_profile("prof-acme", "Acme"),
+        ];
+        let projects = vec![
+            make_project("org", "/proj/org", None),
+            make_project("acme", "/proj/org/acme", None),
+            make_project("ai-service", "/proj/org/acme/ai-service", None),
+        ];
+        let mut pins = BTreeMap::from([
+            ("/proj/org".to_owned(), "prof-org".to_owned()),
+            ("/proj/org/acme".to_owned(), "prof-acme".to_owned()),
+        ]);
+
+        let nearest = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &[],
+            &projects,
+            Some("/proj/org/acme/ai-service"),
+            Some("ai-service"),
+            None,
+            None,
+        );
+        assert_eq!(nearest.profile.id, "prof-acme");
+        assert_eq!(nearest.source, ProfileSource::ParentProject);
+        assert_eq!(nearest.source_label.as_deref(), Some("acme"));
+
+        pins.remove("/proj/org/acme");
+        let grandparent = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &[],
+            &projects,
+            Some("/proj/org/acme/ai-service"),
+            Some("ai-service"),
+            None,
+            None,
+        );
+        assert_eq!(grandparent.profile.id, "prof-org");
+        assert_eq!(grandparent.source, ProfileSource::ParentProject);
+        assert_eq!(grandparent.source_label.as_deref(), Some("org"));
+    }
+
+    #[test]
+    fn child_explicit_override_beats_parent_and_clear_restores_inheritance() {
+        let profiles = vec![
+            default_profile(),
+            make_profile("prof-acme", "Acme"),
+            make_profile("prof-staging", "Staging"),
+        ];
+        let projects = vec![
+            make_project("acme", "/proj/acme", None),
+            make_project("ai-service", "/proj/acme/ai-service", None),
+        ];
+        let mut pins = BTreeMap::from([
+            ("/proj/acme".to_owned(), "prof-acme".to_owned()),
+            (
+                "/proj/acme/ai-service".to_owned(),
+                "prof-staging".to_owned(),
+            ),
+        ]);
+
+        let named_override = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &[],
+            &projects,
+            Some("/proj/acme/ai-service"),
+            Some("ai-service"),
+            None,
+            None,
+        );
+        assert_eq!(named_override.profile.id, "prof-staging");
+        assert_eq!(named_override.source, ProfileSource::Playbook);
+
+        pins.insert(
+            "/proj/acme/ai-service".to_owned(),
+            DEFAULT_PROFILE_ID.to_owned(),
+        );
+        let default_override = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &[],
+            &projects,
+            Some("/proj/acme/ai-service"),
+            Some("ai-service"),
+            None,
+            None,
+        );
+        assert_eq!(default_override.profile.id, DEFAULT_PROFILE_ID);
+        assert_eq!(default_override.source, ProfileSource::Playbook);
+
+        pins.remove("/proj/acme/ai-service");
+        let inherited = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &[],
+            &projects,
+            Some("/proj/acme/ai-service"),
+            Some("ai-service"),
+            None,
+            None,
+        );
+        assert_eq!(inherited.profile.id, "prof-acme");
+        assert_eq!(inherited.source, ProfileSource::ParentProject);
+        assert_eq!(inherited.source_label.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn sibling_prefix_does_not_inherit_from_parent() {
+        let profiles = vec![default_profile(), make_profile("prof-acme", "Acme")];
+        let projects = vec![
+            make_project("acme", "/proj/acme", None),
+            make_project("acme-other", "/proj/acme-other", None),
+        ];
+        let pins = BTreeMap::from([("/proj/acme".to_owned(), "prof-acme".to_owned())]);
+
+        let sibling = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &[],
+            &projects,
+            Some("/proj/acme-other"),
+            Some("acme-other"),
+            None,
+            None,
+        );
+        assert_eq!(sibling.profile.id, DEFAULT_PROFILE_ID);
+        assert_eq!(sibling.source, ProfileSource::Global);
+        assert_eq!(sibling.source_label, None);
+    }
+
+    #[test]
+    fn parent_pin_beats_space_and_space_home_never_participates() {
+        let profiles = vec![
+            default_profile(),
+            make_profile("prof-acme", "Acme"),
+            make_profile("prof-space", "Work"),
+        ];
+        let spaces = vec![make_space("space-work", "Work", Some("prof-space"))];
+        let mut space_home = make_project("Work", "/proj/space-root", Some("space-work"));
+        space_home.space_home = true;
+        let projects = vec![
+            make_project("acme", "/proj/acme", Some("space-work")),
+            make_project("ai-service", "/proj/acme/ai-service", Some("space-work")),
+            space_home,
+            make_project("nested-under-home", "/proj/space-root/app", None),
+        ];
+        let pins = BTreeMap::from([
+            ("/proj/acme".to_owned(), "prof-acme".to_owned()),
+            ("/proj/space-root".to_owned(), "prof-acme".to_owned()),
+        ]);
+
+        let child = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &spaces,
+            &projects,
+            Some("/proj/acme/ai-service"),
+            Some("ai-service"),
+            Some("space-work"),
+            None,
+        );
+        assert_eq!(child.profile.id, "prof-acme");
+        assert_eq!(child.source, ProfileSource::ParentProject);
+
+        let under_home = resolve_for_project(
+            &profiles,
+            None,
+            &pins,
+            &spaces,
+            &projects,
+            Some("/proj/space-root/app"),
+            Some("nested-under-home"),
+            None,
+            None,
+        );
+        assert_eq!(under_home.profile.id, DEFAULT_PROFILE_ID);
+        assert_eq!(under_home.source, ProfileSource::Global);
+    }
+
+    #[tokio::test]
+    async fn mcp_resolve_inherits_parent_profile_and_honors_ask_outside_project() {
+        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+        use crate::server::ServerCore;
+
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let parent_dir = root.path().join("acme");
+        let child_dir = parent_dir.join("ai-service");
+        let sibling_dir = root.path().join("acme-other");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(data.path())).unwrap();
+        let parent = workspace::add_project(&core, AddProjectParams::at(parent_dir.clone()))
+            .await
+            .unwrap();
+        let child = workspace::add_project(&core, AddProjectParams::at(child_dir.clone()))
+            .await
+            .unwrap();
+        let sibling = workspace::add_project(&core, AddProjectParams::at(sibling_dir.clone()))
+            .await
+            .unwrap();
+
+        let created = upsert(
+            &core,
+            BrowserProfileUpsertParams {
+                id: None,
+                name: "Acme".into(),
+                slug: Some("acme".into()),
+                description: None,
+                access: Some(ProfileAccess::AskOutsideProject),
+                link_space_id: None,
+            },
+        )
+        .unwrap();
+        let acme_id = created.profile.id.clone();
+
+        set_project(
+            &core,
+            BrowserProfileSetProjectParams {
+                project: parent.path.to_string_lossy().into_owned(),
+                profile_id: Some(acme_id.clone()),
+            },
+        )
+        .unwrap();
+
+        let child_path = child.path.to_string_lossy().into_owned();
+        let child_answer = resolve(
+            &core,
+            BrowserProfileResolveParams {
+                project: Some(child_path.clone()),
+                agent_id: Some("agent-child".into()),
+                explicit_profile: None,
+                tab_override: None,
+                tab_override_by: None,
+                url: Some("https://app.example.com".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(child_answer.resolved.profile.id, acme_id);
+        assert_eq!(child_answer.resolved.source, ProfileSource::ParentProject);
+        assert_eq!(
+            child_answer.resolved.source_label.as_deref(),
+            Some(parent.name.as_str())
+        );
+
+        let brief = brief_line(&core, &child_path).unwrap();
+        assert!(
+            brief.contains("acme (default, ask outside project)"),
+            "expected inherited default in brief line, got: {brief}"
+        );
+
+        let sibling_path = sibling.path.to_string_lossy().into_owned();
+        let sibling_answer = resolve(
+            &core,
+            BrowserProfileResolveParams {
+                project: Some(sibling_path.clone()),
+                agent_id: Some("agent-sibling".into()),
+                explicit_profile: None,
+                tab_override: None,
+                tab_override_by: None,
+                url: Some("https://example.com".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(sibling_answer.resolved.profile.id, DEFAULT_PROFILE_ID);
+        assert_eq!(sibling_answer.resolved.source, ProfileSource::Global);
+
+        // Explicit child override to Default beats parent, and clearing restores inheritance.
+        set_project(
+            &core,
+            BrowserProfileSetProjectParams {
+                project: child_path.clone(),
+                profile_id: Some(DEFAULT_PROFILE_ID.to_owned()),
+            },
+        )
+        .unwrap();
+        let overridden = resolve(
+            &core,
+            BrowserProfileResolveParams {
+                project: Some(child_path.clone()),
+                agent_id: None,
+                explicit_profile: None,
+                tab_override: None,
+                tab_override_by: None,
+                url: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(overridden.resolved.profile.id, DEFAULT_PROFILE_ID);
+        assert_eq!(overridden.resolved.source, ProfileSource::Playbook);
+
+        set_project(
+            &core,
+            BrowserProfileSetProjectParams {
+                project: child_path.clone(),
+                profile_id: None,
+            },
+        )
+        .unwrap();
+        let restored = resolve(
+            &core,
+            BrowserProfileResolveParams {
+                project: Some(child_path),
+                agent_id: None,
+                explicit_profile: None,
+                tab_override: None,
+                tab_override_by: None,
+                url: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(restored.resolved.profile.id, acme_id);
+        assert_eq!(restored.resolved.source, ProfileSource::ParentProject);
+    }
 }

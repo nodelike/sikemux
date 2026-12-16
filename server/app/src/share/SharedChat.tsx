@@ -14,13 +14,13 @@ import {
 import { warmTranscript } from "../chat/transcript/ChatMessageRow";
 import { ChatTranscript } from "../chat/transcript/ChatTranscript";
 import { EarlierTurns } from "../chat/transcript/EarlierTurns";
-import { activityText } from "@shared/chat/chatStatus";
+import { activityText } from "../shared/chat/chatStatus";
 import { PathRootsProvider } from "../chat/files/FileRef";
 import { ImageViewer } from "../chat/files/ImageViewer";
 import LiveStack from "../chat/transcript/LiveStack";
-import { newFoldMemory } from "@shared/chat/longText";
+import { newFoldMemory } from "../shared/chat/longText";
 import { RemoteOriginContext } from "../chat/transcript/origin";
-import { subagentsOf } from "@shared/chat/subagents";
+import { subagentsOf } from "../shared/chat/subagents";
 import { useMessageArrival } from "../chat/transcript/useMessageArrival";
 import { useStickToBottom } from "../chat/transcript/useStickToBottom";
 import {
@@ -34,7 +34,7 @@ import {
   sharedChatTitle,
   type ShareSession,
   type ShareSnapshot,
-} from "@shared/share/session";
+} from "../shared/share/session";
 import { appShareLink, type ShareLink } from "@shared/share/link";
 import { GET_SIKEMUX, ReaderBar } from "./ReaderBar.tsx";
 import {
@@ -47,7 +47,7 @@ import {
 import { agentLabel } from "@shared/agents/catalog";
 import "../chat/styles/chat.css";
 import "../chat/styles/share.css";
-import { formatTimeLeft } from "@shared/lib/format";
+import { formatTimeLeft } from "../shared/lib/format";
 import { useNow } from "../chat/ui/useNow";
 
 const SOON_MS = 60 * 60_000;

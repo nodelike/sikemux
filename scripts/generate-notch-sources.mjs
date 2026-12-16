@@ -7,10 +7,9 @@
 
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { deflateRawSync } from "node:zlib";
-import { emit, typescriptLoader, write } from "./lib/generated.mjs";
+import { packBuddyCatalogue, withBuddyModules } from "./lib/buddies.mjs";
+import { emit, root, write } from "./lib/generated.mjs";
 
-const root = resolve(import.meta.dirname, "..");
 const settingsSource = resolve(root, "helpers/notch/settings.json");
 const cssSource = resolve(root, "shared/ui/palette.css");
 const settingsRustPath = resolve(root, "crates/sikemux-view/src/notch.rs");
@@ -26,7 +25,6 @@ const buddiesSwiftPath = resolve(
   root,
   "helpers/notch/Sources/NotchKit/Buddies.generated.swift",
 );
-const BUDDY_STATES = ["idle", "working", "waiting", "done", "error"];
 
 /** The helper's colour names and the palette variable each one is. */
 const COLOURS = {
@@ -197,50 +195,19 @@ ${Object.entries(COLOURS)
 }
 `,
 );
-// Some shapes repeat an attribute on one tag. A page keeps the first; the notch's SVG reader rejects the whole drawing, so the repeats go.
-const firstAttributes = (markup) =>
-  markup.replace(/<[a-zA-Z][^>]*>/g, (tag) => {
-    const seen = new Set();
-    return tag.replace(/\s([a-zA-Z:-]+)="[^"]*"/g, (attribute, name) =>
-      seen.has(name) ? "" : (seen.add(name), attribute),
-    );
-  });
-
 const swiftString = (value) => JSON.stringify(value);
 
-const server = await typescriptLoader();
-let packEntries;
-let compressedBytes = 0;
-try {
-  const { BUDDY_PACKS } = await server.ssrLoadModule(
-    "/shared/buddies/catalogue.ts",
-  );
-  packEntries = BUDDY_PACKS.map((pack) => {
-    const segments = [];
-    for (const shape of pack.shapes) {
-      for (const color of pack.colors) {
-        for (const state of BUDDY_STATES) {
-          const markup = firstAttributes(shape.draw(color, state, "notch"));
-          if (markup.includes("\0"))
-            throw new Error(`buddy ${pack.id}/${shape.id} contains a NUL byte`);
-          segments.push(markup);
-        }
-      }
-    }
-    const packed = deflateRawSync(Buffer.from(segments.join("\0"), "utf8"), {
-      level: 9,
-    });
-    compressedBytes += packed.length;
-    return `    BuddyPackData(
+const { entries: packedBuddies, compressedBytes } = await withBuddyModules(
+  ({ BUDDY_PACKS }) => packBuddyCatalogue(BUDDY_PACKS),
+);
+const packEntries = packedBuddies.map(
+  (pack) => `    BuddyPackData(
         id: ${swiftString(pack.id)},
-        shapes: [${pack.shapes.map((shape) => swiftString(shape.id)).join(", ")}],
-        colors: ${pack.colors.length},
-        compressed: ${swiftString(packed.toString("base64"))}
-    )`;
-  });
-} finally {
-  await server.close();
-}
+        shapes: [${pack.shapes.map((id) => swiftString(id)).join(", ")}],
+        colors: ${pack.colors},
+        compressed: ${swiftString(pack.compressed)}
+    )`,
+);
 
 await write(
   buddiesSwiftPath,

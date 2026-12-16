@@ -126,7 +126,7 @@ struct FullPageState {
     done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
 }
 
-const PREPARE_FULL_PAGE_SCRIPT: &str = r#"
+const PREPARE_FULL_PAGE_SCRIPT: &str = r##"
 const restorePrior = (s) => {
   for (const [el, val, prio] of s.fixed) {
     if (val) el.style.setProperty("visibility", val, prio);
@@ -140,13 +140,27 @@ const restorePrior = (s) => {
     if (val) el.style.setProperty("scroll-snap-type", val, prio);
     else el.style.removeProperty("scroll-snap-type");
   }
+  for (const [el, loading, decoding] of s.imgAttrs || []) {
+    if (loading === null) el.removeAttribute("loading");
+    else el.setAttribute("loading", loading);
+    if (decoding === null) el.removeAttribute("decoding");
+    else el.setAttribute("decoding", decoding);
+  }
   window.scrollTo({ left: s.x, top: s.y, behavior: "instant" });
 };
 if (window.__sikemuxFullPageShot) {
   restorePrior(window.__sikemuxFullPageShot);
   delete window.__sikemuxFullPageShot;
 }
-const saved = { x: window.scrollX, y: window.scrollY, fixed: [], sticky: [], snap: [] };
+const saved = {
+  x: window.scrollX,
+  y: window.scrollY,
+  fixed: [],
+  sticky: [],
+  snap: [],
+  imgAttrs: [],
+  decodedImages: [],
+};
 for (const el of [document.documentElement, document.body]) {
   if (!el) continue;
   saved.snap.push([
@@ -158,12 +172,64 @@ for (const el of [document.documentElement, document.body]) {
 }
 const vw = window.innerWidth;
 const vh = window.innerHeight;
+const cssImageUrls = new Set();
+const domImages = [];
+const maxImages = 128;
+const collectImageUrls = (val) => {
+  if (!val || val === "none" || val.indexOf("url(") === -1 || cssImageUrls.size >= maxImages) {
+    return;
+  }
+  const re = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/g;
+  let m;
+  while ((m = re.exec(val)) !== null) {
+    const u = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (u && !u.startsWith("#")) {
+      cssImageUrls.add(u);
+      if (cssImageUrls.size >= maxImages) break;
+    }
+  }
+};
+const collectStyleImages = (cs) => {
+  collectImageUrls(cs.backgroundImage);
+  collectImageUrls(cs.maskImage);
+  collectImageUrls(cs.webkitMaskImage);
+  collectImageUrls(cs.borderImageSource);
+  collectImageUrls(cs.listStyleImage);
+};
 if (document.documentElement) {
   const all = document.documentElement.getElementsByTagName("*");
+  const inspectPseudos = all.length <= 2000;
   for (let i = 0; i < all.length; i++) {
     const el = all[i];
     if (!(el instanceof HTMLElement)) continue;
+    if (
+      domImages.length < maxImages &&
+      el instanceof HTMLImageElement &&
+      (el.currentSrc || el.getAttribute("src") || el.getAttribute("srcset"))
+    ) {
+      saved.imgAttrs.push([
+        el,
+        el.getAttribute("loading"),
+        el.getAttribute("decoding"),
+      ]);
+      if (el.loading === "lazy") {
+        el.loading = "eager";
+      }
+      el.decoding = "sync";
+      domImages.push(el);
+    }
     const cs = getComputedStyle(el);
+    if (cssImageUrls.size < maxImages) {
+      collectStyleImages(cs);
+      if (inspectPseudos) {
+        for (const pseudo of ["::before", "::after"]) {
+          const pcs = getComputedStyle(el, pseudo);
+          if (pcs.content && pcs.content !== "none" && pcs.content !== "normal") {
+            collectStyleImages(pcs);
+          }
+        }
+      }
+    }
     if (cs.position === "fixed") {
       const r = el.getBoundingClientRect();
       const z = parseInt(cs.zIndex, 10);
@@ -186,13 +252,134 @@ if (document.documentElement) {
   }
 }
 window.__sikemuxFullPageShot = saved;
+// WebKit decodes large off-viewport CSS background-image bitmaps asynchronously on first paint,
+// and takeSnapshotWithConfiguration does not wait for pending ImageDecoder work. Pre-decode
+// collected image URLs and pin the Image handles until restore so scrolled tiles paint complete.
+if (cssImageUrls.size > 0 || domImages.length > 0) {
+  const isJpegSrc = (src) =>
+    /^data:image\/jpe?g[;,]/i.test(src) || /\.jpe?g(?:[?#]|$)/i.test(src);
+  const tasks = [];
+  const checkImages = [];
+  for (const url of cssImageUrls) {
+    const img = new Image();
+    img.decoding = "sync";
+    saved.decodedImages.push(img);
+    checkImages.push([img, url]);
+    tasks.push(
+      new Promise((res) => {
+        const afterLoad = () => {
+          if (typeof img.decode === "function") {
+            img.decode().then(res, res);
+          } else {
+            res();
+          }
+        };
+        img.onload = afterLoad;
+        img.onerror = res;
+        img.src = url;
+        if (img.complete) {
+          img.onload = null;
+          img.onerror = null;
+          if (img.naturalWidth > 0) afterLoad();
+          else res();
+        }
+      }),
+    );
+  }
+  for (const img of domImages) {
+    const src = img.currentSrc || img.getAttribute("src") || "";
+    checkImages.push([img, src]);
+    tasks.push(
+      new Promise((res) => {
+        const afterLoad = () => {
+          if (img.complete && img.naturalWidth > 0 && typeof img.decode === "function") {
+            img.decode().then(res, res);
+          } else {
+            res();
+          }
+        };
+        if (img.complete) {
+          afterLoad();
+        } else {
+          const onDone = () => {
+            img.removeEventListener("load", onDone);
+            img.removeEventListener("error", onDone);
+            afterLoad();
+          };
+          img.addEventListener("load", onDone, { once: true });
+          img.addEventListener("error", onDone, { once: true });
+        }
+      }),
+    );
+  }
+  if (tasks.length > 0) {
+    await Promise.race([
+      Promise.all(tasks),
+      new Promise((res) => setTimeout(res, 2500)),
+    ]);
+    // If WebKit already started an async tile decode for a near-viewport large image,
+    // img.decode() can resolve while BitmapImage still draws transparent until the
+    // background frame decode commits. Poll briefly on rAF until loaded JPEGs and large
+    // same-origin images paint non-empty pixels.
+    const pending = checkImages.filter(
+      ([img, src]) =>
+        img.complete &&
+        img.naturalWidth > 0 &&
+        (isJpegSrc(src) || img.naturalWidth * img.naturalHeight >= 16384),
+    );
+    if (pending.length > 0) {
+      const makeCtx = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 8;
+        canvas.height = 8;
+        return canvas.getContext("2d", { willReadFrequently: true });
+      };
+      let ctx = makeCtx();
+      if (ctx) {
+        const isDecoded = (img) => {
+          if (!ctx) return true;
+          try {
+            ctx.clearRect(0, 0, 8, 8);
+            ctx.drawImage(img, 0, 0, 8, 8);
+            const data = ctx.getImageData(0, 0, 8, 8).data;
+            for (let i = 3; i < data.length; i += 4) {
+              if (data[i] !== 0) return true;
+            }
+            return false;
+          } catch {
+            // A cross-origin image taints the canvas; replace it so subsequent same-origin checks work.
+            ctx = makeCtx();
+            return true;
+          }
+        };
+        let remaining = pending.filter(([img]) => !isDecoded(img));
+        const deadline = performance.now() + 600;
+        while (remaining.length > 0 && performance.now() < deadline) {
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => { if (!done) { done = true; resolve(); } };
+            setTimeout(finish, 32);
+            requestAnimationFrame(finish);
+          });
+          remaining = remaining.filter(([img]) => !isDecoded(img));
+        }
+      }
+    }
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      setTimeout(finish, 32);
+      requestAnimationFrame(finish);
+    });
+  }
+}
 window.scrollTo({ left: saved.x, top: 0, behavior: "instant" });
 const scrollHeight = Math.max(
   document.documentElement ? document.documentElement.scrollHeight : 0,
   document.body ? document.body.scrollHeight : 0,
 );
 return JSON.stringify({ scrollHeight, vh, actualY: window.scrollY });
-"#;
+"##;
 
 const RESTORE_FULL_PAGE_SCRIPT: &str = r#"(() => {
   const s = window.__sikemuxFullPageShot;
@@ -208,6 +395,12 @@ const RESTORE_FULL_PAGE_SCRIPT: &str = r#"(() => {
   for (const [el, val, prio] of s.snap) {
     if (val) el.style.setProperty("scroll-snap-type", val, prio);
     else el.style.removeProperty("scroll-snap-type");
+  }
+  for (const [el, loading, decoding] of s.imgAttrs || []) {
+    if (loading === null) el.removeAttribute("loading");
+    else el.setAttribute("loading", loading);
+    if (decoding === null) el.removeAttribute("decoding");
+    else el.setAttribute("decoding", decoding);
   }
   window.scrollTo({ left: s.x, top: s.y, behavior: "instant" });
   delete window.__sikemuxFullPageShot;
@@ -385,6 +578,12 @@ fn scroll_next_tile(state: FullPageState) {
     };
     let script = format!(
         r#"{hide_fixed}window.scrollTo({{ left: window.__sikemuxFullPageShot?.x || 0, top: {y}, behavior: "instant" }});
+await new Promise((resolve) => {{
+  let done = false;
+  const finish = () => {{ if (!done) {{ done = true; resolve(); }} }};
+  setTimeout(finish, 32);
+  requestAnimationFrame(finish);
+}});
 return String(window.scrollY);"#,
         y = state.next_y,
     );

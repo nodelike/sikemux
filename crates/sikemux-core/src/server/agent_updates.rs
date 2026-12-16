@@ -235,7 +235,8 @@ fn installer_command(script: &str) -> sikemux_process::command::AsyncCommand {
     }
     #[cfg(not(windows))]
     {
-        let mut command = Command::into_async(user_environment::agent_command("/bin/sh"));
+        let mut command =
+            Command::into_async(user_environment::agent_command_in_own_cgroup("/bin/sh"));
         command.args(["-c", script]);
         command
     }
@@ -302,15 +303,31 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
                     true => sikemux_view::chat::SignInState::SignedIn,
                     false => sikemux_view::chat::SignInState::Waiting,
                 };
-                super::sign_in_asks::harness_moved(&core, def.kind, None, false, state);
+                super::sign_in_asks::harness_moved(&core, def.kind, None, false, state, false);
+                super::hosts::machine::broadcast_harness_state(
+                    &core, def.kind, false, ready, false, None,
+                );
             }
-            Some(reason) => super::sign_in_asks::harness_moved(
-                &core,
-                def.kind,
-                None,
-                true,
-                sikemux_view::chat::SignInState::Failed { reason },
-            ),
+            Some(reason) => {
+                super::sign_in_asks::harness_moved(
+                    &core,
+                    def.kind,
+                    None,
+                    true,
+                    sikemux_view::chat::SignInState::Failed {
+                        reason: reason.clone(),
+                    },
+                    false,
+                );
+                super::hosts::machine::broadcast_harness_state(
+                    &core,
+                    def.kind,
+                    true,
+                    false,
+                    false,
+                    Some(reason),
+                );
+            }
         }
         core.changed(What::View);
         core.changed(What::Read(Topic::AgentStatus));
@@ -392,7 +409,8 @@ fn set(core: &Core, kind: &str, updating: Option<Updating>) {
 async fn run(core: &Core, def: &AgentEntry, program: &Path) -> Result<(), String> {
     let command = match (def.update, def.install_command()) {
         (Some(args), _) => {
-            let mut command = Command::into_async(user_environment::agent_command(program));
+            let mut command =
+                Command::into_async(user_environment::agent_command_in_own_cgroup(program));
             command.args(args);
             command
         }

@@ -6,7 +6,6 @@ use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::Engine as _;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
-use sikemux_agents::sessions::claude::claude_project_dir;
 use sikemux_client::join::{self, JoinHello, JoinReply};
 use sikemux_corekit::join::ticket_message;
 use sikemux_process::command::ChildStdout;
@@ -411,6 +410,25 @@ impl World {
         Ok(())
     }
 
+    /// Signs host `name`'s Claude in, so a worker a chat here asks for can start there.
+    pub(super) fn claude_on_host(&self, name: &str) -> anyhow::Result<()> {
+        let linked = (self.linked.iter())
+            .find(|linked| linked.name == name)
+            .ok_or_else(|| anyhow!("no host named {name}"))?;
+        std::fs::write(
+            linked.claude.join("fake-account.json"),
+            json!({ "loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max" })
+                .to_string(),
+        )?;
+        std::fs::write(
+            linked.claude.join(".claude.json"),
+            super::world::signed_in(name),
+        )?;
+        self.runtime
+            .block_on(linked.client.call("forgetAgentStatus", json!({})))?;
+        Ok(())
+    }
+
     /// Saves a Claude chat titled `title` in the last project, on host `name` or `here`.
     pub(super) fn save_chat_on(&self, name: &str, title: &str) -> anyhow::Result<()> {
         let (claude, path, first) = match name {
@@ -617,6 +635,18 @@ fn rules_in<'a>(view: &'a Value, store: &'a str) -> impl Iterator<Item = &'a Val
         .filter(move |shown| shown.get("store").and_then(Value::as_str) == Some(store))
         .flat_map(|shown| (shown.get("rules").and_then(Value::as_array).into_iter()).flatten())
         .filter_map(|listed| listed.get("rule"))
+}
+
+fn claude_project_dir(root: &Path, cwd: &str) -> PathBuf {
+    let mut name = String::new();
+    for c in cwd.chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else {
+            name.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    root.join("projects").join(name)
 }
 
 fn saved_on(claude: &Path, path: &Path) -> usize {

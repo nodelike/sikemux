@@ -65,6 +65,7 @@ struct Helper {
     waiting: Waiting,
     generation: u64,
     hangs: u32,
+    stale_permissions: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +131,8 @@ impl HelperClient {
 
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => {
-                self.note_answer(generation);
+                let stale = response_indicates_missing_permissions(&kind, &reply);
+                self.note_answer(generation, stale);
                 reply
             }
             Ok(Err(_)) => Err(HelperCallError::new(
@@ -166,11 +168,22 @@ impl HelperClient {
     }
 
     /// Sends a non-blocking lease release frame to an already-running helper.
+    /// If the helper already observed missing TCC permissions, retires it instead so the
+    /// next turn starts a fresh helper that re-queries macOS TCC without HIServices cache staleness.
     pub fn release_lease_if_running(&self, lease_id: u64) {
-        let slot = self.helper.locked();
+        let mut slot = self.helper.locked();
         let Some(helper) = slot.as_ref() else {
             return;
         };
+        if helper.stale_permissions && helper.waiting.locked().senders.is_empty() {
+            if let Some(old) = slot.take() {
+                drop(slot);
+                std::thread::spawn(move || {
+                    retire(old, "restarting desktop helper to refresh permissions");
+                });
+            }
+            return;
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let line = format!(
             "{}\n",
@@ -187,13 +200,24 @@ impl HelperClient {
         request: &Value,
     ) -> Result<(Waiting, u64), HelperCallError> {
         let mut slot = self.helper.locked();
-        let running = match slot.as_mut() {
-            Some(helper) => matches!(helper.child.try_wait(), Ok(None)),
-            None => false,
-        };
+        let stale = slot.as_ref().is_some_and(|helper| {
+            helper.stale_permissions && helper.waiting.locked().senders.is_empty()
+        });
+        let running = !stale
+            && match slot.as_mut() {
+                Some(helper) => matches!(helper.child.try_wait(), Ok(None)),
+                None => false,
+            };
         if !running {
             if let Some(old) = slot.take() {
-                retire(old, "the desktop helper stopped");
+                retire(
+                    old,
+                    if stale {
+                        "restarting desktop helper to refresh permissions"
+                    } else {
+                        "the desktop helper stopped"
+                    },
+                );
             }
             *slot = Some(self.spawn(executable.clone())?);
         }
@@ -233,10 +257,13 @@ impl HelperClient {
         Ok((Arc::clone(&helper.waiting), helper.generation))
     }
 
-    fn note_answer(&self, generation: u64) {
+    fn note_answer(&self, generation: u64, stale_permissions: bool) {
         if let Some(helper) = self.helper.locked().as_mut() {
             if helper.generation == generation {
                 helper.hangs = 0;
+                if stale_permissions {
+                    helper.stale_permissions = true;
+                }
             }
         }
     }
@@ -262,6 +289,7 @@ impl HelperClient {
     fn spawn(&self, executable: Program) -> Result<Helper, HelperCallError> {
         let mut child = sikemux_process::user_environment::command(&executable.path)
             .args(&executable.args)
+            .env("SIKEMUX_DESKTOP_SKIP_AX_PROMPT", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -307,7 +335,40 @@ impl HelperClient {
             waiting,
             generation: self.generation.fetch_add(1, Ordering::SeqCst) + 1,
             hangs: 0,
+            stale_permissions: false,
         })
+    }
+}
+
+pub(crate) fn response_indicates_missing_permissions(kind: &str, reply: &Reply) -> bool {
+    match reply {
+        Err(err) => err.code == "permission_denied",
+        Ok(value) if kind == "capabilities" => {
+            if value.get("os").and_then(Value::as_str) != Some("macos") {
+                return false;
+            }
+            let Some(perms) = value.get("permissions") else {
+                return false;
+            };
+            perms.get("accessibility").and_then(Value::as_bool) == Some(false)
+                || perms.get("screenRecording").and_then(Value::as_bool) == Some(false)
+        }
+        Ok(_) => false,
+    }
+}
+
+pub(crate) fn response_indicates_missing_accessibility(kind: &str, reply: &Reply) -> bool {
+    match reply {
+        Err(err) => err.code == "permission_denied" && err.message.contains("Accessibility"),
+        Ok(value) if kind == "capabilities" => {
+            value.get("os").and_then(Value::as_str) == Some("macos")
+                && value
+                    .get("permissions")
+                    .and_then(|p| p.get("accessibility"))
+                    .and_then(Value::as_bool)
+                    == Some(false)
+        }
+        Ok(_) => false,
     }
 }
 

@@ -13,8 +13,6 @@ use gpui_kit::{
     div, px, size, AnyElement, Context, Entity, FocusHandle, IntoElement, ParentElement, Pixels,
     Size, Styled, Window,
 };
-use sikemux_agents::agent_accounts::status::AgentStatus;
-use sikemux_agents::agent_accounts::status::FREE_MODELS;
 use sikemux_calls::agent_accounts::Account;
 use sikemux_calls::agent_accounts::Forget;
 use sikemux_calls::agent_accounts::Installed;
@@ -24,6 +22,8 @@ use sikemux_calls::agent_updates::Updating;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::plugins::SyncSignInHarnessParams;
+use sikemux_view::agent_accounts::CliStatus as AgentStatus;
+use sikemux_view::agent_accounts::FREE_MODELS;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::protocol::{SessionId, TerminalSpawn};
 use tokio::sync::oneshot;
@@ -178,10 +178,17 @@ pub struct Setup {
     exits: Vec<(SessionId, Option<u32>)>,
     /// Open in-transcript sign-in cards waiting on a remote harness install `(host_id, kind) -> card_agent_id`.
     card_waits: HashMap<(Option<String>, String), String>,
+    remote_installs: HashMap<(String, String), RemoteInstall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RemoteInstall {
+    Starting { accepted: bool },
+    Failed(String),
 }
 
 /// How an install running with no sheet is going.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installing {
     Running,
     Failed,
@@ -270,6 +277,81 @@ impl Setup {
         })
     }
 
+    pub fn installing_on(&self, place: &Place, kind: &str) -> Option<Installing> {
+        match place {
+            Place::This => self.installing(kind),
+            Place::Account(host) => {
+                if let Some(state) = self.remote_installs.get(&(host.clone(), kind.to_owned())) {
+                    return Some(match state {
+                        RemoteInstall::Starting { .. } => Installing::Running,
+                        RemoteInstall::Failed(_) => Installing::Failed,
+                    });
+                }
+                let found = self
+                    .on(place)
+                    .and_then(|list| list.iter().find(|agent| agent.kind == kind))?;
+                if !matches!(
+                    found.status,
+                    AgentStatus::Missing | AgentStatus::Broken { .. }
+                ) {
+                    return None;
+                }
+                match &found.updating {
+                    Some(Updating::Queued | Updating::Running { .. }) => Some(Installing::Running),
+                    Some(Updating::Failed { .. }) => Some(Installing::Failed),
+                    None => None,
+                }
+            }
+        }
+    }
+
+    pub fn install_detail_on(&self, place: &Place, kind: &str) -> Option<&str> {
+        let Place::Account(host) = place else {
+            return None;
+        };
+        if let Some(RemoteInstall::Failed(reason)) =
+            self.remote_installs.get(&(host.clone(), kind.to_owned()))
+        {
+            return Some(reason.as_str());
+        }
+        let found = self
+            .on(place)
+            .and_then(|list| list.iter().find(|agent| agent.kind == kind))?;
+        if !matches!(
+            found.status,
+            AgentStatus::Missing | AgentStatus::Broken { .. }
+        ) {
+            return None;
+        }
+        match &found.updating {
+            Some(Updating::Running { said }) => said.as_deref(),
+            Some(Updating::Failed { reason }) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
+    fn note_remote_install_started(&mut self, host: String, kind: String) {
+        self.remote_installs
+            .insert((host, kind), RemoteInstall::Starting { accepted: false });
+    }
+
+    fn note_remote_install_rpc(&mut self, host: &str, kind: &str, result: Result<(), String>) {
+        let key = (host.to_owned(), kind.to_owned());
+        match result {
+            Ok(()) => {
+                if let Some(RemoteInstall::Starting { accepted }) =
+                    self.remote_installs.get_mut(&key)
+                {
+                    *accepted = true;
+                }
+            }
+            Err(reason) => {
+                self.remote_installs
+                    .insert(key, RemoteInstall::Failed(reason));
+            }
+        }
+    }
+
     fn begin_read(&mut self, reached_hosts: &[String]) -> u64 {
         self.read_generation = self.read_generation.wrapping_add(1);
         self.checking = true;
@@ -301,6 +383,22 @@ impl Setup {
     fn apply_remote_result(&mut self, generation: u64, host: String, found: Vec<Found>) -> bool {
         if self.read_generation != generation {
             return false;
+        }
+        for agent in &found {
+            let key = (host.clone(), agent.kind.clone());
+            let installed = !matches!(
+                agent.status,
+                AgentStatus::Missing | AgentStatus::Broken { .. }
+            );
+            let clear = agent.updating.is_some()
+                || installed
+                || matches!(
+                    self.remote_installs.get(&key),
+                    Some(RemoteInstall::Starting { accepted: true })
+                );
+            if clear {
+                self.remote_installs.remove(&key);
+            }
         }
         match self.elsewhere.iter_mut().find(|each| each.host == host) {
             Some(existing) => existing.found = found,
@@ -534,6 +632,7 @@ fn tell_updated(
             host_id: host.clone(),
             missing: missing_now,
             signed_in: ready_now,
+            added_account: false,
             failed: failed.clone(),
         };
         if let Some(card_agent_id) = bench
@@ -547,6 +646,8 @@ fn tell_updated(
         } else if host.is_some() {
             Target::here(&bench.asks).call_typed::<call::SyncSignInHarness>(sync);
         }
+        let place = host.clone().map_or(Place::This, Place::Account);
+        let installed = failed.is_none() && !missing_now;
         let on = host.map(|host| bench.host_name(&host));
         let agent_name = &agent.label;
         let note = match (&agent.updating, &agent.version, on, was_missing) {
@@ -606,6 +707,7 @@ fn tell_updated(
             )),
         };
         bench.notify(note, cx);
+        crate::accounts::chain_installed(bench, &place, &kind, installed, ready_now, cx);
     }
 }
 
@@ -647,6 +749,12 @@ pub fn install_for_card(
         Place::This => None,
         Place::Account(host) => Some(host.clone()),
     };
+    if let Some(host) = &host_key {
+        bench
+            .agent_setup
+            .note_remote_install_started(host.clone(), kind.clone());
+        redraw(bench, cx);
+    }
     if let Some(card_agent_id) = card_agent_id {
         bench
             .agent_setup
@@ -670,6 +778,13 @@ pub fn install_for_card(
     cx.spawn(async move |bench, cx| {
         let answer = asked.await;
         let _ = bench.update(cx, |bench, cx| {
+            if let Some(host) = &host_key {
+                bench.agent_setup.note_remote_install_rpc(
+                    host,
+                    &kind,
+                    answer.as_ref().map(|_| ()).map_err(Clone::clone),
+                );
+            }
             if let Err(error) = answer {
                 if let Some(card_agent_id) = bench
                     .agent_setup
@@ -680,9 +795,10 @@ pub fn install_for_card(
                         .chat_target(&card_agent_id)
                         .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
                             kind,
-                            host_id: host_key,
+                            host_id: host_key.clone(),
                             missing: true,
                             signed_in: false,
+                            added_account: false,
                             failed: Some(error.clone()),
                         });
                 }
@@ -690,8 +806,14 @@ pub fn install_for_card(
                     crate::toast::error(t!("Could not install: {error}", error = error)),
                     cx,
                 );
+                redraw(bench, cx);
             }
-            read(bench, cx);
+            match &host_key {
+                Some(host) if bench.agent_setup.found.is_some() => {
+                    read_host(bench, host.clone(), cx);
+                }
+                _ => read(bench, cx),
+            }
         });
     })
     .detach();
@@ -1007,6 +1129,14 @@ fn terminal_room() -> Size<Pixels> {
 fn start(bench: &mut Workbench, sheet: Sheet, cx: &mut Context<Workbench>) {
     let (startup, mut env) = sheet_startup(&sheet.command);
     env.extend(sheet.env);
+    // This host's core may have started before its desktop, so a sign-in could open no browser.
+    if cfg!(target_os = "linux") {
+        for name in ["DISPLAY", "WAYLAND_DISPLAY"] {
+            if let Some(value) = std::env::var(name).ok().filter(|value| !value.is_empty()) {
+                env.entry(name.to_owned()).or_insert(value);
+            }
+        }
+    }
     let spawn = TerminalSpawn {
         cwd: sikemux_process::paths::home().map(|home| home.to_string_lossy().into_owned()),
         startup: Some(startup),
@@ -1194,6 +1324,7 @@ fn ended(
                         host_id: None,
                         missing,
                         signed_in: ready,
+                        added_account: false,
                         failed: None,
                     },
                 );
@@ -1395,108 +1526,5 @@ pub fn sheet(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{windows_sheet_startup, within, Found, Setup};
-    use sikemux_agents::agent_accounts::status::AgentStatus;
-
-    fn sample_found(kind: &str) -> Found {
-        Found {
-            kind: kind.to_owned(),
-            label: kind.to_owned(),
-            about: String::new(),
-            free_models: false,
-            install: Some("install".to_owned()),
-            login: None,
-            program: None,
-            status: AgentStatus::Missing,
-            version: None,
-            running: Vec::new(),
-            latest: None,
-            updating: None,
-            unlocks: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn windows_sheet_startup_suppresses_progress_and_exits_with_status() {
-        let command = "irm https://claude.ai/install.ps1 | iex";
-        let script = windows_sheet_startup(command);
-
-        let progress = script
-            .find("$ProgressPreference = 'SilentlyContinue'")
-            .expect("progress bar suppression must be set");
-        let body = script
-            .find(command)
-            .expect("install command must be embedded");
-        assert!(
-            progress < body,
-            "progress suppression must run before irm/Expand-Archive"
-        );
-        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
-        assert!(script.contains("$global:LASTEXITCODE = 0"));
-        assert!(script.contains("try {\nirm https://claude.ai/install.ps1 | iex\n} catch {"));
-        assert!(script.contains("[Console]::Error.WriteLine($_)"));
-        assert!(script.contains("exit $LASTEXITCODE"));
-        assert!(script.contains("exit 1"));
-        assert!(script.ends_with("\nexit 0"));
-    }
-
-    #[test]
-    fn within_returns_timeout_error_for_hanging_request() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let timed_out: Result<(), String> = runtime.block_on(within(
-            std::future::pending(),
-            std::future::ready(()),
-            "timed out",
-        ));
-        assert_eq!(timed_out.unwrap_err(), "timed out");
-
-        let answered: Result<usize, String> = runtime.block_on(within(
-            std::future::ready(Ok(3)),
-            std::future::pending(),
-            "timed out",
-        ));
-        assert_eq!(answered.unwrap(), 3);
-    }
-
-    #[test]
-    fn local_agents_load_independently_and_record_retryable_error_on_failure() {
-        let mut setup = Setup::default();
-        let gen1 = setup.begin_read(&["mac-host".to_owned()]);
-        assert!(setup.checking);
-        assert!(setup.load_error.is_none());
-
-        assert!(setup.apply_local_result(gen1, Err("core offline".to_owned())));
-        assert!(!setup.checking);
-        assert!(setup.found.is_none());
-        assert_eq!(setup.load_error.as_deref(), Some("core offline"));
-
-        let gen2 = setup.begin_read(&["mac-host".to_owned()]);
-        assert!(setup.load_error.is_none());
-        assert!(setup.apply_local_result(gen2, Ok(vec![sample_found("antigravity")])));
-        assert!(!setup.checking);
-        assert_eq!(setup.found.as_ref().map(Vec::len), Some(1));
-        assert!(setup.elsewhere.is_empty());
-
-        // Stale answers from an earlier read are ignored.
-        assert!(!setup.apply_local_result(gen1, Ok(Vec::new())));
-        assert_eq!(setup.found.as_ref().map(Vec::len), Some(1));
-
-        // A later refresh failure keeps the already loaded local agents instead of blanking them.
-        let gen3 = setup.begin_read(&["mac-host".to_owned()]);
-        assert!(setup.apply_local_result(gen3, Err("transient error".to_owned())));
-        assert_eq!(setup.found.as_ref().map(Vec::len), Some(1));
-        assert!(setup.load_error.is_none());
-
-        // Remote host results populate elsewhere independently.
-        assert!(setup.apply_remote_result(
-            gen3,
-            "mac-host".to_owned(),
-            vec![sample_found("claude")]
-        ));
-        assert_eq!(setup.elsewhere.len(), 1);
-        assert_eq!(setup.elsewhere[0].host, "mac-host");
-    }
-}
+#[path = "setup_tests.rs"]
+mod tests;

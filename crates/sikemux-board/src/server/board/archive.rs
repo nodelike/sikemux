@@ -80,6 +80,7 @@ fn move_off(boards: &Boards, state: &mut State, project: &str, going: HashSet<u6
     for card in &mut board.cards {
         card.depends_on.retain(|other| !going.contains(other));
     }
+    board.decided.decouple_goal_ids(&going);
     for card in &gone {
         board.ci_failing.forget(&card.ci);
     }

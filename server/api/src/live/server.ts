@@ -21,6 +21,7 @@ interface LiveServices {
   databaseUrl: string;
   verifier: Verifier;
   limiter: RateLimiter;
+  trustedProxyHops?: number;
   log: Logger;
   appOrigin: string;
   pusher: Pusher;
@@ -28,8 +29,6 @@ interface LiveServices {
   presence: Presence;
   /** Told of every account change the hub hears of. */
   watchers?: AccountWatcher[];
-  /** Told when phone update channels change or the listener reconnects. */
-  onUpdates?: () => void;
   options?: Partial<LiveOptions>;
 }
 
@@ -48,12 +47,17 @@ export function attachLive(server: Server, services: LiveServices): Live {
   const options = { ...LIVE_OPTIONS, ...services.options };
   const { database, limiter, log, appOrigin } = services;
   let stopping = false;
+  const broadcasts = new Set<Promise<void>>();
   const hub = new Hub(options, (userId) => {
     if (stopping) return;
-    void broadcastHostPresence(database.db, hub, userId, () => stopping).catch(
-      (error: unknown) =>
+    const task = broadcastHostPresence(database.db, hub, userId, () => stopping)
+      .catch((error: unknown) =>
         log.warn({ err: error }, "broadcasting host presence failed"),
-    );
+      )
+      .finally(() => {
+        broadcasts.delete(task);
+      });
+    broadcasts.add(task);
   });
   const lastSeen = new LastSeenBatcher(
     database.db,
@@ -66,6 +70,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
     verifier: services.verifier,
     hub,
     limiter,
+    trustedProxyHops: services.trustedProxyHops,
     log,
     options,
     pusher: services.pusher,
@@ -78,6 +83,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
     options,
     maxPayloadBytes: options.maxPayloadBytes,
     limiter,
+    trustedProxyHops: services.trustedProxyHops,
     log,
     open: () => hub.open,
     accept: (ws, ip) => new LiveSocket(ws, ip, context).start(),
@@ -94,9 +100,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
     () => {
       hub.wakeAll();
       for (const watcher of watchers) watcher.missed();
-      services.onUpdates?.();
     },
-    services.onUpdates,
   );
   const sweep = setInterval(() => {
     hub
@@ -117,6 +121,7 @@ export function attachLive(server: Server, services: LiveServices): Live {
       sockets.stop();
       clearInterval(sweep);
       await hub.closeAll(options.reconnectSpreadMs);
+      await Promise.allSettled(broadcasts);
       await lastSeen.stop();
       await listener?.close();
       listener = undefined;

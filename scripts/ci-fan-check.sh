@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prints each scheduled workflow's newest failed run on main, so a watcher fires once per new red.
-# Pushes and pull requests are left out, since Sikemux tells the agents that made them.
+# Invoked by Sikemux's board trigger ("A scheduled run on main went red") and the ci-fan skill.
+# Prints each scheduled workflow's newest failed run on main, so the watcher fires once per new red.
 # When GitHub can't be reached or takes over 20s it prints the last answer, so an outage doesn't look like a change.
 set -euo pipefail
 

@@ -164,4 +164,11 @@ impl Plugins for StandIn {
     fn is_remote_mcp(&self, plugin: &str) -> bool {
         Plugins::is_remote_mcp(&self.host, plugin)
     }
+
+    fn set_host_api_signer(
+        &self,
+        signer: std::sync::Arc<dyn sikemux_core::server::plugins::HostApiSigner>,
+    ) {
+        Plugins::set_host_api_signer(&self.host, signer);
+    }
 }

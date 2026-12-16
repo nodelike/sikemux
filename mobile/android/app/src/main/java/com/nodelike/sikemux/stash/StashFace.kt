@@ -19,11 +19,12 @@ import com.nodelike.sikemux.design.SikemuxTheme
 private val StashKind.icon: ImageVector
     get() =
         when (this) {
-            StashKind.LINK -> PhoneIcons.Globe
-            StashKind.TEXT -> PhoneIcons.Message
-            StashKind.IMAGE, StashKind.VIDEO -> PhoneIcons.Image
-            StashKind.FILE -> PhoneIcons.File
-            StashKind.PROMPT -> PhoneIcons.Stash
+            StashKind.Link -> PhoneIcons.Globe
+            StashKind.Text -> PhoneIcons.Text
+            StashKind.Image -> PhoneIcons.Image
+            StashKind.Video -> PhoneIcons.Video
+            StashKind.File, StashKind.Unknown -> PhoneIcons.File
+            StashKind.Prompt -> PhoneIcons.Message
         }
 
 /** A square naming what kind of thing an item is, beside its title in a list. */

@@ -10,7 +10,6 @@ use crate::server::ServerCore;
 pub use sikemux_calls::spare::{NewTerminal, SshParams};
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
@@ -46,24 +45,8 @@ struct Spare {
     project: String,
     size: (u16, u16),
     id: SessionId,
-    window_id: String,
     pane_id: String,
     started_at: u64,
-}
-
-/// A shell handed to a new terminal, with the ids it was started under for
-/// the terminal to take as its own.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Taken {
-    id: SessionId,
-    window_id: String,
-    pane_id: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct TakeParams {
-    project: String,
 }
 
 impl Spares {
@@ -106,18 +89,13 @@ impl Spares {
     }
 }
 
-/// The shell started for `project`, for a new terminal there to take over.
-pub(crate) fn take(core: &Core, params: TakeParams) -> Option<Taken> {
+fn take(core: &Core, project: &str) -> Option<SessionId> {
     let mut held = core.spares().held.locked();
-    let fits = held.spare.as_ref()?.project == params.project
-        && Some(held.spare.as_ref()?.size) == held.size;
+    let fits =
+        held.spare.as_ref()?.project == project && Some(held.spare.as_ref()?.size) == held.size;
     let spare = held.spare.take().filter(|_| fits)?;
     core.spares().changed(&mut held);
-    Some(Taken {
-        id: spare.id,
-        window_id: spare.window_id,
-        pane_id: spare.pane_id,
-    })
+    Some(spare.id)
 }
 
 /// Keeps one shell for the project in front at the last size, starting,
@@ -207,7 +185,6 @@ async fn start(
         project,
         size,
         id,
-        window_id,
         pane_id,
         started_at: epoch_ms(),
     });
@@ -321,13 +298,8 @@ async fn shell_at_home(
 /// A shell in `project`'s folder for a new terminal: the one started ahead
 /// when it fits, or a new one.
 pub(crate) async fn project_shell(core: &Arc<Core>, project: &str) -> CoreResult<SessionId> {
-    if let Some(taken) = take(
-        core,
-        TakeParams {
-            project: project.to_owned(),
-        },
-    ) {
-        return Ok(taken.id);
+    if let Some(id) = take(core, project) {
+        return Ok(id);
     }
     let (path, name) = project_folder(core, project)
         .ok_or_else(|| CoreError::from("that project is not on this host"))?;

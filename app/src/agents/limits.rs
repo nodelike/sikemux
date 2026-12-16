@@ -14,10 +14,6 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Task, Transformation, WeakEntity, Window,
 };
-use sikemux_agents::agent_accounts::usage::ResetKind;
-use sikemux_agents::agent_accounts::usage::ResetOutcome;
-use sikemux_agents::agent_accounts::usage::UsageWindow;
-use sikemux_agents::agent_accounts::Profile;
 use sikemux_calls::agent_accounts::AccountUsage;
 use sikemux_calls::agent_accounts::KeptReset;
 use sikemux_calls::agent_accounts::Unpicking;
@@ -25,6 +21,10 @@ use sikemux_calls::agent_accounts::UsedReset;
 use sikemux_calls::agent_accounts::UsingReset;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
+use sikemux_view::agent_accounts::Profile;
+use sikemux_view::agent_accounts::ResetKind;
+use sikemux_view::agent_accounts::ResetOutcome;
+use sikemux_view::agent_accounts::UsageWindow;
 use sikemux_view::workspace::LauncherInfo;
 
 use crate::core::Target;

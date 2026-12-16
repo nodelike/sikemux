@@ -456,7 +456,7 @@ async fn run(
                 (None, None) => return Err("url or go is required".into()),
                 (Some(url), None) => url,
             };
-            let roots = allowed_local_roots(project, true);
+            let roots = allowed_local_roots(project, Some(agent_id), true);
             let url = manager
                 .page_url_within(&url, &roots)
                 .map_err(|error| error.to_string())?;
@@ -816,7 +816,7 @@ async fn run(
                     if !path.is_file() {
                         return Err(format!("{} is not a file", path.display()));
                     }
-                    let checked = uploadable(manager, path, &params["uploadFrom"])?;
+                    let checked = uploadable(manager, agent_id, path, &params["uploadFrom"])?;
                     if let Some(name) = checked.file_name() {
                         names.push(name.to_string_lossy().into_owned());
                     }
@@ -1706,19 +1706,19 @@ async fn run(
             if !source.is_absolute() {
                 return Err(format!("{} is not an absolute path", source.display()));
             }
-            let roots = allowed_page_roots(project, &source);
+            let roots = allowed_page_roots(project, Some(agent_id), &source);
             let width = params
                 .get("width")
                 .and_then(Value::as_u64)
                 .unwrap_or(PAGE_PREVIEW_WIDTH);
             let written_in = source.parent().unwrap_or(&source).to_path_buf();
-            let html = tokio::task::spawn_blocking(move || {
+            let built = tokio::task::spawn_blocking(move || {
                 let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
-                sikemux_base::pages::build(&source, None, Some(&root_refs))
+                sikemux_pages::build_report(&source, None, Some(&root_refs))
             })
             .await
             .map_err(|error| error.to_string())??;
-            let prepared = sikemux_base::pages::prepare(&html);
+            let prepared = sikemux_pages::prepare(&built.html);
             let preview_page = manager.temporary_page(
                 &format!("preview-{}.html", agent_id.replace(':', "-")),
                 prepared,
@@ -1743,14 +1743,9 @@ async fn run(
                 }
                 None => None,
             };
+            let _ = native::wait_helper(view, PREVIEW_READY_SCRIPT, PREVIEW_READY_TIMEOUT).await;
             let content_height = call(view, "contentHeight", &[]).await?;
             let console = read_records(view, "console", &[Value::Null, json!(false)]).await?;
-            let _ = native::wait_helper(
-                view,
-                "if (document.fonts && document.fonts.ready) { await Promise.race([document.fonts.ready.catch(() => {}), new Promise((r) => setTimeout(r, 300))]); } return \"ok\";",
-                Duration::from_millis(600),
-            )
-            .await;
             let lint = native::run_helper(view, PREVIEW_LINT_SCRIPT)
                 .await
                 .ok()
@@ -1774,15 +1769,14 @@ async fn run(
                 })
                 .unwrap_or_default();
             if let Some(lint) = lint.as_ref().and_then(Value::as_object) {
-                let unfolded_words = lint
-                    .get("unfoldedWords")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
                 if let Some(words) = lint.get("unfoldedWords") {
                     put(&mut result, "unfoldedWords", words.clone());
                 }
                 if let Some(list) = lint.get("warnings").and_then(Value::as_array) {
                     warnings.extend(list.iter().cloned());
+                }
+                if let Some(unloaded) = lint.get("unloadedImages").and_then(Value::as_array) {
+                    resolve_unloaded_image_warnings(&mut warnings, unloaded, &built.inlined_assets);
                 }
                 let visible_text = lint
                     .get("visibleText")
@@ -1792,17 +1786,7 @@ async fn run(
                     .get("proseText")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let is_mockup = lint
-                    .get("isMockup")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                warnings.extend(audit_preview_text(
-                    visible_text,
-                    prose_text,
-                    unfolded_words,
-                    &roster_names,
-                    is_mockup,
-                ));
+                warnings.extend(audit_preview_text(visible_text, prose_text, &roster_names));
             }
             if let Some(ran) = ran {
                 put(&mut result, "script", ran);
@@ -1819,12 +1803,13 @@ async fn run(
                             page: (width as f64, tall),
                         },
                         true,
+                        false,
                     );
                     call_page_settle(view).await;
                     let area =
                         call_when_shown(view, "areaOf", &[json!({ "selector": selector })]).await?;
                     let image = screenshot(view, None, Some(area_rect(&area))).await?;
-                    let saved = std::env::temp_dir().join(format!(
+                    let saved = sikemux_process::files::usable_temp_dir().join(format!(
                         "sikemux-element-{}.jpg",
                         uuid::Uuid::new_v4().simple()
                     ));
@@ -1867,6 +1852,7 @@ async fn run(
                         page: (MOBILE_PREVIEW_WIDTH as f64, MOBILE_PREVIEW_HEIGHT as f64),
                     },
                     true,
+                    false,
                 );
                 let script = preview_mobile_check_script(true);
                 native::wait_helper(view, &script, MOBILE_CHECK_TIMEOUT)

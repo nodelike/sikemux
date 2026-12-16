@@ -36,6 +36,8 @@ import com.nodelike.sikemux.core.OrgLogos
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.PairedStore
 import com.nodelike.sikemux.core.RelayDirectory
+import com.nodelike.sikemux.core.resolveAndroidDeviceName
+import com.nodelike.sikemux.core.resolveAndroidInstallationId
 import com.nodelike.sikemux.lock.LockStore
 import com.nodelike.sikemux.notify.AnswerFailures
 import com.nodelike.sikemux.notify.NotifyHooks
@@ -87,6 +89,8 @@ internal class AppContainer(
             vault = vault,
             relayDirectory = relayDirectory,
             scope = appScope,
+            defaultDeviceName = { resolveAndroidDeviceName(context) },
+            installationIdProvider = { resolveAndroidInstallationId(context) },
         )
 
     private val deviceSigner = CoreDeviceSigner(identityStore)

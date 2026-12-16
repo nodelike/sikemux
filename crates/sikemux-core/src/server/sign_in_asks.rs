@@ -27,7 +27,7 @@ use crate::server::board_state::BoardParts;
 const KEY: &str = "signin|";
 const REMOTE_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn resolve_harness(named: &str) -> Option<&'static AgentEntry> {
+pub(crate) fn resolve_harness(named: &str) -> Option<&'static AgentEntry> {
     let trimmed = named.trim();
     if trimmed.eq_ignore_ascii_case("agy") {
         return agent_catalog::agent("antigravity");
@@ -37,6 +37,20 @@ fn resolve_harness(named: &str) -> Option<&'static AgentEntry> {
             || entry.label.eq_ignore_ascii_case(trimmed)
             || entry.command.eq_ignore_ascii_case(trimmed)
     })
+}
+
+fn initial_harness_state(
+    status: Option<&AgentStatus>,
+    auth_expired: bool,
+    reauth: bool,
+    add_account: bool,
+) -> SignInState {
+    match status {
+        Some(AgentStatus::Ready { .. }) if !auth_expired && !reauth && !add_account => {
+            SignInState::SignedIn
+        }
+        _ => SignInState::Waiting,
+    }
 }
 
 async fn harness_status(
@@ -77,6 +91,17 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         .unwrap_or_default();
     if asked_connectors.is_empty() && asked_harnesses.is_empty() {
         return Err("sign_in needs connectors and/or harnesses: the ones that need sign-in".into());
+    }
+    let add_account = request
+        .params
+        .get("addAccount")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if add_account && asked_harnesses.is_empty() {
+        return Err(
+            "sign_in with addAccount: true needs harnesses: the multi-account harness(es) to add an account for"
+                .into(),
+        );
     }
 
     let known = manifests(core);
@@ -140,6 +165,11 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         None => (None, None),
     };
 
+    let reauth = request
+        .params
+        .get("reauth")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut harnesses = Vec::new();
     let mut seen_harnesses = BTreeSet::new();
     for named in asked_harnesses {
@@ -153,43 +183,47 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 names.join(", ")
             ));
         };
+        if add_account && !entry.accounts {
+            let multi: Vec<&str> = agent_catalog::AGENTS
+                .iter()
+                .filter(|agent| agent.accounts)
+                .map(|agent| agent.kind)
+                .collect();
+            return Err(format!(
+                "{} does not support multiple accounts; addAccount only works for {}",
+                entry.label,
+                multi.join(", ")
+            ));
+        }
         if seen_harnesses.insert(entry.kind) {
             let status = harness_status(core, entry.kind, host_id.as_deref()).await;
+            let auth_expired = {
+                let key = host_id
+                    .as_deref()
+                    .unwrap_or(super::hosts::machine::LOCAL_KEY);
+                core.hosts()
+                    .machines
+                    .auth_expired_at(key, entry.kind)
+                    .is_some()
+            };
             let missing = matches!(
                 status,
                 Some(AgentStatus::Missing | AgentStatus::Broken { .. })
             );
-            let state = match status {
-                Some(AgentStatus::Ready { .. }) => SignInState::SignedIn,
-                _ => SignInState::Waiting,
-            };
+            let state = initial_harness_state(status.as_ref(), auth_expired, reauth, add_account);
             harnesses.push(SignInHarness {
                 kind: entry.kind.to_owned(),
                 name: entry.label.to_owned(),
                 host_id: host_id.clone(),
                 host_name: host_name.clone(),
                 missing,
+                add_account,
                 state,
             });
         }
     }
 
-    for (_, earlier) in open_cards(core) {
-        if earlier.agent_id == agent {
-            chief::drop_lines(core, &format!("{KEY}{}", earlier.id));
-        }
-    }
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let name = (core.names().get(&agent)).map_or_else(|| agent.clone(), |named| named.name);
-    let card = SignInCard {
-        id,
-        agent_id: agent.clone(),
-        name,
-        why: why.chars().take(200).collect(),
-        connectors,
-        harnesses,
-        skipped: false,
-    };
+    let card = build_card(core, &agent, why, connectors, harnesses);
     if card.done() {
         return Ok(json!({
             "shown": false,
@@ -197,18 +231,123 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             "note": "Every requested harness or connector is already signed in."
         }));
     }
-    let key = format!("{KEY}{}", card.id);
-    let update = sikemux_fold::update::sign_in_notice(card.clone());
-    chief::put_line(core, &agent, &key, update.clone());
-    if let Some(lead) = core.workspaces().agent_leads().remove(&agent) {
-        chief::put_line(core, &lead, &key, update);
-    }
-    core.note_activity(&agent, Activity::NeedsYou);
-    tell(core);
+    let note = if card.all_add_account() {
+        "The person adds an account from the card in your chat. End your turn now: Sikemux messages you once it is ready."
+    } else {
+        "The person signs in from the card in your chat. End your turn now: Sikemux messages you once every item on it is signed in."
+    };
+    publish_card(core, &agent, card);
     Ok(json!({
         "shown": true,
-        "note": "The person signs in from the card in your chat. End your turn now: Sikemux messages you once every item on it is signed in."
+        "note": note,
     }))
+}
+
+/// Emits an inline harness install or sign-in card targeting `host` (`None` = local) for
+/// `agent_id` (and its lead), marking the agent `NeedsYou` so the person can fix auth or
+/// install the CLI directly from the transcript or Story Deck.
+pub(crate) async fn emit_harness_card(
+    core: &Arc<Core>,
+    agent_id: &str,
+    harness_kind: &str,
+    host: Option<&super::remote::StoredLink>,
+    missing_hint: Option<bool>,
+    reauth: bool,
+    why: &str,
+) -> Result<Value, String> {
+    let entry = resolve_harness(harness_kind)
+        .ok_or_else(|| format!("no harness is called {harness_kind}"))?;
+    let (host_id, host_name) = match host {
+        Some(link) => {
+            // Strictly restrict auto-emitted cards to own linked hosts.
+            let verified = super::hosts::find(core, &link.id).map_err(|_| {
+                format!(
+                    "no own linked host is called {}; sign_in only targets your own hosts",
+                    link.name
+                )
+            })?;
+            (Some(verified.id), Some(verified.name))
+        }
+        None => (None, None),
+    };
+    let missing = match missing_hint {
+        Some(missing) => missing,
+        None => matches!(
+            harness_status(core, entry.kind, host_id.as_deref()).await,
+            Some(AgentStatus::Missing | AgentStatus::Broken { .. })
+        ),
+    };
+    let harness = SignInHarness {
+        kind: entry.kind.to_owned(),
+        name: entry.label.to_owned(),
+        host_id,
+        host_name: host_name.clone(),
+        missing,
+        add_account: false,
+        state: SignInState::Waiting,
+    };
+    let card = build_card(core, agent_id, why, Vec::new(), vec![harness]);
+    let card_id = card.id.clone();
+    publish_card(core, agent_id, card);
+    let action = if missing {
+        format!("install and sign in to {}", entry.label)
+    } else if reauth {
+        format!("sign back in to {}", entry.label)
+    } else {
+        format!("sign in to {}", entry.label)
+    };
+    let place = host_name
+        .as_deref()
+        .map(|name| format!(" on {name}"))
+        .unwrap_or_default();
+    Ok(json!({
+        "needsSignIn": true,
+        "shown": true,
+        "cardId": card_id,
+        "cli": entry.kind,
+        "host": host_name,
+        "missing": missing,
+        "reauth": reauth,
+        "note": format!(
+            "A sign-in card is now in your chat so the person can {action}{place}. End your turn now: Sikemux messages you once it is ready so you can retry."
+        ),
+    }))
+}
+
+fn build_card(
+    core: &Core,
+    agent: &str,
+    why: &str,
+    connectors: Vec<SignInConnector>,
+    harnesses: Vec<SignInHarness>,
+) -> SignInCard {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let name = (core.names().get(agent)).map_or_else(|| agent.to_owned(), |named| named.name);
+    SignInCard {
+        id,
+        agent_id: agent.to_owned(),
+        name,
+        why: why.chars().take(200).collect(),
+        connectors,
+        harnesses,
+        skipped: false,
+    }
+}
+
+fn publish_card(core: &Core, agent: &str, card: SignInCard) {
+    for (_, earlier) in open_cards(core) {
+        if earlier.agent_id == agent {
+            chief::drop_lines(core, &format!("{KEY}{}", earlier.id));
+        }
+    }
+    let key = format!("{KEY}{}", card.id);
+    let update = sikemux_fold::update::sign_in_notice(card);
+    chief::put_line(core, agent, &key, update.clone());
+    if let Some(lead) = core.workspaces().agent_leads().remove(agent) {
+        chief::put_line(core, &lead, &key, update);
+    }
+    core.note_activity(agent, Activity::NeedsYou);
+    tell(core);
 }
 
 /// A sign-in of `plugin` ended, failed when `failure` says so: the cards that wait on it say how
@@ -265,12 +404,15 @@ pub(crate) fn moved(core: &Core, plugin: &str, failure: Option<&PluginFailure>) 
 }
 
 /// Updates open sign-in cards waiting on a harness install or sign-in on `host_id` (`None` = local).
+/// `added_account` is true only when an explicit secondary-account sign-in settled, so passive
+/// status probes for an existing primary account never prematurely finish an `add_account` card.
 pub(crate) fn harness_moved(
     core: &Core,
     kind: &str,
     host_id: Option<&str>,
     missing: bool,
     state: SignInState,
+    added_account: bool,
 ) {
     let waiting = open_cards(core).iter().any(|(_, card)| {
         card.harnesses
@@ -289,11 +431,25 @@ pub(crate) fn harness_moved(
         let mut changed = false;
         for harness in &mut card.harnesses {
             if harness.kind == kind && harness.host_id.as_deref() == host_id {
+                let was_missing = harness.missing;
                 if harness.missing != missing {
                     harness.missing = missing;
                     changed = true;
                 }
-                if harness.state != state {
+                if harness.add_account {
+                    if added_account || (matches!(state, SignInState::Failed { .. }) && missing) {
+                        if harness.state != state {
+                            harness.state = state.clone();
+                            changed = true;
+                        }
+                    } else if was_missing
+                        && !missing
+                        && matches!(harness.state, SignInState::Failed { .. })
+                    {
+                        harness.state = SignInState::Waiting;
+                        changed = true;
+                    }
+                } else if harness.state != state {
                     harness.state = state.clone();
                     changed = true;
                 }
@@ -329,6 +485,17 @@ pub(crate) async fn sync_harness(
         super::hosts::find(core, host_id)
             .map_err(|_| "Host is not one of your own linked hosts")?;
     }
+    if params.signed_in {
+        let key = params
+            .host_id
+            .as_deref()
+            .unwrap_or(super::hosts::machine::LOCAL_KEY);
+        core.hosts().machines.note_auth_verified(
+            key,
+            &params.kind,
+            sikemux_process::clock::epoch_ms(),
+        );
+    }
     let state = match (params.signed_in, params.failed) {
         (true, _) => SignInState::SignedIn,
         (false, Some(reason)) => SignInState::Failed { reason },
@@ -340,6 +507,7 @@ pub(crate) async fn sync_harness(
         params.host_id.as_deref(),
         params.missing,
         state,
+        params.added_account,
     );
     Ok(())
 }
@@ -347,11 +515,19 @@ pub(crate) async fn sync_harness(
 async fn wake_completed(core: &Arc<Core>, completed: Vec<SignInCard>) {
     for card in completed {
         let names = card.all_labels();
-        let text = format!(
-            "The person signed in to {}. Carry on with what you needed them for: {}",
-            names.join(" and "),
-            card.why
-        );
+        let text = if card.all_add_account() {
+            format!(
+                "The person added an account for {}. Carry on with what you needed it for: {}",
+                names.join(" and "),
+                card.why
+            )
+        } else {
+            format!(
+                "The person signed in to {}. Carry on with what you needed them for: {}",
+                names.join(" and "),
+                card.why
+            )
+        };
         let _ = super::messages::for_person_waiting(core, card.agent_id, text).await;
     }
 }
@@ -375,7 +551,11 @@ pub(crate) fn waiting(core: &Core, agent: &str) -> Option<(SignInCard, u64)> {
 /// What `card` waits on the person for, in one line.
 pub(crate) fn words(card: &SignInCard) -> String {
     let names = card.left_labels();
-    format!("Sign in to {}", names.join(", "))
+    if card.all_add_account() {
+        format!("Add account for {}", names.join(", "))
+    } else {
+        format!("Sign in to {}", names.join(", "))
+    }
 }
 
 pub(crate) fn dismiss(core: &Core, card: &SignInCardParams) {
@@ -413,294 +593,5 @@ fn card_of(update: &Value) -> Option<SignInCard> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::ServerCore;
-
-    #[test]
-    fn resolve_harness_accepts_canonical_and_alias_names() {
-        assert_eq!(resolve_harness("agy").map(|e| e.kind), Some("antigravity"));
-        assert_eq!(
-            resolve_harness("Antigravity").map(|e| e.kind),
-            Some("antigravity")
-        );
-        assert_eq!(resolve_harness("claude").map(|e| e.kind), Some("claude"));
-        assert_eq!(resolve_harness("codex").map(|e| e.kind), Some("codex"));
-        assert_eq!(resolve_harness("grok").map(|e| e.kind), Some("grok"));
-        assert_eq!(
-            resolve_harness("opencode").map(|e| e.kind),
-            Some("opencode")
-        );
-        assert!(resolve_harness("nonexistent").is_none());
-    }
-
-    #[tokio::test]
-    async fn sign_in_tool_rejects_unknown_or_teammate_hosts() {
-        let core =
-            Arc::new(Core::new(sikemux_wire::protocol::BuildIdentity::default(), None).unwrap());
-        let request = HarnessRequest {
-            id: "1".into(),
-            method: "plugins.signin".into(),
-            params: json!({
-                "harnesses": ["antigravity"],
-                "host": "teammate-org-host",
-                "why": "run a build on remote host"
-            }),
-            agent_id: Some("agent-test".into()),
-            project: String::new(),
-        };
-        let err = tool(&core, &request).await.unwrap_err();
-        assert!(
-            err.contains("own linked host") || err.contains("own hosts"),
-            "unexpected error: {err}"
-        );
-    }
-
-    struct FakeAwsPlugins {
-        manifest: super::super::plugins::Manifest,
-        signed_in: std::sync::atomic::AtomicBool,
-    }
-
-    impl super::super::plugins::Plugins for FakeAwsPlugins {
-        fn manifests(&self) -> Vec<&super::super::plugins::Manifest> {
-            vec![&self.manifest]
-        }
-
-        fn set_disabled(&self, _ids: Vec<String>) {}
-
-        fn disabled(&self) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn relay_sign_in(&self, _landed: &str) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn offers_agent_tools(&self, _plugin: &str) -> bool {
-            false
-        }
-
-        fn agent_environment(
-            &self,
-            _project: &std::path::Path,
-        ) -> std::collections::BTreeMap<String, String> {
-            Default::default()
-        }
-
-        fn call<'a>(
-            &'a self,
-            plugin: &'a str,
-            method: &'a str,
-            _params: Value,
-        ) -> super::super::plugins::Answer<'a, Value> {
-            let authed = self.signed_in.load(std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async move {
-                if plugin == "sikemux.aws" && method == "status" {
-                    Ok(json!({
-                        "configured": authed,
-                        "ok": authed,
-                        "authFailed": !authed,
-                        "message": null,
-                    }))
-                } else {
-                    Err(PluginFailure::new(
-                        plugin,
-                        FailureCategory::UnknownMethod,
-                        "unknown",
-                    ))
-                }
-            })
-        }
-
-        fn stream<'a>(
-            &'a self,
-            plugin: &'a str,
-            _method: &'a str,
-            _params: Value,
-            _sink: super::super::plugins::Sink,
-        ) -> super::super::plugins::Answer<'a, ()> {
-            Box::pin(async move {
-                Err(PluginFailure::new(
-                    plugin,
-                    FailureCategory::UnknownMethod,
-                    "unknown",
-                ))
-            })
-        }
-
-        fn agent_tools<'a>(&'a self, _remotes: &'a [String]) -> super::super::plugins::Listing<'a> {
-            Box::pin(async { Vec::new() })
-        }
-
-        fn gated(&self, _name: &str) -> Option<super::super::plugins::Gated> {
-            None
-        }
-
-        fn call_agent_tool<'a>(
-            &'a self,
-            plugin: &'a str,
-            _arguments: Value,
-        ) -> super::super::plugins::Answer<'a, Value> {
-            Box::pin(async move {
-                Err(PluginFailure::new(
-                    plugin,
-                    FailureCategory::UnknownMethod,
-                    "unknown",
-                ))
-            })
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn completing_connector_and_harness_sign_in_wakes_idle_sleeping_and_stopped_agents() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Duration;
-
-        use super::super::plugins::{Manifest, Provided};
-        use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
-        use super::super::{socket, ServerConfig};
-
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-
-        let manifest: Manifest = serde_json::from_value(json!({
-            "id": "sikemux.aws",
-            "name": "AWS",
-            "accountMethods": ["setDefaultAccount", "signIn"]
-        }))
-        .unwrap();
-        let fake = Box::leak(Box::new(FakeAwsPlugins {
-            manifest,
-            signed_in: AtomicBool::new(true),
-        }));
-        let config = ServerConfig {
-            data_dir: Some(dir.path().to_owned()),
-            plugins: Some(Provided(fake)),
-            ..ServerConfig::new(std::path::PathBuf::new())
-        };
-        let core = Core::built(config, socket::not_listening(), 0).unwrap();
-        let project = add_project(&core, AddProjectParams::at(repo))
-            .await
-            .unwrap();
-
-        for (id, asleep) in [("ulti", true), ("stopped-worker", false)] {
-            let draft = json!({
-                "id": id,
-                "provider": "claude",
-                "project": project.id,
-                "cwd": project.path,
-                "title": id,
-                "permissionMode": "auto",
-                "asleep": asleep,
-            });
-            core.workspaces()
-                .put_agent_draft(draft.as_object().cloned().unwrap())
-                .unwrap();
-        }
-
-        // Open an AWS sign-in card for sleeping @Ulti.
-        let request = HarnessRequest {
-            id: "1".into(),
-            method: "plugins.signin".into(),
-            params: json!({
-                "connectors": ["aws"],
-                "why": "refresh expired DatabaseAdministrator-680864288876 SSO session"
-            }),
-            agent_id: Some("ulti".into()),
-            project: project.path.to_string_lossy().into_owned(),
-        };
-        let shown = tool(&core, &request).await.unwrap();
-        assert_eq!(shown["shown"], json!(true));
-        assert!(waiting(&core, "ulti").is_some());
-
-        // A failed re-auth must mark the card Failed even if status still says signed in,
-        // and must NOT wake @Ulti.
-        let err = PluginFailure::new("sikemux.aws", FailureCategory::Auth, "SSO login cancelled");
-        moved(&core, "sikemux.aws", Some(&err));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Some((card, _)) = waiting(&core, "ulti") {
-                    if matches!(card.connectors[0].state, SignInState::Failed { .. }) {
-                        break;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("failed sign-in should mark card failed");
-        assert!(
-            super::super::messages::waiting_texts(&core, "ulti").is_empty(),
-            "failed sign-in must not wake agent"
-        );
-
-        // Now complete sign-in: card resolves and @Ulti gets an awaited Message (not a dropped Notice).
-        fake.signed_in.store(true, Ordering::SeqCst);
-        moved(&core, "sikemux.aws", None);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if waiting(&core, "ulti").is_none()
-                    && !super::super::messages::waiting_texts(&core, "ulti").is_empty()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("completed AWS sign-in must resolve card and queue wakeup for sleeping agent");
-
-        let ulti_mail = super::super::messages::waiting_texts(&core, "ulti");
-        assert!(
-            ulti_mail.iter().any(|text| {
-                text.contains("The person signed in to AWS")
-                    && text.contains("DatabaseAdministrator-680864288876")
-            }),
-            "expected AWS wakeup message for @Ulti, got: {ulti_mail:?}"
-        );
-
-        // Harness sign-in card on a stopped agent must also queue wakeup instead of failing/dropping.
-        let harness_card = SignInCard {
-            id: "harness-card-1".into(),
-            agent_id: "stopped-worker".into(),
-            name: "StoppedWorker".into(),
-            why: "run Codex worker".into(),
-            connectors: Vec::new(),
-            harnesses: vec![SignInHarness {
-                kind: "codex".into(),
-                name: "Codex".into(),
-                host_id: None,
-                host_name: None,
-                missing: false,
-                state: SignInState::Waiting,
-            }],
-            skipped: false,
-        };
-        chief::put_line(
-            &core,
-            "stopped-worker",
-            &format!("{KEY}{}", harness_card.id),
-            sikemux_fold::update::sign_in_notice(harness_card),
-        );
-        harness_moved(&core, "codex", None, false, SignInState::SignedIn);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if !super::super::messages::waiting_texts(&core, "stopped-worker").is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("completed harness sign-in must queue wakeup for stopped agent");
-
-        let worker_mail = super::super::messages::waiting_texts(&core, "stopped-worker");
-        assert!(
-            worker_mail
-                .iter()
-                .any(|text| text.contains("The person signed in to Codex")),
-            "expected Codex wakeup message, got: {worker_mail:?}"
-        );
-    }
-}
+#[path = "sign_in_asks_tests.rs"]
+mod tests;

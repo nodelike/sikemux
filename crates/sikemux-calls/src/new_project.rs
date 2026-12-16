@@ -12,8 +12,6 @@ pub struct CloneProjectParams {
     pub space: Option<String>,
 }
 
-/// The repository's own name in a git address, `app` for `git@host:team/app.git`; none for
-/// text that is not one.
 pub fn repo_name(url: &str) -> Option<String> {
     let url = url.trim();
     let scp = url

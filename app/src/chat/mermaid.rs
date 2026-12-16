@@ -78,6 +78,7 @@ pub(super) fn block(fence: Fence, running: bool, window: &mut Window, cx: &mut A
                     .tooltip(crate::ui::tooltip(fault)),
             )
         })
+        .children(fence.reply)
         .child(fence.copy);
     div()
         .id(ElementId::NamedChild(

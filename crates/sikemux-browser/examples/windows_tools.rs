@@ -230,6 +230,7 @@ input,button{font:inherit;padding:8px 12px}button{position:absolute;left:40px;to
             dim: 0.0,
             opacity: 1.0,
             bottom_radius: 0.0,
+            scale: 1.0,
         }
     }
 

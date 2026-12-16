@@ -338,8 +338,8 @@ pub(super) fn move_to(
         return Err(format!("#{id} is kept there already"));
     }
     let by_agent = by.agent.is_some();
-    let refused = super::org::refused(&state, project, &from_key, by_agent)
-        .or_else(|| super::org::refused(&state, project, &to_key, by_agent));
+    let refused = super::org::refused(core, &state, project, &from_key, id, by_agent)
+        .or_else(|| super::org::refused(core, &state, project, &to_key, id, by_agent));
     if let Some(refused) = refused {
         return Err(refused);
     }
@@ -350,7 +350,7 @@ pub(super) fn move_to(
         .unwrap_or(Store::Project);
     let across_org = to == Store::Org || from_store == Store::Org;
     let target = holding(&mut state, &to_key, to)?;
-    if target.len() >= MAX_ENTRIES {
+    if target.active_len() >= MAX_ENTRIES {
         return Err(format!(
             "That store already keeps {MAX_ENTRIES} rules and knowledge; retire some first"
         ));
@@ -584,7 +584,7 @@ pub(crate) fn can_take_in(core: &Core, project: &str, id: u64, to: Store) -> Res
     let Some(target) = state.held.get(&state.key_for(project, to)) else {
         return Ok(());
     };
-    if target.len() >= MAX_ENTRIES {
+    if target.active_len() >= MAX_ENTRIES {
         return Err(format!(
             "That store already keeps {MAX_ENTRIES} rules and knowledge; retire some first"
         ));
@@ -612,7 +612,7 @@ pub(crate) fn put_in(
     let mut state = core.memory().state.locked();
     let key = state.key_for(project, to);
     let target = holding(&mut state, &key, to)?;
-    if target.len() >= MAX_ENTRIES {
+    if target.active_len() >= MAX_ENTRIES {
         return Err(format!(
             "That store already keeps {MAX_ENTRIES} rules and knowledge; retire some first"
         ));

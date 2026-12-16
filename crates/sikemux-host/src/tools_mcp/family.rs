@@ -232,6 +232,29 @@ pub(super) fn named<'a>(
         .copied()
 }
 
+pub(super) fn infer_action<'a>(
+    members: &[(&'a str, &'a Tool)],
+    object: &serde_json::Map<String, Value>,
+) -> Option<(&'a str, &'a Tool)> {
+    if members.len() == 1 {
+        return members.first().copied();
+    }
+    if object.is_empty() {
+        return None;
+    }
+    let mut matched = None;
+    for &(action, tool) in members {
+        let settled = tool.settle(Value::Object(object.clone()));
+        if elsewhere(members, action, tool, &settled).is_none() && tool.validate(&settled).is_ok() {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some((action, tool));
+        }
+    }
+    matched
+}
+
 fn chosen<'a>(
     family: &Family,
     members: &[(&'a str, &'a Tool)],
@@ -253,12 +276,15 @@ fn chosen<'a>(
                 actions.join(", ")
             ))
         }
-        None => {
-            return Err(format!(
-                "'{ACTION}' is a required property: one of [{}]",
-                actions.join(", ")
-            ))
-        }
+        None => match members {
+            [(only, _)] => (*only).to_owned(),
+            _ => {
+                return Err(format!(
+                    "'{ACTION}' is a required property: one of [{}]",
+                    actions.join(", ")
+                ))
+            }
+        },
     };
     let Some((action, tool)) = named(&family.name, members, &asked) else {
         return Err(format!("'{asked}' is not one of [{}]", actions.join(", ")));

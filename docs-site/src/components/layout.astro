@@ -47,7 +47,8 @@ const alternateLocales = alternates.filter((alt) => alt.ogLocale && alt.ogLocale
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
-    {noindex ? <meta name="robots" content="noindex" /> : <link rel="canonical" href={canonical} />}
+    <meta name="robots" content={noindex ? "noindex" : "index, follow, max-snippet:-1, max-image-preview:large"} />
+    {!noindex && <link rel="canonical" href={canonical} />}
     {!noindex && markdownHref && <link rel="alternate" type="text/markdown" href={markdownHref} title="Markdown version" />}
     {!noindex && prevHref && <link rel="prev" href={prevHref} />}
     {!noindex && nextHref && <link rel="next" href={nextHref} />}

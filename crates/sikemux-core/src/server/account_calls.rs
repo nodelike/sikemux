@@ -12,7 +12,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::calls::{CallAsker, CallOption, CallOutcome, CallResult, PersonCall};
 use sikemux_view::chat::FailureKind as Why;
 
-use super::agent_accounts::{stranded, NamedAccount};
+use super::agent_accounts::{stranded, NamedAccount, Stranded};
 use super::chat_state::ChatParts;
 use super::person_calls::{self, Raise, ACCOUNT_REFUSED};
 use super::workspace_state::WorkspaceParts;
@@ -55,12 +55,13 @@ fn soon(core: &Arc<Core>) {
     });
 }
 
-/// One open call's account, project and chats, as its key holds them.
+/// One open call's account, project, chats and offered move targets.
 struct Asked {
     id: String,
     project: String,
     account: String,
     chats: BTreeSet<String>,
+    offered: BTreeSet<String>,
 }
 
 fn key(account: &str, chats: &BTreeSet<String>) -> String {
@@ -81,12 +82,17 @@ fn sync(core: &Core) {
     let mut wanted: HashMap<(String, String), (Why, NamedAccount, Vec<NamedAccount>)> =
         HashMap::new();
     let mut stopped: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
-    let held = stranded(core);
+    let all = stranded(core);
     let mut left = LEFT.locked();
     left.retain(|(account, chat)| {
-        (held.iter()).any(|held| held.account.id == *account && held.chats.contains(chat))
+        (all.iter()).any(|held| held.account.id == *account && held.chats.contains(chat))
     });
-    for held in held {
+    let active = active_stopped(&all, &left);
+    for held in &all {
+        let to = usable(&held.to, &active);
+        if held.why == Why::Limit && to.is_empty() {
+            continue;
+        }
         for chat in &held.chats {
             if left.contains(&(held.account.id.clone(), chat.clone())) {
                 continue;
@@ -99,29 +105,38 @@ fn sync(core: &Core) {
             stopped.entry(at.clone()).or_default().insert(chat.clone());
             wanted
                 .entry(at)
-                .or_insert_with(|| (held.why, held.account.clone(), held.to.clone()));
+                .or_insert_with(|| (held.why, held.account.clone(), to.clone()));
         }
     }
     drop(left);
     let asked: Vec<Asked> = (person_calls::raised_open(core).into_iter())
         .filter_map(|call| {
             let (account, chats) = parse(&person_calls::key_of(core, &call.id)?)?;
+            let offered = (call.options.iter())
+                .filter_map(|option| option.id.strip_prefix(MOVE).map(str::to_owned))
+                .collect();
             Some(Asked {
                 id: call.id,
                 project: call.project,
                 account,
                 chats,
+                offered,
             })
         })
         .collect();
     let mut kept = false;
     for call in asked {
         let at = (call.project.clone(), call.account.clone());
+        let offer_matches = same_offer(
+            &call.offered,
+            wanted.get(&at).map(|(_, _, to)| to.as_slice()),
+            &active,
+        );
         let now = stopped.entry(at).or_default();
         let still = (call.chats.iter())
             .filter(|chat| core.chats().running(chat).is_err() && core.names().get(chat).is_some());
         now.extend(still.cloned());
-        if *now != call.chats {
+        if *now != call.chats || !offer_matches {
             person_calls::set_outcome(core, &call.id, ended(CallResult::Withdrawn));
         } else {
             now.clear();
@@ -145,6 +160,40 @@ fn sync(core: &Core) {
         }
     }
     OPEN.store(u8::from(open || kept), Ordering::Release);
+}
+
+/// Accounts that still have at least one stopped chat the person has not left stopped.
+fn active_stopped(stopped: &[Stranded], left: &BTreeSet<(String, String)>) -> BTreeSet<String> {
+    (stopped.iter())
+        .filter(|held| {
+            (held.chats.iter()).any(|chat| !left.contains(&(held.account.id.clone(), chat.clone())))
+        })
+        .map(|held| held.account.id.clone())
+        .collect()
+}
+
+/// The accounts the chats could move to, leaving out those actively stopped themselves, as
+/// moving there would only stop them again.
+fn usable(to: &[NamedAccount], active: &BTreeSet<String>) -> Vec<NamedAccount> {
+    (to.iter())
+        .filter(|other| !active.contains(&other.id))
+        .cloned()
+        .collect()
+}
+
+/// Whether an open call's offered move targets still match the accounts currently usable.
+fn same_offer(
+    offered: &BTreeSet<String>,
+    wanted: Option<&[NamedAccount]>,
+    active: &BTreeSet<String>,
+) -> bool {
+    match wanted {
+        Some(to) => {
+            let offer: BTreeSet<&str> = to.iter().map(|other| other.id.as_str()).collect();
+            offer.len() == offered.len() && offered.iter().all(|id| offer.contains(id.as_str()))
+        }
+        None => offered.iter().all(|id| !active.contains(id)),
+    }
 }
 
 fn call_for(
@@ -323,11 +372,6 @@ fn ended(result: CallResult) -> CallOutcome {
     }
 }
 
-fn signed_in_by_hand(core: &Core, account: &str) -> bool {
-    let book = core.workspaces().accounts().unwrap_or_default();
-    (book.with_built_ins().profile(account)).is_some_and(|profile| by_hand(&profile.provider))
-}
-
 /// The person answered: the chats still on the refused account move or retry as they picked.
 pub(crate) async fn answered(core: &Arc<Core>, call: &PersonCall, key: &str) {
     let Some((account, chats)) = parse(key) else {
@@ -347,30 +391,118 @@ pub(crate) async fn answered(core: &Arc<Core>, call: &PersonCall, key: &str) {
     let moving_to = picked
         .as_deref()
         .and_then(|option| option.strip_prefix(MOVE));
+    let mut redraw = false;
     match (picked.as_deref(), moving_to) {
         (_, Some(to)) => {
-            for chat in chats {
-                if let Err(problem) = super::chat::move_to_account(core, chat, to).await {
-                    eprintln!("sikemux core: a stopped chat did not move accounts: {problem}");
+            let blocked = !chats.is_empty() && {
+                let all = stranded(core);
+                let left = LEFT.locked();
+                active_stopped(&all, &left).contains(to)
+            };
+            if blocked {
+                redraw = true;
+            } else {
+                for chat in chats {
+                    if let Err(problem) = super::chat::move_to_account(core, chat, to).await {
+                        eprintln!("sikemux core: a stopped chat did not move accounts: {problem}");
+                        redraw = true;
+                    }
                 }
             }
         }
         (Some(RETRY), None) => {
-            for chat in chats {
-                if let Ok(running) = core.chats().running(chat) {
-                    let _ = running.retry_failed();
-                }
-            }
+            let unretried = chats.into_iter().filter(|chat| {
+                (core.chats().running(chat)).map_or(true, |running| {
+                    !running.retry_waits.load(Ordering::Acquire) || running.retry_failed().is_err()
+                })
+            });
+            leave(&account, unretried);
         }
-        _ if signed_in_by_hand(core, &account) => {
-            let mut left = LEFT.locked();
-            left.extend(
-                chats
-                    .into_iter()
-                    .map(|chat| (account.clone(), chat.clone())),
-            );
-        }
-        _ => {}
+        _ => leave(&account, chats.into_iter()),
     }
     person_calls::set_outcome(core, &call.id, ended(CallResult::Heard));
+    if redraw {
+        soon(core);
+    }
+}
+
+/// The chats stay stopped without being asked about again, until their stop is over.
+fn leave<'a>(account: &str, chats: impl Iterator<Item = &'a String>) {
+    let mut left = LEFT.locked();
+    left.extend(chats.map(|chat| (account.to_owned(), chat.clone())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(id: &str) -> NamedAccount {
+        NamedAccount {
+            id: id.to_owned(),
+            label: id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_chat_is_not_offered_an_account_that_is_stopped_too() {
+        let stopped = vec![
+            Stranded {
+                account: account("vikas"),
+                why: Why::Payment,
+                chats: vec!["chief".to_owned()],
+                to: vec![account("ankit"), account("spare")],
+            },
+            Stranded {
+                account: account("ankit"),
+                why: Why::Payment,
+                chats: vec!["other".to_owned()],
+                to: vec![account("vikas"), account("spare")],
+            },
+        ];
+        let active = active_stopped(&stopped, &BTreeSet::new());
+        let to = usable(&stopped[0].to, &active);
+        assert_eq!(
+            to.iter().map(|to| to.id.as_str()).collect::<Vec<_>>(),
+            ["spare"]
+        );
+    }
+
+    #[test]
+    fn an_account_with_only_left_chats_is_offered_again() {
+        let stopped = vec![
+            Stranded {
+                account: account("vikas"),
+                why: Why::Payment,
+                chats: vec!["chief".to_owned()],
+                to: vec![account("ankit"), account("spare")],
+            },
+            Stranded {
+                account: account("ankit"),
+                why: Why::Payment,
+                chats: vec!["old".to_owned()],
+                to: vec![account("vikas"), account("spare")],
+            },
+        ];
+        let left = BTreeSet::from([("ankit".to_owned(), "old".to_owned())]);
+        let active = active_stopped(&stopped, &left);
+        let to = usable(&stopped[0].to, &active);
+        assert_eq!(
+            to.iter().map(|to| to.id.as_str()).collect::<Vec<_>>(),
+            ["ankit", "spare"]
+        );
+    }
+
+    #[test]
+    fn open_call_redraws_when_an_offered_account_stops() {
+        let offered = BTreeSet::from(["ankit".to_owned(), "spare".to_owned()]);
+        let active = BTreeSet::from(["ankit".to_owned()]);
+        assert!(!same_offer(&offered, Some(&[account("spare")]), &active));
+        assert!(same_offer(
+            &offered,
+            Some(&[account("spare"), account("ankit")]),
+            &BTreeSet::new(),
+        ));
+        assert!(!same_offer(&offered, None, &active));
+        assert!(same_offer(&offered, None, &BTreeSet::new()));
+    }
 }

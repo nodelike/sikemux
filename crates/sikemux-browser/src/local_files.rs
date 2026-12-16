@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sikemux_process::sync::Locked;
@@ -17,6 +18,13 @@ use sikemux_base::http::{content_type, parse_range, percent_decode};
 /// How many files and folders may be shown at once. Shares no tab shows are let go first.
 const MAX_SHARES: usize = 64;
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
+
+/// Whether the app is dark, which a Markdown write-up with no theme of its own is served in.
+static DARK_PAGES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_dark_pages(dark: bool) {
+    DARK_PAGES.store(dark, Ordering::Relaxed);
+}
 
 /// An in-memory page served over loopback until dropped.
 pub struct TemporaryPage {
@@ -72,8 +80,8 @@ impl LocalFiles {
     ) -> Result<String, String> {
         let resolved = if path.exists() {
             path.to_path_buf()
-        } else if let Some((id, dir)) = sikemux_base::pages::page_id_of(path).zip(path.parent()) {
-            sikemux_base::pages::page_file(dir, id).unwrap_or_else(|| path.to_path_buf())
+        } else if let Some((id, dir)) = sikemux_pages::page_id_of(path).zip(path.parent()) {
+            sikemux_pages::page_file(dir, id).unwrap_or_else(|| path.to_path_buf())
         } else {
             path.to_path_buf()
         };
@@ -124,7 +132,7 @@ impl LocalFiles {
         if name.starts_with('.') {
             return Err("hidden files are not shown in a tab".into());
         }
-        let only = (sikemux_base::pages::page_id_of(&path).is_some() || !serves_its_folder(&root))
+        let only = (sikemux_pages::page_id_of(&path).is_some() || !serves_its_folder(&root))
             .then(|| path.clone());
         let media = media.and_then(|media| {
             let name = media.file_name()?.to_string_lossy().into_owned();
@@ -311,7 +319,7 @@ fn is_broad(folder: &Path) -> bool {
     else {
         return true;
     };
-    let temporary = sikemux_process::files::real_path(std::env::temp_dir()).ok();
+    let temporary = sikemux_process::files::temp_roots_for(None);
     folder.parent().is_none()
         || home.starts_with(folder)
         || CATCH_ALL_FOLDERS
@@ -320,7 +328,7 @@ fn is_broad(folder: &Path) -> bool {
         || TEMPORARY_FOLDERS
             .iter()
             .any(|path| Path::new(path) == folder)
-        || temporary.is_some_and(|temporary| temporary == folder)
+        || temporary.iter().any(|temp| temp == folder)
 }
 
 const CATCH_ALL_FOLDERS: &[&str] = &[
@@ -333,7 +341,7 @@ const CATCH_ALL_FOLDERS: &[&str] = &[
     "Pictures",
     "Public",
 ];
-const TEMPORARY_FOLDERS: &[&str] = &["/private/tmp", "/private/var/folders"];
+const TEMPORARY_FOLDERS: &[&str] = &["/tmp", "/private/tmp", "/private/var/folders"];
 
 #[derive(Clone)]
 struct Folder {
@@ -374,17 +382,17 @@ impl Folder {
         let answer = self.answer(&request);
         match answer {
             Answer::File(path) => {
-                if sikemux_base::pages::is_compressed_page(&path) {
-                    if let Ok(html) = sikemux_base::pages::read_file_html(&path) {
-                        return send_bytes(
-                            &mut stream,
-                            html.as_bytes(),
-                            "text/html; charset=utf-8",
-                            request.range,
-                            head_only,
-                        )
-                        .await;
-                    }
+                if let Some(html) = page_html(&path) {
+                    let dark = DARK_PAGES.load(Ordering::Relaxed);
+                    let html = sikemux_pages::markdown_in_theme(&html, dark).unwrap_or(html);
+                    return send_bytes(
+                        &mut stream,
+                        html.as_bytes(),
+                        "text/html; charset=utf-8",
+                        request.range,
+                        head_only,
+                    )
+                    .await;
                 }
                 send_file(&mut stream, &path, request.range, head_only).await
             }
@@ -460,8 +468,8 @@ impl Folder {
             .then(|| {
                 let direct = self.root.join(&relative);
                 sikemux_process::files::real_path(&direct).ok().or_else(|| {
-                    let id = sikemux_base::pages::page_id_of(&direct)?;
-                    let resolved = sikemux_base::pages::page_file(&self.root, id)?;
+                    let id = sikemux_pages::page_id_of(&direct)?;
+                    let resolved = sikemux_pages::page_file(&self.root, id)?;
                     sikemux_process::files::real_path(&resolved).ok()
                 })
             })
@@ -470,8 +478,8 @@ impl Folder {
             found.starts_with(&self.root)
                 && self.only.as_ref().is_none_or(|only| {
                     only == found
-                        || sikemux_base::pages::page_id_of(only)
-                            .is_some_and(|id| sikemux_base::pages::page_id_of(found) == Some(id))
+                        || sikemux_pages::page_id_of(only)
+                            .is_some_and(|id| sikemux_pages::page_id_of(found) == Some(id))
                 })
         });
         let found = found.or_else(|| {
@@ -497,6 +505,27 @@ impl Folder {
 }
 
 /// The request path as folder names under the root, refusing `..`, hidden names and anything undecodable.
+/// A kept page, or a plain `.html` Markdown write-up, read whole so it can be themed.
+fn page_html(path: &Path) -> Option<String> {
+    if sikemux_pages::is_compressed_page(path) {
+        return sikemux_pages::read_file_html(path).ok();
+    }
+    let html = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !html {
+        return None;
+    }
+    let mut head = Vec::with_capacity(4096);
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut head)
+        .ok()?;
+    let marked = String::from_utf8_lossy(&head).contains("<style id=\"sikemux-md\">");
+    marked.then(|| std::fs::read_to_string(path).ok()).flatten()
+}
+
 fn safe_relative(rest: &str) -> Option<PathBuf> {
     let mut relative = PathBuf::new();
     for segment in rest.split('/').filter(|segment| !segment.is_empty()) {
@@ -687,199 +716,5 @@ fn response_head(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn folder() -> (tempfile::TempDir, Folder) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = sikemux_process::files::real_path(dir.path()).unwrap();
-        std::fs::write(root.join("index.html"), "<h1>hi</h1>").unwrap();
-        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
-        std::fs::create_dir(root.join("assets")).unwrap();
-        std::fs::write(root.join("assets/app one.js"), "1").unwrap();
-        let folder = Folder {
-            root,
-            only: None,
-            memory: None,
-            media: None,
-            written_in: None,
-            token: "t0k".into(),
-            port: 4000,
-        };
-        (dir, folder)
-    }
-
-    fn get(folder: &Folder, target: &str) -> Answer {
-        folder.answer(&Request::parse(&format!(
-            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n"
-        )))
-    }
-
-    #[test]
-    fn files_under_the_token_are_served_and_folders_fall_back_to_index() {
-        let (_dir, folder) = folder();
-        let root = folder.root.clone();
-        assert_eq!(get(&folder, "/t0k/"), Answer::File(root.join("index.html")));
-        assert_eq!(
-            get(&folder, "/t0k/index.html?v=2#top"),
-            Answer::File(root.join("index.html"))
-        );
-        assert_eq!(
-            get(&folder, "/t0k/assets/app%20one.js"),
-            Answer::File(root.join("assets/app one.js"))
-        );
-        assert_eq!(get(&folder, "/t0k"), Answer::Redirect("/t0k/".into()));
-        assert_eq!(
-            get(&folder, "/t0k/assets"),
-            Answer::Redirect("/t0k/assets/".into())
-        );
-        assert_eq!(get(&folder, "/t0k/assets/"), Answer::Refused(404));
-    }
-
-    #[test]
-    fn a_file_shown_alone_serves_nothing_beside_it() {
-        let (_dir, mut folder) = folder();
-        let page = folder.root.join("index.html");
-        folder.only = Some(page.clone());
-        assert_eq!(get(&folder, "/t0k/index.html"), Answer::File(page));
-        assert_eq!(get(&folder, "/t0k/"), Answer::Refused(404));
-        assert_eq!(
-            get(&folder, "/t0k/assets/app%20one.js"),
-            Answer::Refused(404)
-        );
-    }
-
-    #[test]
-    fn nothing_outside_the_folder_or_hidden_is_served() {
-        let (_dir, folder) = folder();
-        for target in [
-            "/index.html",
-            "/other/index.html",
-            "/t0kx/index.html",
-            "/t0k/../t0k/index.html",
-            "/t0k/%2e%2e/etc/passwd",
-            "/t0k/..%2Fetc%2Fpasswd",
-            "/t0k/.env",
-            "/t0k/%2Eenv",
-            "/t0k/assets/%ZZ",
-            "/t0k/missing.html",
-        ] {
-            assert_eq!(get(&folder, target), Answer::Refused(404), "{target}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symlink_out_of_the_folder_is_refused() {
-        let (_dir, folder) = folder();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("secret.txt"), "x").unwrap();
-        std::os::unix::fs::symlink(outside.path(), folder.root.join("link")).unwrap();
-        assert_eq!(get(&folder, "/t0k/link/secret.txt"), Answer::Refused(404));
-    }
-
-    #[test]
-    fn other_hosts_and_methods_are_refused() {
-        let (_dir, folder) = folder();
-        let rebound = Request::parse("GET /t0k/ HTTP/1.1\r\nHost: evil.test:4000\r\n\r\n");
-        assert_eq!(folder.answer(&rebound), Answer::Refused(403));
-        let hostless = Request::parse("GET /t0k/ HTTP/1.1\r\n\r\n");
-        assert_eq!(folder.answer(&hostless), Answer::Refused(403));
-        let post = Request::parse("POST /t0k/ HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n");
-        assert_eq!(folder.answer(&post), Answer::Refused(405));
-        let localhost = Request::parse("GET /t0k/ HTTP/1.1\r\nHost: LOCALHOST:4000\r\n\r\n");
-        assert_eq!(
-            folder.answer(&localhost),
-            Answer::File(folder.root.join("index.html"))
-        );
-    }
-
-    #[test]
-    fn only_a_project_serves_the_files_beside_a_page() {
-        let home = sikemux_process::files::real_path(std::env::var("HOME").unwrap()).unwrap();
-        assert!(!serves_its_folder(Path::new("/")));
-        assert!(!serves_its_folder(&home));
-        assert!(!serves_its_folder(&home.join("Downloads")));
-        assert!(!serves_its_folder(&home.join("Downloads/site")));
-        assert!(!serves_its_folder(&home.join("site-without-git")));
-        let downloads = tempfile::tempdir().unwrap();
-        let repo = sikemux_process::files::real_path(downloads.path())
-            .unwrap()
-            .join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir(repo.join("docs")).unwrap();
-        assert!(!serves_its_folder(
-            &sikemux_process::files::real_path(downloads.path()).unwrap()
-        ));
-        assert!(serves_its_folder(&repo.join("docs")));
-    }
-
-    #[tokio::test]
-    async fn a_shared_file_is_fetched_over_loopback() {
-        let (dir, _) = folder();
-        let files = LocalFiles::default();
-        let url = files
-            .url_for(&dir.path().join("assets/app one.js"))
-            .unwrap();
-        assert!(url.starts_with("http://127.0.0.1:"), "{url}");
-        assert!(
-            url.ends_with("/app%20one.js") || url.ends_with("/app one.js"),
-            "{url}"
-        );
-        let parsed = Url::parse(&url).unwrap();
-        let port = parsed.port().unwrap();
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-\r\n\r\n",
-            parsed.path()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 206"), "{response}");
-        assert!(
-            response.contains("Content-Range: bytes 0-0/1"),
-            "{response}"
-        );
-        assert!(response.ends_with("\r\n\r\n1"), "{response}");
-        let folder_page = files.url_for(dir.path()).unwrap();
-        assert!(folder_page.ends_with("/index.html"), "{folder_page}");
-        assert!(files.url_for(&dir.path().join("assets")).is_err());
-        assert!(files.url_for(&dir.path().join(".env")).is_err());
-        assert!(files.url_for(&dir.path().join("nope.html")).is_err());
-    }
-
-    #[tokio::test]
-    async fn compressed_pages_are_decompressed_over_loopback() {
-        let dir = tempfile::tempdir().unwrap();
-        let pages = dir.path().join("pages");
-        let source = dir.path().join("card.html");
-        std::fs::write(&source, "<!doctype html><p>zstd page</p>").unwrap();
-        let published = sikemux_base::pages::publish(&pages, &source, "Card").unwrap();
-        let zst_path = sikemux_base::pages::compressed_file(&pages, &published.id);
-        let legacy_path = sikemux_base::pages::plain_file(&pages, &published.id);
-        assert!(zst_path.is_file());
-        assert!(!legacy_path.exists());
-
-        let files = LocalFiles::default();
-        // Opening via legacy `.html` path resolves transparently to `.html.zst`.
-        let url = files.page_url(&legacy_path, None, None).unwrap();
-        let parsed = Url::parse(&url).unwrap();
-        let port = parsed.port().unwrap();
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
-            parsed.path()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(
-            response.contains("Content-Type: text/html; charset=utf-8"),
-            "{response}"
-        );
-        assert!(!response.contains("id=\"sikemux-theme\""), "{response}");
-        assert!(response.contains("<p>zstd page</p>"), "{response}");
-    }
-}
+#[path = "local_files_tests.rs"]
+mod tests;

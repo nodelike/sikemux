@@ -510,9 +510,9 @@ pub(super) fn meter(
 ) -> Div {
     let reading = reading(host, kind, short, t);
     let (key, glyph) = match kind {
-        HostAlertKind::Cpu => (t!("CPU"), Icon::Activity),
-        HostAlertKind::Memory => (t!("Mem"), Icon::Stack),
-        _ => (t!("Disk"), Icon::Database),
+        HostAlertKind::Cpu => (t!("CPU"), Icon::Cpu),
+        HostAlertKind::Memory => (t!("Mem"), Icon::MemoryStick),
+        _ => (t!("Disk"), Icon::HardDrive),
     };
     let lit = reading.tint.unwrap_or(ink(t, 0.62));
     let percent = reading
@@ -643,9 +643,9 @@ fn table(
     let heads = [
         (t!("Host"), None),
         (t!("Status"), None),
-        (t!("CPU"), Some(Icon::Activity)),
-        (t!("Memory"), Some(Icon::Stack)),
-        (t!("Disk"), Some(Icon::Database)),
+        (t!("CPU"), Some(Icon::Cpu)),
+        (t!("Memory"), Some(Icon::MemoryStick)),
+        (t!("Disk"), Some(Icon::HardDrive)),
         (t!("Agents"), Some(Icon::Agent)),
     ];
     div()

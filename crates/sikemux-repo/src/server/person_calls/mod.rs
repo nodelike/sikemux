@@ -26,7 +26,8 @@ use sikemux_process::sync::Locked;
 use sikemux_view::attention::AttentionLane;
 use sikemux_view::calls::{
     CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallForwarded, CallOption,
-    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
+    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, CallWork, PersonCall,
+    SnoozeCallParams,
 };
 use sikemux_view::playbook::GraduationCandidate;
 use sikemux_view::teammates::Teammate;
@@ -202,6 +203,7 @@ impl Raise {
             lane: AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: false,
+            work: None,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -264,6 +266,8 @@ pub const ORG_WAITING: &str = "org-waiting:";
 pub const TEAMMATE_TRUST: &str = "teammate-trust:";
 /// The start of the key of a call Sikemux raises for an artifact, chat, or screenshot shared by a teammate.
 pub const TEAMMATE_SHARE: &str = "teammate-share:";
+/// The start of the key of a call Sikemux raises for a work request from a teammate.
+pub const TEAMMATE_WORK_REQUEST: &str = "teammate-work-request:";
 
 /// The open calls of `project` raised with a key starting `prefix`, by id, with their keys.
 pub fn open_keyed(core: &Core, project: &str, prefix: &str) -> Vec<(String, String)> {
@@ -1502,7 +1506,14 @@ pub fn shown(core: &Core) -> Vec<PersonCall> {
     let chiefs = (core.repo_above().chief_all)(core);
     let mut calls = core.person_calls().shown();
     for call in &mut calls {
-        call.headline = sikemux_fold::first_words(&call.question);
+        let asked_for = (call.work.as_ref())
+            .and(call.title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        call.headline = match asked_for {
+            Some(title) => title.to_owned(),
+            None => sikemux_fold::first_words(&call.question),
+        };
         for (ix, option) in call.options.iter_mut().enumerate() {
             let clean = sikemux_view::calls::strip_option_prefix(ix, &option.label);
             if clean.len() != option.label.len() {
@@ -1655,7 +1666,8 @@ pub fn mark_returned(core: &Core, id: &str, org: &str, by: Teammate) -> CoreResu
     Ok(true)
 }
 
-/// An artifact, chat snapshot, or screenshot shared by a teammate, surfaced as a Look ask.
+/// An artifact, chat snapshot, or screenshot shared by a teammate, surfaced as a Look ask; or,
+/// with `work`, what a teammate did with a work request, which has no page to open.
 pub struct TeammateShare {
     pub project: String,
     pub item_id: String,
@@ -1663,6 +1675,7 @@ pub struct TeammateShare {
     pub question: String,
     pub from_person: Teammate,
     pub from_note: Option<String>,
+    pub work: Option<CallWork>,
 }
 
 /// Raises a teammate share ask, deduplicated by `item_id`.
@@ -1694,7 +1707,7 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             from_note: share.from_note.clone(),
             forwarded: None,
             returned_by: None,
-            page: Some(CallPage {
+            page: share.work.is_none().then_some(CallPage {
                 id: share.item_id,
                 title: share.title,
             }),
@@ -1730,6 +1743,7 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             lane: AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: false,
+            work: share.work,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -1779,6 +1793,122 @@ pub fn settle_teammate_share(core: &Core, item_id: &str, result: CallResult) -> 
     }
     calls.changed(core);
     true
+}
+
+/// A work request from a teammate, surfaced in Story Deck for Research / Build / Discard triage.
+pub struct TeammateWorkRequest {
+    pub project: String,
+    pub request_id: String,
+    pub title: String,
+    pub question: String,
+    pub details: Option<String>,
+    pub from_person: Teammate,
+    pub from_note: Option<String>,
+    pub from_agent: Option<String>,
+    pub pages: Vec<CallPage>,
+    pub files: Vec<String>,
+}
+
+/// Raises a teammate work-request triage ask, deduplicated by `request_id`.
+pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> String {
+    let calls = core.person_calls();
+    let key = format!("{TEAMMATE_WORK_REQUEST}{}", req.request_id);
+    let (id, newly_raised) = {
+        let mut book = calls.book.locked();
+        if let Some(existing) = book.iter().find(|kept| {
+            kept.call.state == CallState::Open && kept.key.as_deref() == Some(key.as_str())
+        }) {
+            return existing.call.id.clone();
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mut pages = req.pages.into_iter();
+        let page = pages.next();
+        let more_pages: Vec<CallPage> = pages.collect();
+        let call = PersonCall {
+            id: id.clone(),
+            project: req.project,
+            can_hand_back: false,
+            title: Some(req.title),
+            asker: CallAsker {
+                agent_id: String::new(),
+                name: req.from_person.name.clone(),
+                cli: String::new(),
+                chief: false,
+            },
+            joined: Vec::new(),
+            about: None,
+            from_person: Some(req.from_person),
+            from_note: req.from_note,
+            forwarded: None,
+            returned_by: None,
+            page,
+            more_pages,
+            shown_in: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            question: req.question,
+            headline: String::new(),
+            context: req.details,
+            assumption: None,
+            options: vec![
+                CallOption {
+                    id: "research".to_owned(),
+                    label: "Research".to_owned(),
+                    detail: Some("Create a task and ask @Chief to research this".to_owned()),
+                    picture: None,
+                },
+                CallOption {
+                    id: "build".to_owned(),
+                    label: "Build".to_owned(),
+                    detail: Some("Create a task and ask @Chief to build this".to_owned()),
+                    picture: None,
+                },
+                CallOption {
+                    id: "discard".to_owned(),
+                    label: "Discard".to_owned(),
+                    detail: Some("Decline and notify the sender".to_owned()),
+                    picture: None,
+                },
+            ],
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            opened: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            multi: false,
+            raised_at: epoch_ms(),
+            state: CallState::Open,
+            snoozed_until: None,
+            answer: None,
+            outcome: None,
+            proof: None,
+            lane: AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
+            work: Some(CallWork::Request {
+                files: req.files,
+                from_agent: req.from_agent,
+            }),
+        };
+        let raised = Entry::Raised {
+            call: Box::new(call.clone()),
+            source: Source::Raised,
+            also: Vec::new(),
+            key: Some(key),
+            yes: None,
+        };
+        calls.write(&mut book, raised);
+        (id, call)
+    };
+    let now = epoch_ms();
+    let taste_today = taste_answered_today(core, now);
+    core.attention()
+        .note_if_batched(&newly_raised, taste_today, now);
+    calls.changed(core);
+    id
 }
 
 /// Raises a call received from a teammate on the receiver's Story Deck.
@@ -2012,6 +2142,7 @@ mod tests {
             lane: sikemux_view::attention::AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: false,
+            work: None,
         }
     }
 

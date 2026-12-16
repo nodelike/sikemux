@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::base::Button as BaseButton;
@@ -11,7 +11,6 @@ use gpui_kit::{
     IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Window,
 };
-use sikemux_agents::git::status::DiscoveredRepo;
 use sikemux_calls::call;
 use sikemux_calls::git::call as git_call;
 use sikemux_calls::playbook::PlaybookParams;
@@ -20,7 +19,8 @@ use sikemux_calls::tasks::{
     ProjectConfigRead, ProjectParams, RemoveTaskParams, SetCheckParams, Source, TaskView,
 };
 use sikemux_calls::workspace::UpdateProjectParams;
-use sikemux_corekit::tasks::config::{ConfigLoad, ProjectCheck, Stated};
+use sikemux_tasks::config::{ConfigLoad, ProjectCheck, Stated};
+use sikemux_view::git::DiscoveredRepo;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
 use sikemux_view::playbook::Playbook;
 use sikemux_view::prefs::PreferenceChange;
@@ -143,7 +143,7 @@ impl Workbench {
                 tab.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
                 self.parts.redraw_stage(cx);
             }
-            None => self.playbook_opens_on_memory = Some(folder.to_owned()),
+            None => self.playbook_opens_on = Some((folder.to_owned(), Tab::Memory)),
         }
     }
 
@@ -177,6 +177,18 @@ impl Workbench {
         let folders: Vec<String> = self.playbooks.keys().cloned().collect();
         for folder in folders {
             self.reload_playbook(&folder, cx);
+        }
+    }
+
+    /// Takes the Playbook of the project whose folder moved from `old` to `new` along: what
+    /// was read of it shows until it is read again, and its tab opens on the page it was on.
+    pub(crate) fn playbook_moved(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        if let Some(read) = self.playbooks.remove(old) {
+            self.playbooks.insert(new.to_owned(), read);
+            self.reload_playbook(new, cx);
+        }
+        if let Some(tab) = self.project_settings.remove(old) {
+            self.playbook_opens_on = Some((new.to_owned(), tab.tab));
         }
     }
 
@@ -439,39 +451,6 @@ impl Workbench {
         );
     }
 
-    pub(super) fn trust_config(&mut self, folder: &str, cx: &mut Context<Self>) {
-        let fingerprint = self
-            .project_settings
-            .get(folder)
-            .and_then(|s| s.config.as_ref())
-            .and_then(|c| match &c.load {
-                ConfigLoad::Valid { fingerprint, .. } => Some(fingerprint.clone()),
-                _ => None,
-            });
-        let Some(fingerprint) = fingerprint else {
-            return;
-        };
-        let asked = self.target().request_typed::<call::TrustProject>(
-            sikemux_calls::tasks::TrustProjectParams {
-                project: folder.to_owned(),
-                fingerprint,
-            },
-        );
-        let folder = folder.to_owned();
-        self.report(
-            asked,
-            t!("Could not trust sikemux.json"),
-            move |bench, _, cx| {
-                if let Some(cfg) = bench.settings_of(&folder).and_then(|s| s.config.as_mut()) {
-                    cfg.trusted = true;
-                }
-                bench.notify(toast::success(t!("sikemux.json trusted")), cx);
-                bench.parts.redraw_stage(cx);
-            },
-            cx,
-        );
-    }
-
     fn reload_repos(&self, folder: &str, cx: &mut Context<Self>) {
         let asked =
             self.target()
@@ -527,10 +506,12 @@ impl Workbench {
         ];
 
         let (space, spaces) = space_choice(self, folder, window, cx);
+        let tab = (self.playbook_opens_on.take_if(|(opens, _)| opens == folder))
+            .map_or(Tab::Overview, |(_, tab)| tab);
         self.project_settings.insert(
             folder.to_owned(),
             PlaybookTab {
-                tab: Tab::Overview,
+                tab,
                 pane_width: Rc::new(Cell::new(960.)),
                 scroll: ScrollHandle::new(),
                 filter,
@@ -560,12 +541,6 @@ impl Workbench {
                 _inputs: subs,
             },
         );
-        if self.playbook_opens_on_memory.as_deref() == Some(folder) {
-            self.playbook_opens_on_memory = None;
-            if let Some(tab) = self.project_settings.get_mut(folder) {
-                tab.tab = Tab::Memory;
-            }
-        }
         self.want_playbook(folder, cx);
         self.reload_config(folder, window, cx);
         self.reload_setup(folder, cx);
@@ -657,10 +632,57 @@ fn remake_space(
     bench.parts.redraw_stage(cx);
 }
 
-pub(super) fn inherited_profile_name(bench: &Workbench, folder: &str) -> String {
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+pub(super) fn inherited_profile(bench: &Workbench, folder: &str) -> (Option<String>, String) {
+    use sikemux_view::browser_profiles::ProfileSource;
+
+    let project = bench.project_at(folder);
+    if let Some(resolved) = project.and_then(|p| p.browser_profile.as_ref()) {
+        if resolved.source != ProfileSource::Playbook {
+            let parent = (resolved.source == ProfileSource::ParentProject)
+                .then(|| resolved.source_label.clone())
+                .flatten();
+            return (parent, resolved.profile.name.clone());
+        }
+    }
+
+    if let Some(view) = bench.shown() {
+        if !project.is_some_and(|p| p.space_home) {
+            let target = normalize_lexical(Path::new(folder));
+            for ancestor in target.ancestors().skip(1) {
+                if let Some(parent) = view.workspace.projects.iter().find(|candidate| {
+                    !candidate.space_home
+                        && normalize_lexical(&candidate.path) == ancestor
+                        && candidate
+                            .browser_profile
+                            .as_ref()
+                            .is_some_and(|r| r.source == ProfileSource::Playbook)
+                }) {
+                    if let Some(resolved) = parent.browser_profile.as_ref() {
+                        return (Some(parent.name.clone()), resolved.profile.name.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let profiles = bench.browser_profiles();
-    bench
-        .project_at(folder)
+    let name = project
         .and_then(|p| p.space.as_deref())
         .and_then(|sid| {
             bench
@@ -670,7 +692,8 @@ pub(super) fn inherited_profile_name(bench: &Workbench, folder: &str) -> String 
         .and_then(|space| space.browser_profile.as_deref())
         .and_then(|pid| profiles.iter().find(|p| p.id == pid))
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| bench.global_default_browser_profile().name)
+        .unwrap_or_else(|| bench.global_default_browser_profile().name);
+    (None, name)
 }
 
 pub fn pane(

@@ -22,10 +22,8 @@ use super::checks::CiCard;
 use super::codehost::ci::Shown;
 use super::codehost::repo::FailedJob;
 use super::listed::Listed;
-use super::trust_ask::TrustAsk;
 use super::{Core, CoreResult};
 use crate::cli::protocol::HarnessRequest;
-use crate::tasks::config::ConfigLoad;
 use sikemux_view::calls::PersonCall;
 
 /// A webhook of this host just made, and where senders post to it.
@@ -51,7 +49,6 @@ type Doing<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// A note on its way to an agent: what the agent's side answered, or why it could not be given.
 type Told<'a> = Doing<'a, Result<Value, String>>;
 type Note = for<'a> fn(&'a Arc<Core>, String, String) -> Told<'a>;
-type Trusted = for<'a> fn(&'a Arc<Core>, &'a Path, Option<&'a str>) -> Doing<'a, bool>;
 type Done<'a> = Doing<'a, Result<(), String>>;
 type Settings =
     for<'a> fn(&'a Arc<Core>, BoardSettingsParams) -> Doing<'a, Result<ProjectBoard, String>>;
@@ -108,8 +105,6 @@ pub struct RepoAbove {
     pub board_agent_result: fn(&Core, &str) -> Option<String>,
     /// The test results of the project's modules, as its tasks left them.
     pub tasks_module_tests: for<'a> fn(&'a Arc<Core>, String) -> Doing<'a, CoreResult<Value>>,
-    /// Whether the project's file is trusted to run its commands for the agent.
-    pub tasks_config_trusted: Trusted,
     /// Starts the agent's chat again in the checkout it was just given.
     pub launching_start_agent: for<'a> fn(&'a Arc<Core>, &'a str) -> Doing<'a, CoreResult<()>>,
     /// How many terminals run now, the spare ones aside.
@@ -118,11 +113,6 @@ pub struct RepoAbove {
     pub harness_running_in: fn(&Core, &Path) -> Option<String>,
     /// Notes an event in the host's history.
     pub host_note: fn(&Core, HostEventKind),
-    /// What the person must trust before the project's file runs its commands, if anything.
-    pub tasks_config_needs: fn(&Core, &ConfigLoad) -> Option<TrustAsk>,
-    /// Asks the person to trust the commands, and says whether they did.
-    pub tasks_ask_person:
-        for<'a> fn(&'a Arc<Core>, &'a str, TrustAsk, Option<&'a str>) -> Doing<'a, bool>,
     /// Finds a saved session, of the agent kind when given, among every project's.
     pub saved_locate: fn(&Core, &str, Option<&str>) -> Result<Saved, String>,
     /// The repositories whose CI a trigger waits on.
@@ -170,6 +160,9 @@ pub struct RepoAbove {
     pub memory_call_answered: fn(&Arc<Core>, &PersonCall, &str),
     /// The person allowed or declined a teammate's first ask request, keyed `key`.
     pub teammate_trust_call_answered: fn(&Arc<Core>, &PersonCall, &str),
+    /// The person triaged a teammate's work request (Research / Build / Discard), keyed `key`.
+    pub teammate_work_request_answered:
+        for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str, Option<String>) -> Doing<'a, ()>,
     /// Flags narrowly anchored memory entries whose files changed in a landed diff.
     pub memory_land_diff: fn(&Core, &str, &[String], &str),
     /// Delivers a teammate's answer or Send-back action for a forwarded ask back to the sender's host.
@@ -178,7 +171,7 @@ pub struct RepoAbove {
         String,
         String,
         String,
-        sikemux_corekit::peer::ForwardedAskAction,
+        sikemux_accounts::peer::ForwardedAskAction,
     ) -> Done<'a>,
     /// Notifies a teammate's host that a forwarded ask was reclaimed or settled on the sender's host.
     pub peer_cancel_forwarded_ask: fn(&Arc<Core>, String, String, String),

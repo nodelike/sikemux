@@ -1,26 +1,18 @@
 use reqwest::StatusCode;
 use serde_json::Value;
+use sikemux_plugin_api::http;
 use sikemux_plugin_api::json::at;
-use sikemux_plugin_api::{http, Service, ServiceError};
 
-pub struct GooglePlay;
-
-impl Service for GooglePlay {
-    const ID: &'static str = "googleplay";
-    const NAME: &'static str = "Google Play";
-
+sikemux_plugin_api::service!(GooglePlay(PlayError, PlayResult) {
+    id: "googleplay",
+    name: "Google Play",
     fn refused(status: StatusCode, body: &[u8], spent: Option<u64>) -> PlayError {
         refused(status, body, spent)
     }
-}
-
-pub type PlayError = ServiceError<GooglePlay>;
-pub type PlayResult<T> = Result<T, PlayError>;
+});
 
 const DRAFT_APP: &str = "Only releases with status draft may be created on draft app";
 
-/// Google answers `{"error": {"message": …}}` from the API and
-/// `{"error": "…", "error_description": …}` from its token endpoint.
 fn refused(status: StatusCode, body: &[u8], spent: Option<u64>) -> PlayError {
     let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let error = at(&body, "/error");

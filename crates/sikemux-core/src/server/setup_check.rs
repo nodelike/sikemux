@@ -21,7 +21,7 @@ use super::kept::Kept;
 use super::parts::Parts;
 use super::ports::{self, blocks::BLOCK, checkout};
 use super::worktree;
-use super::{tasks, Core, CoreResult};
+use super::{Core, CoreResult};
 use crate::git::Git;
 use crate::tasks::config::{self, ConfigLoad, ProjectCheck, ProjectConfig, Stated};
 pub use sikemux_calls::setup::{Outcome, SetupParams, SetupRun, SetupState, SetupStep, StepKind};
@@ -64,6 +64,44 @@ impl Setups {
         };
         if let Some(save) = save {
             save.write_async().await;
+        }
+    }
+
+    pub(crate) fn rename_project(
+        &self,
+        old_root: &Path,
+        new_root: &Path,
+        old_worktrees: &Path,
+        new_worktrees: &Path,
+    ) {
+        let rebase = |text: &str| {
+            sikemux_process::files::rebase_project_path(
+                Path::new(text),
+                old_root,
+                new_root,
+                old_worktrees,
+                new_worktrees,
+            )
+            .map(|rebased| rebased.to_string_lossy().into_owned())
+        };
+        let save = {
+            let mut book = self.book.locked();
+            let mut changed = false;
+            let entries: Vec<_> = std::mem::take(&mut book.runs).into_iter().collect();
+            for (project, run) in entries {
+                let next = match rebase(&project) {
+                    Some(next) => {
+                        changed = true;
+                        next
+                    }
+                    None => project,
+                };
+                book.runs.insert(next, run);
+            }
+            changed.then(|| self.kept.prepare(&*book)).flatten()
+        };
+        if let Some(save) = save {
+            save.write_blocking();
         }
     }
 }
@@ -113,13 +151,8 @@ pub(crate) fn proved(core: &Core, project: &str) -> bool {
     state_of(core, project).proved()
 }
 
-/// Checks the project's setup on two fresh checkouts, asking the person to trust its
-/// `sikemux.json` first when they have not, on behalf of `agent_id`.
-pub(crate) async fn check(
-    core: &Arc<Core>,
-    project: &str,
-    agent_id: Option<&str>,
-) -> CoreResult<SetupRun> {
+/// Checks the project's setup on two fresh checkouts.
+pub(crate) async fn check(core: &Arc<Core>, project: &str) -> CoreResult<SetupRun> {
     let folder = PathBuf::from(project);
     let load = {
         let folder = folder.clone();
@@ -136,9 +169,6 @@ pub(crate) async fn check(
             return Err("the project has no sikemux.json to check yet".into())
         }
     };
-    if !tasks::config_trusted(core, &folder, agent_id).await {
-        return Err("sikemux.json was not trusted, so its steps did not run".into());
-    }
     let project = key(project);
     let project = project.as_str();
     {

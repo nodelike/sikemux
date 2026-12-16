@@ -121,13 +121,13 @@ impl Chat {
             }
             let batch = chat.feed.take_queued(None);
             if !batch.is_empty() {
-                send(&chat, batch);
+                send(&chat, batch, false);
             }
         });
     }
 }
 
-fn send(chat: &Chat, batch: Vec<Queued>) {
+fn send(chat: &Chat, batch: Vec<Queued>, shown: bool) {
     let message_id = batch.first().map(|message| message.id.clone());
     let (text, paths, context, whose) = combine(batch);
     let _ = chat.send(ChatCommand::Prompt {
@@ -135,7 +135,7 @@ fn send(chat: &Chat, batch: Vec<Queued>) {
         text,
         paths,
         context,
-        shown: false,
+        shown,
         whose,
     });
 }
@@ -173,10 +173,14 @@ pub async fn steer(
         return Ok(());
     }
     let (text, paths, context, whose) = combine(taken.clone());
-    if super::steer(core, agent_id, text, paths, context, whose).await?
+    let shown = chat.is_ready() && chat.can_steer();
+    if shown {
+        chat.record_prompt(None, &text, &paths, &context, whose);
+    }
+    if super::steer(core, agent_id, text, paths, context, whose, shown).await?
         == super::Steered::PromptRequired
     {
-        send(&chat, taken);
+        send(&chat, taken, shown);
     }
     Ok(())
 }

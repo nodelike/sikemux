@@ -263,35 +263,6 @@ fn changed_file(row: FileRow) -> ChangedFile {
     }
 }
 
-/// Each file's patch in a whole pull request's diff, by the path it ends up at,
-/// or the one it had when it is gone. A binary file has none.
-pub fn patches(diff: &str) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let diff = diff.strip_prefix("diff --git ").unwrap_or(diff);
-    for chunk in diff
-        .split("\ndiff --git ")
-        .filter(|chunk| !chunk.is_empty())
-    {
-        let mut lines = chunk.lines();
-        let header = lines.next().unwrap_or_default();
-        let mut path = header.rsplit_once(" b/").map(|(_, path)| path.to_string());
-        let mut hunks: Vec<&str> = Vec::new();
-        for line in lines {
-            if !hunks.is_empty() || line.starts_with("@@") {
-                hunks.push(line);
-            } else if let Some(new) = line.strip_prefix("+++ b/") {
-                path = Some(new.to_string());
-            } else if let Some(old) = line.strip_prefix("--- a/") {
-                path.get_or_insert_with(|| old.to_string());
-            }
-        }
-        if let (Some(path), false) = (path, hunks.is_empty()) {
-            found.push((path, hunks.join("\n")));
-        }
-    }
-    found
-}
-
 pub async fn files(data_dir: &Path, input: FilesQuery) -> ForgejoResult<Vec<ChangedFile>> {
     let rows: Vec<FileRow> =
         client::get_all(data_dir, &input.pull.path("/files")?, &[], 10).await?;
@@ -300,7 +271,7 @@ pub async fn files(data_dir: &Path, input: FilesQuery) -> ForgejoResult<Vec<Chan
         let diff = client::API
             .get_text(data_dir, &input.pull.path(".diff")?, &[])
             .await?;
-        let mut by_path: BTreeMap<String, String> = patches(&diff).into_iter().collect();
+        let mut by_path = answers::unified_diff_patches(&diff);
         for file in &mut files {
             file.patch = by_path.remove(&file.path).or_else(|| {
                 file.previous_path
@@ -594,17 +565,16 @@ mod tests {
     #[test]
     fn a_whole_diff_splits_into_each_files_patch() {
         let diff = "diff --git a/src/vat.ts b/src/tax/vat.ts\nsimilarity index 80%\nrename from src/vat.ts\nrename to src/tax/vat.ts\n--- a/src/vat.ts\n+++ b/src/tax/vat.ts\n@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;\n\ndiff --git a/old.md b/old.md\ndeleted file mode 100644\n--- a/old.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\ndiff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n";
-        let found = patches(diff);
+        let found = answers::unified_diff_patches(diff);
         assert_eq!(
-            found,
-            [
-                (
-                    "src/tax/vat.ts".to_string(),
-                    "@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;".to_string()
-                ),
-                ("old.md".to_string(), "@@ -1 +0,0 @@\n-gone".to_string()),
-            ]
+            found.get("src/tax/vat.ts").map(String::as_str),
+            Some("@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;")
         );
+        assert_eq!(
+            found.get("old.md").map(String::as_str),
+            Some("@@ -1 +0,0 @@\n-gone")
+        );
+        assert_eq!(found.len(), 2);
     }
 
     #[test]

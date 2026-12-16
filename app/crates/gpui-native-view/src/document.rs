@@ -50,6 +50,7 @@ impl Document {
             unsafe { view.setShouldCloseWithWindow(false) };
             (Viewer::QuickLook(view.clone()), Retained::into_super(view))
         };
+        unregister_dragged_types(&shown);
         let document = Self {
             view,
             owned: OwnedView::new(shown, window)?,
@@ -92,6 +93,7 @@ impl Document {
                 let document = url.and_then(pdf_document);
                 // SAFETY: PDFView's `setDocument:` takes a PDFDocument or nil.
                 let _: () = unsafe { msg_send![&**view, setDocument: document.as_deref()] };
+                unregister_dragged_types(view);
             }
             Viewer::QuickLook(view) => {
                 // SAFETY: main thread, and an NSURL is a Quick Look item.
@@ -100,6 +102,7 @@ impl Document {
                     // SAFETY: main thread; Quick Look keeps the last drawing of an item it shows again.
                     unsafe { view.refreshPreviewItem() };
                 }
+                unregister_dragged_types(view);
             }
         }
     }
@@ -133,6 +136,15 @@ fn within(view: &NSView, class: &AnyClass) -> Option<Retained<NSView>> {
     view.subviews()
         .iter()
         .find_map(|child| within(&child, class))
+}
+
+/// Clears drag registration on a document viewer and its subviews so Finder file drops pass
+/// through to GPUI's window drop targets.
+fn unregister_dragged_types(view: &NSView) {
+    view.unregisterDraggedTypes();
+    for child in view.subviews().iter() {
+        unregister_dragged_types(&child);
+    }
 }
 
 /// Whether `path` gets PDFKit's viewer rather than Quick Look's.

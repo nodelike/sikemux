@@ -12,7 +12,7 @@ use gpui_kit::AppContext;
 use super::{Editors, FileKey};
 use crate::core::Target;
 use sikemux_calls::call;
-use sikemux_git::files::FileBytesParams;
+use sikemux_view::files::FileBytesParams;
 
 /// The most the copies take together; the oldest go first to make room.
 const CAP: u64 = 512 * 1024 * 1024;

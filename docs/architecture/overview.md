@@ -71,15 +71,15 @@ The app is a client of the core. [ADR 0006](./0006-background-core.md) records w
   payload: requests, answers and events are JSON, terminal input and output are bytes. Every
   connection starts with a versioned handshake. What crosses is defined once, in
   `crates/sikemux-wire` and, for what clients only read as JSON and draw, `crates/sikemux-view`.
-- **What it owns.** Terminals and terminal agents (`sikemux-serve`'s `server/session.rs`, on
+- **What it owns.** Terminals and terminal agents (`crates/sikemux-serve/src/server/session.rs`, on
   `sikemux-pty`), which it emulates and sends as screens of cells; chat agents (`sikemux-chat`
   and `sikemux-drivers`), whose output it folds into rows (`crates/sikemux-fold`); tasks and their logs; Git, search, project files
-  and language servers; the layout of every client's tabs (`server/layout.rs`) and the
-  person's preferences; themes (`server/themes.rs`); the board, questions, the inbox and the
+  and language servers; the layout of every client's tabs (`crates/sikemux-core/src/server/layout.rs`) and the
+  person's preferences; themes (`crates/sikemux-core/src/server/themes.rs`); the board, questions, the inbox and the
   agents' catalog; the harness, idempotency keys and the per-project event journal
-  (`server/harness.rs`); and the agents' tool endpoint (`server/tools.rs`).
+  (`crates/sikemux-core/src/server/harness.rs`); and the agents' tool endpoint (`crates/sikemux-core/src/server/tools.rs`).
 - **What clients do.** Clients draw what the core sends and send the person's actions back as
-  the core's `Call`s (`server/calls.rs`). None reads an agent's messages or repeats the
+  the core's `Call`s (`crates/sikemux-core/src/server/calls.rs`). None reads an agent's messages or repeats the
   core's logic ([ADR 0010](./0010-phone-links-only-the-wire-and-client.md)).
 - **Exits.** Closing the window and Quit only disconnect. Quit and Stop Everything stops every
   session and the core. Closing a pane, stopping a task or closing an agent still stops that
@@ -90,10 +90,10 @@ The app is a client of the core. [ADR 0006](./0006-background-core.md) records w
   shell stays its child.
 - **Paired devices.** With remote access on, the core also listens on an iroh endpoint, and
   phones signed in to the same account join it from anywhere (`sikemux-remote`). Each request
-  is checked against what the device may do (`sikemux-serve`'s `server/access.rs`).
+  is checked against what the device may do (`crates/sikemux-serve/src/server/access.rs`).
   [ADR 0007](./0007-remote-access-over-iroh.md) records the design.
 - **Linked hosts.** Hosts on one account link with each other and ask each other things over
-  their own ALPN (`server/hosts/`): an agent here starts workers there, messages and questions
+  their own ALPN (`crates/sikemux-core/src/server/hosts/`): an agent here starts workers there, messages and questions
   cross the link, and a worker's commits come back to its lead's checkout.
   [ADR 0013](./0013-hosts-link-to-run-agents-for-each-other.md) records the design.
 
@@ -103,7 +103,7 @@ The core listens on a local TCP port guarded by a random token, and writes the p
 to `~/.config/sikemux/cli.json` (`cli.dev.json` in dev builds). The `sikemux` launcher and the
 tools MCP server find it through that file, or through `SIKEMUX_CLI_ENDPOINT`, which every
 terminal Sikemux starts receives. A window registers with the core as the window
-(`sikemux-serve`'s `server/window.rs`), again whenever the person brings it forward; calls that need a window,
+(`crates/sikemux-serve/src/server/window.rs`), again whenever the person brings it forward; calls that need a window,
 such as a file open or an agent's browser, go to the one that registered last.
 
 ## The desktop app
@@ -130,7 +130,7 @@ goes out as `Call`s. No view keeps a copy of the core's data.
 | `chat/`                                              | A chat: its rows in a transcript, the composer, attachments, mentions, edits, inline pages |
 | `terminal.rs`                                        | A terminal pane: the screen the core sends, drawn by `gpui-terminal-grid`                  |
 | `editor/`, `syntax.rs`                               | The editor tab on Kit's editor, highlighted by `textmate-highlight`                        |
-| `git/`, `search.rs`                                  | The Git tab, its review, and the Search pane                                               |
+| `git/`, `pickers/finder.rs`                          | The Git tab, its review, and project search                                                |
 | `desk.rs`, `sim/`                                    | An agent's desk: its browser tabs, files, terminals and iOS Simulator                      |
 | `task_list.rs`, `task_sheet.rs`, `tasks/`            | The desk's Tasks view, one task's sheet, and the project's runnable tasks                  |
 | `settings/`, `screens/`                              | Settings, and the screens over the whole window: welcome, release notes, diagnostics       |
@@ -210,7 +210,7 @@ any `NSView`, and `document.rs` draws PDFs in PDFKit and office files in Quick L
 | `sikemux-host`       | The `sikemux` executable: the launcher, the tools MCP server and the core with the built-in plugins                                                                                                                                  |
 | `sikemux-base`       | What the core shares with the browser, simulator and voice crates: HTTP clients, pinned downloads, the async runtime, page building and the CLI endpoint's protocol                                                                  |
 | `sikemux-wire`       | What the phone's Rust decodes: frames, requests, answers and events. The phone links it, so it holds data and nothing that acts on it                                                                                                |
-| `sikemux-view`       | What clients read from the core as JSON and draw. The phone does not link it, so a change reaches phones over the air                                                                                                                |
+| `sikemux-view`       | What clients read from the core as JSON and draw. The phone does not link it, so clients decode its JSON without changing the Rust bridge                                                                                            |
 | `sikemux-client`     | Talking to a core: on this host, from a paired device, and joining a host. The phone links it                                                                                                                                        |
 | `sikemux-fold`       | A chat folded from what its agent says into the rows clients draw                                                                                                                                                                    |
 | `sikemux-pty`        | The terminal engine: each PTY's screen, shell integration, the login-shell environment, task checks and `agent_detection/`, which reads an agent's screen to tell working, blocked or idle                                           |
@@ -230,9 +230,9 @@ any `NSView`, and `document.rs` draws PDFs in PDFKit and office files in Quick L
 ## Plugins
 
 Plugins are compiled in; there is no marketplace and no runtime loading
-([ADR 0022](./0022-plugins-are-connectors-and-mods-are-their-panels.md)). The thirteen built-ins are
-AWS, Bitbucket, Database, Forgejo, GitHub, GitLab, Google Play, Jira, Linear, Rundeck, SigNoz,
-Slack and Vercel.
+([ADR 0022](./0022-plugins-are-connectors-and-mods-are-their-panels.md)). The fourteen built-ins are
+AWS, Bitbucket, Cloudflare, Database, Forgejo, GitHub, GitLab, Google Play, Jira, Linear, Rundeck,
+SigNoz, Slack and Vercel.
 
 - **In the core:** a crate in `plugins/<name>/` implements the `Plugin` trait from
   `sikemux-plugin-api`. `sikemux-host` gives each one a Cargo feature of the same name, all on
@@ -253,8 +253,8 @@ An agent runs on one of two transports.
   `launch.rs`). Sikemux tells its state from the screen (`agent_detection/`) and finds its saved
   sessions on disk.
 - **Chat.** Chat agents run in the core, so a turn keeps going while no window is open.
-  Claude and Codex are driven in their own protocols (`server/chat/native/claude` speaks Claude
-  Code's stream-json control protocol, `server/chat/native/codex` speaks `codex app-server`);
+  Claude and Codex are driven in their own protocols (`crates/sikemux-drivers/src/server/chat/native/claude` speaks Claude
+  Code's stream-json control protocol, `crates/sikemux-drivers/src/server/chat/native/codex` speaks `codex app-server`);
   OpenCode, OMP, Grok and Hermes speak [ACP](https://agentclientprotocol.com) themselves. Every
   driver feeds the same session updates, which `sikemux-fold` folds into rows; every client
   draws those rows.
@@ -303,23 +303,21 @@ no window open and event cursors survive restarts. `pnpm agent-tools:generate` w
 ## Mobile app (`mobile/`)
 
 The phone apps pair with a host's core and drive it over iroh, through the core's own client in
-`crates/sikemux-mobile`. The iPhone app is native SwiftUI (`mobile/ios`) and links it as a static
-library with UniFFI's Swift bindings; the Android app is an Expo app (`mobile/app`) that calls it
-through `@sikemux/native` (`mobile/native`), which `uniffi-bindgen-react-native` generates. That
-crate links only `sikemux-wire` and `sikemux-client`, so their code decides when a phone needs a
-store build ([ADR 0010](./0010-phone-links-only-the-wire-and-client.md)). TypeScript the Android
-app and the web app share lives in `shared/`. [ADR 0008](./0008-mobile-app-expo-and-rust-client.md) records the
-choices.
+`crates/sikemux-mobile`. The iPhone app is native SwiftUI (`mobile/ios`) and the Android app is
+native Kotlin + Jetpack Compose (`mobile/android`); both link `crates/sikemux-mobile` directly
+through UniFFI bindings generated at build time. That crate links only `sikemux-wire` and
+`sikemux-client` ([ADR 0010](./0010-phone-links-only-the-wire-and-client.md)). TypeScript shared
+with the web app lives in `shared/`.
 
 ## Generated files and checks
 
 `pnpm check` runs, among others, these checks that fail when generated output is stale. Run the
 matching `:generate` script and commit what it writes:
 
-| Check                            | What it compares                                                                                 |
-| -------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `agent-tools:check`              | `crates/sikemux-base/src/cli/methods.rs` against `tools/tools.json`                              |
-| `agent-catalog:check`            | The core's Rust copy of the agents' catalog against `sikemux-core/src/assets/agent-catalog.json` |
+| Check                            | What it compares                                                                                        |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `agent-tools:check`              | `crates/sikemux-base/src/cli/methods.rs` against `tools/tools.json`                                     |
+| `agent-catalog:check`            | The core's Rust copy of the agents' catalog against `crates/sikemux-core/src/assets/agent-catalog.json` |
 | `docs:reference:check`           | The docs site's reference pages against the shortcuts, CLI help and tools                        |
 | `grammars:check`, `syntax:check` | The grammar list and the GPUI app's highlighting bundle                                          |
 | `faces:check`                    | The agents' faces, from the art in `shared/buddies`                                              |

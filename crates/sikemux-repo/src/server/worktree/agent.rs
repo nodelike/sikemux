@@ -9,7 +9,6 @@ pub use sikemux_calls::worktree::{AgentWorktreeParams, MadeAgentWorktree};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
 use sikemux_process::vars;
 use sikemux_view::changed::Topic;
 use sikemux_view::host_stats::HostEventKind;
@@ -36,6 +35,17 @@ pub fn cut_for(
     cwd: &Path,
     branch: &str,
 ) -> Result<(AgentWorktree, PathBuf), String> {
+    cut_for_with(checkout, cwd, branch, false)
+}
+
+/// Like [`cut_for`], carrying staged/unstaged tracked changes and untracked
+/// non-ignored files from `checkout` into the new worktree when `uncommitted`.
+pub fn cut_for_with(
+    checkout: &Path,
+    cwd: &Path,
+    branch: &str,
+    uncommitted: bool,
+) -> Result<(AgentWorktree, PathBuf), String> {
     let repo = PathBuf::from(
         Git::quick(checkout)
             .trimmed(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
@@ -48,6 +58,18 @@ pub fn cut_for(
     let base = base_branch(&repo).ok();
     let (branch, path) = cut(&repo, branch, &start_sha)?;
     copy_included(&main, &path);
+    if uncommitted {
+        if let Err(error) = super::uncommitted::copy(&repo, &path) {
+            eprintln!(
+                "sikemux core: failed to carry uncommitted changes into {}: {error}",
+                path.display()
+            );
+            super::remove(&main, &path, &branch);
+            return Err(format!(
+                "could not carry uncommitted changes into worktree: {error}"
+            ));
+        }
+    }
     let inside = if cwd.starts_with(&repo) {
         inside(cwd, &repo)
     } else {
@@ -74,7 +96,16 @@ pub fn cut_or_snapshot(
     cwd: &Path,
     branch: &str,
 ) -> Result<(AgentWorktree, PathBuf), String> {
-    match cut_for(checkout, cwd, branch) {
+    cut_or_snapshot_with(checkout, cwd, branch, false)
+}
+
+pub fn cut_or_snapshot_with(
+    checkout: &Path,
+    cwd: &Path,
+    branch: &str,
+    uncommitted: bool,
+) -> Result<(AgentWorktree, PathBuf), String> {
+    match cut_for_with(checkout, cwd, branch, uncommitted) {
         Ok(cut) => Ok(cut),
         Err(error) if error.ends_with(NOT_IN_GIT) => {
             super::snapshot::cut_snapshot(checkout, cwd, branch)
@@ -102,18 +133,6 @@ impl Drop for Unclaimed {
             super::remove(&tree.repo, &tree.path, &tree.branch);
         }
     }
-}
-
-#[derive(Deserialize)]
-pub struct AtParams {
-    cwd: PathBuf,
-}
-
-/// The worktree the core cut that `cwd` lies in, read back from git, for a
-/// saved chat that resumes there. The project's current branch stands in as
-/// its base.
-pub async fn at(params: AtParams) -> CoreResult<Option<AgentWorktree>> {
-    blocking(move || Ok(read_back(&params.cwd))).await
 }
 
 /// Where an agent that ran in `cwd` takes its saved session up again, and its own checkout there.
@@ -187,7 +206,7 @@ pub fn set_up_made_again(core: &Arc<Core>, agent_id: &str, resumed: &ResumedIn) 
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
     let (repo, cwd) = (tree.repo.clone(), resumed.cwd.clone());
     tokio::spawn(async move {
-        if let Some(error) = set_up(&core, &repo, Some(&agent_id), &cwd).await {
+        if let Some(error) = set_up(&core, &repo, &cwd).await {
             eprintln!(
                 "sikemux core: {agent_id}'s worktree made again is not fully set up: {error}"
             );
@@ -330,7 +349,7 @@ pub async fn for_agent(
         .into_iter()
         .find(|project| project.id == agent.project)
         .map_or(agent.cwd, |project| project.path);
-    let setup_error = set_up(core, &project, Some(&params.agent_id), &tree_cwd).await;
+    let setup_error = set_up(core, &project, &tree_cwd).await;
     core.workspaces().edit_agent(&params.agent_id, |agent| {
         agent.worktree = Some(worktree.clone());
         agent.cwd = tree_cwd.clone();
@@ -411,7 +430,7 @@ async fn clean_at(
         .await
         .map_err(|error| error.to_string())?;
     if fresh {
-        if let Some(error) = set_up(core, &top, None, &path).await {
+        if let Some(error) = set_up(core, &top, &path).await {
             return Err(error);
         }
     }
@@ -463,16 +482,9 @@ const MERGE_QUEUE: &str = ".merge-queue";
 const RESERVOIR: &str = ".reservoir";
 pub(super) const INTERNAL_CHECKOUTS: [&str; 4] = [INTEGRATION, GATES, MERGE_QUEUE, RESERVOIR];
 
-/// Runs `project`'s `worktree.onCreate` commands in the new checkout at `cwd`
-/// once the person trusts its `sikemux.json`, asked on behalf of `agent_id`
-/// when an agent wants the checkout. Why they did not all finish, when they
-/// did not.
-pub async fn set_up(
-    core: &Arc<Core>,
-    project: &Path,
-    agent_id: Option<&str>,
-    cwd: &Path,
-) -> Option<String> {
+/// Runs `project`'s `worktree.onCreate` commands in the new checkout at `cwd`.
+/// Why they did not all finish, when they did not.
+pub async fn set_up(core: &Arc<Core>, project: &Path, cwd: &Path) -> Option<String> {
     let load = {
         let project = project.to_path_buf();
         blocking(move || Ok(config::load(&project))).await.ok()?
@@ -495,19 +507,13 @@ pub async fn set_up(
     if hooks.is_empty() {
         return None;
     }
-    if !(core.repo_above().tasks_config_trusted)(core, project, agent_id).await {
-        return Some(
-            "The worktree setup in sikemux.json was not trusted, so it did not run".into(),
-        );
-    }
     run_hooks(hooks, cwd, environment(core, cwd).await)
         .await
         .map(|failed| format!("{} failed: {}", failed.label, failed.output))
 }
 
 /// Runs `project`'s `worktree.onSettle` commands in the agent worktree at `tree` once nothing
-/// works there any more. They run only when the person already trusts its `sikemux.json`, as no
-/// one is there to ask.
+/// works there any more.
 pub async fn settle(core: Arc<Core>, project: PathBuf, tree: PathBuf) {
     let load = {
         let project = project.clone();
@@ -516,9 +522,6 @@ pub async fn settle(core: Arc<Core>, project: PathBuf, tree: PathBuf) {
     let Ok(load) = load else {
         return;
     };
-    if (core.repo_above().tasks_config_needs)(&core, &load).is_some() {
-        return;
-    }
     let ConfigLoad::Valid { config, .. } = load else {
         return;
     };
@@ -720,5 +723,86 @@ mod tests {
         );
         let (_, _, fresh) = moved_to(&repo, &second, MERGE_QUEUE).unwrap();
         assert!(!fresh);
+    }
+
+    #[test]
+    fn cut_for_with_uncommitted_carries_tracked_and_untracked_and_skips_ignored() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"];
+        Git::quick(&repo).trimmed(&["init", "-q"]).unwrap();
+        std::fs::write(repo.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::write(repo.join("Cargo.lock"), "v1\n").unwrap();
+        std::fs::write(repo.join("obsolete.rs"), "old\n").unwrap();
+        Git::quick(&repo).trimmed(&["add", "."]).unwrap();
+        Git::quick(&repo)
+            .trimmed(&[&commit[..], &["-m", "base"]].concat())
+            .unwrap();
+
+        // Staged tracked edit, unstaged tracked edit, tracked deletion, and staged new file.
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sikemux-tui\"]\n",
+        )
+        .unwrap();
+        Git::quick(&repo).trimmed(&["add", "Cargo.toml"]).unwrap();
+        std::fs::write(repo.join("Cargo.lock"), "v2\n").unwrap();
+        std::fs::remove_file(repo.join("obsolete.rs")).unwrap();
+        std::fs::write(repo.join("staged_new.rs"), "pub const N: usize = 1;\n").unwrap();
+        Git::quick(&repo)
+            .trimmed(&["add", "staged_new.rs"])
+            .unwrap();
+
+        // Untracked nested directory alongside ignored build artifacts.
+        let tui_src = repo.join("crates/sikemux-tui/src");
+        std::fs::create_dir_all(&tui_src).unwrap();
+        std::fs::write(
+            repo.join("crates/sikemux-tui/Cargo.toml"),
+            "[package]\nname = \"sikemux-tui\"\n",
+        )
+        .unwrap();
+        std::fs::write(tui_src.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+        std::fs::write(repo.join("target/debug/bin"), "ignored").unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(repo.join("node_modules/pkg/index.js"), "ignored").unwrap();
+
+        let (carried, carried_cwd) =
+            cut_for_with(&repo, &repo, "feat/tui-uncommitted", true).unwrap();
+        assert_eq!(carried.path, carried_cwd);
+        assert_eq!(
+            std::fs::read_to_string(carried.path.join("Cargo.toml")).unwrap(),
+            "[workspace]\nmembers = [\"crates/sikemux-tui\"]\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(carried.path.join("Cargo.lock")).unwrap(),
+            "v2\n"
+        );
+        assert!(!carried.path.join("obsolete.rs").exists());
+        assert_eq!(
+            std::fs::read_to_string(carried.path.join("staged_new.rs")).unwrap(),
+            "pub const N: usize = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(carried.path.join("crates/sikemux-tui/Cargo.toml")).unwrap(),
+            "[package]\nname = \"sikemux-tui\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(carried.path.join("crates/sikemux-tui/src/main.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+        assert!(!carried.path.join("target").exists());
+        assert!(!carried.path.join("node_modules").exists());
+
+        // Without uncommitted, the worktree stays clean at HEAD.
+        let (clean, _) = cut_for_with(&repo, &repo, "feat/tui-clean", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(clean.path.join("Cargo.toml")).unwrap(),
+            "[workspace]\nmembers = []\n"
+        );
+        assert!(clean.path.join("obsolete.rs").exists());
+        assert!(!clean.path.join("crates/sikemux-tui").exists());
     }
 }

@@ -33,9 +33,9 @@ use crate::updates::{by_installer, copy_install_command, install_button, install
 use crate::workbench::Workbench;
 use crate::{theme, ui};
 
-/// Contributors shown with their names; the rest are faces in a wall.
+/// Contributors shown with their names; the rest are faces in one row across the rail.
 const FEATURED: usize = 3;
-const WALL: usize = 13;
+const ROW: usize = 7;
 
 #[derive(Default)]
 pub struct WhatsNew {
@@ -434,16 +434,13 @@ fn side(
             .child(ui::text(name, TEXT_XS, FontWeight::NORMAL).text_color(t.text_tertiary))
     };
     div()
-        .id("whats-new-side")
         .relative()
         .w(px(300.))
         .flex_none()
         .flex()
         .flex_col()
-        .pt(px(132.))
+        .pt(px(72.))
         .px(px(22.))
-        .pb(SPACE_5)
-        .overflow_y_scroll()
         .border_r(crate::theme::border())
         .border_color(t.border)
         .child(
@@ -452,7 +449,7 @@ fn side(
                 .top_0()
                 .left_0()
                 .right_0()
-                .h(px(240.))
+                .h(px(180.))
                 .child(
                     crate::ui::grain::sky(theme::radius_4() - crate::theme::border(), 1., cx)
                         .size_full(),
@@ -574,14 +571,17 @@ fn contributors(
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| cx.open_url(&url)
     };
     let (featured, rest) = people.split_at(people.len().min(FEATURED));
-    let shown = if news.everyone {
+    // The "+N" chip takes the row's last place.
+    let shown = if news.everyone || rest.len() <= ROW {
         rest
     } else {
-        rest.get(..WALL).unwrap_or(rest)
+        rest.get(..ROW - 1).unwrap_or(rest)
     };
-    div()
+    let list = div()
         .mt_auto()
+        .flex_none()
         .pt(px(22.))
+        .pb(SPACE_5)
         .flex()
         .flex_col()
         .gap(SPACE_1H)
@@ -688,7 +688,15 @@ fn contributors(
                         )
                     }),
             )
-        })
+        });
+    div()
+        .id("whats-new-contributors")
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .child(list)
 }
 
 fn main(

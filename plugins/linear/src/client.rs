@@ -47,23 +47,19 @@ impl Session {
     }
 
     pub async fn query(&self, document: &str, variables: Value) -> LinearResult<Value> {
-        match &self.key {
-            Some(key) => query_with(key, document, variables).await,
-            None => {
-                oauth::ACCESS
-                    .with_access(
-                        &self.workspace.id,
-                        || self.workspace.id.clone(),
-                        |access| {
-                            let variables = variables.clone();
-                            async move {
-                                query_with(&oauth::bearer(&access.token), document, variables).await
-                            }
-                        },
-                    )
-                    .await
-            }
-        }
+        oauth::ACCESS
+            .with_token(self.key.as_deref(), &self.workspace.id, |token, browser| {
+                let variables = variables.clone();
+                async move {
+                    let auth = if browser {
+                        oauth::bearer(&token)
+                    } else {
+                        token
+                    };
+                    query_with(&auth, document, variables).await
+                }
+            })
+            .await
     }
 }
 

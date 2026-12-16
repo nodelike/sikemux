@@ -1,0 +1,76 @@
+# The Swarm page: the agents as a wall, then as a map, then its limits, a sync and a freeze.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies swarm.json
+project storefront shop
+host throne
+claude-on throne
+host nexus
+project-on throne invoice-parser https://github.com/acme/invoice-parser
+chat-on throne "Fix Remote Session reconnect"
+chat-on throne "Parse credit notes"
+project-on nexus blog https://github.com/acme/blog
+chat-on nexus "Windows PATH shim follow-up"
+core openChief {"project":"storefront"}
+front Chief
+say "What is everyone on?"
+chat Vega antigravity gemini-4-neon-high
+title "Move checkout onto payment intents"
+lead Chief
+say "Move checkout onto payment intents."
+chat Otter codex gpt-6-luna
+title "Check the refund totals"
+chat Mira
+title "Order emails"
+lead Chief
+say "Read the order emails first."
+chat Wren
+title "Cart totals come out a cent off"
+lead Chief
+say "Read the cart module first."
+settle 4
+say "Get workers on the cart total bug."
+front Mira
+say "Hand the receipt template to a worker."
+settle 10
+core setSwarmSafetyConfig {"maxWorkers":12,"spendWarnUsd":25,"spendLimitUsd":50}
+front Chief
+say "Audit the refund rounding."
+settle 4
+key cmd-shift-m
+settle 6
+move 680,70 0.2
+settle 2
+snap swarm-wall
+click "Canvas"
+settle 4
+snap swarm-canvas
+click 797,459
+settle 2
+snap swarm-canvas-peek
+click "Focus"
+settle 2
+snap swarm-canvas-focus
+click "Wall"
+settle 1
+click "Limits"
+settle 2
+snap swarm-limits
+key escape
+settle 1
+click "Sync all"
+move 680,70 0.2
+settle 6
+snap swarm-synced
+move "Freeze all" 0.3
+press
+hold 0.3
+snap swarm-freezing
+wait 0.6
+release
+settle 4
+snap swarm-frozen

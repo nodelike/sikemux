@@ -138,6 +138,21 @@ pub fn server_env(language: &str) -> Vec<(&'static str, PathBuf)> {
     }
 }
 
+pub fn command_available(bin: &str) -> bool {
+    if Path::new(bin).components().count() > 1 {
+        #[cfg(unix)]
+        {
+            is_executable(Path::new(bin))
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    } else {
+        executable_in_path(bin).is_some()
+    }
+}
+
 pub fn server_command(language: &str) -> Option<(String, Vec<String>)> {
     let env_key = format!("{OVERRIDE_PREFIX}{}", language.to_uppercase());
     if let Some(spec) = sikemux_process::user_environment::shell_var(&env_key) {

@@ -43,6 +43,34 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
         })
         .filter_map(|event| event.stash_id.clone())
         .collect();
+    let removed_ids: Vec<String> = events
+        .iter()
+        .filter(|event| event.r#type == AccountEventType::StashRemoved)
+        .filter_map(|event| event.stash_id.clone())
+        .collect();
+    let changed_ids: Vec<String> = events
+        .iter()
+        .filter(|event| event.r#type == AccountEventType::StashChanged)
+        .filter_map(|event| event.stash_id.clone())
+        .collect();
+    if !removed_ids.is_empty() || !changed_ids.is_empty() {
+        let mut disk_evict = Vec::new();
+        {
+            let mut state = StashState::shared().locked();
+            for id in &removed_ids {
+                state.clear_taken(id);
+                disk_evict.extend(state.forget_item(id));
+            }
+            for id in &changed_ids {
+                state.forget_item(id);
+            }
+        }
+        if !disk_evict.is_empty() {
+            if let Some(dir) = core.config().attachment_dir.clone() {
+                tokio::task::spawn_blocking(move || remove_cached_files(&dir, &disk_evict));
+            }
+        }
+    }
     let stash_moved = events.iter().any(|event| {
         matches!(
             event.r#type,

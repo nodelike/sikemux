@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto";
+
 import { sql, type RawBuilder, type Transaction } from "kysely";
 
 import type { Tables } from "../db.ts";
 import { forbidden } from "../http.ts";
 import {
+  ORG_KINDS,
+  ORG_MEMORY_DROPS,
+  ORG_MEMORY_WAITING,
   PROJECT_KINDS,
   PROJECT_MEMORY,
   PROJECT_MEMORY_DROPS,
@@ -13,15 +18,56 @@ import { keepEnded, vaultChanged } from "./change.ts";
 
 /**
  * The entry id of a project's `kind`: the first 32 hex of SHA-256 over `<kind>|<project key>`,
- * or for a member's waiting rules over `<kind>|<project key>|<membership>`.
+ * or for a member's waiting rules over `<kind>|<project key>|<membership>`. The org's own store
+ * stands in `wide` for the project key.
  */
 function entryIdOf(
   kind: string | RawBuilder<unknown>,
   project: RawBuilder<unknown>,
   membership: string | RawBuilder<unknown>,
 ) {
-  const of = sql`case when ${kind}::text = ${PROJECT_MEMORY_WAITING}::text then ${project} || '|' || ${membership}::text else ${project} end`;
+  const of = sql`case when ${kind}::text in (${PROJECT_MEMORY_WAITING}::text, ${ORG_MEMORY_WAITING}::text) then ${project} || '|' || ${membership}::text else ${project} end`;
   return sql<string>`substr(encode(sha256(convert_to(${kind} || '|' || ${of}, 'UTF8')), 'hex'), 1, 32)`;
+}
+
+/** What the org's own store is known by, in place of a project's key. */
+const WIDE = "wide";
+
+/** The entry id of the org's own store's `kind`, as {@link entryIdOf} works it out. */
+export function orgEntryId(kind: string, membership?: string) {
+  const of =
+    kind === ORG_MEMORY_WAITING
+      ? `${kind}|${WIDE}|${membership}`
+      : `${kind}|${WIDE}`;
+  return createHash("sha256").update(of, "utf8").digest("hex").slice(0, 32);
+}
+
+/**
+ * Who may put an entry of the org's own store. Each kind goes only at its own id. Every member
+ * writes their own waiting notes; the drops are the owners' and admins'; the store is too unless
+ * the org lets every member add rules.
+ */
+async function allowOrgPut(
+  trx: Transaction<Tables>,
+  orgId: string,
+  member: Member,
+  id: string,
+  kind: string,
+) {
+  if (id !== orgEntryId(kind, member.id))
+    throw forbidden("The org's own store keeps each kind at one id.");
+  if (member.role !== "user" || kind === ORG_MEMORY_WAITING) return;
+  if (kind === ORG_MEMORY_DROPS)
+    throw forbidden("Only an org's owner or admin may drop waiting notes.");
+  const org = await trx
+    .selectFrom("orgs")
+    .select("rule_adding")
+    .where("id", "=", orgId)
+    .executeTakeFirstOrThrow();
+  if (org.rule_adding !== "every_member")
+    throw forbidden(
+      "The org's owners and admins approve rules first: add it to the waiting list.",
+    );
 }
 
 /**
@@ -37,6 +83,8 @@ export async function allowPut(
   id: string,
   kind: string,
 ) {
+  if (ORG_KINDS.includes(kind))
+    return allowOrgPut(trx, orgId, member, id, kind);
   if (!PROJECT_KINDS.includes(kind) || kind === PROJECT_MEMORY_DROPS) {
     if (member.role === "user")
       throw forbidden("Only an org's owner or admin may change its vault.");
@@ -71,8 +119,9 @@ export async function allowPut(
 }
 
 /**
- * Removes the entries of projects no member shares with the org any more, and the waiting rules
- * of members who left or no longer share that project themselves.
+ * Removes the entries of projects no member shares with the org any more, the waiting rules of
+ * members who left or no longer share that project themselves, and the waiting notes for the
+ * org's own store of members who left.
  */
 export async function dropUnshared(trx: Transaction<Tables>, orgId: string) {
   const vault = await trx
@@ -118,6 +167,31 @@ export async function dropUnshared(trx: Transaction<Tables>, orgId: string) {
     )
     .returning(["id", "revision"])
     .execute();
+  const left = await trx
+    .deleteFrom("org_vault_entries")
+    .where("org_id", "=", orgId)
+    .where("kind", "=", ORG_MEMORY_WAITING)
+    .where(({ not, exists, selectFrom }) =>
+      not(
+        exists(
+          selectFrom("org_users")
+            .select(sql`1`.as("one"))
+            .where("org_users.org_id", "=", orgId)
+            .whereRef(
+              entryIdOf(
+                sql.lit(ORG_MEMORY_WAITING),
+                sql.lit(WIDE),
+                sql.ref("org_users.id"),
+              ),
+              "=",
+              "org_vault_entries.id",
+            ),
+        ),
+      ),
+    )
+    .returning(["id", "revision"])
+    .execute();
+  dropped.push(...left);
   await keepEnded(trx, orgId, dropped);
   if (dropped.length) await vaultChanged(trx, orgId);
 }

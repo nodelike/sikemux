@@ -92,12 +92,12 @@ final class KeyboardTests: XCTestCase {
         XCTAssertNil(Simulators.unhandledSchemeMessage(for: missing, installedSchemes: nil))
 
         let claimants: [String: [String]] = [
-            "swishxacademy": ["com.swishx.academy", "com.swishx.salesacademy"],
+            "exampleapp": ["com.example.app", "com.example.app.legacy"],
             "singleapp": ["com.example.single"],
         ]
         XCTAssertEqual(
-            Simulators.matchingBundleIDs(for: try XCTUnwrap(URL(string: "SwishXAcademy://open")), claimants: claimants),
-            ["com.swishx.academy", "com.swishx.salesacademy"])
+            Simulators.matchingBundleIDs(for: try XCTUnwrap(URL(string: "ExampleApp://open")), claimants: claimants),
+            ["com.example.app", "com.example.app.legacy"])
         XCTAssertEqual(
             Simulators.matchingBundleIDs(for: try XCTUnwrap(URL(string: "singleapp://open")), claimants: claimants),
             ["com.example.single"])

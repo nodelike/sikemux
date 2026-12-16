@@ -1,18 +1,21 @@
 //! What every code host works out the same way from what it fetched.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
 
 use crate::account::as_account;
-use crate::http::{Api, Calls};
-use crate::store::{Account, Accounts};
+use crate::http::{Api, Calls, Read};
+use crate::store::{self, Account, Accounts, HostConfig};
 use crate::{Service, ServiceError};
 
 use super::asks::{LinePick, PatchQuery};
-use super::{ChangedFile, JobLog, LogExcerpt, LogLine, Pull, PullStage};
+use super::{ChangedFile, JobLog, LogExcerpt, LogLine, Pull, PullStage, Repo, Resolved};
 
 const PATCH_LINES: usize = 400;
 const MAX_PATCH_LINES: usize = 1000;
@@ -302,196 +305,175 @@ pub fn ids_in_order<C: Accounts>(config: &C) -> Vec<String> {
         .collect()
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-mod tests {
-    use super::*;
-    use crate::codehost::asks::FilesQuery;
-    use serde_json::json;
-
-    struct Host;
-
-    impl Service for Host {
-        const ID: &'static str = "host";
-        const NAME: &'static str = "Host";
-    }
-
-    fn picked(
-        files: Vec<ChangedFile>,
-        query: &PatchQuery,
-    ) -> Result<Vec<ChangedFile>, ServiceError<Host>> {
-        pick_patches(files, query, "pull request")
-    }
-
-    fn changed(path: &str, patch: Option<&str>) -> ChangedFile {
-        ChangedFile {
-            path: path.into(),
-            status: "modified".into(),
-            additions: 1,
-            deletions: 1,
-            previous_path: None,
-            patch: patch.map(Into::into),
-            note: None,
-        }
-    }
-
-    fn asking(paths: &[&str]) -> PatchQuery {
-        PatchQuery {
-            paths: paths.iter().map(|path| path.to_string()).collect(),
-            ..PatchQuery::default()
-        }
-    }
-
-    #[test]
-    fn lists_the_files_without_their_patches_by_default() {
-        let mut renamed = changed("new.rs", Some("@@ -1 +1 @@\n-a\n+b"));
-        renamed.status = "renamed".into();
-        renamed.previous_path = Some("old.rs".into());
-        let listed = picked(
-            vec![renamed, changed("b.rs", Some("@@"))],
-            &PatchQuery::default(),
-        )
-        .unwrap();
-        assert!(listed
-            .iter()
-            .all(|file| file.patch.is_none() && file.note.is_none()));
-        assert_eq!(
-            serde_json::to_value(&listed[0]).unwrap(),
-            json!({ "path": "new.rs", "status": "renamed", "additions": 1, "deletions": 1, "previousPath": "old.rs" })
-        );
-        assert_eq!(
-            serde_json::to_value(&listed[1]).unwrap(),
-            json!({ "path": "b.rs", "status": "modified", "additions": 1, "deletions": 1 })
-        );
-    }
-
-    #[test]
-    fn named_paths_come_back_alone_with_their_patches() {
-        let files = vec![
-            changed("a.rs", Some("@@ -1 +1 @@\n-a\n+b")),
-            changed("b.rs", Some("@@")),
-            changed("logo.png", None),
-        ];
-        let some = picked(files.clone(), &asking(&["a.rs", "logo.png"])).unwrap();
-        assert_eq!(some.len(), 2);
-        assert_eq!(some[0].patch.as_deref(), Some("@@ -1 +1 @@\n-a\n+b"));
-        assert_eq!(some[0].note, None);
-        assert!(some[1].patch.is_none());
-        assert!(some[1].note.as_deref().unwrap().contains("git diff"));
-
-        assert!(matches!(
-            picked(files.clone(), &asking(&["missing.rs"])),
-            Err(ServiceError::BadArg(_))
-        ));
-        let full = PatchQuery {
-            full_patches: true,
-            ..PatchQuery::default()
-        };
-        assert_eq!(picked(files.clone(), &full).unwrap(), files);
-    }
-
-    #[test]
-    fn reads_the_patch_arguments_beside_the_pull_request() {
-        let query: FilesQuery = serde_json::from_value(json!({
-            "owner": "a", "name": "b", "number": 3, "paths": ["x.rs"], "offset": 400, "lines": 50,
-        }))
-        .unwrap();
-        assert_eq!(query.pull.number, 3);
-        assert_eq!(query.patches.paths, ["x.rs"]);
-        assert_eq!((query.patches.offset, query.patches.lines), (400, Some(50)));
-        assert!(!query.patches.full_patches);
-        let view: FilesQuery = serde_json::from_value(
-            json!({ "owner": "a", "name": "b", "number": 3, "fullPatches": true }),
-        )
-        .unwrap();
-        assert!(view.patches.full_patches);
-    }
-
-    #[test]
-    fn a_rename_is_found_by_its_old_path_too() {
-        let mut renamed = changed("new.rs", Some("@@"));
-        renamed.previous_path = Some("old.rs".into());
-        let found = picked(vec![renamed, changed("b.rs", None)], &asking(&["old.rs"])).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].path, "new.rs");
-    }
-
-    #[test]
-    fn a_long_patch_is_cut_and_says_how_to_read_the_rest() {
-        let patch: Vec<String> = (1..=1000).map(|line| format!("+line {line}")).collect();
-        let patch = patch.join("\n");
-        let (shown, note) = window(&patch, 0, None);
-        assert_eq!(shown.lines().count(), PATCH_LINES);
-        assert_eq!(shown.lines().last(), Some("+line 400"));
-        assert_eq!(
-            note.as_deref(),
-            Some("Lines 1-400 of 1000. 600 more lines left out: pass offset 400 for the next part, or run git diff locally.")
-        );
-
-        let (shown, note) = window(&patch, 990, None);
-        assert_eq!(shown.lines().next(), Some("+line 991"));
-        assert_eq!(note.as_deref(), Some("Lines 991-1000 of 1000."));
-
-        let (shown, _) = window(&patch, 0, Some(5));
-        assert_eq!(shown.lines().count(), 5);
-
-        let (shown, note) = window(&patch, 5000, None);
-        assert!(shown.is_empty());
-        assert!(note.unwrap().contains("past its end"));
-    }
-
-    #[test]
-    fn a_patch_stops_at_its_byte_budget() {
-        let wide = format!("+{}", "é".repeat(PATCH_BYTES));
-        let patch = format!("@@ -1 +1 @@\n{wide}\n+after");
-        let (shown, note) = window(&patch, 0, None);
-        assert_eq!(shown, "@@ -1 +1 @@");
-        assert!(note.unwrap().contains("pass offset 1"));
-
-        let (shown, note) = window(&patch, 1, None);
-        assert!(shown.len() <= PATCH_BYTES);
-        assert!(shown.starts_with("+é"));
-        assert!(note.unwrap().contains("Line 2 was cut at 32 KB"));
-    }
-
-    #[test]
-    fn an_excerpt_keeps_the_end_and_the_lines_that_mention_something() {
-        let whole = JobLog {
-            lines: (1..=5)
-                .map(|number| LogLine {
-                    number,
-                    timestamp: None,
-                    text: if number == 3 { "Error" } else { "fine" }.into(),
-                })
-                .collect(),
-            expired: false,
-            truncated: false,
-        };
-        let found = log_excerpt(
-            whole,
-            LinePick {
-                grep: Some("error".into()),
-                tail: Some(10),
-                ..LinePick::default()
-            },
-        );
-        assert_eq!(found.lines.len(), 1);
-        assert_eq!(found.lines[0].number, 3);
-        assert!(!found.truncated);
-    }
-
-    #[test]
-    fn a_remote_is_read_in_every_way_it_can_be_written() {
-        for remote in [
-            "git@GitLab.com:group/app.git",
-            "https://gitlab.com/group/app.git/",
-            "ssh://git@gitlab.com:22/group/app",
-        ] {
-            assert_eq!(
-                split_remote(remote),
-                Some(("gitlab.com".to_string(), "group/app"))
-            );
-        }
-        assert_eq!(split_remote("not a remote"), None);
+pub fn resolve_remote(
+    url: &str,
+    parse: impl FnOnce(&str) -> Option<Repo>,
+    same_host: impl FnOnce(&Repo) -> bool,
+) -> Resolved {
+    let repo = parse(url);
+    Resolved {
+        same_host: repo.as_ref().is_some_and(same_host),
+        slug: repo.as_ref().map(Repo::slug),
+        repo,
     }
 }
+
+pub fn parse_owner_repo(remote: &str, max_len: usize) -> Option<Repo> {
+    let (host, path) = split_remote(remote)?;
+    let (owner, name) = path.split_once('/')?;
+    if !valid_name(owner, max_len) || !valid_name(name, max_len) {
+        return None;
+    }
+    Some(Repo {
+        host,
+        owner: owner.to_string(),
+        name: name.to_string(),
+    })
+}
+
+pub async fn account_for<A, C>(
+    calls: &Calls<A>,
+    data_dir: &Path,
+    path: &str,
+) -> Result<Option<String>, ServiceError<A>>
+where
+    A: Api,
+    C: Accounts + DeserializeOwned + Default,
+{
+    let accounts = ids_in_order(&store::load::<C>(data_dir)?);
+    first_that_sees(calls, data_dir, accounts, path).await
+}
+
+pub async fn account_for_host<A: Api>(
+    calls: &Calls<A>,
+    data_dir: &Path,
+    host: Option<String>,
+    path: &str,
+) -> Result<Option<String>, ServiceError<A>> {
+    let on_server: Vec<_> = store::load::<HostConfig>(data_dir)?
+        .in_order()
+        .into_iter()
+        .filter(|account| {
+            host.as_deref()
+                .is_none_or(|wanted| store::same_server(wanted, &account.host))
+        })
+        .collect();
+    let ids = on_server.iter().map(|account| account.id.clone()).collect();
+    let seen = first_that_sees(calls, data_dir, ids, path).await?;
+    if seen.is_some() {
+        return Ok(seen);
+    }
+    Ok(host
+        .and(on_server.into_iter().next())
+        .map(|account| account.id))
+}
+
+pub fn unified_diff_patches(diff: &str) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let diff = diff.strip_prefix("diff --git ").unwrap_or(diff);
+    for chunk in diff
+        .split("\ndiff --git ")
+        .filter(|chunk| !chunk.is_empty())
+    {
+        let mut lines = chunk.lines();
+        let header = lines.next().unwrap_or_default();
+        let mut old = None;
+        let mut new = None;
+        let mut hunks: Vec<&str> = Vec::new();
+        for line in lines {
+            if !hunks.is_empty() || line.starts_with("@@") {
+                hunks.push(line);
+            } else if let Some(path) = line.strip_prefix("+++ b/") {
+                new = Some(path.to_string());
+            } else if let Some(path) = line.strip_prefix("--- a/") {
+                old = Some(path.to_string());
+            }
+        }
+        let path = new
+            .or(old)
+            .or_else(|| header.rsplit_once(" b/").map(|(_, path)| path.to_string()));
+        if let (Some(path), false) = (path, hunks.is_empty()) {
+            found.insert(path, hunks.join("\n"));
+        }
+    }
+    found
+}
+
+const SHORTEST_STAMP: usize = "2026-01-01T00:00:00Z".len();
+
+pub fn split_iso_stamp(line: &str) -> (Option<String>, &str) {
+    let Some((head, rest)) = line.split_once(' ') else {
+        return (None, line);
+    };
+    let looks_like_a_stamp = head.len() >= SHORTEST_STAMP
+        && head.ends_with('Z')
+        && head.get(4..5) == Some("-")
+        && head.get(10..11) == Some("T");
+    if looks_like_a_stamp {
+        (Some(head.to_string()), rest)
+    } else {
+        (None, line)
+    }
+}
+
+pub fn tail_text(bytes: &[u8], truncated: bool) -> String {
+    let start = if truncated {
+        bytes
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(bytes.len(), |at| at + 1)
+    } else {
+        0
+    };
+    String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
+}
+
+pub async fn fetch_job_log<A: Api>(
+    calls: &Calls<A>,
+    data_dir: &Path,
+    path: &str,
+    max_bytes: usize,
+    parse: impl FnOnce(&str) -> Vec<LogLine>,
+) -> Result<JobLog, ServiceError<A>> {
+    let answer = calls
+        .send(
+            data_dir,
+            Method::GET,
+            path,
+            &[],
+            None,
+            Read::Tail(max_bytes),
+        )
+        .await?;
+    if answer.status.as_u16() == 404 {
+        return Ok(JobLog::empty());
+    }
+    let answer = answer.succeeded()?;
+    let text = tail_text(&answer.bytes, answer.cut);
+    Ok(JobLog {
+        lines: parse(&text),
+        expired: false,
+        truncated: answer.cut,
+    })
+}
+
+pub async fn add_comment<A: Api>(
+    calls: &Calls<A>,
+    data_dir: &Path,
+    path: &str,
+    body: &str,
+    empty_message: &str,
+) -> Result<(), ServiceError<A>> {
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(ServiceError::BadArg(empty_message.into()));
+    }
+    calls
+        .write(data_dir, Method::POST, path, Some(&json!({ "body": body })))
+        .await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#[path = "answers_tests.rs"]
+mod tests;

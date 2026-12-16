@@ -23,8 +23,6 @@ pub struct Here {
     pub first_port: Option<u16>,
     /// The project's `sikemux.json` there, when it reads.
     pub config: Option<ProjectConfig>,
-    /// The person trusts that file, so its `env` is given.
-    pub trusted: bool,
 }
 
 impl Here {
@@ -42,7 +40,7 @@ impl Here {
 
     /// Everything a process started here is given.
     pub fn environment(&self) -> Vec<(String, String)> {
-        let config = self.config.as_ref().filter(|_| self.trusted);
+        let config = self.config.as_ref();
         let mut env = values::environment(config, &self.place());
         if config.is_none() {
             env.extend(
@@ -58,7 +56,7 @@ impl Here {
     /// project's own `env`, as the ports and folder are shown apart.
     pub fn shown_environment(&self) -> Vec<(String, String)> {
         let name = (values::CHECKOUT_VAR.to_owned(), self.name.clone());
-        let config = self.config.as_ref().filter(|_| self.trusted);
+        let config = self.config.as_ref();
         let ports = self.ports();
         let own = config.into_iter().flat_map(|config| {
             (config.env.iter())
@@ -129,9 +127,6 @@ pub fn here(core: &Core, cwd: &Path) -> Option<Here> {
         .take_while(|folder| folder.starts_with(&root))
         .find(|folder| folder.join(CONFIG_FILE).is_file());
     let load = folder.map(config::load);
-    let trusted = load
-        .as_ref()
-        .is_some_and(|load| (core.repo_above().tasks_config_needs)(core, load).is_none());
     let config = match load {
         Some(ConfigLoad::Valid { config, .. }) => Some(*config),
         _ => None,
@@ -144,15 +139,7 @@ pub fn here(core: &Core, cwd: &Path) -> Option<Here> {
         root,
         first_port,
         config,
-        trusted,
     })
-}
-
-/// The project's own copy of `file`, a file in a checkout the core cut.
-pub fn projects_own(core: &Core, file: &Path) -> Option<PathBuf> {
-    let file = sikemux_process::files::real_path(file).ok()?;
-    let held = core.ports().blocks.of(&file)?;
-    Some(held.repo.join(file.strip_prefix(&held.path).ok()?))
 }
 
 /// `url` with the values of the checkout `dir` lies in filled in.
@@ -223,20 +210,18 @@ pub fn claim(core: &Core, tree: &mut AgentWorktree) {
     }
 }
 
-/// Runs the project's `worktree.onRemove` steps in the checkout at `tree` while the person trusts
-/// its `sikemux.json`, then frees its name and ports. Why a step failed, when one did.
+/// Runs the project's `worktree.onRemove` steps in the checkout at `tree`, then frees its name
+/// and ports. Why a step failed, when one did.
 pub async fn removing(core: &Arc<Core>, tree: &Path) -> Option<String> {
     let found = {
         let (core, tree) = (core.clone(), tree.to_owned());
-        blocking(move || {
-            Ok(here(&core, &tree).map(|here| (here.environment(), here.config, here.trusted)))
-        })
-        .await
-        .ok()
-        .flatten()
+        blocking(move || Ok(here(&core, &tree).map(|here| (here.environment(), here.config))))
+            .await
+            .ok()
+            .flatten()
     };
     let failed = match found {
-        Some((env, Some(config), true)) => {
+        Some((env, Some(config))) => {
             let hooks = config
                 .worktree
                 .map(|worktree| worktree.on_remove)

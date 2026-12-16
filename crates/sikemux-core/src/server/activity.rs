@@ -94,6 +94,13 @@ impl ActivityCore for Core {
                     self.seen().active(agent_id);
                     self.inbox().stopped(agent_id);
                 } else {
+                    if let Some(agent) = self.workspaces().agent(agent_id) {
+                        self.hosts().machines.note_auth_verified(
+                            super::hosts::machine::LOCAL_KEY,
+                            &agent.provider,
+                            sikemux_process::clock::epoch_ms(),
+                        );
+                    }
                     if self.reports_to_open_lead(agent_id) {
                         self.seen().active(agent_id);
                     } else {
@@ -123,8 +130,14 @@ impl ActivityCore for Core {
                 self.journal_agent(agent_id, Happened::NeedsYou);
                 super::settling::needs_person(self, agent_id);
                 self.seen().wants_a_look(agent_id);
+                super::swarm_safety::recheck(self);
             }
             Activity::Problem(message) => {
+                if super::hosts::machine::is_auth_expired_error(message) {
+                    if let Some(agent) = self.workspaces().agent(agent_id) {
+                        super::hosts::machine::mark_local_auth_expired(self, &agent.provider, None);
+                    }
+                }
                 self.journal_agent(agent_id, Happened::Failed);
                 super::settling::needs_person(self, agent_id);
                 self.came_to_rest(agent_id);
@@ -148,6 +161,7 @@ impl ActivityCore for Core {
     fn came_to_rest(&self, agent_id: &str) {
         self.seen().turn_ended(agent_id);
         self.line().turn_ended(self, agent_id);
+        super::swarm_safety::recheck(self);
         if let Some(place) = super::activity_log::place(self, agent_id) {
             self.activity_log().turn_ended(agent_id, place);
         }
@@ -166,6 +180,7 @@ impl ActivityCore for Core {
 
     fn note_agent_gone(&self, agent_id: &str) {
         self.journal_agent(agent_id, Happened::Gone);
+        super::swarm_safety::forget_agent(self, agent_id);
         super::messages::recheck_calm_for_child(self, agent_id);
         super::pictures::tidy(self, true);
         self.changed(What::Agents);
@@ -179,6 +194,7 @@ impl ActivityCore for Core {
 
     fn note_agent_asleep(&self, agent_id: &str) {
         self.journal_here(agent_id, Happened::Gone);
+        super::swarm_safety::recheck(self);
         super::worktree::build_output::slept(self, agent_id);
         super::hosts::route::asleep(self, agent_id);
         self.changed(What::Agents);
