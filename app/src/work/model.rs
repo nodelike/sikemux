@@ -2,8 +2,6 @@
 //! the call each card answers so the card can say what is asked. States, trust, counts, hand-offs
 //! and outside waits are the core's; this only shapes them for drawing.
 
-use std::collections::HashSet;
-
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::task_list::{ProjectTasks, TaskOf, TaskSection};
 pub(crate) use sikemux_view::work::{ExternalBlocker, QuietRadarCounts, WorkState};
@@ -22,8 +20,20 @@ pub(crate) struct BatonHop {
     pub who: Holder,
     pub at: u64,
     pub note: Option<String>,
-    /// The org's own words for the groups it passed between, when it has any.
-    pub groups: Option<String>,
+    /// The org's own groups it passed from and to, when it has any.
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+impl BatonHop {
+    /// The groups a hop passed between, in the org's own words.
+    pub(crate) fn groups(&self) -> Option<String> {
+        match (self.from.as_deref(), self.to.as_deref()) {
+            (Some(from), Some(to)) if from != to => Some(format!("{from} → {to}")),
+            (_, Some(one)) | (Some(one), None) => Some(one.to_owned()),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,8 +132,6 @@ pub(crate) struct Sources<'a> {
     pub tasks: Option<&'a ProjectTasks>,
     /// The project's calls, those the person just answered left out.
     pub calls: Vec<&'a PersonCall>,
-    /// Names the project's agents go by, drawn as "Agents".
-    pub agents: HashSet<&'a str>,
     /// Where today starts on the person's clock, Unix ms.
     pub today: u64,
 }
@@ -167,13 +175,13 @@ fn counts(stream: &WorkStreamView, board: &WorkBoard) -> QuietRadarCounts {
 }
 
 fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> WorkItem {
-    let holder = |name: &str| holder_of(name, &from.agents);
     let trail = (item.baton_history.iter())
         .map(|hop| BatonHop {
-            who: holder(&hop.actor),
+            who: holder_of(&hop.actor, hop.agent),
             at: hop.at,
             note: Some(hop.summary.clone()).filter(|words| !words.trim().is_empty()),
-            groups: groups(hop.from_group.as_deref(), hop.to_group.as_deref()),
+            from: hop.from_group.clone(),
+            to: hop.to_group.clone(),
         })
         .collect();
     let row_agent = (item.task_id)
@@ -199,7 +207,8 @@ fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> 
         line: item.one_line_summary.clone(),
         context: call.and_then(context_of),
         ask: (call.filter(|_| item.state == WorkState::NeedsYou)).map(|call| call.question.clone()),
-        requester: (item.requester.as_deref()).map_or(Holder::You, holder),
+        requester: (item.requester.as_deref())
+            .map_or(Holder::You, |name| holder_of(name, item.requester_agent)),
         group: item.group.clone(),
         stage: item.stage.clone(),
         choices: (item.quick_actions.iter())
@@ -228,22 +237,12 @@ fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> 
     }
 }
 
-/// A name from the core: the person, a teammate by name, or one of the project's agents.
-fn holder_of(name: &str, agents: &HashSet<&str>) -> Holder {
-    let bare = name.trim_start_matches('@');
-    match bare {
+/// A name from the core: the person, a teammate by name, or one of the agents, drawn as one.
+fn holder_of(name: &str, agent: bool) -> Holder {
+    match name.trim_start_matches('@') {
+        _ if agent => Holder::Agents,
         "You" => Holder::You,
-        "Owner" | "Team" => Holder::Agents,
-        _ if agents.contains(bare) => Holder::Agents,
-        _ => Holder::Person(bare.to_owned()),
-    }
-}
-
-fn groups(from: Option<&str>, to: Option<&str>) -> Option<String> {
-    match (from, to) {
-        (Some(from), Some(to)) if from != to => Some(format!("{from} → {to}")),
-        (_, Some(one)) | (Some(one), None) => Some(one.to_owned()),
-        (None, None) => None,
+        bare => Holder::Person(bare.to_owned()),
     }
 }
 
@@ -293,7 +292,8 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                     who: requester,
                     at: call.raised_at,
                     note: None,
-                    groups: None,
+                    from: None,
+                    to: None,
                 }],
                 blocker: None,
                 agent: Some(call.asker.agent_id.clone()),

@@ -254,6 +254,7 @@ fn fold_card(
     let matched_trigger = match_trigger_for_card(card, external_triggers);
     let resolved_blocker = resolve_external_blocker(card, matched_trigger);
 
+    let requester_agent = card.asked.is_none() && card.created_by.is_some();
     let requester = match (&card.asked, &card.created_by) {
         (Some(_), _) | (None, None) => Some("You".to_owned()),
         (None, Some(maker)) => Some(
@@ -327,6 +328,7 @@ fn fold_card(
         one_line_summary,
         owner,
         requester,
+        requester_agent,
         trust_tier: matched_call.map_or(card.trust_tier, |call| call_trust(call, card.trust_tier)),
         group: card.group.clone(),
         stage: card.stage.clone(),
@@ -455,14 +457,21 @@ fn build_card_baton_history(
     let mut hops = card.baton_history.clone();
 
     let starter = requester.unwrap_or("You").to_owned();
+    let requester_agent = card.asked.is_none() && card.created_by.is_some();
     let has_start = hops.iter().any(|hop| hop.at <= card.at);
     if !has_start {
+        // Work starts where its first move took it from, not where it sits now.
+        let first_group = (card.baton_history.iter())
+            .filter(|hop| hop.from_group.is_some())
+            .min_by_key(|hop| hop.at)
+            .and_then(|hop| hop.from_group.clone());
         hops.push(BatonHop {
             actor: starter,
+            agent: requester_agent,
             at: card.at,
             summary: "Started work".to_owned(),
             from_group: None,
-            to_group: card.group.clone(),
+            to_group: first_group.or_else(|| card.group.clone()),
         });
     }
 
@@ -475,6 +484,7 @@ fn build_card_baton_history(
                 .unwrap_or_else(|| "Owner".to_owned());
             hops.push(BatonHop {
                 actor,
+                agent: true,
                 at: hop_at,
                 summary: "Picked up work".to_owned(),
                 from_group: None,
@@ -489,6 +499,7 @@ fn build_card_baton_history(
         if !already_recorded && claim_at > card.at {
             hops.push(BatonHop {
                 actor: owner_name,
+                agent: true,
                 at: claim_at,
                 summary: "Picked up work".to_owned(),
                 from_group: None,
@@ -507,6 +518,7 @@ fn build_card_baton_history(
         if matches {
             hops.push(BatonHop {
                 actor: baton.actor.clone(),
+                agent: baton.agent_id.is_some(),
                 at: baton.at,
                 summary: one_line(&baton.summary),
                 from_group: baton.from_group.clone(),
@@ -519,6 +531,7 @@ fn build_card_baton_history(
         if let Some(forwarded) = call.forwarded.as_ref() {
             hops.push(BatonHop {
                 actor: forwarded.to.name.clone(),
+                agent: false,
                 at: forwarded.at,
                 summary: "Forwarded for review".to_owned(),
                 from_group: card.group.clone(),
@@ -532,8 +545,9 @@ fn build_card_baton_history(
             .iter()
             .any(|hop| hop.at == updated_at && hop.summary == "Completed")
     {
-        let actor = card
-            .owner_name(core)
+        let owner = card.owner_name(core);
+        let agent = owner.is_some() || requester_agent;
+        let actor = owner
             .or_else(|| requester.map(str::to_owned))
             .unwrap_or_else(|| "You".to_owned());
         let summary = card
@@ -545,6 +559,7 @@ fn build_card_baton_history(
             .unwrap_or_else(|| "Completed".to_owned());
         hops.push(BatonHop {
             actor,
+            agent,
             at: updated_at,
             summary,
             from_group: card.group.clone(),
@@ -567,6 +582,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
 
     let mut hops = vec![BatonHop {
         actor: requester.clone().unwrap_or_else(|| "You".to_owned()),
+        agent: false,
         at: call.raised_at,
         summary: "Raised for decision".to_owned(),
         from_group: None,
@@ -577,6 +593,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         if let Some(forwarded) = call.forwarded.as_ref() {
             hops.push(BatonHop {
                 actor: forwarded.to.name.clone(),
+                agent: false,
                 at: forwarded.at,
                 summary: "Forwarded for review".to_owned(),
                 from_group: None,
@@ -593,6 +610,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
             if let Some(returned) = call.returned_by.as_ref() {
                 hops.push(BatonHop {
                     actor: returned.name.clone(),
+                    agent: false,
                     at: call.raised_at,
                     summary: "Returned for your review".to_owned(),
                     from_group: None,
@@ -617,6 +635,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         one_line_summary,
         owner,
         requester,
+        requester_agent: false,
         trust_tier: call_trust(call, WorkTrustTier::Internal),
         group: None,
         stage: None,
@@ -669,6 +688,7 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         one_line_summary,
         owner: Some(task.person.name.clone()),
         requester: Some(task.person.name.clone()),
+        requester_agent: false,
         trust_tier: WorkTrustTier::Internal,
         group: None,
         stage: None,
@@ -682,6 +702,7 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         external_blocker: None,
         baton_history: vec![BatonHop {
             actor: task.person.name.clone(),
+            agent: false,
             at: row.since,
             summary: hop_summary,
             from_group: None,

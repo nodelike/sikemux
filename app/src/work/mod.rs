@@ -9,6 +9,7 @@ mod parts;
 use std::collections::HashSet;
 
 use chrono::{Local, TimeZone};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, App, AppContext, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, Render,
     ScrollHandle, Styled, Subscription, WeakEntity, Window,
@@ -32,8 +33,8 @@ pub struct Page {
     agent: String,
     /// The Work whose memo is open.
     open: Option<String>,
-    /// The radar bucket unfolded under the strip.
-    bucket: Option<WorkState>,
+    /// The radar bucket the person unfolded or folded, once they have.
+    bucket: Option<Option<WorkState>>,
     /// Buckets showing every row.
     unfolded: HashSet<WorkState>,
     proof_open: HashSet<String>,
@@ -75,34 +76,18 @@ impl Page {
     }
 
     fn board(&self, cx: &App) -> WorkBoard {
-        let Some(bench) = self.bench.upgrade() else {
-            return WorkBoard::default();
-        };
-        let bench = bench.read(cx);
-        let Some(folder) = crate::calls::project_of(bench, &self.agent) else {
-            return WorkBoard::default();
-        };
-        let cards = bench.calls.read(cx);
-        let calls = (bench.view_at(&bench.place()))
-            .map(|view| {
-                (view.calls.iter())
-                    .filter(|call| call.project == folder && !cards.is_pending(&call.id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let agents = (bench.view_at(&bench.place()))
-            .map(|view| {
-                (view.workspace.agents.iter())
-                    .filter_map(|agent| agent.name.as_deref())
-                    .collect()
-            })
-            .unwrap_or_default();
-        model::project(Sources {
-            tasks: crate::task_list::of_desk(bench, &self.agent),
-            calls,
-            agents,
-            today: start_of_today(),
+        (self.bench.upgrade()).map_or_else(WorkBoard::default, |bench| {
+            board_of(bench.read(cx), &self.agent, cx)
         })
+    }
+
+    /// The bucket unfolded under the radar: the person's pick, else Blocked while anything is.
+    fn open_bucket(&self, board: &WorkBoard) -> Option<WorkState> {
+        let blocked = WorkState::BlockedExternal;
+        match self.bucket {
+            Some(picked) => picked,
+            None => (board.count(blocked) > 0).then_some(blocked),
+        }
     }
 
     fn show(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -119,8 +104,8 @@ impl Page {
         cx.notify();
     }
 
-    fn pick_bucket(&mut self, state: WorkState, cx: &mut Context<Self>) {
-        self.bucket = (self.bucket != Some(state)).then_some(state);
+    fn pick_bucket(&mut self, state: WorkState, open: Option<WorkState>, cx: &mut Context<Self>) {
+        self.bucket = Some((open != Some(state)).then_some(state));
         cx.notify();
     }
 
@@ -327,6 +312,72 @@ fn root(page: &Page, cx: &mut Context<Page>) -> gpui_kit::Div {
         .on_key_down(move |event: &KeyDownEvent, _, cx| {
             let _ = this.update(cx, |page, cx| page.on_key(event, cx));
         })
+}
+
+/// The desk band's left side: the page's name and what needs the person, or the way back.
+pub(crate) fn band(
+    page: &Entity<Page>,
+    bench: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::AnyElement {
+    use gpui_kit::{FontWeight, ParentElement};
+    let t = crate::theme::Tokens::get(cx);
+    let (open, agent) = {
+        let page = page.read(cx);
+        (page.open.is_some(), page.agent.clone())
+    };
+    if open {
+        let page = page.downgrade();
+        return list::button("work-back", t!("Work"), crate::ui::Variant::Ghost)
+            .icon(crate::icons::Icon::ArrowLeft)
+            .tooltip(t!("Back to Work (Esc)"))
+            .on_click(move |_, _, cx| {
+                let _ = page.update(cx, |page, cx| page.back(cx));
+            })
+            .into_any_element();
+    }
+    let waiting = board_of(bench, &agent, cx).needs_you.len();
+    div()
+        .px(crate::theme::SPACE_1H)
+        .flex()
+        .items_center()
+        .gap(crate::theme::SPACE_2)
+        .text_size(crate::theme::ui_text(crate::theme::TEXT_SM))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .child(t!("Work")),
+        )
+        .when(waiting > 0, |it| {
+            it.child(
+                div()
+                    .text_color(t.accent)
+                    .font_features(crate::theme::tabular())
+                    .child(t!("{count} need you", count = waiting)),
+            )
+        })
+        .into_any_element()
+}
+
+/// The Work of `agent`'s project, read straight off the bench so its own render can ask too.
+pub(crate) fn board_of(bench: &Workbench, agent: &str, cx: &App) -> WorkBoard {
+    let Some(folder) = crate::calls::project_of(bench, agent) else {
+        return WorkBoard::default();
+    };
+    let cards = bench.calls.read(cx);
+    let calls = (bench.view_at(&bench.place()))
+        .map(|view| {
+            (view.calls.iter())
+                .filter(|call| call.project == folder && !cards.is_pending(&call.id))
+                .collect()
+        })
+        .unwrap_or_default();
+    model::project(Sources {
+        tasks: crate::task_list::of_desk(bench, agent),
+        calls,
+        today: start_of_today(),
+    })
 }
 
 fn start_of_today() -> u64 {

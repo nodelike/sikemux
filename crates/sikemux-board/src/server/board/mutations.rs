@@ -551,19 +551,17 @@ pub(super) fn change_in(
     if let Some(hop) = changes.baton_hop {
         card.baton_history.push(hop);
     } else if previous_group != card.group {
-        let actor = match by {
-            By::Person => "You".to_owned(),
-            By::Auto(who) => (*who).to_owned(),
-            By::Agent(agent) => name_of(core, agent),
+        let (actor, agent) = match by {
+            By::Person => ("You".to_owned(), false),
+            By::Auto(who) => ((*who).to_owned(), true),
+            By::Agent(agent) => (name_of(core, agent), true),
         };
-        let summary = match &card.group {
-            Some(group) => format!("Moved to {group}"),
-            None => "Cleared group".to_owned(),
-        };
+        // The groups say the move; a summary would only repeat them.
         card.baton_history.push(sikemux_view::work::BatonHop {
             actor,
+            agent,
             at: now,
-            summary,
+            summary: String::new(),
             from_group: previous_group,
             to_group: card.group.clone(),
         });
