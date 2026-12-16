@@ -133,11 +133,7 @@ pub async fn ask(
 ) -> Checked {
     let _turn = status_turn().await;
     if agent_catalog::agent(provider).is_some_and(|agent| agent.accounts) {
-        let account = account(provider, program, config_path, providers).await;
-        return Checked {
-            status: sign_in_of(&account),
-            account: Some(account),
-        };
+        return ask_account(provider, program, config_path, providers).await;
     }
     Checked {
         status: check_sign_in(provider, program, config_path, providers).await,
@@ -150,7 +146,7 @@ fn sign_in_of(account: &Result<AccountStatus, String>) -> AgentStatus {
         Ok(account) if account.signed_in => AgentStatus::Ready {
             account: account.method.clone(),
         },
-        Ok(_) => AgentStatus::SignedOut,
+        Ok(_) => AgentStatus::signed_out(),
         Err(reason) if reason.starts_with(super::usage::CONFIG_BROKEN) => AgentStatus::Broken {
             reason: reason.clone(),
         },
@@ -204,7 +200,7 @@ const OPENCODE_KEY_VARIABLES: &[&str] = &[
 fn pi_status(exit_code: Option<i32>) -> AgentStatus {
     match exit_code {
         Some(0) => AgentStatus::Ready { account: None },
-        Some(1 | 2) => AgentStatus::SignedOut,
+        Some(1 | 2) => AgentStatus::signed_out(),
         _ => AgentStatus::Unknown,
     }
 }
@@ -235,7 +231,7 @@ fn opencode_status<'a>(
         *name == "OPENCODE_DISABLE_FREE_MODELS" && !matches!(value.trim(), "0" | "false")
     });
     match stored {
-        Some(_) if free_models_off => AgentStatus::SignedOut,
+        Some(_) if free_models_off => AgentStatus::signed_out(),
         Some(_) => AgentStatus::Ready {
             account: Some(FREE_MODELS.into()),
         },
@@ -268,6 +264,45 @@ async fn answered(mut command: AsyncCommand, args: &[&str]) -> Option<(Option<i3
     Some((output.status.code(), said))
 }
 
+const MAX_ANTIGRAVITY_REASON_CHARS: usize = 280;
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\u{07}' || (next == '\u{1b}' && chars.peek() == Some(&'\\')) {
+                        if next == '\u{1b}' {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
 /// Whether what a CLI printed says it has no sign-in, as opposed to failing for another reason
 /// such as having no network.
 fn says_signed_out(said: &str) -> bool {
@@ -283,6 +318,117 @@ fn says_signed_out(said: &str) -> bool {
     ]
     .iter()
     .any(|phrase| said.contains(phrase))
+}
+
+/// Whether `agy models` failed because Google rejected the signed-in account
+/// (eligibility, billing plan, org/region gate, onboarding) rather than missing
+/// or expired credentials.
+fn antigravity_account_blocked(said: &str) -> bool {
+    let said = said.to_lowercase();
+    [
+        "eligibility",
+        "not eligible",
+        "ineligible",
+        "billing plan",
+        "plan selection",
+        "select a plan",
+        "not enabled",
+        "waitlist",
+        "not available in your country",
+        "not available in your region",
+        "terms of service",
+        "workspace admin",
+        "disabled for your organization",
+        "verify your account",
+        "onboarding",
+    ]
+    .iter()
+    .any(|phrase| said.contains(phrase))
+}
+
+fn strip_error_prefix(line: &str) -> &str {
+    let trimmed = line.trim();
+    if trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("error:"))
+    {
+        trimmed.get(6..).map_or(trimmed, str::trim_start)
+    } else {
+        trimmed
+    }
+}
+
+fn antigravity_reason(cleaned: &str) -> Option<String> {
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(|line| line.rsplit('\r').next().unwrap_or(line).trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = if lines.len() > 3 {
+        lines
+            .iter()
+            .position(|line| antigravity_account_blocked(line))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut joined = lines
+        .iter()
+        .skip(start)
+        .take(3)
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                strip_error_prefix(line)
+            } else {
+                *line
+            }
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if joined.is_empty() {
+        return None;
+    }
+    if joined.chars().count() > MAX_ANTIGRAVITY_REASON_CHARS {
+        let end = joined
+            .char_indices()
+            .nth(MAX_ANTIGRAVITY_REASON_CHARS - 1)
+            .map(|(index, _)| index)
+            .unwrap_or(joined.len());
+        joined.truncate(end);
+        while joined.ends_with(char::is_whitespace) {
+            joined.pop();
+        }
+        joined.push('…');
+    }
+    Some(joined)
+}
+
+fn antigravity_models_status(exit_code: Option<i32>, said: &str, keyed: bool) -> AgentStatus {
+    if exit_code == Some(0) {
+        return AgentStatus::Ready {
+            account: Some("subscription".into()),
+        };
+    }
+    if keyed {
+        return AgentStatus::Ready {
+            account: Some("apiKey".into()),
+        };
+    }
+    let cleaned = strip_ansi(said);
+    if antigravity_account_blocked(&cleaned) {
+        return AgentStatus::SignedOut {
+            reason: antigravity_reason(&cleaned),
+        };
+    }
+    if says_signed_out(&cleaned) {
+        return AgentStatus::signed_out();
+    }
+    AgentStatus::Unknown
 }
 
 /// Asks the agent's own CLI whether it is signed in, with the profile's environment so it answers
@@ -308,7 +454,9 @@ pub async fn account_sign_in(
     program: &Path,
     config_path: Option<&str>,
 ) -> AgentStatus {
-    sign_in_of(&account(provider, program, config_path, BTreeMap::new()).await)
+    ask_account(provider, program, config_path, BTreeMap::new())
+        .await
+        .status
 }
 
 pub(crate) async fn pi_sign_in(program: &Path, config_path: Option<&str>) -> AgentStatus {
@@ -334,18 +482,15 @@ pub(crate) async fn antigravity_sign_in(
     let mut command = cli("antigravity", program, config_path, BTreeMap::new());
     if let Some(account) = account {
         if !account.signed_in() {
-            return AgentStatus::SignedOut;
+            return AgentStatus::signed_out();
         }
         let Ok(question) = account.question(&mut command) else {
             return AgentStatus::Unknown;
         };
         return match answered(command, &["models"]).await {
             Some(_) if !question.on_file_store() => AgentStatus::Unknown,
-            Some((Some(0), _)) => AgentStatus::Ready {
-                account: Some("subscription".into()),
-            },
-            Some((_, said)) if says_signed_out(&said) => AgentStatus::SignedOut,
-            Some(_) | None => AgentStatus::Unknown,
+            Some((code, said)) => antigravity_models_status(code, &said, false),
+            None => AgentStatus::Unknown,
         };
     }
     if let Some((name, value)) = antigravity::file_store(None) {
@@ -355,14 +500,8 @@ pub(crate) async fn antigravity_sign_in(
         .get("GEMINI_API_KEY")
         .is_some_and(|key| !key.trim().is_empty());
     match answered(command, &["models"]).await {
-        Some((Some(0), _)) => AgentStatus::Ready {
-            account: Some("subscription".into()),
-        },
-        Some(_) if keyed => AgentStatus::Ready {
-            account: Some("apiKey".into()),
-        },
-        Some((_, said)) if says_signed_out(&said) => AgentStatus::SignedOut,
-        Some(_) | None => AgentStatus::Unknown,
+        Some((code, said)) => antigravity_models_status(code, &said, keyed),
+        None => AgentStatus::Unknown,
     }
 }
 
@@ -492,35 +631,53 @@ pub(crate) async fn codex_account(
     ))
 }
 
-async fn account(
+async fn ask_account(
     provider: &str,
     program: &Path,
     config_path: Option<&str>,
     providers: BTreeMap<String, String>,
-) -> Result<AccountStatus, String> {
+) -> Checked {
     link_shared(provider, config_path);
-    let kind = AgentKind::from_name(provider).ok_or(super::NO_ACCOUNTS)?;
-    let mut status = match kind.ops().account(program, config_path) {
-        Some(read) => read.await?,
-        None => match check_sign_in(provider, program, config_path, providers).await {
-            AgentStatus::Ready { account } => AccountStatus {
-                signed_in: true,
-                method: account,
-                ..AccountStatus::default()
-            },
-            AgentStatus::SignedOut => AccountStatus::default(),
-            AgentStatus::Broken { reason } => return Err(reason),
-            _ => {
-                return Err(format!(
-                    "{} did not say who is signed in",
-                    kind.entry().label
-                ))
-            }
-        },
+    let Some(kind) = AgentKind::from_name(provider) else {
+        return Checked {
+            status: AgentStatus::Unknown,
+            account: Some(Err(super::NO_ACCOUNTS.to_owned())),
+        };
     };
-    status.sessions =
+    let sessions =
         sessions_root(provider, config_path).map(|path| path.to_string_lossy().into_owned());
-    Ok(status)
+    if let Some(read) = kind.ops().account(program, config_path) {
+        let account = read.await.map(|mut status| {
+            status.sessions = sessions;
+            status
+        });
+        return Checked {
+            status: sign_in_of(&account),
+            account: Some(account),
+        };
+    }
+    let status = check_sign_in(provider, program, config_path, providers).await;
+    let account = match &status {
+        AgentStatus::Ready { account } => Ok(AccountStatus {
+            signed_in: true,
+            method: account.clone(),
+            sessions,
+            ..AccountStatus::default()
+        }),
+        AgentStatus::SignedOut { .. } => Ok(AccountStatus {
+            sessions,
+            ..AccountStatus::default()
+        }),
+        AgentStatus::Broken { reason } => Err(reason.clone()),
+        AgentStatus::Missing | AgentStatus::Unknown => Err(format!(
+            "{} did not say who is signed in",
+            kind.entry().label
+        )),
+    };
+    Checked {
+        status,
+        account: Some(account),
+    }
 }
 
 #[cfg(test)]

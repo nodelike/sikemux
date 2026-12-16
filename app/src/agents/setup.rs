@@ -151,7 +151,7 @@ impl Sheet {
     fn can_run_again(&self) -> bool {
         match &self.phase {
             Phase::Failed(_) | Phase::Refused(_) => true,
-            Phase::Done(Some(AgentStatus::SignedOut)) => !self.install,
+            Phase::Done(Some(AgentStatus::SignedOut { .. })) => !self.install,
             Phase::Running | Phase::Checking | Phase::Done(_) => false,
         }
     }
@@ -867,7 +867,7 @@ pub fn next_step(bench: &Workbench, agent: &Found) -> Option<(&'static str, Shee
     match agent.status {
         AgentStatus::Missing => installing(agent).map(|sheet| (t!("Install"), sheet)),
         AgentStatus::Broken { .. } => installing(agent).map(|sheet| (t!("Reinstall"), sheet)),
-        AgentStatus::SignedOut => {
+        AgentStatus::SignedOut { .. } => {
             let folder = bench
                 .accounts
                 .current(&agent.kind)
@@ -883,7 +883,7 @@ pub fn status_label(status: &AgentStatus) -> &'static str {
     match status {
         AgentStatus::Missing => t!("Not installed"),
         AgentStatus::Broken { .. } => t!("Not working"),
-        AgentStatus::SignedOut => t!("Signed out"),
+        AgentStatus::SignedOut { .. } => t!("Signed out"),
         AgentStatus::Ready { account } => match account.as_deref() {
             Some("apiKey") => t!("Ready · API key"),
             Some("subscription") => t!("Ready · subscription"),
@@ -1324,6 +1324,10 @@ fn ended(
             let missing = matches!(status, AgentStatus::Missing | AgentStatus::Broken { .. });
             let ready = matches!(status, AgentStatus::Ready { .. });
             let found = !matches!(status, AgentStatus::Missing);
+            let failed = match &status {
+                AgentStatus::SignedOut { reason } => reason.clone(),
+                _ => None,
+            };
             let setup = &mut bench.agent_setup;
             if found {
                 setup.behind.retain(|sheet| sheet.session != Some(session));
@@ -1343,7 +1347,7 @@ fn ended(
                         missing,
                         signed_in: ready,
                         added_account: false,
-                        failed: None,
+                        failed,
                     },
                 );
             }
@@ -1413,7 +1417,10 @@ fn state(sheet: &Sheet) -> String {
             label = label,
             status = status_label(status).to_lowercase()
         ),
-        (Phase::Done(Some(AgentStatus::SignedOut)), false) => t!(
+        (Phase::Done(Some(AgentStatus::SignedOut { reason: Some(reason) })), false) => {
+            reason.clone()
+        }
+        (Phase::Done(Some(AgentStatus::SignedOut { reason: None })), false) => t!(
             "{label} still reads as signed out. Try again, or check the output above.",
             label = label
         ),
