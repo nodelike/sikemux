@@ -169,7 +169,7 @@ fn remote_install_state_tracks_start_progress_failure_and_completion() {
 
     // Once installed (even if signed out), installing_on clears.
     let mut installed_agy = sample_found("antigravity");
-    installed_agy.status = AgentStatus::SignedOut;
+    installed_agy.status = AgentStatus::signed_out();
     assert!(setup.apply_remote_result(gen, host.clone(), vec![installed_agy]));
     assert!(setup.installing_on(&place, "antigravity").is_none());
 
@@ -184,4 +184,29 @@ fn remote_install_state_tracks_start_progress_failure_and_completion() {
         setup.install_detail_on(&place, "antigravity"),
         Some("owner only")
     );
+}
+
+#[test]
+fn sign_in_sheet_surfaces_signed_out_reason_and_allows_retry() {
+    use super::{signing_in, state, Phase};
+    use crate::reads::Catalog;
+
+    let mut agy = sample_found("antigravity");
+    agy.label = "Antigravity".to_owned();
+    agy.login = Some(vec![
+        "agy".to_owned(),
+        "acp".to_owned(),
+        "--login".to_owned(),
+    ]);
+
+    let mut sheet = signing_in(&Catalog::default(), &agy, None).expect("sign-in sheet");
+    sheet.phase = Phase::Done(Some(AgentStatus::SignedOut {
+        reason: Some("billing plan selection is required.".to_owned()),
+    }));
+    assert_eq!(state(&sheet), "billing plan selection is required.");
+    assert!(sheet.can_run_again());
+
+    sheet.phase = Phase::Done(Some(AgentStatus::signed_out()));
+    assert!(state(&sheet).contains("still reads as signed out"));
+    assert!(sheet.can_run_again());
 }

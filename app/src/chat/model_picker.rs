@@ -250,7 +250,9 @@ fn resolve_need(input: NeedInput<'_>) -> Need {
         return Need::Install { broken };
     }
     match (input.signed_out, input.status) {
-        (Some(true), _) | (None, Some(AgentStatus::SignedOut)) => Need::SignIn(input.account),
+        (Some(true), _) | (None, Some(AgentStatus::SignedOut { .. })) => {
+            Need::SignIn(input.account)
+        }
         _ => Need::Ready,
     }
 }
@@ -2036,7 +2038,7 @@ mod tests {
         assert_eq!(
             resolve_need(NeedInput {
                 has_agent: true,
-                status: Some(&AgentStatus::SignedOut),
+                status: Some(&AgentStatus::signed_out()),
                 account: Some("antigravity-default".to_owned()),
                 ..base_input()
             }),

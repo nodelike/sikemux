@@ -348,7 +348,9 @@ fn is_signed_in(launcher: &Launcher) -> bool {
             launcher.agent.config_path.as_deref(),
         )
         .is_some(),
-        Some(AgentStatus::Missing | AgentStatus::Broken { .. } | AgentStatus::SignedOut) => false,
+        Some(AgentStatus::Missing | AgentStatus::Broken { .. } | AgentStatus::SignedOut { .. }) => {
+            false
+        }
     }
 }
 

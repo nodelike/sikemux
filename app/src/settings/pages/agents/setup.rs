@@ -213,7 +213,7 @@ fn group_of(bench: &Workbench, agent: &Agent) -> Group {
         });
     let signed_out = agent
         .here
-        .is_some_and(|found| matches!(found.status, AgentStatus::SignedOut));
+        .is_some_and(|found| matches!(found.status, AgentStatus::SignedOut { .. }));
     match (installed, custom) {
         (false, true) => Group::NeedsYou,
         (false, false) => Group::More,
@@ -642,7 +642,7 @@ fn state(bench: &Workbench, agent: &Agent, this: &Entity<Workbench>, cx: &App) -
             ),
             None => worded(ui::Tone::Failed, t!("Not working")),
         },
-        Some((found, AgentStatus::SignedOut)) => {
+        Some((found, AgentStatus::SignedOut { .. })) => {
             let folder = (bench.accounts.current(agent.kind))
                 .and_then(|profile| profile.config_path.clone());
             match signing_in(&bench.reads.catalog, found, folder.as_deref()) {
@@ -709,7 +709,7 @@ fn detail(
     let place_row = |place: Place, host_id: &str, name: SharedString, found: &Found| {
         let tone = match found.status {
             AgentStatus::Ready { .. } | AgentStatus::Unknown => None,
-            AgentStatus::SignedOut => Some((ui::Tone::Pending, t!("signed out"))),
+            AgentStatus::SignedOut { .. } => Some((ui::Tone::Pending, t!("signed out"))),
             AgentStatus::Missing => Some((ui::Tone::Idle, t!("not installed"))),
             AgentStatus::Broken { .. } => Some((ui::Tone::Failed, t!("doesn't start"))),
         };
@@ -776,7 +776,7 @@ fn detail(
                         }
                     }
                 }
-                AgentStatus::SignedOut => {
+                AgentStatus::SignedOut { .. } => {
                     let (this, place, kind) = (this.clone(), place.clone(), agent.kind.to_owned());
                     Some(
                         ui::Button::new(
@@ -842,7 +842,13 @@ fn detail(
     let reasons: Vec<String> = (agent.here.into_iter())
         .chain(agent.hosts.iter().map(|(_, _, found)| *found))
         .filter_map(|found| match (&found.status, &found.updating) {
-            (AgentStatus::Broken { reason }, _) => Some(reason.clone()),
+            (
+                AgentStatus::Broken { reason }
+                | AgentStatus::SignedOut {
+                    reason: Some(reason),
+                },
+                _,
+            ) => Some(reason.clone()),
             (_, Some(Updating::Failed { reason })) => Some(reason.clone()),
             _ => None,
         })

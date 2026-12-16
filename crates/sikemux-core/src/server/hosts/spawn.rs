@@ -904,7 +904,7 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
         .collect();
     if startable.is_empty() {
         let signed_out = (of_cli.iter())
-            .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut)));
+            .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut { .. })));
         return Err(match signed_out {
             true => format!("{cli} is signed out there"),
             false => format!("{cli} does not start there"),

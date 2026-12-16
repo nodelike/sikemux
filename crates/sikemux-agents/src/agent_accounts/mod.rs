@@ -75,7 +75,7 @@ pub fn account_in(book: &Book, provider: &str, folder: Option<&str>) -> Option<P
 /// reads its account file and falls back to the last status check if the file cannot be read.
 pub fn profile_signed_in(provider: &str, profile: &Profile) -> bool {
     let cached = status::cached(provider, profile.config_path.as_deref());
-    if matches!(cached, Some(status::AgentStatus::SignedOut)) {
+    if matches!(cached, Some(status::AgentStatus::SignedOut { .. })) {
         return false;
     }
     let env = account_environment(provider, profile.config_path.as_deref())
@@ -103,7 +103,7 @@ pub fn can_keep(book: &Book, provider: &str, id: &str, cwd: &Path) -> bool {
         return false;
     }
     let cached = status::cached(provider, profile.config_path.as_deref());
-    if matches!(cached, Some(status::AgentStatus::SignedOut)) {
+    if matches!(cached, Some(status::AgentStatus::SignedOut { .. })) {
         return false;
     }
     if matches!(cached, Some(status::AgentStatus::Ready { .. })) {
@@ -378,7 +378,7 @@ mod tests {
         .unwrap();
         let a_path = a.to_string_lossy().into_owned();
         let b_path = b.to_string_lossy().into_owned();
-        status::remember("claude", Some(&b_path), status::AgentStatus::SignedOut);
+        status::remember("claude", Some(&b_path), status::AgentStatus::signed_out());
         let book = Book {
             profiles: vec![
                 Profile {

@@ -755,7 +755,7 @@ pub(super) async fn check_launchers(core: &Arc<Core>) {
                 &launcher.agent.provider,
                 launcher.agent.config_path.as_deref(),
             );
-            if cached.is_some_and(|cached| cached != status::AgentStatus::SignedOut) {
+            if cached.is_some_and(|cached| !cached.is_signed_out()) {
                 return None;
             }
             let core = core.clone();
@@ -859,7 +859,7 @@ async fn availability_within(
     if matches!(status, status::AgentStatus::Ready { .. })
         && core.hosts().machines.is_local_auth_expired(provider)
     {
-        status = status::AgentStatus::SignedOut;
+        status = status::AgentStatus::signed_out();
     }
     Ok(Availability {
         program,
@@ -1055,7 +1055,7 @@ pub(crate) fn turn_ended(
 }
 
 fn signed_out(core: &Core, provider: &str, config_path: Option<&str>) {
-    let signed_out = status::AgentStatus::SignedOut;
+    let signed_out = status::AgentStatus::signed_out();
     core.workspaces()
         .note_status(provider, config_path, &signed_out);
     status::remember(provider, config_path, signed_out);
@@ -1247,7 +1247,9 @@ fn note_sign_in(
     lookup: &Result<usage::Usage, String>,
 ) {
     let cached = status::cached(provider, config_path);
-    let was_out = cached == Some(status::AgentStatus::SignedOut);
+    let was_out = cached
+        .as_ref()
+        .is_some_and(status::AgentStatus::is_signed_out);
     match lookup {
         Err(error) if error == usage::SIGNED_OUT => {
             if !was_out {
@@ -1461,7 +1463,7 @@ fn setup_list(mut agents: Vec<Installed>) -> Vec<Installed> {
         login_env: login_env(def.kind),
     }));
     agents.sort_by_key(|agent| {
-        let ready = agent.available && agent.status != status::AgentStatus::SignedOut;
+        let ready = agent.available && !agent.status.is_signed_out();
         let at = catalog.iter().position(|def| def.kind == agent.kind);
         let featured = at
             .and_then(|at| catalog.get(at))
@@ -1522,10 +1524,10 @@ mod tests {
 
     #[test]
     fn setup_puts_ready_agents_first_then_claude_and_codex_then_the_rest() {
-        use status::AgentStatus::{Missing, Ready, SignedOut};
+        use status::AgentStatus::{Missing, Ready};
         let ordered = setup_list(vec![
             agent("grok", Missing, false),
-            agent("codex", SignedOut, true),
+            agent("codex", status::AgentStatus::signed_out(), true),
             agent(
                 "opencode",
                 Ready {

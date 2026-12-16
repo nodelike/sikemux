@@ -792,7 +792,7 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
                 launcher.agent.config_path.as_deref(),
             )
             .is_some_and(|reading| cli_expired_at.is_none_or(|at| reading.read_at > at)),
-            Some(AccountStatus::SignedOut) => false,
+            Some(AccountStatus::SignedOut { .. }) => false,
             Some(AccountStatus::Missing | AccountStatus::Broken { .. }) => false,
         };
         if !ready {

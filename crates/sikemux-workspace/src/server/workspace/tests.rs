@@ -119,7 +119,7 @@ fn a_device_sees_launchers_without_their_program_or_environment() {
 fn a_device_sees_whether_each_launcher_is_signed_in() {
     let workspaces = Workspaces::new(None, None);
     let signed_out = Launcher {
-        status: Some(AgentStatus::SignedOut),
+        status: Some(AgentStatus::signed_out()),
         ..launcher()
     };
     offer(&workspaces, vec![signed_out]);
