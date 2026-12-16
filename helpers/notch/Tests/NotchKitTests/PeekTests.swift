@@ -96,3 +96,37 @@ final class CallPeekTests: XCTestCase {
         XCTAssertFalse(island.callsOpen)
     }
 }
+
+final class FrontmostAppCacheTests: XCTestCase {
+    func testFallbackSeedsCacheAndIgnoresStaleAsyncResult() {
+        var cache = FrontmostAppCache()
+        let initialGeneration = cache.generation
+        cache.applyFallback(101, generation: initialGeneration)
+        XCTAssertEqual(cache.pid, 101)
+
+        cache.invalidate()
+        let staleGeneration = cache.generation
+        cache.activate(202)
+        cache.applyFallback(101, generation: staleGeneration)
+        XCTAssertEqual(cache.pid, 202)
+    }
+
+    func testClearMatchesOnlyFrontmostAndRejectsInvalidPids() {
+        var cache = FrontmostAppCache()
+        cache.activate(303)
+        let before = cache.generation
+
+        cache.clear(ifMatching: 404)
+        XCTAssertEqual(cache.pid, 303)
+        XCTAssertEqual(cache.generation, before)
+
+        cache.clear(ifMatching: 303)
+        XCTAssertNil(cache.pid)
+        XCTAssertNotEqual(cache.generation, before)
+
+        cache.activate(-1)
+        XCTAssertNil(cache.pid)
+        cache.applyFallback(0, generation: cache.generation)
+        XCTAssertNil(cache.pid)
+    }
+}

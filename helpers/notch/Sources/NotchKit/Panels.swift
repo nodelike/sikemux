@@ -58,7 +58,9 @@ final class Panels {
     private var pointerScreen: CGDirectDisplayID?
     private var devRunning = false
     private var fullScreen: Set<CGDirectDisplayID> = []
+    private var frontmost = FrontmostAppCache()
     private var looking = false
+    private var lookAgain = false
     private var asleep = false
 
     init(store: NotchStore) {
@@ -76,19 +78,40 @@ final class Panels {
 
     private func watchWorkspace() {
         let center = NSWorkspace.shared.notificationCenter
-        let refreshNames: [NSNotification.Name] = [
-            NSWorkspace.didActivateApplicationNotification,
-            NSWorkspace.activeSpaceDidChangeNotification,
-            NSWorkspace.didLaunchApplicationNotification,
-            NSWorkspace.didTerminateApplicationNotification,
-        ]
-        for name in refreshNames {
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let self else { return }
+                if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                    self.frontmost.activate(app.processIdentifier)
+                } else {
+                    self.frontmost.invalidate()
+                }
+                self.refreshEnvironment()
+            }
+        )
+        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             workspaceObservers.append(
-                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    self?.refreshEnvironment()
+                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    guard let self else { return }
+                    if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                        self.frontmost.clear(ifMatching: app.processIdentifier)
+                    }
+                    self.refreshEnvironment()
                 }
             )
         }
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.frontmost.invalidate()
+                self.refreshEnvironment()
+            }
+        )
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.refreshEnvironment()
+            }
+        )
         workspaceObservers.append(
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
@@ -100,6 +123,7 @@ final class Panels {
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
                 self.asleep = false
+                self.frontmost.invalidate()
                 self.rescheduleTimers()
                 self.tick()
             }
@@ -305,29 +329,47 @@ final class Panels {
         }
     }
 
-    /// Opening Dev's lock file and listing the windows have each stalled the main thread for
-    /// seconds on some Macs, so both run off it and update visibility once ready.
+    /// Dev's lock file, LaunchServices' frontmost lookup and listing the windows can each stall
+    /// the main thread for seconds, so all run off it and update visibility once ready.
     private func lookAround(watchingDev: Bool, checkFullScreen: Bool) {
         if !watchingDev && !checkFullScreen {
             let changed = devRunning || !fullScreen.isEmpty
             devRunning = false
             fullScreen = []
+            lookAgain = false
             if changed { applyVisibility() }
             return
         }
-        guard !looking else { return }
+        guard !looking else {
+            lookAgain = true
+            return
+        }
         looking = true
         let stateDir = store.options.stateDir
-        let front = checkFullScreen ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
+        let cachedFront = checkFullScreen ? frontmost.pid : nil
+        let frontGeneration = frontmost.generation
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let running = watchingDev && Handover.devIsRunning(stateDir: stateDir)
+            let front = checkFullScreen ? (cachedFront ?? NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil
             let filled = checkFullScreen ? FullScreen.displays(filledBy: front) : []
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.devRunning = running
-                self.fullScreen = filled
+                let frontUnchanged = !checkFullScreen || self.frontmost.generation == frontGeneration
+                if frontUnchanged {
+                    if checkFullScreen, cachedFront == nil {
+                        self.frontmost.applyFallback(front, generation: frontGeneration)
+                    }
+                    self.fullScreen = filled
+                } else {
+                    self.lookAgain = true
+                }
                 self.looking = false
                 self.applyVisibility()
+                if self.lookAgain {
+                    self.lookAgain = false
+                    self.refreshEnvironment()
+                }
             }
         }
     }
@@ -397,6 +439,34 @@ final class Panels {
         default:
             break
         }
+    }
+}
+
+/// Caches the frontmost app PID from workspace notifications so main-thread ticks avoid
+/// synchronous LaunchServices IPC, falling back to an off-main lookup when invalidated.
+struct FrontmostAppCache {
+    private(set) var pid: pid_t?
+    private(set) var generation: UInt64 = 0
+
+    mutating func activate(_ pid: pid_t) {
+        self.pid = pid > 0 ? pid : nil
+        generation &+= 1
+    }
+
+    mutating func clear(ifMatching pid: pid_t) {
+        guard self.pid == pid else { return }
+        self.pid = nil
+        generation &+= 1
+    }
+
+    mutating func invalidate() {
+        pid = nil
+        generation &+= 1
+    }
+
+    mutating func applyFallback(_ pid: pid_t?, generation expected: UInt64) {
+        guard generation == expected else { return }
+        self.pid = pid.flatMap { $0 > 0 ? $0 : nil }
     }
 }
 
