@@ -1,0 +1,61 @@
+# Work on the Tasks desk beside the chief's chat: three cards need the person (a live-store price
+# behind the Production gate, a one-tap wording pick, one more past the fold), one waits snoozed,
+# and the quiet radar counts what runs, waits outside, and finished today. Opening the price card
+# shows its memo with the hand-off history and the steer box. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-v2.json
+project storefront shop-site
+chat Yuno
+title "Refund wording"
+say "Ask legal about the refund wording for EU orders"
+settle 3
+core openChief {"project":"storefront"}
+settle 5
+key cmd-alt-7
+settle 3
+click "Snooze"
+settle 2
+chat Rimuru
+title "Receipt rounding"
+say "Some receipts are a cent off, fix the receipt rounding"
+settle 3
+chat Senku
+title "Apple Pay review"
+say "Send Apple Pay to the payment provider for review"
+settle 3
+chat Chopper
+title "FAQ shipping"
+say "Update the shipping times in the FAQ"
+settle 3
+chat Kaguya
+title "Gift note"
+say "Write the gift note for the holiday boxes"
+settle 3
+chat Nami
+title "Annual price"
+say "Put the annual plan at $96 on the live store"
+settle 3
+chat Yuki
+title "Spring sale"
+say "Pick a launch day for the spring sale"
+settle 3
+front Chief
+settle 2
+key cmd-alt-7
+settle 4
+snap work-v2-dark
+click "Annual plan price to $96"
+settle 2
+click "History (3)"
+settle 2
+snap work-v2-memo-dark
+prefer themeId aura-day
+settle 3
+snap work-v2-memo-light
+key escape
+settle 2
+snap work-v2-light

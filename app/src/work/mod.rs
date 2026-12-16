@@ -13,11 +13,14 @@ use gpui_kit::{
     div, App, AppContext, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, Render,
     ScrollHandle, Styled, Subscription, WeakEntity, Window,
 };
+use sikemux_calls::board::BoardUpdateParams;
+use sikemux_calls::call;
+use sikemux_calls::work::WorkCheckExternalParams;
 use sikemux_view::calls::AnswerCallParams;
 
 use crate::calls::reply;
 use crate::workbench::Workbench;
-use model::{Sources, WorkBoard, WorkItem, WorkKey, WorkState};
+use model::{Sources, WorkBoard, WorkItem, WorkState};
 
 /// Cards drawn in full under Needs You; the rest wait as rows below them.
 const CARDS: usize = 3;
@@ -28,13 +31,16 @@ pub struct Page {
     bench: WeakEntity<Workbench>,
     agent: String,
     /// The Work whose memo is open.
-    open: Option<WorkKey>,
+    open: Option<String>,
     /// The radar bucket unfolded under the strip.
     bucket: Option<WorkState>,
     /// Buckets showing every row.
     unfolded: HashSet<WorkState>,
-    proof_open: HashSet<WorkKey>,
+    proof_open: HashSet<String>,
+    /// Work whose outside wait is being checked right now.
+    checking: HashSet<String>,
     snoozed_open: bool,
+    dropped_open: bool,
     history_open: bool,
     list_scroll: ScrollHandle,
     memo_scroll: ScrollHandle,
@@ -54,7 +60,9 @@ impl Page {
             bucket: None,
             unfolded: HashSet::new(),
             proof_open: HashSet::new(),
+            checking: HashSet::new(),
             snoozed_open: false,
+            dropped_open: false,
             history_open: false,
             list_scroll: ScrollHandle::new(),
             memo_scroll: ScrollHandle::new(),
@@ -79,16 +87,22 @@ impl Page {
                     .collect()
             })
             .unwrap_or_default();
+        let agents = (bench.view_at(&bench.place()))
+            .map(|view| {
+                (view.workspace.agents.iter())
+                    .filter_map(|agent| agent.name.as_deref())
+                    .collect()
+            })
+            .unwrap_or_default();
         model::project(Sources {
             tasks: crate::task_list::of_desk(bench, &self.agent),
             calls,
-            batons: bench.batons_in_front(),
+            agents,
             today: start_of_today(),
-            fact: &crate::task_list::fact_words,
         })
     }
 
-    fn show(&mut self, key: WorkKey, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         self.open = Some(key);
         self.history_open = false;
         self.memo_scroll
@@ -107,9 +121,9 @@ impl Page {
         cx.notify();
     }
 
-    fn toggle_proof(&mut self, key: &WorkKey, cx: &mut Context<Self>) {
+    fn toggle_proof(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.proof_open.remove(key) {
-            self.proof_open.insert(key.clone());
+            self.proof_open.insert(key.to_owned());
         }
         cx.notify();
     }
@@ -127,7 +141,7 @@ impl Page {
 
     /// Settles call `id` with `option`, the way its own card would.
     fn choose(&self, item: &WorkItem, option: &str, window: &mut Window, cx: &mut App) {
-        let WorkKey::Call(id) = &item.key else {
+        let Some(id) = &item.call else {
             return;
         };
         let Some(choice) = item.choices.iter().find(|choice| choice.id == option) else {
@@ -168,29 +182,98 @@ impl Page {
         });
     }
 
-    /// Asks the core for the project's tasks again, so outside checks are read afresh.
-    fn check_now(&self, cx: &mut App) {
+    /// Has the core look at `item`'s outside wait now, the button saying so until it answers.
+    fn check_now(&mut self, item: &WorkItem, cx: &mut Context<Self>) {
+        if !self.checking.insert(item.key.clone()) {
+            return;
+        }
+        cx.notify();
+        let (key, this) = (item.key.clone(), cx.entity().downgrade());
+        let agent = self.agent.clone();
         self.with_bench(cx, |bench, cx| {
-            crate::task_list::reread(bench);
-            bench.notify(crate::toast::info(t!("Checking again")), cx);
+            let Some(project) = crate::calls::project_of(bench, &agent) else {
+                return;
+            };
+            let asked = (bench.target()).request_typed::<call::WorkCheckExternal>(
+                WorkCheckExternalParams {
+                    project,
+                    work_id: key.clone(),
+                },
+            );
+            cx.spawn(async move |bench, cx| {
+                let answer = asked.await;
+                let _ = this.update(cx, |page, cx| {
+                    page.checking.remove(&key);
+                    cx.notify();
+                });
+                let _ = bench.update(cx, |bench, cx| {
+                    crate::task_list::reread(bench);
+                    let note = match answer {
+                        Ok(answer) if answer.checked => crate::toast::success(answer.message),
+                        Ok(answer) => crate::toast::info(answer.message),
+                        Err(error) => {
+                            crate::toast::error(t!("Could not check: {error}", error = error))
+                        }
+                    };
+                    bench.notify(note, cx);
+                });
+            })
+            .detach();
+        });
+    }
+
+    /// Brings a task dropped today back to where it was.
+    fn undrop(&self, task: u64, cx: &mut App) {
+        let agent = self.agent.clone();
+        self.with_bench(cx, |bench, cx| {
+            let Some(project) = crate::calls::project_of(bench, &agent) else {
+                return;
+            };
+            let asked = (bench.target()).request_typed::<call::BoardUpdate>(BoardUpdateParams {
+                project,
+                id: task,
+                title: None,
+                details: None,
+                acceptance: None,
+                promise: None,
+                asserts: None,
+                status: None,
+                result: None,
+                depends_on: None,
+                parent: None,
+                undrop: true,
+                opened: false,
+            });
+            bench.report(
+                asked,
+                t!("It was not brought back"),
+                |bench, _, cx| {
+                    crate::task_list::reread(bench);
+                    bench.notify(crate::toast::success(t!("Brought back")), cx);
+                },
+                cx,
+            );
         });
     }
 
     /// Opens where a Work is done: a call on the Calls page, a task on its sheet or its chat.
-    fn open_source(&self, key: &WorkKey, cx: &mut App) {
-        let (agent, key) = (self.agent.clone(), key.clone());
-        self.with_bench(cx, |bench, cx| match key {
-            WorkKey::Call(id) => bench.open_in_asks(&id, &agent, cx),
-            WorkKey::Task(id) => {
-                let row = (crate::task_list::of_desk(bench, &agent)).and_then(|list| {
-                    (list.rows.iter())
-                        .chain(list.teammates.iter().map(|task| &task.row))
-                        .find(|row| row.of == sikemux_view::task_list::TaskOf::Task { id })
-                        .cloned()
-                });
-                if let Some(row) = row {
-                    crate::task_list::open(bench, &agent, &row, cx);
-                }
+    fn open_source(&self, item: &WorkItem, cx: &mut App) {
+        let (agent, call, task) = (self.agent.clone(), item.call.clone(), item.task);
+        self.with_bench(cx, |bench, cx| {
+            if let Some(id) = call {
+                return bench.open_in_asks(&id, &agent, cx);
+            }
+            let Some(id) = task else {
+                return;
+            };
+            let row = (crate::task_list::of_desk(bench, &agent)).and_then(|list| {
+                (list.rows.iter())
+                    .chain(list.teammates.iter().map(|task| &task.row))
+                    .find(|row| row.of == sikemux_view::task_list::TaskOf::Task { id })
+                    .cloned()
+            });
+            if let Some(row) = row {
+                crate::task_list::open(bench, &agent, &row, cx);
             }
         });
     }
@@ -205,19 +288,20 @@ impl Page {
 
     /// The composer that steers `item`, named for what it writes about.
     fn steer_owner(&self, item: &WorkItem) -> Option<String> {
-        match &item.key {
-            WorkKey::Call(id) => Some(reply::owner(id)),
-            WorkKey::Task(id) => (item.agent.as_deref())
-                .filter(|_| item.state != WorkState::WithOthers)
-                .map(|agent| reply::work_owner(*id, agent)),
+        if let Some(id) = &item.call {
+            return Some(reply::owner(id));
         }
+        let task = item.task?;
+        (item.agent.as_deref())
+            .filter(|_| item.state != WorkState::WithOthers && item.dropped.is_none())
+            .map(|agent| reply::work_owner(task, agent))
     }
 }
 
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let board = self.board(cx);
-        let open = (self.open.as_ref()).and_then(|key| board.find(key).cloned());
+        let open = (self.open.as_deref()).and_then(|key| board.find(key).cloned());
         match open {
             Some(item) => memo::memo(self, &item, window, cx),
             None => {

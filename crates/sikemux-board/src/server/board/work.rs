@@ -327,7 +327,7 @@ fn fold_card(
         one_line_summary,
         owner,
         requester,
-        trust_tier: card.trust_tier,
+        trust_tier: matched_call.map_or(card.trust_tier, |call| call_trust(call, card.trust_tier)),
         group: card.group.clone(),
         stage: card.stage.clone(),
         ask_id,
@@ -617,7 +617,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         one_line_summary,
         owner,
         requester,
-        trust_tier: WorkTrustTier::Internal,
+        trust_tier: call_trust(call, WorkTrustTier::Internal),
         group: None,
         stage: None,
         ask_id: Some(call.id.clone()),
@@ -689,6 +689,14 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         }],
         updated_at: row.since,
         created_at: row.since,
+    }
+}
+
+/// A call holding an action that runs outside on a yes is behind the Production gate.
+fn call_trust(call: &PersonCall, otherwise: WorkTrustTier) -> WorkTrustTier {
+    match call.action {
+        Some(_) => WorkTrustTier::Production,
+        None => otherwise,
     }
 }
 
