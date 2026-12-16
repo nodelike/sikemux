@@ -38,7 +38,8 @@ pub(crate) use api::{add, add_own, for_playbook, hold, list, remove, remove_by_a
 pub(crate) use ci::{ci_moved, waiting_on_ci};
 use dispatch::fire;
 pub(crate) use dispatch::{
-    kept_here, mirror, next_after, pause, record, resume, settle, stood_down,
+    check_now, external_waits, kept_here, mirror, next_after, pause, record, resume, settle,
+    stood_down,
 };
 pub(crate) use hooks::{
     delivered, in_use_freed, line_left, line_turn_came, mod_removed, park_for_thing, park_in_line,

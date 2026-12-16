@@ -104,6 +104,16 @@ impl Batons {
         self.kept.locked().batons.clone()
     }
 
+    pub(crate) fn for_project(&self, folder: &str) -> Vec<BatonPacket> {
+        self.kept
+            .locked()
+            .batons
+            .iter()
+            .filter(|baton| baton.project == folder)
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn rename_project(
         &self,
         old_root: &Path,

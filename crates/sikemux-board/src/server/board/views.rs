@@ -102,6 +102,70 @@ pub struct Adding {
     pub about: Option<String>,
     /// What CI kept failing on, on the project's branch.
     pub ci: Option<failing::Broke>,
+    /// Optional org-defined free-form group label.
+    pub group: Option<String>,
+    /// Optional org-defined free-form stage label.
+    pub stage: Option<String>,
+    /// Structural trust tier (`Internal` vs `Production`).
+    pub trust_tier: sikemux_view::work::WorkTrustTier,
+    /// Optional external blocker when waiting on a third party or external check.
+    pub external_blocker: Option<sikemux_view::work::ExternalBlocker>,
+    /// Initial baton history hops recorded on creation.
+    pub baton_history: Vec<sikemux_view::work::BatonHop>,
+}
+
+fn optional_label(params: &Value, key: &str) -> Result<Option<String>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if chars(trimmed) > MAX_TITLE_CHARS || trimmed.contains('\n') {
+                return Err(format!(
+                    "{key} must be one line of at most {MAX_TITLE_CHARS} characters"
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(format!("{key} must be text")),
+    }
+}
+
+fn optional_clearable_label(params: &Value, key: &str) -> Result<Option<Option<String>>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(Some(None));
+            }
+            if chars(trimmed) > MAX_TITLE_CHARS || trimmed.contains('\n') {
+                return Err(format!(
+                    "{key} must be one line of at most {MAX_TITLE_CHARS} characters"
+                ));
+            }
+            Ok(Some(Some(trimmed.to_owned())))
+        }
+        Some(_) => Err(format!("{key} must be text")),
+    }
+}
+
+fn optional_trust_tier(
+    params: &Value,
+    key: &str,
+) -> Result<Option<sikemux_view::work::WorkTrustTier>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "internal" => Ok(Some(sikemux_view::work::WorkTrustTier::Internal)),
+            "production" => Ok(Some(sikemux_view::work::WorkTrustTier::Production)),
+            _ => Err(format!("{key} must be internal or production")),
+        },
+        Some(_) => Err(format!("{key} must be internal or production")),
+    }
 }
 
 pub trait AddingExt: Sized {
@@ -123,6 +187,9 @@ impl AddingExt for Adding {
                 None | Some(Value::Null) => Vec::new(),
                 Some(value) => card_ids(value, "dependsOn")?,
             },
+            group: optional_label(params, "group")?,
+            stage: optional_label(params, "stage")?,
+            trust_tier: optional_trust_tier(params, "trustTier")?.unwrap_or_default(),
             ..Self::default()
         })
     }
@@ -139,6 +206,11 @@ pub struct Changes {
     pub parent: Option<Option<u64>>,
     pub drop: Option<Dropping>,
     pub opened: bool,
+    pub group: Option<Option<String>>,
+    pub stage: Option<Option<String>>,
+    pub trust_tier: Option<sikemux_view::work::WorkTrustTier>,
+    pub external_blocker: Option<Option<sikemux_view::work::ExternalBlocker>>,
+    pub baton_hop: Option<sikemux_view::work::BatonHop>,
 }
 
 #[derive(Clone)]
@@ -171,6 +243,11 @@ impl Changes {
             parent: optional_id(params.get("parent"), "parent")?,
             drop: None,
             opened: false,
+            group: optional_clearable_label(params, "group")?,
+            stage: optional_clearable_label(params, "stage")?,
+            trust_tier: optional_trust_tier(params, "trustTier")?,
+            external_blocker: None,
+            baton_hop: None,
         }
         .dropping(params)
     }
@@ -203,6 +280,11 @@ impl Changes {
             parent,
             drop,
             opened,
+            group,
+            stage,
+            trust_tier,
+            external_blocker,
+            baton_hop,
         } = self;
         title.is_none()
             && details.is_none()
@@ -213,6 +295,11 @@ impl Changes {
             && parent.is_none()
             && drop.is_none()
             && !opened
+            && group.is_none()
+            && stage.is_none()
+            && trust_tier.is_none()
+            && external_blocker.is_none()
+            && baton_hop.is_none()
     }
 }
 

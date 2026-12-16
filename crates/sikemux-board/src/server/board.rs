@@ -79,6 +79,7 @@ pub mod tickets;
 mod tidy;
 pub mod verifier;
 mod views;
+pub mod work;
 
 pub use handlers::*;
 pub use mutations::{
@@ -191,6 +192,25 @@ pub struct Card {
     /// What the person asked, when it is their ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<asked::Asked>,
+    /// Optional org-defined free-form group label (never a hardcoded enum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<String>,
+    /// Optional org-defined free-form stage label (never a hardcoded enum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stage: Option<String>,
+    /// Structural trust tier (`Internal` vs `Production` only; Decision #998).
+    #[serde(default, skip_serializing_if = "is_internal_tier")]
+    pub(super) trust_tier: sikemux_view::work::WorkTrustTier,
+    /// External party, service, or check this card currently waits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) external_blocker: Option<sikemux_view::work::ExternalBlocker>,
+    /// Ordered history of handoffs and state changes recorded on this card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) baton_history: Vec<sikemux_view::work::BatonHop>,
+}
+
+fn is_internal_tier(tier: &sikemux_view::work::WorkTrustTier) -> bool {
+    !tier.is_production()
 }
 
 /// Bumped by a change to what a board file holds that an earlier file needs

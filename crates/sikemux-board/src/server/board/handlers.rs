@@ -207,6 +207,7 @@ impl BoardUpdateParamsExt for BoardUpdateParams {
             parent: self.parent.map(|id| (id > 0).then_some(id)),
             drop: self.undrop.then_some(Dropping::Undrop),
             opened: self.opened,
+            ..Changes::default()
         })
     }
 }

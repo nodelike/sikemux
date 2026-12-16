@@ -326,6 +326,91 @@ async fn look(core: Arc<Core>, id: u64) {
     }
 }
 
+/// Immediately runs an external status check for `id` if it is an active CI, Rundeck, or check trigger.
+pub(crate) async fn check_now(core: &Arc<Core>, id: u64) -> bool {
+    let can_look = {
+        let state = core.triggers().state.locked();
+        state.triggers.iter().any(|trigger| {
+            trigger.id == id
+                && !trigger.rests()
+                && (trigger.ci.is_some() || trigger.rundeck.is_some() || trigger.check.is_some())
+        })
+    };
+    if !can_look {
+        return false;
+    }
+    look(core.clone(), id).await;
+    true
+}
+
+/// Active triggers waiting on external services/checks for `folder`.
+pub(crate) fn external_waits(
+    core: &Core,
+    folder: &str,
+) -> Vec<sikemux_board::server::board::work::WorkExternalTrigger> {
+    let project_agents: std::collections::HashSet<String> = core
+        .workspaces()
+        .agents()
+        .into_iter()
+        .filter(|agent| agent.project == folder)
+        .map(|agent| agent.id)
+        .collect();
+    let now = epoch_ms();
+    let state = core.triggers().state.locked();
+    state
+        .triggers
+        .iter()
+        .filter(|trigger| !trigger.rests())
+        .filter(|trigger| {
+            trigger.board.as_deref() == Some(folder) || project_agents.contains(&trigger.agent_id)
+        })
+        .filter_map(|trigger| {
+            let (label, can_check_now, source_hint) = if trigger.ci.is_some() {
+                let on = match &trigger.when {
+                    TriggerWhen::Ci { on } if !on.trim().is_empty() => {
+                        format!("Waiting on CI ({on})")
+                    }
+                    _ => format!("Waiting on CI: {}", trigger.title),
+                };
+                (on, true, Some("github".to_owned()))
+            } else if trigger.rundeck.is_some() {
+                (
+                    format!("Waiting on run: {}", trigger.title),
+                    true,
+                    Some("rundeck".to_owned()),
+                )
+            } else if trigger.check.is_some() {
+                (format!("Waiting on check: {}", trigger.title), true, None)
+            } else if matches!(trigger.when, TriggerWhen::Webhook { .. }) {
+                (
+                    format!("Waiting on webhook: {}", trigger.title),
+                    false,
+                    None,
+                )
+            } else {
+                return None;
+            };
+            let since = trigger
+                .set
+                .as_ref()
+                .map(|set| set.at)
+                .filter(|at| *at > 0)
+                .unwrap_or(now);
+            Some(sikemux_board::server::board::work::WorkExternalTrigger {
+                id: trigger.id,
+                title: trigger.title.clone(),
+                label,
+                since,
+                next_check_at: trigger.shown_next_at(),
+                can_check_now,
+                source_hint,
+                agent_id: (trigger.board.is_none()).then(|| trigger.agent_id.clone()),
+                card_id: None,
+            })
+        })
+        .collect()
+}
+
 pub(super) fn show(core: &Core, trigger: &Trigger) {
     core.changed(What::Read(super::super::changed::Topic::Playbook));
     super::super::hosts::route::rows_moved(core);

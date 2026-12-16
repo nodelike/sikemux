@@ -35,6 +35,11 @@ pub(super) fn new_card(core: &Core, id: u64, adding: Adding, maker: Option<Strin
         commits: Vec::new(),
         pulls: Vec::new(),
         asked: None,
+        group: adding.group,
+        stage: adding.stage,
+        trust_tier: adding.trust_tier,
+        external_blocker: adding.external_blocker,
+        baton_history: adding.baton_history,
     }
 }
 
@@ -529,6 +534,40 @@ pub(super) fn change_in(
     if let Some(parent) = changes.parent {
         card.parent = parent;
     }
+    let previous_group = card.group.clone();
+    if let Some(group) = changes.group {
+        card.group = group;
+    }
+    if let Some(stage) = changes.stage {
+        card.stage = stage;
+    }
+    if let Some(trust_tier) = changes.trust_tier {
+        card.trust_tier = trust_tier;
+    }
+    if let Some(external_blocker) = changes.external_blocker {
+        card.external_blocker = external_blocker;
+    }
+    let now = epoch_ms();
+    if let Some(hop) = changes.baton_hop {
+        card.baton_history.push(hop);
+    } else if previous_group != card.group {
+        let actor = match by {
+            By::Person => "You".to_owned(),
+            By::Auto(who) => (*who).to_owned(),
+            By::Agent(agent) => name_of(core, agent),
+        };
+        let summary = match &card.group {
+            Some(group) => format!("Moved to {group}"),
+            None => "Cleared group".to_owned(),
+        };
+        card.baton_history.push(sikemux_view::work::BatonHop {
+            actor,
+            at: now,
+            summary,
+            from_group: previous_group,
+            to_group: card.group.clone(),
+        });
+    }
     if changes
         .status
         .is_some_and(|status| status != CardStatus::Done)
@@ -550,7 +589,6 @@ pub(super) fn change_in(
         Some(CardStatus::Progress) => card.status = CardStatus::Progress,
         None => {}
     }
-    let now = epoch_ms();
     match changes.drop {
         Some(Dropping::Drop { why, instead }) => {
             card.dropped = Some(CardDropped {
