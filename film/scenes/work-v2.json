@@ -26,7 +26,7 @@
     "when": "shipping times",
     "steps": [
       { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Shipping times in the FAQ", "group": "Support", "claim": true }, "ms": 300 },
-      { "tool": "mcp__sikemux-tools__task", "call": "task.update", "input": { "task": 4, "status": "done", "result": "FAQ lists the new 2 to 4 day times" }, "ms": 300 },
+      { "tool": "mcp__sikemux-tools__task", "call": "task.update", "input": { "task": 13, "status": "done", "result": "FAQ lists the new 2 to 4 day times" }, "ms": 300 },
       { "say": "Done, the FAQ shows 2 to 4 days now.", "perSecond": 40 }
     ]
   },
@@ -34,7 +34,7 @@
     "when": "gift note",
     "steps": [
       { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Gift note copy for the holiday boxes", "group": "Support", "claim": true }, "ms": 300 },
-      { "tool": "mcp__sikemux-tools__task", "call": "task.update", "input": { "task": 5, "group": "Marketing" }, "ms": 300 },
+      { "tool": "mcp__sikemux-tools__task", "call": "task.update", "input": { "task": 15, "group": "Marketing" }, "ms": 300 },
       { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "title": "Gift note copy", "question": "Three short notes fit the card. Which one goes in the holiday boxes?", "kind": "taste", "choices": [{ "label": "Made for you" }, { "label": "Happy holidays" }, { "label": "A little something" }] }, "ms": 400 }
     ]
   },
@@ -42,7 +42,7 @@
     "when": "annual plan",
     "steps": [
       { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Annual plan price to $96 on the live store", "group": "Billing", "trustTier": "production", "claim": true }, "ms": 300 },
-      { "tool": "mcp__sikemux-tools__task", "call": "task.update", "input": { "task": 6, "group": "Finance" }, "ms": 300 },
+      { "tool": "mcp__sikemux-tools__task", "call": "task.update", "input": { "task": 17, "group": "Finance" }, "ms": 300 },
       { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "title": "Annual plan price to $96", "question": "Finance signed off on $96 a year. New buyers see it at once; current plans keep their price until renewal.", "kind": "production", "choices": [{ "label": "Go" }, { "label": "Not yet" }] }, "ms": 400 }
     ]
   },
