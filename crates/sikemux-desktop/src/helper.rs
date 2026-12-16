@@ -2,7 +2,7 @@
 //! Resolves locally in dev builds (`SIKEMUX_DESKTOP_EXECUTABLE` or beside the app)
 //! and downloads + SHA-256 verifies from the release assets on first use in release builds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,6 +65,7 @@ struct Helper {
     waiting: Waiting,
     generation: u64,
     hangs: u32,
+    active_leases: HashSet<u64>,
     stale_permissions: bool,
 }
 
@@ -132,7 +133,17 @@ impl HelperClient {
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => {
                 let stale = response_indicates_missing_permissions(&kind, &reply);
-                self.note_answer(generation, stale);
+                let lease_id = if kind == "lease_start" {
+                    reply
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("leaseId"))
+                        .and_then(Value::as_u64)
+                        .filter(|&id| id != 0)
+                } else {
+                    None
+                };
+                self.note_answer(generation, stale, lease_id);
                 reply
             }
             Ok(Err(_)) => Err(HelperCallError::new(
@@ -172,10 +183,14 @@ impl HelperClient {
     /// next turn starts a fresh helper that re-queries macOS TCC without HIServices cache staleness.
     pub fn release_lease_if_running(&self, lease_id: u64) {
         let mut slot = self.helper.locked();
-        let Some(helper) = slot.as_ref() else {
+        let Some(helper) = slot.as_mut() else {
             return;
         };
-        if helper.stale_permissions && helper.waiting.locked().senders.is_empty() {
+        helper.active_leases.remove(&lease_id);
+        if helper.stale_permissions
+            && helper.active_leases.is_empty()
+            && helper.waiting.locked().senders.is_empty()
+        {
             if let Some(old) = slot.take() {
                 drop(slot);
                 std::thread::spawn(move || {
@@ -201,7 +216,9 @@ impl HelperClient {
     ) -> Result<(Waiting, u64), HelperCallError> {
         let mut slot = self.helper.locked();
         let stale = slot.as_ref().is_some_and(|helper| {
-            helper.stale_permissions && helper.waiting.locked().senders.is_empty()
+            helper.stale_permissions
+                && helper.active_leases.is_empty()
+                && helper.waiting.locked().senders.is_empty()
         });
         let running = !stale
             && match slot.as_mut() {
@@ -257,10 +274,13 @@ impl HelperClient {
         Ok((Arc::clone(&helper.waiting), helper.generation))
     }
 
-    fn note_answer(&self, generation: u64, stale_permissions: bool) {
+    fn note_answer(&self, generation: u64, stale_permissions: bool, lease_id: Option<u64>) {
         if let Some(helper) = self.helper.locked().as_mut() {
             if helper.generation == generation {
                 helper.hangs = 0;
+                if let Some(lease_id) = lease_id {
+                    helper.active_leases.insert(lease_id);
+                }
                 if stale_permissions {
                     helper.stale_permissions = true;
                 }
@@ -335,6 +355,7 @@ impl HelperClient {
             waiting,
             generation: self.generation.fetch_add(1, Ordering::SeqCst) + 1,
             hangs: 0,
+            active_leases: HashSet::new(),
             stale_permissions: false,
         })
     }
@@ -352,6 +373,7 @@ pub(crate) fn response_indicates_missing_permissions(kind: &str, reply: &Reply) 
             };
             perms.get("accessibility").and_then(Value::as_bool) == Some(false)
                 || perms.get("screenRecording").and_then(Value::as_bool) == Some(false)
+                || perms.get("inputMonitoring").and_then(Value::as_bool) == Some(false)
         }
         Ok(_) => false,
     }

@@ -55,6 +55,21 @@ team_of() {
 cdhash_of() {
   signing_info "$1" | /usr/bin/sed -n 's/^CDHash=//p'
 }
+designated_requirement_of() {
+  /usr/bin/codesign -d -r - "$1" 2>&1 | /usr/bin/sed -n 's/^designated => //p'
+}
+check_designated_requirement() {
+  local target="$1" expected_id="$2" expected_team="$3" req
+  req="$(designated_requirement_of "$target")"
+  [[ -n "$req" ]] || fail "$(basename "$target") has no designated requirement"
+  if grep -Fq 'cdhash H"' <<<"$req"; then
+    fail "$(basename "$target") designated requirement pins cdhash (breaks macOS TCC across updates): $req"
+  fi
+  grep -Fq "identifier \"$expected_id\"" <<<"$req" ||
+    fail "$(basename "$target") designated requirement does not pin identifier \"$expected_id\": $req"
+  grep -Fq "certificate leaf[subject.OU] = $expected_team" <<<"$req" ||
+    fail "$(basename "$target") designated requirement does not pin team $expected_team: $req"
+}
 
 [[ -d "$APP" ]] || fail "app bundle was not produced"
 if [[ "$NOTARIZED" == "1" ]]; then
@@ -136,6 +151,11 @@ else
 fi
 NOTCH_APP="$ARCHIVE_APP/Contents/Helpers/Sikemux Notch.app"
 grep -q 'flags=.*runtime' <<<"$(signing_info "$NOTCH_APP")" || fail "notch helper lacks the hardened runtime"
+if [[ "$NOTARIZED" == "1" ]]; then
+  check_designated_requirement "$ARCHIVE_APP" "$APP_IDENTIFIER" "$APP_TEAM"
+  check_designated_requirement "$CORE_APP" "$APP_IDENTIFIER.core" "$APP_TEAM"
+  check_designated_requirement "$NOTCH_APP" "$APP_IDENTIFIER.notch" "$APP_TEAM"
+fi
 
 # The app downloads the voice and simulator helpers from this release and refuses
 # any file but the one it was built with, so the published helpers must carry
@@ -143,11 +163,13 @@ grep -q 'flags=.*runtime' <<<"$(signing_info "$NOTCH_APP")" || fail "notch helpe
 for helper in "${HELPERS[@]}"; do
   [[ -f "$helper" ]] || fail "$helper is missing"
   name="$(basename "$helper")"
+  base="$(basename "$helper" "-$MAC_TARGET")"
   /usr/bin/codesign --verify --strict "$helper" || fail "$name signature is invalid"
   grep -q 'flags=.*runtime' <<<"$(signing_info "$helper")" || fail "$name lacks the hardened runtime"
   if [[ "$NOTARIZED" == "1" ]]; then
     grep -q '^Authority=' <<<"$(signing_info "$helper")" || fail "release $name has no certificate authority (ad-hoc signature)"
     [[ "$(team_of "$helper")" == "$APP_TEAM" ]] || fail "$name is signed by another team than the app"
+    check_designated_requirement "$helper" "$APP_IDENTIFIER.${base#sikemux-}" "$APP_TEAM"
   fi
   sha="$(/usr/bin/shasum -a 256 "$helper" | cut -d ' ' -f 1)"
   /usr/bin/grep -aqF "$sha" "$ARCHIVE_APP/Contents/MacOS/$EXECUTABLE_NAME" ||

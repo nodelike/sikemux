@@ -403,9 +403,16 @@ impl Workbench {
             fn emit(&self, _event: &str, _payload: serde_json::Value) {}
             #[cfg(target_os = "macos")]
             fn request_accessibility_once(&self) {
-                use std::sync::atomic::{AtomicBool, Ordering};
-                static PROMPTED: AtomicBool = AtomicBool::new(false);
-                if !PROMPTED.swap(true, Ordering::SeqCst) {
+                use std::sync::Mutex;
+                use std::time::{Duration, Instant};
+                const PROMPT_COOLDOWN: Duration = Duration::from_secs(30);
+                static LAST_PROMPT: Mutex<Option<Instant>> = Mutex::new(None);
+                let mut guard = LAST_PROMPT
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_none_or(|t| t.elapsed() >= PROMPT_COOLDOWN) {
+                    *guard = Some(Instant::now());
+                    drop(guard);
                     crate::snapshot::request_accessibility_prompt();
                 }
             }
