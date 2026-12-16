@@ -104,7 +104,7 @@ final class IslandModel {
     }
 
     deinit {
-        pointerCheckTimer?.invalidate()
+        stopTimers()
     }
 
     var isOpen: Bool { mode == .open || mode == .drop || showsCall }
@@ -123,11 +123,33 @@ final class IslandModel {
         callPeeked = false
         withAnimation(animation ?? (mode == .closed ? Motion.close : Motion.open)) {
             self.mode = mode
-            if mode != .open { menu = nil }
-            if mode == .closed { callsOpen = false }
+            if mode != .open, menu != nil { menu = nil }
+            if mode == .closed, callsOpen { callsOpen = false }
         }
         if mode == .open || showsCall { keyboard?(.give) } else if mode == .closed { keyboard?(.off) }
         updatePointerWatch()
+    }
+
+    func stopTimers() {
+        peekTimer?.cancel()
+        peekTimer = nil
+        hoverTimer?.cancel()
+        hoverTimer = nil
+        stopPointerWatch()
+    }
+
+    /// Folds the island and stops timers without flipping `hidden`, so parking a panel
+    /// off-screen avoids unmounting and rebuilding SwiftUI's view tree across screen changes.
+    func park() {
+        stopTimers()
+        callPeeked = false
+        if hovering { hovering = false }
+        if menu != nil { menu = nil }
+        if callsOpen { callsOpen = false }
+        if mode != .closed {
+            mode = .closed
+            keyboard?(.off)
+        }
     }
 
     /// Typing in the prompt keeps the island open when the pointer leaves; an empty prompt does not.
@@ -151,7 +173,7 @@ final class IslandModel {
 
     /// The person clicked somewhere else: the island closes, and the draft waits for next time.
     func keyboardLost() {
-        hasKeyboard = false
+        if hasKeyboard { hasKeyboard = false }
         guard isOpen, !choosingFiles, !pointerInside else { return }
         set(.closed)
     }
@@ -212,8 +234,10 @@ final class IslandModel {
         hoverTimer?.cancel()
         if entered {
             callPeeked = false
-            if !hovering, mode == .closed { Haptics.tick() }
-            withAnimation(Motion.hover) { hovering = true }
+            if !hovering {
+                if mode == .closed { Haptics.tick() }
+                withAnimation(Motion.hover) { hovering = true }
+            }
             updatePointerWatch()
             // A permission peek keeps its size under the pointer, so its buttons stay where they are.
             guard opensOnHover, mode == .closed || isPeekDone else { return }
@@ -255,7 +279,7 @@ final class IslandModel {
     }
 
     private func left() {
-        withAnimation(Motion.hover) { hovering = false }
+        if hovering { withAnimation(Motion.hover) { hovering = false } }
         switch mode {
         case .open where !holdsOpen, .call where !holdsOpen, .peekAsk, .peekDone:
             set(.closed)
@@ -294,16 +318,18 @@ final class IslandModel {
     /// A two-finger swipe over the island: down opens it, up closes it, each
     /// with a tick once the fingers have gone far enough.
     func swipe(_ direction: SwipeTracker.Direction, travelled: CGFloat) {
+        let next: CGFloat
         switch (direction, mode) {
         case (.down, .closed), (.down, .peekDone):
-            pull = travelled / SwipeTracker.threshold * 20
+            next = travelled / SwipeTracker.threshold * 20
         case (.up, .peekAsk), (.up, .peekDone), (.up, .connect), (.up, .call) where !holdsOpen:
-            pull = -travelled / SwipeTracker.threshold * 20
+            next = -travelled / SwipeTracker.threshold * 20
         case (.up, .open) where !holdsOpen && menu == nil && (tab == .compose || !listScrolls):
-            pull = -travelled / SwipeTracker.threshold * 20
+            next = -travelled / SwipeTracker.threshold * 20
         default:
-            pull = 0
+            next = 0
         }
+        if pull != next { pull = next }
     }
 
     func swiped(_ direction: SwipeTracker.Direction) {
@@ -314,7 +340,7 @@ final class IslandModel {
     }
 
     func swipeEnded() {
-        pull = 0
+        if pull != 0 { pull = 0 }
     }
 
     private func schedule(after seconds: Double, _ work: @escaping (IslandModel) -> Void) {

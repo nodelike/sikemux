@@ -51,6 +51,7 @@ final class Panels {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var fallbackTimer: Timer?
     private var pointerTimer: Timer?
+    private var rebuildWork: DispatchWorkItem?
     private var dragCount = 0
     private var dragIsFile: Bool?
     private var lastDragCheck: TimeInterval = 0
@@ -66,7 +67,7 @@ final class Panels {
         store.onView = { [weak self] in self?.applyVisibility() }
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.rebuild() }
+        ) { [weak self] _ in self?.scheduleRebuild() }
         store.onSettings = { [weak self] in self?.rebuild() }
         watchWorkspace()
         watchDrags()
@@ -175,13 +176,27 @@ final class Panels {
         }
     }
 
+    /// Defers display-reconfigure rebuilds off AppKit's synchronous screen-invalidation callback
+    /// and coalesces burst notifications into one pass.
+    private func scheduleRebuild() {
+        rebuildWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.rebuildWork = nil
+            self.rebuild()
+        }
+        rebuildWork = work
+        DispatchQueue.main.async(execute: work)
+    }
+
     func rebuild() {
+        rebuildWork?.cancel()
+        rebuildWork = nil
         let wanted = Dictionary(wantedScreens().compactMap { screen in Self.displayId(screen).map { ($0, screen) } },
                                 uniquingKeysWith: { first, _ in first })
         let before = parked.count
         for (id, entry) in panels where wanted[id] == nil {
-            entry.island.set(.closed)
-            entry.island.hidden = true
+            entry.island.park()
             parked.append((id, entry))
             panels[id] = nil
         }
@@ -196,7 +211,7 @@ final class Panels {
         while parked.count > Self.maxParked {
             destroy(parked.removeFirst().entry)
         }
-        parked.forEach { $0.entry.panel.orderOut(nil) }
+        parked.filter(\.entry.panel.isVisible).forEach { $0.entry.panel.orderOut(nil) }
         for (id, screen) in wanted {
             let geometry = NotchGeometry.of(screen)
             let frame = CGRect(
@@ -206,7 +221,7 @@ final class Panels {
                 height: screen.frame.height
             )
             if let entry = panels[id] {
-                entry.panel.setFrame(frame, display: true)
+                if entry.panel.frame != frame { entry.panel.setFrame(frame, display: true) }
                 entry.island.canvas = frame
                 if entry.island.geometry != geometry { entry.island.geometry = geometry }
                 continue
@@ -231,7 +246,9 @@ final class Panels {
             }
             let becomeKey = NotificationCenter.default.addObserver(
                 forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main
-            ) { [weak island] _ in island?.hasKeyboard = true }
+            ) { [weak island] _ in
+                if let island, !island.hasKeyboard { island.hasKeyboard = true }
+            }
             let resignKey = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
             ) { [weak island] _ in island?.keyboardLost() }
@@ -249,8 +266,7 @@ final class Panels {
     }
 
     private func destroy(_ entry: PanelEntry) {
-        entry.island.set(.closed)
-        entry.island.hidden = true
+        entry.island.stopTimers()
         entry.observers.forEach { NotificationCenter.default.removeObserver($0) }
         entry.panel.orderOut(nil)
         entry.panel.contentView = nil
