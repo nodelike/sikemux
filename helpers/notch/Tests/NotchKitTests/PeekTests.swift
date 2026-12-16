@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import NotchKit
 
@@ -58,5 +59,40 @@ final class CallPeekTests: XCTestCase {
         island.pointer(entered: true, opensOnHover: false)
         island.checkPointer()
         XCTAssertEqual(island.mode, .closed)
+    }
+
+    func testParkingClosedIslandSkipsHiddenAndModeMutations() {
+        let island = IslandModel(geometry: NotchGeometry(notchWidth: 180, height: 32, centerX: 700))
+        let mutated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = island.hidden
+            _ = island.mode
+            _ = island.hovering
+        } onChange: {
+            mutated.withLock { $0 = true }
+        }
+        island.park()
+        XCTAssertFalse(mutated.withLock { $0 })
+        XCTAssertFalse(island.hidden)
+        XCTAssertEqual(island.mode, .closed)
+    }
+
+    func testParkingOpenIslandFoldsWithoutFlippingHidden() {
+        let island = IslandModel(geometry: NotchGeometry(notchWidth: 180, height: 32, centerX: 700))
+        island.set(.open)
+        island.hovering = true
+        island.callsOpen = true
+        let hiddenMutated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = island.hidden
+        } onChange: {
+            hiddenMutated.withLock { $0 = true }
+        }
+        island.park()
+        XCTAssertFalse(hiddenMutated.withLock { $0 })
+        XCTAssertFalse(island.hidden)
+        XCTAssertEqual(island.mode, .closed)
+        XCTAssertFalse(island.hovering)
+        XCTAssertFalse(island.callsOpen)
     }
 }
