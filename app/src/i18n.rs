@@ -26,9 +26,11 @@ static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
 fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(|| {
-        let mut parts = STRINGS
+        let decoded = zstd::stream::decode_all(STRINGS).unwrap_or_default();
+        let bytes: &'static [u8] = Box::leak(decoded.into_boxed_slice());
+        let mut parts = bytes
             .split(|&byte| byte == 0)
-            .map(|bytes| std::str::from_utf8(bytes).unwrap_or_default());
+            .map(|slice| std::str::from_utf8(slice).unwrap_or_default());
         let english: Vec<&'static str> = parts.by_ref().take(ENGLISH_COUNT).collect();
         let mut translations = Vec::with_capacity(LANGUAGES.len());
         for _ in LANGUAGES {

@@ -155,12 +155,15 @@ macro_rules! calls {
             if let Some(answered) = record_elsewhere(&$core, $client, $method, &$params).await {
                 return answered;
             }
-            // Each method's future lives on the heap, so the dispatch's own frame never carries a
-            // method's whole chain on a worker thread's stack.
-            match $method {
-                $($name => Box::pin(async move { calls!(@run $params, $run $(, $takes, $gives)? $(, <call::$moved as call::Call>::Params, <call::$moved as call::Call>::Answer)?) }).await,)*
-                method => super::git::call(&$core, &$client.peer, method, $params).await,
-            }
+            // Each method's future lives on the heap behind one trait object, so `call` stays a
+            // single-state dispatcher instead of one 300-variant async state machine.
+            let future: std::pin::Pin<
+                Box<dyn std::future::Future<Output = CoreResult<Value>> + Send + '_>,
+            > = match $method {
+                $($name => Box::pin(async move { calls!(@run $params, $run $(, $takes, $gives)? $(, <call::$moved as call::Call>::Params, <call::$moved as call::Call>::Answer)?) }),)*
+                method => Box::pin(async move { super::git::call(&$core, &$client.peer, method, $params).await }),
+            };
+            future.await
         }
     };
     (@run $params:ident, $run:expr) => { $run };

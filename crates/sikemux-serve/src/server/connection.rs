@@ -457,12 +457,24 @@ async fn read_requests(
     }
 }
 
+async fn spawn_blocking_erased(
+    work: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send + 'static>,
+) -> Result<Box<dyn std::any::Any + Send>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
+}
+
 pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> CoreResult<T> + Send + 'static,
 ) -> CoreResult<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| CoreError::from(format!("pty: worker failed: {error}")))?
+    let boxed = spawn_blocking_erased(Box::new(move || {
+        Box::new(work()) as Box<dyn std::any::Any + Send>
+    }))
+    .await
+    .map_err(|error| CoreError::from(format!("pty: worker failed: {error}")))?;
+    boxed
+        .downcast::<CoreResult<T>>()
+        .map(|result| *result)
+        .map_err(|_| CoreError::from("pty: worker failed: result type mismatch"))?
 }
 
 /// The id of a request this core cannot read, such as one added in a later
