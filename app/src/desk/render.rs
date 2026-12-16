@@ -1859,7 +1859,7 @@ fn work_page(
     if let Some(page) = bench.desks.read(cx).work_pages.get(agent) {
         return page.clone();
     }
-    let page = crate::work::Page::new(agent, cx);
+    let page = crate::work::Page::new(agent, bench.calls.clone(), cx);
     bench.desks.update(cx, |desks, _| {
         desks.work_pages.insert(agent.to_owned(), page.clone());
     });

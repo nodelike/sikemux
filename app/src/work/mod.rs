@@ -49,9 +49,12 @@ pub struct Page {
 }
 
 impl Page {
-    pub(crate) fn new(agent: &str, cx: &mut Context<Workbench>) -> Entity<Self> {
+    pub(crate) fn new(
+        agent: &str,
+        cards: Entity<crate::calls::Cards>,
+        cx: &mut Context<Workbench>,
+    ) -> Entity<Self> {
         let bench = cx.entity().downgrade();
-        let cards = cx.entity().read(cx).calls.clone();
         let agent = agent.to_owned();
         cx.new(|cx| Self {
             bench,
