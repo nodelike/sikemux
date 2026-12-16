@@ -95,6 +95,23 @@ if (!macBuild.includes('"$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"')) fa
 if (!fs.existsSync("packaging/dmg/DS_Store")) fail("packaging/dmg/DS_Store is missing");
 const macSign = fs.readFileSync("scripts/sign-mac.sh", "utf8");
 if (!macSign.includes('"$MOUNT/.DS_Store" "$ROOT/packaging/dmg/DS_Store"')) fail("macOS signing does not verify the DMG's .DS_Store layout");
+const verifyRelease = fs.readFileSync("scripts/verify-release.sh", "utf8");
+for (const snippet of [
+  "cdhash H\"",
+  'certificate leaf[subject.OU] = $expected_team',
+  'check_designated_requirement "$ARCHIVE_APP" "$APP_IDENTIFIER" "$APP_TEAM"',
+  'check_designated_requirement "$CORE_APP" "$APP_IDENTIFIER.core" "$APP_TEAM"',
+  'check_designated_requirement "$NOTCH_APP" "$APP_IDENTIFIER.notch" "$APP_TEAM"',
+  'check_designated_requirement "$helper" "$APP_IDENTIFIER.${base#sikemux-}" "$APP_TEAM"',
+]) {
+  if (!verifyRelease.includes(snippet)) {
+    fail(`scripts/verify-release.sh lost macOS designated-requirement TCC guard: ${snippet}`);
+  }
+}
+const signHelper = fs.readFileSync("scripts/sign-helper.sh", "utf8");
+if (!signHelper.includes('--identifier "$identifier" --options runtime')) {
+  fail("scripts/sign-helper.sh no longer signs helpers with an explicit identifier and hardened runtime");
+}
 if (!macBuild.includes("_aarch64.dmg")) fail("the DMG's name lost the _aarch64.dmg suffix sikemux.com finds its Download button by");
 if (!macBuild.includes('"$ROOT/packaging/icons/build/Assets.car" "$APP_PATH/Contents/Resources/Assets.car"')) fail("Assets.car is not bundled");
 if (!macBuild.includes('-c "Merge $ROOT/packaging/Info.plist"')) fail("pre-signing Info.plist merge is not configured");

@@ -405,12 +405,29 @@ fn missing_permission_detection_matches_only_actionable_macos_tcc_gaps() {
         &mac_missing_screen
     ));
 
-    let mac_ready = Ok(json!({
+    let mac_missing_input = Ok(json!({
         "os": "macos",
         "permissions": {
             "accessibility": true,
             "screenRecording": true,
             "inputMonitoring": false
+        }
+    }));
+    assert!(response_indicates_missing_permissions(
+        "capabilities",
+        &mac_missing_input
+    ));
+    assert!(!response_indicates_missing_accessibility(
+        "capabilities",
+        &mac_missing_input
+    ));
+
+    let mac_ready = Ok(json!({
+        "os": "macos",
+        "permissions": {
+            "accessibility": true,
+            "screenRecording": true,
+            "inputMonitoring": true
         }
     }));
     assert!(!response_indicates_missing_permissions(
@@ -455,7 +472,7 @@ while IFS= read -r line; do
           printf '{"id":%s,"type":"result","pid":%s,"skipPrompt":"%s","os":"macos","permissions":{"accessibility":false,"screenRecording":true,"inputMonitoring":false}}\n' "$id" "$$" "${SIKEMUX_DESKTOP_SKIP_AX_PROMPT:-}"
           ;;
         *)
-          printf '{"id":%s,"type":"result","pid":%s,"skipPrompt":"%s","os":"macos","permissions":{"accessibility":true,"screenRecording":true,"inputMonitoring":false}}\n' "$id" "$$" "${SIKEMUX_DESKTOP_SKIP_AX_PROMPT:-}"
+          printf '{"id":%s,"type":"result","pid":%s,"skipPrompt":"%s","os":"macos","permissions":{"accessibility":true,"screenRecording":true,"inputMonitoring":true}}\n' "$id" "$$" "${SIKEMUX_DESKTOP_SKIP_AX_PROMPT:-}"
           ;;
       esac
       ;;
@@ -515,6 +532,112 @@ done
         .expect("capabilities reply 4");
     let pid4 = r4["pid"].as_u64().expect("pid4");
     assert_ne!(pid3, pid4, "helper must respawn after permission_denied");
+
+    client.drain();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn helper_client_preserves_active_lease_and_retires_stale_helper_on_lease_end() {
+    use crate::helper::{HelperClient, Program};
+
+    let script = r#"
+lease=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"lease_start"'*)
+      lease=$((lease + 1))
+      printf '{"id":%s,"type":"result","pid":%s,"leaseId":%s,"escapeGen":0}\n' "$id" "$$" "$lease"
+      ;;
+    *'"type":"capabilities"'*)
+      case "$line" in
+        *'"missing":"input"'*)
+          printf '{"id":%s,"type":"result","pid":%s,"os":"macos","permissions":{"accessibility":true,"screenRecording":true,"inputMonitoring":false}}\n' "$id" "$$"
+          ;;
+        *)
+          printf '{"id":%s,"type":"result","pid":%s,"os":"macos","permissions":{"accessibility":false,"screenRecording":true,"inputMonitoring":false}}\n' "$id" "$$"
+          ;;
+      esac
+      ;;
+    *'"type":"windows"'*)
+      printf '{"id":%s,"type":"result","pid":%s,"windows":[]}\n' "$id" "$$"
+      ;;
+    *'"type":"lease_end"'*)
+      printf '{"id":%s,"type":"result","ok":true}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let program = Program {
+        path: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), script.into()],
+    };
+    let client = HelperClient::default();
+
+    let mut lease_req = Map::new();
+    lease_req.insert("type".into(), json!("lease_start"));
+    let l1 = client
+        .call(program.clone(), lease_req.clone())
+        .await
+        .expect("lease 1");
+    let pid1 = l1["pid"].as_u64().expect("pid1");
+    let lease1 = l1["leaseId"].as_u64().expect("lease1");
+
+    // Capabilities reports missing Accessibility inside the active lease.
+    let mut cap_req = Map::new();
+    cap_req.insert("type".into(), json!("capabilities"));
+    let c1 = client
+        .call(program.clone(), cap_req)
+        .await
+        .expect("capabilities 1");
+    assert_eq!(c1["pid"].as_u64(), Some(pid1));
+
+    // Subsequent call in the same desktop_drive turn must stay on pid1 rather than
+    // killing the active lease mid-turn and leaving a fresh helper with stale_permissions=false.
+    let mut win_req = Map::new();
+    win_req.insert("type".into(), json!("windows"));
+    let w1 = client
+        .call(program.clone(), win_req)
+        .await
+        .expect("windows 1");
+    assert_eq!(
+        w1["pid"].as_u64(),
+        Some(pid1),
+        "helper must not recycle mid-lease"
+    );
+
+    // Ending the lease retires the stale helper so the next turn re-queries macOS TCC fresh.
+    client.release_lease_if_running(lease1);
+
+    let l2 = client
+        .call(program.clone(), lease_req.clone())
+        .await
+        .expect("lease 2");
+    let pid2 = l2["pid"].as_u64().expect("pid2");
+    let lease2 = l2["leaseId"].as_u64().expect("lease2");
+    assert_ne!(
+        pid1, pid2,
+        "stale helper must retire once its active lease ends"
+    );
+
+    // Missing Input Monitoring alone must also retire the helper when the lease ends.
+    let mut cap_input = Map::new();
+    cap_input.insert("type".into(), json!("capabilities"));
+    cap_input.insert("missing".into(), json!("input"));
+    let c2 = client
+        .call(program.clone(), cap_input)
+        .await
+        .expect("capabilities 2");
+    assert_eq!(c2["pid"].as_u64(), Some(pid2));
+    client.release_lease_if_running(lease2);
+
+    let l3 = client.call(program, lease_req).await.expect("lease 3");
+    let pid3 = l3["pid"].as_u64().expect("pid3");
+    assert_ne!(
+        pid2, pid3,
+        "helper with missing Input Monitoring must retire after lease ends"
+    );
 
     client.drain();
 }

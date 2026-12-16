@@ -111,6 +111,10 @@ pub fn capture() -> Result<Shot, Missed> {
 }
 
 extern "C" fn prompt_accessibility_on_main(_: *mut c_void) {
+    // SAFETY: read-only preflight check before prompting.
+    if unsafe { AXIsProcessTrusted() } {
+        return;
+    }
     let key = CFString::new("AXTrustedCheckOptionPrompt");
     let options =
         CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFBoolean::true_value().as_CFType())]);

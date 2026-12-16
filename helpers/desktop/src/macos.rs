@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -218,6 +218,31 @@ extern "C" {
     static kCFRunLoopDefaultMode: *const c_void;
 }
 
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    fn SecCodeCopyGuestWithAttributes(
+        host: *const c_void,
+        attributes: CFDictionaryRef,
+        flags: u32,
+        guest: *mut *const c_void,
+    ) -> i32;
+    fn SecCodeCopyStaticCode(
+        code: *const c_void,
+        flags: u32,
+        static_code: *mut *const c_void,
+    ) -> i32;
+    fn SecCodeCopyDesignatedRequirement(
+        code: *const c_void,
+        flags: u32,
+        requirement: *mut *const c_void,
+    ) -> i32;
+    fn SecRequirementCopyString(
+        requirement: *const c_void,
+        flags: u32,
+        text: *mut CFStringRef,
+    ) -> i32;
+}
+
 type CGEventSetWindowLocationFn = unsafe extern "C" fn(*mut c_void, CGPoint);
 type SlpsPostEventRecordToFn = unsafe extern "C" fn(*const ProcessSerialNumber, *const u8) -> i32;
 type GetProcessForPidFn = unsafe extern "C" fn(i32, *mut ProcessSerialNumber) -> i32;
@@ -376,7 +401,9 @@ impl Backend {
                     let hidden: bool = msg_send![&*app, isHidden];
                     out.push(AppInfo {
                         pid: pid as u32,
-                        name: name.map(|s| s.to_string()).unwrap_or_default(),
+                        name: name
+                            .map(|s| strip_bidi_controls(&s.to_string()))
+                            .unwrap_or_default(),
                         bundle_id: bundle.map(|s| s.to_string()),
                         executable,
                         frontmost,
@@ -396,17 +423,19 @@ impl Backend {
         let apps = self.list_apps()?;
         let by_pid: HashMap<u32, &AppInfo> = apps.iter().map(|a| (a.pid, a)).collect();
 
+        let on_screen_ids = on_screen_window_ids();
         // SAFETY: CGWindowListCopyWindowInfo returns a retained CFArray or null.
-        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        let list = unsafe { CGWindowListCopyWindowInfo(EXCLUDE_DESKTOP, 0) };
         if list.is_null() {
             return Ok(Vec::new());
         }
         // SAFETY: list is non-null retained CFArray from CGWindowListCopyWindowInfo.
         let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
         let own_pid = std::process::id();
-        let needle = filter_app.map(str::to_lowercase);
+        let needle = filter_app.map(|q| strip_bidi_controls(q).to_lowercase());
 
-        let mut windows = Vec::new();
+        let mut on_space_windows = Vec::new();
+        let mut off_space_windows = Vec::new();
         for item in list.iter() {
             // SAFETY: each element in CGWindowListCopyWindowInfo array is a CFDictionary.
             let info: CFDictionary<CFString, CFType> = unsafe {
@@ -456,13 +485,20 @@ impl Backend {
             else {
                 continue;
             };
-            if w < 24.0 || h < 24.0 {
+            let on_current_space = on_screen_ids.contains(&window_id);
+            let app_info = by_pid.get(&pid).copied();
+            let title = strip_bidi_controls(&text("kCGWindowName"));
+            if on_current_space {
+                if w < 24.0 || h < 24.0 {
+                    continue;
+                }
+            } else if app_info.is_none() || title.is_empty() || w < 64.0 || h < 64.0 {
+                // Skip unnamed off-screen menu-bar and backing windows.
                 continue;
             }
 
-            let app_info = by_pid.get(&pid).copied();
             let app_name = {
-                let owner = text("kCGWindowOwnerName");
+                let owner = strip_bidi_controls(&text("kCGWindowOwnerName"));
                 if owner.is_empty() {
                     app_info.map(|a| a.name.clone()).unwrap_or_default()
                 } else {
@@ -477,30 +513,32 @@ impl Backend {
                 }
             }
             if let Some(ref q) = needle {
-                let name_matches = app_name.to_lowercase().contains(q);
-                let bundle_matches = bundle_id
-                    .as_deref()
-                    .is_some_and(|b| b.to_lowercase().contains(q));
-                if !name_matches && !bundle_matches {
+                if !matches_app_filter(&app_name, bundle_id.as_deref(), q) {
                     continue;
                 }
             }
 
-            windows.push(WindowInfo {
+            let win = WindowInfo {
                 window_id,
                 pid,
                 app: app_name,
                 bundle_id,
-                title: text("kCGWindowName"),
+                title,
                 bounds: Rect { x, y, w, h },
                 scale: backing_scale_for_rect(Rect { x, y, w, h }),
-                frontmost: app_info.is_some_and(|a| a.frontmost),
-                on_current_space: true,
+                frontmost: on_current_space && app_info.is_some_and(|a| a.frontmost),
+                on_current_space,
                 minimized: false,
                 elevated: false,
-            });
+            };
+            if on_current_space {
+                on_space_windows.push(win);
+            } else {
+                off_space_windows.push(win);
+            }
         }
-        Ok(windows)
+        on_space_windows.extend(off_space_windows);
+        Ok(on_space_windows)
     }
 
     pub fn read_state(&self, req: &StateRequest) -> HelperResult<TreeSnapshot> {
@@ -1287,10 +1325,144 @@ fn register_for_accessibility_once() {
     let _ = already_prompted;
 }
 
+fn on_screen_window_ids() -> HashSet<u64> {
+    let mut ids = HashSet::new();
+    // SAFETY: CGWindowListCopyWindowInfo returns a retained CFArray or null.
+    let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+    if list.is_null() {
+        return ids;
+    }
+    // SAFETY: list is non-null retained CFArray from CGWindowListCopyWindowInfo.
+    let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+    for item in list.iter() {
+        // SAFETY: each element in CGWindowListCopyWindowInfo array is a CFDictionary.
+        let info: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(item.as_CFTypeRef() as CFDictionaryRef) };
+        if let Some(id) = info
+            .find(CFString::from_static_string("kCGWindowNumber"))
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i64())
+        {
+            if id > 0 {
+                ids.insert(id as u64);
+            }
+        }
+    }
+    ids
+}
+
+fn strip_bidi_controls(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        })
+        .collect()
+}
+
+fn matches_app_filter(app_name: &str, bundle_id: Option<&str>, needle_lower: &str) -> bool {
+    let clean_app = strip_bidi_controls(app_name).to_lowercase();
+    let name_matches = clean_app.contains(needle_lower);
+    let bundle_matches = bundle_id.is_some_and(|b| b.to_lowercase().contains(needle_lower));
+    name_matches || bundle_matches
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignatureKind {
+    TeamSigned,
+    AdHocCdHash,
+    Unknown,
+}
+
+fn classify_designated_requirement(req: &str) -> SignatureKind {
+    if req.contains("cdhash H\"") {
+        SignatureKind::AdHocCdHash
+    } else if req.contains("certificate leaf[subject.OU]") {
+        SignatureKind::TeamSigned
+    } else {
+        SignatureKind::Unknown
+    }
+}
+
+fn designated_requirement_for_pid(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let key = CFString::from_static_string("pid");
+    let val = CFNumber::from(pid);
+    let attrs = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), val.as_CFType())]);
+
+    let mut code: *const c_void = std::ptr::null();
+    // SAFETY: attrs is a live CFDictionary; SecCodeCopyGuestWithAttributes writes a retained SecCodeRef.
+    if unsafe {
+        SecCodeCopyGuestWithAttributes(std::ptr::null(), attrs.as_concrete_TypeRef(), 0, &mut code)
+    } != 0
+        || code.is_null()
+    {
+        return None;
+    }
+    // SAFETY: code is retained by SecCodeCopyGuestWithAttributes.
+    let code = unsafe { CFType::wrap_under_create_rule(code) };
+
+    let mut static_code: *const c_void = std::ptr::null();
+    // SAFETY: code is a live SecCodeRef; SecCodeCopyStaticCode writes a retained SecStaticCodeRef.
+    if unsafe { SecCodeCopyStaticCode(code.as_CFTypeRef(), 0, &mut static_code) } != 0
+        || static_code.is_null()
+    {
+        return None;
+    }
+    // SAFETY: static_code is retained by SecCodeCopyStaticCode.
+    let static_code = unsafe { CFType::wrap_under_create_rule(static_code) };
+
+    let mut req: *const c_void = std::ptr::null();
+    // SAFETY: static_code is a live SecStaticCodeRef; SecCodeCopyDesignatedRequirement writes a retained SecRequirementRef.
+    if unsafe { SecCodeCopyDesignatedRequirement(static_code.as_CFTypeRef(), 0, &mut req) } != 0
+        || req.is_null()
+    {
+        return None;
+    }
+    // SAFETY: req is retained by SecCodeCopyDesignatedRequirement.
+    let req = unsafe { CFType::wrap_under_create_rule(req) };
+
+    let mut text: CFStringRef = std::ptr::null();
+    // SAFETY: req is a live SecRequirementRef; SecRequirementCopyString writes a retained CFStringRef.
+    if unsafe { SecRequirementCopyString(req.as_CFTypeRef(), 0, &mut text) } != 0 || text.is_null()
+    {
+        return None;
+    }
+    // SAFETY: text is a retained CFStringRef from SecRequirementCopyString.
+    let text = unsafe { CFString::wrap_under_create_rule(text) };
+    Some(text.to_string())
+}
+
+fn parent_signature_kind() -> SignatureKind {
+    // SAFETY: libc::getppid() has no preconditions.
+    let ppid = unsafe { libc::getppid() };
+    designated_requirement_for_pid(ppid)
+        .as_deref()
+        .map(classify_designated_requirement)
+        .unwrap_or(SignatureKind::Unknown)
+}
+
+fn missing_accessibility_step_for(sig: SignatureKind) -> String {
+    match sig {
+        SignatureKind::AdHocCdHash => format!(
+            "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). This build is ad-hoc signed (cdhash-pinned), so macOS invalidates its Accessibility grant on every rebuild: remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or run `tccutil reset Accessibility com.nodelike.sikemux` and grant it again), then retry."
+        ),
+        SignatureKind::TeamSigned | SignatureKind::Unknown => format!(
+            "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If `Sikemux` is already listed or appears enabled after an update, macOS may still hold a stale code-signature entry (cdhash mismatch): remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or run `tccutil reset Accessibility com.nodelike.sikemux` and grant it again), then retry."
+        ),
+    }
+}
+
 fn missing_accessibility_step() -> String {
-    format!(
-        "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If `Sikemux` is already listed or appears more than once after an update, remove it with `-` and re-add `/Applications/Sikemux.app` with `+`, then retry."
-    )
+    missing_accessibility_step_for(parent_signature_kind())
 }
 
 fn missing_accessibility_error() -> HelperError {
@@ -1521,7 +1693,7 @@ fn capture_window_sck(window: &WindowInfo) -> HelperResult<(DynamicImage, f64)> 
         msg_send![
             cls,
             getShareableContentExcludingDesktopWindows: true,
-            onScreenWindowsOnly: true,
+            onScreenWindowsOnly: window.on_current_space,
             completionHandler: &*handler
         ]
     };
@@ -2806,8 +2978,49 @@ mod tests {
         assert!(err
             .message
             .contains("re-add `/Applications/Sikemux.app` with `+`"));
+        assert!(err
+            .message
+            .contains("tccutil reset Accessibility com.nodelike.sikemux"));
         assert!(!err.message.contains("toggle it off"));
         assert!(!err.message.contains("kind:"));
         assert!(!err.message.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn designated_requirement_classifier_distinguishes_team_and_adhoc_cdhash() {
+        let team_dr = r#"identifier "com.nodelike.sikemux" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = D577WD6Z5U"#;
+        let adhoc_dr = r#"cdhash H"05828bab3c6b68faf43361bb3e8b6b2d4a653d53""#;
+        assert_eq!(
+            classify_designated_requirement(team_dr),
+            SignatureKind::TeamSigned
+        );
+        assert_eq!(
+            classify_designated_requirement(adhoc_dr),
+            SignatureKind::AdHocCdHash
+        );
+        assert_eq!(classify_designated_requirement(""), SignatureKind::Unknown);
+
+        let team_step = missing_accessibility_step_for(SignatureKind::TeamSigned);
+        let adhoc_step = missing_accessibility_step_for(SignatureKind::AdHocCdHash);
+        assert!(team_step.contains("cdhash mismatch"));
+        assert!(adhoc_step.contains("ad-hoc signed"));
+        for step in [&team_step, &adhoc_step] {
+            assert!(step.contains("remove it with `-`"));
+            assert!(step.contains("re-add `/Applications/Sikemux.app` with `+`"));
+            assert!(step.contains("tccutil reset Accessibility com.nodelike.sikemux"));
+            assert!(!step.contains('\u{2014}'));
+        }
+    }
+
+    #[test]
+    fn bidi_controls_are_stripped_from_app_names_and_filters() {
+        assert_eq!(strip_bidi_controls("\u{200e}WhatsApp"), "WhatsApp");
+        assert!(matches_app_filter(
+            "\u{200e}WhatsApp",
+            Some("net.whatsapp.WhatsApp"),
+            "whatsapp"
+        ));
+        assert!(matches_app_filter("\u{200e}WhatsApp", None, "whatsapp"));
+        assert!(!matches_app_filter("Calculator", None, "whatsapp"));
     }
 }
