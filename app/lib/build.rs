@@ -31,6 +31,7 @@ fn out_dir() -> Result<std::path::PathBuf> {
 fn main() -> Result {
     faces()?;
     file_icons()?;
+    fonts()?;
     shaders()?;
     strings()
 }
@@ -94,12 +95,50 @@ fn strings() -> Result {
     }
     langs.push_str("];\n");
     let out = out_dir()?;
-    std::fs::write(out.join("strings.bin"), packed).map_err(failed("write strings.bin"))?;
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 19)
+        .map_err(failed("init strings zstd encoder"))?;
+    encoder
+        .write_all(&packed)
+        .map_err(failed("compress strings"))?;
+    let compressed = encoder.finish().map_err(failed("finish strings zstd"))?;
+    std::fs::write(out.join("strings.bin.zst"), compressed)
+        .map_err(failed("write strings.bin.zst"))?;
     let rs = format!(
-        "const ENGLISH_COUNT: usize = {};\nstatic STRINGS: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/strings.bin\"));\n\n{langs}",
+        "const ENGLISH_COUNT: usize = {};\nstatic STRINGS: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/strings.bin.zst\"));\n\n{langs}",
         english.len()
     );
     std::fs::write(out.join("strings.rs"), rs).map_err(failed("write strings.rs"))
+}
+
+const BUNDLED_FONTS: [&str; 10] = [
+    "../../helpers/notch/Fonts/Figtree_400Regular.ttf",
+    "../../helpers/notch/Fonts/Figtree_500Medium.ttf",
+    "../../helpers/notch/Fonts/Figtree_600SemiBold.ttf",
+    "../../shared/fonts/Figtree_400Regular_Italic.ttf",
+    "../assets/fonts/Figtree_600SemiBold_Italic.ttf",
+    "../assets/fonts/JetBrainsMonoNerdFontMono-Regular-Base.ttf",
+    "../assets/fonts/JetBrainsMonoNerdFontMono-Bold-Base.ttf",
+    "../assets/fonts/JetBrainsMonoNerdFontMono-Italic-Base.ttf",
+    "../assets/fonts/JetBrainsMonoNerdFontMono-BoldItalic-Base.ttf",
+    "../assets/fonts/JetBrainsMonoNerdFontMono-Regular-Icons.ttf",
+];
+
+fn fonts() -> Result {
+    let mut raw = Vec::with_capacity(2_800_000);
+    for path in BUNDLED_FONTS {
+        println!("cargo:rerun-if-changed={path}");
+        let bytes = std::fs::read(path).map_err(failed(path))?;
+        let len =
+            u32::try_from(bytes.len()).map_err(|_| Failed(format!("font too large: {path}")))?;
+        raw.extend_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(&bytes);
+    }
+    let out = out_dir()?.join("fonts.bin.zst");
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 19)
+        .map_err(failed("init fonts zstd encoder"))?;
+    encoder.write_all(&raw).map_err(failed("compress fonts"))?;
+    let compressed = encoder.finish().map_err(failed("finish fonts zstd"))?;
+    std::fs::write(out, compressed).map_err(failed("write fonts.bin.zst"))
 }
 
 fn faces() -> Result {

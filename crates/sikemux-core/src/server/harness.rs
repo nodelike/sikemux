@@ -683,186 +683,7 @@ async fn dispatch(
                 .map(str::to_owned)
         })
         .flatten();
-    let mut outcome = match request.method.as_str() {
-        "process.read" => process_read(core, &request).await,
-        "process.stop" => {
-            let execution_id = core
-                .harness()
-                .read(|state| state.execution_for(&request.project, &request.params))?;
-            core.harness()
-                .read(|state| state.run(&request.project, &execution_id))?;
-            stop_run(core, &execution_id)
-                .await
-                .map(|run| with_fields(&run, json!({})))
-        }
-        "events.wait" if super::wait_for::asked(&request.params) => {
-            super::wait_for::call(core.watch_hub(), &request).await
-        }
-        "events.wait" => events_wait(core, &request).await,
-        "agent.list" => super::roster::list(core, &request).await,
-        "agent.send" => handing(core, &request, messages::send(core, &request).await),
-        "agent.spawn" => handing(core, &request, spawn::spawn(core, &request).await),
-        "agent.sessions" => saved::find(core, &request).await,
-        "agent.ask" => questions::ask(core, &request).await,
-        "agent.read" => follow::read(core, &request).await,
-        "agent.wait" => follow::wait(core, &request).await,
-        "agent.close" => {
-            let before_agents: HashSet<String> = super::roster::listed(core)
-                .into_iter()
-                .map(|agent| agent.agent_id)
-                .collect();
-            let result = super::roster::close(core, &request).await;
-            if let Ok(ref value) = result {
-                let after_agents: HashSet<String> = super::roster::listed(core)
-                    .into_iter()
-                    .map(|agent| agent.agent_id)
-                    .collect();
-                for closed_id in before_agents.difference(&after_agents) {
-                    core.space().taint().clear(closed_id);
-                }
-                if let Some(closed) = value.get("closed").and_then(Value::as_array) {
-                    for name in closed.iter().filter_map(Value::as_str) {
-                        core.space().taint().clear(name.trim_start_matches('@'));
-                    }
-                }
-            }
-            result
-        }
-        "agent.stop" => super::agent_stop::stop(core, &request).await,
-        "agent.account" => super::roster::move_account(core, &request).await,
-        "agent.hire" => super::hire::tool(core, &request).await,
-        "agent.teammate" => super::peer_work::agent_teammate_tool(core, &request).await,
-        "agent.wrote" => super::who_wrote::tool(core, &request).await,
-        "agent.why" => super::why::tool(core, &request).await,
-        "task.add" => board::add(core, &request).await,
-        "task.list" => {
-            super::peer::with_teammates(core, &request, board::list(core, &request).await)
-        }
-        "task.claim" => board::claim(core, &request).await,
-        "task.update" if request.params.get("asked").is_some() => {
-            super::now::asks::done(core, &request)
-        }
-        "task.update" => board::update(core, &request).await,
-        "decision.keep" => board::goal::tool(core, &request).await,
-        "memory.add" => super::memory::tool_add(core, &request).await,
-        "memory.update" => super::memory::tool_update(core, &request).await,
-        "memory.list" => super::memory::tool_list(core, &request).await,
-        "trigger.add" => super::triggers::add(core, &request).await,
-        "trigger.list" => super::triggers::list(core, &request),
-        "trigger.remove" => super::triggers::remove_by_agent(core, &request),
-        "line.hold" => super::line::hold_tool(core, &request),
-        "git.commit" => super::edits::commit::call(core, &request).await,
-        COMMIT_FOOTER_METHOD => super::edits::footer::call(core, &request, grant).await,
-        COMMIT_MADE_METHOD => super::edits::footer::made(core, &request).await,
-        GIT_GUARD_METHOD => super::edits::guard::call(core, &request).await,
-        OUTSIDE_SIGN_IN_METHOD => super::outside::cli::sign_in(core, &request).await,
-        OUTSIDE_SIGN_IN_WAIT_METHOD => super::outside::cli::sign_in_wait(core, &request).await,
-        OUTSIDE_CALL_METHOD => super::outside::cli::call(core, &request).await,
-        "browser.drive" => {
-            let agent = (request.agent_id.as_deref())
-                .and_then(|agent_id| core.workspaces().agent(agent_id));
-            let upload_from = match &agent {
-                Some(agent) if agent.permission_mode == PermissionMode::Bypass => Value::Null,
-                Some(agent) => json!([agent.project, agent.cwd, core.config().attachment_dir]),
-                None => json!([request.project]),
-            };
-            if let Value::Object(params) = &mut request.params {
-                params.insert("uploadFrom".to_owned(), upload_from);
-                if let Some(agent_id) = request.agent_id.as_deref() {
-                    let taint = core.space().taint().state(agent_id);
-                    params.insert(
-                        "_taint".to_owned(),
-                        json!({
-                            "readPrivate": taint.read_private,
-                            "privateSources": taint.private_sources,
-                            "readUntrusted": taint.read_untrusted,
-                            "untrustedSources": taint.untrusted_sources,
-                            "allowedOrigins": taint.allowed_origins,
-                        }),
-                    );
-                }
-            }
-            forward(core, request).await
-        }
-        "browser.upload" => {
-            let agent = (request.agent_id.as_deref())
-                .and_then(|agent_id| core.workspaces().agent(agent_id));
-            let from = match &agent {
-                Some(agent) if agent.permission_mode == PermissionMode::Bypass => Value::Null,
-                Some(agent) => json!([agent.project, agent.cwd, core.config().attachment_dir]),
-                None => json!([request.project]),
-            };
-            if let Value::Object(params) = &mut request.params {
-                params.insert("uploadFrom".to_owned(), from);
-            }
-            forward(core, request).await
-        }
-        "browser.handoff" => browser_handoff(core, request).await,
-        "browser.record" => {
-            let agent_id = request.agent_id.clone();
-            let answer = forward(core, request).await?;
-            if let Some(agent_id) = agent_id {
-                super::inbox::recorded(core, &agent_id, &answer);
-            }
-            Ok(answer)
-        }
-        PLUGINS_CHANGED_METHOD => plugins_wait(core.harness(), &request.params).await,
-        "plugins.tools" => super::plugins::agent_tools(core, &request.project).await,
-        "plugins.call" => super::plugins::call_agent_tool(core, &request).await,
-        "plugins.signin" => super::sign_in_asks::tool(core, &request).await,
-        "skills.manage" => skills_call(core, &request).await,
-        "process.start" => process_start(core, &request, false).await,
-        "process.restart" => process_start(core, &request, true).await,
-        "workspace.inspect" => inspect(core, request).await,
-        "setup.check" => {
-            let ran = super::setup_check::check(core, &request.project)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(serde_json::to_value(ran).unwrap_or_default())
-        }
-        "page.show" => show_page(core, request).await,
-        "page.list" => list_pages(core, &request).await,
-        "page.share" => share_page_tool(core, &request).await,
-        "theme.read" => super::themes::tools::read(core, &request),
-        "theme.set" => super::themes::tools::set(core, request).await,
-        "ui.open" => ui_open(core, request).await,
-        "mod.read" => super::mods::tool_read(core, request.params)
-            .await
-            .map_err(|error| error.to_string()),
-        "mod.write" => {
-            let agent = super::caller::agent_of(&request, "mod_write")?;
-            super::mods::tool_write(core, &agent, request.params)
-                .await
-                .map_err(|error| error.to_string())
-        }
-        "vault.list" => super::agent_vault::tool_list(core, &request),
-        "vault.request" => super::agent_vault::tool_request(core, &request).await,
-        "vault.fill" => super::agent_vault::tool_fill(core, request).await,
-        "bug.diagnose" => super::bug_reports::tool_diagnose(core, &request),
-        "bug.report" => super::bug_reports::tool_report(core, &request).await,
-        "space.call" => super::space::tool(core, &request).await,
-        "browser.page" => {
-            let mut request = request;
-            let running = core.running_agents();
-            let mut roster: Vec<String> = core
-                .names()
-                .of(&running)
-                .into_iter()
-                .filter(|named| named.project == request.project)
-                .map(|named| named.name)
-                .filter(|name| name.len() >= 3)
-                .collect();
-            if !roster.iter().any(|name| name == "Chief") {
-                roster.push("Chief".to_owned());
-            }
-            roster.sort();
-            roster.dedup();
-            set_param(&mut request.params, "_rosterNames", json!(roster));
-            forward(core, request).await
-        }
-        "sikemux.drive" => code_mode::run(core, &request).await,
-        _ => forward(core, request).await,
-    };
+    let mut outcome = dispatch_tool(core, request, grant).await;
     if let Ok(value) = &mut outcome {
         if let Some(agent_id) = agent_for_taint.as_deref() {
             record_taint_with_tool(
@@ -891,6 +712,236 @@ async fn dispatch(
             .record_tool_failure(&method_for_taint, error);
     }
     outcome
+}
+
+#[inline(never)]
+async fn dispatch_tool(
+    core: &Arc<Core>,
+    mut request: HarnessRequest,
+    grant: Option<super::callers::CommitGrant>,
+) -> Result<Value, String> {
+    type BoxFuture<'a> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>;
+    let future: BoxFuture<'_> = match request.method.as_str() {
+        "process.read" => Box::pin(async move { process_read(core, &request).await }),
+        "process.stop" => {
+            let execution_id = core
+                .harness()
+                .read(|state| state.execution_for(&request.project, &request.params))?;
+            core.harness()
+                .read(|state| state.run(&request.project, &execution_id))?;
+            Box::pin(async move {
+                stop_run(core, &execution_id)
+                    .await
+                    .map(|run| with_fields(&run, json!({})))
+            })
+        }
+        "events.wait" if super::wait_for::asked(&request.params) => {
+            Box::pin(async move { super::wait_for::call(core.watch_hub(), &request).await })
+        }
+        "events.wait" => Box::pin(async move { events_wait(core, &request).await }),
+        "agent.list" => Box::pin(async move { super::roster::list(core, &request).await }),
+        "agent.send" => {
+            Box::pin(async move { handing(core, &request, messages::send(core, &request).await) })
+        }
+        "agent.spawn" => {
+            Box::pin(async move { handing(core, &request, spawn::spawn(core, &request).await) })
+        }
+        "agent.sessions" => Box::pin(async move { saved::find(core, &request).await }),
+        "agent.ask" => Box::pin(async move { questions::ask(core, &request).await }),
+        "agent.read" => Box::pin(async move { follow::read(core, &request).await }),
+        "agent.wait" => Box::pin(async move { follow::wait(core, &request).await }),
+        "agent.close" => Box::pin(async move {
+            let before_agents: HashSet<String> = super::roster::listed(core)
+                .into_iter()
+                .map(|agent| agent.agent_id)
+                .collect();
+            let result = super::roster::close(core, &request).await;
+            if let Ok(ref value) = result {
+                let after_agents: HashSet<String> = super::roster::listed(core)
+                    .into_iter()
+                    .map(|agent| agent.agent_id)
+                    .collect();
+                for closed_id in before_agents.difference(&after_agents) {
+                    core.space().taint().clear(closed_id);
+                }
+                if let Some(closed) = value.get("closed").and_then(Value::as_array) {
+                    for name in closed.iter().filter_map(Value::as_str) {
+                        core.space().taint().clear(name.trim_start_matches('@'));
+                    }
+                }
+            }
+            result
+        }),
+        "agent.stop" => Box::pin(async move { super::agent_stop::stop(core, &request).await }),
+        "agent.account" => {
+            Box::pin(async move { super::roster::move_account(core, &request).await })
+        }
+        "agent.hire" => Box::pin(async move { super::hire::tool(core, &request).await }),
+        "agent.teammate" => {
+            Box::pin(async move { super::peer_work::agent_teammate_tool(core, &request).await })
+        }
+        "agent.wrote" => Box::pin(async move { super::who_wrote::tool(core, &request).await }),
+        "agent.why" => Box::pin(async move { super::why::tool(core, &request).await }),
+        "task.add" => Box::pin(async move { board::add(core, &request).await }),
+        "task.list" => Box::pin(async move {
+            super::peer::with_teammates(core, &request, board::list(core, &request).await)
+        }),
+        "task.claim" => Box::pin(async move { board::claim(core, &request).await }),
+        "task.update" if request.params.get("asked").is_some() => {
+            return super::now::asks::done(core, &request);
+        }
+        "task.update" => Box::pin(async move { board::update(core, &request).await }),
+        "decision.keep" => Box::pin(async move { board::goal::tool(core, &request).await }),
+        "memory.add" => Box::pin(async move { super::memory::tool_add(core, &request).await }),
+        "memory.update" => {
+            Box::pin(async move { super::memory::tool_update(core, &request).await })
+        }
+        "memory.list" => Box::pin(async move { super::memory::tool_list(core, &request).await }),
+        "trigger.add" => Box::pin(async move { super::triggers::add(core, &request).await }),
+        "trigger.list" => return super::triggers::list(core, &request),
+        "trigger.remove" => return super::triggers::remove_by_agent(core, &request),
+        "line.hold" => return super::line::hold_tool(core, &request),
+        "git.commit" => Box::pin(async move { super::edits::commit::call(core, &request).await }),
+        COMMIT_FOOTER_METHOD => {
+            Box::pin(async move { super::edits::footer::call(core, &request, grant).await })
+        }
+        COMMIT_MADE_METHOD => {
+            Box::pin(async move { super::edits::footer::made(core, &request).await })
+        }
+        GIT_GUARD_METHOD => {
+            Box::pin(async move { super::edits::guard::call(core, &request).await })
+        }
+        OUTSIDE_SIGN_IN_METHOD => {
+            Box::pin(async move { super::outside::cli::sign_in(core, &request).await })
+        }
+        OUTSIDE_SIGN_IN_WAIT_METHOD => {
+            Box::pin(async move { super::outside::cli::sign_in_wait(core, &request).await })
+        }
+        OUTSIDE_CALL_METHOD => {
+            Box::pin(async move { super::outside::cli::call(core, &request).await })
+        }
+        "browser.drive" => {
+            let agent = (request.agent_id.as_deref())
+                .and_then(|agent_id| core.workspaces().agent(agent_id));
+            let upload_from = match &agent {
+                Some(agent) if agent.permission_mode == PermissionMode::Bypass => Value::Null,
+                Some(agent) => json!([agent.project, agent.cwd, core.config().attachment_dir]),
+                None => json!([request.project]),
+            };
+            if let Value::Object(params) = &mut request.params {
+                params.insert("uploadFrom".to_owned(), upload_from);
+                if let Some(agent_id) = request.agent_id.as_deref() {
+                    let taint = core.space().taint().state(agent_id);
+                    params.insert(
+                        "_taint".to_owned(),
+                        json!({
+                            "readPrivate": taint.read_private,
+                            "privateSources": taint.private_sources,
+                            "readUntrusted": taint.read_untrusted,
+                            "untrustedSources": taint.untrusted_sources,
+                            "allowedOrigins": taint.allowed_origins,
+                        }),
+                    );
+                }
+            }
+            Box::pin(forward(core, request))
+        }
+        "browser.upload" => {
+            let agent = (request.agent_id.as_deref())
+                .and_then(|agent_id| core.workspaces().agent(agent_id));
+            let from = match &agent {
+                Some(agent) if agent.permission_mode == PermissionMode::Bypass => Value::Null,
+                Some(agent) => json!([agent.project, agent.cwd, core.config().attachment_dir]),
+                None => json!([request.project]),
+            };
+            if let Value::Object(params) = &mut request.params {
+                params.insert("uploadFrom".to_owned(), from);
+            }
+            Box::pin(forward(core, request))
+        }
+        "browser.handoff" => Box::pin(browser_handoff(core, request)),
+        "browser.record" => Box::pin(async move {
+            let agent_id = request.agent_id.clone();
+            let answer = forward(core, request).await?;
+            if let Some(agent_id) = agent_id {
+                super::inbox::recorded(core, &agent_id, &answer);
+            }
+            Ok(answer)
+        }),
+        PLUGINS_CHANGED_METHOD => {
+            Box::pin(async move { plugins_wait(core.harness(), &request.params).await })
+        }
+        "plugins.tools" => {
+            Box::pin(async move { super::plugins::agent_tools(core, &request.project).await })
+        }
+        "plugins.call" => {
+            Box::pin(async move { super::plugins::call_agent_tool(core, &request).await })
+        }
+        "plugins.signin" => {
+            Box::pin(async move { super::sign_in_asks::tool(core, &request).await })
+        }
+        "skills.manage" => Box::pin(async move { skills_call(core, &request).await }),
+        "process.start" => Box::pin(async move { process_start(core, &request, false).await }),
+        "process.restart" => Box::pin(async move { process_start(core, &request, true).await }),
+        "workspace.inspect" => Box::pin(inspect(core, request)),
+        "setup.check" => Box::pin(async move {
+            let ran = super::setup_check::check(core, &request.project)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::to_value(ran).unwrap_or_default())
+        }),
+        "page.show" => Box::pin(show_page(core, request)),
+        "page.list" => Box::pin(async move { list_pages(core, &request).await }),
+        "page.share" => Box::pin(async move { share_page_tool(core, &request).await }),
+        "theme.read" => return super::themes::tools::read(core, &request),
+        "theme.set" => Box::pin(super::themes::tools::set(core, request)),
+        "ui.open" => Box::pin(ui_open(core, request)),
+        "mod.read" => Box::pin(async move {
+            super::mods::tool_read(core, request.params)
+                .await
+                .map_err(|error| error.to_string())
+        }),
+        "mod.write" => {
+            let agent = super::caller::agent_of(&request, "mod_write")?;
+            Box::pin(async move {
+                super::mods::tool_write(core, &agent, request.params)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }
+        "vault.list" => return super::agent_vault::tool_list(core, &request),
+        "vault.request" => {
+            Box::pin(async move { super::agent_vault::tool_request(core, &request).await })
+        }
+        "vault.fill" => Box::pin(super::agent_vault::tool_fill(core, request)),
+        "bug.diagnose" => return super::bug_reports::tool_diagnose(core, &request),
+        "bug.report" => {
+            Box::pin(async move { super::bug_reports::tool_report(core, &request).await })
+        }
+        "space.call" => Box::pin(async move { super::space::tool(core, &request).await }),
+        "browser.page" => {
+            let running = core.running_agents();
+            let mut roster: Vec<String> = core
+                .names()
+                .of(&running)
+                .into_iter()
+                .filter(|named| named.project == request.project)
+                .map(|named| named.name)
+                .filter(|name| name.len() >= 3)
+                .collect();
+            if !roster.iter().any(|name| name == "Chief") {
+                roster.push("Chief".to_owned());
+            }
+            roster.sort();
+            roster.dedup();
+            set_param(&mut request.params, "_rosterNames", json!(roster));
+            Box::pin(forward(core, request))
+        }
+        "sikemux.drive" => Box::pin(async move { code_mode::run(core, &request).await }),
+        _ => Box::pin(forward(core, request)),
+    };
+    future.await
 }
 
 async fn browser_handoff(core: &Arc<Core>, mut request: HarnessRequest) -> Result<Value, String> {

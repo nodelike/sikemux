@@ -16,8 +16,38 @@ use sikemux_view::theme::{Palette, ThemeEditor, ThemeHighlight, UiStyle};
 
 /// The interface's own face, bundled, which a theme's font falls back to.
 pub const BUNDLED_UI: &str = "Figtree";
-pub static UI_REGULAR: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_400Regular.ttf");
-pub static UI_SEMIBOLD: &[u8] = include_bytes!("../../helpers/notch/Fonts/Figtree_600SemiBold.ttf");
+static FONTS_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fonts.bin.zst"));
+static UNPACKED_FONTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+
+fn bundled_fonts() -> &'static [Vec<u8>] {
+    UNPACKED_FONTS.get_or_init(|| {
+        let Ok(raw) = zstd::stream::decode_all(FONTS_PACK) else {
+            return Vec::new();
+        };
+        let mut fonts = Vec::with_capacity(10);
+        let mut rest = raw.as_slice();
+        while let Some((head, tail)) = rest.split_at_checked(4) {
+            let Ok(len_bytes) = <[u8; 4]>::try_from(head) else {
+                break;
+            };
+            let len = u32::from_le_bytes(len_bytes) as usize;
+            let Some((font, next)) = tail.split_at_checked(len) else {
+                break;
+            };
+            fonts.push(font.to_vec());
+            rest = next;
+        }
+        fonts
+    })
+}
+
+pub fn ui_regular() -> &'static [u8] {
+    bundled_fonts().first().map_or(&[], Vec::as_slice)
+}
+
+pub fn ui_semibold() -> &'static [u8] {
+    bundled_fonts().get(2).map_or(&[], Vec::as_slice)
+}
 
 /// How much lighter-than-mid-grey text is thinned, as the power its glyphs' coverage is raised to
 /// for white text: the person's pick, nearer WebKit's weight on a dark ground. Retina screens
@@ -453,21 +483,14 @@ pub fn tabular() -> FontFeatures {
 
 /// Loads the bundled fonts and draws with the default theme until the core says which is picked.
 pub fn install(cx: &mut App) {
-    let fonts = [
-        UI_REGULAR,
-        include_bytes!("../../helpers/notch/Fonts/Figtree_500Medium.ttf").as_slice(),
-        UI_SEMIBOLD,
-        include_bytes!("../../shared/fonts/Figtree_400Regular_Italic.ttf").as_slice(),
-        include_bytes!("../assets/fonts/Figtree_600SemiBold_Italic.ttf").as_slice(),
-        include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular-Base.ttf").as_slice(),
-        include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Bold-Base.ttf").as_slice(),
-        include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Italic-Base.ttf").as_slice(),
-        include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-BoldItalic-Base.ttf").as_slice(),
-        include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular-Icons.ttf").as_slice(),
-    ];
     #[expect(clippy::expect_used, reason = "the fonts are compiled into the app")]
     cx.text_system()
-        .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
+        .add_fonts(
+            bundled_fonts()
+                .iter()
+                .map(|font| Cow::Borrowed(font.as_slice()))
+                .collect(),
+        )
         .expect("bundled fonts load");
     cx.text_system().set_antialiased_only(true);
     cx.text_system()

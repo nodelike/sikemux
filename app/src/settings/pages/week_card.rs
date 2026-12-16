@@ -274,8 +274,8 @@ fn family(model: &str, agent: &str, catalog: &Catalog) -> Family {
 static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
     let mut fonts = usvg::fontdb::Database::new();
     fonts.load_system_fonts();
-    fonts.load_font_data(theme::UI_REGULAR.to_vec());
-    fonts.load_font_data(theme::UI_SEMIBOLD.to_vec());
+    fonts.load_font_data(theme::ui_regular().to_vec());
+    fonts.load_font_data(theme::ui_semibold().to_vec());
     fonts.set_sans_serif_family(theme::BUNDLED_UI);
     Arc::new(fonts)
 });
