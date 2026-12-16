@@ -118,13 +118,21 @@ impl Catalog {
     }
 
     /// OpenCode activates built-in plugins (including the free OpenCode provider) asynchronously
-    /// after opening its HTTP socket, so `/api/model` on a cold start can transiently fail or
-    /// arrive empty while model hydration finishes.
+    /// after opening its HTTP socket, so `/api/model` on a cold start can transiently fail, arrive
+    /// empty, or briefly list every known model before its configured ones.
     async fn wait_for_models(client: &Client) -> Result<Vec<Listed>, String> {
         let deadline = Instant::now() + PLUGIN_WAIT;
+        let mut last: Option<Vec<String>> = None;
         loop {
             match Self::read_models(client).await {
-                Ok(listed) if !listed.is_empty() => return Ok(listed),
+                Ok(listed) if !listed.is_empty() => {
+                    let values: Vec<String> = listed.iter().map(Listed::value).collect();
+                    if last.as_ref() == Some(&values) || Instant::now() >= deadline {
+                        return Ok(listed);
+                    }
+                    last = Some(values);
+                    tokio::time::sleep(PLUGIN_POLL).await;
+                }
                 Ok(listed) if Instant::now() >= deadline => return Ok(listed),
                 Err(error) if error.status.is_some() || Instant::now() >= deadline => {
                     return Err(error.message);

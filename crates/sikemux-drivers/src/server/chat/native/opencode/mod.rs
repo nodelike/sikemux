@@ -5,6 +5,7 @@
 mod options;
 mod state;
 mod tools;
+mod v1_events;
 
 use std::sync::{Arc, Mutex};
 
