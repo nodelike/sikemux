@@ -77,7 +77,7 @@ fn head(item: &WorkItem, cx: &App) -> Div {
         .flatten()
         .collect();
     meta.push(match pill {
-        Some(_) => t!("{age} ago", age = ui::time::age(item.since)),
+        Some(_) => updated(item.since),
         None => t!("asked {when}", when = updated(item.since)),
     });
     div()
@@ -198,6 +198,9 @@ fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
 fn summary(item: &WorkItem, cx: &App) -> Option<Div> {
     let words = match item.state {
         WorkState::NeedsYou => None,
+        WorkState::BlockedExternal | WorkState::Done => {
+            item.context.clone().filter(|context| *context != item.line)
+        }
         _ => (item.context.clone())
             .or_else(|| Some(item.line.clone()).filter(|line| !line.is_empty())),
     }?;
@@ -252,7 +255,7 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
                     false => t!("Your call").to_owned(),
                 },
                 item.ask.clone(),
-                actions(item, page.proof_open.contains(&item.key), open, this, cx),
+                actions(item, None, open, this, cx),
             ),
         },
         WorkState::Running => (
@@ -269,8 +272,10 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
                 Some(item.line.clone()),
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(SPACE_1H)
+                    .gap_y(SPACE_1)
                     .children(check)
                     .child(open)
                     .children(blocker_note(item, cx)),
