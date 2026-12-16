@@ -418,6 +418,60 @@ pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
     space_org_of_folder(core, &folder)
 }
 
+fn has_org_id(org_id: Option<&str>) -> bool {
+    org_id.is_some_and(|id| !id.trim().is_empty())
+}
+
+fn folder_is_org_project(core: &Core, path: &Path) -> bool {
+    if core
+        .workspaces()
+        .space_of_path(path)
+        .is_some_and(|space| has_org_id(space.org_id.as_deref()))
+    {
+        return true;
+    }
+    let folder = core.workspaces().project_of(path);
+    effective_shared_with(core, &folder).is_some()
+        || super::peer::connected_org(core, &folder).is_some()
+}
+
+/// Whether `agent_id` working in `cwd` belongs to an org space or an org-shared/connected project.
+pub(crate) fn is_org_project(core: &Core, agent_id: &str, cwd: &Path) -> bool {
+    if !agent_id.is_empty() {
+        if core.workspaces().spaces().iter().any(|space| {
+            space.chief.as_deref() == Some(agent_id) && has_org_id(space.org_id.as_deref())
+        }) {
+            return true;
+        }
+        if let Some(agent) = core.workspaces().agent(agent_id) {
+            if let Some(project) = (core.workspaces().projects().into_iter())
+                .find(|project| project.id == agent.project)
+            {
+                if project.space.as_deref().is_some_and(|space_id| {
+                    core.workspaces()
+                        .space_info(space_id)
+                        .is_some_and(|space| has_org_id(space.org_id.as_deref()))
+                }) {
+                    return true;
+                }
+                if project.path != cwd && folder_is_org_project(core, &project.path) {
+                    return true;
+                }
+            }
+        }
+    }
+    folder_is_org_project(core, cwd)
+}
+
+/// Whether inline reaction GIFs (`[gif: ...]`) are enabled for `agent_id` in `cwd`.
+pub(crate) fn gifs_enabled(core: &Core, agent_id: &str, cwd: &Path) -> bool {
+    match core.preferences().get().reaction_gifs {
+        sikemux_view::prefs::ReactionGifs::Always => true,
+        sikemux_view::prefs::ReactionGifs::Off => false,
+        sikemux_view::prefs::ReactionGifs::PersonalOnly => !is_org_project(core, agent_id, cwd),
+    }
+}
+
 pub(crate) fn shared_org(core: &Core, folder: &str) -> Option<SharedOrg> {
     let org = effective_shared_with(core, folder).filter(|org| !hidden(core, org))?;
     Some(SharedOrg {

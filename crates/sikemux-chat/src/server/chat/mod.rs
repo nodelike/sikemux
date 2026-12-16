@@ -422,6 +422,15 @@ impl Chat {
         launch: ChatLaunch,
         saved: bool,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<ChatCommand>) {
+        Self::for_core_test(Weak::new(), launch, saved)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_core_test(
+        core: Weak<Core>,
+        launch: ChatLaunch,
+        saved: bool,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<ChatCommand>) {
         let (commands, rx) = mpsc::unbounded_channel();
         let feed = Feed::new(launch.agent_id.clone(), launch.permission_mode, None);
         let chat = Arc::new(Self {
@@ -465,7 +474,7 @@ impl Chat {
             current: Mutex::new(launch.clone()),
             launch,
             origin: Origin::default(),
-            core: Weak::new(),
+            core,
         });
         (chat, rx)
     }
@@ -550,6 +559,13 @@ impl Chat {
         &self.launch.provider
     }
 
+    /// Whether inline reaction GIFs (`[gif: ...]`) are enabled for this chat's project.
+    pub fn gifs_enabled(&self) -> bool {
+        self.core.upgrade().is_none_or(|core| {
+            (core.chat_above().gifs_enabled)(&core, self.agent_id(), &self.launch.cwd)
+        })
+    }
+
     /// The launch the agent runs with now, which moves to another account or
     /// session when the agent is started again under the chat.
     pub fn current_launch(&self) -> ChatLaunch {
@@ -626,7 +642,15 @@ impl Chat {
             _ => {}
         }
         let cost = feed::reported_cost(&payload);
-        let asks = self.feed.emit(kind, payload);
+        let may_emit_gif = UpdateKind::within(&payload) == Some(UpdateKind::AgentMessageChunk)
+            && payload
+                .pointer("/update/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| {
+                    text.contains("[gif:") || (self.feed.has_pending_gif() && text.contains(']'))
+                });
+        let allow_gifs = !may_emit_gif || self.gifs_enabled();
+        let asks = self.feed.emit_with_gifs(kind, payload, allow_gifs);
         if let (Some(cost), Some(core)) = (cost, self.core.upgrade()) {
             (core.chat_above().spend_reported)(&core, self.agent_id(), cost);
         }

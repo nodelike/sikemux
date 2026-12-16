@@ -301,6 +301,7 @@ pub(super) fn chat_above() -> ChatAbove {
         stopped_by_agent: |core, agent_id| core.inbox().stopped_by(agent_id).is_some(),
         tool_updated,
         new_token: tools::new_token,
+        gifs_enabled: shares::gifs_enabled,
         new_edits: || Box::<edits::Open>::default(),
         account_with_room,
         refill_at_limit: |core, provider, launch| {

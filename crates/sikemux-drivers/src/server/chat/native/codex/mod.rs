@@ -688,10 +688,7 @@ impl Backend for Codex {
             .unwrap_or_default();
         let tools = servers::tool_servers(launch);
         let sikemux_lines: &[&str] = if servers::offers_sikemux_tools(&tools) {
-            &[
-                crate::server::gestures::PERSONALITY,
-                crate::server::gestures::CHAT_VISUALS,
-            ]
+            crate::server::gestures::prompt_lines(driver.sink.gifs_enabled())
         } else {
             &[]
         };
