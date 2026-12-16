@@ -277,6 +277,8 @@ pub struct BrowserManager {
     pub(crate) picturer: tokio::sync::Mutex<Option<crate::preview::Preview>>,
     /// The view the core's own pictures are taken in, which shares nothing with the desk.
     pub(crate) private_picturer: tokio::sync::Mutex<Option<crate::preview::Preview>>,
+    /// Bounded pool of private off-screen views for concurrent Library card captures.
+    pub(crate) card_pool: crate::preview::CardPool,
 }
 
 impl BrowserManager {
@@ -308,6 +310,7 @@ impl BrowserManager {
             me: me.clone(),
             picturer: tokio::sync::Mutex::new(None),
             private_picturer: tokio::sync::Mutex::new(None),
+            card_pool: crate::preview::CardPool::new(),
         });
         crate::discard::watch_pressure(Arc::downgrade(&manager));
         crate::discard::watch_idle_artifacts(Arc::downgrade(&manager));
@@ -394,6 +397,11 @@ impl BrowserManager {
         page::install_shortcuts(move |shortcut| host.shortcut(shortcut));
     }
 
+    /// Whether Markdown write-ups with no theme of their own are currently served dark.
+    pub fn dark_pages(&self) -> bool {
+        local_files::dark_pages()
+    }
+
     /// Serves Markdown write-ups with no theme of their own in the app's theme, and switches
     /// the ones already open.
     pub fn set_dark_pages(&self, dark: bool) {
@@ -408,6 +416,7 @@ impl BrowserManager {
     }
 
     pub fn drain(&self, why: &str) {
+        self.card_pool.clear();
         self.tab_display_desk
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

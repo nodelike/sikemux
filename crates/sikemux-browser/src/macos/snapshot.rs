@@ -750,10 +750,51 @@ pub(crate) fn jpeg_bytes_quality(image: &[u8], quality: f64) -> Option<Vec<u8>> 
 
 /// `image` as a JPEG, made on whichever thread calls it.
 pub(crate) fn picture_jpeg(image: &CGImage) -> Option<Vec<u8>> {
+    picture_jpeg_quality(image, 0.82)
+}
+
+pub(crate) fn picture_jpeg_quality(image: &CGImage, quality: f64) -> Option<Vec<u8>> {
     jpeg_of_quality(
         &NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image),
-        0.82,
+        quality,
     )
+}
+
+/// Captures the visible viewport scaled directly to `max_width` physical pixels as a JPEG,
+/// avoiding a main-thread TIFF copy and lossless PNG encode/decode round-trip.
+pub fn snapshot_jpeg_at(
+    webview: &WKWebView,
+    max_width: u32,
+    quality: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    let scale = webview
+        .window()
+        .map(|window| window.backingScaleFactor())
+        .unwrap_or(1.0)
+        .max(1.0);
+    // SAFETY: main thread, and `webview` is live.
+    let zoom = unsafe { webview.pageZoom() }.max(0.01);
+    let css_w = (webview.bounds().size.width / zoom).max(1.0);
+    let target_px = f64::from(max_width.max(1)).min(css_w * scale);
+    let snapshot_width = (target_px / scale).max(1.0);
+    take_snapshot_cg(
+        webview,
+        None,
+        snapshot_width,
+        Box::new(move |result| match result {
+            Ok(image) => {
+                let image = SendImage(image);
+                std::thread::spawn(move || {
+                    done(
+                        picture_jpeg_quality(&image.0, quality)
+                            .ok_or_else(|| "could not encode the page image".to_owned()),
+                    );
+                });
+            }
+            Err(error) => done(Err(error)),
+        }),
+    );
 }
 
 fn jpeg_of_quality(bitmap: &NSBitmapImageRep, quality: f64) -> Option<Vec<u8>> {

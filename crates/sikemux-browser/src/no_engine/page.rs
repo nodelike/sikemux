@@ -26,6 +26,15 @@ pub fn snapshot_jpeg(
     match *page {}
 }
 
+pub fn snapshot_jpeg_at(
+    page: &Page,
+    _max_width: u32,
+    _quality: f64,
+    _done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    match *page {}
+}
+
 pub fn full_page_jpeg(
     page: &Page,
     _height: f64,
