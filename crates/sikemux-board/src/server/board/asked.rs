@@ -187,6 +187,11 @@ impl Board {
             commits: Vec::new(),
             pulls: Vec::new(),
             asked: Some(asked),
+            group: None,
+            stage: None,
+            trust_tier: sikemux_view::work::WorkTrustTier::Internal,
+            external_blocker: None,
+            baton_history: Vec::new(),
         });
         self.places.take();
         id

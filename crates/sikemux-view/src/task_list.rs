@@ -13,6 +13,8 @@ pub struct ProjectTasks {
     pub shared_by: Vec<SharedBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<TeammateAsks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<crate::work::WorkStreamView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -397,6 +397,7 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
             fired_on: None,
             about: None,
             ci: None,
+            ..Adding::default()
         },
         None,
     )
@@ -439,6 +440,7 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
             fired_on: None,
             about: None,
             ci: None,
+            ..Adding::default()
         },
         None,
     )

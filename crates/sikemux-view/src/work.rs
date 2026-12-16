@@ -1,0 +1,253 @@
+//! Folded Workstream v2 projection (Decision #1010): five universal work states,
+//! quiet-radar counts, chronological baton history, and external-blocker metadata.
+//!
+//! Only the trust gate (`Internal` vs `Production`) is structural; groups, stages,
+//! and external blocker sources stay free-form org-defined strings (Rule #134).
+
+use std::cmp::Reverse;
+
+use serde::{Deserialize, Serialize};
+
+pub const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// Five universal work states for the Zero-Click Work Triage & Quiet Radar UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkState {
+    NeedsYou,
+    Running,
+    BlockedExternal,
+    WithOthers,
+    Done,
+}
+
+impl WorkState {
+    /// Display priority: items waiting on you or an external blocker surface first.
+    pub const fn sort_rank(self) -> u8 {
+        match self {
+            WorkState::NeedsYou => 0,
+            WorkState::BlockedExternal => 1,
+            WorkState::Running => 2,
+            WorkState::WithOthers => 3,
+            WorkState::Done => 4,
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, WorkState::Done)
+    }
+
+    pub const fn is_done(self) -> bool {
+        matches!(self, WorkState::Done)
+    }
+}
+
+/// Structural trust gate for a piece of work (Decision #998, Rule #134).
+/// Stages, environments, and groups are never encoded here; they stay optional free-form strings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkTrustTier {
+    #[default]
+    Internal,
+    Production,
+}
+
+impl WorkTrustTier {
+    pub const fn is_production(self) -> bool {
+        matches!(self, WorkTrustTier::Production)
+    }
+}
+
+/// Returns true when `state` is `Done` and `updated_at` falls on the same UTC day as `now_ms`.
+pub const fn is_done_today(state: WorkState, updated_at: u64, now_ms: u64) -> bool {
+    matches!(state, WorkState::Done)
+        && updated_at > 0
+        && now_ms > 0
+        && (updated_at / MS_PER_DAY) == (now_ms / MS_PER_DAY)
+}
+
+/// One-line Quiet Radar summary counts across all five universal work states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuietRadarCounts {
+    #[serde(default)]
+    pub needs_you: u32,
+    #[serde(default)]
+    pub running: u32,
+    #[serde(default)]
+    pub blocked_external: u32,
+    #[serde(default)]
+    pub with_others: u32,
+    #[serde(default)]
+    pub done_today: u32,
+}
+
+impl QuietRadarCounts {
+    pub fn from_items(items: &[WorkStreamItem]) -> Self {
+        let mut counts = Self::default();
+        for item in items {
+            match item.state {
+                WorkState::NeedsYou => counts.needs_you = counts.needs_you.saturating_add(1),
+                WorkState::Running => counts.running = counts.running.saturating_add(1),
+                WorkState::BlockedExternal => {
+                    counts.blocked_external = counts.blocked_external.saturating_add(1)
+                }
+                WorkState::WithOthers => counts.with_others = counts.with_others.saturating_add(1),
+                WorkState::Done => {
+                    if item.done_today {
+                        counts.done_today = counts.done_today.saturating_add(1);
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    pub const fn total_active(&self) -> u32 {
+        self.needs_you
+            .saturating_add(self.running)
+            .saturating_add(self.blocked_external)
+            .saturating_add(self.with_others)
+    }
+}
+
+/// One step in the chronological history of who started, held, or handed off a work item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatonHop {
+    pub actor: String,
+    pub at: u64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_group: Option<String>,
+}
+
+/// Metadata for a work item currently waiting on an external party, service, or check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalBlocker {
+    pub label: String,
+    pub since: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_check_now: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<u64>,
+    /// Free-form brand/system hint for UI icons (e.g. "github", "vendor") — never an enum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hint: Option<String>,
+}
+
+/// One inline 1-tap action shown on a `NeedsYou` memo without opening another pane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkQuickAction {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One folded work item in the Workstream v2 projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkStreamItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    pub title: String,
+    pub state: WorkState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done_today: bool,
+    pub one_line_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<String>,
+    #[serde(default)]
+    pub trust_tier: WorkTrustTier,
+    /// Optional org-defined free-form group label (never a hardcoded enum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional org-defined free-form stage label (never a hardcoded enum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick_actions: Vec<WorkQuickAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_blocker: Option<ExternalBlocker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baton_history: Vec<BatonHop>,
+    pub updated_at: u64,
+    pub created_at: u64,
+}
+
+impl WorkStreamItem {
+    pub const fn is_done_today(&self) -> bool {
+        self.done_today && self.state.is_done()
+    }
+
+    pub fn can_check_external(&self) -> bool {
+        self.state == WorkState::BlockedExternal
+            && self
+                .external_blocker
+                .as_ref()
+                .is_some_and(|blocker| blocker.can_check_now)
+    }
+}
+
+/// Complete folded Workstream v2 view for a project.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkStreamView {
+    pub project: String,
+    pub counts: QuietRadarCounts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<WorkStreamItem>,
+    #[serde(default)]
+    pub computed_at: u64,
+}
+
+impl WorkStreamView {
+    pub fn from_items(project: String, mut items: Vec<WorkStreamItem>, computed_at: u64) -> Self {
+        items.sort_by(|left, right| {
+            left.state
+                .sort_rank()
+                .cmp(&right.state.sort_rank())
+                .then_with(|| Reverse(left.updated_at).cmp(&Reverse(right.updated_at)))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let counts = QuietRadarCounts::from_items(&items);
+        Self {
+            project,
+            counts,
+            items,
+            computed_at,
+        }
+    }
+
+    pub fn items_in(&self, state: WorkState) -> impl Iterator<Item = &WorkStreamItem> {
+        self.items.iter().filter(move |item| item.state == state)
+    }
+
+    pub fn needs_you(&self) -> impl Iterator<Item = &WorkStreamItem> {
+        self.items_in(WorkState::NeedsYou)
+    }
+
+    pub fn find(&self, id: &str) -> Option<&WorkStreamItem> {
+        self.items.iter().find(|item| item.id == id)
+    }
+}

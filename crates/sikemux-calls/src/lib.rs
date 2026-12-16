@@ -95,6 +95,7 @@ pub mod updates;
 pub mod usage;
 pub mod vault;
 pub mod wallpaper;
+pub mod work;
 pub mod workspace;
 pub mod worktree;
 
