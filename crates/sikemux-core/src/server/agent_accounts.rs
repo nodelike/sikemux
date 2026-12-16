@@ -15,7 +15,7 @@ pub use sikemux_calls::agent_accounts::{
 pub use sikemux_calls::agent_accounts::{
     AccountUsage, Adding, Installed, KeptReset, Saving, UsedReset, UsingReset,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
@@ -1329,6 +1329,17 @@ fn kept_resets(account: &AccountUsage, offered: &[Candidate], now: u64) -> Vec<K
         .collect()
 }
 
+/// Environment the host's core needs on the agent's own login so sign-in and probes agree.
+fn login_env(kind: &str) -> BTreeMap<String, String> {
+    match kind {
+        "antigravity" => antigravity::file_store(None)
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
 /// The agents found on this host, each on the account chosen for it. An agent that
 /// keeps accounts is listed even when it is not found, so its account can be set up.
 pub(super) async fn installed(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
@@ -1399,6 +1410,7 @@ pub(super) async fn installed(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
             latest: None,
             updating: None,
             unlocks: Vec::new(),
+            login_env: login_env(def.kind),
         })
     }))
     .await
@@ -1446,6 +1458,7 @@ fn setup_list(mut agents: Vec<Installed>) -> Vec<Installed> {
         latest: None,
         updating: None,
         unlocks: Vec::new(),
+        login_env: login_env(def.kind),
     }));
     agents.sort_by_key(|agent| {
         let ready = agent.available && agent.status != status::AgentStatus::SignedOut;
@@ -1483,6 +1496,7 @@ mod tests {
             latest: None,
             updating: None,
             unlocks: Vec::new(),
+            login_env: BTreeMap::new(),
         }
     }
 
