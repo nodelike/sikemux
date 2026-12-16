@@ -168,6 +168,19 @@ impl Client {
         self.send(reqwest::Method::DELETE, path, None).await
     }
 
+    /// The version the server gives in its health check, if it answers with one.
+    pub async fn version(&self) -> Option<String> {
+        let http = answers().ok()?;
+        let answer = self
+            .request(http, reqwest::Method::GET, "/global/health")
+            .timeout(ANSWER_WAIT)
+            .send()
+            .await
+            .ok()?;
+        let health: Value = serde_json::from_str(&answer.text().await.ok()?).ok()?;
+        health.get("version")?.as_str().map(str::to_owned)
+    }
+
     fn request(
         &self,
         http: &reqwest::Client,
