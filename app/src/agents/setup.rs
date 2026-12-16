@@ -2,7 +2,7 @@
 //! sign-ins run with the agent's own command where the person can watch it, in a box
 //! over the window.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
@@ -52,6 +52,7 @@ pub struct Found {
     pub free_models: bool,
     install: Option<String>,
     login: Option<Vec<String>>,
+    login_env: BTreeMap<String, String>,
     /// Where its program is, once found.
     program: Option<String>,
     pub status: AgentStatus,
@@ -477,6 +478,7 @@ fn found_of(bench: &Workbench, listed: Vec<Installed>) -> Vec<Found> {
                 free_models: entry.is_some_and(|entry| entry.free_models),
                 install: entry.and_then(|entry| entry.install.clone()),
                 login: entry.and_then(|entry| entry.login.clone()),
+                login_env: agent.login_env,
                 program: agent.available.then_some(agent.command),
                 status: agent.status,
                 label: agent.label,
@@ -1005,7 +1007,11 @@ pub fn signing_in(
         .chain(args)
         .map(|word| quoted(&word))
         .collect();
-    let mut env = HashMap::new();
+    let mut env: HashMap<String, String> = agent
+        .login_env
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     if let (Some(variable), Some(folder)) = (variable, folder) {
         env.insert(
             variable.to_owned(),

@@ -9,6 +9,7 @@ fn sample_found(kind: &str) -> Found {
         free_models: false,
         install: Some("install".to_owned()),
         login: None,
+        login_env: std::collections::BTreeMap::new(),
         program: None,
         status: AgentStatus::Missing,
         version: None,
