@@ -56,7 +56,8 @@ pub(super) fn state_badge(item: &WorkItem, cx: &App) -> Div {
         (_, Some(_)) => t!("Dropped"),
         _ => state_words(item.state),
     };
-    pill(t)
+    pill()
+        .bg(color.opacity(0.14))
         .text_color(color)
         .child(ui::icon(state_icon(item.state), 11.).text_color(color))
         .child(words)
@@ -66,10 +67,11 @@ pub(super) fn state_badge(item: &WorkItem, cx: &App) -> Div {
 pub(super) fn trust_badge(production: bool, cx: &App) -> Option<Div> {
     let t = Tokens::get(cx);
     production.then(|| {
-        pill(t)
+        pill()
+            .bg(t.warn.opacity(0.14))
             .text_color(t.warn)
             .child(ui::icon(Icon::ShieldBolt, 11.).text_color(t.warn))
-            .child(t!("Production"))
+            .child(t!("Production gate"))
     })
 }
 
@@ -81,21 +83,21 @@ pub(super) fn holder_words(holder: &Holder) -> String {
     }
 }
 
-/// Who asked for a Work or holds it, by a person's name or the agents as one.
-pub(super) fn holder_pill(holder: &Holder, cx: &App) -> Div {
+/// Who asked for a Work or holds it, drawn only for a person; agents go unnamed.
+pub(super) fn holder_pill(holder: &Holder, cx: &App) -> Option<Div> {
     let t = Tokens::get(cx);
-    let icon = match holder {
-        Holder::Agents => Icon::Agent,
-        _ => Icon::User,
-    };
-    pill(t)
-        .bg(t.surface_raised)
-        .text_color(t.text_secondary)
-        .child(ui::icon(icon, 11.).text_color(t.text_tertiary))
-        .child(holder_words(holder))
+    (*holder != Holder::Agents).then(|| {
+        pill()
+            .bg(t.surface_raised)
+            .border_1()
+            .border_color(t.line_soft)
+            .text_color(t.text_secondary)
+            .child(ui::icon(Icon::User, 11.).text_color(t.text_tertiary))
+            .child(holder_words(holder))
+    })
 }
 
-fn pill(t: &Tokens) -> Div {
+fn pill() -> Div {
     div()
         .flex_none()
         .h(px(18.))
@@ -104,14 +106,12 @@ fn pill(t: &Tokens) -> Div {
         .items_center()
         .gap(SPACE_1)
         .rounded(theme::radius_2())
-        .border_1()
-        .border_color(t.line_soft)
         .text_size(theme::ui_text(theme::TEXT_2XS_H))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
 }
 
-/// A group's label: spaced capitals, what it holds, then a hairline to the edge.
+/// A group's label: spaced capitals, a hairline, then what it holds at the edge.
 pub(super) fn cap(words: &str, note: Option<String>, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
@@ -120,46 +120,65 @@ pub(super) fn cap(words: &str, note: Option<String>, cx: &App) -> Div {
         .items_center()
         .gap(SPACE_2)
         .child(ui::caps(words, cx))
+        .child(div().flex_1().h(px(1.)).bg(t.line))
         .when_some(note, |it, note| {
             it.child(
-                ui::caps(&note, cx)
-                    .text_color(t.text_disabled)
-                    .font_features(theme::tabular()),
+                div()
+                    .flex_none()
+                    .text_size(theme::ui_text(theme::TEXT_2XS_H))
+                    .text_color(t.text_tertiary)
+                    .font_features(theme::tabular())
+                    .child(note),
             )
         })
-        .child(div().flex_1().h(px(1.)).bg(t.line))
 }
 
-/// Who held a Work in turn, oldest first, each hop by name only.
-pub(super) fn trail(hops: &[BatonHop], cx: &App) -> Div {
+/// Who held a Work in turn, oldest first; with one holder, the groups it passed through.
+pub(super) fn trail(hops: &[BatonHop], cx: &App) -> Option<Div> {
     let t = Tokens::get(cx);
     // Hops the same holder passed to itself read as one; the History fold keeps each.
-    let mut whos: Vec<&Holder> = (hops.iter()).map(|hop| &hop.who).collect();
+    let mut whos: Vec<String> = (hops.iter()).map(|hop| holder_words(&hop.who)).collect();
     whos.dedup();
-    let last = whos.len().saturating_sub(1);
-    div()
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .min_w_0()
-        .text_size(theme::ui_text(theme::TEXT_XS_H))
-        .text_color(t.text_tertiary)
-        .whitespace_nowrap()
-        .children(whos.into_iter().enumerate().flat_map(|(at, who)| {
-            let name = div()
-                .when(at == last, |it| {
-                    it.text_color(t.text_primary)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .child(holder_words(who))
-                .into_any_element();
-            let arrow = (at < last).then(|| {
-                ui::icon(Icon::ArrowRight, 10.)
-                    .text_color(t.text_disabled)
-                    .into_any_element()
-            });
-            std::iter::once(name).chain(arrow)
-        }))
+    let steps = match whos.len() {
+        0 | 1 => {
+            let mut groups: Vec<String> = (hops.first().and_then(|hop| hop.from.clone()))
+                .into_iter()
+                .chain(hops.iter().filter_map(|hop| hop.to.clone()))
+                .collect();
+            groups.dedup();
+            groups
+        }
+        _ => whos,
+    };
+    if steps.is_empty() {
+        return None;
+    }
+    let last = steps.len() - 1;
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(SPACE_1H)
+            .min_w_0()
+            .text_size(theme::ui_text(theme::TEXT_XS_H))
+            .text_color(t.text_tertiary)
+            .whitespace_nowrap()
+            .children(steps.into_iter().enumerate().flat_map(|(at, step)| {
+                let name = div()
+                    .when(at == last, |it| {
+                        it.text_color(t.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .child(step)
+                    .into_any_element();
+                let arrow = (at < last).then(|| {
+                    ui::icon(Icon::ArrowRight, 10.)
+                        .text_color(t.text_disabled)
+                        .into_any_element()
+                });
+                std::iter::once(name).chain(arrow)
+            })),
+    )
 }
 
 /// A muted line of prose, the shape a Work's context takes on cards and in the memo.
@@ -170,6 +189,7 @@ pub(super) fn prose(words: impl Into<gpui_kit::SharedString>, lines: usize, cx: 
         .line_height(theme::ui_text(19.))
         .text_color(t.text_secondary)
         .line_clamp(lines)
+        .text_ellipsis()
         .child(words.into())
 }
 

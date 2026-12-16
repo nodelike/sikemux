@@ -468,6 +468,7 @@ async fn work_check_external_refreshes_pollable_blocker_and_declines_non_pollabl
             }),
             baton_history: vec![BatonHop {
                 actor: "You".to_owned(),
+                agent: false,
                 at: 1_000,
                 summary: "Submitted request".to_owned(),
                 from_group: None,

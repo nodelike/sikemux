@@ -7,7 +7,7 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
-use super::list::{actions, button, check_button, key_id, proof};
+use super::list::{actions, button, check_button, key_id, proof, runs_line};
 use super::model::{WorkItem, WorkState};
 use super::parts::{self, cap};
 use super::Page;
@@ -34,7 +34,6 @@ pub(super) fn memo(
         .flex()
         .flex_col()
         .gap(px(18.))
-        .child(back(&this, cx))
         .child(head(item, cx))
         .child(trail(page, item, &this, cx))
         .children(summary(item, cx))
@@ -70,66 +69,42 @@ pub(super) fn memo(
         .into_any_element()
 }
 
-fn back(this: &WeakEntity<Page>, cx: &App) -> Div {
-    let this = this.clone();
-    div()
-        .flex()
-        .child(
-            button("work-back", t!("Work"), ui::Variant::Ghost)
-                .icon(Icon::ArrowLeft)
-                .tooltip(t!("Back to Work (Esc)"))
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |page, cx| page.back(cx));
-                }),
-        )
-        .text_color(Tokens::get(cx).text_secondary)
-}
-
 fn head(item: &WorkItem, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let words: Vec<&str> = [item.group.as_deref(), item.stage.as_deref()]
+    let pill = parts::holder_pill(&item.requester, cx);
+    let mut meta: Vec<String> = [item.group.clone(), item.stage.clone()]
         .into_iter()
         .flatten()
         .collect();
+    meta.push(match pill {
+        Some(_) => t!("{age} ago", age = ui::time::age(item.since)),
+        None => t!("asked {when}", when = updated(item.since)),
+    });
     div()
         .flex()
         .flex_col()
         .gap(SPACE_2)
         .child(
             div()
-                .flex()
-                .items_start()
-                .gap(SPACE_3)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::ui_text(theme::TEXT_XL))
-                        .line_height(theme::ui_text(26.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(item.title.clone()),
-                )
-                .child(
-                    div()
-                        .pt(px(4.))
-                        .flex()
-                        .gap(SPACE_1H)
-                        .child(parts::state_badge(item, cx))
-                        .children(parts::trust_badge(item.production, cx)),
-                ),
+                .text_size(theme::ui_text(theme::TEXT_XL))
+                .line_height(theme::ui_text(26.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_primary)
+                .child(item.title.clone()),
         )
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(SPACE_2)
                 .text_size(theme::ui_text(theme::TEXT_XS_H))
                 .text_color(t.text_tertiary)
-                .child(t!("Asked by"))
-                .child(parts::holder_pill(&item.requester, cx))
-                .when(!words.is_empty(), |it| it.child(words.join(" · ")))
-                .child(t!("{age} ago", age = ui::time::age(item.since))),
+                .child(parts::state_badge(item, cx))
+                .children(parts::trust_badge(item.production, cx))
+                .when(pill.is_some(), |it| it.child(t!("Asked by")))
+                .children(pill)
+                .child(meta.join(" · ")),
         )
 }
 
@@ -138,18 +113,14 @@ fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
     let t = Tokens::get(cx);
     let toggle = (item.trail.len() > 1).then(|| {
         let this = this.clone();
-        div()
-            .id("work-history")
-            .flex()
-            .items_center()
-            .gap(SPACE_1)
-            .cursor_pointer()
-            .text_size(theme::ui_text(theme::TEXT_XS_H))
-            .text_color(t.text_tertiary)
-            .hover(|it| it.text_color(t.text_secondary))
-            .child(ui::icon(Icon::History, 12.).text_color(t.text_tertiary))
-            .child(t!("History ({count})", count = item.trail.len()))
-            .clicks(move |_, _, cx| {
+        let words = t!("History ({count})", count = item.trail.len());
+        button("work-history", words, ui::Variant::Ghost)
+            .icon(match page.history_open {
+                true => Icon::ChevronDown,
+                false => Icon::History,
+            })
+            .pressed(page.history_open)
+            .on_click(move |_, _, cx| {
                 let _ = this.update(cx, |page, cx| {
                     page.history_open = !page.history_open;
                     cx.notify();
@@ -170,7 +141,7 @@ fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                     .text_size(theme::ui_text(theme::TEXT_XS_H))
                     .child(
                         div()
-                            .w(px(64.))
+                            .w(px(52.))
                             .flex_none()
                             .text_color(t.text_tertiary)
                             .font_features(theme::tabular())
@@ -191,11 +162,14 @@ fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                             .flex_col()
                             .gap(px(2.))
                             .children(hop.note.clone().map(|note| {
-                                div().text_color(t.text_secondary).line_clamp(3).child(note)
+                                div()
+                                    .text_color(t.text_secondary)
+                                    .line_clamp(3)
+                                    .text_ellipsis()
+                                    .child(note)
                             }))
                             .children(
-                                hop.groups
-                                    .clone()
+                                (hop.groups())
                                     .map(|groups| div().text_color(t.text_tertiary).child(groups)),
                             ),
                     )
@@ -207,28 +181,27 @@ fn trail(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                 .flex()
                 .items_center()
                 .gap(SPACE_3)
-                .child(parts::trail(&item.trail, cx))
+                .children(parts::trail(&item.trail, cx))
                 .child(div().flex_1())
-                .children(toggle),
+                .children(toggle.map(|toggle| div().mr(px(-9.)).child(toggle))),
         )
         .children(history)
 }
 
+/// The core's line on where a Work stands; a call's context sits in its state card instead.
 fn summary(item: &WorkItem, cx: &App) -> Option<Div> {
-    let words = item.context.clone().or_else(|| match item.state {
+    let words = match item.state {
         WorkState::NeedsYou => None,
-        _ => Some(item.line.clone()).filter(|line| !line.is_empty()),
-    })?;
+        _ => (item.context.clone())
+            .or_else(|| Some(item.line.clone()).filter(|line| !line.is_empty())),
+    }?;
     Some(
         div()
             .flex()
             .flex_col()
             .gap(SPACE_1)
             .child(ui::meta(
-                t!(
-                    "Live summary · updated {when}",
-                    when = ui::time::ago(item.since)
-                ),
+                t!("Live summary · updated {when}", when = updated(item.since)),
                 cx,
             ))
             .child(parts::prose(words, 12, cx)),
@@ -268,9 +241,12 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
                 )
             }
             _ => (
-                t!("Your call").to_owned(),
+                match item.production {
+                    true => t!("Production gate").to_owned(),
+                    false => t!("Your call").to_owned(),
+                },
                 item.ask.clone(),
-                actions(item, page.proof_open.contains(&item.key), this, cx).child(open),
+                actions(item, page.proof_open.contains(&item.key), open, this, cx),
             ),
         },
         WorkState::Running => (
@@ -311,13 +287,13 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
                         let _ = this.update(cx, |page, cx| page.undrop(task, cx));
                     });
                 (
-                    t!("Dropped {when}", when = ui::time::ago(item.since)),
+                    t!("Dropped {when}", when = updated(item.since)),
                     Some(item.line.clone()).filter(|line| !line.is_empty()),
                     div().flex().gap(SPACE_1H).child(undo).child(open),
                 )
             }
             _ => (
-                t!("Done {when}", when = ui::time::ago(item.since)),
+                t!("Done {when}", when = updated(item.since)),
                 Some(item.line.clone()).filter(|line| !line.is_empty()),
                 div().flex().child(open),
             ),
@@ -352,6 +328,21 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
         })
         .into_iter()
         .flatten();
+    let asking = item.state == WorkState::NeedsYou && item.snoozed_until.is_none();
+    let gate = asking && item.production;
+    let (color, icon) = match gate {
+        true => (t.warn, Icon::ShieldBolt),
+        false => (color, parts::state_icon(item.state)),
+    };
+    let edge = match (asking, gate) {
+        (_, true) => t.warn.opacity(0.35),
+        (true, false) => t.accent.opacity(0.35),
+        _ => t.line_soft,
+    };
+    // A call's context reads above its question, unless it only says the question again.
+    let context = (item.context.clone())
+        .filter(|context| asking && Some(context) != item.ask.as_ref())
+        .map(|context| parts::prose(context, 12, cx));
     div()
         .p(px(16.))
         .flex()
@@ -359,8 +350,8 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
         .gap(SPACE_3)
         .rounded(theme::radius_3())
         .border_1()
-        .border_color(t.line_soft)
-        .bg(t.surface_raised)
+        .border_color(edge)
+        .bg(t.surface)
         .child(
             div()
                 .flex()
@@ -369,9 +360,10 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
                 .text_size(theme::ui_text(theme::TEXT_SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
-                .child(ui::icon(parts::state_icon(item.state), 13.).text_color(color))
+                .child(ui::icon(icon, 13.).text_color(color))
                 .child(heading),
         )
+        .children(context)
         .children(body.map(|body| {
             div()
                 .text_size(theme::ui_text(theme::TEXT_MD))
@@ -380,24 +372,23 @@ fn state_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
                 .child(body)
         }))
         .children(choices)
-        .children(item.runs.clone().map(|runs| {
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .text_size(theme::ui_text(theme::TEXT_XS_H))
-                .text_color(t.warn)
-                .child(ui::icon(Icon::ShieldBolt, 12.).text_color(t.warn))
-                .child(t!("Runs on yes: {what}", what = runs))
-        }))
+        .children(runs_line(item, cx))
         .child(buttons)
+}
+
+/// How long ago `at` was, `just now` inside a minute.
+fn updated(at: u64) -> String {
+    match ui::time::now_ms().saturating_sub(at) < 60_000 {
+        true => t!("just now").to_owned(),
+        false => ui::time::ago(at),
+    }
 }
 
 /// When the core last looked outside, and when it looks next.
 fn blocker_note(item: &WorkItem, cx: &App) -> Option<Div> {
     let blocker = item.blocker.as_ref()?;
     let words = match (blocker.last_checked_at, blocker.next_check_at) {
-        (Some(last), _) => t!("Checked {when}", when = ui::time::ago(last)),
+        (Some(last), _) => t!("Checked {when}", when = updated(last)),
         (None, Some(next)) => t!("Next check {time}", time = ui::time::clock(next)),
         (None, None) => t!("Waiting {age}", age = ui::time::age(blocker.since)),
     };

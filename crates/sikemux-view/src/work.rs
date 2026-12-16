@@ -116,6 +116,9 @@ impl QuietRadarCounts {
 #[serde(rename_all = "camelCase")]
 pub struct BatonHop {
     pub actor: String,
+    /// Whether the actor is an agent, which surfaces fold into one "Agents".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
     pub at: u64,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +174,9 @@ pub struct WorkStreamItem {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
+    /// Whether the requester is an agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requester_agent: bool,
     #[serde(default)]
     pub trust_tier: WorkTrustTier,
     /// Optional org-defined free-form group label (never a hardcoded enum).

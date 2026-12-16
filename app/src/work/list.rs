@@ -2,7 +2,7 @@
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
 };
 
@@ -59,11 +59,18 @@ pub(super) fn key_id(key: &str) -> String {
 fn needs_you(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let note = (board.needs_you.iter().map(|item| item.since).min()).map(|oldest| {
-        t!(
-            "{count} · oldest {age}",
-            count = board.needs_you.len(),
-            age = ui::time::age(oldest)
-        )
+        let count = match board.needs_you.len() {
+            1 => t!("1 call").to_owned(),
+            count => t!("{count} calls", count = count),
+        };
+        match ui::time::now_ms().saturating_sub(oldest) < 60_000 {
+            true => count,
+            false => t!(
+                "{count} · oldest {age}",
+                count = count,
+                age = ui::time::age(oldest)
+            ),
+        }
     });
     let head = cap(t!("Needs you"), note, cx);
     if board.needs_you.is_empty() {
@@ -93,7 +100,7 @@ fn needs_you(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) 
             .into_any_element();
     }
     let cards = (board.needs_you.iter().take(CARDS)).map(|item| card(page, item, this, cx));
-    let rest = (board.needs_you.iter().skip(CARDS)).map(|item| row(item, this, cx));
+    let rest = (board.needs_you.iter().skip(CARDS)).map(|item| row(item, this, None, cx));
     div()
         .child(head)
         .child(
@@ -130,21 +137,25 @@ fn card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> AnyE
         .hover(|it| it.text_color(t.accent))
         .child(item.title.clone())
         .clicks(opens.clone());
-    let meta = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .min_w_0()
-        .child(parts::holder_pill(&item.requester, cx))
-        .children(context_words(item).map(|words| {
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(theme::ui_text(theme::TEXT_XS_H))
-                .text_color(t.text_tertiary)
-                .child(words)
-        }));
-    let why = (item.context.clone()).map(|context| parts::prose(context, 2, cx));
+    let pill = parts::holder_pill(&item.requester, cx);
+    let words = context_words(item);
+    let meta = (pill.is_some() || words.is_some()).then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .min_w_0()
+            .children(pill)
+            .children(words.map(|words| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::ui_text(theme::TEXT_XS_H))
+                    .text_color(t.text_tertiary)
+                    .child(words)
+            }))
+    });
+    let why = (item.context.clone()).map(|context| parts::prose(context, 4, cx));
     let ask = (item.ask.clone())
         .filter(|ask| Some(ask) != item.context.as_ref() && *ask != item.title)
         .map(|ask| {
@@ -153,9 +164,11 @@ fn card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> AnyE
                 .line_height(theme::ui_text(19.))
                 .text_color(t.text_primary)
                 .line_clamp(2)
+                .text_ellipsis()
                 .child(ask)
         });
     let proof_open = page.proof_open.contains(&item.key);
+    let open = button(&format!("{id}-open"), t!("Open ›"), ui::Variant::Ghost).on_click(opens);
     div()
         .p(px(14.))
         .flex()
@@ -174,10 +187,11 @@ fn card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> AnyE
                 .children(parts::trust_badge(item.production, cx))
                 .child(parts::age(item.since, cx)),
         )
-        .child(meta)
+        .children(meta)
         .children(why)
         .children(ask)
-        .child(actions(item, proof_open, this, cx))
+        .children(runs_line(item, cx))
+        .child(actions(item, proof_open, open, this, cx))
         .when(proof_open, |it| it.child(proof(item, cx)))
         .into_any_element()
 }
@@ -191,40 +205,92 @@ fn context_words(item: &WorkItem) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" · "))
 }
 
-/// The one-tap row: each choice, else Answer, then Snooze, the proof fold and Open.
-pub(super) fn actions(item: &WorkItem, proof_open: bool, this: &WeakEntity<Page>, cx: &App) -> Div {
+/// What a yes sets off outside, said before the buttons that give it.
+pub(super) fn runs_line(item: &WorkItem, cx: &App) -> Option<Div> {
+    let t = Tokens::get(cx);
+    item.runs.clone().map(|runs| {
+        div()
+            .flex()
+            .items_start()
+            .gap(SPACE_1H)
+            .text_size(theme::ui_text(theme::TEXT_XS_H))
+            .line_height(theme::ui_text(17.))
+            .text_color(t.warn)
+            .child(
+                ui::icon(Icon::ShieldBolt, 12.)
+                    .mt(px(2.))
+                    .flex_none()
+                    .text_color(t.warn),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(t!("Runs on yes: {what}", what = runs)),
+            )
+    })
+}
+
+/// The choices on a line of their own, then the quiet ones: Snooze, the proof fold, and `open`.
+pub(super) fn actions(
+    item: &WorkItem,
+    proof_open: bool,
+    open: ui::Button,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     let id = key_id(&item.key);
-    let mut row = div().flex().flex_wrap().items_center().gap(SPACE_1H);
+    let mut choices = div().flex().flex_wrap().items_center().gap(SPACE_1H);
     if item.choices.is_empty() {
         let (this, key) = (this.clone(), item.key.clone());
-        row = row.child(
-            button(&format!("{id}-answer"), t!("Answer"), ui::Variant::Primary).on_click(
-                move |_, window, cx| {
-                    let _ = this.update(cx, |page, cx| page.show(key.clone(), window, cx));
-                },
+        choices = choices.child(
+            div().flex_1().child(
+                button(&format!("{id}-answer"), t!("Answer"), ui::Variant::Outline)
+                    .wide()
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |page, cx| page.show(key.clone(), window, cx));
+                    }),
             ),
         );
     }
+    // With no pick, a Production gate's first choice is its yes.
+    let gate = (item.production && !item.choices.iter().any(|choice| choice.picked)).then_some(0);
     for (at, choice) in item.choices.iter().enumerate() {
-        let variant = match at {
-            0 => ui::Variant::Primary,
-            _ => ui::Variant::Outline,
+        let yes = gate == Some(at);
+        let variant = match choice.picked || yes {
+            true => ui::Variant::Primary,
+            false => ui::Variant::Outline,
         };
         let (this, chosen, option) = (this.clone(), item.clone(), choice.id.clone());
-        let mut tap = button(&format!("{id}-pick-{at}"), choice.label.clone(), variant).on_click(
-            move |_, window, cx| {
+        let mut tap = button(&format!("{id}-pick-{at}"), choice.label.clone(), variant)
+            .wide()
+            .on_click(move |_, window, cx| {
                 let _ = this.update(cx, |page, cx| page.choose(&chosen, &option, window, cx));
-            },
-        );
+            });
+        if yes || (choice.picked && item.production) {
+            tap = tap.icon(Icon::ShieldBolt);
+        }
+        if choice.picked {
+            tap = tap.trail(
+                div()
+                    .px(px(4.))
+                    .rounded(px(3.))
+                    .bg(t.on_accent.opacity(0.18))
+                    .text_size(theme::ui_text(theme::TEXT_3XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t!("Pick")),
+            );
+        }
         if let Some(detail) = &choice.detail {
             tap = tap.tooltip(detail.clone());
         }
-        row = row.child(tap);
+        choices = choices.child(div().flex_1().min_w(px(96.)).child(tap));
     }
+    let mut quiet = div().ml(px(-9.)).flex().items_center().gap(SPACE_1);
     if let Some(call) = &item.call {
         let (this, call) = (this.clone(), call.clone());
-        row = row.child(
+        quiet = quiet.child(
             button(&format!("{id}-snooze"), t!("Snooze"), ui::Variant::Ghost)
                 .icon(Icon::Clock)
                 .on_click(move |_, _, cx| {
@@ -235,7 +301,7 @@ pub(super) fn actions(item: &WorkItem, proof_open: bool, this: &WeakEntity<Page>
     if !item.proof.is_empty() {
         let (this, key) = (this.clone(), item.key.clone());
         let words = t!("Proof ({count})", count = item.proof.len());
-        row = row.child(
+        quiet = quiet.child(
             button(&format!("{id}-proof"), words, ui::Variant::Ghost)
                 .icon(match proof_open {
                     true => Icon::ChevronDown,
@@ -247,18 +313,12 @@ pub(super) fn actions(item: &WorkItem, proof_open: bool, this: &WeakEntity<Page>
                 }),
         );
     }
-    row.child(div().flex_1())
-        .when_some(item.runs.clone(), |row, runs| {
-            row.child(
-                div()
-                    .min_w_0()
-                    .max_w(relative(0.4))
-                    .truncate()
-                    .text_size(theme::ui_text(theme::TEXT_2XS_H))
-                    .text_color(t.text_tertiary)
-                    .child(t!("Runs on yes: {what}", what = runs)),
-            )
-        })
+    div()
+        .flex()
+        .flex_col()
+        .gap(SPACE_1H)
+        .child(choices)
+        .child(quiet.child(div().ml_auto().mr(px(-9.)).child(open)))
 }
 
 pub(super) fn button(id: &str, label: impl Into<SharedString>, variant: ui::Variant) -> ui::Button {
@@ -296,107 +356,120 @@ pub(super) fn proof(item: &WorkItem, cx: &App) -> Div {
         }))
 }
 
-/// One Work on one line: its state's mark, title, what it says, who holds it and since when.
-fn row(item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> AnyElement {
+/// One Work in two lines: its mark, title and age, then what it says and any button it carries.
+fn row(
+    item: &WorkItem,
+    this: &WeakEntity<Page>,
+    trailing: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
     let t = Tokens::get(cx);
     let (this, key) = (this.clone(), item.key.clone());
     let color = parts::state_color(item.state, t);
     let holder = item
         .holder()
         .filter(|holder| matches!(holder, super::model::Holder::Person(_)));
-    div()
-        .id(SharedString::from(format!(
-            "work-row-{}",
-            key_id(&item.key)
-        )))
-        .h(px(30.))
-        .px(px(6.))
+    let title = div()
         .flex()
         .items_center()
         .gap(px(9.))
-        .rounded(px(5.))
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .hover(|it| it.bg(t.surface_hover))
-        .text_size(theme::ui_text(theme::TEXT_SM))
         .child(ui::icon(parts::state_icon(item.state), 12.).text_color(color))
-        .child(
-            div()
-                .min_w_0()
-                .max_w(relative(0.58))
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(item.title.clone()),
-        )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(t.text_tertiary)
-                .child(item.line.clone()),
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .child(item.title.clone()),
         )
         .children(parts::trust_badge(item.production, cx))
-        .children(holder.map(|holder| parts::holder_pill(holder, cx)))
-        .child(
-            parts::age(item.since, cx)
-                .min_w(px(26.))
-                .flex()
-                .justify_end(),
-        )
+        .children(holder.and_then(|holder| parts::holder_pill(holder, cx)))
+        .child(parts::age(item.since, cx));
+    let said = (!item.line.is_empty()).then(|| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(theme::ui_text(theme::TEXT_XS_H))
+            .text_color(t.text_tertiary)
+            .child(item.line.clone())
+    });
+    let second = (said.is_some() || trailing.is_some()).then(|| {
+        div()
+            .pl(px(21.))
+            .min_h(px(18.))
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .children(said)
+            .when(trailing.is_some(), |it| {
+                it.child(div().flex_1())
+                    .children(trailing.map(|trailing| div().flex_none().child(trailing)))
+            })
+    });
+    div()
+        .id(SharedString::from(format!(
+            "work-row-{}",
+            key_id(&item.key)
+        )))
+        .py(px(5.))
+        .px(px(6.))
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .rounded(px(5.))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|it| it.bg(t.surface_hover))
+        .text_size(theme::ui_text(theme::TEXT_SM))
+        .child(title)
+        .children(second)
         .clicks(move |_, window, cx| {
             let _ = this.update(cx, |page, cx| page.show(key.clone(), window, cx));
         })
         .into_any_element()
 }
 
+/// A fold's switch: quiet words that open what sits under them.
+fn fold(id: &str, words: String, icon: Icon, open: bool) -> ui::Button {
+    button(id, words, ui::Variant::Ghost)
+        .icon(match open {
+            true => Icon::ChevronDown,
+            false => icon,
+        })
+        .pressed(open)
+}
+
 fn snoozed(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
     let toggle = {
         let this = this.clone();
-        div()
-            .id("work-snoozed")
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .cursor_pointer()
-            .text_size(theme::ui_text(theme::TEXT_XS_H))
-            .text_color(t.text_tertiary)
-            .hover(|it| it.text_color(t.text_secondary))
-            .child(
-                ui::icon(
-                    match page.snoozed_open {
-                        true => Icon::ChevronDown,
-                        false => Icon::Clock,
-                    },
-                    12.,
-                )
-                .text_color(t.text_tertiary),
-            )
-            .child(t!("{count} snoozed", count = board.snoozed.len()))
-            .clicks(move |_, _, cx| {
-                let _ = this.update(cx, |page, cx| {
-                    page.snoozed_open = !page.snoozed_open;
-                    cx.notify();
-                });
-            })
+        fold(
+            "work-snoozed",
+            t!("{count} snoozed", count = board.snoozed.len()),
+            Icon::Clock,
+            page.snoozed_open,
+        )
+        .on_click(move |_, _, cx| {
+            let _ = this.update(cx, |page, cx| {
+                page.snoozed_open = !page.snoozed_open;
+                cx.notify();
+            });
+        })
     };
     let rows = (board.snoozed.iter())
         .filter(|_| page.snoozed_open)
         .map(|item| {
             let Some(call) = &item.call else {
-                return row(item, this, cx);
+                return row(item, this, None, cx);
             };
             let (wake_this, call) = (this.clone(), call.clone());
             let until =
                 (item.snoozed_until).map(|until| t!("until {time}", time = ui::time::clock(until)));
-            div()
+            let wake = div()
                 .flex()
                 .items_center()
                 .gap(SPACE_2)
-                .child(div().flex_1().min_w_0().child(row(item, this, cx)))
                 .children(until.map(|until| ui::meta(until, cx)))
                 .child(
                     button(
@@ -406,90 +479,73 @@ fn snoozed(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) ->
                     )
                     .icon(Icon::Bell)
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         let _ = wake_this.update(cx, |page, cx| page.wake(&call, cx));
                     }),
                 )
-                .into_any_element()
+                .into_any_element();
+            row(item, this, Some(wake), cx)
         });
     div()
         .mt(px(-14.))
-        .child(toggle)
+        .child(div().ml(px(-9.)).flex().child(toggle))
         .child(div().mx(px(-6.)).children(rows))
         .into_any_element()
 }
 
-/// One line of counts; a count unfolds its Work beneath, and again folds it away.
+/// The counts that have anything in them; a count unfolds its Work beneath, and again folds it.
 fn radar(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
-    let buckets = BUCKETS.iter().enumerate().map(|(at, &state)| {
+    let open = page.open_bucket(board);
+    let buckets = (BUCKETS.iter()).filter_map(|&state| {
         let count = board.count(state);
-        let chosen = page.bucket == Some(state);
+        if count == 0 {
+            return None;
+        }
+        let chosen = open == Some(state);
         let this = this.clone();
-        let words = div()
-            .id(SharedString::from(format!("work-radar-{state:?}")))
-            .h(px(22.))
-            .px(SPACE_1H)
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .rounded(theme::radius_2())
-            .text_color(t.text_tertiary)
-            .when(chosen, |it| {
-                it.bg(t.surface_chosen).text_color(t.text_primary)
-            })
-            .when(count > 0, |it| {
-                it.cursor_pointer()
-                    .hover(|it| it.text_color(t.text_primary))
-                    .clicks(move |_, _, cx| {
-                        let _ = this.update(cx, |page, cx| page.pick_bucket(state, cx));
-                    })
-            })
-            .child(parts::bucket_words(state))
-            .child(
+        Some(
+            button(
+                &format!("work-radar-{state:?}"),
+                parts::bucket_words(state),
+                ui::Variant::Ghost,
+            )
+            .pressed(chosen)
+            .trail(
                 div()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(match count {
-                        0 => t.text_disabled,
-                        _ => parts::state_color(state, t),
-                    })
+                    .text_color(parts::state_color(state, t))
                     .font_features(theme::tabular())
                     .child(count.to_string()),
-            );
-        let dot = (at > 0).then(|| div().text_color(t.text_disabled).child("·"));
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_1)
-            .children(dot)
-            .child(words)
+            )
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| page.pick_bucket(state, open, cx));
+            }),
+        )
     });
     let strip = div()
-        .min_h(px(26.))
+        .mt(px(6.))
+        .ml(px(-9.))
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(SPACE_2)
-        .whitespace_nowrap()
-        .text_size(theme::ui_text(theme::TEXT_XS_H))
-        .child(ui::caps(t!("Quiet radar"), cx))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(SPACE_1)
-                .children(buckets),
-        )
-        .children(dropped_toggle(page, board, this, cx))
-        .child(div().flex_1().h(px(1.)).bg(t.line));
+        .gap_x(SPACE_3)
+        .gap_y(SPACE_1)
+        .children(buckets)
+        .children(dropped_toggle(page, board, this));
     let dropped = (page.dropped_open).then(|| {
         div()
             .mt(px(6.))
             .mx(px(-6.))
             .children(board.dropped.iter().map(|item| dropped_row(item, this, cx)))
     });
-    let Some(state) = page.bucket else {
-        return div().child(strip).children(dropped).into_any_element();
+    let label = cap(t!("Quiet radar"), None, cx);
+    let Some(state) = open else {
+        return div()
+            .child(label)
+            .child(strip)
+            .children(dropped)
+            .into_any_element();
     };
     let all: Vec<&WorkItem> = board.in_state(state).collect();
     let shown = match page.unfolded.contains(&state) {
@@ -498,25 +554,22 @@ fn radar(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) -> A
     };
     let more = (all.len() > shown).then(|| {
         let this = this.clone();
-        div()
-            .id("work-radar-more")
-            .h(px(26.))
-            .px(px(6.))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .text_size(theme::ui_text(theme::TEXT_XS_H))
-            .text_color(t.text_tertiary)
-            .hover(|it| it.text_color(t.text_secondary))
-            .child(t!("Show {count} more", count = all.len() - shown))
-            .clicks(move |_, _, cx| {
+        div().ml(px(-3.)).flex().child(
+            button(
+                "work-radar-more",
+                t!("Show {count} more", count = all.len() - shown),
+                ui::Variant::Ghost,
+            )
+            .on_click(move |_, _, cx| {
                 let _ = this.update(cx, |page, cx| {
                     page.unfolded.insert(state);
                     cx.notify();
                 });
-            })
+            }),
+        )
     });
     div()
+        .child(label)
         .child(strip)
         .child(
             div()
@@ -537,16 +590,9 @@ fn bucket_row(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -
         .blocker
         .as_ref()
         .is_some_and(|blocker| blocker.can_check_now);
-    if item.state != WorkState::BlockedExternal || !checkable {
-        return row(item, this, cx);
-    }
-    div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(div().flex_1().min_w_0().child(row(item, this, cx)))
-        .child(check_button(page, item, this))
-        .into_any_element()
+    let check = (item.state == WorkState::BlockedExternal && checkable)
+        .then(|| check_button(page, item, this).into_any_element());
+    row(item, this, check, cx)
 }
 
 /// Asks the core to look at an outside wait now; reads Checking until it answers.
@@ -565,73 +611,47 @@ pub(super) fn check_button(page: &Page, item: &WorkItem, this: &WeakEntity<Page>
     .icon(Icon::Refresh)
     .pressed(checking)
     .on_click(move |_, _, cx| {
+        cx.stop_propagation();
         let _ = this.update(cx, |page, cx| page.check_now(&work, cx));
     })
 }
 
-/// Today's drops, quiet beside the radar until opened.
-fn dropped_toggle(
-    page: &Page,
-    board: &WorkBoard,
-    this: &WeakEntity<Page>,
-    cx: &App,
-) -> Option<Div> {
+/// Today's drops, quiet beside the radar's counts until opened.
+fn dropped_toggle(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>) -> Option<ui::Button> {
     if board.dropped.is_empty() {
         return None;
     }
-    let t = Tokens::get(cx);
     let this = this.clone();
     Some(
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_1)
-            .child(div().text_color(t.text_disabled).child("·"))
-            .child(
-                div()
-                    .id("work-dropped")
-                    .h(px(22.))
-                    .px(SPACE_1H)
-                    .flex()
-                    .items_center()
-                    .rounded(theme::radius_2())
-                    .cursor_pointer()
-                    .text_color(t.text_disabled)
-                    .hover(|it| it.text_color(t.text_secondary))
-                    .when(page.dropped_open, |it| {
-                        it.bg(t.surface_chosen).text_color(t.text_primary)
-                    })
-                    .child(t!("{count} dropped", count = board.dropped.len()))
-                    .clicks(move |_, _, cx| {
-                        let _ = this.update(cx, |page, cx| {
-                            page.dropped_open = !page.dropped_open;
-                            cx.notify();
-                        });
-                    }),
-            ),
+        fold(
+            "work-dropped",
+            t!("{count} dropped", count = board.dropped.len()),
+            Icon::Undo,
+            page.dropped_open,
+        )
+        .on_click(move |_, _, cx| {
+            let _ = this.update(cx, |page, cx| {
+                page.dropped_open = !page.dropped_open;
+                cx.notify();
+            });
+        }),
     )
 }
 
 fn dropped_row(item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> AnyElement {
-    let Some(task) = item.task else {
-        return row(item, this, cx);
-    };
-    let this = this.clone();
-    div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(div().flex_1().min_w_0().child(row(item, &this, cx)))
-        .child(
-            button(
-                &format!("{}-undrop", key_id(&item.key)),
-                t!("Undo"),
-                ui::Variant::Ghost,
-            )
-            .icon(Icon::Undo)
-            .on_click(move |_, _, cx| {
-                let _ = this.update(cx, |page, cx| page.undrop(task, cx));
-            }),
+    let undo = item.task.map(|task| {
+        let this = this.clone();
+        button(
+            &format!("{}-undrop", key_id(&item.key)),
+            t!("Undo"),
+            ui::Variant::Ghost,
         )
+        .icon(Icon::Undo)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = this.update(cx, |page, cx| page.undrop(task, cx));
+        })
         .into_any_element()
+    });
+    row(item, this, undo, cx)
 }
