@@ -89,7 +89,7 @@ fn teammate_hint(names: &[String]) -> String {
 }
 
 /// The button, while the board is shared or there is an org to share it with, at the right of
-/// agent `agent`'s Tasks bar, its label shortened to the room the counts leave it.
+/// agent `agent`'s Tasks bar, its label shortened to the room it has.
 pub(crate) fn button(
     bench: &Workbench,
     agent: &str,

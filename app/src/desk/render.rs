@@ -1850,8 +1850,25 @@ fn calls_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
         .into_any_element()
 }
 
+/// The Work page of `agent`'s desk, made the first time it is wanted.
+fn work_page(
+    bench: &Workbench,
+    agent: &str,
+    cx: &mut Context<Workbench>,
+) -> Entity<crate::work::Page> {
+    if let Some(page) = bench.desks.read(cx).work_pages.get(agent) {
+        return page.clone();
+    }
+    let page = crate::work::Page::new(agent, cx);
+    bench.desks.update(cx, |desks, _| {
+        desks.work_pages.insert(agent.to_owned(), page.clone());
+    });
+    page
+}
+
 fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyElement {
     let sheet = crate::task_sheet::sheet_over(bench, cx);
+    let page = work_page(bench, agent, cx);
     div()
         .relative()
         .flex_1()
@@ -1861,15 +1878,9 @@ fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
         .child(
             second_row(cx)
                 .pl(SPACE_2)
-                .child(crate::task_list::counts(bench, agent, cx))
                 .children(crate::task_share::button(bench, agent, cx)),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(crate::task_list::body(bench, agent, cx)),
-        )
+        .child(div().flex_1().min_h_0().child(page))
         .children(sheet)
         .into_any_element()
 }

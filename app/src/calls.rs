@@ -35,7 +35,7 @@ mod popover;
 mod prose;
 pub(crate) mod reply;
 use card::*;
-pub(crate) use page::{composer_column, project_of, waiting_on_desk, Foot, Page};
+pub(crate) use page::{composer_column, next_deck_until, project_of, waiting_on_desk, Foot, Page};
 pub(crate) use popover::chip;
 pub use popover::InChat;
 use popover::*;
@@ -485,7 +485,7 @@ fn waits(call: &PersonCall, agent: &str) -> bool {
     call.asker.agent_id == agent || call.joined.iter().any(|joined| joined.agent_id == agent)
 }
 
-fn settled_at(call: &PersonCall) -> u64 {
+pub(crate) fn settled_at(call: &PersonCall) -> u64 {
     (call.outcome.as_ref().map(|outcome| outcome.at))
         .or(call.answer.as_ref().map(|answer| answer.at))
         .unwrap_or(call.raised_at)

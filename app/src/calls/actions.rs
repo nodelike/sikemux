@@ -291,7 +291,9 @@ impl Workbench {
         let closed: Vec<String> = (self.chats.replies.keys())
             .filter(|owner| match reply::About::of(owner) {
                 Some(reply::About::Call(id)) => !open.contains(id),
-                Some(reply::About::Page { agent, .. }) => self.agent_by_id(agent).is_none(),
+                Some(reply::About::Page { agent, .. } | reply::About::Work { agent, .. }) => {
+                    self.agent_by_id(agent).is_none()
+                }
                 None => true,
             })
             .cloned()

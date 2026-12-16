@@ -68,6 +68,8 @@ pub struct Desks {
     call_pages: HashMap<String, Entity<crate::calls::Page>>,
     /// The composer over each desk's artifacts, made the first time one shows.
     page_feet: HashMap<String, Entity<crate::calls::Foot>>,
+    /// Each desk's Work page, made the first time the desk shows its tasks.
+    pub(crate) work_pages: HashMap<String, Entity<crate::work::Page>>,
     pub(crate) task_views: HashMap<String, crate::task_list::View>,
     /// The agents in the view as last heard, so those that leave it are let go.
     present: HashSet<String>,
@@ -462,6 +464,7 @@ impl Desks {
             kinds: HashMap::new(),
             call_pages: HashMap::new(),
             page_feet: HashMap::new(),
+            work_pages: HashMap::new(),
             task_views: HashMap::new(),
             present: HashSet::new(),
             awaited: HashMap::new(),
@@ -536,6 +539,9 @@ impl Desks {
         for page in self.call_pages.values() {
             page.update(cx, |_, cx| cx.notify());
         }
+        for page in self.work_pages.values() {
+            page.update(cx, |_, cx| cx.notify());
+        }
         self.redraw_page_feet(cx);
     }
 
@@ -567,6 +573,7 @@ impl Desks {
         self.kinds.remove(agent);
         self.call_pages.remove(agent);
         self.page_feet.remove(agent);
+        self.work_pages.remove(agent);
         self.task_views.remove(agent);
         if let Some(items) = self.items.remove(agent) {
             for item in items {

@@ -11,6 +11,7 @@ mod story;
 mod work;
 
 pub(super) use chat_rows::{chat_fold, chat_row, RowFrame};
+pub(crate) use snooze::next_deck_until;
 pub(super) use work::{work_files, work_stands, work_tag};
 
 use std::rc::Rc;
@@ -23,7 +24,7 @@ use super::*;
 use actions::{deck_actions, names_simulator};
 use header::{carousel_arrow, detail_header, list_header};
 use queue::queue_list;
-use snooze::{next_deck_until, snooze_dropdown};
+use snooze::snooze_dropdown;
 use story::story_card;
 
 const ARTIFACT_FOOT_WIDTH: f32 = 720.;
