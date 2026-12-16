@@ -466,21 +466,31 @@ impl Lines {
     /// The next message, skipping lines that are not one, with what is wrong
     /// with them. None once the agent's output has closed.
     pub async fn next<M: DeserializeOwned>(&mut self) -> Option<M> {
+        self.next_with(|line| match serde_json::from_slice(line) {
+            Ok(message) => Some(message),
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: an agent wrote a line Sikemux cannot read ({error}): {}",
+                    String::from_utf8_lossy(line)
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                );
+                None
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn next_with<M>(&mut self, parse: impl Fn(&[u8]) -> Option<M>) -> Option<M> {
         loop {
             while let Some(line) = self.take_line() {
                 let trimmed = line.trim_ascii();
                 if trimmed.is_empty() {
                     continue;
                 }
-                match serde_json::from_slice(trimmed) {
-                    Ok(message) => return Some(message),
-                    Err(error) => eprintln!(
-                        "sikemux core: an agent wrote a line Sikemux cannot read ({error}): {}",
-                        String::from_utf8_lossy(trimmed)
-                            .chars()
-                            .take(200)
-                            .collect::<String>()
-                    ),
+                if let Some(message) = parse(trimmed) {
+                    return Some(message);
                 }
             }
             if self.closed {

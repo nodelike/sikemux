@@ -1,4 +1,4 @@
-//! A stand-in for `opencode serve --stdio` in tests: it serves just enough of OpenCode's HTTP
+//! A stand-in for `opencode serve` in tests: it serves just enough of OpenCode's HTTP
 //! API and event stream for the core to open a session, prompt it, stop it, answer what it
 //! asks and pick its model. It prints where it listens, as OpenCode does, and leaves once its
 //! input closes.
@@ -642,7 +642,7 @@ fn main() -> std::io::Result<()> {
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
-    println!("{}", json!({ "url": format!("http://127.0.0.1:{port}") }));
+    println!("server listening on http://127.0.0.1:{port}");
     let _ = std::io::stdout().flush();
     let fake = Arc::new(Fake {
         password,
