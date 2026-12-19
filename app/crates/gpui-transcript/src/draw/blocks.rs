@@ -2,9 +2,9 @@ use std::ops::Range;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, img, px, relative, AnyElement, App, Div, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, TextAlign,
-    Window,
+    div, img, px, relative, AnyElement, App, Div, Font, FontWeight, ImageSource,
+    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, TextAlign, TextRun, Window,
 };
 use gpui_clicks::Clicks;
 
@@ -441,6 +441,14 @@ impl Draw<'_> {
 
     fn list(&mut self, node: &Node, window: &mut Window, cx: &mut App) -> AnyElement {
         let style = &*self.on.style;
+        let visible: Vec<&Node> = node
+            .children
+            .iter()
+            .filter(|item| item.has_visible_content())
+            .collect();
+        if visible.is_empty() {
+            return div().into_any_element();
+        }
         let bullet = match self.depth % 3 {
             0 => "•",
             1 => "◦",
@@ -451,11 +459,10 @@ impl Draw<'_> {
             0 => style.accent,
             _ => style.ink_dim,
         };
+        let marker_width = list_marker_width(node, visible.len(), style, window);
         self.depth += 1;
-        let items: Vec<_> = node
-            .children
-            .iter()
-            .filter(|item| item.has_visible_content())
+        let items: Vec<_> = visible
+            .into_iter()
             .enumerate()
             .map(|(ix, item)| {
                 let marker = match (&item.kind, &node.kind) {
@@ -481,11 +488,13 @@ impl Draw<'_> {
                         .line_height(style.text_size * style.line_height)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(style.accent)
+                        .whitespace_nowrap()
                         .child(format!("{:02}", start + ix as u64))
                         .into_any_element(),
                     (_, Kind::Numbers(start)) => div()
                         .text_right()
                         .pr(px(6.))
+                        .whitespace_nowrap()
                         .child(format!("{}.", start + ix as u64))
                         .into_any_element(),
                     _ if editorial => div()
@@ -496,18 +505,15 @@ impl Draw<'_> {
                     _ => div().pl(px(6.)).child(bullet).into_any_element(),
                 };
                 match self.on.style.reply.is_some() && !self.quoting {
-                    true => self.item(item, marker, window, cx),
+                    true => self.item(item, marker, marker_width, window, cx),
                     false => {
                         let content = self.flow(item, window, cx);
-                        marked(Some(marker), content)
+                        marked(Some(marker), content, marker_width)
                     }
                 }
             })
             .collect();
         self.depth -= 1;
-        if items.is_empty() {
-            return div().into_any_element();
-        }
         div()
             .flex()
             .flex_col()
@@ -522,6 +528,7 @@ impl Draw<'_> {
         &mut self,
         item: &Node,
         marker: AnyElement,
+        marker_width: Pixels,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -537,7 +544,7 @@ impl Draw<'_> {
                     let pieces = item.flow().get(pieces).unwrap_or_default();
                     let marker = marker.take();
                     let draw = move |draw: &mut Self, window: &mut Window, cx: &mut App| {
-                        marked(marker, draw.pieces(item, pieces, window, cx))
+                        marked(marker, draw.pieces(item, pieces, window, cx), marker_width)
                     };
                     match part {
                         true => {
@@ -552,7 +559,7 @@ impl Draw<'_> {
                         continue;
                     };
                     let content = self.block(list, ix, window, cx);
-                    marked(marker.take(), content)
+                    marked(marker.take(), content, marker_width)
                 }
             };
             drawn.push(element);
@@ -803,11 +810,50 @@ fn button_slot() -> Div {
     div().flex_1().flex().items_center().justify_end()
 }
 
+fn list_marker_width(node: &Node, visible_count: usize, style: &Style, window: &Window) -> Pixels {
+    let base = px(22.);
+    let Kind::Numbers(start) = &node.kind else {
+        return base;
+    };
+    let last = start + visible_count.saturating_sub(1) as u64;
+    let (sample, size, font) = if style.editorial {
+        let digits = format!("{last:02}").len();
+        (
+            "8".repeat(digits),
+            style.code_size * 0.88,
+            Font {
+                weight: FontWeight::MEDIUM,
+                ..style.mono.clone()
+            },
+        )
+    } else {
+        let digits = last.to_string().len();
+        (
+            format!("{}.", "8".repeat(digits)),
+            style.text_size,
+            window.text_style().font(),
+        )
+    };
+    let run = TextRun {
+        len: sample.len(),
+        font,
+        color: style.ink,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let measured = window
+        .text_system()
+        .layout_line(&sample, size, &[run], None)
+        .width;
+    base.max(measured.ceil() + px(8.))
+}
+
 /// A list item's content beside its marker, or set in under the marker of the stretch above.
-fn marked(marker: Option<AnyElement>, content: AnyElement) -> AnyElement {
+fn marked(marker: Option<AnyElement>, content: AnyElement, marker_width: Pixels) -> AnyElement {
     div()
         .flex()
-        .child(div().w(px(22.)).flex_none().children(marker))
+        .child(div().w(marker_width).flex_none().children(marker))
         .child(div().flex_1().min_w_0().child(content))
         .into_any_element()
 }
