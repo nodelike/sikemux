@@ -285,6 +285,7 @@ const PHONE_ICONS = [
   "IconMenu",
   "IconMerge",
   "IconMessage",
+  "IconMic",
   "IconMore",
   "IconMonitor",
   "IconMoreVertical",
