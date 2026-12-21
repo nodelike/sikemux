@@ -692,6 +692,8 @@ impl Chats {
             streamed_at: AtomicU64::new(0),
             seen_mem_rev: AtomicU64::new(0),
             open_tools: Mutex::default(),
+            #[cfg(test)]
+            network_retry_policy: Mutex::new(None),
             wanted: tokio::sync::Notify::new(),
             person_came: tokio::sync::Notify::new(),
             answering: Mutex::new(None),

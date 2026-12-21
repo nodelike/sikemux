@@ -28,6 +28,8 @@ pub use process::{kill_and_reap, kill_group, AgentRecord, Released};
 pub use session::complete_turn_for_test;
 #[cfg(unix)]
 pub use session::Adopted;
+#[cfg(test)]
+pub(crate) use session::NetworkRetryPolicy;
 pub use session::{Begin, Handed, SessionState, Steered};
 
 /// Why a session ended, so the chat can tell a stop it asked for from an agent

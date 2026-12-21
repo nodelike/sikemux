@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::launch::PermissionMode;
 
-use crate::acp::failure::{Failure, FailureKind};
+use crate::acp::failure::{sounds_offline, Failure, FailureKind};
 use crate::agent_accounts::sign_in::{self, SignIn};
 use crate::server::chat::prompt::MAX_CONTEXT_ITEMS;
 use crate::server::chat::Fault;
@@ -34,8 +34,8 @@ use sikemux_wire::protocol::{AgentState, ChatAccount, ChatContext, ChatLaunch, C
 use super::super::feed::{Earlier, Reach};
 use super::super::kept::Progress;
 use super::super::rebind::{
-    error_message, next_account, on_account, switch_notice, switches_at_limit, Carried, Outcome,
-    Rebind, Replay,
+    error_message, next_account, on_account, switch_notice, switches_at_limit, Carried,
+    NetworkRetryCarry, Outcome, Rebind, Replay,
 };
 #[cfg(unix)]
 use super::super::Asked;
@@ -77,6 +77,74 @@ struct Settled {
     rebind: bool,
 }
 
+/// Capped exponential backoff schedule (seconds) for automatic retries after transient
+/// network/transport drops, before giving up after [`NETWORK_RETRY_WINDOW`].
+const NETWORK_RETRY_DELAYS_SECS: &[u64] = &[2, 4, 8, 15, 30];
+const NETWORK_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+#[derive(Clone, Debug)]
+pub(crate) struct NetworkRetryPolicy {
+    pub delays: Vec<std::time::Duration>,
+    pub max_window: std::time::Duration,
+    pub max_attempts: Option<u32>,
+}
+
+impl Default for NetworkRetryPolicy {
+    fn default() -> Self {
+        Self {
+            delays: NETWORK_RETRY_DELAYS_SECS
+                .iter()
+                .map(|&secs| std::time::Duration::from_secs(secs))
+                .collect(),
+            max_window: NETWORK_RETRY_WINDOW,
+            max_attempts: None,
+        }
+    }
+}
+
+impl NetworkRetryPolicy {
+    fn exhausted(&self, started_at: std::time::Instant, attempts: u32) -> bool {
+        if let Some(max) = self.max_attempts {
+            if attempts >= max {
+                return true;
+            }
+        }
+        started_at.elapsed() >= self.max_window
+    }
+
+    fn delay_for(&self, attempt: u32) -> std::time::Duration {
+        let base = self
+            .delays
+            .get(attempt.saturating_sub(1) as usize)
+            .or_else(|| self.delays.last())
+            .copied()
+            .unwrap_or(std::time::Duration::from_secs(2));
+        let cap = self.delays.last().copied().unwrap_or(base);
+        if base < std::time::Duration::from_millis(100) {
+            return base;
+        }
+        // +/-15% jitter capped at the max delay so retrying chats do not stampede together.
+        let sample = i64::from(Uuid::new_v4().as_bytes()[0]) - 128;
+        let base_ms = base.as_millis().min(u128::from(u64::MAX)) as i64;
+        let cap_ms = cap.as_millis().min(u128::from(u64::MAX)) as i64;
+        let jitter_ms = (base_ms * 15 * sample) / (100 * 128);
+        let ms = (base_ms + jitter_ms).clamp(100, cap_ms.max(100)) as u64;
+        std::time::Duration::from_millis(ms)
+    }
+}
+
+struct ActiveNetworkRetry {
+    started_at: std::time::Instant,
+    attempts: u32,
+    prompt: Replay,
+    carried_on: bool,
+}
+
+struct PendingNetworkRetry {
+    next_at: tokio::time::Instant,
+    needs_catalog_rebind: bool,
+}
+
 enum Woke {
     Command(Option<ChatCommand>),
     Closed(String),
@@ -84,6 +152,7 @@ enum Woke {
     Failed(Failed),
     Stalled(u64),
     Settled(Settled),
+    RetryNetwork,
 }
 
 struct RestartSession {
@@ -559,6 +628,12 @@ pub struct SessionState {
     stopping: Option<u64>,
     /// The account the chat moves to once its running turn has stopped.
     switching: Option<Switching>,
+    /// Active transient-network auto-retry state for the turn in progress.
+    #[serde(skip)]
+    network_retry_active: Option<ActiveNetworkRetry>,
+    /// Scheduled backoff wait before sending the next transient-network retry attempt.
+    #[serde(skip)]
+    network_retry_wait: Option<PendingNetworkRetry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -667,6 +742,7 @@ pub async fn run<B: Backend>(
                 poisoned_recovered,
                 catalog_restarted,
                 mcp_restarted,
+                network_retry,
                 notice: carried,
                 quiet_load,
             } = Carried::from(rebind);
@@ -738,6 +814,18 @@ pub async fn run<B: Backend>(
                 }
             }
             sink.loaded();
+            let replay = replay.or_else(|| reset::take_due(&chat));
+            let network_retry_active = network_retry.and_then(|carry| {
+                replay.as_ref().map(|prompt| ActiveNetworkRetry {
+                    started_at: carry.started_at,
+                    attempts: carry.attempts,
+                    prompt: Replay {
+                        announce: false,
+                        ..prompt.clone()
+                    },
+                    carried_on: false,
+                })
+            });
             let state = SessionState {
                 session_id: opened.session_id,
                 setup: opened.setup,
@@ -755,8 +843,9 @@ pub async fn run<B: Backend>(
                 reloadable: backend.reloadable(),
                 stopping: None,
                 switching: None,
+                network_retry_active,
+                network_retry_wait: None,
             };
-            let replay = replay.or_else(|| reset::take_due(&chat));
             // Running before it reads as ready, so no client sees a turn about to go on as over.
             if replay.is_some() {
                 chat.start_prompted();
@@ -835,6 +924,11 @@ pub async fn run<B: Backend>(
         // What the agent already said is taken in before the next command,
         // so a turn's failure or end is never cut off by letting go of the
         // agent.
+        let retry_at = running
+            .state
+            .network_retry_wait
+            .as_ref()
+            .map(|wait| wait.next_at);
         let woke = tokio::select! {
             biased;
             Some(reason) = running.broken.recv() => Woke::Broken(reason),
@@ -843,6 +937,12 @@ pub async fn run<B: Backend>(
             Some(settled) = settled_rx.recv() => Woke::Settled(settled),
             reason = running.backend.closed() => Woke::Closed(reason),
             command = commands.recv() => Woke::Command(command),
+            () = async {
+                match retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => Woke::RetryNetwork,
         };
         running.chat.at_rest.store(false, Ordering::Release);
         let next = match woke {
@@ -866,6 +966,7 @@ pub async fn run<B: Backend>(
             Woke::Failed(failed) => running.failed(failed).await,
             Woke::Settled(settled) => running.settled(settled),
             Woke::Stalled(stalled) => running.stalled(stalled).await,
+            Woke::RetryNetwork => running.execute_network_retry(false).await,
         };
         if let ControlFlow::Break(end) = next {
             break end;
@@ -1258,13 +1359,204 @@ impl<B: Backend> Running<'_, B> {
         if let Some(core) = self.chat.core.upgrade() {
             (core.chat_above().turn_digest_result)(&core, self.chat.agent_id(), prompt_res.is_ok());
         }
-        if let Err(error) = prompt_res {
-            self.chat.fail_turn(error_message(error));
-        }
         self.state.last_prompt = Some(Replay {
             announce: false,
             ..replay
         });
+        if let Err(error) = prompt_res {
+            if sounds_offline(&error) && self.schedule_network_retry(false) {
+                return;
+            }
+            if sounds_offline(&error) {
+                self.fail_network_permanently(Failure::lost_connection(error), None);
+            } else {
+                self.chat.fail_turn(error_message(error));
+            }
+        }
+    }
+
+    fn network_retry_policy(&self) -> NetworkRetryPolicy {
+        #[cfg(test)]
+        {
+            self.chat.network_retry_policy()
+        }
+        #[cfg(not(test))]
+        {
+            NetworkRetryPolicy::default()
+        }
+    }
+
+    fn network_carry_on_prompt(person: bool) -> Replay {
+        let mut prompt =
+            super::super::carry_on_prompt("The connection to the model provider dropped");
+        prompt.person = person;
+        prompt
+    }
+
+    fn schedule_network_retry(&mut self, needs_catalog_rebind: bool) -> bool {
+        let policy = self.network_retry_policy();
+        let had_tools = self.chat.turn_had_tools();
+        let active = match self.state.network_retry_active.as_mut() {
+            Some(active) => {
+                if had_tools && !active.carried_on {
+                    active.prompt = Self::network_carry_on_prompt(active.prompt.person);
+                    active.carried_on = true;
+                }
+                active
+            }
+            None => {
+                let person = self.state.last_prompt.as_ref().is_some_and(|p| p.person);
+                let (prompt, carried_on) = if had_tools {
+                    (Self::network_carry_on_prompt(person), true)
+                } else if let Some(last) = self.state.last_prompt.clone() {
+                    (
+                        Replay {
+                            announce: false,
+                            ..last
+                        },
+                        false,
+                    )
+                } else {
+                    return false;
+                };
+                self.state.network_retry_active.insert(ActiveNetworkRetry {
+                    started_at: std::time::Instant::now(),
+                    attempts: 0,
+                    prompt,
+                    carried_on,
+                })
+            }
+        };
+        if policy.exhausted(active.started_at, active.attempts) {
+            let prompt = self.state.network_retry_active.take().map(|a| a.prompt);
+            self.state.network_retry_wait = None;
+            if let Some(prompt) = prompt {
+                self.state.last_prompt = Some(prompt);
+            }
+            return false;
+        }
+        active.attempts += 1;
+        let attempt = active.attempts;
+        let delay = policy.delay_for(attempt);
+        let wait_secs = delay.as_secs();
+        let detail = if wait_secs > 0 {
+            format!("retrying in {wait_secs}s (attempt {attempt})")
+        } else {
+            format!("retrying shortly (attempt {attempt})")
+        };
+        self.sink.update(
+            &self.state.session_id,
+            crate::acp::failure::retrying(
+                "network_retry",
+                "connection",
+                u64::from(attempt),
+                &detail,
+            ),
+        );
+        self.chat.clear_open_tools();
+        self.chat.offline_failed.store(true, Ordering::Release);
+        self.state.network_retry_wait = Some(PendingNetworkRetry {
+            next_at: tokio::time::Instant::now() + delay,
+            needs_catalog_rebind,
+        });
+        true
+    }
+
+    fn fail_network_permanently(&mut self, failure: Failure, response: Option<Value>) {
+        self.state.network_retry_active = None;
+        self.state.network_retry_wait = None;
+        let current = self
+            .launch
+            .account
+            .as_ref()
+            .map(|account| account.id.clone());
+        let last_prompt = self.state.last_prompt.take();
+        self.state.hold_failed(&self.chat, last_prompt);
+        let fault = match &self.state.failed_prompt {
+            Some(_) => Fault::Retrying,
+            None => Fault::Broke,
+        };
+        let payload = failure.payload(current.as_deref());
+        self.chat.turn_failing(&payload, fault);
+        if let Some(response) = response {
+            self.chat.finish_turn(response);
+        }
+        self.chat.fail_turn(payload);
+        if let Some(core) = self.chat.core.upgrade() {
+            (core.chat_above().agent_accounts_turn_ended)(
+                &core,
+                self.provider,
+                current.as_deref(),
+                Some(FailureKind::Network),
+            );
+        }
+        if self.state.failed_prompt.is_some() {
+            self.chat.offline_failed.store(true, Ordering::Release);
+        }
+    }
+
+    async fn execute_network_retry(&mut self, explicit: bool) -> ControlFlow<Outcome> {
+        let Some(pending) = self.state.network_retry_wait.take() else {
+            return ControlFlow::Continue(());
+        };
+        self.chat.offline_failed.store(false, Ordering::Release);
+        let Some(active) = self.state.network_retry_active.as_ref() else {
+            return ControlFlow::Continue(());
+        };
+        let attempt = active.attempts;
+        let prompt = active.prompt.clone();
+        let carry = NetworkRetryCarry {
+            started_at: active.started_at,
+            attempts: active.attempts,
+        };
+        let rebind_mcp = self.state.rebind_for_mcp && self.state.reloadable;
+        if pending.needs_catalog_rebind || rebind_mcp {
+            if let Some(launch) = self.chat.relaunch(self.launch) {
+                self.state.network_retry_active = None;
+                self.state.rebind_for_mcp = false;
+                return ControlFlow::Break(Outcome::Rebind(Box::new(Rebind {
+                    launch,
+                    replay: Some(prompt),
+                    exhausted: Vec::new(),
+                    signed_in_again: false,
+                    poisoned_recovered: false,
+                    catalog_restarted: pending.needs_catalog_rebind && !explicit,
+                    mcp_restarted: rebind_mcp && !explicit,
+                    network_retry: (!explicit).then_some(carry),
+                    notice: None,
+                })));
+            }
+        }
+        self.sink.update(
+            &self.state.session_id,
+            crate::acp::failure::retrying(
+                "network_retry",
+                "connection",
+                u64::from(attempt),
+                &format!("attempt {attempt}"),
+            ),
+        );
+        self.chat.clear_open_tools();
+        self.state.turn += 1;
+        if let Err(error) = self
+            .backend
+            .prompt(self.state.turn, Prompt::from(&prompt))
+            .await
+        {
+            if sounds_offline(&error) && self.schedule_network_retry(pending.needs_catalog_rebind) {
+                return ControlFlow::Continue(());
+            }
+            if sounds_offline(&error) {
+                if self.state.last_prompt.is_none() {
+                    self.state.last_prompt = Some(prompt);
+                }
+                self.fail_network_permanently(Failure::lost_connection(error), None);
+            } else {
+                self.state.network_retry_active = None;
+                self.chat.fail_turn(error_message(error));
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     /// Draws the line that says the chat went on with another model or agent.
@@ -1292,6 +1584,9 @@ impl<B: Backend> Running<'_, B> {
             return ControlFlow::Continue(());
         }
         if let Some(switching) = state.switching.take() {
+            state.network_retry_active = None;
+            state.network_retry_wait = None;
+            chat.offline_failed.store(false, Ordering::Release);
             match failed.response {
                 Some(response) => chat.finish_turn(response),
                 None => chat.cut_turn(),
@@ -1344,6 +1639,7 @@ impl<B: Backend> Running<'_, B> {
                             poisoned_recovered: state.poisoned_recovered,
                             catalog_restarted,
                             mcp_restarted,
+                            network_retry: None,
                             notice: None,
                         })
                     }
@@ -1386,6 +1682,7 @@ impl<B: Backend> Running<'_, B> {
                     poisoned_recovered: true,
                     catalog_restarted: state.catalog_restarted,
                     mcp_restarted: state.mcp_restarted,
+                    network_retry: None,
                     notice: Some(sikemux_fold::update::notice(
                         "warning",
                         "Started a fresh session after Antigravity rejected the previous one",
@@ -1407,6 +1704,7 @@ impl<B: Backend> Running<'_, B> {
                         poisoned_recovered: state.poisoned_recovered,
                         catalog_restarted: state.catalog_restarted,
                         mcp_restarted: state.mcp_restarted,
+                        network_retry: None,
                         notice: None,
                     })
                 }
@@ -1426,6 +1724,7 @@ impl<B: Backend> Running<'_, B> {
                         poisoned_recovered: state.poisoned_recovered,
                         catalog_restarted: state.catalog_restarted,
                         mcp_restarted: state.mcp_restarted,
+                        network_retry: None,
                         notice: None,
                     })
                 }
@@ -1448,6 +1747,7 @@ impl<B: Backend> Running<'_, B> {
                             poisoned_recovered: state.poisoned_recovered,
                             catalog_restarted: state.catalog_restarted,
                             mcp_restarted: state.mcp_restarted,
+                            network_retry: None,
                             notice: Some(notice),
                         })
                     })
@@ -1456,11 +1756,26 @@ impl<B: Backend> Running<'_, B> {
             }
         };
         if let Some(rebind) = retry {
+            state.network_retry_active = None;
+            state.network_retry_wait = None;
             return ControlFlow::Break(Outcome::Rebind(Box::new(rebind)));
         }
         if failed.rebind_after && state.reloadable {
             state.rebind_for_mcp = true;
         }
+        if failed.failure.kind == FailureKind::Network && !stopped {
+            let needs_catalog_rebind = self.provider == "antigravity"
+                && self.state.reloadable
+                && !crate::acp::pickers::offers_any(&self.state.setup, "model");
+            if self.schedule_network_retry(needs_catalog_rebind) {
+                return ControlFlow::Continue(());
+            }
+        } else {
+            self.state.network_retry_active = None;
+            self.state.network_retry_wait = None;
+        }
+        let chat = &self.chat;
+        let state = &mut self.state;
         let last_prompt = state.last_prompt.take();
         state.hold_failed(chat, last_prompt);
         let fault = match (failed.failure.kind, &state.failed_prompt) {
@@ -1502,6 +1817,9 @@ impl<B: Backend> Running<'_, B> {
         if settled.turn != self.state.turn {
             return ControlFlow::Continue(());
         }
+        self.state.network_retry_active = None;
+        self.state.network_retry_wait = None;
+        self.chat.offline_failed.store(false, Ordering::Release);
         if let Some(outcome) = self
             .state
             .switching
@@ -1520,6 +1838,7 @@ impl<B: Backend> Running<'_, B> {
                     poisoned_recovered: false,
                     catalog_restarted: false,
                     mcp_restarted: false,
+                    network_retry: None,
                     notice: None,
                 })));
             }
@@ -1636,6 +1955,11 @@ impl<B: Backend> Running<'_, B> {
                 let _ = reply.send(answer);
             }
             ChatCommand::DiscardFailed => {
+                if self.state.network_retry_wait.take().is_some() {
+                    self.state.network_retry_active = None;
+                    self.chat.offline_failed.store(false, Ordering::Release);
+                    self.chat.finish_turn(turn_answer(StopReason::Cancelled));
+                }
                 self.state.hold_failed(&self.chat, None);
                 reset::cancel(&self.chat);
             }
@@ -1677,6 +2001,10 @@ impl<B: Backend> Running<'_, B> {
         person: bool,
         reply: tokio::sync::oneshot::Sender<Delivery>,
     ) {
+        if self.state.network_retry_wait.is_some() {
+            let _ = reply.send(Delivery::Refused);
+            return;
+        }
         let prompt = Prompt {
             message_id: None,
             text,
@@ -1764,6 +2092,7 @@ impl<B: Backend> Running<'_, B> {
                     poisoned_recovered: false,
                     catalog_restarted: empty_antigravity_catalog,
                     mcp_restarted: false,
+                    network_retry: None,
                     notice: None,
                 })));
             }
@@ -1857,6 +2186,29 @@ impl<B: Backend> Running<'_, B> {
             chat.error(error_message(refused));
             say(Err(refused));
             return ControlFlow::Continue(());
+        }
+        if self.state.network_retry_wait.take().is_some() {
+            let replay = self
+                .state
+                .network_retry_active
+                .take()
+                .map(|active| active.prompt)
+                .or_else(|| Some(Switching::carry_on_prompt()));
+            chat.offline_failed.store(false, Ordering::Release);
+            chat.cut_turn();
+            chat.meter.suggests_nothing();
+            return match switch_to(chat, self.provider, self.launch, &account, replay) {
+                Some(outcome) => {
+                    say(Ok(()));
+                    ControlFlow::Break(outcome)
+                }
+                None => {
+                    say(Err(
+                        "This chat has not begun yet, so it has nothing to carry over",
+                    ));
+                    ControlFlow::Continue(())
+                }
+            };
         }
         if chat.prompted() {
             let moves = self
@@ -1957,7 +2309,7 @@ impl<B: Backend> Running<'_, B> {
         whose: Whose,
         reply: tokio::sync::oneshot::Sender<Result<Steered, String>>,
     ) {
-        if !self.chat.prompted() {
+        if !self.chat.prompted() || self.state.network_retry_wait.is_some() {
             let _ = reply.send(Ok(Steered::PromptRequired));
             return;
         }
@@ -1987,6 +2339,9 @@ impl<B: Backend> Running<'_, B> {
     }
 
     async fn retry_failed(&mut self) -> ControlFlow<Outcome> {
+        if self.state.network_retry_wait.is_some() {
+            return self.execute_network_retry(true).await;
+        }
         let Some(prompt) = self.state.take_failed(&self.chat) else {
             return ControlFlow::Continue(());
         };
@@ -2009,6 +2364,7 @@ impl<B: Backend> Running<'_, B> {
                     poisoned_recovered: false,
                     catalog_restarted: false,
                     mcp_restarted: false,
+                    network_retry: None,
                     notice: None,
                 })));
             }
@@ -2025,6 +2381,14 @@ impl<B: Backend> Running<'_, B> {
         if let Some(core) = self.chat.core.upgrade() {
             reset::stop(&core, self.chat.agent_id());
         }
+        if self.state.network_retry_wait.take().is_some() {
+            self.state.network_retry_active = None;
+            self.chat.offline_failed.store(false, Ordering::Release);
+            self.chat.finish_turn(turn_answer(StopReason::Cancelled));
+            return;
+        }
+        self.state.network_retry_active = None;
+        self.chat.offline_failed.store(false, Ordering::Release);
         if self.chat.prompted() {
             self.state.stopping = Some(self.state.turn);
         }
@@ -2034,9 +2398,21 @@ impl<B: Backend> Running<'_, B> {
 
     /// Lets go of the agent for a core that takes the chat over.
     async fn hand_over(
-        self,
+        mut self,
         reply: tokio::sync::oneshot::Sender<Result<Handed, String>>,
     ) -> Outcome {
+        if self.state.network_retry_wait.take().is_some() {
+            let prompt = self
+                .state
+                .network_retry_active
+                .take()
+                .map(|active| active.prompt);
+            self.state.hold_failed(&self.chat, prompt);
+            self.chat
+                .offline_failed
+                .store(self.state.failed_prompt.is_some(), Ordering::Release);
+            self.chat.cut_turn();
+        }
         let released = self.backend.release().await;
         let handed = released.map(|(backend, released)| Handed {
             session: self.state,
@@ -2095,6 +2471,7 @@ fn switch_to(
         poisoned_recovered: false,
         catalog_restarted: false,
         mcp_restarted: false,
+        network_retry: None,
         notice,
     })))
 }
@@ -2102,7 +2479,11 @@ fn switch_to(
 impl SessionState {
     fn progress(&self) -> Progress<'_> {
         Progress {
-            prompt: self.last_prompt.as_ref(),
+            prompt: self
+                .network_retry_active
+                .as_ref()
+                .map(|active| &active.prompt)
+                .or(self.last_prompt.as_ref()),
             failed: self.failed_prompt.as_ref(),
             reloadable: self.reloadable,
         }
@@ -2126,6 +2507,8 @@ impl SessionState {
         self.poisoned_recovered = false;
         self.catalog_restarted = false;
         self.mcp_restarted = false;
+        self.network_retry_active = None;
+        self.network_retry_wait = None;
         self.hold_failed(chat, None);
         chat.offline_failed.store(false, Ordering::Release);
         reset::cancel(chat);
@@ -2158,6 +2541,7 @@ fn not_taken_over(chat: &Chat, launch: &ChatLaunch, error: &str) -> Outcome {
             poisoned_recovered: false,
             catalog_restarted: false,
             mcp_restarted: false,
+            network_retry: None,
             notice: Some(notice),
         })),
         None => {
@@ -2225,6 +2609,7 @@ async fn restart(
         poisoned_recovered: false,
         catalog_restarted: false,
         mcp_restarted: false,
+        network_retry: None,
         notice: Some(super::super::restart_notice(title, why)),
     }))
 }

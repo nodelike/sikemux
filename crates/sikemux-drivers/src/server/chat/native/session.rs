@@ -14,7 +14,7 @@ use sikemux_wire::protocol::{ChatContext, ChatLaunch};
 use super::super::feed::{Earlier, Reach};
 use super::super::{permission, Respond};
 use super::process::{Lines, Process, Released, Writer};
-use crate::acp::failure::{sounds_offline, Failure, FailureKind};
+use crate::acp::failure::{sounds_non_network, sounds_offline, Failure, FailureKind};
 use crate::launch::PermissionMode;
 use crate::server::activity_log::{Compaction, ModelCall};
 
@@ -121,25 +121,45 @@ impl TurnEnd {
     pub fn read_offline(self) -> Self {
         match self {
             Self::Failed { failure, response }
-                if failure.kind == FailureKind::Other && sounds_offline(&failure.title) =>
+                if failure.kind == FailureKind::Other
+                    && failure.verify_at.is_none()
+                    && !sounds_non_network(&failure.title)
+                    && failure
+                        .details
+                        .as_deref()
+                        .is_none_or(|details| !sounds_non_network(details))
+                    && (sounds_offline(&failure.title)
+                        || failure.details.as_deref().is_some_and(sounds_offline)) =>
             {
+                let raw = failure.details.unwrap_or(failure.title);
                 Self::Failed {
-                    failure: Failure::lost_connection(failure.title),
+                    failure: Failure::lost_connection(raw),
                     response,
                 }
             }
             Self::FailedAndRebind { failure, response }
-                if failure.kind == FailureKind::Other && sounds_offline(&failure.title) =>
+                if failure.kind == FailureKind::Other
+                    && failure.verify_at.is_none()
+                    && !sounds_non_network(&failure.title)
+                    && failure
+                        .details
+                        .as_deref()
+                        .is_none_or(|details| !sounds_non_network(details))
+                    && (sounds_offline(&failure.title)
+                        || failure.details.as_deref().is_some_and(sounds_offline)) =>
             {
+                let raw = failure.details.unwrap_or(failure.title);
                 Self::FailedAndRebind {
-                    failure: Failure::lost_connection(failure.title),
+                    failure: Failure::lost_connection(raw),
                     response,
                 }
             }
-            Self::Refused(message) if sounds_offline(&message) => Self::Failed {
-                failure: Failure::lost_connection(message),
-                response: None,
-            },
+            Self::Refused(message) if !sounds_non_network(&message) && sounds_offline(&message) => {
+                Self::Failed {
+                    failure: Failure::lost_connection(message),
+                    response: None,
+                }
+            }
             end => end,
         }
     }

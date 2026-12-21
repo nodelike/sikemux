@@ -32,6 +32,9 @@ pub struct TurnProgress {
     pub stop_asked: bool,
     /// How many times a turn was held, so a wait on one hold leaves the next alone.
     pub holds: u64,
+    /// Whether the turn in progress has already emitted a tool call, so a network retry
+    /// continues the work rather than re-sending the original prompt from scratch.
+    pub had_tools: bool,
 }
 
 impl TurnProgress {
@@ -79,6 +82,7 @@ impl From<Flags> for TurnProgress {
             failure: None,
             stop_asked: false,
             holds: 0,
+            had_tools: false,
         }
     }
 }

@@ -95,6 +95,7 @@ impl Driver {
             turns.missing_mcp_tool_ids.clear();
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
+            turns.saw_network_notice = false;
             turns.pending_permissions = 0;
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
@@ -678,6 +679,7 @@ impl Driver {
             missing_sikemux_tools,
             only_missing_mcp,
             streamed_unknown_model,
+            saw_network_notice,
         ) = {
             let mut turns = self.turns.locked();
             let only_missing = turns.missing_sikemux_tools
@@ -691,6 +693,7 @@ impl Driver {
                 turns.missing_sikemux_tools,
                 only_missing,
                 turns.unknown_model_key.take(),
+                std::mem::take(&mut turns.saw_network_notice),
             )
         };
         let end = match read {
@@ -748,9 +751,27 @@ impl Driver {
                                 offline_if_repeated: model_catalog_empty,
                             },
                         }
+                    } else if missing_sikemux_tools {
+                        TurnEnd::FailedAndRebind {
+                            failure: antigravity::turn_failure(model_err),
+                            response: Some(response),
+                        }
                     } else {
                         TurnEnd::Failed {
                             failure: antigravity::turn_failure(model_err),
+                            response: Some(response),
+                        }
+                    }
+                } else if saw_network_notice && !cancelled {
+                    let failure = Failure::lost_connection(antigravity::NETWORK_ISSUE_NOTICE);
+                    if missing_sikemux_tools {
+                        TurnEnd::FailedAndRebind {
+                            failure,
+                            response: Some(response),
+                        }
+                    } else {
+                        TurnEnd::Failed {
+                            failure,
                             response: Some(response),
                         }
                     }
@@ -802,6 +823,7 @@ impl Driver {
             turns.log = Some(log);
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
+            turns.saw_network_notice = false;
             turns.started_tool_ids.clear();
             turns.missing_mcp_tool_ids.clear();
             request
