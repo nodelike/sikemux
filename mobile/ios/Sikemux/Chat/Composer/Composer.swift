@@ -35,8 +35,7 @@ struct Composer: View {
     /// The send button was held to stash the prompt, so the lift that ends the hold sends nothing.
     @State private var heldSend = false
     @State private var snoozeTick = 0
-    @State private var dictation = Dictation()
-    @Environment(\.scenePhase) private var scenePhase
+    @State var dictation = Dictation()
 
     /// How far up an empty composer is pulled before it opens the recent prompts.
     private static let pullUp: CGFloat = 18
@@ -74,16 +73,7 @@ struct Composer: View {
             try? await Task.sleep(for: .milliseconds(waitMs))
             if !Task.isCancelled { snoozeTick += 1 }
         }
-        .onChange(of: dictation.pending) { _, words in
-            guard let words else { return }
-            dictation.pending = nil
-            session.setDraft(Dictation.joined(session.draftText, words))
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active { finishDictation() }
-        }
-        .onChange(of: session.agentId) { dictation.cancel() }
-        .onDisappear { finishDictation() }
+        .dictationLifecycle(dictation, session: session) { finishDictation() }
     }
 
     private var composerShape: RoundedRectangle { RoundedRectangle(cornerRadius: 10, style: .continuous) }
@@ -153,10 +143,7 @@ struct Composer: View {
         }
         if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
         let edge = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
-        ComposerCard(focused: focused || dictation.active, borderColor: edge) {
-            if let problem = dictation.problem {
-                DictationNotice(problem: problem) { dictation.problem = nil }
-            }
+        dictationCard(focused: focused, borderColor: edge, draft: text) {
             if !attachments.isEmpty || !chips.isEmpty {
                 ComposerAttachments(
                     attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
@@ -166,27 +153,13 @@ struct Composer: View {
                     }
                 }
             }
-            if dictation.active {
-                DictationPanel(
-                    dictation: dictation, draft: text,
-                    onCancel: {
-                        Haptics.select()
-                        dictation.cancel()
-                    },
-                    onDone: {
-                        Haptics.select()
-                        finishDictation()
-                    },
-                    onSend: { finishDictation(thenSend: true) }
-                )
-            } else {
-                ComposerInput(
-                    text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
-                    tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
-                    onFocus: { focused = $0 }, attachments: attachments, core: core
-                )
-                bar(rows: rows, sendable: sendable, uploading: uploading)
-            }
+        } input: {
+            ComposerInput(
+                text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
+                tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
+                onFocus: { focused = $0 }, attachments: attachments, core: core
+            )
+            bar(rows: rows, sendable: sendable, uploading: uploading)
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: Self.pullUp).onChanged { drag in
@@ -256,14 +229,7 @@ struct Composer: View {
                 }
             }
             Spacer(minLength: 4)
-            if !uploading {
-                MicButton {
-                    UIApplication.shared.sendAction(
-                        #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    dictation.start()
-                }
-                .fixedSize()
-            }
+            if !uploading { micButton }
             sendOrStop(sendable: sendable, uploading: uploading)
                 .fixedSize()
         }
@@ -343,7 +309,7 @@ struct Composer: View {
         .padding(.bottom, 8)
     }
 
-    private func send() {
+    func send() {
         let text = session.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let draft = session.draft!
         let sendable = !text.isEmpty || !draft.attachments.isEmpty || !draft.chips.isEmpty
@@ -363,16 +329,6 @@ struct Composer: View {
             }
         } else if session.send(text, steers: steers) {
             sent()
-        }
-    }
-
-    /// Ends listening and adds what was heard to the draft, sending it when asked.
-    private func finishDictation(thenSend: Bool = false) {
-        if dictation.phase == .starting { dictation.cancel() }
-        guard dictation.phase == .listening else { return }
-        dictation.finish { words in
-            session.setDraft(Dictation.joined(session.draftText, words))
-            if thenSend { send() }
         }
     }
 
@@ -536,25 +492,5 @@ struct ModelChip: View {
                 .opacity(0.6)
                 .fixedSize()
         }
-    }
-}
-
-/// The composer's send arrow on its round button, a spinner while what it sends is on its way.
-struct SendCircle: View {
-    @Environment(\.palette) private var palette
-    let busy: Bool
-    let dim: Bool
-
-    var body: some View {
-        Group {
-            if busy {
-                ProgressView().tint(palette.ground).controlSize(.small)
-            } else {
-                IconView(icon: Icons.arrowUp, size: 16).foregroundStyle(palette.ground)
-            }
-        }
-        .frame(width: 34, height: 34)
-        .background(Circle().fill(palette.ink))
-        .opacity(dim ? 0.28 : 1)
     }
 }
