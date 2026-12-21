@@ -307,9 +307,117 @@ fn has_choices(choices: &Value) -> bool {
     })
 }
 
-pub fn offers_any(setup: &Value, config_id: &str) -> bool {
-    config_option(setup, |option| option["id"] == config_id)
+pub fn options_offer_any(options: &Value, config_id: &str) -> bool {
+    options
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == config_id))
         .is_some_and(|option| has_choices(&option["options"]))
+}
+
+pub fn options_offer_effort(options: &Value) -> bool {
+    options
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| sikemux_fold::pickers::is_effort(row))
+        })
+        .is_some_and(|option| has_choices(&option["options"]))
+}
+
+pub fn is_effort_id(config_id: &str) -> bool {
+    matches!(config_id, "effort" | "thought_level" | "reasoning_effort")
+}
+
+/// Whether `options` only has a single synthetic raw-id model placeholder (created when a chat
+/// had a saved model but no cached catalog), rather than a real catalog from the agent.
+pub fn is_synthetic_model_only(options: &Value) -> bool {
+    let Some(model) = options
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == "model"))
+    else {
+        return false;
+    };
+    let Some(choices) = model["options"].as_array() else {
+        return false;
+    };
+    let [choice] = choices.as_slice() else {
+        return false;
+    };
+    let (Some(value), Some(name)) = (choice["value"].as_str(), choice["name"].as_str()) else {
+        return false;
+    };
+    !value.is_empty()
+        && value == name
+        && choice.get("description").and_then(Value::as_str).is_none()
+        && choice.get("options").is_none()
+        && !options_offer_effort(options)
+}
+
+/// Whether `options` lacks real selectable models and should be hydrated from cached catalog.
+pub fn options_need_hydration(options: &Value) -> bool {
+    !options_offer_any(options, "model") || is_synthetic_model_only(options)
+}
+
+/// Whether the current model choice explicitly declares its supported `efforts` array (including
+/// an empty array meaning the model genuinely has no effort options).
+pub fn current_model_declares_efforts(options: &Value) -> bool {
+    let Some(model) = options
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == "model"))
+    else {
+        return false;
+    };
+    let Some(current) = model["currentValue"].as_str() else {
+        return false;
+    };
+    find_choice(&model["options"], current).is_some_and(|choice| choice["efforts"].is_array())
+}
+
+/// Fills in missing or synthetic-only `model` and effort rows in `options` from `fallback` when
+/// a degraded session returned `configOptions` without selectable models (for example mode-only
+/// options or a lone synthetic model row). Existing non-model rows such as `mode` are preserved.
+pub fn hydrate_missing_pickers(options: &mut Value, fallback: &Value) {
+    if !options_need_hydration(options)
+        || !options_offer_any(fallback, "model")
+        || (is_synthetic_model_only(options) && is_synthetic_model_only(fallback))
+    {
+        return;
+    }
+    let Some(fallback_rows) = fallback.as_array() else {
+        return;
+    };
+    if !options.is_array() {
+        *options = fallback.clone();
+        return;
+    }
+    let Some(rows) = options.as_array_mut() else {
+        return;
+    };
+    if let Some(model_row) = fallback_rows
+        .iter()
+        .find(|row| row["id"] == "model" && has_choices(&row["options"]))
+    {
+        rows.retain(|row| row["id"] != "model");
+        rows.push(model_row.clone());
+    }
+    let has_effort = rows
+        .iter()
+        .any(|row| sikemux_fold::pickers::is_effort(row) && has_choices(&row["options"]));
+    if !has_effort {
+        if let Some(effort_row) = fallback_rows
+            .iter()
+            .find(|row| sikemux_fold::pickers::is_effort(row) && has_choices(&row["options"]))
+        {
+            rows.retain(|row| !sikemux_fold::pickers::is_effort(row));
+            rows.push(effort_row.clone());
+        }
+    }
+}
+
+pub fn offers_any(setup: &Value, config_id: &str) -> bool {
+    setup
+        .get("configOptions")
+        .is_some_and(|options| options_offer_any(options, config_id))
 }
 
 pub fn offers(setup: &Value, config_id: &str, value: &str) -> bool {
@@ -356,5 +464,75 @@ mod tests {
             &json!({ "configOptions": [{ "id": "model", "options": [] }] }),
             "model"
         ));
+    }
+
+    #[test]
+    fn hydrate_missing_pickers_fills_mode_only_and_synthetic_options_without_clobbering_healthy() {
+        let fallback = json!([
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                    { "value": "gemini-4-carbon", "name": "Gemini 4 Carbon" },
+                ]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" },
+                    { "value": "xhigh", "name": "Extra high" },
+                ]
+            }
+        ]);
+
+        // Mode-only degraded options get model + thought_level while keeping mode.
+        let mut mode_only = json!([
+            { "id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{ "value": "default", "name": "Default" }] }
+        ]);
+        assert!(options_need_hydration(&mode_only));
+        hydrate_missing_pickers(&mut mode_only, &fallback);
+        assert!(options_offer_any(&mode_only, "mode"));
+        assert!(options_offer_any(&mode_only, "model"));
+        assert!(options_offer_effort(&mode_only));
+        assert!(!options_need_hydration(&mode_only));
+
+        // Synthetic single raw-id model placeholder gets replaced with full catalog + efforts.
+        let mut synthetic = json!([
+            { "id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{ "value": "default", "name": "Default" }] },
+            { "id": "model", "category": "model", "type": "select", "currentValue": "gemini-4-neon", "options": [{ "value": "gemini-4-neon", "name": "gemini-4-neon" }] }
+        ]);
+        assert!(is_synthetic_model_only(&synthetic));
+        hydrate_missing_pickers(&mut synthetic, &fallback);
+        let (model, effort) = pickers(&synthetic);
+        let model = model.expect("model picker hydrated");
+        assert_eq!(model.choices.len(), 2);
+        assert_eq!(
+            model.choices.first().map(|choice| choice.label.as_str()),
+            Some("Gemini 4 Neon")
+        );
+        assert_eq!(effort.expect("effort picker hydrated").choices.len(), 4);
+
+        // Healthy live session whose model genuinely has no effort is NOT overwritten.
+        let mut healthy_no_effort = json!([
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "haiku",
+                "options": [{ "value": "haiku", "name": "Claude Haiku", "efforts": [] }]
+            }
+        ]);
+        assert!(!options_need_hydration(&healthy_no_effort));
+        assert!(current_model_declares_efforts(&healthy_no_effort));
+        hydrate_missing_pickers(&mut healthy_no_effort, &fallback);
+        assert!(!options_offer_effort(&healthy_no_effort));
     }
 }

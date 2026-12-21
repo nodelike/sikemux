@@ -1814,19 +1814,56 @@ impl<B: Backend> Running<'_, B> {
         value: String,
         reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
     ) {
-        let result = if self.chat.prompted() && !(B::EFFORT_MID_TURN && self.is_effort(&config_id))
-        {
+        let blocked = self.chat.prompted() && !(B::EFFORT_MID_TURN && self.is_effort(&config_id));
+        let mut result = if blocked {
             Err("Stop the current turn before changing the model".into())
         } else {
             self.backend.set_config(&config_id, &value).await
         };
+        let degraded = !crate::acp::pickers::offers_any(&self.state.setup, "model");
+        if !blocked
+            && degraded
+            && (config_id == "model" || crate::acp::pickers::is_effort_id(&config_id))
+            && !result
+                .as_ref()
+                .is_ok_and(|options| crate::acp::pickers::options_offer_any(options, "model"))
+        {
+            let mut launch = self.chat.current_launch();
+            if config_id == "model" {
+                launch.model = Some(value.clone());
+            } else {
+                launch.effort = Some(value.clone());
+            }
+            self.chat.set_current(launch);
+            let raw = result.as_ref().ok().cloned().unwrap_or_else(|| {
+                self.state
+                    .setup
+                    .get("configOptions")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            });
+            if let Some(hydrated) = self
+                .chat
+                .core
+                .upgrade()
+                .and_then(|core| offers::hydrate_degraded_options(&core, &self.chat, &raw))
+            {
+                result = Ok(hydrated);
+            }
+        }
         if let Ok(options) = &result {
             // Another model starts from a cold cache.
             self.chat.meter.suggests_nothing();
-            if let Some(setup) = self.state.setup.as_object_mut() {
+            let mut start = self.state.start();
+            if !degraded || crate::acp::pickers::offers_any(&self.state.setup, "model") {
+                if let Some(setup) = self.state.setup.as_object_mut() {
+                    setup.insert("configOptions".to_owned(), options.clone());
+                }
+            }
+            if let Some(setup) = start.setup.as_object_mut() {
                 setup.insert("configOptions".to_owned(), options.clone());
             }
-            self.chat.feed.set_start(self.state.start());
+            self.chat.feed.set_start(start);
             self.chat.tell_options(&self.state.session_id, options);
         }
         let _ = reply.send(result.map(|options| json!({ "configOptions": options })));
@@ -1841,7 +1878,8 @@ impl<B: Backend> Running<'_, B> {
         options.into_iter().flatten().any(|row| {
             row.get("id").and_then(Value::as_str) == Some(config_id)
                 && sikemux_fold::pickers::is_effort(row)
-        })
+        }) || (!crate::acp::pickers::offers_any(&self.state.setup, "model")
+            && crate::acp::pickers::is_effort_id(config_id))
     }
 
     fn steer(

@@ -768,15 +768,25 @@ pub(super) fn composer(
             },
         )
     };
-    let model = head.and_then(|head| head.model.clone());
-    let effort = head.and_then(|head| head.effort.clone()).or_else(|| {
-        reads_models.then(|| ConfigPicker {
-            id: "effort".into(),
-            current: saved
-                .and_then(|saved| saved.effort.clone())
-                .unwrap_or_else(|| t!("Effort").into()),
-            choices: Vec::new(),
-        })
+    let started = head.is_some_and(|head| head.connection == ChatConnection::Ready);
+    let head_model = head.and_then(|head| head.model.clone());
+    let head_effort = head.and_then(|head| head.effort.clone());
+    let head_needs_models = head_model
+        .as_ref()
+        .is_none_or(|picker| picker.choices.is_empty() || is_synthetic_single_model(picker));
+    let target = bench.chat_target(&agent.id);
+    let launchers = bench.launchers_at(target.place());
+    let (model, effort) = resolve_pickers(PickerInputs {
+        provider: &agent.provider,
+        profile: saved.and_then(|saved| saved.profile_id.as_deref()),
+        model_provider: saved.and_then(|saved| saved.model_provider.as_deref()),
+        started,
+        reads_models,
+        head_model,
+        head_effort,
+        saved_model: saved.and_then(|saved| saved.model.as_deref()),
+        saved_effort: saved.and_then(|saved| saved.effort.as_deref()),
+        launchers,
     });
     if let Some(saved) = saved {
         let moving: crate::chat::model_picker::Move = {
@@ -789,7 +799,6 @@ pub(super) fn composer(
                 .ok();
             })
         };
-        let started = head.is_some_and(|head| head.connection == ChatConnection::Ready);
         let reading = reads_models
             || head.is_some_and(|head| {
                 matches!(
@@ -829,12 +838,9 @@ pub(super) fn composer(
                 }),
             set: pick.clone(),
             moving,
-            account: matches!(
-                bench.chat_target(&agent.id).place(),
-                crate::hosts::Place::This
-            )
-            .then(|| account_pick(cx.entity(), agent.id.clone(), !fresh)),
-            target: bench.chat_target(&agent.id),
+            account: matches!(target.place(), crate::hosts::Place::This)
+                .then(|| account_pick(cx.entity(), agent.id.clone(), !fresh)),
+            target,
         };
         let open = chat
             .composer
@@ -844,7 +850,7 @@ pub(super) fn composer(
             let (this, agent) = (this.clone(), agent.id.clone());
             Rc::new(move |open: bool, cx: &mut App| {
                 this.update(cx, |bench, cx| {
-                    if open && !started {
+                    if open && (!started || head_needs_models) {
                         bench.read_models(&agent);
                     }
                     if let Some(composing) = bench.composing_mut(&agent) {
@@ -1824,5 +1830,326 @@ impl Workbench {
             agent: agent.to_owned(),
             mode,
         });
+    }
+}
+
+struct PickerInputs<'a> {
+    provider: &'a str,
+    profile: Option<&'a str>,
+    model_provider: Option<&'a str>,
+    started: bool,
+    reads_models: bool,
+    head_model: Option<ConfigPicker>,
+    head_effort: Option<ConfigPicker>,
+    saved_model: Option<&'a str>,
+    saved_effort: Option<&'a str>,
+    launchers: &'a [sikemux_view::workspace::LauncherInfo],
+}
+
+fn is_synthetic_single_model(picker: &ConfigPicker) -> bool {
+    let [choice] = picker.choices.as_slice() else {
+        return false;
+    };
+    !choice.value.is_empty() && choice.label == choice.value && choice.description.is_none()
+}
+
+fn launcher_catalog<'a>(
+    provider: &str,
+    profile: Option<&str>,
+    launchers: &'a [sikemux_view::workspace::LauncherInfo],
+) -> (Option<&'a ConfigPicker>, Option<&'a ConfigPicker>) {
+    let exact_id = profile.map(|profile| format!("{provider}:{profile}"));
+    let exact = exact_id
+        .as_deref()
+        .and_then(|id| launchers.iter().find(|launcher| launcher.id == id))
+        .or_else(|| launchers.iter().find(|launcher| launcher.id == provider));
+    let model_owner = exact
+        .filter(|launcher| {
+            launcher
+                .model
+                .as_ref()
+                .is_some_and(|model| !model.choices.is_empty())
+        })
+        .or_else(|| {
+            launchers.iter().find(|launcher| {
+                launcher.provider == provider
+                    && launcher
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| !model.choices.is_empty())
+            })
+        });
+    let model = model_owner.and_then(|launcher| launcher.model.as_ref());
+    let effort = model_owner
+        .and_then(|launcher| launcher.effort.as_ref())
+        .filter(|effort| !effort.choices.is_empty())
+        .or_else(|| {
+            exact
+                .and_then(|launcher| launcher.effort.as_ref())
+                .filter(|effort| !effort.choices.is_empty())
+        })
+        .or_else(|| {
+            launchers.iter().find_map(|launcher| {
+                (launcher.provider == provider)
+                    .then_some(launcher.effort.as_ref())
+                    .flatten()
+                    .filter(|effort| !effort.choices.is_empty())
+            })
+        });
+    (model, effort)
+}
+
+/// Resolves the composer's model and effort pickers from the chat head, falling back to the
+/// host's cached launcher catalog when a chat session is unstarted, stopped, or degraded
+/// (empty or synthetic single-raw-id model list). Never fabricates effort options for a
+/// healthy live session whose current model genuinely has none.
+fn resolve_pickers(inputs: PickerInputs<'_>) -> (Option<ConfigPicker>, Option<ConfigPicker>) {
+    let (catalog_model, catalog_effort) =
+        launcher_catalog(inputs.provider, inputs.profile, inputs.launchers);
+    let head_missing = inputs
+        .head_model
+        .as_ref()
+        .is_none_or(|picker| picker.choices.is_empty());
+    let head_synthetic = inputs
+        .head_model
+        .as_ref()
+        .is_some_and(is_synthetic_single_model);
+    let catalog_is_richer = catalog_model.is_some_and(|catalog| {
+        catalog.choices.len() > 1
+            || catalog
+                .choices
+                .iter()
+                .any(|choice| choice.label != choice.value || choice.description.is_some())
+    });
+
+    let mut used_catalog_model = false;
+    let model = if inputs.model_provider.is_none()
+        && (head_missing || (head_synthetic && catalog_is_richer))
+    {
+        if let Some(catalog) = catalog_model {
+            used_catalog_model = true;
+            let mut hydrated = catalog.clone();
+            if let Some(current) = inputs
+                .head_model
+                .as_ref()
+                .map(|picker| picker.current.as_str())
+                .filter(|value| !value.is_empty())
+                .or_else(|| inputs.saved_model.filter(|value| !value.is_empty()))
+            {
+                hydrated.current = current.to_owned();
+            }
+            Some(hydrated)
+        } else {
+            inputs.head_model
+        }
+    } else {
+        inputs.head_model
+    };
+
+    let head_has_effort = inputs
+        .head_effort
+        .as_ref()
+        .is_some_and(|picker| !picker.choices.is_empty());
+    let fallback_effort = (!inputs.started || used_catalog_model || head_missing || head_synthetic)
+        .then_some(catalog_effort)
+        .flatten();
+    let effort = if head_has_effort {
+        inputs.head_effort
+    } else if let Some(catalog) = fallback_effort {
+        let mut hydrated = catalog.clone();
+        if let Some(current) = inputs
+            .head_effort
+            .as_ref()
+            .map(|picker| picker.current.as_str())
+            .filter(|value| !value.is_empty())
+            .or_else(|| inputs.saved_effort.filter(|value| !value.is_empty()))
+            .filter(|value| hydrated.choices.iter().any(|choice| choice.value == *value))
+        {
+            hydrated.current = current.to_owned();
+        }
+        Some(hydrated)
+    } else {
+        inputs.head_effort.or_else(|| {
+            inputs.reads_models.then(|| ConfigPicker {
+                id: "effort".into(),
+                current: inputs
+                    .saved_effort
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| t!("Effort").into()),
+                choices: Vec::new(),
+            })
+        })
+    };
+
+    (model, effort)
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+    use sikemux_view::workspace::{ConfigChoice, LauncherInfo};
+
+    fn choice(value: &str, label: &str, is_default: bool) -> ConfigChoice {
+        ConfigChoice {
+            value: value.into(),
+            label: label.into(),
+            description: None,
+            is_default,
+            superseded: false,
+            maker: None,
+        }
+    }
+
+    fn antigravity_launchers() -> Vec<LauncherInfo> {
+        let model = ConfigPicker {
+            id: "model".into(),
+            current: "gemini-4-neon".into(),
+            choices: vec![
+                choice("gemini-4-neon", "Gemini Neon", true),
+                choice("gemini-4-carbon", "Gemini Carbon", false),
+            ],
+        };
+        let effort = ConfigPicker {
+            id: "thought_level".into(),
+            current: "high".into(),
+            choices: vec![
+                choice("low", "Low", false),
+                choice("medium", "Medium", false),
+                choice("high", "High", true),
+                choice("xhigh", "Extra high", false),
+            ],
+        };
+        vec![
+            LauncherInfo {
+                id: "antigravity:builtin-antigravity".into(),
+                provider: "antigravity".into(),
+                label: "Antigravity".into(),
+                permission_mode: PermissionMode::Bypass,
+                config_options: serde_json::Value::Null,
+                status: None,
+                model: None,
+                effort: None,
+                recent_models: Vec::new(),
+            },
+            LauncherInfo {
+                id: "antigravity:profile-kishore".into(),
+                provider: "antigravity".into(),
+                label: "Kishore Ruby".into(),
+                permission_mode: PermissionMode::Bypass,
+                config_options: serde_json::Value::Null,
+                status: None,
+                model: Some(model),
+                effort: Some(effort),
+                recent_models: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn degraded_ready_chat_with_empty_head_falls_back_to_sibling_antigravity_catalog() {
+        let launchers = antigravity_launchers();
+        let (model, effort) = resolve_pickers(PickerInputs {
+            provider: "antigravity",
+            profile: Some("builtin-antigravity"),
+            model_provider: None,
+            started: true,
+            reads_models: false,
+            head_model: None,
+            head_effort: None,
+            saved_model: None,
+            saved_effort: Some("medium"),
+            launchers: &launchers,
+        });
+        let model = model.expect("models should populate from sibling account");
+        assert_eq!(model.choices.len(), 2);
+        assert_eq!(
+            model.choices.first().map(|choice| choice.label.as_str()),
+            Some("Gemini Neon")
+        );
+        let effort = effort.expect("effort should populate from sibling account");
+        assert_eq!(effort.id, "thought_level");
+        assert_eq!(effort.current, "medium");
+        assert_eq!(effort.choices.len(), 4);
+    }
+
+    #[test]
+    fn synthetic_single_raw_model_with_no_effort_hydrates_to_full_catalog_and_efforts() {
+        let launchers = antigravity_launchers();
+        let synthetic = ConfigPicker {
+            id: "model".into(),
+            current: "gemini-4-neon".into(),
+            choices: vec![choice("gemini-4-neon", "gemini-4-neon", false)],
+        };
+        let (model, effort) = resolve_pickers(PickerInputs {
+            provider: "antigravity",
+            profile: Some("builtin-antigravity"),
+            model_provider: None,
+            started: false,
+            reads_models: false,
+            head_model: Some(synthetic),
+            head_effort: None,
+            saved_model: Some("gemini-4-neon"),
+            saved_effort: Some("high"),
+            launchers: &launchers,
+        });
+        let model = model.expect("model hydrated");
+        assert_eq!(model.current, "gemini-4-neon");
+        assert_eq!(model.choices.len(), 2);
+        assert_eq!(
+            model.choices.first().map(|choice| choice.label.as_str()),
+            Some("Gemini Neon")
+        );
+        let effort = effort.expect("effort hydrated");
+        assert_eq!(effort.choices.len(), 4);
+        assert_eq!(effort.current, "high");
+    }
+
+    #[test]
+    fn retired_unknown_model_still_shows_all_live_models_and_efforts() {
+        let launchers = antigravity_launchers();
+        let (model, effort) = resolve_pickers(PickerInputs {
+            provider: "antigravity",
+            profile: Some("profile-kishore"),
+            model_provider: None,
+            started: false,
+            reads_models: false,
+            head_model: None,
+            head_effort: None,
+            saved_model: Some("MODEL_PLACEHOLDER_M532"),
+            saved_effort: None,
+            launchers: &launchers,
+        });
+        let model = model.expect("live models remain pickable");
+        assert_eq!(model.current, "MODEL_PLACEHOLDER_M532");
+        assert_eq!(model.choices.len(), 2);
+        let effort = effort.expect("efforts remain pickable");
+        assert_eq!(effort.choices.len(), 4);
+    }
+
+    #[test]
+    fn healthy_live_session_without_effort_does_not_fabricate_catalog_efforts() {
+        let launchers = antigravity_launchers();
+        let live_model = ConfigPicker {
+            id: "model".into(),
+            current: "gemini-no-think".into(),
+            choices: vec![
+                choice("gemini-no-think", "Gemini Instant", false),
+                choice("gemini-4-neon", "Gemini Neon", true),
+            ],
+        };
+        let (model, effort) = resolve_pickers(PickerInputs {
+            provider: "antigravity",
+            profile: Some("profile-kishore"),
+            model_provider: None,
+            started: true,
+            reads_models: false,
+            head_model: Some(live_model),
+            head_effort: None,
+            saved_model: Some("gemini-no-think"),
+            saved_effort: None,
+            launchers: &launchers,
+        });
+        assert_eq!(model.unwrap().current, "gemini-no-think");
+        assert!(effort.is_none());
     }
 }

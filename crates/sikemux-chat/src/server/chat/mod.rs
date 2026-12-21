@@ -1347,21 +1347,33 @@ impl Chat {
         self.answering.locked().filter(|_| self.working())
     }
 
-    pub fn mark_ready(&self, start: ChatStart) {
-        let options = start.setup.get("configOptions").unwrap_or(&Value::Null);
+    pub fn mark_ready(&self, mut start: ChatStart) {
+        let raw_options = start
+            .setup
+            .get("configOptions")
+            .cloned()
+            .unwrap_or(Value::Null);
         if let Some(core) = self.core.upgrade() {
-            if let Some(launcher) = &self.origin.launcher {
-                let launch = self.current_launch();
-                let told = ModelPick {
-                    model: launch.model,
-                    effort: launch.effort,
-                };
-                core.workspaces()
-                    .note_config_options(launcher, options, &told);
+            let launch = self.current_launch();
+            let launcher = offers::launcher_for(self, &launch);
+            let told = ModelPick {
+                model: launch.model,
+                effort: launch.effort,
+            };
+            core.workspaces()
+                .note_config_options(&launcher, &raw_options, &told);
+            if !crate::acp::pickers::options_offer_any(&raw_options, "model") {
+                if let Some(hydrated) = offers::hydrate_degraded_options(&core, self, &raw_options)
+                {
+                    if let Some(setup) = start.setup.as_object_mut() {
+                        setup.insert("configOptions".to_owned(), hydrated);
+                    }
+                }
             }
             core.names()
                 .note_session(self.agent_id(), &start.session_id);
         }
+        let options = start.setup.get("configOptions").unwrap_or(&Value::Null);
         self.feed.set_start(start.clone());
         self.tell_options(&start.session_id, options);
         self.tell_saved_usage(&start.session_id, &start.setup);

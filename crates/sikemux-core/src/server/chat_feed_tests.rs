@@ -652,3 +652,226 @@ async fn prompt_chat_steers_mid_turn_when_requested_and_supported() {
         other => panic!("expected Prompt fallback, got {}", other.is_some()),
     }
 }
+
+#[tokio::test]
+async fn antigravity_degraded_session_retired_model_and_asleep_picker_stay_populated() {
+    use crate::server::workspace::AddProjectParamsExt;
+    use sikemux_agents::acp::pickers;
+    use sikemux_agents::launch::AgentSpec;
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_chat::server::chat::{begin, set_config, Origin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatAccount, ChatLaunch};
+    use sikemux_workspace::server::workspace::{Launcher, ModelPick};
+    use sikemux_workspace::server::workspace_state::WorkspaceParts;
+
+    let core = Arc::new(crate::server::Core::new(Default::default(), None).unwrap());
+    let project_dir = tempfile::tempdir().unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        AddProjectParams::at(project_dir.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+
+    let healthy_options = json!([
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gemini-4-neon",
+            "options": [
+                { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                { "value": "gemini-4-carbon", "name": "Gemini Carbon" }
+            ]
+        },
+        {
+            "id": "thought_level",
+            "name": "Effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "high",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "medium", "name": "Medium" },
+                { "value": "high", "name": "High" },
+                { "value": "xhigh", "name": "Extra high" }
+            ]
+        }
+    ]);
+    let mode_only = json!([
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "default",
+            "options": [{ "value": "default", "name": "Default" }]
+        }
+    ]);
+
+    core.workspaces().set_launchers(vec![
+        Launcher {
+            id: "antigravity:builtin-antigravity".into(),
+            label: "Antigravity".into(),
+            agent: AgentSpec::new("antigravity"),
+            permission_mode: PermissionMode::Bypass,
+            status: None,
+            program: Some("/nonexistent/agy".into()),
+        },
+        Launcher {
+            id: "antigravity:profile-kishore".into(),
+            label: "Kishore Ruby".into(),
+            agent: AgentSpec::new("antigravity"),
+            permission_mode: PermissionMode::Bypass,
+            status: None,
+            program: Some("/nonexistent/agy".into()),
+        },
+    ]);
+
+    let make_launch = |agent_id: &str, model: Option<&str>| ChatLaunch {
+        agent_id: agent_id.into(),
+        provider: "antigravity".into(),
+        program: std::path::PathBuf::from("/nonexistent/agy"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: project.path.clone(),
+        permission_mode: PermissionMode::Bypass,
+        model: model.map(str::to_owned),
+        model_provider: None,
+        effort: Some("high".into()),
+        resume_id: None,
+        mcp_servers: Vec::new(),
+        account: Some(ChatAccount {
+            id: "builtin-antigravity".into(),
+            label: "Antigravity".into(),
+            env: std::collections::BTreeMap::new(),
+        }),
+        fallbacks: Vec::new(),
+    };
+
+    // 1. Cold cache: even with only a saved model, unstarted Antigravity exposes catalog efforts.
+    let cold_launch = make_launch("agent-cold", Some("gemini-4-neon"));
+    core.workspaces().note_begun(&cold_launch, None, None);
+    let cold_chat = begin(
+        &core,
+        cold_launch,
+        None,
+        Some("antigravity:builtin-antigravity".into()),
+        true,
+        false,
+    )
+    .unwrap();
+    let cold_answer = set_config(&core, "agent-cold", "thought_level".into(), "xhigh".into())
+        .await
+        .expect("cold antigravity should allow choosing thought_level before start");
+    let (_, cold_effort) = pickers::pickers(&cold_answer["configOptions"]);
+    let cold_effort = cold_effort.expect("cold effort populated");
+    assert_eq!(cold_effort.current, "xhigh");
+    assert_eq!(cold_effort.choices.len(), 4);
+
+    // 2. Seed healthy cache on sibling account and verify mode-only degraded mark_ready hydrates.
+    core.workspaces().note_config_options(
+        "antigravity:profile-kishore",
+        &healthy_options,
+        &ModelPick::default(),
+    );
+    core.workspaces().note_config_options(
+        "antigravity:builtin-antigravity",
+        &mode_only,
+        &ModelPick::default(),
+    );
+
+    cold_chat.mark_ready(ChatStart {
+        session_id: "ses-degraded".into(),
+        capabilities: json!({}),
+        setup: json!({ "configOptions": mode_only }),
+    });
+    let hydrated = cold_chat
+        .feed
+        .config_options()
+        .expect("degraded mark_ready should hydrate models and efforts");
+    let (model, effort) = pickers::pickers(&hydrated);
+    let model = model.expect("degraded session has full model list");
+    assert_eq!(model.choices.len(), 2);
+    assert_eq!(
+        model.choices.first().map(|choice| choice.label.as_str()),
+        Some("Gemini Neon")
+    );
+    assert_eq!(
+        effort.expect("degraded session has efforts").choices.len(),
+        4
+    );
+
+    // 3. Retired/unknown model saved on a chat still keeps all live models & efforts pickable.
+    let retired_launch = make_launch("agent-retired", Some("MODEL_PLACEHOLDER_M532"));
+    core.workspaces().note_begun(&retired_launch, None, None);
+    let _retired = begin(
+        &core,
+        retired_launch,
+        None,
+        Some("antigravity:builtin-antigravity".into()),
+        true,
+        false,
+    )
+    .unwrap();
+    let retired_answer = set_config(
+        &core,
+        "agent-retired",
+        "thought_level".into(),
+        "medium".into(),
+    )
+    .await
+    .expect("retired model chat still offers live models and efforts");
+    let (retired_model, retired_effort) = pickers::pickers(&retired_answer["configOptions"]);
+    let retired_model = retired_model.expect("model picker present");
+    assert_eq!(retired_model.current, "MODEL_PLACEHOLDER_M532");
+    assert!(
+        retired_model
+            .choices
+            .iter()
+            .any(|choice| choice.value == "gemini-4-neon" && choice.label == "Gemini Neon"),
+        "live Antigravity models must remain pickable alongside a retired model"
+    );
+    let retired_effort = retired_effort.expect("effort picker remains populated");
+    assert_eq!(retired_effort.current, "medium");
+    assert_eq!(retired_effort.choices.len(), 4);
+
+    // 4. Asleep/stopped chat with a persisted synthetic single-raw-id feed hydrates on pick.
+    let asleep_launch = make_launch("agent-asleep", Some("gemini-4-neon"));
+    core.workspaces().note_begun(&asleep_launch, None, None);
+    let asleep = core
+        .chats()
+        .insert(&core, asleep_launch, Origin::default(), None)
+        .unwrap();
+    asleep.chat.feed.set_start(ChatStart {
+        session_id: "ses-asleep".into(),
+        capabilities: json!({}),
+        setup: json!({
+            "configOptions": [{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [{ "value": "gemini-4-neon", "name": "gemini-4-neon" }]
+            }]
+        }),
+    });
+    core.chats().rest(&asleep.chat);
+    core.chats().remove_if_current(&asleep.chat);
+    let answer = set_config(
+        &core,
+        "agent-asleep",
+        "thought_level".into(),
+        "xhigh".into(),
+    )
+    .await
+    .expect("picking effort on asleep synthetic-only chat should hydrate and succeed");
+    let (model, effort) = pickers::pickers(&answer["configOptions"]);
+    assert_eq!(model.expect("full models restored").choices.len(), 2);
+    let effort = effort.expect("effort restored");
+    assert_eq!(effort.current, "xhigh");
+    assert_eq!(effort.choices.len(), 4);
+}
