@@ -34,6 +34,7 @@ final class Panels {
     private static let maxParked = 2
     private static let fallbackInterval: TimeInterval = 8
     private static let dragCheckInterval: TimeInterval = 0.1
+    private static let rebuildDebounce: TimeInterval = 0.2
 
     private struct PanelEntry {
         let panel: NotchPanel
@@ -61,16 +62,18 @@ final class Panels {
     private var frontmost = FrontmostAppCache()
     private var looking = false
     private var lookAgain = false
-    private var asleep = false
+    private var rebuildGate = RebuildGate()
+    private var lastDisplays: NotchSettings.Displays
 
     init(store: NotchStore) {
         self.store = store
+        self.lastDisplays = store.settings.displays
         store.onPeek = { [weak self] peek in self?.peek(peek) }
         store.onView = { [weak self] in self?.applyVisibility() }
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.scheduleRebuild() }
-        store.onSettings = { [weak self] in self?.rebuild() }
+        store.onSettings = { [weak self] in self?.applySettings() }
         watchWorkspace()
         watchDrags()
         rebuild()
@@ -114,20 +117,62 @@ final class Panels {
         )
         workspaceObservers.append(
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                guard let self else { return }
-                self.asleep = true
-                self.stopTimers()
+                self?.enterSleep(system: true)
             }
         )
         workspaceObservers.append(
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                guard let self else { return }
-                self.asleep = false
-                self.frontmost.invalidate()
-                self.rescheduleTimers()
-                self.tick()
+                self?.leaveSleep(system: true)
             }
         )
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.enterSleep(system: false)
+            }
+        )
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.leaveSleep(system: false)
+            }
+        )
+    }
+
+    private func enterSleep(system: Bool) {
+        let hadWork = rebuildWork != nil
+        rebuildWork?.cancel()
+        rebuildWork = nil
+        if system {
+            rebuildGate.noteSystemSleep(hadScheduledWork: hadWork)
+        } else {
+            rebuildGate.noteScreensSleep(hadScheduledWork: hadWork)
+        }
+        stopTimers()
+    }
+
+    private func leaveSleep(system: Bool) {
+        let result = system ? rebuildGate.noteSystemWake() : rebuildGate.noteScreensWake()
+        guard result.woke else { return }
+        frontmost.invalidate()
+        rescheduleTimers()
+        refreshEnvironment()
+        applyVisibility()
+        if result.needsRebuild { scheduleRebuild() }
+    }
+
+    private func applySettings() {
+        let displays = store.settings.displays
+        if displays != lastDisplays {
+            lastDisplays = displays
+            if rebuildGate.isSleeping {
+                scheduleRebuild()
+            } else {
+                rebuild()
+            }
+            return
+        }
+        rescheduleTimers()
+        refreshEnvironment()
+        applyVisibility()
     }
 
     private func stopTimers() {
@@ -139,7 +184,7 @@ final class Panels {
 
     private func rescheduleTimers() {
         stopTimers()
-        guard !asleep else { return }
+        guard !rebuildGate.isSleeping else { return }
         if store.settings.displays == .pointer {
             pointerTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 self?.checkPointerScreen()
@@ -155,7 +200,7 @@ final class Panels {
     }
 
     private func checkPointerScreen() {
-        guard !asleep, store.settings.displays == .pointer else { return }
+        guard !rebuildGate.isSleeping, store.settings.displays == .pointer else { return }
         let current = wantedScreens().first.flatMap(Self.displayId)
         if current != pointerScreen { rebuild() }
     }
@@ -200,23 +245,39 @@ final class Panels {
         }
     }
 
-    /// Defers display-reconfigure rebuilds off AppKit's synchronous screen-invalidation callback
-    /// and coalesces burst notifications into one pass.
+    /// AppKit aligns window frames to integral points; matching that here stops
+    /// notched screens with half-point centers from resizing on every rebuild.
+    static func panelFrame(for screenFrame: CGRect, geometry: NotchGeometry) -> CGRect {
+        CGRect(
+            x: (geometry.centerX - width / 2).rounded(),
+            y: screenFrame.minY.rounded(),
+            width: width,
+            height: screenFrame.height.rounded()
+        )
+    }
+
+    /// Defers display-reconfigure rebuilds off AppKit's synchronous screen-invalidation callback,
+    /// suppresses them while displays sleep, and debounces wake/hotplug bursts into one pass.
     private func scheduleRebuild() {
         rebuildWork?.cancel()
+        rebuildWork = nil
+        guard rebuildGate.requestRebuild() else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.rebuildWork = nil
+            guard !self.rebuildGate.isSleeping else { return }
             self.rebuild()
         }
         rebuildWork = work
-        DispatchQueue.main.async(execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.rebuildDebounce, execute: work)
     }
 
     func rebuild() {
         rebuildWork?.cancel()
         rebuildWork = nil
-        let wanted = Dictionary(wantedScreens().compactMap { screen in Self.displayId(screen).map { ($0, screen) } },
+        rebuildGate.didRebuild()
+        let screens = wantedScreens()
+        let wanted = Dictionary(screens.compactMap { screen in Self.displayId(screen).map { ($0, screen) } },
                                 uniquingKeysWith: { first, _ in first })
         let before = parked.count
         for (id, entry) in panels where wanted[id] == nil {
@@ -238,16 +299,11 @@ final class Panels {
         parked.filter(\.entry.panel.isVisible).forEach { $0.entry.panel.orderOut(nil) }
         for (id, screen) in wanted {
             let geometry = NotchGeometry.of(screen)
-            let frame = CGRect(
-                x: geometry.centerX - Self.width / 2,
-                y: screen.frame.minY,
-                width: Self.width,
-                height: screen.frame.height
-            )
+            let frame = Self.panelFrame(for: screen.frame, geometry: geometry)
             if let entry = panels[id] {
-                if entry.panel.frame != frame { entry.panel.setFrame(frame, display: true) }
                 entry.island.canvas = frame
                 if entry.island.geometry != geometry { entry.island.geometry = geometry }
+                if entry.panel.frame != frame { entry.panel.setFrame(frame, display: false) }
                 continue
             }
             let island = IslandModel(geometry: geometry)
@@ -284,9 +340,10 @@ final class Panels {
             panels[id] = PanelEntry(panel: panel, island: island, swipe: swipe, observers: [becomeKey, resignKey])
         }
         unparked.filter { !$0.isVisible }.forEach { $0.orderFrontRegardless() }
-        pointerScreen = wantedScreens().first.flatMap(Self.displayId)
+        pointerScreen = screens.first.flatMap(Self.displayId)
         rescheduleTimers()
-        tick()
+        refreshEnvironment()
+        applyVisibility()
     }
 
     private func destroy(_ entry: PanelEntry) {
@@ -305,7 +362,7 @@ final class Panels {
     }
 
     private func refreshEnvironment() {
-        guard !asleep else { return }
+        guard !rebuildGate.isSleeping else { return }
         let watchingDev = !store.options.dev && store.settings.yieldToDev
         let checkFullScreen = store.settings.fullScreen != .always
         lookAround(watchingDev: watchingDev, checkFullScreen: checkFullScreen)
@@ -439,6 +496,62 @@ final class Panels {
         default:
             break
         }
+    }
+}
+
+/// Tracks system and display sleep so screen-change rebuilds wait until displays wake.
+struct RebuildGate {
+    struct WakeResult: Equatable {
+        let woke: Bool
+        let needsRebuild: Bool
+    }
+
+    private(set) var systemAsleep = false
+    private(set) var screensAsleep = false
+    private(set) var pendingRebuild = false
+
+    var isSleeping: Bool { systemAsleep || screensAsleep }
+
+    mutating func requestRebuild() -> Bool {
+        if isSleeping {
+            pendingRebuild = true
+            return false
+        }
+        return true
+    }
+
+    mutating func noteSystemSleep(hadScheduledWork: Bool) {
+        systemAsleep = true
+        if hadScheduledWork { pendingRebuild = true }
+    }
+
+    mutating func noteScreensSleep(hadScheduledWork: Bool) {
+        screensAsleep = true
+        if hadScheduledWork { pendingRebuild = true }
+    }
+
+    mutating func noteSystemWake() -> WakeResult {
+        let wasSleeping = isSleeping
+        systemAsleep = false
+        screensAsleep = false
+        return finishWake(wasSleeping: wasSleeping)
+    }
+
+    mutating func noteScreensWake() -> WakeResult {
+        let wasSleeping = isSleeping
+        screensAsleep = false
+        return finishWake(wasSleeping: wasSleeping)
+    }
+
+    mutating func didRebuild() {
+        pendingRebuild = false
+    }
+
+    private mutating func finishWake(wasSleeping: Bool) -> WakeResult {
+        guard wasSleeping, !isSleeping else { return WakeResult(woke: false, needsRebuild: false) }
+        let needsRebuild = pendingRebuild
+        pendingRebuild = false
+        return WakeResult(woke: true, needsRebuild: needsRebuild)
     }
 }
 
