@@ -119,6 +119,9 @@ final class Dictation {
     }
 
     static func defaultEngine() -> any VoiceDictationEngine {
-        Showcase.current != nil ? ShowcaseDictationEngine() : NativeSpeechDictationEngine()
+        #if DEBUG
+            if Showcase.current != nil { return ShowcaseDictationEngine() }
+        #endif
+        return NativeSpeechDictationEngine()
     }
 }
