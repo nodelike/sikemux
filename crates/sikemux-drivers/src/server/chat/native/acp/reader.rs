@@ -309,6 +309,22 @@ impl Reads for Driver {
                         if should_flush {
                             self.flush_steered_after_compact();
                         }
+                        if !self.sink.reloading() {
+                            if antigravity::is_network_issue_notice(&update) {
+                                self.turns.locked().saw_network_notice = true;
+                                return;
+                            }
+                            if matches!(
+                                UpdateKind::of(&update),
+                                Some(
+                                    UpdateKind::AgentMessageChunk
+                                        | UpdateKind::AgentThoughtChunk
+                                        | UpdateKind::ToolCall
+                                )
+                            ) {
+                                self.turns.locked().saw_network_notice = false;
+                            }
+                        }
                     }
                     self.track_antigravity_tool(&update);
                     if !self.sink.reloading()
@@ -381,6 +397,7 @@ impl Reads for Driver {
             turns.missing_mcp_tool_ids.clear();
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
+            turns.saw_network_notice = false;
             turns.pending_permissions = 0;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);

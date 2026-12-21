@@ -414,6 +414,8 @@ pub struct Chat {
     streamed_at: AtomicU64,
     seen_mem_rev: AtomicU64,
     open_tools: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    network_retry_policy: Mutex<Option<native::NetworkRetryPolicy>>,
 }
 
 impl Chat {
@@ -466,6 +468,8 @@ impl Chat {
             streamed_at: AtomicU64::new(0),
             seen_mem_rev: AtomicU64::new(0),
             open_tools: Mutex::default(),
+            #[cfg(test)]
+            network_retry_policy: Mutex::new(None),
             wanted: tokio::sync::Notify::new(),
             person_came: tokio::sync::Notify::new(),
             answering: Mutex::new(None),
@@ -490,6 +494,27 @@ impl Chat {
 
     pub fn has_open_tools(&self) -> bool {
         !self.open_tools.locked().is_empty()
+    }
+
+    pub(crate) fn clear_open_tools(&self) {
+        self.open_tools.locked().clear();
+    }
+
+    pub(crate) fn turn_had_tools(&self) -> bool {
+        self.turn.locked().had_tools
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_network_retry_policy(&self, policy: native::NetworkRetryPolicy) {
+        *self.network_retry_policy.locked() = Some(policy);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn network_retry_policy(&self) -> native::NetworkRetryPolicy {
+        self.network_retry_policy
+            .locked()
+            .clone()
+            .unwrap_or_default()
     }
 
     fn note_streamed(&self) {
@@ -626,6 +651,7 @@ impl Chat {
         match UpdateKind::within(&payload) {
             Some(UpdateKind::ToolCall) => {
                 self.note_streamed();
+                self.turn.locked().had_tools = true;
                 self.note_tool_state(&payload, true);
                 self.note_tool_call(&payload);
             }
@@ -692,6 +718,7 @@ impl Chat {
             state.unreported = true;
             state.failure = None;
             state.stop_asked = false;
+            state.had_tools = false;
             if state.turn == Turn::Held {
                 state.turn = Turn::Idle;
             }

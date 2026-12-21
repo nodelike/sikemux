@@ -52,6 +52,14 @@ impl Replay {
     }
 }
 
+/// Retry state carried across a process rebind (e.g. Antigravity empty-catalog restart
+/// while offline), so backoff and the retry window keep advancing instead of looping forever.
+#[derive(Clone)]
+pub struct NetworkRetryCarry {
+    pub started_at: std::time::Instant,
+    pub attempts: u32,
+}
+
 /// Starts the chat's agent again on the same session.
 pub struct Rebind {
     pub launch: ChatLaunch,
@@ -69,6 +77,8 @@ pub struct Rebind {
     /// Set after restarting the agent once to re-attach missing `sikemux-tools` MCP,
     /// so a second failure on the same turn surfaces rather than looping.
     pub mcp_restarted: bool,
+    /// Carried backoff state when a network auto-retry triggers a catalog rebind.
+    pub network_retry: Option<NetworkRetryCarry>,
     /// Said in the transcript once the agent is back.
     pub notice: Option<Value>,
 }
@@ -81,6 +91,7 @@ pub struct Carried {
     pub poisoned_recovered: bool,
     pub catalog_restarted: bool,
     pub mcp_restarted: bool,
+    pub network_retry: Option<NetworkRetryCarry>,
     pub notice: Option<Value>,
     /// A session loaded again under a running chat replays history the chat
     /// already shows.
@@ -97,6 +108,7 @@ impl Carried {
                 poisoned_recovered: rebind.poisoned_recovered,
                 catalog_restarted: rebind.catalog_restarted,
                 mcp_restarted: rebind.mcp_restarted,
+                network_retry: rebind.network_retry,
                 notice: rebind.notice,
                 quiet_load: true,
             },
@@ -107,6 +119,7 @@ impl Carried {
                 poisoned_recovered: false,
                 catalog_restarted: false,
                 mcp_restarted: false,
+                network_retry: None,
                 notice: None,
                 quiet_load: false,
             },

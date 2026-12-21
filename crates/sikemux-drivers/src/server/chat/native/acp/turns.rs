@@ -46,6 +46,9 @@ pub(super) struct Turns {
     pub(super) missing_mcp_tool_ids: HashSet<String>,
     #[serde(skip)]
     pub(super) missing_sikemux_tools: bool,
+    /// True when Antigravity streamed its canned network-issue warning chunk during the turn.
+    #[serde(skip)]
+    pub(super) saw_network_notice: bool,
     /// True when Antigravity opened with no selectable models in `configOptions`.
     #[serde(skip)]
     pub(super) model_catalog_empty: bool,

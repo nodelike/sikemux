@@ -250,7 +250,7 @@ async fn a_claude_chat_says_when_claude_retries_its_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_the_network_cut_short_says_so_plainly_and_goes_again_on_retry() {
+async fn a_turn_the_network_cut_short_retries_automatically_and_recovers() {
     let config = tempfile::tempdir().expect("config");
     let core = TestCore::start();
     let (client, mut chat) = core.connect("claude-offline").await;
@@ -261,26 +261,25 @@ async fn a_turn_the_network_cut_short_says_so_plainly_and_goes_again_on_retry() 
     chat.until_ready().await;
     prompt(&client, "claude-offline", &message_id(), "offline").await;
 
-    let head = until_failed(&mut chat).await.view.head;
-    let failure = head.failure.expect("a failure");
-    assert_eq!(failure.kind, FailureKind::Network);
-    assert_eq!(
-        head.error.as_deref(),
-        Some("Lost the connection to the model provider")
-    );
-    assert_eq!(
-        failure.details.as_deref(),
-        Some("API Error: Connection error.")
-    );
+    chat.turn_ended().await;
 
-    client
-        .call(
-            "retryFailed",
-            serde_json::json!({ "agentId": "claude-offline" }),
-        )
-        .await
-        .expect("retry");
-    chat.until(|chat| chat.text().contains("back online")).await;
+    let saw_auto_retry = chat.heads.iter().any(|set| {
+        set.get("retrying").is_some_and(|retrying| {
+            retrying["connection"].as_bool() == Some(true)
+                && retrying["attempt"].as_u64() == Some(1)
+                && retrying["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("retrying in"))
+        })
+    });
+    assert!(
+        saw_auto_retry,
+        "expected automatic network retry notice before recovery: {:?}",
+        chat.heads
+    );
+    assert_eq!(chat.head().failure, None);
+    assert_eq!(chat.head().retrying, None);
+    assert!(chat.text().contains("back online"), "{}", chat.text());
 }
 
 #[tokio::test(flavor = "multi_thread")]

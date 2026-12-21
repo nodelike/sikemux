@@ -1221,3 +1221,604 @@ async fn antigravity_prompt_rebinds_empty_catalog_process_before_sending() {
         Some("check status after wake")
     );
 }
+
+const RAW_NO_ROUTE_ERROR: &str = r#"agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp [2001:4860:4844:400::]:443: connect: no route to host"#;
+
+#[derive(Clone)]
+enum ScriptedStep {
+    FailOther(&'static str),
+    FailNetwork(&'static str),
+    FailSignIn(&'static str),
+    ToolThenFailNetwork(&'static str),
+    Succeed(&'static str),
+}
+
+struct ScriptedState {
+    steps: std::sync::Mutex<std::collections::VecDeque<ScriptedStep>>,
+    prompts: std::sync::Mutex<Vec<Prompt>>,
+    cancels: std::sync::atomic::AtomicUsize,
+    reloadable: bool,
+}
+
+static SCRIPTED: std::sync::Mutex<Option<Arc<ScriptedState>>> = std::sync::Mutex::new(None);
+static SCRIPTED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ScriptedBackend {
+    sink: Sink,
+    state: Arc<ScriptedState>,
+}
+
+impl Backend for ScriptedBackend {
+    type Reply = Value;
+
+    async fn start(
+        _launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let state = SCRIPTED
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("SCRIPTED state installed");
+        Ok((
+            Self { sink, state },
+            Opened {
+                session_id: "ses-scripted".to_owned(),
+                capabilities: json!({}),
+                setup: json!({
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "gemini-4-neon",
+                            "options": [{ "value": "gemini-4-neon", "name": "Gemini 4 Neon" }]
+                        }
+                    ]
+                }),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        self.state.prompts.lock().unwrap().push(prompt);
+        let step = self
+            .state
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(ScriptedStep::Succeed("ok"));
+        let sink = self.sink.clone();
+        tokio::spawn(async move {
+            match step {
+                ScriptedStep::FailOther(msg) => {
+                    sink.end_turn(
+                        turn,
+                        TurnEnd::Failed {
+                            failure: Failure::other(msg),
+                            response: None,
+                        },
+                    );
+                }
+                ScriptedStep::FailNetwork(msg) => {
+                    sink.end_turn(
+                        turn,
+                        TurnEnd::Failed {
+                            failure: Failure::lost_connection(msg),
+                            response: None,
+                        },
+                    );
+                }
+                ScriptedStep::FailSignIn(msg) => {
+                    sink.end_turn(
+                        turn,
+                        TurnEnd::Failed {
+                            failure: Failure::sign_in(msg),
+                            response: None,
+                        },
+                    );
+                }
+                ScriptedStep::ToolThenFailNetwork(msg) => {
+                    sink.update(
+                        "ses-scripted",
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tool-1",
+                            "name": "read_file",
+                            "title": "Read file",
+                            "status": "completed",
+                        }),
+                    );
+                    sink.end_turn(
+                        turn,
+                        TurnEnd::Failed {
+                            failure: Failure::lost_connection(msg),
+                            response: None,
+                        },
+                    );
+                }
+                ScriptedStep::Succeed(answer) => {
+                    sink.update(
+                        "ses-scripted",
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": answer }
+                        }),
+                    );
+                    sink.end_turn(turn, TurnEnd::Completed(turn_answer(StopReason::EndTurn)));
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        self.state
+            .cancels
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn reloadable(&self) -> bool {
+        self.state.reloadable
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+fn install_scripted(steps: Vec<ScriptedStep>, reloadable: bool) -> Arc<ScriptedState> {
+    let state = Arc::new(ScriptedState {
+        steps: std::sync::Mutex::new(steps.into()),
+        prompts: std::sync::Mutex::new(Vec::new()),
+        cancels: std::sync::atomic::AtomicUsize::new(0),
+        reloadable,
+    });
+    *SCRIPTED.lock().unwrap() = Some(state.clone());
+    state
+}
+
+#[tokio::test]
+async fn transient_network_failure_auto_retries_and_recovers() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::Succeed("recovered after route flap"),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(10)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: None,
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "fix the bug".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.feed.last_answer().as_deref() == Some("recovered after route flap")
+                && !chat.prompted()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn must automatically retry and recover");
+
+    assert!(!chat.offline_failed.load(Ordering::Acquire));
+    assert!(!chat.retry_waits.load(Ordering::Acquire));
+    assert_eq!(chat.feed.reconnecting(), None);
+
+    let prompts = state.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts[0].text, "fix the bug");
+    assert!(!prompts[0].resent);
+    assert_eq!(prompts[1].text, "fix the bug");
+    assert!(prompts[1].resent);
+    assert_eq!(prompts[2].text, "fix the bug");
+    assert!(prompts[2].resent);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn mid_turn_network_drop_after_tool_call_retries_with_carry_on_prompt() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::ToolThenFailNetwork(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::Succeed("continued cleanly"),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(10)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: None,
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "run tool then finish".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.feed.last_answer().as_deref() == Some("continued cleanly") && !chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mid-turn drop must auto-retry with carry-on prompt");
+
+    let prompts = state.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0].text, "run tool then finish");
+    assert!(prompts[1].resent);
+    assert!(
+        prompts[1]
+            .text
+            .contains("The connection to the model provider dropped"),
+        "expected carry-on prompt after tool call, got: {}",
+        prompts[1].text
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn user_cancel_aborts_scheduled_network_retry_immediately() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::FailNetwork(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::Succeed("must never run"),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_secs(30)],
+        max_window: std::time::Duration::from_secs(600),
+        max_attempts: None,
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "will be cancelled".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.feed.reconnecting() == Some(1) && chat.offline_failed.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scheduled network retry must report reconnecting attempt 1");
+
+    let _ = chat.send(ChatCommand::Cancel);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if !chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Cancel must stop a scheduled network retry immediately");
+
+    assert!(!chat.offline_failed.load(Ordering::Acquire));
+    assert_eq!(chat.feed.reconnecting(), None);
+    assert_eq!(state.prompts.lock().unwrap().len(), 1);
+    assert_eq!(state.cancels.load(Ordering::Acquire), 0);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn retry_failed_wakes_sleeping_network_retry_early() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::FailNetwork(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::Succeed("woke on online"),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_secs(30)],
+        max_window: std::time::Duration::from_secs(600),
+        max_attempts: None,
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "wake me when online".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.offline_failed.load(Ordering::Acquire) && chat.feed.reconnecting() == Some(1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("chat must enter network retry wait");
+
+    let _ = chat.send(ChatCommand::RetryFailed);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if chat.feed.last_answer().as_deref() == Some("woke on online") && !chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("RetryFailed must wake sleeping network retry immediately");
+
+    assert_eq!(state.prompts.lock().unwrap().len(), 2);
+    assert!(!chat.offline_failed.load(Ordering::Acquire));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn non_network_failures_do_not_auto_retry() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    for step in [
+        ScriptedStep::FailOther(
+            "INVALID_ARGUMENT (code 400): Request contains an invalid argument",
+        ),
+        ScriptedStep::FailSignIn("401 Unauthorized: sign in again"),
+    ] {
+        let state = install_scripted(vec![step, ScriptedStep::Succeed("must not run")], false);
+        let launch = antigravity_launch();
+        let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+        chat.set_network_retry_policy(NetworkRetryPolicy {
+            delays: vec![std::time::Duration::from_millis(5)],
+            max_window: std::time::Duration::from_secs(10),
+            max_attempts: None,
+        });
+        let chat_run = chat.clone();
+        let handle = tokio::spawn(async move {
+            run::<ScriptedBackend>(
+                chat_run,
+                launch,
+                &mut rx,
+                Begin::Start {
+                    rebind: None,
+                    notice: None,
+                },
+            )
+            .await
+        });
+
+        let _ = chat.send(ChatCommand::Prompt {
+            message_id: Some("m1".to_owned()),
+            text: "do not retry".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::PERSON,
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !chat.prompted()
+                    && chat.feed.settled()
+                    && !state.prompts.lock().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("non-network failure must end turn without auto-retry");
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(state.prompts.lock().unwrap().len(), 1);
+        assert!(!chat.offline_failed.load(Ordering::Acquire));
+        assert_eq!(chat.feed.reconnecting(), None);
+
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn exhausted_network_retries_surface_failure_and_keep_manual_retry() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(5)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: Some(2),
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "still offline".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !chat.prompted() && chat.retry_waits.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("exhausted network retries must surface failure with retry_waits");
+
+    assert_eq!(state.prompts.lock().unwrap().len(), 3);
+    assert!(chat.offline_failed.load(Ordering::Acquire));
+    assert!(chat.retry_waits.load(Ordering::Acquire));
+    assert_eq!(chat.feed.reconnecting(), None);
+
+    handle.abort();
+}

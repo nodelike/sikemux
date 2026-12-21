@@ -815,12 +815,39 @@ pub(super) fn step_failure(error: TurnError) -> Failure {
             verify_at: Some(url),
             ..Failure::other("Google wants to confirm this account is yours")
         },
-        None if error.after_answer => Failure {
-            details: Some(error.said),
-            ..Failure::other(DROPPED_ANSWER)
-        },
+        None if error.after_answer => {
+            if sounds_offline(&error.said) {
+                Failure::lost_connection(error.said)
+            } else {
+                Failure {
+                    details: Some(error.said),
+                    ..Failure::other(DROPPED_ANSWER)
+                }
+            }
+        }
         None => turn_failure(error.said),
     }
+}
+
+/// Canned text Antigravity streams into `agent_message_chunk` right before ending a turn
+/// with a network error step.
+pub(super) const NETWORK_ISSUE_NOTICE: &str =
+    "⚠ There was a network issue connecting to the server, please try again.";
+
+pub(super) fn is_network_issue_notice(update: &Value) -> bool {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return false;
+    }
+    let Some(text) = update
+        .pointer("/content/text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    else {
+        return false;
+    };
+    text == NETWORK_ISSUE_NOTICE
+        || (text.starts_with("⚠ There was a network issue connecting to the server")
+            && text.len() <= 120)
 }
 
 /// What the person reads when Google's server cut off an answer it had already given in full.
@@ -841,7 +868,7 @@ pub(super) const NOT_FOUND_AGAIN: &str = "Google's server returned a transient 4
 pub(super) fn retry_prompt(error: &TurnError) -> Option<&'static str> {
     if is_validation_required(error) {
         Some(VERIFY_AGAIN)
-    } else if error.after_answer {
+    } else if error.after_answer && !sounds_offline(&error.said) {
         Some(ANSWER_AGAIN)
     } else if is_mid_turn_not_found(error) {
         Some(NOT_FOUND_AGAIN)

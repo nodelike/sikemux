@@ -190,3 +190,42 @@ fn gateway_call_unwraps_json_string_arguments_and_answer_again_nudges_smaller_ba
         "ANSWER_AGAIN must nudge splitting large parallel calls: {ANSWER_AGAIN}"
     );
 }
+
+#[test]
+fn network_route_error_classifies_cleanly_and_suppresses_stray_notice() {
+    let raw = r#"agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp [2001:4860:4844:400::]:443: connect: no route to host"#;
+    let failure = turn_failure(raw.to_owned());
+    assert_eq!(failure.kind, FailureKind::Network);
+    assert_eq!(failure.title, crate::acp::failure::LOST_CONNECTION);
+    assert_eq!(failure.details.as_deref(), Some(raw));
+
+    let after_answer_offline = TurnError {
+        said: raw.to_owned(),
+        verify_at: None,
+        after_answer: true,
+        had_response_id: true,
+        ran_tools: false,
+    };
+    assert_eq!(retry_prompt(&after_answer_offline), None);
+    let step = step_failure(after_answer_offline);
+    assert_eq!(step.kind, FailureKind::Network);
+    assert_eq!(step.title, crate::acp::failure::LOST_CONNECTION);
+
+    let stray = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+            "type": "text",
+            "text": "⚠ There was a network issue connecting to the server, please try again."
+        }
+    });
+    assert!(is_network_issue_notice(&stray));
+
+    let normal = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+            "type": "text",
+            "text": "Here is the fix for the network issue."
+        }
+    });
+    assert!(!is_network_issue_notice(&normal));
+}
