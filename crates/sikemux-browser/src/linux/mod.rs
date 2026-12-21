@@ -89,6 +89,26 @@ impl Held {
     }
 }
 
+/// Physical bounds keep `wry::WebViewBuilder::build_as_child` out of `dpi::to_physical`,
+/// which panics when X11 reports a zero or non-finite screen `mwidth`.
+pub(crate) fn initial_child_bounds(size: (f64, f64)) -> wry::Rect {
+    let (width, height) = crate::viewport::linux_initial_child_size(size);
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+        size: wry::dpi::PhysicalSize::new(width, height).into(),
+    }
+}
+
+/// Logical bounds keep `wry::WebView::set_bounds` out of `dpi::to_logical`, which panics
+/// if an unrealized or detached GTK widget reports `scale_factor() <= 0`.
+fn logical_set_bounds(origin: (f64, f64), size: (f64, f64), gtk_scale: f64) -> wry::Rect {
+    let ((x, y), (width, height)) = crate::viewport::linux_logical_bounds(origin, size, gtk_scale);
+    wry::Rect {
+        position: wry::dpi::LogicalPosition::new(x, y).into(),
+        size: wry::dpi::LogicalSize::new(width, height).into(),
+    }
+}
+
 /// The page goes before the window it sits in.
 pub(crate) struct Page {
     pub(crate) view: wry::WebView,
@@ -118,10 +138,12 @@ impl Page {
         let (x, y) = (x.max(PARKED), y.max(PARKED));
         let (left, top) = (page.0.max(PARKED), page.1.max(PARKED));
         self.clip.place(x, y, width, height);
-        let _ = self.view.set_bounds(wry::Rect {
-            position: wry::dpi::PhysicalPosition::new((left - x) as i32, (top - y) as i32).into(),
-            size: wry::dpi::PhysicalSize::new(page.2 as u32, page.3 as u32).into(),
-        });
+        let gtk_scale = f64::from(self.view.webview().scale_factor().max(1));
+        let _ = self.view.set_bounds(logical_set_bounds(
+            (left - x, top - y),
+            (page.2, page.3),
+            gtk_scale,
+        ));
     }
 
     pub(crate) fn place_parked(&self, width: f64, height: f64) {
@@ -450,10 +472,7 @@ impl Tab {
                     .with_focused(false)
                     .with_visible(false)
                     .with_hotkeys_zoom(true)
-                    .with_bounds(wry::Rect {
-                        position: wry::dpi::LogicalPosition::new(0., 0.).into(),
-                        size: wry::dpi::LogicalSize::new(size.0, size.1).into(),
-                    })
+                    .with_bounds(initial_child_bounds(size))
                     .with_navigation_handler(move |url| events.may_load(&url))
                     .with_on_page_load_handler(move |event, url| {
                         load.loaded(PageLoad {
@@ -498,8 +517,8 @@ impl Tab {
             };
             crate::linux::page::attach(&view.webview(), &agent_id, &tab_id, attached);
             let page = Page::new(view, clip, parent.ground);
-            // wry sizes a new child window by the screen's DPI over 96, but every later
-            // placement by GTK's own scale, so the page and clip are sized once more that way.
+            // Initial child bounds are physical to bypass wry's X11 DPI math; size the page
+            // and clip once more by GTK's own scale.
             page.place_parked(size.0, size.1);
             Ok(Held::new(page))
         };
@@ -636,5 +655,32 @@ impl Tab {
             });
         });
         receiver.await.map_err(|_| "the tab went away".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_child_bounds_do_not_panic_on_invalid_x11_scale_factors() {
+        let bounds = initial_child_bounds((1280.0, 800.0));
+        for bad_scale in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pos: (i32, i32) = bounds.position.to_physical::<f64>(bad_scale).into();
+            let size: (u32, u32) = bounds.size.to_physical::<u32>(bad_scale).into();
+            assert_eq!(pos, (0, 0));
+            assert_eq!(size, (1280, 800));
+        }
+    }
+
+    #[test]
+    fn logical_set_bounds_do_not_panic_on_invalid_gtk_scale_factors() {
+        let bounds = logical_set_bounds((-20.0, 0.0), (1280.0, 800.0), 2.0);
+        for bad_scale in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pos: (i32, i32) = bounds.position.to_logical::<i32>(bad_scale).into();
+            let size: (i32, i32) = bounds.size.to_logical::<i32>(bad_scale).into();
+            assert_eq!(pos, (-10, 0));
+            assert_eq!(size, (640, 400));
+        }
     }
 }
