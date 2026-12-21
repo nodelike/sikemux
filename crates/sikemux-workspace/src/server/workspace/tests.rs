@@ -1165,3 +1165,131 @@ fn persisted_worktree_project_reconciles_into_main_checkout_on_load() {
     assert_eq!(agent.project, "main-proj");
     assert_eq!(agent.cwd, wt_path);
 }
+
+#[test]
+fn mode_only_antigravity_options_never_poison_cache_and_fall_back_to_sibling_account() {
+    let data = tempfile::tempdir().unwrap();
+    let mode_only = serde_json::json!([
+        {
+            "id": "mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "default",
+            "options": [{ "value": "default", "name": "Default" }]
+        }
+    ]);
+    let healthy = serde_json::json!([
+        {
+            "id": "model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gemini-4-neon",
+            "options": [
+                { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                { "value": "gemini-4-carbon", "name": "Gemini Carbon" }
+            ]
+        },
+        {
+            "id": "thought_level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "high",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "medium", "name": "Medium" },
+                { "value": "high", "name": "High" },
+                { "value": "xhigh", "name": "Extra high" }
+            ]
+        }
+    ]);
+
+    // Simulate a persisted workspace.json already poisoned by an older build with mode-only options
+    // on builtin-antigravity while sibling profile-kishore holds real Antigravity models & efforts.
+    let persisted = serde_json::json!({
+        "version": 7,
+        "launcherOptions": {
+            "antigravity:builtin-antigravity": mode_only,
+            "antigravity:profile-kishore": healthy
+        }
+    });
+    std::fs::write(
+        data.path().join("workspace.json"),
+        serde_json::to_vec(&persisted).unwrap(),
+    )
+    .unwrap();
+
+    let workspaces = Workspaces::new(Some(data.path()), None);
+    let builtin = Launcher {
+        id: "antigravity:builtin-antigravity".into(),
+        label: "Antigravity".into(),
+        agent: AgentSpec::new("antigravity"),
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/usr/local/bin/agy".into()),
+    };
+    let kishore = Launcher {
+        id: "antigravity:profile-kishore".into(),
+        label: "Kishore Ruby".into(),
+        agent: AgentSpec::new("antigravity"),
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/usr/local/bin/agy".into()),
+    };
+    workspaces.set_launchers(vec![builtin, kishore]);
+
+    // Poisoned mode-only entry is NOT treated as kept options, and falls back to sibling models + efforts.
+    assert!(!workspaces.keeps_options("antigravity:builtin-antigravity"));
+    assert!(workspaces.keeps_options("antigravity:profile-kishore"));
+    let fallback = workspaces
+        .launcher_options("antigravity:builtin-antigravity")
+        .expect("should fall back to sibling antigravity account");
+    let (model, effort) = sikemux_agents::acp::pickers::pickers(&fallback);
+    assert_eq!(model.expect("models populated").choices.len(), 2);
+    assert_eq!(effort.expect("effort populated").choices.len(), 4);
+
+    // Writing mode-only options must never overwrite a healthy cache entry.
+    workspaces.note_config_options(
+        "antigravity:profile-kishore",
+        &mode_only,
+        &ModelPick::default(),
+    );
+    assert!(workspaces.keeps_options("antigravity:profile-kishore"));
+
+    // LauncherInfo view for the poisoned account also receives models + efforts from sibling fallback.
+    let view = workspaces.view();
+    let builtin_view = view
+        .launchers
+        .iter()
+        .find(|l| l.id == "antigravity:builtin-antigravity")
+        .expect("builtin launcher present");
+    assert_eq!(
+        builtin_view.model.as_ref().map(|m| m.choices.len()),
+        Some(2)
+    );
+    assert_eq!(
+        builtin_view.effort.as_ref().map(|e| e.choices.len()),
+        Some(4)
+    );
+}
+
+#[test]
+fn cold_antigravity_launcher_info_offers_catalog_thought_levels() {
+    let workspaces = Workspaces::new(None, None);
+    let builtin = Launcher {
+        id: "antigravity:builtin-antigravity".into(),
+        label: "Antigravity".into(),
+        agent: AgentSpec::new("antigravity"),
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/usr/local/bin/agy".into()),
+    };
+    workspaces.set_launchers(vec![builtin]);
+    let view = workspaces.view();
+    let effort = view
+        .launchers
+        .first()
+        .and_then(|launcher| launcher.effort.as_ref())
+        .expect("cold antigravity should still expose catalog effort levels");
+    assert_eq!(effort.id, "thought_level");
+    assert_eq!(effort.choices.len(), 4);
+}

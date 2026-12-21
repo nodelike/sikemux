@@ -435,12 +435,34 @@ async fn tell_sleeping(core: &Arc<Core>, agent_id: &str, before: Option<&str>, t
         ChatEventKind::SessionUpdate,
         serde_json::json!({ "sessionId": agent_id, "update": notice }),
     );
+    if let Some(agent) = core.workspaces().agent(agent_id) {
+        let existing = feed.config_options();
+        if !existing
+            .as_ref()
+            .is_some_and(|opts| crate::acp::pickers::options_offer_any(opts, "model"))
+        {
+            if let Some(hydrated) = super::offers::sleeping_options(core, &agent, existing.as_ref())
+            {
+                let session = agent.resume_id.unwrap_or_else(|| agent_id.to_owned());
+                feed.emit(
+                    ChatEventKind::SessionUpdate,
+                    serde_json::json!({
+                        "sessionId": session,
+                        "update": {
+                            "sessionUpdate": UpdateKind::ConfigOptionUpdate,
+                            "configOptions": hydrated,
+                        },
+                    }),
+                );
+            }
+        }
+    }
     let _ = tokio::task::spawn_blocking(move || feed.rest()).await;
 }
 
 const MOVE_ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn send_switch(core: &Core, agent_id: &str, account: ChatAccount) -> CoreResult<()> {
+async fn send_switch(core: &Arc<Core>, agent_id: &str, account: ChatAccount) -> CoreResult<()> {
     let Some(chat) = core.chats().get(agent_id) else {
         return Ok(());
     };
@@ -455,6 +477,7 @@ async fn send_switch(core: &Core, agent_id: &str, account: ChatAccount) -> CoreR
             super::offers::tell_update(&chat, rebind::switch_notice(&launch, &account, "chosen"));
         }
         chat.set_current(rebind::on_account(chat.provider(), &launch, &account));
+        super::offers::offer_options(core, &chat);
         return Ok(());
     }
     let (moved, answered) = tokio::sync::oneshot::channel();
