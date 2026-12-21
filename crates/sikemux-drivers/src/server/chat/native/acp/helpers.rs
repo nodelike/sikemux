@@ -171,6 +171,7 @@ pub(super) fn describe(error: &Value) -> String {
         .map_or_else(|_| error_text(error), |error| error.to_string())
 }
 
+#[derive(Debug)]
 pub(super) enum Refused {
     SignIn(String),
     Other(String),

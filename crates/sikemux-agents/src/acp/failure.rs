@@ -38,6 +38,18 @@ pub fn session_gone(said: &str) -> bool {
         || lower.contains("no session found")
         || lower.contains("thread not found")
         || lower.contains("no rollout found for thread id")
+        || missing_trajectory(&lower)
+}
+
+fn missing_trajectory(lower: &str) -> bool {
+    let trajectory = lower.contains("failed to ensure trajectory loaded")
+        || lower.contains("failed to load trajectory")
+        || lower.contains("load trajectory");
+    trajectory
+        && (lower.contains("no such file or directory")
+            || lower.contains("cannot find the file")
+            || lower.contains("cannot find the path")
+            || lower.contains("trajectory not found"))
 }
 
 /// Text Claude Code shows instead of an answer when the account is out of
@@ -195,6 +207,40 @@ mod tests {
             "dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host"
         ));
         assert!(!sounds_offline("Invalid request: prompt is too long"));
+    }
+
+    #[test]
+    fn antigravity_missing_trajectory_db_counts_as_session_gone() {
+        let issue_355 = "Failed to load session e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+            failed to ensure trajectory loaded: \
+            failed to load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6 on-demand: \
+            failed to load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+            load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+            open backend /Users/person/.gemini/antigravity-cli/conversations/e22abc87-b3a3-455e-8000-07b03f9f1ce6.db: \
+            unable to open database file: no such file or directory";
+        assert!(session_gone(issue_355));
+        assert!(session_gone(&format!(
+            "{issue_355}: I1208 20:50:38.075683 68 server.go:1310] Starting conversation update stream"
+        )));
+        assert!(session_gone(
+            "Failed to load session abc: load trajectory abc: open backend C:\\Users\\u\\.gemini\\antigravity-cli\\conversations\\abc.db: \
+             unable to open database file: The system cannot find the file specified."
+        ));
+
+        assert!(!session_gone(
+            "Failed to load session abc: load trajectory abc: open backend /tmp/abc.db: \
+             unable to open database file: permission denied"
+        ));
+        assert!(!session_gone(
+            "Failed to load session abc: load trajectory abc: database is locked"
+        ));
+        assert!(!session_gone(
+            "open /tmp/foo.txt: no such file or directory"
+        ));
+        assert!(!session_gone(
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        ));
+        assert!(!session_gone("API Error: Connection error."));
     }
 
     #[test]
