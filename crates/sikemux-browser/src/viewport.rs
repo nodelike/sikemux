@@ -162,8 +162,53 @@ pub struct LinuxShownPlacement {
     pub zoom: f64,
 }
 
+fn sanitize_gtk_scale(gtk_scale: f64) -> f64 {
+    if gtk_scale.is_finite() && gtk_scale >= 1.0 {
+        gtk_scale
+    } else {
+        1.0
+    }
+}
+
+pub fn linux_initial_child_size(size: (f64, f64)) -> (u32, u32) {
+    let clamp = |value: f64| -> u32 {
+        if value.is_finite() {
+            value.round().clamp(1.0, f64::from(u16::MAX)) as u32
+        } else {
+            1
+        }
+    };
+    (clamp(size.0), clamp(size.1))
+}
+
+pub fn linux_logical_bounds(
+    origin: (f64, f64),
+    size: (f64, f64),
+    gtk_scale: f64,
+) -> ((f64, f64), (f64, f64)) {
+    let scale = sanitize_gtk_scale(gtk_scale);
+    let coord = |value: f64| {
+        if value.is_finite() {
+            value / scale
+        } else {
+            0.0
+        }
+    };
+    let dim = |value: f64| {
+        if value.is_finite() {
+            value.max(0.0) / scale
+        } else {
+            0.0
+        }
+    };
+    (
+        (coord(origin.0), coord(origin.1)),
+        (dim(size.0), dim(size.1)),
+    )
+}
+
 pub fn linux_parked_placement(css_size: (f64, f64), gtk_scale: f64) -> LinuxParkedPlacement {
-    let scale = gtk_scale.max(1.0);
+    let scale = sanitize_gtk_scale(gtk_scale);
     LinuxParkedPlacement {
         clip_size: (css_size.0 * scale, css_size.1 * scale),
         logical_view_size: css_size,
@@ -183,7 +228,7 @@ pub fn linux_shown_placement(
     } else {
         1.0
     };
-    let gtk_scale = gtk_scale.max(1.0);
+    let gtk_scale = sanitize_gtk_scale(gtk_scale);
     let page = (
         frame.0 * scale,
         frame.1 * scale,

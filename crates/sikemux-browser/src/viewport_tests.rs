@@ -171,3 +171,35 @@ fn linux_shown_placement_scales_x11_device_pixels_and_keeps_fixed_viewport_css_w
     let effective_css_width = (fractional.page.2 / 1.0) / fractional.zoom;
     assert!((effective_css_width - 390.0).abs() < 1e-6);
 }
+
+#[test]
+fn linux_initial_child_size_clamps_invalid_and_extreme_dimensions() {
+    assert_eq!(linux_initial_child_size((1280.4, 799.6)), (1280, 800));
+    assert_eq!(linux_initial_child_size((0.0, -50.0)), (1, 1));
+    assert_eq!(linux_initial_child_size((f64::NAN, f64::INFINITY)), (1, 1));
+    assert_eq!(
+        linux_initial_child_size((f64::NEG_INFINITY, 100_000.0)),
+        (1, u32::from(u16::MAX))
+    );
+}
+
+#[test]
+fn linux_logical_bounds_fall_back_to_scale_one_on_invalid_gtk_scale() {
+    assert_eq!(
+        linux_logical_bounds((-30.0, 10.0), (1280.0, 800.0), 2.0),
+        ((-15.0, 5.0), (640.0, 400.0))
+    );
+    for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            linux_logical_bounds((-30.0, 10.0), (1280.0, 800.0), bad_scale),
+            ((-30.0, 10.0), (1280.0, 800.0))
+        );
+        let parked = linux_parked_placement((1120.0, 760.0), bad_scale);
+        assert_eq!(parked.clip_size, (1120.0, 760.0));
+        assert_eq!(parked.logical_view_size, (1120.0, 760.0));
+    }
+    assert_eq!(
+        linux_logical_bounds((f64::NAN, f64::INFINITY), (-10.0, f64::NAN), 2.0),
+        ((0.0, 0.0), (0.0, 0.0))
+    );
+}

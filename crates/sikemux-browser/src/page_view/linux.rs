@@ -119,10 +119,7 @@ fn open(
         .with_incognito(true)
         .with_focused(false)
         .with_visible(false)
-        .with_bounds(wry::Rect {
-            position: wry::dpi::LogicalPosition::new(0., 0.).into(),
-            size: wry::dpi::LogicalSize::new(START.0, START.1).into(),
-        })
+        .with_bounds(crate::linux::initial_child_bounds(START))
         .build_as_child(&X11Parent(clip.window))
         .map_err(|error| error.to_string())?;
     let webview = view.webview();
