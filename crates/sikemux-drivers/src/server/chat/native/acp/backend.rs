@@ -60,7 +60,7 @@ pub(super) struct AcpState {
 }
 
 #[derive(Clone, Copy)]
-enum Reopens {
+pub(super) enum Reopens {
     Load,
     Resume,
     No,
@@ -430,7 +430,7 @@ impl Acp {
         Ok((session_id, setup))
     }
 
-    async fn open(
+    pub(super) async fn open(
         driver: &Driver,
         launch: &ChatLaunch,
         brief: Option<&str>,
@@ -476,11 +476,13 @@ impl Acp {
                 Self::open_new(driver, launch, brief, servers).await
             }
             Err(error) => match Refused::of(&error) {
+                Refused::Other(said) | Refused::SignIn(said) if session_gone(&said) => {
+                    Self::open_new(driver, launch, brief, servers).await
+                }
                 Refused::Other(said)
-                    if session_gone(&said)
-                        || (driver.antigravity
-                            && driver.sink.account_moved()
-                            && !sounds_offline(&said)) =>
+                    if driver.antigravity
+                        && driver.sink.account_moved()
+                        && !sounds_offline(&said) =>
                 {
                     Self::open_new(driver, launch, brief, servers).await
                 }

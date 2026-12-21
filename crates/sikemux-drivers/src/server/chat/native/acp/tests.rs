@@ -2159,3 +2159,83 @@ async fn antigravity_steer_during_cancel_retry_preserves_send_order() {
     assert_eq!(turn, 5);
     assert!(matches!(end, TurnEnd::Completed(_)));
 }
+
+#[tokio::test]
+async fn antigravity_open_recovers_with_new_session_when_trajectory_db_is_missing() {
+    let issue_355 = "Failed to load session e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+        failed to ensure trajectory loaded: \
+        failed to load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6 on-demand: \
+        failed to load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+        load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+        open backend /Users/person/.gemini/antigravity-cli/conversations/e22abc87-b3a3-455e-8000-07b03f9f1ce6.db: \
+        unable to open database file: no such file or directory";
+
+    for code in [-32603, -32000] {
+        let (mut driver, _sink, mut rx) = test_driver();
+        let mut launch = test_launch("antigravity");
+        launch.resume_id = Some("e22abc87-b3a3-455e-8000-07b03f9f1ce6".into());
+
+        let open_driver = driver.clone();
+        let open_launch = launch.clone();
+        let opening = tokio::spawn(async move {
+            Acp::open(&open_driver, &open_launch, None, backend::Reopens::Load).await
+        });
+
+        let load_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("session/load sent")
+            .expect("session/load payload");
+        assert_eq!(load_req["method"], AGENT_METHOD_NAMES.session_load);
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": load_req["id"],
+            "error": { "code": code, "message": issue_355 }
+        }));
+
+        let new_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("fallback session/new sent")
+            .expect("session/new payload");
+        assert_eq!(new_req["method"], AGENT_METHOD_NAMES.session_new);
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": new_req["id"],
+            "result": { "sessionId": "fresh-session-1" }
+        }));
+
+        let (session_id, _setup) = opening
+            .await
+            .expect("open task completes")
+            .expect("recovers with fresh session");
+        assert_eq!(session_id, "fresh-session-1");
+    }
+
+    let (mut driver, _sink, mut rx) = test_driver();
+    let mut launch = test_launch("antigravity");
+    launch.resume_id = Some("e22abc87-b3a3-455e-8000-07b03f9f1ce6".into());
+
+    let open_driver = driver.clone();
+    let open_launch = launch.clone();
+    let opening = tokio::spawn(async move {
+        Acp::open(&open_driver, &open_launch, None, backend::Reopens::Load).await
+    });
+
+    let load_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("session/load sent")
+        .expect("session/load payload");
+    assert_eq!(load_req["method"], AGENT_METHOD_NAMES.session_load);
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "id": load_req["id"],
+        "error": {
+            "code": -32603,
+            "message": "Failed to load session e22abc87-b3a3-455e-8000-07b03f9f1ce6: load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: open backend /tmp/x.db: unable to open database file: permission denied"
+        }
+    }));
+
+    assert!(
+        opening.await.expect("open task completes").is_err(),
+        "permission error must not silently discard the session"
+    );
+}
