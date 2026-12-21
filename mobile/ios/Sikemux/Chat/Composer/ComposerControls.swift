@@ -286,3 +286,23 @@ struct FlowRight: Layout {
         return rows
     }
 }
+
+/// The composer's send arrow on its round button, a spinner while what it sends is on its way.
+struct SendCircle: View {
+    @Environment(\.palette) private var palette
+    let busy: Bool
+    let dim: Bool
+
+    var body: some View {
+        Group {
+            if busy {
+                ProgressView().tint(palette.ground).controlSize(.small)
+            } else {
+                IconView(icon: Icons.arrowUp, size: 16).foregroundStyle(palette.ground)
+            }
+        }
+        .frame(width: 34, height: 34)
+        .background(Circle().fill(palette.ink))
+        .opacity(dim ? 0.28 : 1)
+    }
+}
