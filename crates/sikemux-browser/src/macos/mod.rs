@@ -167,6 +167,10 @@ struct TabWebViewIvars {
     pending_drop: PendingFileDrop,
 }
 
+fn sizes_match(a: NSSize, b: NSSize) -> bool {
+    (a.width - b.width).abs() < 1e-6 && (a.height - b.height).abs() < 1e-6
+}
+
 define_class!(
     /// A tab's page as a child of the app's window. App chords go on to the
     /// window's menu rather than stopping in the page, and the first click on
@@ -178,6 +182,44 @@ define_class!(
     struct TabWebView;
 
     impl TabWebView {
+        // SAFETY: matches NSView's `resizeWithOldSuperviewSize:`: an NSSize in, nothing out.
+        #[unsafe(method(resizeWithOldSuperviewSize:))]
+        fn resize_with_old_superview_size(&self, old_size: NSSize) {
+            // Keep the view pinned to a non-flipped parent's top edge via origin
+            // alone; AppKit's default `ViewMinYMargin` calls `setFrame:` and can
+            // pixel-round fractional frame sizes, triggering a WKWebView resize.
+            if self.autoresizingMask() == NSAutoresizingMaskOptions::ViewMinYMargin {
+                // SAFETY: main thread, and `self` is alive during AppKit layout.
+                if let Some(parent) = unsafe { self.superview() } {
+                    if !parent.isFlipped() {
+                        let delta_y = parent.bounds().size.height - old_size.height;
+                        if delta_y != 0.0 {
+                            let mut origin = self.frame().origin;
+                            origin.y += delta_y;
+                            self.setFrameOrigin(origin);
+                        }
+                        return;
+                    }
+                }
+            }
+            // SAFETY: forwards other masks or flipped parents to WKWebView on the main thread.
+            let _: () = unsafe { msg_send![super(self), resizeWithOldSuperviewSize: old_size] };
+        }
+
+        // SAFETY: matches NSView's `setFrameSize:`: an NSSize in, nothing out.
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            // AppKit's `ViewMinYMargin` re-applies the frame size on parent height
+            // changes; forwarding that no-op to WKWebView clips a scaled page.
+            if sizes_match(new_size, self.frame().size)
+                && !sizes_match(self.bounds().size, new_size)
+            {
+                return;
+            }
+            // SAFETY: hands the size change on to WKWebView's own handler on the main thread.
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+        }
+
         // SAFETY: matches NSView's `performKeyEquivalent:`: an event in, a BOOL out.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, _event: &NSEvent) -> Bool {

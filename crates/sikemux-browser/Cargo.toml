@@ -95,6 +95,10 @@ harness = false
 name = "pdf_export"
 harness = false
 
+[[test]]
+name = "scaled_viewport_resize"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", features = ["v3_24"] }
 raw-window-handle = "0.6"
