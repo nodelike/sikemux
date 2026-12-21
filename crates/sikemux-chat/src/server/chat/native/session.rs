@@ -46,7 +46,7 @@ use super::process::Released;
 use super::process::{AgentRecord, Process};
 use crate::server::activity_log::{Compaction, ModelCall};
 pub use sikemux_drivers::server::chat::native::session::{
-    slim, Backend, Prompt, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
+    slim, Backend, Prompt, RestartReason, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
 };
 
 impl From<&Replay> for Prompt {
@@ -62,20 +62,33 @@ impl From<&Replay> for Prompt {
     }
 }
 
+/// Pause before rebinding an Antigravity process after a mid-turn sign-in failure so
+/// OAuth token refresh after a restart or wake has time to settle.
+#[cfg(not(test))]
+const SIGN_IN_REBIND_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const SIGN_IN_REBIND_BACKOFF: std::time::Duration = std::time::Duration::ZERO;
+
 /// Where a chat's brief says it is from, when it goes with the first message.
 const BRIEF_URI: &str = "sikemux://memory";
+
+struct Settled {
+    turn: u64,
+    rebind: bool,
+}
+
 enum Woke {
     Command(Option<ChatCommand>),
     Closed(String),
     Broken(String),
     Failed(Failed),
     Stalled(u64),
-    Settled(u64),
+    Settled(Settled),
 }
 
 struct RestartSession {
     backoff: std::time::Duration,
-    offline_if_repeated: bool,
+    reason: RestartReason,
 }
 
 /// A turn that failed in a way a new agent process or another account may fix.
@@ -85,6 +98,7 @@ pub struct Failed {
     response: Option<Value>,
     poisoned_session: bool,
     restart_session: Option<RestartSession>,
+    rebind_after: bool,
 }
 
 /// What tells a chat a session's history, the one thing a chat's saved history
@@ -223,7 +237,7 @@ pub struct ChatSink {
     telling: ChatTelling,
     failed: mpsc::UnboundedSender<Failed>,
     broken: mpsc::UnboundedSender<String>,
-    settled: mpsc::UnboundedSender<u64>,
+    settled: mpsc::UnboundedSender<Settled>,
     account: Option<String>,
     tool_instructions: Option<String>,
 }
@@ -294,8 +308,9 @@ impl SinkPort for ChatSink {
         let chat = &self.chat;
         chat.cancel_permissions();
         let answer = match &end {
-            TurnEnd::Completed(payload) => Some(payload),
+            TurnEnd::Completed(payload) | TurnEnd::CompletedAndRebind(payload) => Some(payload),
             TurnEnd::Failed { response, .. }
+            | TurnEnd::FailedAndRebind { response, .. }
             | TurnEnd::PoisonedSession { response, .. }
             | TurnEnd::RestartSession { response, .. } => response.as_ref(),
             _ => None,
@@ -304,8 +319,9 @@ impl SinkPort for ChatSink {
             core.activity_log()
                 .turn_answered(&chat.current_now(), answer);
         }
+        let mut rebind_after = matches!(end, TurnEnd::CompletedAndRebind(_));
         match end {
-            TurnEnd::Completed(payload) => {
+            TurnEnd::Completed(payload) | TurnEnd::CompletedAndRebind(payload) => {
                 chat.note_answered(
                     payload.get("stopReason") == Some(&json!(StopReason::Cancelled)),
                 );
@@ -328,6 +344,21 @@ impl SinkPort for ChatSink {
                     response,
                     poisoned_session: false,
                     restart_session: None,
+                    rebind_after: false,
+                });
+                return;
+            }
+            TurnEnd::FailedAndRebind { failure, response }
+                if failure.kind != FailureKind::Other =>
+            {
+                chat.end_unprompted();
+                let _ = self.failed.send(Failed {
+                    turn,
+                    failure,
+                    response,
+                    poisoned_session: false,
+                    restart_session: None,
+                    rebind_after: true,
                 });
                 return;
             }
@@ -339,6 +370,7 @@ impl SinkPort for ChatSink {
                     response,
                     poisoned_session: true,
                     restart_session: None,
+                    rebind_after: false,
                 });
                 return;
             }
@@ -346,7 +378,7 @@ impl SinkPort for ChatSink {
                 failure,
                 response,
                 backoff,
-                offline_if_repeated,
+                reason,
             } => {
                 chat.end_unprompted();
                 let _ = self.failed.send(Failed {
@@ -354,10 +386,8 @@ impl SinkPort for ChatSink {
                     failure,
                     response,
                     poisoned_session: false,
-                    restart_session: Some(RestartSession {
-                        backoff,
-                        offline_if_repeated,
-                    }),
+                    restart_session: Some(RestartSession { backoff, reason }),
+                    rebind_after: false,
                 });
                 return;
             }
@@ -367,15 +397,28 @@ impl SinkPort for ChatSink {
                 chat.finish_turn(response.unwrap_or_else(|| turn_answer(StopReason::EndTurn)));
                 chat.fail_turn(failure);
             }
+            TurnEnd::FailedAndRebind { failure, response } => {
+                rebind_after = true;
+                let failure = failure.payload(self.account.as_deref());
+                chat.turn_failing(&failure, Fault::Broke);
+                chat.finish_turn(response.unwrap_or_else(|| turn_answer(StopReason::EndTurn)));
+                chat.fail_turn(failure);
+            }
             TurnEnd::Refused(message) => chat.fail_turn(error_message(message)),
             TurnEnd::Broken(reason) => {
                 chat.cut_turn();
-                let _ = self.settled.send(turn);
+                let _ = self.settled.send(Settled {
+                    turn,
+                    rebind: false,
+                });
                 let _ = self.broken.send(reason);
                 return;
             }
         }
-        let _ = self.settled.send(turn);
+        let _ = self.settled.send(Settled {
+            turn,
+            rebind: rebind_after,
+        });
     }
 
     fn letter_unread(&self, text: String) {
@@ -505,6 +548,10 @@ pub struct SessionState {
     poisoned_recovered: bool,
     #[serde(default)]
     catalog_restarted: bool,
+    #[serde(default)]
+    mcp_restarted: bool,
+    #[serde(default)]
+    rebind_for_mcp: bool,
     signed_in_at_start: Option<SignIn>,
     reloadable: bool,
     /// The turn asked to stop, which is given a while before the agent is
@@ -562,7 +609,7 @@ pub async fn run<B: Backend>(
     let provider = launch.provider.clone();
     let (failed_tx, mut failed_rx) = mpsc::unbounded_channel::<Failed>();
     let (broken_tx, broken_rx) = mpsc::unbounded_channel::<String>();
-    let (settled_tx, mut settled_rx) = mpsc::unbounded_channel::<u64>();
+    let (settled_tx, mut settled_rx) = mpsc::unbounded_channel::<Settled>();
     // The agent signs in as whoever owns the folder it runs in, so that folder names the
     // account its live limits and failures belong to, whatever the chat was labelled.
     let account = (chat.core.upgrade())
@@ -619,6 +666,7 @@ pub async fn run<B: Backend>(
                 signed_in_again,
                 poisoned_recovered,
                 catalog_restarted,
+                mcp_restarted,
                 notice: carried,
                 quiet_load,
             } = Carried::from(rebind);
@@ -701,6 +749,8 @@ pub async fn run<B: Backend>(
                 signed_in_again,
                 poisoned_recovered,
                 catalog_restarted,
+                mcp_restarted,
+                rebind_for_mcp: false,
                 signed_in_at_start,
                 reloadable: backend.reloadable(),
                 stopping: None,
@@ -1268,7 +1318,11 @@ impl<B: Backend> Running<'_, B> {
         };
         let person = (state.last_prompt.as_ref()).is_some_and(|prompt| prompt.person);
         let retry = if let Some(restart) = failed.restart_session {
-            if !stopped && state.reloadable && !state.catalog_restarted {
+            let already_restarted = match restart.reason {
+                RestartReason::Catalog { .. } => state.catalog_restarted,
+                RestartReason::MissingMcp => state.mcp_restarted,
+            };
+            if !stopped && state.reloadable && !already_restarted {
                 let planned = state.last_prompt.clone().and_then(|replay| {
                     let launch = chat.relaunch(self.launch)?;
                     Some((launch, replay))
@@ -1278,20 +1332,32 @@ impl<B: Backend> Running<'_, B> {
                         if !restart.backoff.is_zero() {
                             tokio::time::sleep(restart.backoff).await;
                         }
+                        let (catalog_restarted, mcp_restarted) = match restart.reason {
+                            RestartReason::Catalog { .. } => (true, state.mcp_restarted),
+                            RestartReason::MissingMcp => (state.catalog_restarted, true),
+                        };
                         Some(Rebind {
                             launch,
                             replay: Some(replay),
                             exhausted: state.exhausted.clone(),
                             signed_in_again: state.signed_in_again,
                             poisoned_recovered: state.poisoned_recovered,
-                            catalog_restarted: true,
+                            catalog_restarted,
+                            mcp_restarted,
                             notice: None,
                         })
                     }
                     None => None,
                 }
             } else {
-                if !stopped && restart.offline_if_repeated {
+                if !stopped
+                    && matches!(
+                        restart.reason,
+                        RestartReason::Catalog {
+                            offline_if_repeated: true
+                        }
+                    )
+                {
                     let detail = failed
                         .failure
                         .details
@@ -1319,6 +1385,7 @@ impl<B: Backend> Running<'_, B> {
                     signed_in_again: state.signed_in_again,
                     poisoned_recovered: true,
                     catalog_restarted: state.catalog_restarted,
+                    mcp_restarted: state.mcp_restarted,
                     notice: Some(sikemux_fold::update::notice(
                         "warning",
                         "Started a fresh session after Antigravity rejected the previous one",
@@ -1339,17 +1406,26 @@ impl<B: Backend> Running<'_, B> {
                         signed_in_again: state.signed_in_again,
                         poisoned_recovered: state.poisoned_recovered,
                         catalog_restarted: state.catalog_restarted,
+                        mcp_restarted: state.mcp_restarted,
                         notice: None,
                     })
                 }
                 FailureKind::SignIn if state.reloadable && !state.signed_in_again => {
-                    chat.relaunch(self.launch).map(|launch| Rebind {
+                    let launch = chat.relaunch(self.launch);
+                    if launch.is_some()
+                        && self.provider == "antigravity"
+                        && !SIGN_IN_REBIND_BACKOFF.is_zero()
+                    {
+                        tokio::time::sleep(SIGN_IN_REBIND_BACKOFF).await;
+                    }
+                    launch.map(|launch| Rebind {
                         launch,
                         replay: state.last_prompt.clone(),
                         exhausted: state.exhausted.clone(),
                         signed_in_again: true,
                         poisoned_recovered: state.poisoned_recovered,
                         catalog_restarted: state.catalog_restarted,
+                        mcp_restarted: state.mcp_restarted,
                         notice: None,
                     })
                 }
@@ -1371,6 +1447,7 @@ impl<B: Backend> Running<'_, B> {
                             signed_in_again: false,
                             poisoned_recovered: state.poisoned_recovered,
                             catalog_restarted: state.catalog_restarted,
+                            mcp_restarted: state.mcp_restarted,
                             notice: Some(notice),
                         })
                     })
@@ -1380,6 +1457,9 @@ impl<B: Backend> Running<'_, B> {
         };
         if let Some(rebind) = retry {
             return ControlFlow::Break(Outcome::Rebind(Box::new(rebind)));
+        }
+        if failed.rebind_after && state.reloadable {
+            state.rebind_for_mcp = true;
         }
         let last_prompt = state.last_prompt.take();
         state.hold_failed(chat, last_prompt);
@@ -1416,17 +1496,35 @@ impl<B: Backend> Running<'_, B> {
         ControlFlow::Continue(())
     }
 
-    /// Turn `settled` is over in the agent too, so a move to another account waiting on it
-    /// goes ahead.
-    fn settled(&mut self, settled: u64) -> ControlFlow<Outcome> {
-        if settled != self.state.turn {
+    /// Turn `settled` is over in the agent too, so a move to another account or a silent
+    /// MCP-reattach rebind waiting on it goes ahead.
+    fn settled(&mut self, settled: Settled) -> ControlFlow<Outcome> {
+        if settled.turn != self.state.turn {
             return ControlFlow::Continue(());
         }
-        self.state
+        if let Some(outcome) = self
+            .state
             .switching
             .take()
             .and_then(|switching| switching.carry_out(&self.chat, self.provider, self.launch))
-            .map_or(ControlFlow::Continue(()), ControlFlow::Break)
+        {
+            return ControlFlow::Break(outcome);
+        }
+        if settled.rebind && self.state.reloadable {
+            if let Some(launch) = self.chat.relaunch(self.launch) {
+                return ControlFlow::Break(Outcome::Rebind(Box::new(Rebind {
+                    launch,
+                    replay: None,
+                    exhausted: Vec::new(),
+                    signed_in_again: false,
+                    poisoned_recovered: false,
+                    catalog_restarted: false,
+                    mcp_restarted: false,
+                    notice: None,
+                })));
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     /// Turn `stalled` was asked to stop a while ago and is still at work.
@@ -1647,19 +1745,25 @@ impl<B: Backend> Running<'_, B> {
         // A sign-in made elsewhere since the agent started is only
         // read by a new agent process.
         let changed = sign_in::signed_in(self.provider, &self.launch.env);
-        if self.state.reloadable
-            && changed.is_some()
+        let sign_in_changed = changed.is_some()
             && self.state.signed_in_at_start.is_some()
-            && changed != self.state.signed_in_at_start
+            && changed != self.state.signed_in_at_start;
+        let empty_antigravity_catalog = self.provider == "antigravity"
+            && self.state.setup.get("configOptions").is_some()
+            && !crate::acp::pickers::offers_any(&self.state.setup, "model");
+        if self.state.reloadable
+            && (sign_in_changed || self.state.rebind_for_mcp || empty_antigravity_catalog)
         {
             if let Some(launch) = chat.relaunch(self.launch) {
+                self.state.rebind_for_mcp = false;
                 return ControlFlow::Break(Outcome::Rebind(Box::new(Rebind {
                     launch,
                     replay: Some(replay),
                     exhausted: Vec::new(),
                     signed_in_again: false,
                     poisoned_recovered: false,
-                    catalog_restarted: false,
+                    catalog_restarted: empty_antigravity_catalog,
+                    mcp_restarted: false,
                     notice: None,
                 })));
             }
@@ -1890,12 +1994,13 @@ impl<B: Backend> Running<'_, B> {
             self.state.hold_failed(&self.chat, Some(prompt));
             return ControlFlow::Continue(());
         }
-        if self.provider == "antigravity"
-            && self.state.reloadable
-            && !crate::acp::pickers::offers_any(&self.state.setup, "model")
-        {
+        let needs_rebind = self.state.rebind_for_mcp
+            || (self.provider == "antigravity"
+                && !crate::acp::pickers::offers_any(&self.state.setup, "model"));
+        if self.state.reloadable && needs_rebind {
             if let Some(launch) = self.chat.relaunch(self.launch) {
                 self.state.fresh_turn(&self.chat);
+                self.state.rebind_for_mcp = false;
                 return ControlFlow::Break(Outcome::Rebind(Box::new(Rebind {
                     launch,
                     replay: Some(prompt),
@@ -1903,6 +2008,7 @@ impl<B: Backend> Running<'_, B> {
                     signed_in_again: false,
                     poisoned_recovered: false,
                     catalog_restarted: false,
+                    mcp_restarted: false,
                     notice: None,
                 })));
             }
@@ -1988,6 +2094,7 @@ fn switch_to(
         signed_in_again: false,
         poisoned_recovered: false,
         catalog_restarted: false,
+        mcp_restarted: false,
         notice,
     })))
 }
@@ -2018,6 +2125,7 @@ impl SessionState {
         self.signed_in_again = false;
         self.poisoned_recovered = false;
         self.catalog_restarted = false;
+        self.mcp_restarted = false;
         self.hold_failed(chat, None);
         chat.offline_failed.store(false, Ordering::Release);
         reset::cancel(chat);
@@ -2049,6 +2157,7 @@ fn not_taken_over(chat: &Chat, launch: &ChatLaunch, error: &str) -> Outcome {
             signed_in_again: false,
             poisoned_recovered: false,
             catalog_restarted: false,
+            mcp_restarted: false,
             notice: Some(notice),
         })),
         None => {
@@ -2115,6 +2224,7 @@ async fn restart(
         signed_in_again: false,
         poisoned_recovered: false,
         catalog_restarted: false,
+        mcp_restarted: false,
         notice: Some(super::super::restart_notice(title, why)),
     }))
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::chat::native::session::RestartReason;
 use std::path::PathBuf;
 
 fn test_launch(provider: &str) -> ChatLaunch {
@@ -1842,12 +1843,17 @@ async fn antigravity_emits_restart_session_on_pre_execution_unknown_model_key() 
     match end {
         TurnEnd::RestartSession {
             failure,
-            offline_if_repeated,
+            reason,
             backoff,
             ..
         } => {
             assert_eq!(failure.title, said);
-            assert!(offline_if_repeated);
+            assert_eq!(
+                reason,
+                RestartReason::Catalog {
+                    offline_if_repeated: true
+                }
+            );
             assert_eq!(backoff, antigravity::CATALOG_RESTART_BACKOFF);
         }
         _ => panic!("expected TurnEnd::RestartSession"),
@@ -1868,7 +1874,9 @@ async fn antigravity_emits_restart_session_on_pre_execution_unknown_model_key() 
     assert!(matches!(
         end,
         TurnEnd::RestartSession {
-            offline_if_repeated: false,
+            reason: RestartReason::Catalog {
+                offline_if_repeated: false
+            },
             ..
         }
     ));
@@ -1904,7 +1912,7 @@ async fn antigravity_emits_restart_session_on_pre_execution_unknown_model_key() 
 }
 
 #[tokio::test]
-async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_error() {
+async fn antigravity_restarts_or_rebinds_when_sikemux_tools_mcp_is_missing() {
     let (mut driver, sink, mut rx) = test_driver();
     driver.servers = Arc::from([crate::launch::tools::TOOLS_SERVER.to_owned()]);
     {
@@ -1923,25 +1931,33 @@ async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_erro
         "sessionUpdate": "tool_call_update",
         "toolCallId": "call_1",
         "status": "failed",
-        "rawOutput": { "error": "server sikemux is not allowed in this context" }
+        "rawOutput": { "error": "server sikemux-tools is not allowed in this context" }
     }));
 
     driver
         .finish_antigravity_turn(20, json!({ "stopReason": "end_turn" }), None)
         .await;
 
-    let parsed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+    // Must NOT prompt the same broken agy process again; must request a full process restart.
+    assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
         .await
-        .expect("missing-MCP turn triggers one silent retry")
-        .expect("retry prompt written to agy");
-    assert_eq!(parsed["method"], AGENT_METHOD_NAMES.session_prompt);
-    assert_eq!(
-        parsed["params"]["prompt"][0]["text"],
-        json!(antigravity::MCP_ATTACHED_AGAIN)
-    );
+        .is_err());
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("pure missing-MCP turn triggers session restart");
+    assert_eq!(turn, 20);
+    assert!(matches!(
+        end,
+        TurnEnd::RestartSession {
+            reason: RestartReason::MissingMcp,
+            backoff,
+            ..
+        } if backoff == antigravity::MCP_RETRY_BACKOFF
+    ));
 
     // When another real tool also ran in the turn (e.g. run_command alongside an unknown
-    // mcp_sikemux-tools_call error), do not replay the turn and duplicate side effects.
+    // mcp_sikemux-tools_agent error), do not replay side effects, AND silently rebind agy
+    // so the next turn attaches sikemux-tools.
     {
         let mut turns = driver.turns.locked();
         turns.prompted = 21;
@@ -1954,7 +1970,7 @@ async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_erro
         "sessionUpdate": "tool_call_update",
         "toolCallId": "call_mcp",
         "status": "failed",
-        "content": [{ "type": "content", "content": { "type": "text", "text": "Error invalid tool call: unknown tool: \"mcp_sikemux-tools_call\" — check spelling" } }]
+        "content": [{ "type": "content", "content": { "type": "text", "text": "Error invalid tool call: unknown tool: \"mcp_sikemux-tools_agent\"" } }]
     }));
     driver.track_antigravity_tool(&json!({
         "sessionUpdate": "tool_call",
@@ -1970,9 +1986,397 @@ async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_erro
 
     let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
         .await
-        .expect("mixed-tool turn finishes normally without replay");
+        .expect("mixed-tool turn finishes and schedules silent rebind");
     assert_eq!(turn, 21);
-    assert!(matches!(end, TurnEnd::Completed(_)));
+    assert!(matches!(end, TurnEnd::CompletedAndRebind(_)));
+
+    // Cancelled turn with missing-MCP also rebinds without replaying.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 22;
+        turns.started_tool_ids.clear();
+        turns.missing_mcp_tool_ids.clear();
+        turns.missing_sikemux_tools = false;
+    }
+    driver.track_antigravity_tool(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_cancel",
+        "status": "failed",
+        "rawOutput": { "error": "server \"sikemux-tools\" is not allowed in this context" }
+    }));
+    driver
+        .finish_antigravity_turn(22, json!({ "stopReason": "cancelled" }), None)
+        .await;
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("cancelled missing-MCP turn schedules silent rebind");
+    assert_eq!(turn, 22);
+    assert!(matches!(end, TurnEnd::CompletedAndRebind(_)));
+
+    // Errored turn after missing-MCP surfaces the failure and still schedules rebind.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 23;
+        turns.started_tool_ids.clear();
+        turns.missing_mcp_tool_ids.clear();
+        turns.missing_sikemux_tools = false;
+    }
+    driver.track_antigravity_tool(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_err",
+        "status": "failed",
+        "rawOutput": { "error": "unknown tool: \"mcp_sikemux-tools_trigger\"" }
+    }));
+    driver
+        .finish_antigravity_turn(
+            23,
+            json!({ "stopReason": "end_turn" }),
+            Some((
+                sessions::antigravity::TurnError {
+                    said: "Error 500: internal error".to_owned(),
+                    verify_at: None,
+                    after_answer: false,
+                    had_response_id: true,
+                    ran_tools: true,
+                },
+                ("ses-missing-mcp".to_owned(), 5),
+            )),
+        )
+        .await;
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("errored missing-MCP turn surfaces failure and schedules rebind");
+    assert_eq!(turn, 23);
+    assert!(matches!(end, TurnEnd::FailedAndRebind { .. }));
+}
+
+#[tokio::test]
+async fn antigravity_begin_retries_transient_sign_in_and_bounds_persistent_failure() {
+    let backoffs = [Duration::ZERO, Duration::ZERO, Duration::ZERO];
+
+    // Transient -32000 on the first two startup attempts recovers on attempt 3 without
+    // flagging needs_sign_in.
+    let mut attempts = 0usize;
+    let mut sign_in_flagged = 0usize;
+    let recovered = backend::begin_with_retries(
+        "agent-koyasu",
+        Duration::ZERO,
+        &backoffs,
+        || sign_in_flagged += 1,
+        || {
+            attempts += 1;
+            let current = attempts;
+            async move {
+                if current < 3 {
+                    Err(backend::BeginError::SignIn(
+                        "Authentication required".to_owned(),
+                    ))
+                } else {
+                    Ok("started")
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(recovered, Ok("started"));
+    assert_eq!(attempts, 3);
+    assert_eq!(sign_in_flagged, 0);
+
+    // Persistent -32000 exhausts all retries, marks needs_sign_in once, and returns the error.
+    let mut persistent_attempts = 0usize;
+    let mut persistent_flagged = 0usize;
+    let failed = backend::begin_with_retries::<&str, _, _>(
+        "agent-koyasu",
+        Duration::ZERO,
+        &backoffs,
+        || persistent_flagged += 1,
+        || {
+            persistent_attempts += 1;
+            async {
+                Err(backend::BeginError::SignIn(
+                    "Authentication required".to_owned(),
+                ))
+            }
+        },
+    )
+    .await;
+    assert_eq!(failed, Err("Authentication required".to_owned()));
+    assert_eq!(persistent_attempts, 4);
+    assert_eq!(persistent_flagged, 1);
+
+    // Offline DNS failure under -32000 does NOT mark the account as signed out.
+    let mut offline_flagged = 0usize;
+    let offline = backend::begin_with_retries::<&str, _, _>(
+        "agent-koyasu",
+        Duration::ZERO,
+        &[Duration::ZERO],
+        || offline_flagged += 1,
+        || async {
+            Err(backend::BeginError::SignIn(
+                "Authentication required: lookup oauth2.googleapis.com: no such host".to_owned(),
+            ))
+        },
+    )
+    .await;
+    assert!(offline.is_err());
+    assert_eq!(offline_flagged, 0);
+}
+
+#[tokio::test]
+async fn antigravity_auth_required_rpc_classifies_unknown_model_key_and_offline_errors() {
+    let (driver, sink, _rx) = test_driver();
+
+    // ACP -32000 carrying an unknown model key error on wake restarts the session instead
+    // of flagging a sign-in failure.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 30;
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = true;
+    }
+    driver.finish_answered(
+        30,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required",
+            "data": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("unknown model key under -32000 emits RestartSession");
+    assert_eq!(turn, 30);
+    assert!(matches!(
+        end,
+        TurnEnd::RestartSession {
+            reason: RestartReason::Catalog {
+                offline_if_repeated: true
+            },
+            ..
+        }
+    ));
+
+    // ACP -32000 with offline/DNS details maps to Network instead of SignIn.
+    driver.finish_answered(
+        31,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required",
+            "data": "Post \"https://oauth2.googleapis.com/token\": dial tcp: lookup oauth2.googleapis.com: no such host"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("offline -32000 maps to Network failure");
+    assert_eq!(turn, 31);
+    assert!(matches!(
+        end,
+        TurnEnd::Failed { failure, .. } if failure.kind == crate::acp::failure::FailureKind::Network
+    ));
+
+    // Plain ACP -32000 still maps to SignIn.
+    driver.finish_answered(
+        32,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("plain -32000 maps to SignIn failure");
+    assert_eq!(turn, 32);
+    assert!(matches!(
+        end,
+        TurnEnd::Failed { failure, .. } if failure.kind == crate::acp::failure::FailureKind::SignIn
+    ));
+}
+
+#[tokio::test]
+async fn antigravity_streamed_unknown_model_key_never_classifies_as_auth_required() {
+    let (mut driver, sink, _rx) = test_driver();
+    let chunk = "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n";
+
+    // When agy streams the executor error as an agent_message_chunk and then returns bare
+    // ACP -32000 Authentication required, Sikemux must NEVER classify it as SignIn.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 40;
+        turns.session_id = "ses-gotrade".to_owned();
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = true;
+    }
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-gotrade",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": chunk }
+            }
+        }
+    }));
+    driver.finish_answered(
+        40,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("streamed unknown model key overrides bare -32000");
+    assert_eq!(turn, 40);
+    match end {
+        TurnEnd::RestartSession {
+            failure, reason, ..
+        } => {
+            assert_ne!(failure.kind, crate::acp::failure::FailureKind::SignIn);
+            assert!(failure.title.contains("MODEL_PLACEHOLDER_M532"));
+            assert_eq!(
+                reason,
+                RestartReason::Catalog {
+                    offline_if_repeated: true
+                }
+            );
+        }
+        _ => panic!("expected TurnEnd::RestartSession"),
+    }
+
+    // Even when tools already ran in the turn, streamed unknown model key + -32000 must
+    // classify as FailureKind::Other (never SignIn).
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 41;
+        turns.turn_had_tools = true;
+    }
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-gotrade",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": chunk }
+            }
+        }
+    }));
+    driver.finish_answered(
+        41,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("post-tool streamed unknown model key must not classify as SignIn");
+    assert_eq!(turn, 41);
+    match end {
+        TurnEnd::Failed { failure, .. } => {
+            assert_ne!(failure.kind, crate::acp::failure::FailureKind::SignIn);
+            assert!(failure.title.contains("MODEL_PLACEHOLDER_M532"));
+        }
+        _ => panic!("expected TurnEnd::Failed"),
+    }
+
+    // If agy returns Ok(end_turn) after streaming unknown model key and trajectory log has no
+    // step error yet, finish_antigravity_turn still triggers RestartSession cleanly.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 42;
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = false;
+    }
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-gotrade",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": chunk }
+            }
+        }
+    }));
+    driver
+        .finish_antigravity_turn(42, json!({ "stopReason": "end_turn" }), None)
+        .await;
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("streamed unknown model key on Ok turn triggers RestartSession");
+    assert_eq!(turn, 42);
+    assert!(matches!(
+        end,
+        TurnEnd::RestartSession {
+            reason: RestartReason::Catalog {
+                offline_if_repeated: false
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn antigravity_stale_model_key_resolves_to_live_offered_model() {
+    let populated = json!({
+        "configOptions": [{
+            "id": "model",
+            "currentValue": "MODEL_PLACEHOLDER_M532",
+            "options": [
+                { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                { "value": "gemini-4-neon", "name": "Gemini 4 Neon", "isDefault": true }
+            ]
+        }]
+    });
+    // Saved stale/retired key falls back to the live default offered model.
+    assert_eq!(
+        backend::resolve_antigravity_model(&populated, Some("MODEL_PLACEHOLDER_M532")).as_deref(),
+        Some("gemini-4-neon")
+    );
+    // Resumed session with no saved model whose currentValue is retired also re-resolves.
+    assert_eq!(
+        backend::resolve_antigravity_model(&populated, None).as_deref(),
+        Some("gemini-4-neon")
+    );
+    // Saved valid model is kept as-is.
+    assert_eq!(
+        backend::resolve_antigravity_model(&populated, Some("gemini-3-pro")).as_deref(),
+        Some("gemini-3-pro")
+    );
+    // Valid currentValue with no saved model needs no extra set_option call.
+    let valid_current = json!({
+        "configOptions": [{
+            "id": "model",
+            "currentValue": "gemini-4-neon",
+            "options": [
+                { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+            ]
+        }]
+    });
+    assert_eq!(
+        backend::resolve_antigravity_model(&valid_current, None),
+        None
+    );
+    // Saved stale model with valid live currentValue explicitly selects currentValue.
+    assert_eq!(
+        backend::resolve_antigravity_model(&valid_current, Some("MODEL_PLACEHOLDER_M532"))
+            .as_deref(),
+        Some("gemini-4-neon")
+    );
+    // Empty catalog (offline wake) returns None without fabricating a choice.
+    let empty_catalog = json!({
+        "configOptions": [{
+            "id": "mode",
+            "currentValue": "default",
+            "options": [{ "value": "default", "name": "Default" }]
+        }]
+    });
+    assert_eq!(
+        backend::resolve_antigravity_model(&empty_catalog, Some("gemini-4-neon")),
+        None
+    );
 }
 
 #[tokio::test]

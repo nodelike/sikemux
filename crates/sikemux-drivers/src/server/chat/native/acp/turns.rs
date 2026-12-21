@@ -49,6 +49,9 @@ pub(super) struct Turns {
     /// True when Antigravity opened with no selectable models in `configOptions`.
     #[serde(skip)]
     pub(super) model_catalog_empty: bool,
+    /// Executor unknown-model error streamed as an agent message chunk during this turn.
+    #[serde(skip)]
+    pub(super) unknown_model_key: Option<String>,
     #[serde(default)]
     pub(super) session_id: String,
     #[serde(default)]
