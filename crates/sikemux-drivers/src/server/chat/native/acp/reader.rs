@@ -311,6 +311,17 @@ impl Reads for Driver {
                         }
                     }
                     self.track_antigravity_tool(&update);
+                    if !self.sink.reloading()
+                        && UpdateKind::of(&update) == Some(UpdateKind::AgentMessageChunk)
+                    {
+                        if let Some(text) = update
+                            .pointer("/content/text")
+                            .and_then(Value::as_str)
+                            .filter(|text| antigravity::is_unknown_model_key_text(text))
+                        {
+                            self.turns.locked().unknown_model_key = Some(text.trim().to_owned());
+                        }
+                    }
                     if !self.sink.reloading() {
                         self.asked_questions.record(&update);
                     }
@@ -369,6 +380,7 @@ impl Reads for Driver {
             turns.started_tool_ids.clear();
             turns.missing_mcp_tool_ids.clear();
             turns.missing_sikemux_tools = false;
+            turns.unknown_model_key = None;
             turns.pending_permissions = 0;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);

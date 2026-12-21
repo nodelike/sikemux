@@ -631,6 +631,7 @@ pub fn carry_on(
                 signed_in_again: false,
                 poisoned_recovered: false,
                 catalog_restarted: false,
+                mcp_restarted: false,
                 notice,
             })),
             notice: None,

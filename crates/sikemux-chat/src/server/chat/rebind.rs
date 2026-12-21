@@ -66,6 +66,9 @@ pub struct Rebind {
     /// Set after restarting the agent once to re-hydrate an empty/stale model catalog,
     /// so a second failure on the same turn surfaces rather than looping.
     pub catalog_restarted: bool,
+    /// Set after restarting the agent once to re-attach missing `sikemux-tools` MCP,
+    /// so a second failure on the same turn surfaces rather than looping.
+    pub mcp_restarted: bool,
     /// Said in the transcript once the agent is back.
     pub notice: Option<Value>,
 }
@@ -77,6 +80,7 @@ pub struct Carried {
     pub signed_in_again: bool,
     pub poisoned_recovered: bool,
     pub catalog_restarted: bool,
+    pub mcp_restarted: bool,
     pub notice: Option<Value>,
     /// A session loaded again under a running chat replays history the chat
     /// already shows.
@@ -92,6 +96,7 @@ impl Carried {
                 signed_in_again: rebind.signed_in_again,
                 poisoned_recovered: rebind.poisoned_recovered,
                 catalog_restarted: rebind.catalog_restarted,
+                mcp_restarted: rebind.mcp_restarted,
                 notice: rebind.notice,
                 quiet_load: true,
             },
@@ -101,6 +106,7 @@ impl Carried {
                 signed_in_again: false,
                 poisoned_recovered: false,
                 catalog_restarted: false,
+                mcp_restarted: false,
                 notice: None,
                 quiet_load: false,
             },

@@ -71,14 +71,70 @@ enum Steering {
     Answering(Sent),
 }
 
-enum BeginError {
+pub(super) enum BeginError {
     McpPreloadFailed,
+    SignIn(String),
     Other(String),
 }
 
 impl From<String> for BeginError {
     fn from(error: String) -> Self {
         Self::Other(error)
+    }
+}
+
+pub(super) async fn begin_with_retries<T, F, Fut>(
+    agent_id: &str,
+    mcp_backoff: std::time::Duration,
+    auth_backoffs: &[std::time::Duration],
+    mut on_needs_sign_in: impl FnMut(),
+    mut attempt: F,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, BeginError>>,
+{
+    let mut mcp_retries = 0usize;
+    let mut auth_retries = 0usize;
+    loop {
+        match attempt().await {
+            Ok(started) => return Ok(started),
+            Err(BeginError::McpPreloadFailed) if mcp_retries == 0 => {
+                mcp_retries += 1;
+                eprintln!(
+                    "sikemux core: Antigravity failed to preload {} for {}; retrying once",
+                    crate::launch::tools::TOOLS_SERVER,
+                    agent_id
+                );
+                if !mcp_backoff.is_zero() {
+                    tokio::time::sleep(mcp_backoff).await;
+                }
+            }
+            Err(BeginError::McpPreloadFailed) => {
+                return Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned());
+            }
+            Err(BeginError::SignIn(said)) => {
+                if let Some(&wait) = auth_backoffs.get(auth_retries) {
+                    auth_retries += 1;
+                    eprintln!(
+                        "sikemux core: Antigravity returned transient sign-in error for {} during start (attempt {}/{}): {}; retrying",
+                        agent_id,
+                        auth_retries,
+                        auth_backoffs.len(),
+                        said
+                    );
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    continue;
+                }
+                if !sounds_offline(&said) {
+                    on_needs_sign_in();
+                }
+                return Err(said);
+            }
+            Err(BeginError::Other(error)) => return Err(error),
+        }
     }
 }
 
@@ -97,24 +153,15 @@ impl Acp {
         brief: Option<&str>,
         sink: Sink,
     ) -> Result<(Self, Opened), String> {
-        for attempt in 0..2 {
-            match Self::begin_once(launch, brief, sink.clone()).await {
-                Ok(started) => return Ok(started),
-                Err(BeginError::McpPreloadFailed) if attempt == 0 => {
-                    eprintln!(
-                        "sikemux core: Antigravity failed to preload {} for {}; retrying once",
-                        crate::launch::tools::TOOLS_SERVER,
-                        launch.agent_id
-                    );
-                    tokio::time::sleep(antigravity::MCP_RETRY_BACKOFF).await;
-                }
-                Err(BeginError::McpPreloadFailed) => {
-                    return Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned());
-                }
-                Err(BeginError::Other(error)) => return Err(error),
-            }
-        }
-        Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned())
+        let sign_in_sink = sink.clone();
+        begin_with_retries(
+            &launch.agent_id,
+            antigravity::MCP_RETRY_BACKOFF,
+            &antigravity::AUTH_RETRY_BACKOFFS,
+            move || sign_in_sink.needs_sign_in(),
+            || Self::begin_once(launch, brief, sink.clone()),
+        )
+        .await
     }
 
     async fn begin_once(
@@ -230,7 +277,21 @@ impl Acp {
         let (session_id, setup) = match opened {
             Ok(opened) => opened,
             Err(Refused::SignIn(said)) if signs_in => {
-                driver.sink.needs_sign_in();
+                // On wake or server restart, an already-authenticated Antigravity session can
+                // hit transient ACP -32000 while OAuth refresh settles. Restart agy and retry
+                // before surfacing a permanent sign-in failure.
+                let retry_transient = driver.antigravity
+                    && (account.is_some()
+                        || launch.resume_id.is_some()
+                        || driver.sink.reloading()
+                        || driver.sink.has_answered());
+                if retry_transient {
+                    process.stop().await;
+                    return Err(BeginError::SignIn(said));
+                }
+                if !sounds_offline(&said) {
+                    driver.sink.needs_sign_in();
+                }
                 return Err(BeginError::Other(said));
             }
             Err(Refused::SignIn(error) | Refused::Other(error)) => {
@@ -525,14 +586,21 @@ impl Acp {
         Ok(())
     }
 
-    /// Applies saved model and effort when still offered, skipping stale choices.
+    /// Applies saved model and effort when still offered; for Antigravity, re-resolves stale or
+    /// retired model keys against the live offered catalog instead of leaving the session wedged.
     async fn apply_saved_choices(&mut self, model: Option<&str>, effort: Option<&str>) {
-        if let Some(model) = model.filter(|model| pickers::offers(&self.kept.setup, "model", model))
-        {
+        let chosen_model = if self.driver.antigravity {
+            resolve_antigravity_model(&self.kept.setup, model)
+        } else {
+            model
+                .filter(|model| pickers::offers(&self.kept.setup, "model", model))
+                .map(str::to_owned)
+        };
+        if let Some(model) = chosen_model {
             let applied = if self.kept.model_outside_config {
-                self.set_model(model).await
+                self.set_model(&model).await
             } else {
-                self.set_option("model", model).await
+                self.set_option("model", &model).await
             };
             if let Err(error) = applied {
                 eprintln!("The agent did not take the saved model {model}: {error}");
@@ -843,5 +911,56 @@ impl Backend for Acp {
 
     fn responder(&self, reply: Asked) -> Respond {
         self.driver.responder(reply)
+    }
+}
+
+fn find_offered_choice(choices: &Value, default_only: bool) -> Option<String> {
+    let list = choices.as_array()?;
+    for choice in list {
+        if let Some(value) = choice
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            if !default_only
+                || choice
+                    .get("isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                return Some(value.to_owned());
+            }
+        }
+        if let Some(nested) = find_offered_choice(&choice["options"], default_only) {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn fallback_offered_model(setup: &Value) -> Option<String> {
+    let options =
+        pickers::config_option(setup, |option| option["id"] == "model")?.get("options")?;
+    find_offered_choice(options, true).or_else(|| find_offered_choice(options, false))
+}
+
+/// Resolves which model Antigravity should apply after `session/new` or `session/load`.
+/// Keeps `saved` when offered; when `saved` or the resumed session's current model is
+/// stale/retired while the live catalog is populated, falls back to a live offered model.
+pub(super) fn resolve_antigravity_model(setup: &Value, saved: Option<&str>) -> Option<String> {
+    if let Some(saved) = saved.filter(|model| pickers::offers(setup, "model", model)) {
+        return Some(saved.to_owned());
+    }
+    if !pickers::offers_any(setup, "model") {
+        return None;
+    }
+    let current = pickers::current_choice(setup, "model")
+        .filter(|value| !value.is_empty() && pickers::offers(setup, "model", value));
+    if saved.is_some() {
+        current.or_else(|| fallback_offered_model(setup))
+    } else if current.is_some() {
+        None
+    } else {
+        fallback_offered_model(setup)
     }
 }

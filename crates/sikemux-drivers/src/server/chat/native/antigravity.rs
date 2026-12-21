@@ -873,13 +873,20 @@ pub(super) fn is_mid_turn_not_found(error: &TurnError) -> bool {
 
 pub(super) const CATALOG_RESTART_BACKOFF: Duration = Duration::from_secs(2);
 
+/// Backoffs between retries when an already-authenticated Antigravity session hits ACP `-32000`
+/// on `session/load` / `session/new` right after a restart or host wake before OAuth refresh settles.
+pub(super) const AUTH_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(6),
+];
+
 /// agy flips `UseAICodeMendel` and kicks off its async remote flags fetch right before answering
 /// `session/new` and `session/load`. Waiting briefly before the first prompt prevents Turn 1 from
 /// building an executor while `enable-customization-kind-mcp` is still false.
 pub(super) const MCP_SETTLE: Duration = Duration::from_secs(1);
 pub(super) const MCP_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 pub(super) const MCP_PRELOAD_FAILED_ERROR: &str = "Antigravity could not attach Sikemux's tools (sikemux-tools MCP preload failed). Try starting the chat again.";
-pub(super) const MCP_ATTACHED_AGAIN: &str = "Sikemux's MCP tools (sikemux-tools: guide and call) are now attached. Continue your task from where you left off without repeating completed work.";
 
 pub(super) fn is_missing_sikemux_tools_error(update: &Value) -> bool {
     if update.get("status").and_then(Value::as_str) != Some("failed") {
@@ -911,7 +918,9 @@ pub(super) fn is_missing_sikemux_tools_error(update: &Value) -> bool {
         (lower.contains("unknown tool:")
             && (lower.contains("mcp_sikemux-tools_") || lower.contains("\"call_mcp_tool\"")))
             || ((lower.contains("server sikemux is not allowed")
-                || lower.contains("server sikemux-tools is not allowed"))
+                || lower.contains("server \"sikemux\" is not allowed")
+                || lower.contains("server sikemux-tools is not allowed")
+                || lower.contains("server \"sikemux-tools\" is not allowed"))
                 && lower.contains("not allowed in this context"))
     })
 }

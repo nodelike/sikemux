@@ -66,11 +66,29 @@ pub fn slim(value: &mut Value) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartReason {
+    /// Model catalog was unhydrated (e.g. Antigravity starting during wake before DNS settled).
+    Catalog { offline_if_repeated: bool },
+    /// Required `sikemux-tools` MCP server failed to attach to this session; restart and reattach.
+    MissingMcp,
+}
+
 pub enum TurnEnd {
     /// The `turn_completed` payload, such as `{"stopReason": "end_turn"}`.
     Completed(Value),
+    /// The turn completed with side effects (or was cancelled), so do not replay it,
+    /// but the underlying agent process is missing required MCP tools and must be
+    /// silently rebound on the same session before the next turn.
+    CompletedAndRebind(Value),
     /// The agent could not finish it, and said why.
     Failed {
+        failure: Failure,
+        response: Option<Value>,
+    },
+    /// Same as [`Self::Failed`], and the agent process also needs a silent rebind
+    /// (e.g. missing `sikemux-tools` MCP attachment) before taking another turn.
+    FailedAndRebind {
         failure: Failure,
         response: Option<Value>,
     },
@@ -81,15 +99,14 @@ pub enum TurnEnd {
         failure: Failure,
         response: Option<Value>,
     },
-    /// The agent failed before running any tools because its model catalog was unhydrated
-    /// (e.g. Antigravity starting during a host wake before DNS settled). The chat loop waits
-    /// `backoff`, restarts the agent on the same session once, and if `offline_if_repeated` is
-    /// set treats a repeated failure as a lost network connection so it retries when online.
+    /// The agent failed before running any real tools (unhydrated model catalog or missing
+    /// `sikemux-tools` MCP server). The chat loop waits `backoff`, restarts the agent on the
+    /// same session once, and replays the prompt.
     RestartSession {
         failure: Failure,
         response: Option<Value>,
         backoff: std::time::Duration,
-        offline_if_repeated: bool,
+        reason: RestartReason,
     },
     /// The agent turned the prompt down with this error.
     Refused(String),
@@ -107,6 +124,14 @@ impl TurnEnd {
                 if failure.kind == FailureKind::Other && sounds_offline(&failure.title) =>
             {
                 Self::Failed {
+                    failure: Failure::lost_connection(failure.title),
+                    response,
+                }
+            }
+            Self::FailedAndRebind { failure, response }
+                if failure.kind == FailureKind::Other && sounds_offline(&failure.title) =>
+            {
+                Self::FailedAndRebind {
                     failure: Failure::lost_connection(failure.title),
                     response,
                 }

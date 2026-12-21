@@ -232,7 +232,9 @@ impl<const OFFLINE: bool> Backend for UnknownModelKeyBackend<OFFLINE> {
                 ),
                 response: Some(json!({ "stopReason": "end_turn" })),
                 backoff: std::time::Duration::ZERO,
-                offline_if_repeated: OFFLINE,
+                reason: RestartReason::Catalog {
+                    offline_if_repeated: OFFLINE,
+                },
             },
         );
         Ok(())
@@ -702,4 +704,520 @@ async fn steered_second_message_with_shown_stays_visible_in_order_without_duplic
     );
 
     handle.abort();
+}
+
+struct MissingMcpBackend<const MIXED: bool> {
+    sink: Sink,
+}
+
+impl<const MIXED: bool> Backend for MissingMcpBackend<MIXED> {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let session_id = launch
+            .resume_id
+            .clone()
+            .unwrap_or_else(|| "ses-mcp".to_owned());
+        Ok((
+            Self { sink },
+            Opened {
+                session_id,
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+        let end = if MIXED {
+            TurnEnd::CompletedAndRebind(json!({ "stopReason": "end_turn" }))
+        } else {
+            TurnEnd::RestartSession {
+                failure: Failure::other(
+                    "Antigravity could not attach Sikemux's tools (sikemux-tools MCP preload failed). Try starting the chat again.",
+                ),
+                response: Some(json!({ "stopReason": "end_turn" })),
+                backoff: std::time::Duration::ZERO,
+                reason: RestartReason::MissingMcp,
+            }
+        };
+        self.sink.end_turn(turn, end);
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn missing_sikemux_tools_restarts_session_once_and_mixed_tool_turn_rebinds_silently() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let tx = chat.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(ChatCommand::Prompt {
+            message_id: Some("m-mcp".to_owned()),
+            text: "check agent status".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+    });
+
+    // Pure missing-MCP turn restarts agy on the same session and replays the prompt once.
+    let first = run::<MissingMcpBackend<false>>(
+        chat.clone(),
+        launch.clone(),
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("pure missing-MCP triggers rebind");
+    let rebind = match first {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind on pure missing-MCP turn"),
+    };
+    assert_eq!(rebind.launch.resume_id, launch.resume_id);
+    assert!(rebind.mcp_restarted);
+    assert!(!rebind.catalog_restarted);
+    assert_eq!(
+        rebind.replay.as_ref().map(|r| r.text.as_str()),
+        Some("check agent status")
+    );
+
+    // Repeating missing-MCP after restart must NOT loop; it surfaces the failure cleanly.
+    let retry_launch = rebind.launch.clone();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let chat_second = chat.clone();
+    let handle = tokio::spawn(async move {
+        let res = run::<MissingMcpBackend<false>>(
+            chat_second,
+            retry_launch,
+            &mut rx,
+            Begin::Start {
+                rebind: Some(rebind),
+                notice: None,
+            },
+        )
+        .await;
+        let _ = done_tx.send(res);
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.retry_waits.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second consecutive missing-MCP surfaces failure without looping");
+    handle.abort();
+    assert!(done_rx.try_recv().is_err());
+
+    // Mixed-tool turn completes cleanly without replaying AND silently rebinds agy for next turn.
+    let (mixed_chat, mut mixed_rx) = Chat::for_test(launch.clone(), true);
+    let tx_mixed = mixed_chat.clone();
+    tokio::spawn(async move {
+        let _ = tx_mixed.send(ChatCommand::Prompt {
+            message_id: Some("m-mixed".to_owned()),
+            text: "inspect files and message agent".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+    });
+    let mixed = run::<MissingMcpBackend<true>>(
+        mixed_chat.clone(),
+        launch.clone(),
+        &mut mixed_rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("mixed-tool missing-MCP turn returns silent rebind");
+    let mixed_rebind = match mixed {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected silent Outcome::Rebind after mixed-tool missing-MCP turn"),
+    };
+    assert_eq!(mixed_rebind.launch.resume_id, launch.resume_id);
+    assert!(
+        mixed_rebind.replay.is_none(),
+        "must not replay a turn that already ran built-in tools"
+    );
+    assert!(mixed_rebind.notice.is_none());
+    assert!(!mixed_chat.prompted());
+    assert!(!mixed_chat.retry_waits.load(Ordering::Acquire));
+}
+
+struct SignInThenOkBackend<const ALWAYS_FAIL: bool> {
+    sink: Sink,
+}
+
+impl<const ALWAYS_FAIL: bool> Backend for SignInThenOkBackend<ALWAYS_FAIL> {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let session_id = launch
+            .resume_id
+            .clone()
+            .unwrap_or_else(|| "ses-auth".to_owned());
+        Ok((
+            Self { sink },
+            Opened {
+                session_id,
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+        let end = if ALWAYS_FAIL {
+            TurnEnd::Failed {
+                failure: Failure::sign_in("Authentication required"),
+                response: None,
+            }
+        } else {
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" }))
+        };
+        self.sink.end_turn(turn, end);
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn unknown_model_key_followed_by_transient_sign_in_recovers_without_killing_chat() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let tx = chat.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(ChatCommand::Prompt {
+            message_id: Some("m-wake".to_owned()),
+            text: "scheduled wake trigger".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(false),
+        });
+    });
+
+    // Step 1: unknown model key triggers a catalog restart preserving the session.
+    let first = run::<UnknownModelKeyBackend<true>>(
+        chat.clone(),
+        launch.clone(),
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("catalog restart rebinds");
+    let rebind1 = match first {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind after unknown model key"),
+    };
+    assert!(rebind1.catalog_restarted);
+    assert!(!rebind1.signed_in_again);
+
+    // Step 2: replayed prompt hits transient ACP -32000 Authentication required -> rebinds once.
+    let second = run::<SignInThenOkBackend<true>>(
+        chat.clone(),
+        rebind1.launch.clone(),
+        &mut rx,
+        Begin::Start {
+            rebind: Some(rebind1),
+            notice: None,
+        },
+    )
+    .await
+    .expect("transient sign-in triggers one rebind");
+    let rebind2 = match second {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind on transient -32000"),
+    };
+    assert!(rebind2.signed_in_again);
+    assert!(rebind2.catalog_restarted);
+    assert_eq!(rebind2.launch.resume_id, launch.resume_id);
+    assert_eq!(
+        rebind2.replay.as_ref().map(|r| r.text.as_str()),
+        Some("scheduled wake trigger")
+    );
+
+    // Step 3: replayed prompt succeeds on the refreshed process without losing the chat.
+    let third_launch = rebind2.launch.clone();
+    let chat_third = chat.clone();
+    let handle = tokio::spawn(async move {
+        let _ = run::<SignInThenOkBackend<false>>(
+            chat_third,
+            third_launch,
+            &mut rx,
+            Begin::Start {
+                rebind: Some(rebind2),
+                notice: None,
+            },
+        )
+        .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.has_answered() && !chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("replayed trigger completes cleanly after recovery");
+    assert!(!chat.retry_waits.load(Ordering::Acquire));
+    handle.abort();
+}
+
+struct EmptyCatalogBackend;
+
+impl Backend for EmptyCatalogBackend {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        _sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let session_id = launch
+            .resume_id
+            .clone()
+            .unwrap_or_else(|| "ses-empty".to_owned());
+        Ok((
+            Self,
+            Opened {
+                session_id,
+                capabilities: json!({}),
+                setup: json!({
+                    "configOptions": [{
+                        "id": "mode",
+                        "currentValue": "default",
+                        "options": [{ "value": "default", "name": "Default" }]
+                    }]
+                }),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, _turn: u64, _prompt: Prompt) -> Result<(), String> {
+        panic!(
+            "prompt must not be sent into an empty-catalog Antigravity process before rebinding"
+        );
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn antigravity_prompt_rebinds_empty_catalog_process_before_sending() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let tx = chat.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(ChatCommand::Prompt {
+            message_id: Some("m-fresh".to_owned()),
+            text: "check status after wake".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+    });
+
+    let outcome = run::<EmptyCatalogBackend>(
+        chat.clone(),
+        launch.clone(),
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("empty-catalog prompt rebinds cleanly");
+
+    let rebind = match outcome {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind when Antigravity started with empty model catalog"),
+    };
+    assert_eq!(rebind.launch.resume_id, launch.resume_id);
+    assert!(rebind.catalog_restarted);
+    assert_eq!(
+        rebind.replay.as_ref().map(|r| r.text.as_str()),
+        Some("check status after wake")
+    );
 }
