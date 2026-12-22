@@ -6,7 +6,6 @@ use super::Core;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 use sikemux_view::calls::PersonCall;
-use sikemux_view::proof::ProofBadge;
 
 /// Names on each call the chats that show it, the one that opens it first: an agent no agent
 /// started shows its own, a worker's is on the desk of the lead at the top, and its project's
@@ -55,17 +54,7 @@ pub(crate) fn place<'a>(core: &Core, calls: impl IntoIterator<Item = &'a mut Per
             shown_in.push(open.unwrap_or(&call.asker.agent_id).clone());
         }
         call.shown_in = shown_in;
-        call.proof = call_proof(core, call);
     }
-}
-
-fn call_proof(core: &Core, call: &PersonCall) -> Option<ProofBadge> {
-    let subject = call
-        .about
-        .as_ref()
-        .map(|about| about.agent_id.as_str())
-        .or_else(|| (!call.asker.chief).then_some(call.asker.agent_id.as_str()))?;
-    super::board::verifier::badge_for_agent(core, &call.project, subject, None)
 }
 
 /// `call` with the chats that show it named.
