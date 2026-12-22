@@ -706,11 +706,14 @@ fn wakes(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
         .overflow_hidden();
     if !item.triggers.is_empty() {
         let open = page.triggers_open;
-        let gist = (item.triggers.iter())
-            .map(|trigger| parts::trigger_words(&trigger.when))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let next = next_run(item).filter(|_| item.state != WorkState::Paused);
+        let gist = match open {
+            true => String::new(),
+            false => (item.triggers.iter())
+                .map(|trigger| parts::trigger_words(&trigger.when))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let next = next_run(item).filter(|_| !open && item.state != WorkState::Paused);
         let this = this.clone();
         card = card.child(
             bar(
@@ -754,9 +757,8 @@ fn wakes(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
     }
     if !item.rules.is_empty() {
         let open = page.rules_open;
-        let gist = item
-            .rules
-            .first()
+        let gist = (item.rules.first())
+            .filter(|_| !open)
             .map(|rule| rule.text.clone())
             .unwrap_or_default();
         let this = this.clone();

@@ -62,13 +62,13 @@ chat Zoro
 title "Order watch"
 say "Watch for failed orders every hour and retry the safe ones"
 settle 4
-core workRunNow {"project":"storefront","workId":21,"prompt":"Sweep failed orders now"}
+core workRunNow {"project":"$project","workId":21}
 settle 4
 chat Robin
 title "Review digest"
 say "Each Monday, gather new store reviews into a short digest"
 settle 4
-core workSetPaused {"project":"storefront","workId":23,"paused":true}
+core workSetPaused {"project":"$project","workId":23,"paused":true}
 settle 2
 front Chief
 settle 2
@@ -130,7 +130,7 @@ settle 2
 snap work-v2-paused-memo-dark
 key escape
 settle 2
-click "All"
+click "Standing"
 settle 1
 prefer themeId aura-day
 settle 3

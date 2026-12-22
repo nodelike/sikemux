@@ -2,6 +2,7 @@
 //! it, and when it last moved. A filter strip narrows it to one state.
 
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::Hsla;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
@@ -114,13 +115,7 @@ fn shown_in(board: &WorkBoard, state: WorkState, standing: bool) -> Vec<&WorkIte
 
 /// Filter chips: All, each state that holds anything, then Standing; the picked one lit. One line
 /// at any width: chips scroll sideways rather than wrap.
-fn filters(
-    page: &Page,
-    board: &WorkBoard,
-    narrow: bool,
-    this: &WeakEntity<Page>,
-    cx: &App,
-) -> gpui_kit::Stateful<Div> {
+fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>, cx: &App) -> Div {
     let t = Tokens::get(cx);
     let total: usize = (STATES.iter())
         .map(|&state| shown_in(board, state, false).len())
@@ -170,7 +165,10 @@ fn filters(
             )
             .clicks(move |_, _, cx| {
                 let _ = this.update(cx, |page, cx| {
-                    page.filter = only;
+                    page.filter = match page.filter == only {
+                        true => None,
+                        false => only,
+                    };
                     cx.notify();
                 });
             })
@@ -210,7 +208,7 @@ fn filters(
                 Some(Filter::Standing),
             ))
     });
-    div()
+    let row = div()
         .id("work-filters")
         .overflow_x_scroll()
         .pb(px(10.))
@@ -226,7 +224,22 @@ fn filters(
         .border_color(t.line_soft)
         .child(chip("work-filter-all".into(), t!("All"), total, None))
         .children(states)
-        .children(standing)
+        .children(standing);
+    // Narrow panes scroll the chips sideways; a fade at the edge says there are more.
+    let fade = narrow.then(|| {
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom(px(11.))
+            .w(px(28.))
+            .bg(gpui_kit::linear_gradient(
+                90.,
+                gpui_kit::linear_color_stop(Hsla { a: 0., ..t.surface }, 0.),
+                gpui_kit::linear_color_stop(t.surface, 1.),
+            ))
+    });
+    div().relative().child(row).children(fade)
 }
 
 fn all_clear(narrow: bool, cx: &App) -> Div {
