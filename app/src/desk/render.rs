@@ -128,6 +128,12 @@ pub(super) const PILL_MIN: f32 = 120.;
 /// The hover group of a desk tab, whose × shows while the pointer is on it.
 pub(super) const DESK_PILL: &str = "desk-pill";
 
+/// The speaker a page's tab shows while the page makes sound.
+fn sounding(cx: &App) -> AnyElement {
+    let speaker = ui::icon(Icon::Volume, 12.).text_color(Tokens::get(cx).accent);
+    ui::gives_way(DESK_PILL, speaker).into_any_element()
+}
+
 /// A desk of another host, which this app does not show yet.
 fn elsewhere(bench: &Workbench, host: &str, cx: &mut Context<Workbench>) -> AnyElement {
     let name = bench.host_name(host);
@@ -413,6 +419,7 @@ fn head(
             }),
             cx,
         )
+        .when(page.playing_audio, |tab| tab.child(sounding(cx)))
         .when_some(tab_tip, |tab, tip| tab.tooltip(ui::tooltip(tip)))
         .children(ui::spot(|| format!("desk-page-{agent}-{}", page.title)))
         .clicks(
@@ -469,6 +476,7 @@ fn head(
             }),
             cx,
         )
+        .when(page.playing_audio, |tab| tab.child(sounding(cx)))
         .tooltip(ui::tooltip(tooltip_text))
         .clicks(cx.listener(move |bench, _, _, cx| {
             bench.desks.update(cx, |desks, cx| {
@@ -1968,6 +1976,7 @@ mod tests {
             artifact_group: None,
             handoff: None,
             person_locked: false,
+            playing_audio: false,
         }
     }
 

@@ -49,7 +49,7 @@ pub use model_name::model_name;
 pub use pane::{floating_panel, notice_bar, pane, pane_frame, pane_title, PaneHeader, AGENT_INSET};
 pub(crate) use pinned_foot::pinned_foot;
 pub use select::{select, select_across, Pick};
-pub use state_mark::{status_mark, turn_mark, turn_time};
+pub use state_mark::{speaker_mark, status_mark, turn_mark, turn_time};
 pub use stepper::stepper;
 
 use std::f32::consts::TAU;

@@ -370,7 +370,9 @@ pub(super) fn agent_row(
         true => div().opacity(0.55).child(mark).into_any_element(),
         false => mark,
     };
-    let status = ui::turn_mark(&agent.id, agent.turn.as_ref());
+    let status = bench
+        .sound_mark(format!("row-sound-{}", agent.id), &agent.id, cx)
+        .or_else(|| ui::turn_mark(&agent.id, agent.turn.as_ref()));
     let fades = status.is_none();
     let pin = (bench.chat_of(&agent.id))
         .filter(|_| !elsewhere)
@@ -636,7 +638,11 @@ fn chief_row(
         cx,
     );
     let status = chief
-        .and_then(|chief| ui::turn_mark(&chief.id, chief.turn.as_ref()))
+        .and_then(|chief| {
+            bench
+                .sound_mark(format!("row-sound-{}", chief.id), &chief.id, cx)
+                .or_else(|| ui::turn_mark(&chief.id, chief.turn.as_ref()))
+        })
         .or_else(|| {
             team_needs_you.then(|| {
                 div()

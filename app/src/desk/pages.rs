@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gpui_kit::{App, ClipboardItem, Context, Task, Window};
+use gpui_kit::{
+    AnyElement, App, ClipboardItem, Context, ElementId, IntoElement, SharedString, Task, Window,
+};
 use sikemux_browser::{BrowserManager, BrowserSnapshot};
 use sikemux_calls::call;
 use sikemux_pages::page_id_of;
@@ -14,6 +16,7 @@ use super::engine::{run, runtime};
 use super::render::shown_address;
 use super::{DeskItem, DeskKind, PAGE_WANTED_FOR};
 use crate::toast;
+use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
 
 /// The tab on a desk that shows `url`, which Open on its page brings forward.
@@ -1255,6 +1258,35 @@ impl Workbench {
                 ),
             }
         });
+    }
+
+    /// The speaker a row or tab shows in place of its status mark while a page on `desk` makes
+    /// sound; clicking it brings that page forward.
+    pub(crate) fn sound_mark(
+        &self,
+        id: impl Into<SharedString>,
+        desk: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.desks.read(cx).audible_tab(desk)?;
+        let desk = desk.to_owned();
+        let mark = ui::speaker_mark(ElementId::Name(id.into()), cx).clicks(cx.listener(
+            move |bench, _, _, cx| {
+                cx.stop_propagation();
+                bench.go_to_sound(&desk, cx);
+            },
+        ));
+        Some(mark.into_any_element())
+    }
+
+    /// Brings forward the page making sound on `desk`, opening its desk if it was shut.
+    pub(crate) fn go_to_sound(&mut self, desk: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.desks.read(cx).audible_tab(desk).map(str::to_owned) else {
+            return;
+        };
+        self.bring_pages_forward(desk, cx);
+        self.ensure_desk_open(desk, cx);
+        self.with_engine(cx, |engine| engine.switch_tab(desk, &tab));
     }
 
     pub(crate) fn with_engine(

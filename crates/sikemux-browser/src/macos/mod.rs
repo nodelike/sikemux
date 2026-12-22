@@ -76,6 +76,8 @@ const URL_KEY_PATH: &str = "URL";
 const TITLE_KEY_PATH: &str = "title";
 /// WebKit's own verdict on whether the page's process still answers input.
 const RESPONSIVE_KEY_PATH: &str = "_webProcessIsResponsive";
+/// WebKit's own flag for a page making sound: media elements and Web Audio alike.
+const AUDIO_KEY_PATH: &str = "_isPlayingAudio";
 
 struct NativeTab {
     owner_agent_id: String,
@@ -84,7 +86,7 @@ struct NativeTab {
     _delegate: Retained<TabUiDelegate>,
     _navigation: Retained<TabNavigationDelegate>,
     address_observer: Retained<AddressObserver>,
-    watches_responsiveness: bool,
+    watched: Vec<&'static str>,
 }
 
 /// How long a recorded OS file drop stays matchable against a follow-up `file://` navigation.
@@ -535,9 +537,7 @@ fn history_button(view: &TabWebView, event: &NSEvent, down: bool) -> bool {
 tab lets go of what it watches before it lets go of either of them. */
 impl Drop for NativeTab {
     fn drop(&mut self) {
-        let watched = [URL_KEY_PATH, TITLE_KEY_PATH, RESPONSIVE_KEY_PATH];
-        let count = if self.watches_responsiveness { 3 } else { 2 };
-        for key_path in watched.iter().take(count) {
+        for key_path in &self.watched {
             // SAFETY: `adopt` registered this observer for this key path, and the tab
             // still retains both the observer and the webview. Tabs live only on the
             // main thread.
@@ -694,19 +694,20 @@ pub fn open(
     let navigation =
         TabNavigationDelegate::new(mtm, tab_id.clone(), events.clone(), download, pending_drop);
     let address_observer = AddressObserver::new(mtm, events.clone());
-    let watches_responsiveness = webview.respondsToSelector(sel!(_webProcessIsResponsive));
+    let mut watched = vec![URL_KEY_PATH, TITLE_KEY_PATH];
+    if webview.respondsToSelector(sel!(_webProcessIsResponsive)) {
+        watched.push(RESPONSIVE_KEY_PATH);
+    }
+    if webview.respondsToSelector(sel!(_isPlayingAudio)) {
+        watched.push(AUDIO_KEY_PATH);
+    }
     // SAFETY: main thread. WebKit holds delegates and observers weakly, so the tab keeps
     // them alive in TABS, and `Drop` removes the observers before letting go.
     unsafe {
         webview.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*navigation)));
         webview.setAllowsMagnification(true);
-        let watched: &[&str] = if watches_responsiveness {
-            &[URL_KEY_PATH, TITLE_KEY_PATH, RESPONSIVE_KEY_PATH]
-        } else {
-            &[URL_KEY_PATH, TITLE_KEY_PATH]
-        };
-        for key_path in watched {
+        for key_path in &watched {
             webview.addObserver_forKeyPath_options_context(
                 &address_observer,
                 &NSString::from_str(key_path),
@@ -727,7 +728,7 @@ pub fn open(
                 _delegate: delegate,
                 _navigation: navigation,
                 address_observer,
-                watches_responsiveness,
+                watched,
             },
         );
     });
@@ -913,6 +914,13 @@ define_class!(
                 // `_webProcessIsResponsive`, which takes nothing and returns a BOOL.
                 let responsive: bool = unsafe { msg_send![webview, _webProcessIsResponsive] };
                 self.ivars().events.health((!responsive).then_some(TabStall::Unresponsive));
+                return;
+            }
+            if key_path.is_some_and(|path| path.to_string() == AUDIO_KEY_PATH) {
+                // SAFETY: `adopt` only watches this key path on a webview that answers
+                // `_isPlayingAudio`, which takes nothing and returns a BOOL.
+                let playing: bool = unsafe { msg_send![webview, _isPlayingAudio] };
+                self.ivars().events.audible(playing);
                 return;
             }
             if key_path.is_some_and(|path| path.to_string() == TITLE_KEY_PATH) {

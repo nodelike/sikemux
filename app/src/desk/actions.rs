@@ -30,7 +30,7 @@ use crate::agents::rows::AgentRow;
 use crate::core::{Ask, Target, TerminalAsk};
 use crate::tabs::shows;
 use crate::toast;
-use crate::workbench::{Strip, Workbench};
+use crate::workbench::{PartSet, Strip, Workbench};
 
 impl Workbench {
     /// The desks changed, so the core hears what they hold once they settle.
@@ -332,6 +332,7 @@ impl Workbench {
             .map(|agent| agent.id.clone())
             .collect();
         let files = self.desks.read(cx).page_files.clone();
+        let audible_before = self.desks.read(cx).audible_desks();
         let mut any_changed = false;
         let mut flush_desks = false;
         let mut projections_changed = false;
@@ -448,6 +449,9 @@ impl Workbench {
             }
             if flush_desks {
                 self.tell_desks(cx);
+            }
+            if self.desks.read(cx).audible_desks() != audible_before {
+                self.redraw(PartSet::BAR | PartSet::SIDE | PartSet::AGENTS, cx);
             }
         }
     }

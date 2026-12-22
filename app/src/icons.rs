@@ -126,6 +126,7 @@ icons!(
     Snowflake => "snowflake",
     Bell => "bell",
     Gauge => "gauge",
+    Volume => "volume",
     Image => "image",
     LayoutGrid => "layout-grid",
     Library => "library",

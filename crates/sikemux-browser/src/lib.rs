@@ -172,6 +172,9 @@ pub struct BrowserTab {
     pub handoff: Option<TabHandoff>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub person_locked: bool,
+    /// The page is making sound right now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub playing_audio: bool,
 }
 
 impl BrowserTab {
@@ -456,6 +459,8 @@ pub trait TabEvents: Send + Sync + 'static {
     fn upload(&self, cross_origin_frame: bool) -> Option<Vec<PathBuf>>;
     fn document(&self, event: DocumentEvent);
     fn health(&self, stall: Option<TabStall>);
+    /// The page started or stopped making sound.
+    fn audible(&self, _playing: bool) {}
     /// Whether this tab surfaces HTTP Basic/Digest auth challenges instead of cancelling them.
     fn accepts_auth_challenges(&self) -> bool {
         true

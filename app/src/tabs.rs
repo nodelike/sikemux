@@ -622,7 +622,11 @@ fn strip_tab(
                 .mark(agent.mark(19., cx))
                 .note(agent.beside().filter(|_| fit.named).map(SharedString::from))
                 .counts(crate::agents::counts(&agent, cx))
-                .tail(ui::turn_mark(&agent.id, agent.turn.as_ref())),
+                .tail(
+                    bench
+                        .sound_mark(format!("tab-sound-{}", tab.id), &agent.id, cx)
+                        .or_else(|| ui::turn_mark(&agent.id, agent.turn.as_ref())),
+                ),
             None => base,
         },
         Some((kind, target)) => {
@@ -645,6 +649,9 @@ fn strip_tab(
                 .into_any_element(),
             })
             .tail(match ssh_link(bench, kind, target) {
+                _ if kind == PaneKind::Desk => {
+                    bench.sound_mark(format!("tab-sound-{}", tab.id), target, cx)
+                }
                 Some(link) => Some(ui::dot(link, cx).into_any_element()),
                 None if unsaved => Some(
                     div()

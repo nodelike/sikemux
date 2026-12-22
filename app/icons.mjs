@@ -122,6 +122,7 @@ const DRAWN = {
   snowflake: [ICONS, "IconSnowflake"],
   bell: [ICONS, "IconBell"],
   gauge: [ICONS, "IconGauge"],
+  volume: [ICONS, "IconVolume"],
   issue: [ICONS, "IconIssue"],
   keyboard: [ICONS, "IconKeyboard"],
   link: [ICONS, "IconLink"],
