@@ -58,8 +58,10 @@ impl Audits {
 struct Run {
     card: u64,
     at: u64,
-    /// The project's commit it audited.
+    /// The project's commit it audited (empty for non-git workspaces).
+    #[serde(default)]
     head: String,
+    #[serde(default)]
     commits: u32,
 }
 
@@ -128,17 +130,48 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
                     .map(|run| (run.head.clone(), run.at))
             };
             let folder = Path::new(&project);
-            let head = Git::at(folder)
-                .text(&["rev-parse", "HEAD"])
-                .map(|head| head.trim().to_owned())
-                .map_err(|error| format!("git could not read the project's commit: {error}"))?;
-            let commits = match &since {
-                Some((from, _)) => Git::at(folder)
+            let head = if folder.join(".git").exists() {
+                Git::at(folder)
+                    .text(&["rev-parse", "HEAD"])
+                    .ok()
+                    .map(|head| head.trim().to_owned())
+                    .filter(|head| !head.is_empty())
+            } else {
+                None
+            };
+            let commits = match (&head, &since) {
+                (Some(head), Some((from, _))) if !from.is_empty() => Git::at(folder)
                     .text(&["rev-list", "--count", &format!("{from}..{head}")])
                     .ok()
                     .and_then(|count| count.trim().parse().ok())
                     .unwrap_or(0),
-                None => 0,
+                _ => 0,
+            };
+            let recent_done: Vec<(u64, String)> = if head.is_none() {
+                let since_at = since.as_ref().map(|(_, at)| *at).unwrap_or(0);
+                let state = core.boards().state.locked();
+                state
+                    .of(&project)
+                    .map(|board| {
+                        let mut done: Vec<(u64, u64, String)> = board
+                            .cards
+                            .iter()
+                            .filter(|card| {
+                                card.status == CardStatus::Done
+                                    && card.updated_at > since_at
+                                    && !board.audits.has_card(card.id)
+                            })
+                            .map(|card| (card.updated_at, card.id, card.title.clone()))
+                            .collect();
+                        done.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        done.into_iter()
+                            .take(20)
+                            .map(|(_, id, title)| (id, title))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             };
             let settings = core
                 .boards()
@@ -189,7 +222,7 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
                     board.audits.runs.push(Run {
                         card,
                         at: epoch_ms(),
-                        head: head.clone(),
+                        head: head.clone().unwrap_or_default(),
                         commits,
                     });
                     let over = board.audits.runs.len().saturating_sub(KEEP);
@@ -199,21 +232,44 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
             }
             core.changed(What::Event(&Event::ChatBegun { chat: chat.info() }));
             core.changed(What::View);
-            Ok((card, head, since.map(|(from, _)| from), commits))
+            Ok((card, head, since, commits, recent_done))
         })
         .await
         .map_err(|error| error.to_string())?
     };
-    let (card, head, since, commits) = started;
-    let reading = match since {
-        Some(from) => format!(
-            "Read what landed since the audit before: {commits} commits, `git log --oneline {from}..{head}`, and the code around them."
-        ),
-        None => "This is the project's first audit: read it as a whole, starting where it changes most.".to_owned(),
+    let (card, head, since, commits, recent_done) = started;
+    let task = match head {
+        Some(head) => {
+            let reading = match since.as_ref().filter(|(from, _)| !from.is_empty()) {
+                Some((from, _)) => format!(
+                    "Read what landed since the audit before: {commits} commits, `git log --oneline {from}..{head}`, and the files around them."
+                ),
+                None => "This is the workspace's first audit: read it as a whole, starting where it changes most.".to_owned(),
+            };
+            format!(
+                "You are a fresh pair of eyes on this workspace, auditing its health; you have no history of the work, on purpose. {reading}\n\nLook for drift: dead or duplicate work, docs and notes that no longer match reality, rules in your brief that are broken, weakened checks or missing verifications, and whatever would confuse someone new here. Change nothing.\n\nFile each problem worth fixing as a task with task_add, parent {card}: a one-line title naming the place, and details saying what is wrong and why it matters. When you are through, close task #{card} with task_update, status done, and a result of two or three sentences on the workspace's health. If you find nothing worth fixing, say so there."
+            )
+        }
+        None => {
+            let reading = if !recent_done.is_empty() {
+                let items = recent_done
+                    .iter()
+                    .map(|(id, title)| format!("#{id}: {title}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!(
+                    "Review the work completed since the audit before ({items}) along with the workspace's files, playbooks, and active tasks."
+                )
+            } else if since.is_some() {
+                "Review what changed in the workspace's files, playbooks, and board tasks since the audit before.".to_owned()
+            } else {
+                "This is the workspace's first audit: read its files, playbooks, rules, and recent board tasks as a whole.".to_owned()
+            };
+            format!(
+                "You are a fresh pair of eyes on this workspace, auditing its health; you have no history of the work, on purpose. {reading}\n\nLook for drift: outdated documents or playbooks, duplicated work, rules in your brief that are broken, stale or contradictory notes, missing verifications, and whatever would confuse someone new here. Change nothing.\n\nFile each problem worth fixing as a task with task_add, parent {card}: a one-line title naming the place, and details saying what is wrong and why it matters. When you are through, close task #{card} with task_update, status done, and a result of two or three sentences on the workspace's health. If you find nothing worth fixing, say so there."
+            )
+        }
     };
-    let task = format!(
-        "You are a fresh pair of eyes on this codebase, auditing its health; you have no history of the work, on purpose. {reading}\n\nLook for drift: dead code, the same logic written twice, docs and design notes that no longer match the code, rules in your brief the code breaks, checks or tests weakened, and whatever would confuse someone new here. Change nothing.\n\nFile each problem worth fixing as a task with task_add, parent {card}: a one-line title naming the place, and details saying what is wrong and why it matters. When you are through, close task #{card} with task_update, status done, and a result of two or three sentences on the codebase's health. If you find nothing worth fixing, say so there."
-    );
     chat::prompt(
         core,
         &agent,

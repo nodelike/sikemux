@@ -211,10 +211,10 @@ async fn auto_trigger_routes_pr_fan_to_neon_and_falls_back_cleanly() {
 
     assert_eq!(
         auto_trigger_role("pr-fan: GitHub pull request event"),
-        "triage"
+        "fast"
     );
-    assert_eq!(auto_trigger_role("Sentry alert"), "triage");
-    assert_eq!(auto_trigger_role("Daily phone port"), "engineering");
+    assert_eq!(auto_trigger_role("Sentry alert"), "fast");
+    assert_eq!(auto_trigger_role("Daily phone port"), "deep");
 
     let picked = resolve_auto_worker(
         &core,

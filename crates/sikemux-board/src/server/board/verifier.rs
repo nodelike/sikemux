@@ -948,6 +948,10 @@ fn badge_label(receipt: &VerifierReceipt, state: ProofState, highest_tier: RiskT
         ProofKind::ProcessCheck => "check",
         ProofKind::VisualCheck => "visual check",
         ProofKind::FastPath => "fast-path",
+        ProofKind::DeterministicCheck => "check",
+        ProofKind::RubricGrade => "rubric grade",
+        ProofKind::PolicyCheck => "policy check",
+        ProofKind::HumanSignoff => "sign-off",
         ProofKind::Unknown => "check",
     };
     match state {

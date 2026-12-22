@@ -409,8 +409,12 @@ fn role_routing_falls_back_on_peer_while_explicit_cli_stays_strict() {
 
 #[test]
 fn heavy_build_guard_keeps_heavy_builds_off_8gb_peers_while_routing_light_work_there() {
+    let profile = crate::tasks::config::ComputeProfile {
+        heavy_patterns: vec!["crates/app-core".into(), "mobile/ios".into()],
+        light_packages: vec!["thin-wire".into()],
+    };
     assert!(infer_heavy_build(
-        "Fix auto-placement in crates/sikemux-core and run cargo clippy -p sikemux-core",
+        "Fix auto-placement and run cargo clippy -p app-core",
         Some("Fix host placement"),
         Some("engineering"),
     ));
@@ -419,18 +423,26 @@ fn heavy_build_guard_keeps_heavy_builds_off_8gb_peers_while_routing_light_work_t
         None,
         Some("engineering"),
     ));
-    assert!(!infer_heavy_build(
-        "Run cargo test -p sikemux-wire and check protocol shapes",
+    assert!(infer_heavy_build_with_profile(
+        "Implement streaming in crates/app-core",
+        Some("Core change"),
+        Some("deep"),
+        Some(&profile),
+    ));
+    assert!(!infer_heavy_build_with_profile(
+        "Run cargo test -p thin-wire and check protocol shapes",
         None,
-        Some("engineering"),
+        Some("deep"),
+        Some(&profile),
     ));
-    assert!(!infer_heavy_build(
-        "Read crates/sikemux-core/src/server/hosts/place.rs and write a research summary",
+    assert!(!infer_heavy_build_with_profile(
+        "Read crates/app-core/src/place.rs and write a research summary",
         Some("Research placement"),
-        Some("research"),
+        Some("fast"),
+        Some(&profile),
     ));
     assert!(!infer_heavy_build(
-        "Update docs-site copy and run pnpm check",
+        "Update docs copy and run pnpm check",
         Some("Docs pass"),
         Some("writing"),
     ));

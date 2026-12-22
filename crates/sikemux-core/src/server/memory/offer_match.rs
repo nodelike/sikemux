@@ -3,7 +3,13 @@ use std::collections::HashSet;
 
 use sikemux_view::memory::MemoryRule;
 
-const SHORT_DOMAIN_TERMS: &[&str] = &["ui", "ux", "ci", "pr", "db"];
+// Common 2-letter org/domain acronyms plus any uppercase 2-letter acronyms seen in the rule or offer.
+const SHORT_DOMAIN_TERMS: &[&str] = &[
+    "ai", "ap", "ar", "bi", "ci", "db", "eu", "fx", "gl", "hr", "ip", "ir", "ml", "po", "pr", "qa",
+    "ui", "uk", "ux", "vp",
+];
+
+const SHORT_EXCLUDED: &[&str] = &["id", "if", "he", "me", "my", "no", "ok", "up", "us", "we"];
 
 const STOP_WORDS: &[&str] = &[
     "a",
@@ -181,7 +187,7 @@ const STOP_WORDS: &[&str] = &[
     "couldn",
 ];
 
-// Normalized stems of light verbs and generic dev words that must not trigger a rule match alone.
+// Normalized stems of light verbs and generic words that must not trigger a rule match alone.
 const GENERIC_TERMS: &[&str] = &[
     "run",
     "do",
@@ -326,17 +332,19 @@ pub(super) fn best_matching_rule<'a>(
         .map(|token| token.trim_matches(|c: char| !c.is_alphabetic()))
         .filter(|token| !token.is_empty())
         .map(normalize_word)?;
-    let offer_terms = content_terms(work);
-    let specific_offer = specific_terms(&offer_terms);
-    if specific_offer.is_empty() {
-        return None;
-    }
+    let offer_base_terms = content_terms(work, None);
+    let offer_acronyms = uppercase_short_acronyms(work);
 
     rules
         .filter(|(_, rule)| is_binding_rule(rule))
         .filter_map(|(store_rank, rule)| {
-            let (specific_hits, total_hits, rule_coverage_pct) =
-                score_rule(&lead_verb, &offer_terms, &specific_offer, &rule.text)?;
+            let (specific_hits, total_hits, rule_coverage_pct) = score_rule(
+                &lead_verb,
+                work,
+                &offer_base_terms,
+                &offer_acronyms,
+                &rule.text,
+            )?;
             Some((
                 (
                     specific_hits,
@@ -353,11 +361,28 @@ pub(super) fn best_matching_rule<'a>(
 
 fn score_rule(
     lead_verb: &str,
-    offer_terms: &HashSet<String>,
-    specific_offer: &HashSet<String>,
+    work: &str,
+    offer_base_terms: &HashSet<String>,
+    offer_acronyms: &HashSet<String>,
     rule_text: &str,
 ) -> Option<(usize, usize, usize)> {
-    let rule_terms = content_terms(rule_text);
+    let mut dynamic_short = uppercase_short_acronyms(rule_text);
+    dynamic_short.extend(offer_acronyms.iter().cloned());
+    let extra = (!dynamic_short.is_empty()).then_some(&dynamic_short);
+
+    let owned_offer_terms;
+    let offer_terms = if extra.is_some() {
+        owned_offer_terms = content_terms(work, extra);
+        &owned_offer_terms
+    } else {
+        offer_base_terms
+    };
+    let specific_offer = specific_terms(offer_terms);
+    if specific_offer.is_empty() {
+        return None;
+    }
+
+    let rule_terms = content_terms(rule_text, extra);
     let specific_rule = specific_terms(&rule_terms);
     if specific_rule.is_empty() {
         return None;
@@ -391,12 +416,30 @@ fn score_rule(
     Some((specific_hits, total_hits, rule_coverage_pct))
 }
 
-fn content_terms(text: &str) -> HashSet<String> {
+fn uppercase_short_acronyms(text: &str) -> HashSet<String> {
+    let mut acronyms = HashSet::new();
+    for piece in text.split(|c: char| !c.is_alphanumeric()) {
+        if piece.len() == 2 && piece.bytes().all(|b| b.is_ascii_uppercase()) {
+            let lower = piece.to_ascii_lowercase();
+            if !STOP_WORDS.contains(&lower.as_str())
+                && !SHORT_EXCLUDED.contains(&lower.as_str())
+                && !GENERIC_TERMS.contains(&lower.as_str())
+            {
+                acronyms.insert(lower);
+            }
+        }
+    }
+    acronyms
+}
+
+fn content_terms(text: &str, extra_short: Option<&HashSet<String>>) -> HashSet<String> {
     let mut terms = HashSet::new();
     for piece in text.split(|c: char| !c.is_alphanumeric()) {
         let lower = piece.to_ascii_lowercase();
         let len = lower.chars().count();
-        if len < 3 && !SHORT_DOMAIN_TERMS.contains(&lower.as_str()) {
+        let is_known_short = SHORT_DOMAIN_TERMS.contains(&lower.as_str())
+            || extra_short.is_some_and(|extra| extra.contains(&lower));
+        if len < 3 && !is_known_short {
             continue;
         }
         if STOP_WORDS.contains(&lower.as_str()) {

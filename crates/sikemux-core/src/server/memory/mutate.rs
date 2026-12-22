@@ -547,7 +547,7 @@ pub(super) fn change(
     };
     let mut state = core.memory().state.locked();
     if state.promoting == Some(id) {
-        return Err(format!("#{id} is being written into AGENTS.md"));
+        return Err(format!("#{id} is being promoted to the workspace playbook"));
     }
     let key = state.key_holding(project, id)?;
     let persons_rule = (state.held.get(&key))

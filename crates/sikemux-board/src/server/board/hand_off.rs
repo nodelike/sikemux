@@ -94,7 +94,7 @@ pub async fn carry(core: Arc<Core>, project: String, went: TriggerCard) {
 
 pub fn auto_trigger_role(title: &str) -> &'static str {
     let lower = title.trim().to_ascii_lowercase();
-    let triage = [
+    let fast = [
         "pr-fan",
         "ci-fan",
         "sentry",
@@ -107,10 +107,10 @@ pub fn auto_trigger_role(title: &str) -> &'static str {
     ]
     .iter()
     .any(|needle| lower.contains(needle));
-    if triage {
-        "triage"
+    if fast {
+        "fast"
     } else {
-        "engineering"
+        "deep"
     }
 }
 
@@ -367,6 +367,7 @@ async fn hand_task(
     workspace::retitle(core, agent, title, true);
     let set_up = agent::set_up(core, &checkout.repo, &cwd).await;
     let base = checkout.base.as_deref().unwrap_or("the project's branch");
+    let is_git = checkout.repo.join(".git").exists();
     let is_snapshot = worktree::snapshot::is_snapshot(&checkout.path);
     let mut message = if is_snapshot {
         format!(
@@ -381,17 +382,21 @@ async fn hand_task(
     };
     if let Some(error) = set_up {
         message.push_str(&format!(
-            "\n\nYour checkout's setup did not all finish: {error}"
+            "\n\nYour workspace setup did not all finish: {error}"
         ));
     }
     if is_snapshot {
         message.push_str(
-            "\n\nWhen it is done, checkpoint and land your changes with git_commit (land true), then mark the task done with task_update.",
+            "\n\nWhen it is done, save your outputs in the workspace (if you changed files in this snapshot, sync them back with git_commit land true; otherwise skip it), then mark the task done with task_update.",
         );
-    } else {
+    } else if is_git {
         message.push_str(&format!(
-            "\n\nWhen it is done, commit it with git_commit and land it on {base} with land true, then mark the task done with task_update."
+            "\n\nWhen it is done, if you made code or file changes, commit them with git_commit and land them on {base} with land true; otherwise leave the branch clean, and mark the task done with task_update."
         ));
+    } else {
+        message.push_str(
+            "\n\nWhen it is done, save your deliverable or output in the workspace, then mark the task done with task_update.",
+        );
     }
     if let Some(chat) = core.chats().get(agent) {
         chat.take_brief();

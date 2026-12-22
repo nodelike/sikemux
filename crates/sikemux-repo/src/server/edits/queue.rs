@@ -1584,36 +1584,64 @@ async fn land_checks_at(
     .flatten()
 }
 
-fn high_risk_paths_at(repo: &Path, rev: &str) -> Option<crate::tasks::config::PathGlobs> {
-    if let Ok(source) = git(
+fn workspace_checks_at(repo: &Path, rev: &str) -> crate::tasks::config::WorkspaceChecks {
+    let mut rules = git(
         repo,
         &[
             "show",
             &format!("{rev}:{}", crate::tasks::config::CONFIG_FILE),
         ],
-    ) {
-        if let Ok(value) = serde_json::from_str(&source) {
-            if let Ok((config, _)) = crate::tasks::config::validate(&value) {
-                return config.high_risk_paths;
-            }
+    )
+    .ok()
+    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|value| crate::tasks::config::validate(&value).ok())
+    .map(|(config, _)| crate::tasks::config::WorkspaceChecks {
+        high_risk_paths: config.high_risk_paths,
+        low_risk_paths: config.low_risk_paths,
+        compute_profile: config.compute_profile,
+    })
+    .unwrap_or_else(|| crate::tasks::config::load_workspace_checks(repo));
+    if let Some(checks) = git(
+        repo,
+        &[
+            "show",
+            &format!("{rev}:{}", crate::tasks::config::CHECKS_CONFIG_FILE),
+        ],
+    )
+    .ok()
+    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|value| crate::tasks::config::parse_workspace_checks_value(&value))
+    {
+        if checks.high_risk_paths.is_some() {
+            rules.high_risk_paths = checks.high_risk_paths;
+        }
+        if checks.low_risk_paths.is_some() {
+            rules.low_risk_paths = checks.low_risk_paths;
         }
     }
-    match crate::tasks::config::load(repo) {
-        crate::tasks::config::ConfigLoad::Valid { config, .. } => config.high_risk_paths,
-        _ => None,
-    }
+    rules
 }
 
 fn changed_risk(repo: &Path, from: &str, to: &str) -> RiskTier {
     let Ok(changed) = git(repo, &["diff", "-z", "--name-only", from, to]) else {
         return RiskTier::Standard;
     };
-    let configured = high_risk_paths_at(repo, to);
-    RiskTier::classify_paths_with(changed.split('\0'), |path| {
-        configured
-            .as_ref()
-            .is_some_and(|globs| globs.set.is_match(path))
-    })
+    let configured = workspace_checks_at(repo, to);
+    RiskTier::classify_paths_with_rules(
+        changed.split('\0'),
+        |path| {
+            configured
+                .high_risk_paths
+                .as_ref()
+                .is_some_and(|globs| globs.set.is_match(path))
+        },
+        |path| {
+            configured
+                .low_risk_paths
+                .as_ref()
+                .is_some_and(|globs| globs.set.is_match(path))
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
