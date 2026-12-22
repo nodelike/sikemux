@@ -57,14 +57,25 @@ pub(super) fn memo(
     super::root(page, cx)
         .bg(surface)
         .child(scroll)
-        .children(composer.map(|composer| {
-            div().flex_none().px(px(SIDE) - SPACE_4).child(
-                div()
-                    .w_full()
-                    .max_w(px(COLUMN) + SPACE_4 * 2.)
-                    .mx_auto()
-                    .child(div().occlude().child(composer)),
-            )
+        .children(composer.map(|(owner, view)| {
+            let composer = view.into_element().isolated().into_any_element();
+            let words = t!("Drop files to send with your message");
+            let stack = div()
+                .relative()
+                .w_full()
+                .max_w(px(COLUMN) + SPACE_4 * 2.)
+                .mx_auto()
+                .child(composer);
+            div()
+                .flex_none()
+                .px(px(SIDE) - SPACE_4)
+                .child(crate::calls::takes_files(
+                    stack,
+                    &owner,
+                    words,
+                    &page.bench,
+                    cx,
+                ))
         }))
         .into_any_element()
 }
@@ -466,7 +477,7 @@ fn steer(
     item: &WorkItem,
     window: &mut Window,
     cx: &mut Context<Page>,
-) -> Option<AnyElement> {
+) -> Option<(String, gpui_kit::Entity<crate::chat::ComposerView>)> {
     let owner = page.steer_owner(item)?;
     let hint = match item.state {
         WorkState::NeedsYou => t!("Answer, ask a question, or steer this work…"),
@@ -478,5 +489,5 @@ fn steer(
         })
         .ok()
         .flatten()?;
-    Some(view.into_element().isolated().into_any_element())
+    Some((owner, view))
 }

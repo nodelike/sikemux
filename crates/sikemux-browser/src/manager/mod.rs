@@ -96,12 +96,15 @@ pub(crate) struct AgentBrowser {
     pub(crate) all_widths: HashSet<String>,
     /// What each tab's view was last given, so a swipe moving one page every
     /// frame does not also re-place every tab parked behind it.
-    pub(crate) applied: HashMap<String, (viewport::Layout, bool, bool)>,
+    pub(crate) applied: HashMap<String, layout::AppliedLayout>,
     pub(crate) downloads: downloads::DownloadLog,
     /// Tabs whose pages were told they have focus.
     pub(crate) focus_lent: HashSet<String>,
     /// How far up from the bottom of the page area the app draws over an artifact.
     pub(crate) foot: f64,
+    /// Window-space rect `(x, y, width, height)` of the floating artifact composer, so external
+    /// file drops over it pass through to the app window instead of the webview.
+    pub(crate) foot_bounds: Option<(f64, f64, f64, f64)>,
     /// The tab whose page last made room at its end, and how much.
     pub(crate) cleared: Option<(String, f64)>,
     /// Last scroll offset captured before an idle artifact view was unloaded.

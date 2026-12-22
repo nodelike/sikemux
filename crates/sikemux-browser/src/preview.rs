@@ -105,7 +105,13 @@ impl Preview {
             },
             events.clone(),
         )?;
-        crate::manager::place(&view, viewport::Layout::Parked { page: size }, true, false);
+        crate::manager::place(
+            &view,
+            viewport::Layout::Parked { page: size },
+            true,
+            false,
+            None,
+        );
         view.show();
         Ok(Self {
             view,
@@ -126,6 +132,7 @@ impl Preview {
                 viewport::Layout::Parked { page: size },
                 true,
                 false,
+                None,
             );
         }
         self.view.show();
