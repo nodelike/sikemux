@@ -401,3 +401,71 @@ async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
         "chief:<project> alias across org boundary must remain blocked"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn move_account_refusal_for_accounts_by_hand_guides_lead_not_to_ask_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("shop");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = crate::server::workspace::add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let register = |id: &str, name: &str, parent: Option<&str>| {
+        let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "id": id,
+            "provider": "antigravity",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "terminal": true,
+        }))
+        .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id: id,
+                name,
+                project: folder.clone(),
+                parent,
+                provider: "antigravity",
+                reports: parent.is_some(),
+                task: None,
+            },
+            [id.to_owned()].into(),
+        );
+    };
+    register("agent-chief", "Chief", None);
+    register("agent-haiba", "Haiba", Some("agent-chief"));
+
+    let req = HarnessRequest {
+        id: "1".into(),
+        project: folder,
+        agent_id: Some("agent-chief".into()),
+        method: "agent.account".into(),
+        params: json!({
+            "agents": ["@Haiba"],
+            "account": "acct-2",
+        }),
+    };
+    let res = move_account(&core, &req)
+        .await
+        .expect("move_account returns result");
+    assert_eq!(res["moved"], json!([]));
+    let refused = res["refused"].as_array().expect("refused list");
+    assert_eq!(refused.len(), 1);
+    let reason = refused[0]["reason"].as_str().expect("refusal reason");
+    assert!(
+        reason.contains("only the person moves Antigravity's running chats to another account (provider policy)"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("one-tap move card")
+            && reason.contains("do not raise a duplicate ask to the person")
+            && reason.contains("decide internally"),
+        "{reason}"
+    );
+}

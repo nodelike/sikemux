@@ -1115,7 +1115,11 @@ or `agent_spawn` with `resume` reopens one.
 
 `agent_account` moves agents' chats to another account of their agent, named
 by its name or id, and each chat carries on there. It moves every one it may
-and lists the rest under `refused` with why.
+and lists the rest under `refused` with why. Some providers (such as
+Antigravity) only let the person move running chats between accounts; Sikemux
+already shows them a one-tap move card when another account has headroom, so
+do not raise a duplicate `ask` — switch model or agent with `agent_send`
+(`runOn`), spawn fresh, or wait.
 
 `agent_send` with `runOn` switches one open agent before the message goes:
 a model, by its id or the name its picker shows, such as `gpt-5.5`; another
