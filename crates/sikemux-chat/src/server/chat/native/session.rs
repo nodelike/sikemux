@@ -537,6 +537,24 @@ impl SinkPort for ChatSink {
         self.chat.approves()
     }
 
+    fn auto_mode(&self) -> bool {
+        self.chat.auto_mode()
+    }
+
+    fn evaluate_auto(&self, request: Value, kept: Value, respond: Respond) {
+        if let Some(core) = self.chat.core.upgrade() {
+            (core.chat_above().evaluate_auto_permission)(
+                &core,
+                self.chat.agent_id(),
+                request,
+                kept,
+                respond,
+            );
+        } else {
+            self.hold(request, kept, respond);
+        }
+    }
+
     fn hold(&self, mut request: Value, kept: Value, respond: Respond) {
         let option_ids = request
             .get("options")

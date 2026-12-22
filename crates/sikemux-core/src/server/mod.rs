@@ -14,6 +14,7 @@ pub mod agent_updates;
 pub mod agent_vault;
 pub mod agent_view;
 mod approvals;
+pub(crate) mod auto_classifier;
 pub use sikemux_workspace::server::attachments;
 mod attention_calls;
 mod backdrop;
@@ -610,6 +611,7 @@ impl ServerCore for Core {
                     batons: batons::Batons::new(data_dir),
                     project_cards: project_cards::ProjectCards::new(data_dir),
                     swarm_safety: swarm_safety::SwarmSafety::default(),
+                    auto_classifier: auto_classifier::AutoClassifier::default(),
                 }) as sikemux_kernel::Parts,
             ]
         });

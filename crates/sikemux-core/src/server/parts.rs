@@ -18,10 +18,10 @@ use tokio::sync::Notify;
 use super::{streams, themes, ServerConfig};
 
 use super::{
-    agent_vault, batons, bug_reports, chief, device_view, finished, git, goal_summary, goals,
-    harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line, mail, memory, mods, now,
-    outside, pictures, pins, project_cards, remote_image, session_watch, settling, space, spare,
-    stalls, swarm_safety, tasks, tools, triggers, updates, Core,
+    agent_vault, auto_classifier, batons, bug_reports, chief, device_view, finished, git,
+    goal_summary, goals, harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line, mail,
+    memory, mods, now, outside, pictures, pins, project_cards, remote_image, session_watch,
+    settling, space, spare, stalls, swarm_safety, tasks, tools, triggers, updates, Core,
 };
 
 pub(crate) struct Fields {
@@ -74,6 +74,7 @@ pub(crate) struct Fields {
     pub(super) batons: batons::Batons,
     pub(super) project_cards: project_cards::ProjectCards,
     pub(super) swarm_safety: swarm_safety::SwarmSafety,
+    pub(super) auto_classifier: auto_classifier::AutoClassifier,
 }
 
 pub(crate) trait Parts {
@@ -120,6 +121,7 @@ pub(crate) trait Parts {
     fn batons(&self) -> &batons::Batons;
     fn project_cards(&self) -> &project_cards::ProjectCards;
     fn swarm_safety(&self) -> &swarm_safety::SwarmSafety;
+    fn auto_classifier(&self) -> &auto_classifier::AutoClassifier;
 }
 
 impl Parts for Core {
@@ -293,6 +295,10 @@ impl Parts for Core {
 
     fn swarm_safety(&self) -> &swarm_safety::SwarmSafety {
         &self.kept::<Fields>().swarm_safety
+    }
+
+    fn auto_classifier(&self) -> &auto_classifier::AutoClassifier {
+        &self.kept::<Fields>().auto_classifier
     }
 }
 

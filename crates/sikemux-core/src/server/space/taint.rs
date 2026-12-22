@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -56,9 +57,18 @@ impl TaintState {
 #[derive(Default)]
 pub(crate) struct TaintRegistry {
     sessions: Mutex<HashMap<String, TaintState>>,
+    epoch: AtomicU64,
 }
 
 impl TaintRegistry {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn mark_private(&self, agent_id: &str, source: &str) {
         if agent_id.is_empty() {
             return;
@@ -71,6 +81,7 @@ impl TaintRegistry {
         }
         push_unique(&mut entry.private_sources, source);
         entry.updated_at = epoch_ms();
+        self.bump_epoch();
     }
 
     pub(crate) fn mark_space(&self, agent_id: &str, space_id: &str, org_id: Option<&str>) {
@@ -84,6 +95,7 @@ impl TaintRegistry {
             push_unique(&mut entry.read_orgs, org);
         }
         entry.updated_at = epoch_ms();
+        self.bump_epoch();
     }
 
     pub(crate) fn mark_org(&self, agent_id: &str, org_id: &str) {
@@ -94,6 +106,7 @@ impl TaintRegistry {
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         push_unique(&mut entry.read_orgs, org_id);
         entry.updated_at = epoch_ms();
+        self.bump_epoch();
     }
 
     /// Enforces airtight Home/Work and cross-space isolation on writes to Memory or Shared Space.
@@ -210,6 +223,7 @@ impl TaintRegistry {
         entry.read_untrusted = true;
         push_unique(&mut entry.untrusted_sources, source);
         entry.updated_at = epoch_ms();
+        self.bump_epoch();
     }
 
     pub(crate) fn state(&self, agent_id: &str) -> TaintState {
@@ -227,7 +241,9 @@ impl TaintRegistry {
         if agent_id.is_empty() {
             return;
         }
-        self.sessions.locked().remove(agent_id);
+        if self.sessions.locked().remove(agent_id).is_some() {
+            self.bump_epoch();
+        }
     }
 
     pub(crate) fn clear_turn_taint(&self, agent_id: &str) {
@@ -239,6 +255,7 @@ impl TaintRegistry {
             entry.read_untrusted = false;
             entry.untrusted_sources.clear();
             entry.updated_at = epoch_ms();
+            self.bump_epoch();
         }
     }
 
@@ -254,6 +271,7 @@ impl TaintRegistry {
             entry.private_sources.clear();
             entry.read_personal_vault = false;
             entry.updated_at = epoch_ms();
+            self.bump_epoch();
         }
     }
 
@@ -271,6 +289,7 @@ impl TaintRegistry {
         }
         push_unique(&mut entry.allowed_origins, &origin);
         entry.updated_at = epoch_ms();
+        self.bump_epoch();
     }
 
     pub(crate) fn allow_origin(&self, agent_id: &str, url: &str) {
@@ -284,6 +303,7 @@ impl TaintRegistry {
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         push_unique(&mut entry.allowed_origins, &origin);
         entry.updated_at = epoch_ms();
+        self.bump_epoch();
     }
 
     pub(crate) fn allow_origins_in_text(&self, agent_id: &str, text: &str) {

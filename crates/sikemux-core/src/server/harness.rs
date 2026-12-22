@@ -676,6 +676,7 @@ async fn dispatch(
     if let Some(agent_id) = request.agent_id.as_deref() {
         check_egress_taint(core, agent_id, &request.method, &request.params)?;
     }
+    super::auto_classifier::gate_harness_call(core, &request).await?;
     let agent_for_taint = request.agent_id.clone();
     let method_for_taint = request.method.clone();
     let project_for_receipt = request.project.clone();
