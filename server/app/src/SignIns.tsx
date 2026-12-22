@@ -1,4 +1,4 @@
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "./auth/context.tsx";
 import type { AccountEvent, VaultUseRow } from "@sikemux/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -29,7 +29,7 @@ export type Load =
 
 /** Who used the vault's sign-ins lately, read once and again whenever the vault changes. */
 export function useSignIns(ready: boolean) {
-  const { isSignedIn, getToken } = useAuth();
+  const { isSignedIn, getToken } = useAppAuth();
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const reading = useRef(0);
 

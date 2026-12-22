@@ -590,7 +590,7 @@ pub async fn put_chunked(
     let client = crate::accounts::client().map_err(PutError::Refused)?;
 
     put_bytes_direct(
-        client,
+        &client,
         &session.manifest.url,
         &session.manifest.content_type,
         sealed_manifest.into_bytes(),
@@ -824,7 +824,7 @@ pub async fn put_universal_chunked(
     let client = crate::accounts::client().map_err(PutError::Refused)?;
 
     put_bytes_direct(
-        client,
+        &client,
         &session.manifest.url,
         &session.manifest.content_type,
         sealed_manifest.into_bytes(),

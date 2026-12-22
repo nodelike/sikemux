@@ -152,6 +152,8 @@ fn main() -> anyhow::Result<()> {
             features: None,
             orgs: Vec::new(),
             last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
         };
         cx.update(|cx| {
             bench.update(cx, |bench, cx| {

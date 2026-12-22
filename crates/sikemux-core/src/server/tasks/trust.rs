@@ -59,9 +59,18 @@ fn mode_of(core: &Core, agent_id: &str) -> Option<PermissionMode> {
     }
 }
 
-/// The person let this agent run anything, so its tasks skip the trust question.
+/// The person let this agent run anything, so its tasks skip the trust question, unless an
+/// org autonomy policy disallows bypass mode.
 pub(super) fn bypasses(core: &Core, agent_id: Option<&str>) -> bool {
-    agent_id.and_then(|agent_id| mode_of(core, agent_id)) == Some(PermissionMode::Bypass)
+    let Some(agent_id) = agent_id else {
+        return false;
+    };
+    mode_of(core, agent_id) == Some(PermissionMode::Bypass)
+        && crate::server::yolo_policy::allows_bypass_for_agent(
+            core,
+            agent_id,
+            sikemux_drivers::policy::ActionScope::Internal,
+        )
 }
 
 /// The agent when its chat asks before commands but its CLI lets Sikemux's tools run one unasked.

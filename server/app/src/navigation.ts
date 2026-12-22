@@ -4,6 +4,7 @@ import { config } from "./config.ts";
 
 export const DELETE_ACCOUNT = "/delete-account";
 export const CONSENT = "/oauth-consent";
+export const AUTH_CALLBACK = "/auth/callback";
 export const HOST = "/host";
 export const HOSTS = "/hosts";
 export const CONNECTORS = "/connectors";
@@ -72,10 +73,17 @@ export function takeSignInProblem(): string | undefined {
 }
 
 /** Clerk's own host, which the publishable key carries base64-encoded with a trailing `$`. */
-const CLERK_HOST = atob(config.clerkPublishableKey.split("_")[2] ?? "").replace(
-  /\$$/,
-  "",
-);
+function clerkHost(publishableKey: string): string {
+  const encoded = publishableKey.split("_")[2];
+  if (!encoded) return "";
+  try {
+    return atob(encoded).replace(/\$$/, "");
+  } catch {
+    return "";
+  }
+}
+
+const CLERK_HOST = clerkHost(config.clerkPublishableKey);
 
 /**
  * Where Clerk asked to go back to after a sign-in started by an app, such as the Mac
@@ -88,6 +96,7 @@ export function appReturn(search = location.search): string | null {
   try {
     const url = new URL(raw);
     const clerk =
+      CLERK_HOST !== "" &&
       url.protocol === "https:" &&
       url.host === CLERK_HOST &&
       url.pathname.startsWith("/oauth/authorize");
@@ -98,12 +107,23 @@ export function appReturn(search = location.search): string | null {
   }
 }
 
-/** Lets a sign-in that leaves the page for Google or GitHub come back to where it started, a shared chat's key included. */
+/** Lets a sign-in that leaves the page for an IdP come back to where it started, a shared chat's key included. */
 export function rememberReturn() {
   sessionStorage.setItem(
     RETURN_KEY,
     location.pathname + location.search + location.hash,
   );
+}
+
+/** Validates a relative return path so OIDC callbacks never open-redirect off-origin. */
+export function sanitizeReturnPath(raw: string | null | undefined): string {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) return "/";
+  if (isSharePath(raw) || isPagePath(raw)) return raw;
+  const [path = "/", query = ""] = raw.split("?", 2);
+  if (path === "/" && appReturn(`?${query}`)) return raw;
+  if (path === CONSENT || path === HOST || raw.startsWith(`${JOIN}#`))
+    return raw;
+  return PAGES.has(path) || orgRoute(path) ? path : "/";
 }
 
 /** Notes, before a sign-in, what the person came to the page for, so a new account can be asked whether it is their first. */
@@ -132,12 +152,7 @@ export function takeReturn(): string | null {
   const saved = sessionStorage.getItem(RETURN_KEY);
   if (saved === null) return null;
   sessionStorage.removeItem(RETURN_KEY);
-  if (isSharePath(saved) || isPagePath(saved)) return saved;
-  const [path = "/", query = ""] = saved.split("?", 2);
-  if (path === "/" && appReturn(`?${query}`)) return saved;
-  if (path === CONSENT || path === HOST || saved.startsWith(`${JOIN}#`))
-    return saved;
-  return PAGES.has(path) || orgRoute(path) ? path : "/";
+  return sanitizeReturnPath(saved);
 }
 
 export function usePath() {

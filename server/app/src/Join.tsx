@@ -1,4 +1,4 @@
-import { useAuth, useClerk, useUser } from "@clerk/react";
+import { useAppAuth, useAppUser } from "./auth/context.tsx";
 import type { Org } from "@sikemux/protocol";
 import { ApiProblem, connectApi } from "./shared/account/api";
 import { IconArrowLeft } from "@shared/ui/Icons";
@@ -64,9 +64,8 @@ export function JoinPage({
   onJoined: (orgId: string) => Promise<void>;
 }) {
   const client = useClient();
-  const { getToken } = useAuth();
-  const { user } = useUser();
-  const { signOut } = useClerk();
+  const { getToken, signOut } = useAppAuth();
+  const { user } = useAppUser();
   const signIns = useSignInWays();
   const cheer = useCheer();
   const [token, setToken] = useState(() => location.hash.slice(1));

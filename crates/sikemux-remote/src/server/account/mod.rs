@@ -16,6 +16,7 @@ mod flags;
 mod kept;
 mod orgs;
 mod profile;
+pub mod server_config;
 pub mod shares;
 
 use crate::server::changed::ChangedCore;
@@ -24,9 +25,16 @@ use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use allowance::refresh as refresh_allowance;
 pub use code::sign_in_by_code;
-pub use orgs::{policy as org_policy, refresh as refresh_orgs, OrgPolicy};
+pub use orgs::{
+    autonomy_policy, policy as org_policy, refresh as refresh_orgs, OrgAutonomyPolicyRecord,
+    OrgPolicy,
+};
+pub use server_config::{
+    get as server_config, load_and_apply as load_server_config, set as set_server_config,
+};
 pub use sikemux_calls::account::AccountPictureParams;
 pub use sikemux_calls::account::{JoinedOrg, SeatFoldLink, SignInCode, SignInPage};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,7 +82,7 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const PROFILE_RETRY: Duration = Duration::from_secs(15 * 60);
 /// How often the core looks whether the person renamed this computer.
 const RENAME_CHECK: Duration = Duration::from_secs(30);
-const FOLDER: &str = "account";
+pub(super) const FOLDER: &str = "account";
 
 #[cfg(not(any(test, feature = "testing")))]
 const KEY_SERVICE: &str = "sikemux-account";
@@ -103,7 +111,6 @@ struct Flight {
     done: watch::Receiver<Option<Result<AccountInfo, String>>>,
 }
 
-#[derive(Default)]
 pub struct Account {
     /// Who signed in, as the keychain keeps it, once read; the core is the
     /// only one that writes it.
@@ -113,9 +120,31 @@ pub struct Account {
     /// The orgs in what clients are sent are what the account answered, not empty because this
     /// host has not heard.
     orgs_heard: AtomicBool,
+    /// Whether the most recent org policy sync reached the server.
+    orgs_policy_reachable: AtomicBool,
+    /// Cached org autonomy policies indexed by org ID (`None` until first load).
+    autonomy_policies: Mutex<Option<HashMap<String, OrgAutonomyPolicyRecord>>>,
+    /// Non-empty when the server rejected host registration/requests with `device_pending_approval`.
+    pending_approval: Mutex<Option<String>>,
     last_fold_id: Mutex<Option<String>>,
     flight: Mutex<Option<Flight>>,
     profile_tried: Mutex<Option<Instant>>,
+}
+
+impl Default for Account {
+    fn default() -> Self {
+        Self {
+            saved: Mutex::new(None),
+            shown: Mutex::new(None),
+            orgs_heard: AtomicBool::new(false),
+            orgs_policy_reachable: AtomicBool::new(true),
+            autonomy_policies: Mutex::new(None),
+            pending_approval: Mutex::new(None),
+            last_fold_id: Mutex::new(None),
+            flight: Mutex::new(None),
+            profile_tried: Mutex::new(None),
+        }
+    }
 }
 
 impl Account {
@@ -128,6 +157,39 @@ impl Account {
         let shown = self.shown.locked();
         let heard = self.orgs_heard.load(Ordering::Acquire);
         (shown.as_ref().filter(|_| heard)).map(|shown| shown.orgs.clone())
+    }
+
+    pub fn pending_approval_reason(&self) -> Option<String> {
+        self.pending_approval.locked().clone()
+    }
+
+    pub fn set_pending_approval(&self, reason: Option<String>) {
+        *self.pending_approval.locked() = reason;
+    }
+
+    pub fn clear_pending_approval(&self) {
+        *self.pending_approval.locked() = None;
+    }
+
+    pub fn orgs_policy_reachable(&self) -> bool {
+        self.orgs_policy_reachable.load(Ordering::Acquire)
+    }
+
+    pub fn set_orgs_policy_reachable(&self, reachable: bool) {
+        self.orgs_policy_reachable
+            .store(reachable, Ordering::Release);
+    }
+
+    pub fn set_autonomy_policies(&self, policies: HashMap<String, OrgAutonomyPolicyRecord>) {
+        *self.autonomy_policies.locked() = Some(policies);
+    }
+
+    pub(crate) fn cached_autonomy_policy(
+        &self,
+        org_id: &str,
+    ) -> Option<Option<OrgAutonomyPolicyRecord>> {
+        let guard = self.autonomy_policies.locked();
+        guard.as_ref().map(|map| map.get(org_id).cloned())
     }
 
     /// Sets the account view directly for in-process tests without contacting the accounts server.
@@ -217,6 +279,8 @@ pub async fn show(core: &Core) {
         *core.account().last_fold_id.locked() = None;
     }
     let last_fold_id = core.account().last_fold_id.locked().clone();
+    let pending_approval_reason = core.account().pending_approval_reason();
+    let pending_approval = pending_approval_reason.is_some();
     let mut orgs_heard = false;
     let shown = match (owner, folder(core)) {
         (None, _) => None,
@@ -249,6 +313,8 @@ pub async fn show(core: &Core) {
                     .map(|allowance| allowance.features.into_iter().map(feature_name).collect()),
                 orgs: orgs.unwrap_or_default(),
                 last_fold_id,
+                pending_approval,
+                pending_approval_reason,
             })
         }
         (Some(_), None) => Some(AccountInfo {
@@ -260,6 +326,8 @@ pub async fn show(core: &Core) {
             features: None,
             orgs: Vec::new(),
             last_fold_id,
+            pending_approval,
+            pending_approval_reason,
         }),
     };
     let changed = {
@@ -374,6 +442,22 @@ fn authorize_url(redirect: &str, state: &str, challenge: &str) -> String {
 /// The browser must run on this host, since it hands back to a listener here.
 pub async fn sign_in(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInPage> {
     sikemux_keychain::ready().map_err(|error| CoreError::from(error.to_string()))?;
+    core.account().clear_pending_approval();
+
+    let api_base = crate::accounts::api_base();
+    let discovered = match crate::accounts::auth_config::fetch_auth_config(&api_base).await {
+        Ok(config) => {
+            server_config::record_discovery(core, &config).await;
+            Some(config)
+        }
+        Err(error) => {
+            if api_base != crate::accounts::default_api_base() {
+                return Err(CoreError::from(error));
+            }
+            None
+        }
+    };
+
     let refused = |error: LoopbackError| CoreError::from(error.0);
     let signed_in = format!("{}/signed-in", crate::accounts::app_base());
     let callback = Callback::bind_any(
@@ -387,7 +471,19 @@ pub async fn sign_in(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInPage> {
     .map_err(refused)?;
     let state = sikemux_loopback::new_state().map_err(refused)?;
     let verifier = sikemux_loopback::new_verifier().map_err(refused)?;
-    let url = authorize_url(callback.redirect_uri(), &state, &challenge(&verifier));
+    let url = match discovered {
+        Some(ref config) => crate::accounts::auth_config::mac_authorize_url(
+            config,
+            callback.redirect_uri(),
+            &state,
+            &challenge(&verifier),
+            CLERK,
+            CLIENT_ID,
+            SCOPES,
+        )
+        .map_err(CoreError::from)?,
+        None => authorize_url(callback.redirect_uri(), &state, &challenge(&verifier)),
+    };
     let signing = core.clone();
     take_off(core, async move {
         finish(&signing, &peer, &callback, &state, &verifier).await
@@ -451,6 +547,9 @@ pub fn cancel_sign_in(core: &Core) {
 /// one.
 pub async fn sign_out(core: &Arc<Core>, peer: &Peer) -> CoreResult<()> {
     *core.account().last_fold_id.locked() = None;
+    core.account().clear_pending_approval();
+    core.account().set_autonomy_policies(HashMap::new());
+    core.account().set_orgs_policy_reachable(true);
     remote::set_owner(core, None, peer).await?;
     forget(core).await?;
     show(core).await;
@@ -596,7 +695,8 @@ async fn register_host(
         nonce: state.nonce,
         signature: host.signature,
     };
-    let _: Device = code::post("/v1/mac-sign-ins/finish", &finish).await?;
+    let _: Device = code::post_for_host(core, "/v1/mac-sign-ins/finish", &finish).await?;
+    core.account().clear_pending_approval();
     Ok(state.account)
 }
 

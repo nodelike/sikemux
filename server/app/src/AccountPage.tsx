@@ -1,18 +1,25 @@
 import type { TeamAccess } from "@sikemux/protocol";
-import { useClerk, useSession, useUser } from "@clerk/react";
 import { formatDay } from "./shared/lib/format";
 import { IconMail } from "@shared/ui/Icons";
-import { useState, type MouseEvent } from "react";
+import {
+  lazy,
+  Suspense,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 
 import "./account.css";
+import { useAppAuth, useAppUser, useAuthConfig } from "./auth/context.tsx";
+import { oidcProviderMark } from "./auth/oidc.tsx";
 import { usePersonMark } from "./Avatar.tsx";
+import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "./icons.tsx";
 import { DELETE_ACCOUNT } from "./navigation.ts";
 import {
   reporting,
   shareCrashReports,
   useCrashReportsShared,
 } from "./reporting.ts";
-import { PROVIDERS, SignInWaysCard, waysOf } from "./SignInWays.tsx";
 import {
   Btn,
   btnClass,
@@ -22,14 +29,37 @@ import {
   Rows,
   Section,
   Switch,
+  Tile,
 } from "./ui.tsx";
 import { WorkAddressesCard } from "./WorkAddresses.tsx";
 
+const SignInWaysCard = lazy(() =>
+  import("./SignInWays.tsx").then(({ SignInWaysCard }) => ({
+    default: SignInWaysCard,
+  })),
+);
+
+const PROVIDER_MARKS: Record<string, { name: string; mark: ReactNode }> = {
+  google: { name: "Google", mark: <GoogleMark /> },
+  apple: { name: "Apple", mark: <AppleMark /> },
+  github: { name: "GitHub", mark: <GitHubMark /> },
+  microsoft: { name: "Microsoft", mark: <MicrosoftMark /> },
+};
+
 /** The ways the signed-in account can sign in, as the person knows them. */
 export function useSignInWays() {
-  const { user } = useUser();
-  const providers = (user?.externalAccounts ?? []).flatMap((account) => {
-    const provider = PROVIDERS[account.provider];
+  const authConfig = useAuthConfig();
+  const { user } = useAppUser();
+  if (authConfig.provider === "oidc") {
+    return [
+      {
+        name: authConfig.oidc.label,
+        mark: oidcProviderMark(authConfig.oidc.providerKind),
+      },
+    ];
+  }
+  const providers = (user?.externalProviders ?? []).flatMap((name) => {
+    const provider = PROVIDER_MARKS[name];
     return provider ? [provider] : [];
   });
   return providers.length > 0
@@ -44,19 +74,21 @@ export function AccountPage({
   team: TeamAccess;
   onDelete: (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
-  const { user } = useUser();
+  const authConfig = useAuthConfig();
+  const { user } = useAppUser();
   const mark = usePersonMark();
   if (!user) return null;
-  const ways = waysOf(user);
-  const byCodeOnly = ways.length === 1 && ways[0]?.kind === "email";
+
+  const isOidc = authConfig.provider === "oidc";
+  const singleWay = !isOidc && user.externalProviders.length <= 1;
 
   return (
     <Page
       title="Account"
       lede={
-        byCodeOnly
-          ? "One way in: a code by email. Add another so you never get locked out."
-          : ways.length === 1
+        isOidc
+          ? `Managed through ${authConfig.oidc.label}.`
+          : singleWay
             ? "One way to sign in. Add another so you never get locked out."
             : "How you sign in."
       }
@@ -64,8 +96,28 @@ export function AccountPage({
       scene="you"
     >
       <div className="acc-stack">
-        <SignInWaysCard />
-        <WorkAddressesCard team={team} />
+        {isOidc ? (
+          <Section label="You sign in with">
+            <Rows>
+              <Row
+                lead={
+                  <Tile>
+                    <span className="br">
+                      {oidcProviderMark(authConfig.oidc.providerKind)}
+                    </span>
+                  </Tile>
+                }
+                name={authConfig.oidc.label}
+                detail="Managed by your identity provider"
+              />
+            </Rows>
+          </Section>
+        ) : (
+          <Suspense fallback={null}>
+            <SignInWaysCard />
+          </Suspense>
+        )}
+        {!isOidc ? <WorkAddressesCard team={team} /> : null}
         <ThisBrowser />
         <div className="acc-end">
           <Ending
@@ -89,8 +141,7 @@ export function AccountPage({
 }
 
 function ThisBrowser() {
-  const { signOut } = useClerk();
-  const { session } = useSession();
+  const { signOut, sessionCreatedAt } = useAppAuth();
   const sharing = useCrashReportsShared();
   const [leaving, setLeaving] = useState(false);
   const leave = () => {
@@ -116,8 +167,8 @@ function ThisBrowser() {
         <Row
           name="Sign out"
           detail={
-            session
-              ? `Signed in since ${formatDay(session.createdAt.toISOString(), "short")}. Of this browser only.`
+            sessionCreatedAt
+              ? `Signed in since ${formatDay(sessionCreatedAt.toISOString(), "short")}. Of this browser only.`
               : "Of this browser only."
           }
           end={

@@ -1,5 +1,5 @@
 import logo from "../../../brand/mark/mark-purple.svg";
-import { useUser } from "@clerk/react";
+import { useAppUser } from "./auth/context.tsx";
 import type { Org, OrgRole, TeamAccess } from "@sikemux/protocol";
 import {
   IconCreditCard,
@@ -78,7 +78,7 @@ export function Shell({
   offered: boolean;
   children: ReactNode;
 }) {
-  const { user } = useUser();
+  const { user } = useAppUser();
   const starting = path === START;
   const items = starting
     ? []

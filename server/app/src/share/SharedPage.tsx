@@ -1,4 +1,4 @@
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "../auth/context.tsx";
 import { fromBase64Url, webCipher } from "@shared/share/cipher";
 import { parsePageLink, type ShareLink } from "@shared/share/link";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
@@ -109,7 +109,7 @@ async function fetchPage(
  * Returning to the tab checks for a newer version with ETag.
  */
 export default function SharedPage() {
-  const { isSignedIn } = useAuth();
+  const { isSignedIn } = useAppAuth();
   const link = useMemo(() => parsePageLink(location.href), []);
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const etagRef = useRef<string | null>(null);

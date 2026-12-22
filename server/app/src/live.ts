@@ -1,8 +1,8 @@
-import { useAuth } from "@clerk/react";
 import type { AccountEvent } from "@sikemux/protocol";
 import { LiveClient, liveUrl } from "./shared/account/live";
 import { useEffect, useEffectEvent } from "react";
 
+import { useAppAuth } from "./auth/context.tsx";
 import { config } from "./config.ts";
 
 type LiveHandlers = {
@@ -65,7 +65,7 @@ function liveConnection(token: TokenSource, handlers: LiveHandlers) {
 
 /** Keeps the account's live connection open while signed in, and hands what it hears to the page. */
 export function useLive(enabled: boolean, handlers: LiveHandlers) {
-  const { getToken } = useAuth();
+  const { getToken } = useAppAuth();
   const token = useEffectEvent((fresh: boolean) =>
     getToken(fresh ? { skipCache: true } : undefined),
   );

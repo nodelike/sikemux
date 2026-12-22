@@ -1,4 +1,4 @@
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "../auth/context.tsx";
 import { useEffect } from "react";
 
 import { Field } from "../Field.tsx";
@@ -14,7 +14,7 @@ export default function ShareSignIn({
 }: {
   lede?: string;
 }) {
-  const { isLoaded, isSignedIn } = useAuth();
+  const { isLoaded, isSignedIn } = useAppAuth();
 
   useEffect(() => {
     if (isSignedIn) location.reload();

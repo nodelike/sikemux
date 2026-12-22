@@ -705,6 +705,8 @@ fn sample_device_view() -> DeviceView {
             features: None,
             orgs: Vec::new(),
             last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
         })),
         face_style: Box::new(FaceStyle::default()),
         load: Some(HostLoad {

@@ -1,4 +1,4 @@
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "./auth/context.tsx";
 import { platformName } from "./shared/remote/access";
 import type { PendingHost } from "@sikemux/protocol";
 import { errorCode, orReverify } from "./shared/account/account";
@@ -46,7 +46,7 @@ function formatCode(raw: string): string {
  * else started cannot be approved in one click.
  */
 export function HostApproval() {
-  const { getToken } = useAuth();
+  const { getToken } = useAppAuth();
   const cheer = useCheer();
   const [typed, setTyped] = useState("");
   const [step, setStep] = useState<Step>({ kind: "enter" });

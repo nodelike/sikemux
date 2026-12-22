@@ -430,7 +430,12 @@ pub(crate) async fn call_agent_tool(
                 | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
             }
         }
-        let yolo = agent_bypasses(core, request.agent_id.as_deref());
+        let scope = if is_external_publish_tool(core, name, &arguments) {
+            sikemux_drivers::policy::ActionScope::ExternalOrProduction
+        } else {
+            sikemux_drivers::policy::ActionScope::Internal
+        };
+        let yolo = agent_bypasses(core, request.agent_id.as_deref(), scope);
         let bypassed_gate = match plugins.gated(name) {
             Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
             Some(gated) => {
@@ -516,7 +521,11 @@ pub(crate) async fn call_agent_tool(
     .await
 }
 
-fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
+fn agent_bypasses(
+    core: &Core,
+    agent_id: Option<&str>,
+    scope: sikemux_drivers::policy::ActionScope,
+) -> bool {
     let Some(agent_id) = agent_id else {
         return false;
     };
@@ -528,6 +537,7 @@ fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
             .map(|run| run.permission_mode),
     };
     mode == Some(PermissionMode::Bypass)
+        && super::yolo_policy::allows_bypass_for_agent(core, agent_id, scope)
 }
 
 /// The agent a tool call is for, as the account vault checks and logs it.

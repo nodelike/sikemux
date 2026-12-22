@@ -26,6 +26,8 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
         orgs: vec![AccountOrg {
             id: org_id.clone(),
             name: "Acme".into(),

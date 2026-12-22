@@ -1,4 +1,4 @@
-import { useUser } from "@clerk/react";
+import { useAppUser } from "./auth/context.tsx";
 import type {
   BillingCatalog,
   Org,
@@ -47,7 +47,7 @@ export function StartPage({
   follow: Follow;
   onJoined: Joined;
 }) {
-  const { user } = useUser();
+  const { user } = useAppUser();
   const [naming, setNaming] = useState(false);
   const { catalog, canBuy, problem } = usePrices(team);
   const unit = catalog && priceOf(productOf(catalog, "team"), "month");

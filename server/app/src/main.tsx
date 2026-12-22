@@ -1,7 +1,8 @@
-import { ClerkProvider } from "@clerk/react";
-import { lazy, StrictMode, Suspense } from "react";
+import { lazy, StrictMode, Suspense, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 
+import { fetchAuthConfig, type AuthConfig } from "./auth/context.tsx";
+import { OidcAuthProvider } from "./auth/oidc.tsx";
 import { config } from "./config.ts";
 import { isPagePath, isSharePath } from "./navigation.ts";
 import { ReportedAccount, reporting, rootOptions } from "./reporting.ts";
@@ -13,19 +14,40 @@ const Page = isSharePath(location.pathname)
     ? lazy(() => import("./share/SharedPage.tsx"))
     : lazy(() => import("./App.tsx").then(({ App }) => ({ default: App })));
 
-const root = document.getElementById("root");
-if (!root) throw new Error("index.html has no #root");
-createRoot(root, rootOptions).render(
-  <StrictMode>
-    <ClerkProvider
-      publishableKey={config.clerkPublishableKey}
-      prefetchUI={false}
-      afterSignOutUrl="/"
-    >
-      {reporting && <ReportedAccount />}
-      <Suspense fallback={null}>
-        <Page />
-      </Suspense>
-    </ClerkProvider>
-  </StrictMode>,
-);
+const ClerkAuthProvider = lazy(() => import("./auth/clerk.tsx"));
+
+function Boot({
+  authConfig,
+  children,
+}: {
+  authConfig: AuthConfig;
+  children: ReactNode;
+}) {
+  if (authConfig.provider === "oidc") {
+    return (
+      <OidcAuthProvider authConfig={authConfig}>{children}</OidcAuthProvider>
+    );
+  }
+  return (
+    <Suspense fallback={null}>
+      <ClerkAuthProvider authConfig={authConfig}>{children}</ClerkAuthProvider>
+    </Suspense>
+  );
+}
+
+const rootEl = document.getElementById("root");
+if (!rootEl) throw new Error("index.html has no #root");
+const root = createRoot(rootEl, rootOptions);
+
+void fetchAuthConfig(config.apiUrl).then((authConfig) => {
+  root.render(
+    <StrictMode>
+      <Boot authConfig={authConfig}>
+        {reporting && <ReportedAccount />}
+        <Suspense fallback={null}>
+          <Page />
+        </Suspense>
+      </Boot>
+    </StrictMode>,
+  );
+});

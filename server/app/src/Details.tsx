@@ -1,5 +1,5 @@
 import type { Org, TeamAccess } from "@sikemux/protocol";
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "./auth/context.tsx";
 import { IconHourglass, IconPause, IconUpload } from "@shared/ui/Icons";
 import { useRef, useState, type DragEvent } from "react";
 
@@ -36,7 +36,7 @@ export function DetailsPage({
   reload: () => Promise<void>;
 }) {
   const client = useClient();
-  const { getToken } = useAuth();
+  const { getToken } = useAppAuth();
   const say = useToast();
   const action = useAction();
   const [changing, setChanging] = useState<"name" | "logo">("name");

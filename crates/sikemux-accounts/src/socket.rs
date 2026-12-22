@@ -2,7 +2,6 @@
 //! connection, the challenge its hello answers, frames each way, and how long
 //! to wait before connecting again.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -31,16 +30,22 @@ const RECONNECT: Backoff = Backoff {
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-fn connector() -> &'static Connector {
-    static CONNECTOR: OnceLock<Connector> = OnceLock::new();
-    CONNECTOR.get_or_init(|| match sikemux_client::accounts::tls_config() {
-        Some(config) => Connector::Rustls(tokio_rustls::TlsConnector::from(config)),
-        None => Connector::Plain,
-    })
+fn connector() -> Connector {
+    match crate::tls_config() {
+        Ok(config) => Connector::Rustls(tokio_rustls::TlsConnector::from(config)),
+        Err(error) => {
+            eprintln!("sikemux accounts: could not build TLS connector: {error}");
+            match sikemux_client::accounts::tls_config() {
+                Some(config) => Connector::Rustls(tokio_rustls::TlsConnector::from(config)),
+                None => Connector::Plain,
+            }
+        }
+    }
 }
 
 pub async fn connect(url: &str) -> Option<Socket> {
-    let builder = ClientBuilder::new().uri(url).ok()?.connector(connector());
+    let connector = connector();
+    let builder = ClientBuilder::new().uri(url).ok()?.connector(&connector);
     match tokio::time::timeout(CONNECT_TIMEOUT, builder.connect()).await {
         Ok(Ok((socket, _))) => Some(socket),
         _ => None,

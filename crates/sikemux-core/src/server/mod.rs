@@ -82,6 +82,7 @@ pub(crate) mod peer_send;
 pub(crate) mod peer_work;
 mod team_presence;
 mod teammate_asks;
+pub(crate) mod yolo_policy;
 pub use sikemux_remote::server::host;
 pub mod host_stats;
 pub mod hosts;
@@ -327,6 +328,7 @@ impl ServerConfig {
         build: BuildIdentity,
         plugins: Option<plugins::Provided>,
     ) -> Self {
+        let accounts_api = Some(account::load_server_config(data_dir.as_deref()));
         Self {
             socket,
             idle_exit,
@@ -335,7 +337,7 @@ impl ServerConfig {
             attachment_dir: data_dir.as_deref().and_then(attachments::pasted_dir),
             data_dir,
             remote_direct_only: false,
-            accounts_api: Some(crate::accounts::api_base()),
+            accounts_api,
             secret_store: true,
             plugins,
             restart_wait: chat::RESTART_WAIT,

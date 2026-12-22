@@ -100,7 +100,18 @@ pub async fn host_send(
     if !response.status().is_success() {
         let status = response.status();
         let said = response.text().await.unwrap_or_default();
+        if let Some(reason) =
+            crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &said)
+        {
+            core.account().set_pending_approval(Some(reason.clone()));
+            super::show(core).await;
+            return Err(CoreError::from(reason));
+        }
         return Err(error_message(status, &said).into());
+    }
+    if core.account().pending_approval_reason().is_some() {
+        core.account().clear_pending_approval();
+        super::show(core).await;
     }
     Ok(response)
 }

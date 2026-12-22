@@ -538,7 +538,22 @@ pub(super) async fn run(
             }
             Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
                 tokio::spawn(async move {
-                    let result = chat::set_permission_mode(&core, &agent_id, mode).await;
+                    let result = if mode == sikemux_wire::protocol::PermissionMode::Bypass {
+                        match super::yolo_policy::check_agent_bypass(
+                            &core,
+                            &agent_id,
+                            sikemux_drivers::policy::ActionScope::Internal,
+                        ) {
+                            sikemux_drivers::policy::YoloDecision::Allowed => {
+                                chat::set_permission_mode(&core, &agent_id, mode).await
+                            }
+                            sikemux_drivers::policy::YoloDecision::Denied { reason } => {
+                                Err(CoreError::from(reason))
+                            }
+                        }
+                    } else {
+                        chat::set_permission_mode(&core, &agent_id, mode).await
+                    };
                     client.answer::<ask::AcpSetPermissionMode>(request_id, result);
                 });
             }

@@ -441,6 +441,8 @@ async fn folderless_org_space_unblocks_discovery_and_org_routes_without_leaking_
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
         orgs: vec![AccountOrg {
             id: "org-pilot".into(),
             name: "PilotOrg".into(),

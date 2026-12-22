@@ -1,4 +1,4 @@
-import { useAuth, useClerk } from "@clerk/react";
+import { useAppAuth } from "./auth/context.tsx";
 import { useCallback, useEffect, useState } from "react";
 
 import type { TeamAccess } from "@sikemux/protocol";
@@ -17,7 +17,7 @@ type AccountState =
 
 /** Whether the signed-in account is in use, or deleted and still restorable, read again whenever `version` moves. A failed read counts as in use, and the devices list says what went wrong. */
 export function useAccountState(ready: boolean, version: number) {
-  const { isSignedIn, getToken } = useAuth();
+  const { isSignedIn, getToken } = useAppAuth();
   const [account, setAccount] = useState<AccountState>({ state: "loading" });
   const [staff, setStaff] = useState(false);
   const [team, setTeam] = useState<TeamAccess>("shut");
@@ -63,8 +63,7 @@ export function RestoreAccount({
   deletesAt: string;
   onRestored: (restorableDays: number) => void;
 }) {
-  const { getToken } = useAuth();
-  const { signOut } = useClerk();
+  const { getToken, signOut } = useAppAuth();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
   const day = formatDay(deletesAt);

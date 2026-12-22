@@ -69,9 +69,9 @@ pub async fn start(
 /// its account. Until the first answer, the host uses the last copy it saved.
 pub fn watch_network(core: &Arc<Core>) {
     let mut inner = core.remote().inner.locked();
-    let Some(base) = inner.accounts_api.clone() else {
+    if inner.accounts_api.is_none() {
         return;
-    };
+    }
     if inner.direct_only || inner.network.is_some() {
         return;
     }
@@ -86,6 +86,15 @@ pub fn watch_network(core: &Arc<Core>) {
                 refresh.notified().await;
                 continue;
             }
+            let Some(upgraded) = core.upgrade() else {
+                return;
+            };
+            let base = upgraded.remote().inner.locked().accounts_api.clone();
+            drop(upgraded);
+            let Some(base) = base else {
+                refresh.notified().await;
+                continue;
+            };
             let fetched = fetch_network(&base).await;
             let Some(core) = core.upgrade() else {
                 return;
@@ -501,8 +510,8 @@ impl Remote {
         self.inner.locked().direct_only = true;
     }
 
-    #[cfg(any(test, feature = "testing"))]
     pub fn set_accounts_api(&self, base: &str) {
         self.inner.locked().accounts_api = Some(base.into());
+        self.refresh.notify_one();
     }
 }

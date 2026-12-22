@@ -158,6 +158,7 @@ pub(crate) async fn terminal_agent(
     };
     spawn.env.extend(launch.env);
     let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
+    super::yolo_policy::enforce_terminal_args(core, &cwd, &mut command.args);
     let grant = core
         .model_proxy()
         .grant(core, &mut listed, &mut [], None, &cwd)
@@ -241,9 +242,11 @@ async fn launch_terminal(
     if by_hand(&agent.provider) && !first {
         return Err(TERMINAL_FIRST_ONLY.into());
     }
+    let (permission_mode, _) =
+        super::yolo_policy::enforce_launch(core, &agent.cwd, agent.permission_mode);
     let run = TerminalRun {
         resume_id: agent.resume_id.as_deref(),
-        permission_mode: agent.permission_mode,
+        permission_mode,
         model: agent.model.as_deref(),
         effort: agent.effort.as_deref(),
     };
@@ -264,6 +267,8 @@ async fn launch_terminal(
     )
     .await;
     let replace_stale = continues.is_none();
+    let mut args = terminal::args(&agent.provider, &run);
+    super::yolo_policy::enforce_terminal_args(core, &agent.cwd, &mut args);
     let spawn = TerminalSpawn {
         cols,
         rows,
@@ -271,7 +276,7 @@ async fn launch_terminal(
         startup: None,
         direct_command: Some(PtyDirectCommand {
             program,
-            args: terminal::args(&agent.provider, &run),
+            args,
             profile: profile.map(|profile| PtyAgentProfile {
                 config_path: profile.config_path.clone(),
                 environment_keys: profile.environment_keys.clone(),
@@ -476,6 +481,19 @@ pub(crate) async fn start(
     if let Some(mode) = chosen.permission_mode {
         launch.permission_mode = mode;
     }
+    let (clamped_mode, yolo_denied) =
+        super::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
+    launch.permission_mode = clamped_mode;
+    let notice = yolo_denied
+        .as_deref()
+        .map(|reason| {
+            sikemux_fold::update::notice(
+                "warning",
+                reason,
+                Some("Running in standard approval mode."),
+            )
+        })
+        .or(notice);
     launch.effort = chosen.effort;
     launch.fallbacks = chosen.fallbacks;
     // The launcher set the folder the agent runs in; the account chosen for it moves it there.
@@ -911,6 +929,11 @@ pub(crate) async fn start_new(
             .flatten()
     });
     if let Some(launcher) = terminal {
+        let (terminal_mode, _) = super::yolo_policy::enforce_launch(
+            core,
+            &cwd,
+            choice.permission_mode.unwrap_or(launcher.permission_mode),
+        );
         core.workspaces().put_agent(WorkspaceAgent {
             profile_id: LauncherId::parse(&launcher.id).account.map(str::to_owned),
             resume_id: choice.resume_id,
@@ -921,7 +944,7 @@ pub(crate) async fn start_new(
                 kind.clone(),
                 choice.project,
                 cwd,
-                choice.permission_mode.unwrap_or(launcher.permission_mode),
+                terminal_mode,
             )
         })?;
         super::workspace::retitle(core, &agent_id, choice.title, false);

@@ -1,12 +1,10 @@
-import type { useAuth } from "@clerk/react";
 import type { Org } from "@sikemux/protocol";
 import { useSyncExternalStore } from "react";
 
 import { bytesApi, signedInToken } from "./api.ts";
+import type { GetToken } from "./auth/context.tsx";
 import { orgSvg } from "./avatarSvg.ts";
 import type { Picture } from "./dots.ts";
-
-type GetToken = ReturnType<typeof useAuth>["getToken"];
 
 type Logo =
   | { state: "loading" }

@@ -1,4 +1,4 @@
-import { useAuth, useClerk, useUser } from "@clerk/react";
+import { useAppAuth, useAppUser } from "./auth/context.tsx";
 import { errorCode, orReverify } from "./shared/account/account";
 import { ApiProblem } from "./shared/account/api";
 import type {
@@ -120,7 +120,7 @@ export function useFoldGate(
   signedIn: boolean,
   onDeleted: (deletesAt?: string) => void,
 ) {
-  const { getToken, userId } = useAuth();
+  const { getToken, userId } = useAppAuth();
   const [gate, setGate] = useState<FoldGate>({ kind: "checking" });
   const [round, setRound] = useState(0);
 
@@ -201,8 +201,7 @@ export function useFoldGate(
 
 /** Starts a fold on this tab, then signs out so the person signs in with their other account. */
 function useStartFold() {
-  const { getToken } = useAuth();
-  const { signOut } = useClerk();
+  const { getToken, signOut } = useAppAuth();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
   const { run, confirm } = useReverified(
@@ -261,8 +260,7 @@ function Catch({
   onDeleted: (deletesAt?: string) => void;
   onRestored: () => void;
 }) {
-  const { getToken } = useAuth();
-  const { signOut } = useClerk();
+  const { getToken, signOut } = useAppAuth();
   const { start, busy, problem, confirm } = useStartFold();
   const [keeping, setKeeping] = useState(false);
   const [keepProblem, setKeepProblem] = useState<string>();
@@ -387,9 +385,8 @@ function ConfirmFold({
   onDone: () => void;
   onCancel: () => void;
 }) {
-  const { getToken } = useAuth();
-  const { user } = useUser();
-  const { signOut } = useClerk();
+  const { getToken, signOut } = useAppAuth();
+  const { user } = useAppUser();
   const cheer = useCheer();
   const say = useToast();
   const [read, setRead] = useState<Read>({ state: "loading" });

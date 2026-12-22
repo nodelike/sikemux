@@ -1,5 +1,5 @@
 import release from "@sikemux/protocol/release.json";
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "./auth/context.tsx";
 import {
   CONFIRM_WORD,
   confirmsDeletion,
@@ -43,7 +43,7 @@ export function DeleteAccount({
   onBack: () => void;
   onDeleted: (deletesAt: string) => void;
 }) {
-  const { getToken } = useAuth();
+  const { getToken } = useAppAuth();
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();

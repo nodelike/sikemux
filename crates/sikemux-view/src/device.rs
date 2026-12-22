@@ -132,6 +132,10 @@ pub struct AccountInfo {
     pub orgs: Vec<AccountOrg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fold_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

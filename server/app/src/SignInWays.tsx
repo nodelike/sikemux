@@ -7,7 +7,8 @@ import "./account.css";
 import { api, problemText, signedInToken } from "./api.ts";
 import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "./icons.tsx";
 import { useReverified } from "./Reverify.tsx";
-import { CodeEntry, socialStrategies } from "./SignIn.tsx";
+import { CodeEntry } from "./auth/authFields.tsx";
+import { socialStrategies } from "./auth/clerkSignIn.tsx";
 import {
   Btn,
   Confirm,
