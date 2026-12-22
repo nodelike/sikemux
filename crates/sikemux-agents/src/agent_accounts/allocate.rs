@@ -225,7 +225,16 @@ fn standing<'a>(
         match weekly(window) {
             _ if expiring_for.contains(&window) => true,
             true => used < cap(window, chat, now_ms),
-            false => used < SHORT_WINDOW_CAP && projected(window, candidate.burn, now_ms) < 100.0,
+            false => {
+                // `candidate.burn` is measured on the unscoped short window (Gemini on
+                // Antigravity), so it must not project a separate model-scoped short bucket.
+                let burn = if window.scope.is_some() {
+                    0.0
+                } else {
+                    candidate.burn
+                };
+                used < SHORT_WINDOW_CAP && projected(window, burn, now_ms) < 100.0
+            }
         }
     });
     if !room {
@@ -612,5 +621,35 @@ mod tests {
             "gpt-5.3-codex-spark"
         ));
         assert!(!scope_matches_model("GPT-5.3-Codex-Spark", "gpt-5.4"));
+    }
+
+    #[test]
+    fn antigravity_gemini_burn_does_not_disqualify_claude_pool() {
+        // acct-1 has heavy Gemini 5h burn, while its Claude and GPT pool has 89% 5h / 94% 7d left.
+        // acct-2 has Gemini room (89% 5h / 84% 7d left) but Claude and GPT exhausted (0% / 0%).
+        let acct_2 = antigravity(16.0, 11.0, 100.0, 100.0, 2 * DAY, HOUR_MS);
+        let acct_1 = antigravity(10.0, 20.0, 6.0, 11.0, 5 * DAY, 4 * HOUR_MS);
+        let candidates = [
+            Candidate {
+                id: "acct-2",
+                usage: Some(&acct_2),
+                burn: 0.0,
+            },
+            Candidate {
+                id: "acct-1",
+                usage: Some(&acct_1),
+                burn: 0.5,
+            },
+        ];
+
+        let claude = Chat {
+            model: Some("claude-opus-5-5"),
+            person: false,
+        };
+        assert_eq!(
+            place(&candidates, claude, NOW).map(|p| p.id).as_deref(),
+            Some("acct-1"),
+            "Gemini 5h burn on acct-1 must not disqualify its independent Claude and GPT 5h bucket"
+        );
     }
 }

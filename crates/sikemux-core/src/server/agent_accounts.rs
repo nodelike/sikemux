@@ -471,11 +471,24 @@ pub(crate) fn with_quota(book: &Book, provider: &str, chat: &Placing) -> Option<
     };
     let offered = offered(provider, &readings);
     allocate::place(&offered, placing, now).or_else(|| {
-        let open = readings.iter().find(|(_, reading)| {
-            !reading
-                .as_ref()
-                .is_some_and(|reading| allocate::full(&reading.usage, placing, now))
-        })?;
+        let open = readings
+            .iter()
+            .filter(|(_, reading)| {
+                !reading
+                    .as_ref()
+                    .is_some_and(|reading| allocate::full(&reading.usage, placing, now))
+            })
+            .min_by(|(_, a), (_, b)| {
+                let used = |reading: &Option<usage::Reading>| {
+                    reading
+                        .as_ref()
+                        .and_then(|reading| {
+                            allocate::nearest_used(&reading.usage, placing.model, now)
+                        })
+                        .unwrap_or(0.0)
+                };
+                used(a).total_cmp(&used(b))
+            })?;
         Some(Placement {
             id: open.0.id.clone(),
             why: "It still has quota left".into(),
@@ -1580,5 +1593,155 @@ mod tests {
             .await
             .expect("background status probe should still complete")
             .unwrap();
+    }
+
+    #[test]
+    fn antigravity_spawn_placement_uses_model_pool_even_while_builtin_status_unknown() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let acct_2_dir = dir.path().join("acct-2");
+        let acct_2_tokens = acct_2_dir.join("antigravity-cli");
+        std::fs::create_dir_all(&acct_2_tokens).expect("acct-2 dir");
+        std::fs::write(acct_2_dir.join(".sikemux-account"), "").expect("acct-2 marker");
+        std::fs::write(acct_2_tokens.join("antigravity-oauth-token"), "tok").expect("acct-2 token");
+        let acct_2_path = acct_2_dir.to_string_lossy().into_owned();
+
+        let book = Book {
+            profiles: vec![Profile {
+                id: "acct-2".into(),
+                name: "Account 2".into(),
+                provider: "antigravity".into(),
+                accent: "#4285f4".into(),
+                executable_path: None,
+                config_path: Some(acct_2_path.clone()),
+                environment_keys: Vec::new(),
+            }],
+            selected: BTreeMap::from([("antigravity".into(), "acct-2".into())]),
+            smart: true,
+            projects: BTreeMap::new(),
+        };
+
+        // Policy invariant (Rule #141): existing Antigravity chats still never auto-switch.
+        assert!(by_hand("antigravity"));
+        assert!(!book.auto_switches("antigravity"));
+
+        // Built-in acct-1 has Unknown cached status (slow/pending probe) but cached usage
+        // showing Claude and GPT 89% 5h / 94% 7d left. Added acct-2 has Gemini 89% 5h / 84% 7d
+        // left, but Claude and GPT 0% / 0% exhausted.
+        let now_secs = sikemux_process::clock::epoch_ms() / 1000;
+        let reset_5h = Some(usage::UsageResetAt::Unix(now_secs + 3 * 3600));
+        let reset_7d_soon = Some(usage::UsageResetAt::Unix(now_secs + 2 * 86_400));
+        let reset_7d_later = Some(usage::UsageResetAt::Unix(now_secs + 5 * 86_400));
+
+        status::remember("antigravity", None, status::AgentStatus::Unknown);
+        usage::forget("antigravity", None);
+        usage::forget("antigravity", Some(&acct_2_path));
+
+        usage::note_live(
+            "antigravity",
+            None,
+            vec![
+                usage::UsageWindow {
+                    label: "7d".into(),
+                    scope: None,
+                    used_percent: 25.0,
+                    resets_at: reset_7d_later.clone(),
+                    window_minutes: Some(10_080),
+                },
+                usage::UsageWindow {
+                    label: "5h".into(),
+                    scope: None,
+                    used_percent: 15.0,
+                    resets_at: reset_5h.clone(),
+                    window_minutes: Some(300),
+                },
+                usage::UsageWindow {
+                    label: "Claude and GPT · 7d".into(),
+                    scope: Some("Claude and GPT".into()),
+                    used_percent: 6.0,
+                    resets_at: reset_7d_later,
+                    window_minutes: Some(10_080),
+                },
+                usage::UsageWindow {
+                    label: "Claude and GPT · 5h".into(),
+                    scope: Some("Claude and GPT".into()),
+                    used_percent: 11.0,
+                    resets_at: reset_5h.clone(),
+                    window_minutes: Some(300),
+                },
+            ],
+        );
+        usage::note_live(
+            "antigravity",
+            Some(&acct_2_path),
+            vec![
+                usage::UsageWindow {
+                    label: "7d".into(),
+                    scope: None,
+                    used_percent: 16.0,
+                    resets_at: reset_7d_soon.clone(),
+                    window_minutes: Some(10_080),
+                },
+                usage::UsageWindow {
+                    label: "5h".into(),
+                    scope: None,
+                    used_percent: 11.0,
+                    resets_at: reset_5h.clone(),
+                    window_minutes: Some(300),
+                },
+                usage::UsageWindow {
+                    label: "Claude and GPT · 7d".into(),
+                    scope: Some("Claude and GPT".into()),
+                    used_percent: 100.0,
+                    resets_at: reset_7d_soon,
+                    window_minutes: Some(10_080),
+                },
+                usage::UsageWindow {
+                    label: "Claude and GPT · 5h".into(),
+                    scope: Some("Claude and GPT".into()),
+                    used_percent: 100.0,
+                    resets_at: reset_5h,
+                    window_minutes: Some(300),
+                },
+            ],
+        );
+
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-5"] {
+            let placing = Placing {
+                model: Some(model.into()),
+                person: false,
+                cwd: None,
+            };
+            assert_eq!(
+                placement(&book, "antigravity", &placing, |_| true)
+                    .map(|p| p.id)
+                    .as_deref(),
+                Some("builtin-antigravity"),
+                "{model} must land on builtin-antigravity instead of exhausted acct-2"
+            );
+            assert!(is_full(&book, "antigravity", "acct-2", Some(model)));
+            assert!(!is_full(
+                &book,
+                "antigravity",
+                "builtin-antigravity",
+                Some(model)
+            ));
+        }
+
+        let gemini = Placing {
+            model: Some("gemini-4-neon".into()),
+            person: false,
+            cwd: None,
+        };
+        assert_eq!(
+            placement(&book, "antigravity", &gemini, |_| true)
+                .map(|p| p.id)
+                .as_deref(),
+            Some("acct-2"),
+            "Gemini models should still use acct-2 whose Gemini week refills sooner"
+        );
+
+        status::forget(Some("antigravity"), None);
+        usage::forget("antigravity", None);
+        usage::forget("antigravity", Some(&acct_2_path));
     }
 }
