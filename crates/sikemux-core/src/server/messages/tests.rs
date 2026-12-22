@@ -2178,7 +2178,8 @@ async fn child_auth_required_failure_wakes_idle_parent_immediately_despite_trigg
             && delivered.contains("account=pro-account")
             && delivered.contains("model=claude-opus-5-5")
             && delivered.contains("auto-failover=unavailable (sign-in required)")
-            && delivered.contains("agent_account"),
+            && delivered.contains("do not raise an ask for account switching")
+            && !delivered.contains("Move account with agent_account"),
         "parent wakeup missing actionable failure metadata: {delivered}"
     );
 }

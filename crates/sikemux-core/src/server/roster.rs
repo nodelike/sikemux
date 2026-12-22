@@ -813,7 +813,7 @@ pub(crate) async fn move_account(
                 let kind = crate::agent_catalog::agent(&target.cli);
                 if let Some(kind) = kind.filter(|kind| kind.accounts_by_hand) {
                     return Err(format!(
-                        "only the person moves {}'s chats to another account",
+                        "only the person moves {}'s running chats to another account (provider policy). Sikemux already shows the person its own one-tap move card when another account has headroom, so do not raise a duplicate ask to the person — decide internally instead (switch model/cli, spawn fresh if another account has headroom for that model, or wait)",
                         kind.label
                     ));
                 }

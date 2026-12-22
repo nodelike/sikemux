@@ -401,7 +401,8 @@ fn report(
 }
 
 /// Concise, non-PII operational context appended to worker failure/stop reports so the lead can
-/// immediately decide whether to move accounts (`agent_account`), switch model/cli, or respawn.
+/// immediately decide whether to move accounts (`agent_account`), switch model/cli, respawn, or
+/// wait — without bouncing a duplicate `ask` to the person on `accounts_by_hand` providers.
 fn failure_context(core: &Core, worker: &str, reason: Option<&str>) -> Option<String> {
     let chat = core.chats().get(worker);
     let saved = core.workspaces().agent(worker);
@@ -470,10 +471,24 @@ fn failure_context(core: &Core, worker: &str, reason: Option<&str>) -> Option<St
         fields.push(format!("model={model}"));
     }
     fields.push(format!("auto-failover={failover}"));
-    Some(format!(
-        "Context: {}. Move account with agent_account, switch model/cli, or respawn.",
-        fields.join(", ")
-    ))
+    let action = if by_hand(&cli) && is_limit {
+        let label = crate::agent_catalog::agent(&cli)
+            .map(|kind| kind.label)
+            .unwrap_or(cli.as_str());
+        format!(
+            "Only the person moves {label}'s running chats and Sikemux already handles manual move offers via its own card — do not raise an ask for account switching; decide model/cli fallback, respawn, or wait internally."
+        )
+    } else if by_hand(&cli) {
+        let label = crate::agent_catalog::agent(&cli)
+            .map(|kind| kind.label)
+            .unwrap_or(cli.as_str());
+        format!(
+            "Only the person moves {label}'s running chats (do not raise an ask for account switching); switch model/cli, respawn, or wait internally."
+        )
+    } else {
+        "Move account with agent_account, switch model/cli, or respawn.".to_owned()
+    };
+    Some(format!("Context: {}. {action}", fields.join(", ")))
 }
 
 /// Returns a non-PII account identifier (never an email address).
@@ -706,8 +721,20 @@ mod tests {
             "email PII must never appear in reports: {limit_text}"
         );
         assert!(limit_text.contains("model=claude-opus-5-5"), "{limit_text}");
-        assert!(limit_text.contains("auto-failover="), "{limit_text}");
-        assert!(limit_text.contains("agent_account"), "{limit_text}");
+        assert!(
+            limit_text.contains("auto-failover=disabled"),
+            "{limit_text}"
+        );
+        assert!(
+            !limit_text.contains("Move account with agent_account"),
+            "by_hand limit report must not invite agent_account: {limit_text}"
+        );
+        assert!(
+            limit_text.contains("Sikemux already handles manual move offers via its own card")
+                && limit_text.contains("do not raise an ask for account switching")
+                && limit_text.contains("decide model/cli fallback, respawn, or wait internally"),
+            "by_hand limit report must prevent duplicate account-switch asks: {limit_text}"
+        );
 
         // Auth-required unexpected stop also carries actionable metadata.
         let auth_text = report(
@@ -732,6 +759,48 @@ mod tests {
         );
         assert!(auth_text.contains("cli=antigravity"), "{auth_text}");
         assert!(auth_text.contains("model=claude-opus-5-5"), "{auth_text}");
+        assert!(
+            auth_text.contains("do not raise an ask for account switching")
+                && !auth_text.contains("Move account with agent_account"),
+            "{auth_text}"
+        );
+
+        // Non-by_hand providers still suggest agent_account for moving accounts.
+        let claude_launch = ChatLaunch {
+            agent_id: "claude-worker".into(),
+            provider: "claude".into(),
+            cwd: project.path.clone(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Auto,
+            model: Some("claude-opus-4-6".into()),
+            model_provider: None,
+            effort: None,
+            account: Some(ChatAccount {
+                id: "acct-claude-1".into(),
+                label: "work-claude".into(),
+                env: Default::default(),
+            }),
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, claude_launch, ChatOrigin::default(), None)
+            .unwrap();
+        let claude_limit = report(
+            &core,
+            "claude-worker",
+            Ending::Failed("usage limit reached".into()),
+            None,
+            None,
+            &[],
+        );
+        assert!(
+            claude_limit.contains("Move account with agent_account, switch model/cli, or respawn."),
+            "non-by_hand limit report should still suggest agent_account: {claude_limit}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
